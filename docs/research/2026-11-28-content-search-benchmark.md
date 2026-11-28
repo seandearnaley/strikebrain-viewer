@@ -18,6 +18,21 @@ The harness opens a 1000 × 700 GPUI test window. It issues Up and Down through 
 
 These timings cover repeated keyboard previews on GPUI’s offscreen test platform. Display presentation, first visits to 120 distinct images, sustained memory pressure, indexing an entire share and CPU-only inference need separate measurements. The machine fetched and verified the initial 1.52 GB model in approximately 15 seconds in a separate run. Download time depends on the connection and host.
 
+## Scoped indexing in 0.1.8
+
+The media filter limits both ranking and encoding. A search also checks compatible indexes from overlapping folders for a matching path, size and modification time. These measurements used read-only SMB sources, isolated local indexes and the installed model on the same M4 Max.
+
+| Search | Files indexed | Time to completion |
+| --- | ---: | ---: |
+| All in a fresh 16-image subfolder | 16 | 6.55 s |
+| All in its parent, starting without image vectors | 58 | 26.47 s |
+| All in the same 16-image subfolder after indexing its parent | 16 | 0.66 s |
+| Text in the image-only parent, before indexing any images | 0 | 0.67 s |
+
+Each row includes starting a fresh worker and loading the model. The child’s two runs used separate local stores. The reuse run read file metadata and retrieved all 16 embeddings from the parent index. The text-only run completed without invoking image inference.
+
+On the original 50-PNG corpus, two 0.1.8 runs returned their first results in 1.36–1.39 s, finished in 18.94–19.14 s and reopened in 0.64–0.65 s. Across those runs the 95th percentile for keyboard preview during indexing was 7.77–8.98 ms. A new 0.1.7 baseline on the same day took 22.36 s cold and 0.78 s to reopen. The earlier 0.1.7 runs above were already close to 19.5 s cold. The repeatable work saved by this change is skipping other media and reusing embeddings across scopes. New images still require model inference.
+
 ## Reproduce
 
 Choose a folder with at least five directly listed images and enough files to keep indexing active for a full preview sample. Use a fresh local store per run. These commands fetch the model before the timers start and write the observations to JSON.
@@ -28,6 +43,12 @@ export STRIKEBRAIN_VIEWER_SEARCH_DIR="$(mktemp -d)"
 export STRIKEBRAIN_BENCH_RESULT="$STRIKEBRAIN_VIEWER_SEARCH_DIR/timings.json"
 cargo test -p viewer --lib install_benchmark_model -- --ignored
 cargo test -p viewer --test ui browsing_during_content_index -- --ignored --nocapture
+```
+
+To measure worker completion for a particular scope, use the same environment and model, select `all`, `images` or `text`, and run the scoped benchmark. To measure overlap, index the parent, then point `EXPLORER_SCAN_ROOT` at its child using the same store. Set a distinct JSON output path for each measurement.
+
+```sh
+STRIKEBRAIN_BENCH_KIND=images cargo test -p viewer --lib time_scoped_index -- --ignored
 ```
 
 The opt-in semantic smoke test uses a temporary source and model store. It enters through the first-use UI, downloads the real files and checks retrieval through the preview. The regular test suite uses local fixtures and can run without model access. [UI and benchmark harness](../../crates/viewer/tests/ui/search_bench.rs)

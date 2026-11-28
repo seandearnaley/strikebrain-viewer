@@ -2,27 +2,32 @@
 //! GPUI receives bounded result lists and never opens source media here.
 mod encoder;
 mod index;
+mod inventory;
+mod results;
+use inventory::Inventory;
+use results::Ranking;
+pub(crate) use results::{Hit, Order, Query};
 mod pack;
 pub(crate) use index::{StoredIndex, catalog, delete_index, index_path};
 pub(crate) use pack::{discard, installed, partial_bytes, remove_model, total};
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use explorer::{NodeId, ScanOptions, is_binary_extension, is_image_extension, scan};
+use explorer::{KindFilter, ScanOptions, scan};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Results {
-    pub hits: Vec<PathBuf>,
+    pub hits: Vec<Hit>,
     pub indexed: usize,
     pub total: usize,
     pub failed: usize,
-    pub last_error: Option<String>,
+    pub details: Vec<String>,
     pub complete: bool,
-    pub query: String,
+    pub query: Query,
     pub unavailable: Option<String>,
 }
 
@@ -33,229 +38,147 @@ pub(crate) enum Event {
     Results(Results),
 }
 
+#[derive(Debug)]
 struct Entry {
-    path: PathBuf,
+    hit: Hit,
     vectors: Vec<f32>,
-}
-
-struct Ranking {
-    query: String,
-    vector: Vec<f32>,
-    top: Vec<(f32, usize)>,
-}
-
-impl Ranking {
-    fn new(query: String, encoder: &mut encoder::Encoder, entries: &[Entry]) -> Result<Self> {
-        let vector = encoder.query(&query)?;
-        let mut ranking = Self {
-            query,
-            vector,
-            top: Vec::new(),
-        };
-        for (i, entry) in entries.iter().enumerate() {
-            ranking.add(i, entry);
-        }
-        Ok(ranking)
-    }
-    fn add(&mut self, i: usize, entry: &Entry) {
-        let score = entry
-            .vectors
-            .as_chunks::<{ encoder::WIDTH }>()
-            .0
-            .iter()
-            .map(|vec| {
-                vec.iter()
-                    .zip(&self.vector)
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>()
-            })
-            .fold(f32::NEG_INFINITY, f32::max);
-        let pos = self.top.partition_point(|(other, _)| *other >= score);
-        if pos < 20 {
-            self.top.insert(pos, (score, i));
-            self.top.truncate(20);
-        }
-    }
-    fn publish(&self, entries: &[Entry], stats: &Results, emit: &mut impl FnMut(Event)) {
-        let hits = self
-            .top
-            .iter()
-            .map(|(_, i)| entries[*i].path.clone())
-            .collect();
-        emit(Event::Results(Results {
-            hits,
-            query: self.query.clone(),
-            ..stats.clone()
-        }));
-    }
 }
 
 pub(crate) struct Request {
     pub store: PathBuf,
     pub folder: Option<PathBuf>,
-    pub query: String,
+    pub query: Query,
     pub show_ignored: bool,
     pub download: bool,
 }
 
-pub(crate) fn run(
-    request: Request,
+fn model_dir(
+    request: &Request,
     cancel: &AtomicBool,
-    queries: &Receiver<String>,
-    mut emit: impl FnMut(Event),
-) -> Result<()> {
-    let dir = if request.download {
+    emit: &mut impl FnMut(Event),
+) -> Result<PathBuf> {
+    if request.download {
         pack::install(&request.store, cancel, |p| {
             emit(match p {
                 pack::Progress::Download(bytes) => Event::Download(bytes),
                 pack::Progress::Verify => Event::Status("Verifying model…".into()),
             });
-        })?
+        })
     } else {
         ensure!(
             installed(&request.store),
             "Search model is missing. Open Content Search to download it."
         );
-        request.store.join(pack::REVISION)
-    };
+        Ok(request.store.join(pack::REVISION))
+    }
+}
+
+pub(crate) fn run(
+    request: Request,
+    cancel: &AtomicBool,
+    queries: &Receiver<Query>,
+    mut emit: impl FnMut(Event),
+) -> Result<()> {
+    let dir = model_dir(&request, cancel, &mut emit)?;
     let Some(folder) = request.folder else {
         return Ok(());
     };
     emit(Event::Status("Preparing search…".into()));
     let _lease = pack::lease(&request.store)?;
     let mut encoder = encoder::Encoder::load(&dir)?;
-    let mut entries = Vec::new();
-    let mut ranking = Ranking::new(request.query, &mut encoder, &entries)?;
-    let mut stats = Results::default();
-    emit(Event::Status(format!(
-        "Finding images and text in {}…",
-        folder.display()
-    )));
+    let mut ranking = Ranking::new(request.query, &mut encoder)?;
+    emit(Event::Status("Finding files…".into()));
     let existed = index_path(&request.store, &folder).is_file();
-    let index = index::Index::open(&request.store, &folder)?;
-    let tree = scan(
+    let mut index = Some(index::Index::open(&request.store, &folder)?);
+    let mut entries = Vec::new();
+    let mut unavailable = None;
+    let tree = match scan(
         &folder,
         ScanOptions {
             show_ignored: request.show_ignored,
         },
         cancel,
-    );
-    match tree {
-        Ok(tree) => {
-            let mut pass = Inventory {
-                index: &index,
-                encoder: &mut encoder,
-                entries: &mut entries,
-                ranking: &mut ranking,
-                stats: &mut stats,
-            };
-            pass.visit(&tree, queries, cancel, &mut emit)?;
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            if let Err(e) = std::fs::read_dir(&folder) {
-                stats.unavailable = Some(e.to_string());
-            } else if tree
-                .ids()
-                .all(|id| tree.kind(id) != explorer::Kind::Unreadable)
-            {
-                index.finish_inventory()?;
-            }
-        }
+    ) {
+        Ok(tree) => Some(tree),
         Err(explorer::ScanError::Root(error)) if existed => {
-            stats.unavailable = Some(error.to_string());
+            unavailable = Some(error.to_string());
+            None
         }
         Err(error) => return Err(error.into()),
-    }
-    if stats.unavailable.is_some() {
-        entries = index.cached()?;
-        ranking = Ranking::new(ranking.query, &mut encoder, &entries)?;
-        stats.indexed = entries.len();
-        stats.total = stats.indexed;
-    }
-    drop(index);
-    stats.complete = true;
-    ranking.publish(&entries, &stats, &mut emit);
-    while let Ok(q) = queries.recv() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
+    };
+    let mut inventory = tree
+        .as_ref()
+        .map_or_else(Inventory::default, Inventory::discover);
+    let mut publish_now = true;
+    let mut last = Instant::now();
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        if let Some(query) = queries.try_iter().last()
+            && query != ranking.query
+        {
+            ranking.update(query, &mut encoder, &entries)?;
+            publish_now = true;
         }
-        ranking = Ranking::new(
-            queries.try_iter().last().unwrap_or(q),
-            &mut encoder,
-            &entries,
-        )?;
-        ranking.publish(&entries, &stats, &mut emit);
-    }
-    Ok(())
-}
-
-struct Inventory<'a> {
-    index: &'a index::Index,
-    encoder: &'a mut encoder::Encoder,
-    entries: &'a mut Vec<Entry>,
-    ranking: &'a mut Ranking,
-    stats: &'a mut Results,
-}
-
-impl Inventory<'_> {
-    fn visit(
-        &mut self,
-        tree: &explorer::Tree,
-        queries: &Receiver<String>,
-        cancel: &AtomicBool,
-        emit: &mut impl FnMut(Event),
-    ) -> Result<()> {
-        let Self {
-            index,
-            encoder,
-            entries,
-            ranking,
-            stats,
-        } = self;
-        let files: Vec<_> = tree
-            .files()
-            .ones()
-            .map(|n| NodeId::new(u32::try_from(n).expect("tree node IDs fit in u32")))
-            .filter_map(|id| {
-                let ext = Path::new(tree.name(id))
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
-                (tree.kind(id) == explorer::Kind::File
-                    && !is_binary_extension(ext)
-                    && !ext.eq_ignore_ascii_case("svg"))
-                .then_some((id, is_image_extension(ext)))
-            })
-            .collect();
-        stats.total = files.len();
-        let mut last = Instant::now();
-        for (id, picture) in files {
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            if let Some(q) = queries.try_iter().last()
-                && q != ranking.query
-            {
-                **ranking = Ranking::new(q, encoder, entries)?;
-            }
+        if let Some(tree) = &tree
+            && let Some((id, picture)) = inventory.next(ranking.query.kind)
+        {
+            let db = index.as_mut().expect("pending files have an open index");
             let path = tree.abs_path(id);
-            match index.vectors(&path, |file| encoder.file(file, picture, cancel)) {
-                Ok(vectors) => {
-                    let entry = Entry { path, vectors };
-                    ranking.add(entries.len(), &entry);
-                    entries.push(entry);
-                    stats.indexed += 1;
-                }
-                Err(error) => {
-                    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                    stats.failed += 1;
-                    stats.last_error = Some(format!("{}: {error}", path.display()));
-                }
+            let outcome = db.vectors(&path, |file| encoder.file(file, picture, cancel));
+            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+            if let Some(entry) = inventory.record_file(picture, outcome, || tree.path(id)) {
+                ranking.add(entries.len(), &entry);
+                entries.push(entry);
             }
-            if stats.indexed + stats.failed == 1 || last.elapsed() >= Duration::from_millis(100) {
-                ranking.publish(entries, stats, &mut *emit);
+            if publish_now || last.elapsed() >= Duration::from_millis(100) {
+                let mut result = inventory.results(&ranking.query);
+                // Confirm availability and reconcile the index before announcing completion.
+                result.complete = false;
+                result.hits = ranking.hits(&entries);
+                emit(Event::Results(result));
+                publish_now = false;
                 last = Instant::now();
             }
+            continue;
         }
-        Ok(())
+        if let Some(db) = &mut index {
+            if unavailable.is_none() {
+                unavailable = std::fs::read_dir(&folder).err().map(|e| e.to_string());
+            }
+            if unavailable.is_some() {
+                entries = db.cached()?;
+                inventory = Inventory::from_cached(&entries);
+                ranking.rebuild(&entries);
+                index = None;
+            } else {
+                let finished = inventory.finished();
+                if !inventory.unreadable {
+                    db.reconcile(if finished {
+                        KindFilter::All
+                    } else {
+                        ranking.query.kind
+                    })?;
+                }
+                if finished {
+                    index = None;
+                }
+            }
+        }
+        let mut result = inventory.results(&ranking.query);
+        result.unavailable.clone_from(&unavailable);
+        result.hits = ranking.hits(&entries);
+        emit(Event::Results(result));
+        let Ok(query) = queries.recv() else {
+            break;
+        };
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        let query = queries.try_iter().last().unwrap_or(query);
+        if query != ranking.query {
+            ranking.update(query, &mut encoder, &entries)?;
+        }
+        publish_now = true;
     }
+    Ok(())
 }
 
 pub(crate) fn store() -> Option<PathBuf> {
@@ -273,11 +196,54 @@ pub(crate) fn store() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Measures a real source through the same worker that serves the explorer.
+    #[test]
+    #[ignore = "requires an explicit local model store and a mounted benchmark folder"]
+    fn time_scoped_index() {
+        let folder = std::env::var_os("EXPLORER_SCAN_ROOT").unwrap();
+        let store = std::env::var_os("STRIKEBRAIN_VIEWER_SEARCH_DIR").unwrap();
+        let kind = match std::env::var("STRIKEBRAIN_BENCH_KIND").unwrap().as_str() {
+            "images" => KindFilter::Images,
+            "text" => KindFilter::Text,
+            "all" => KindFilter::All,
+            _ => panic!("choose all, images or text"),
+        };
+        let request = Request {
+            folder: Some(folder.into()),
+            store: store.into(),
+            query: Query {
+                text: "album artwork".into(),
+                kind,
+            },
+            show_ignored: false,
+            download: false,
+        };
+        let (sender, rx) = std::sync::mpsc::channel();
+        drop(sender);
+        let start = Instant::now();
+        let mut summary = None;
+        run(request, &AtomicBool::new(false), &rx, |event| {
+            if let Event::Results(r) = event
+                && r.complete
+            {
+                summary = Some((r.indexed, r.failed, start.elapsed().as_secs_f64()));
+            }
+        })
+        .unwrap();
+        let (indexed, skipped, seconds) = summary.unwrap();
+        let out = serde_json::json!({"indexed":indexed,"skipped":skipped,"seconds":seconds});
+        std::fs::write(
+            std::env::var_os("STRIKEBRAIN_BENCH_RESULT").unwrap(),
+            out.to_string(),
+        )
+        .unwrap();
+    }
+
     #[test]
     #[ignore = "downloads the pinned real model into an explicit benchmark store"]
     fn install_benchmark_model() {
         let base =
             std::env::var_os("STRIKEBRAIN_VIEWER_SEARCH_DIR").expect("set an isolated model store");
-        pack::install(Path::new(&base), &AtomicBool::new(false), |_| {}).unwrap();
+        pack::install(std::path::Path::new(&base), &AtomicBool::new(false), |_| {}).unwrap();
     }
 }
