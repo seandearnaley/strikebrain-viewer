@@ -3,6 +3,7 @@
 mod encoder;
 mod index;
 mod inventory;
+pub(crate) mod library;
 mod results;
 use inventory::Inventory;
 use results::Ranking;
@@ -39,7 +40,7 @@ pub(crate) enum Event {
 }
 
 #[derive(Debug)]
-struct Entry {
+pub(crate) struct Entry {
     hit: Hit,
     vectors: Vec<f32>,
 }
@@ -181,9 +182,12 @@ pub(crate) fn run(
     Ok(())
 }
 
-pub(crate) fn store() -> Option<PathBuf> {
+pub(crate) fn store(state: Option<&crate::StateStore>) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("STRIKEBRAIN_VIEWER_SEARCH_DIR") {
         return Some(path.into());
+    }
+    if let Some(state) = state {
+        return Some(state.search_dir.clone());
     }
     Some(
         crate::persist::project_dirs()?

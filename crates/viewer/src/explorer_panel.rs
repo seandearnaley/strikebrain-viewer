@@ -64,7 +64,7 @@ pub(crate) struct ExplorerPanel {
     /// a top-level folder's.
     hovered: Option<NodeId>,
     content: content::Content,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl std::fmt::Debug for ExplorerPanel {
@@ -85,7 +85,7 @@ impl ExplorerPanel {
     pub(crate) fn new(
         state: Entity<AppState>,
         stage_focus: FocusHandle,
-        search_dir: Option<std::path::PathBuf>,
+        session: &crate::Session,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -101,8 +101,12 @@ impl ExplorerPanel {
         state.update(cx, |state, _| {
             state.probe_top_row(Rc::new(move |rows| top_index(&probe, rows)));
         });
-        let content = content::Content::new(search_dir, window, cx);
+        let content = content::Content::new(session, window, cx);
         let subscriptions = [
+            cx.subscribe(
+                &state,
+                |this, _, event: &crate::state::LibraryChange, cx| this.library_changed(event, cx),
+            ),
             cx.subscribe(&content.input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_content(cx);
@@ -596,7 +600,7 @@ impl Render for ExplorerPanel {
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.pointer_down(cx)));
 
         let state = self.state.read(cx);
-        if state.is_empty() && self.content.enabled {
+        if self.managing_storage() || (state.is_empty() && self.content.enabled) {
             return panel.child(self.search_controls(cx));
         }
         if state.is_empty() {
@@ -619,6 +623,7 @@ impl Render for ExplorerPanel {
             return panel
                 .child(self.render_filter_bar(cx))
                 .child(self.search_controls(cx))
+                .children(self.library_activity(cx))
                 .child(hits);
         }
         panel
@@ -627,6 +632,7 @@ impl Render for ExplorerPanel {
                 el.child(self.search_controls(cx))
             })
             .children(self.background_search(cx))
+            .children(self.library_activity(cx))
             .children(header)
             .child(body)
             .when_some(state.folder_activity(), |panel, label| {

@@ -58,7 +58,9 @@ pub fn open_main_window(
         None => (None, None),
     };
     let session = Session {
-        search_dir: crate::search::store(),
+        search_dir: crate::search::store(store.as_ref()),
+        indexing_paused: plan.indexing_paused,
+        index_executor: None,
         view: plan.view,
         explorer_width: plan.explorer_width,
         explorer_hidden: plan.explorer_hidden,

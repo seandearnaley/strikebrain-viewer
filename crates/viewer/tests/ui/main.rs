@@ -25,6 +25,12 @@ mod redraw;
 mod refresh;
 mod rows;
 mod scale;
+#[path = "../support/search.rs"]
+mod search_support;
+use search_support::{
+    choose_popup_item, click, current, dispatch, open_app_with_session, press, read, row,
+    search_scope, type_query,
+};
 mod search_bench;
 mod sidebar;
 mod stage;
@@ -38,9 +44,9 @@ use std::sync::Arc;
 use explorer::{NodeId, Tree};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, InputEvent as _, Modifiers,
+    AnyWindowHandle, App, AppContext as _, ElementId, Entity, InputEvent as _, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, TestAppContext,
-    Window, WindowBounds, WindowOptions, point, px, size,
+    Window, point, px,
 };
 use viewer::{AppState, AppView, Launch, Session};
 
@@ -150,42 +156,9 @@ fn open_app(cx: &mut TestAppContext, launch: Launch) -> (AnyWindowHandle, Entity
     open_app_with_session(cx, launch, Session::default())
 }
 
-/// Opens the app as `open_app` does, with `session`.
-fn open_app_with_session(
-    cx: &mut TestAppContext,
-    launch: Launch,
-    session: Session,
-) -> (AnyWindowHandle, Entity<AppView>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        viewer::init(cx);
-    });
-    let opened = cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Point::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| AppView::with_session(launch, session, window, cx)),
-        )
-        .expect("open test window")
-    });
-    cx.run_until_parked();
-    opened
-}
-
 /// The application state entity.
 fn state(cx: &mut TestAppContext, view: &Entity<AppView>) -> Entity<AppState> {
     cx.update(|cx| view.read(cx).state().clone())
-}
-
-/// Reads the application state.
-fn read<R>(cx: &mut TestAppContext, view: &Entity<AppView>, f: impl FnOnce(&AppState) -> R) -> R {
-    cx.update(|cx| f(view.read(cx).state().read(cx)))
 }
 
 /// The node at `path` in the tree on screen: from the root of a tree
@@ -251,10 +224,6 @@ fn under(folder: &Path, rows: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn row(id: NodeId) -> ElementId {
-    ("row", id.index()).into()
-}
-
 /// The labels of the tree rows on screen, top to bottom.
 fn labels(window: &Window) -> Vec<String> {
     window
@@ -292,66 +261,14 @@ fn stage_now(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String>
     .expect("read the stage")
 }
 
-fn current(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<NodeId> {
-    read(cx, view, AppState::current)
-}
-
 fn focus(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<NodeId> {
     read(cx, view, AppState::focus)
-}
-
-/// Presses `key` in the window and lets every task finish.
-fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
-    cx.update_window(handle, |_, window, cx| window.press(key, cx))
-        .expect("press a key");
-    cx.run_until_parked();
-}
-
-/// Clicks the element `id` and lets every task finish.
-fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) {
-    let id = id.into();
-    cx.update_window(handle, |_, window, cx| window.click(id, cx))
-        .expect("click");
-    cx.run_until_parked();
-}
-
-fn search_scope(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
-    click(cx, handle, "search-scope");
-    choose_popup_item(cx, handle, label);
-}
-
-fn choose_popup_item(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let mut menu = window.within("popup-menu");
-        let id = menu
-            .find_by_label(label)
-            .path()
-            .last()
-            .cloned()
-            .expect("a menu item has an ID");
-        menu.click(id, cx);
-    })
-    .expect("choose a search scope");
-    cx.run_until_parked();
 }
 
 fn double_click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) {
     let id = id.into();
     cx.update_window(handle, |_, window, cx| window.double_click(id, cx))
         .expect("double-click");
-    cx.run_until_parked();
-}
-
-/// Dispatches `action` from the focused element, as a key, a menu item or
-/// a button does, and lets every task finish.
-fn dispatch(cx: &mut TestAppContext, handle: AnyWindowHandle, action: impl gpui_kit::Action) {
-    cx.update_window(handle, |_, window, cx| {
-        // The action travels the dispatch path of the frame on screen.
-        window.render_frame(cx);
-        window.dispatch_action(Box::new(action), cx);
-    })
-    .expect("dispatch an action");
     cx.run_until_parked();
 }
 
@@ -388,17 +305,6 @@ fn click_without_frame(window: &mut Window, position: Point<Pixels>, cx: &mut Ap
     for event in events {
         window.dispatch_event(event, cx);
     }
-}
-
-/// Clicks into the filter input, types `text` there and lets the filter
-/// job land.
-fn type_query(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
-    cx.update_window(handle, |_, window, cx| {
-        window.click("filter", cx);
-        window.input(text, cx);
-    })
-    .expect("type into the filter");
-    cx.run_until_parked();
 }
 
 /// What the filter input holds.

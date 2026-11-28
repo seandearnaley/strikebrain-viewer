@@ -321,3 +321,45 @@ fn content_scope_keeps_filename_search_independent(cx: &mut TestAppContext) {
     assert!(store.path().read_dir().unwrap().next().is_none());
     assert_eq!(filter_value(cx, window), "ocean waves");
 }
+
+#[gpui_kit::test]
+fn adding_folders_and_files_never_starts_a_model_download_and_the_setting_is_saved(
+    cx: &mut TestAppContext,
+) {
+    let source = crate::folder(&[("plan.md", "notes")]);
+    let storage = tempfile::tempdir().unwrap();
+    let settings = tempfile::tempdir().unwrap();
+    let store = viewer::StateStore::at(settings.path().join("state.json"));
+    let (window, view) = crate::open_app_with_session(
+        cx,
+        viewer::Launch::Empty,
+        viewer::Session {
+            search_dir: Some(storage.path().to_owned()),
+            store: Some(store.clone()),
+            ..viewer::Session::default()
+        },
+    );
+    let standalone = crate::folder(&[("single.md", "opened alone")]);
+    view.update(cx, |v, cx| {
+        v.open_paths(
+            vec![
+                source.path().to_owned(),
+                standalone.path().join("single.md"),
+            ],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(storage.path().read_dir().unwrap().next().is_none());
+    dispatch(cx, window, viewer::keys::ManageContentSearch);
+    crate::click(cx, window, "automatic-indexing");
+    cx.executor().advance_clock(viewer::SAVE_DELAY);
+    cx.run_until_parked();
+    assert!(store.load().unwrap().indexing_paused);
+    assert!(storage.path().read_dir().unwrap().next().is_none());
+    crate::click(cx, window, "automatic-indexing");
+    cx.executor().advance_clock(viewer::SAVE_DELAY);
+    cx.run_until_parked();
+    assert!(!store.load().unwrap().indexing_paused);
+    assert!(storage.path().read_dir().unwrap().next().is_none());
+}

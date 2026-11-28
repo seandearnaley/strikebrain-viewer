@@ -77,6 +77,7 @@ fn full(root: &Path) -> Saved {
             )),
             display: Some("4A1B".into()),
         }),
+        indexing_paused: true,
         check_updates: false,
         last_update_check: Some(1_764_158_400),
     }
@@ -103,6 +104,10 @@ fn a_state_survives_the_trip_through_json() {
     assert!(text.contains("\"view\": \"gallery\""), "{text}");
     assert!(text.contains("\"explorer_hidden\": true"), "{text}");
     assert!(text.contains("\"check_updates\": false"), "{text}");
+    assert!(
+        text.contains(r#""content_indexing": "on_demand""#),
+        "{text}"
+    );
     assert!(text.contains("\"last_update_check\": 1764158400"), "{text}");
 }
 
@@ -112,10 +117,12 @@ fn a_state_with_no_update_settings_checks_for_updates() {
     assert!(Saved::default().check_updates);
     for before in [&br#"{"version": 2}"#[..], br#"{"version": 1}"#] {
         let saved = decode(before).unwrap();
+        assert!(!saved.indexing_paused);
         assert!(saved.check_updates, "{}", String::from_utf8_lossy(before));
         assert_eq!(saved.last_update_check, None);
     }
     let off = Saved {
+        indexing_paused: false,
         check_updates: false,
         ..Saved::default()
     };
@@ -482,6 +489,7 @@ fn a_snapshot_names_each_folder_in_order() {
         explorer_width: Some(300.),
         explorer_hidden: true,
         window: None,
+        indexing_paused: false,
         check_updates: false,
         last_update_check: Some(7),
     }
@@ -556,6 +564,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             explorer_width: Some(300.),
             explorer_hidden: false,
             window: None,
+            indexing_paused: false,
             check_updates: true,
             last_update_check: None,
         };

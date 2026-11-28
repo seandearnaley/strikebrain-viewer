@@ -86,6 +86,8 @@ pub struct Saved {
     pub window: Option<SavedWindow>,
     /// Whether to check for updates automatically.
     pub check_updates: bool,
+    /// Whether automatic content indexing has been turned off.
+    pub indexing_paused: bool,
     /// When updates were last checked for, in seconds since the Unix epoch.
     pub last_update_check: Option<u64>,
 }
@@ -98,6 +100,7 @@ impl Default for Saved {
             explorer_hidden: false,
             window: None,
             check_updates: true,
+            indexing_paused: false,
             last_update_check: None,
         }
     }
@@ -119,6 +122,8 @@ pub struct Plan {
     pub window: Option<SavedWindow>,
     /// Whether to check for updates automatically.
     pub check_updates: bool,
+    /// Whether automatic content indexing has been turned off.
+    pub indexing_paused: bool,
     /// When updates were last checked for, in seconds since the Unix epoch.
     pub last_update_check: Option<u64>,
 }
@@ -161,6 +166,7 @@ pub fn plan_launch(paths: Vec<PathBuf>, saved: Option<Saved>) -> Plan {
         explorer_hidden: saved.explorer_hidden,
         window: saved.window,
         check_updates: saved.check_updates,
+        indexing_paused: saved.indexing_paused,
         last_update_check: saved.last_update_check,
     }
 }
@@ -210,6 +216,7 @@ pub(crate) struct Snapshot {
     pub(crate) explorer_hidden: bool,
     pub(crate) window: Option<SavedWindow>,
     pub(crate) check_updates: bool,
+    pub(crate) indexing_paused: bool,
     pub(crate) last_update_check: Option<u64>,
 }
 
@@ -272,6 +279,7 @@ impl Snapshot {
             explorer_hidden: self.explorer_hidden,
             window: self.window,
             check_updates: self.check_updates,
+            indexing_paused: self.indexing_paused,
             last_update_check: self.last_update_check,
         }
     }
@@ -285,6 +293,7 @@ pub struct StateStore {
     path: PathBuf,
     written: Arc<Mutex<Written>>,
     pub(crate) scan_cache: PathBuf,
+    pub(crate) search_dir: PathBuf,
 }
 
 /// What the store last wrote.
@@ -304,6 +313,7 @@ impl StateStore {
     pub fn at(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         Self {
+            search_dir: path.with_added_extension("content-search"),
             scan_cache: path.with_added_extension("smb-listings-v1"),
             path,
             written: Arc::default(),
@@ -318,6 +328,7 @@ impl StateStore {
             return Some(Self::at(path));
         }
         project_dirs().map(|dirs| Self {
+            search_dir: dirs.data_local_dir().join("content-search"),
             scan_cache: dirs.cache_dir().join("smb-listings-v1"),
             ..Self::at(dirs.config_dir().join("state.json"))
         })

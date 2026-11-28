@@ -3,9 +3,10 @@
 use super::{Content, ExplorerPanel, Phase};
 use crate::search;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _,
+    AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _,
 };
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,11 @@ impl Storage {
 }
 
 impl ExplorerPanel {
+    pub(in crate::explorer_panel) fn managing_storage(&self) -> bool {
+        self.content.enabled
+            && matches!(self.content.phase, Phase::Storage(_) | Phase::Confirm(_, _))
+    }
+
     pub(crate) fn manage_content(&mut self, cx: &mut Context<Self>) {
         self.content.enabled = true;
         if self.content.job.is_some()
@@ -52,6 +58,14 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
+        if let Some(action) = &remove
+            && self.suspend_for_removal(action)
+        {
+            self.content.phase = Phase::Working("Stopping indexing…".into());
+            cx.notify();
+            return;
+        }
+        let action = remove.clone();
         self.content.generation += 1;
         let generation = self.content.generation;
         self.content.phase = Phase::Working("Reading search storage…".into());
@@ -68,6 +82,10 @@ impl ExplorerPanel {
         cx.spawn(async move |this, cx| {
             let storage = task.await;
             let _alive = this.update(cx, |this, cx| {
+                if let Some(action) = &action {
+                    this.removal_finished(action, storage.is_ok());
+                    this.schedule_library(cx);
+                }
                 if this.content.generation != generation {
                     return;
                 }
@@ -112,6 +130,10 @@ impl ExplorerPanel {
                 matches!(action, Remove::Model)
                     .then_some("Search will need a new download. Folder indexes are kept."),
             )
+            .children(
+                matches!(action, Remove::Index(_))
+                    .then_some("Automatic indexing resumes when this folder is reopened."),
+            )
             .child(
                 Button::new("confirm-remove")
                     .small()
@@ -130,62 +152,15 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
-    pub(super) fn storage_controls(storage: &Storage, cx: &Context<Self>) -> AnyElement {
-        let mut panel = v_flex().gap_1().p_2().text_sm().child("EmbeddingGemma 2");
-        if storage.installed {
-            panel = panel
-                .child(format!(
-                    "Installed · {}",
-                    explorer::format_size(search::total())
-                ))
-                .child(Self::confirm_remove(
-                    Remove::Model,
-                    "Remove Model",
-                    search::total(),
-                    "remove-model",
-                    cx,
-                ));
-        } else {
-            panel = panel
-                .child(format!(
-                    "{} MB download",
-                    search::total().div_ceil(1_000_000)
-                ))
-                .child(Self::primary(
-                    "search-start",
-                    if storage.partial == 0 {
-                        "Download Model"
-                    } else {
-                        "Resume Download"
-                    },
-                    cx,
-                ));
-            if storage.partial > 0 {
-                panel = panel.child(Self::confirm_remove(
-                    Remove::Partial,
-                    "Discard Download",
-                    storage.partial,
-                    "discard-part",
-                    cx,
-                ));
-            }
-        }
-        for (i, index) in storage.indexes.iter().enumerate() {
-            panel = panel
-                .child(format!(
-                    "{} · {}",
-                    index.label,
-                    explorer::format_size(index.bytes)
-                ))
-                .child(Self::confirm_remove(
-                    Remove::Index(index.path.clone()),
-                    "Delete Folder Index",
-                    index.bytes,
-                    ("remove-index", i),
-                    cx,
-                ));
-        }
-        panel
+    pub(super) fn storage_controls(&self, storage: &Storage, cx: &Context<Self>) -> AnyElement {
+        let header = h_flex()
+            .justify_between()
+            .items_center()
+            .child(
+                gpui_kit::div()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Content Search"),
+            )
             .child(
                 Button::new("search-done")
                     .ghost()
@@ -196,6 +171,70 @@ impl ExplorerPanel {
                         this.content.enabled = false;
                         cx.notify();
                     })),
+            );
+        let detail = if storage.installed {
+            format!("Installed · {}", explorer::format_size(search::total()))
+        } else {
+            format!("{} MB download", search::total().div_ceil(1_000_000))
+        };
+        let mut model = v_flex().gap_1().child("EmbeddingGemma 2").child(
+            gpui_kit::div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(detail),
+        );
+        if storage.installed {
+            model = model.child(h_flex().child(Self::confirm_remove(
+                Remove::Model,
+                "Remove Model",
+                search::total(),
+                "remove-model",
+                cx,
+            )));
+        } else {
+            model = model.child(h_flex().child(Self::primary(
+                "search-start",
+                if storage.partial == 0 {
+                    "Download Model"
+                } else {
+                    "Resume Download"
+                },
+                cx,
+            )));
+            if storage.partial > 0 {
+                model = model.child(Self::confirm_remove(
+                    Remove::Partial,
+                    "Discard Download",
+                    storage.partial,
+                    "discard-part",
+                    cx,
+                ));
+            }
+        }
+        v_flex()
+            .id("search-storage")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_3()
+            .text_sm()
+            .child(header)
+            .child(self.automatic_control(cx))
+            .child(self.source_states(&storage.indexes, storage.installed, cx))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .pt_2()
+                    .child(
+                        gpui_kit::div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Local model"),
+                    )
+                    .child(model),
             )
             .into_any_element()
     }
@@ -204,6 +243,7 @@ impl ExplorerPanel {
 impl Content {
     pub(super) fn stop(&mut self) {
         self.generation += 1;
+        self.library.stop_listening();
         self.job = None;
     }
 }

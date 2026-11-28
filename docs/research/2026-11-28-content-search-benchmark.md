@@ -33,6 +33,23 @@ Each row includes starting a fresh worker and loading the model. The child’s t
 
 On the original 50-PNG corpus, two 0.1.8 runs returned their first results in 1.36–1.39 s, finished in 18.94–19.14 s and reopened in 0.64–0.65 s. Across those runs the 95th percentile for keyboard preview during indexing was 7.77–8.98 ms. A new 0.1.7 baseline on the same day took 22.36 s cold and 0.78 s to reopen. The earlier 0.1.7 runs above were already close to 19.5 s cold. The repeatable work saved by this change is skipping other media and reusing embeddings across scopes. New images still require model inference.
 
+## Automatic indexing on folder add
+
+With automatic indexing enabled and the model installed, a fresh window enrolled the same 50-PNG CLASSIC folder without a search. Both runs used a fresh local index. The benchmark waited for one image to finish, issued 120 measured keyboard previews and then submitted a content query while the worker continued. The new window used the same local store and the same mounted share.
+
+| Measurement | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Open to all 50 indexed and visible to search | 20.05 s | 20.03 s |
+| Keyboard preview p95 during indexing | 7.56 ms | 8.11 ms |
+| Keyboard preview p95 after indexing | 7.36 ms | 6.95 ms |
+| Return to first results during indexing | 692 ms | 698 ms |
+| Reopen to confirmed current index | 15 ms | 15 ms |
+| First query after that confirmation, all 50 available | 620 ms | 609 ms |
+
+The reopened window confirmed the count in the Content Search panel. Unchanged files still incur a metadata check. That check skips loading the model and reading vector blobs. Query timing includes loading the encoder and embedding the query. These are offscreen measurements with warm operating-system and SMB caches. They establish the behavior of this subset, including one to three images processed during each active preview sample. They do not measure a cold NAS or the full CLASSIC tree.
+
+GPUI dispatches indexing at low priority. The worker saves each completed file and shares the explorer’s accepted listing. The search reader runs independently and receives committed changes as they arrive. This follows Apple’s guidance to schedule indexing at utility QoS. [Apple performance guidance](https://developer.apple.com/documentation/apple-silicon/tuning-your-code-s-performance-for-apple-silicon/)
+
 ## Reproduce
 
 Choose a folder with at least five directly listed images and enough files to keep indexing active for a full preview sample. Use a fresh local store per run. These commands fetch the model before the timers start and write the observations to JSON.
@@ -45,6 +62,12 @@ cargo test -p viewer --lib install_benchmark_model -- --ignored
 cargo test -p viewer --test ui browsing_during_content_index -- --ignored --nocapture
 ```
 
+For automatic indexing, use a fresh store with the model installed and a folder of supported files large enough to index throughout the keyboard sample. Run the native benchmark from the OS main thread. It renders the test window offscreen with GPUI’s platform worker pool and writes its measurements to the same JSON output variable.
+
+```sh
+cargo bench -p viewer --bench library_index --profile dev
+```
+
 To measure worker completion for a particular scope, use the same environment and model, select `all`, `images` or `text`, and run the scoped benchmark. To measure overlap, index the parent, then point `EXPLORER_SCAN_ROOT` at its child using the same store. Set a distinct JSON output path for each measurement.
 
 ```sh
@@ -55,6 +78,7 @@ The opt-in semantic smoke test uses a temporary source and model store. It enter
 
 ```sh
 cargo test -p viewer --test ui fresh_download_finds_semantic_matches_and_previews_them -- --ignored
+cargo test -p viewer --test ui automatic_indexing_follows_folder_lifecycle_after_consent -- --ignored
 ```
 
 ## What is indexed

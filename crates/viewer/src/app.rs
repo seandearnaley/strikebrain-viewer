@@ -70,6 +70,10 @@ pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 pub struct Session {
     /// Persistent model and index storage. Tests supply an isolated directory.
     pub search_dir: Option<PathBuf>,
+    /// Search only on demand when automatic library indexing is paused.
+    pub indexing_paused: bool,
+    /// Use a native worker pool when benchmarking in a window with a simulated executor.
+    pub index_executor: Option<fn() -> gpui_kit::BackgroundExecutor>,
     /// The saved view of the folders being opened.
     pub view: Option<SavedView>,
     /// The explorer's saved width, in pixels.
@@ -97,7 +101,13 @@ impl Session {
             view: self.view.take(),
             watch: self.watch,
             scan_cache: self.store.as_ref().map(|store| store.scan_cache.clone()),
-            quiet: self.store.as_ref().map_or_default(StateStore::own_files),
+            quiet: self
+                .store
+                .as_ref()
+                .map_or_default(StateStore::own_files)
+                .into_iter()
+                .chain(self.search_dir.clone())
+                .collect(),
         }
     }
 }
@@ -196,20 +206,13 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let options = session.take_state_options();
-        let app_state = cx.new(|cx| AppState::with_options(launch, options, cx));
+        let app_state =
+            cx.new(|cx| AppState::with_options(launch, session.take_state_options(), cx));
         let explorer_hidden = session.explorer_hidden && !app_state.read(cx).is_empty();
         let stage = cx.new(|cx| Stage::new(app_state.clone(), window, cx));
         let stage_focus = stage.focus_handle(cx);
-        let explorer = cx.new(|cx| {
-            ExplorerPanel::new(
-                app_state.clone(),
-                stage_focus,
-                session.search_dir,
-                window,
-                cx,
-            )
-        });
+        let explorer =
+            cx.new(|cx| ExplorerPanel::new(app_state.clone(), stage_focus, &session, window, cx));
         let split = cx.new(|_| ResizableState::default());
         let update_settings = session.update_settings;
         let updater = session
@@ -557,6 +560,7 @@ impl AppView {
             explorer_hidden: self.explorer_hidden,
             window: self.window.clone(),
             check_updates: self.update_settings.automatic,
+            indexing_paused: self.explorer.read(cx).indexing_paused(),
             last_update_check: self.update_settings.last_check,
         };
         let ticket = store.ticket();

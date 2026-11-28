@@ -3,48 +3,11 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::{click, current, dispatch, open_app_with_session, press, read, row, type_query};
+use super::search_support::{samples, status};
+use super::{click, current, dispatch, open_app_with_session, press, read, type_query};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
-use viewer::{AppView, Launch, Session};
-
-fn status(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> Option<String> {
-    cx.run_until_parked();
-    cx.update_window(window, |_, w, cx| {
-        w.render_frame(cx);
-        w.try_find(id.to_owned())
-            .and_then(|node| node.label().map(str::to_owned))
-    })
-    .expect("read the window status")
-}
-
-fn samples(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>) -> Vec<u128> {
-    dispatch(cx, window, viewer::keys::FocusExplorer);
-    let first = read(cx, view, |state| {
-        let e = state.explorer().expect("benchmark folder has opened");
-        e.rows()
-            .iter()
-            .copied()
-            .find(|id| e.tree().is_file(*id))
-            .expect("benchmark folder lists images")
-    });
-    click(cx, window, row(first));
-    let mut samples = Vec::new();
-    for i in 0..124 {
-        let before = current(cx, view);
-        let started = Instant::now();
-        press(cx, window, if i % 8 < 4 { "down" } else { "up" });
-        cx.update_window(window, |_, w, cx| w.render_frame(cx))
-            .expect("render the preview");
-        let elapsed = started.elapsed().as_micros();
-        assert_ne!(before, current(cx, view), "preview must move");
-        if i >= 4 {
-            samples.push(elapsed);
-        }
-    }
-    samples.sort_unstable();
-    samples
-}
+use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
+use viewer::{Launch, Session};
 
 #[gpui_kit::test]
 #[ignore = "real NAS, opt-in model download and UI timing"]
@@ -56,6 +19,7 @@ fn browsing_during_content_index(cx: &mut TestAppContext) {
         cx,
         Launch::Folders(vec![folder.clone()]),
         Session {
+            indexing_paused: true,
             search_dir: Some(store.clone()),
             ..Session::default()
         },
@@ -110,6 +74,7 @@ fn browsing_during_content_index(cx: &mut TestAppContext) {
         cx,
         Launch::Folders(vec![folder]),
         Session {
+            indexing_paused: true,
             search_dir: Some(store),
             ..Session::default()
         },
@@ -187,6 +152,7 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
         cx,
         Launch::Folders(vec![folder.path().to_owned()]),
         Session {
+            indexing_paused: true,
             search_dir: Some(storage.path().to_owned()),
             ..Session::default()
         },
@@ -273,4 +239,81 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
         .as_deref(),
         Some("three.png")
     );
+}
+
+#[gpui_kit::test]
+#[ignore = "downloads the real model and exercises automatic indexing through the window"]
+fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = mixed_source();
+    let storage = tempfile::tempdir().unwrap();
+    let (window, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![folder.path().to_owned()]),
+        Session {
+            search_dir: Some(storage.path().to_owned()),
+            ..Session::default()
+        },
+    );
+    crate::search_scope(cx, window, "Contents");
+    type_query(cx, window, "waves crashing onto the shore");
+    press(cx, window, "enter");
+    assert!(storage.path().read_dir().unwrap().next().is_none());
+    click(cx, window, "search-start");
+    indexed(cx, window, "4 indexed");
+    assert!(
+        status(cx, window, "library-activity")
+            .unwrap()
+            .starts_with("1 skipped in ")
+    );
+    click(cx, window, "dismiss-library-notice");
+    assert!(status(cx, window, "library-activity").is_none());
+    choose_kind(cx, window, 2);
+    indexed(cx, window, "2 indexed");
+    click(cx, window, ("search-hit", 0usize));
+    assert_eq!(
+        read(cx, &view, |s| s
+            .current()
+            .and_then(|id| s.name(id))
+            .map(str::to_owned))
+        .as_deref(),
+        Some("two.txt")
+    );
+
+    // An explicit refresh updates the open query and removes deleted matches.
+    std::fs::remove_file(folder.path().join("two.txt")).unwrap();
+    dispatch(cx, window, viewer::keys::Refresh);
+    indexed(cx, window, "1 indexed");
+    click(cx, window, ("search-hit", 0usize));
+    assert_eq!(
+        read(cx, &view, |s| s
+            .current()
+            .and_then(|id| s.name(id))
+            .map(str::to_owned))
+        .as_deref(),
+        Some("one.txt")
+    );
+    // Disconnecting a mounted source keeps its cached matches available to search.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let offline = elsewhere.path().join("offline");
+    std::fs::rename(folder.path(), &offline).unwrap();
+    dispatch(cx, window, viewer::keys::Refresh);
+    assert!(
+        status(cx, window, "search-status")
+            .unwrap()
+            .ends_with("unavailable · 1 cached file")
+    );
+    let before = current(cx, &view);
+    click(cx, window, ("search-hit", 0usize));
+    assert_eq!(current(cx, &view), before);
+    std::fs::rename(offline, folder.path()).unwrap();
+    dispatch(cx, window, viewer::keys::Refresh);
+    indexed(cx, window, "1 indexed");
+    click(cx, window, ("search-hit", 0usize));
+    assert_eq!(current(cx, &view), Some(crate::node(cx, &view, "one.txt")));
+    let top = crate::node_at(cx, &view, folder.path());
+    crate::state(cx, &view).update(cx, |state, cx| state.remove_folder(top, cx));
+    cx.run_until_parked();
+    assert!(status(cx, window, "search-status").is_none());
+    assert!(status(cx, window, "library-activity").is_none());
 }
