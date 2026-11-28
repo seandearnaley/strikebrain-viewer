@@ -11,8 +11,10 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window, div,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    TestSupportExt as _, Window, div,
 };
 
 use super::ExplorerPanel;
@@ -28,7 +30,11 @@ const KINDS: [(KindFilter, &str); 3] = [
 impl ExplorerPanel {
     pub(super) fn render_filter_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let kind = self.state.read(cx).kind();
+        let kind = if self.content.enabled {
+            self.content.kind
+        } else {
+            self.state.read(cx).kind()
+        };
         let selected = KINDS
             .iter()
             .position(|(each, _)| *each == kind)
@@ -39,6 +45,9 @@ impl ExplorerPanel {
             .min_w_0()
             .key_context(FILTER)
             .on_action(cx.listener(Self::cancel_filter))
+            .when(self.content.enabled, |field| {
+                field.capture_key_down(cx.listener(Self::preview_from_input))
+            })
             .child(
                 Input::new(if self.content.enabled {
                     &self.content.input
@@ -57,7 +66,12 @@ impl ExplorerPanel {
         // A segment takes no keyboard focus on a click: focus stays in the
         // tree or the filter, as with the title bar's buttons.
         let kinds = div()
-            .id("kind")
+            .id(if self.content.enabled {
+                "content-kind"
+            } else {
+                "kind"
+            })
+            .test_support()
             .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .child(
                 TabBar::new("kinds")
@@ -67,7 +81,11 @@ impl ExplorerPanel {
                     .selected_index(selected)
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
                         if let Some((kind, _)) = KINDS.get(*ix) {
-                            this.state.update(cx, |state, cx| state.set_kind(*kind, cx));
+                            if this.content.enabled {
+                                this.filter_content(*kind, cx);
+                            } else {
+                                this.state.update(cx, |state, cx| state.set_kind(*kind, cx));
+                            }
                         }
                     }))
                     .children(KINDS.map(|(_, label)| Tab::new().flex_1().label(label))),
@@ -87,7 +105,10 @@ impl ExplorerPanel {
                     .child(input)
                     .child(self.scope_selector(cx)),
             )
-            .children((!self.content.enabled).then_some(kinds))
+            .when(self.content.enabled, |panel| {
+                panel.child(self.scope_control(cx))
+            })
+            .child(kinds)
     }
 
     fn scope_selector(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -96,7 +117,9 @@ impl ExplorerPanel {
         Button::new("search-scope")
             .small()
             .ghost()
+            .compact()
             .label(if contents { "Contents" } else { "File Names" })
+            .child(Icon::new(IconName::ChevronDown).size_3())
             .accessibility_label("Search scope")
             .dropdown_menu(move |mut menu, _, _| {
                 for (scope, label) in [(false, "File Names"), (true, "Contents")] {
@@ -106,7 +129,7 @@ impl ExplorerPanel {
                             .checked(scope == contents)
                             .on_click(move |_, window, cx| {
                                 let _alive = panel.update(cx, |this, cx| {
-                                    this.content.enabled = scope;
+                                    this.set_content_mode(scope, cx);
                                     this.focus_filter(window, cx);
                                     cx.notify();
                                 });
@@ -121,6 +144,7 @@ impl ExplorerPanel {
     fn cancel_filter(&mut self, _: &CancelFilter, window: &mut Window, cx: &mut Context<Self>) {
         if self.content.enabled {
             self.dismiss_content(cx);
+            self.focus_filter(window, cx);
             return;
         }
         if self.filter.read(cx).value().is_empty() {

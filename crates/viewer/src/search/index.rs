@@ -1,21 +1,25 @@
 //! One local SQLite database per source and encoder revision. A file's
 //! vectors and identifying metadata commit together, including on pause.
+mod related;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
+use explorer::KindFilter;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use sha2::{Digest as _, Sha256};
 
-use super::encoder::WIDTH;
 use super::pack::REVISION;
+use super::{Entry, Hit, encoder::WIDTH};
 use crate::stage::load::open_regular;
 
 pub(super) struct Index {
     db: Connection,
     root: PathBuf,
     _lock: File,
+    related: related::Related,
+    reconciled: Option<KindFilter>,
 }
 
 fn index_dir(base: &Path) -> PathBuf {
@@ -86,13 +90,15 @@ impl Index {
             db,
             root: root.to_owned(),
             _lock: lock,
+            related: related::Related::new(base, root),
+            reconciled: None,
         })
     }
 
-    pub(super) fn cached(&self) -> Result<Vec<super::Entry>> {
+    pub(super) fn cached(&self) -> Result<Vec<Entry>> {
         let mut stmt = self
             .db
-            .prepare("SELECT path, vectors FROM files ORDER BY path")?;
+            .prepare("SELECT path, vectors, size, mtime FROM files ORDER BY path")?;
         let mut rows = stmt.query([])?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
@@ -104,28 +110,63 @@ impl Index {
                         .all(|c| matches!(c, std::path::Component::Normal(_))),
                 "Invalid cached search path"
             );
-            entries.push(super::Entry {
-                path: self.root.join(relative),
+            entries.push(Entry {
+                hit: Hit {
+                    path: self.root.join(relative),
+                    size: u64::try_from(row.get::<_, i64>(2)?)?,
+                    modified: row.get(3)?,
+                },
                 vectors: decode(&row.get::<_, Vec<u8>>(1)?)?,
             });
         }
         Ok(entries)
     }
 
-    /// Reconcile only after a complete, readable inventory.
-    pub(super) fn finish_inventory(&self) -> Result<()> {
-        self.db.execute(
-            "DELETE FROM files WHERE path NOT IN (SELECT path FROM seen)",
-            [],
-        )?;
+    /// Only evict unseen rows for media whose inventory finished in this session.
+    pub(super) fn reconcile(&mut self, kind: KindFilter) -> Result<()> {
+        if self.reconciled == Some(kind) {
+            return Ok(());
+        }
+        if kind == KindFilter::All {
+            self.db.execute(
+                "DELETE FROM files WHERE path NOT IN (SELECT path FROM seen)",
+                [],
+            )?;
+        } else {
+            let tx = self.db.transaction()?;
+            let stale = {
+                let mut stmt =
+                    tx.prepare("SELECT path FROM files WHERE path NOT IN (SELECT path FROM seen)")?;
+                let mut rows = stmt.query([])?;
+                let mut stale = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let key: &str = row.get_ref(0)?.as_str()?;
+                    if kind.passes(
+                        Path::new(key)
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default(),
+                    ) {
+                        stale.push(key.to_owned());
+                    }
+                }
+                stale
+            };
+            for key in stale {
+                tx.prepare_cached("DELETE FROM files WHERE path = ?")?
+                    .execute([key])?;
+            }
+            tx.commit()?;
+        }
+        self.reconciled = Some(kind);
         Ok(())
     }
 
     pub(super) fn vectors(
-        &self,
+        &mut self,
         path: &Path,
         encode: impl FnOnce(File) -> Result<Vec<f32>>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Entry> {
         let key = path
             .strip_prefix(&self.root)?
             .to_str()
@@ -134,41 +175,55 @@ impl Index {
         ensure!(meta.is_file(), "File is no longer a regular file");
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
-        let cache: Option<Vec<u8>> = self
-            .db
-            .prepare_cached("SELECT vectors FROM files WHERE path=? AND size=? AND mtime=?")?
-            .query_row(params![key, size, stamp], |row| row.get(0))
-            .optional()?;
-        if let Some(bytes) = cache {
+        let hit = Hit {
+            path: path.to_owned(),
+            size: meta.len(),
+            modified: stamp,
+        };
+        let own = lookup(&self.db, key, size, stamp)?;
+        let vectors = if let Some(bytes) = own {
+            decode(&bytes)?
+        } else if let Some(bytes) = self.related.find(path, size, stamp)? {
             let vectors = decode(&bytes)?;
-            self.db
-                .prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
-                .execute([key])?;
-            return Ok(vectors);
-        }
-        let (file, opened) = open_regular(path)?.context("File is no longer readable")?;
-        let vectors = encode(file)?;
-        let after = fs::symlink_metadata(path)?;
-        ensure!(
-            after.is_file()
-                && opened.len() == meta.len()
-                && after.len() == meta.len()
-                && self::stamp(&after)? == stamp
-                && self::stamp(&opened)? == stamp,
-            "File changed during indexing"
-        );
-        let bytes: Vec<u8> = vectors
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        self.db
-            .prepare_cached("INSERT OR REPLACE INTO files VALUES(?,?,?,?)")?
-            .execute(params![key, size, stamp, bytes])?;
+            self.store(key, size, stamp, &bytes)?;
+            vectors
+        } else {
+            let (file, opened) = open_regular(path)?.context("File is no longer readable")?;
+            let vectors = encode(file)?;
+            let after = fs::symlink_metadata(path)?;
+            ensure!(
+                after.is_file()
+                    && opened.len() == meta.len()
+                    && after.len() == meta.len()
+                    && self::stamp(&after)? == stamp
+                    && self::stamp(&opened)? == stamp,
+                "File changed during indexing"
+            );
+            let bytes: Vec<u8> = vectors
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            self.store(key, size, stamp, &bytes)?;
+            vectors
+        };
         self.db
             .prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
             .execute([key])?;
-        Ok(vectors)
+        Ok(Entry { hit, vectors })
     }
+    fn store(&self, key: &str, size: i64, stamp: i64, bytes: &[u8]) -> Result<()> {
+        self.db
+            .prepare_cached("INSERT OR REPLACE INTO files VALUES(?,?,?,?)")?
+            .execute(params![key, size, stamp, bytes])?;
+        Ok(())
+    }
+}
+
+fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<Vec<u8>>> {
+    Ok(db
+        .prepare_cached("SELECT vectors FROM files WHERE path=? AND size=? AND mtime=?")?
+        .query_row(params![key, size, stamp], |row| row.get(0))
+        .optional()?)
 }
 
 fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
@@ -194,6 +249,39 @@ fn stamp(meta: &Metadata) -> Result<i64> {
 mod tests {
     use super::*;
     #[test]
+    fn overlapping_folders_reuse_only_current_vectors_in_both_directions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("art");
+        let child = root.join("albums");
+        fs::create_dir_all(&child).unwrap();
+        let file = child.join("one.md");
+        fs::write(&file, "one").unwrap();
+        for (n, (from, to)) in [(&child, &root), (&root, &child)].into_iter().enumerate() {
+            let store = tmp.path().join(format!("store-{n}"));
+            Index::open(&store, from)
+                .unwrap()
+                .vectors(&file, |_| Ok(vec![0.1; WIDTH]))
+                .unwrap();
+            let mut next = Index::open(&store, to).unwrap();
+            let reused = next
+                .vectors(&file, |_| panic!("unchanged overlapping file reencoded"))
+                .unwrap();
+            assert_eq!(reused.vectors, vec![0.1; WIDTH]);
+            fs::write(
+                &file,
+                format!("new text {n} with a different length {}", "x".repeat(n)),
+            )
+            .unwrap();
+            assert_eq!(
+                next.vectors(&file, |_| Ok(vec![0.2; WIDTH]))
+                    .unwrap()
+                    .vectors,
+                vec![0.2; WIDTH]
+            );
+        }
+    }
+
+    #[test]
     fn disconnected_source_keeps_only_matches_from_the_last_complete_inventory() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("share");
@@ -204,23 +292,45 @@ mod tests {
         for path in [&first, &second] {
             fs::write(path, "sea").unwrap();
         }
-        let index = Index::open(&store, &root).unwrap();
+        let mut index = Index::open(&store, &root).unwrap();
         for path in [&first, &second] {
             index.vectors(path, |_| Ok(vec![0.25; WIDTH])).unwrap();
         }
-        index.finish_inventory().unwrap();
+        index.reconcile(KindFilter::All).unwrap();
         drop(index);
         fs::remove_file(&first).unwrap();
-        let index = Index::open(&store, &root).unwrap();
+        let mut index = Index::open(&store, &root).unwrap();
         index.vectors(&second, |_| panic!("cached")).unwrap();
-        index.finish_inventory().unwrap();
+        index.reconcile(KindFilter::All).unwrap();
         drop(index);
         fs::remove_dir_all(&root).unwrap();
         let entries = Index::open(&store, &root).unwrap().cached().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].path, second);
+        assert_eq!(entries[0].hit.path, second);
         assert_eq!(entries[0].vectors, vec![0.25; WIDTH]);
     }
+    #[test]
+    fn a_completed_text_search_prunes_removed_text_and_keeps_unvisited_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let store = tmp.path().join("indexes");
+        let picture = root.join("sea.png");
+        let text = root.join("sea.md");
+        let mut index = Index::open(&store, &root).unwrap();
+        for file in [&picture, &text] {
+            fs::write(file, "waves").unwrap();
+            index.vectors(file, |_| Ok(vec![0.5; WIDTH])).unwrap();
+        }
+        drop(index);
+        fs::remove_file(text).unwrap();
+        let mut index = Index::open(&store, &root).unwrap();
+        index.reconcile(KindFilter::Text).unwrap();
+        let remaining = index.cached().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].hit.path, picture);
+    }
+
     #[test]
     fn caches_complete_vectors_and_replaces_changed_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -229,15 +339,19 @@ mod tests {
         let store = tmp.path().join("data");
         let path = root.join("file.md");
         fs::write(&path, "sea").unwrap();
-        let index = Index::open(&store, &root).unwrap();
+        let mut index = Index::open(&store, &root).unwrap();
         let first = vec![0.25; WIDTH];
-        assert_eq!(index.vectors(&path, |_| Ok(first.clone())).unwrap(), first);
+        assert_eq!(
+            index.vectors(&path, |_| Ok(first.clone())).unwrap().vectors,
+            first
+        );
         drop(index);
-        let index = Index::open(&store, &root).unwrap();
+        let mut index = Index::open(&store, &root).unwrap();
         assert_eq!(
             index
                 .vectors(&path, |_| panic!("unchanged source was encoded"))
-                .unwrap(),
+                .unwrap()
+                .vectors,
             first
         );
         fs::write(&path, "mountains").unwrap();
@@ -249,7 +363,10 @@ mod tests {
             "decode failed"
         );
         assert_eq!(
-            index.vectors(&path, |_| Ok(vec![0.75; WIDTH])).unwrap(),
+            index
+                .vectors(&path, |_| Ok(vec![0.75; WIDTH]))
+                .unwrap()
+                .vectors,
             vec![0.75; WIDTH]
         );
         let list = catalog(&store).unwrap();

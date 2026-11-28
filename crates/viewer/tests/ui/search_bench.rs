@@ -135,10 +135,29 @@ fn browsing_during_content_index(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-#[gpui_kit::test]
-#[ignore = "downloads real Google weights and runs local semantic inference"]
-fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
+fn choose_kind(cx: &mut TestAppContext, window: AnyWindowHandle, index: usize) {
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.within("content-kind")
+            .click(gpui_kit::ElementId::from(index), cx);
+    })
+    .expect("choose a content kind");
+    cx.run_until_parked();
+}
+
+fn indexed(cx: &mut TestAppContext, window: AnyWindowHandle, expected: &str) {
+    let start = Instant::now();
+    while status(cx, window, "search-status").as_deref() != Some(expected) {
+        assert_eq!(status(cx, window, "search-interrupted"), None);
+        assert!(
+            start.elapsed() < Duration::from_secs(180),
+            "index did not reach {expected}"
+        );
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
+fn mixed_source() -> tempfile::TempDir {
     let folder = crate::folder(&[
         (
             "one.txt",
@@ -152,8 +171,17 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
     for (name, rgb) in [("three.png", [0, 0, 255]), ("four.png", [255, 0, 0])] {
         image::RgbImage::from_pixel(128, 128, image::Rgb(rgb))
             .save(folder.path().join(name))
-            .unwrap();
+            .expect("write the fixture");
     }
+    std::fs::write(folder.path().join("damaged.png"), b"invalid image").expect("write the fixture");
+    folder
+}
+
+#[gpui_kit::test]
+#[ignore = "downloads real Google weights and runs local semantic inference"]
+fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = mixed_source();
     let storage = tempfile::tempdir().unwrap();
     let (window, view) = open_app_with_session(
         cx,
@@ -164,20 +192,15 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
         },
     );
     crate::search_scope(cx, window, "Contents");
+    choose_kind(cx, window, 2);
     type_query(cx, window, "where can I hear the ocean surf?");
     press(cx, window, "enter");
     assert!(storage.path().read_dir().unwrap().next().is_none());
     click(cx, window, "search-start");
-    let started = Instant::now();
-    while status(cx, window, "search-status").as_deref() != Some("4 indexed") {
-        assert_eq!(status(cx, window, "search-interrupted"), None);
-        assert!(
-            started.elapsed() < Duration::from_secs(180),
-            "model setup or indexing stalled"
-        );
-        std::thread::park_timeout(Duration::from_millis(20));
-    }
-    click(cx, window, ("search-hit", 0usize));
+    indexed(cx, window, "2 indexed");
+    assert!(status(cx, window, "skipped-files").is_none());
+    dispatch(cx, window, viewer::keys::FocusFilter);
+    press(cx, window, "down");
     assert_eq!(
         read(cx, &view, |s| s
             .current()
@@ -186,9 +209,38 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
         .as_deref(),
         Some("two.txt")
     );
+    click(cx, window, "result-sort");
+    crate::choose_popup_item(cx, window, "Name A–Z");
+    click(cx, window, ("search-hit", 0usize));
+    assert_eq!(
+        read(cx, &view, |s| s
+            .current()
+            .and_then(|id| s.name(id))
+            .map(str::to_owned))
+        .as_deref(),
+        Some("one.txt")
+    );
     let first = current(cx, &view);
     press(cx, window, "down");
     assert_ne!(current(cx, &view), first);
+    choose_kind(cx, window, 1);
+    indexed(cx, window, "2 indexed");
+    // A different kind can finish with the same indexed count. Wait for its issue summary.
+    let start = Instant::now();
+    while status(cx, window, "skipped-files").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+    click(cx, window, "skipped-files");
+    click(cx, window, "dismiss-skips");
+    assert!(status(cx, window, "skipped-files").is_none());
+    assert!(status(cx, window, "show-skips").is_some());
+    choose_kind(cx, window, 0);
+    indexed(cx, window, "4 indexed");
+    assert!(status(cx, window, "skipped-files").is_none());
+    click(cx, window, "show-skips");
+    assert!(status(cx, window, "skipped-files").is_some());
+    click(cx, window, "result-sort");
+    crate::choose_popup_item(cx, window, "Relevance");
     cx.update_window(window, |_, w, cx| {
         w.click("filter", cx);
         w.press("secondary-a", cx);

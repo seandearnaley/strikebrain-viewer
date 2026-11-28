@@ -317,6 +317,10 @@ fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<Element
 
 fn search_scope(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
     click(cx, handle, "search-scope");
+    choose_popup_item(cx, handle, label);
+}
+
+fn choose_popup_item(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let mut menu = window.within("popup-menu");
@@ -325,7 +329,7 @@ fn search_scope(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
             .path()
             .last()
             .cloned()
-            .expect("a scope menu item has an ID");
+            .expect("a menu item has an ID");
         menu.click(id, cx);
     })
     .expect("choose a search scope");

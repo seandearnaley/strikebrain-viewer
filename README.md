@@ -38,9 +38,11 @@ Click a folder in the sidebar to preview its contents. Up and Down preview each 
 
 ## Search file contents
 
-Open a folder, choose **Contents** beside the explorer search field, enter a description and press Return. **Download & Index** installs Google’s EmbeddingGemma 2 model (1.52 GB) and indexes images and UTF-8 text in the named folder on your device. Files and queries stay local. Results appear as indexing proceeds. Click a result to preview it, then use ↑ and ↓ to browse the matches.
+Choose **Contents** beside the explorer search field. **Search in** names the folder and includes its subfolders. Click the folder name to switch locations. Select **All**, **Images**, or **Text**, enter a description and press Return. On first use, **Download & Index** installs Google’s EmbeddingGemma 2 model (1.52 GB) and indexes the selected media on your device. Files and queries stay local.
 
-The viewer reuses the model across folders and reuses embeddings for files with the same size and modification time. **More → Content Search…** can download the model ahead of time or remove the model and individual folder indexes. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
+Matches arrive as files are indexed. Use **Relevance** to sort the best 20 matches by name, modification time or size. Click a match to preview it, or press Down from the search field and browse with the arrow keys. Click the skipped-file count for details, or dismiss its notice. **Skipped** reopens the details.
+
+Switching media types continues from completed files. Searches in overlapping folders reuse compatible entries for files with the same size and modification time. **More → Content Search…** manages the model and folder indexes. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
 
 ## Keys
 

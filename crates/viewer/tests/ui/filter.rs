@@ -301,6 +301,15 @@ fn content_scope_keeps_filename_search_independent(cx: &mut TestAppContext) {
         },
     );
     crate::search_scope(cx, window, "Contents");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("content-folder").label(),
+            explorer::canonical(folder.path()).unwrap().to_str()
+        );
+        assert!(w.find("content-kind").visible());
+    })
+    .unwrap();
     type_query(cx, window, "ocean waves");
     assert!(rows_now(cx, window).iter().any(|row| row == "readme.md"));
     press(cx, window, "enter");
