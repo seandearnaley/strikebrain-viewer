@@ -47,7 +47,8 @@ impl Journal {
         directory.create(file.parent().context("Missing diagnostics directory")?)?;
         let lock = OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(file.with_extension("lock"))?;
         let journal = Self {
             file,
