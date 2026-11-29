@@ -93,6 +93,9 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
                 ToggleSidebar,
             ),
             MenuItem::separator(),
+            MenuItem::action("Content Search…", crate::keys::OpenContentSearch),
+            MenuItem::action("Manage Indexes…", crate::keys::ManageContentSearch),
+            MenuItem::separator(),
             MenuItem::action("Present", StartPresenting),
             MenuItem::separator(),
             MenuItem::action("Show Ignored", ToggleShowIgnored).checked(bar.shows_ignored),
@@ -234,6 +237,9 @@ mod tests {
             [
                 "Hide Sidebar",
                 "-",
+                "Content Search…",
+                "Manage Indexes…",
+                "-",
                 "Present",
                 "-",
                 "Show Ignored",
@@ -245,7 +251,7 @@ mod tests {
         );
         assert_eq!(items(4), ["Back", "Forward"]);
         assert_eq!(items(5), ["Minimize", "Zoom"]);
-        assert!(!bar[3].1[4].1);
+        assert!(!bar[3].1[7].1);
         assert!(!bar[0].1[2].1);
 
         let checked = |cx: &mut TestAppContext, bar: MenuBar| {
@@ -257,7 +263,7 @@ mod tests {
             ..MenuBar::default()
         };
         assert!(
-            checked(cx, shows_ignored)[3].1[4].1,
+            checked(cx, shows_ignored)[3].1[7].1,
             "Show Ignored is checked"
         );
         let hidden = MenuBar {

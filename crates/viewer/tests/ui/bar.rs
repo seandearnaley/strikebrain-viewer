@@ -126,6 +126,7 @@ fn more_holds_the_explorers_commands(cx: &mut TestAppContext) {
         items,
         [
             "Content Search…",
+            "Manage Indexes…",
             "Expand All",
             "Collapse All",
             "Show Ignored",

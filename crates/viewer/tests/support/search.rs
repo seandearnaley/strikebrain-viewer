@@ -70,23 +70,27 @@ pub(crate) fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl I
 }
 
 pub(crate) fn search_scope(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
-    click(cx, handle, "search-scope");
-    choose_popup_item(cx, handle, label);
+    click_label(cx, handle, "search-mode", label);
 }
 
-pub(crate) fn choose_popup_item(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+pub(crate) fn click_label(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    group: &'static str,
+    label: &str,
+) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let mut menu = window.within("popup-menu");
-        let id = menu
+        let mut controls = window.within(group);
+        let id = controls
             .find_by_label(label)
             .path()
             .last()
             .cloned()
-            .expect("a menu item has an ID");
-        menu.click(id, cx);
+            .expect("a labelled control has an ID");
+        controls.click(id, cx);
     })
-    .expect("choose a search scope");
+    .expect("choose the labelled control");
     cx.run_until_parked();
 }
 

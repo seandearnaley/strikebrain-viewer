@@ -26,73 +26,57 @@ impl ExplorerPanel {
         let folder = scope
             .and_then(Path::file_name)
             .map_or_default(|n| n.to_string_lossy());
-        let owner = scope.and_then(|scope| self.index_owner(scope, cx));
+        let media = match content.kind {
+            explorer::KindFilter::All => "images and text",
+            explorer::KindFilter::Images => "images",
+            explorer::KindFilter::Text => "text files",
+        };
+        let text = if self.indexing_paused() {
+            format!("Download the search model and index {media} in {folder} on this device.")
+        } else {
+            "Download the search model to index images and text in added folders on this device."
+                .into()
+        };
         let mut panel = v_flex()
             .id("search-consent")
             .test_support()
             .gap_1()
             .px_2()
             .pb_2()
-            .text_sm();
-        let has_folder = content.folder.is_some();
-        let media = match content.kind {
-            explorer::KindFilter::All => "images and text",
-            explorer::KindFilter::Images => "images",
-            explorer::KindFilter::Text => "text files",
-        };
-        let text = match (has_folder, content.installed) {
-            (_, false) if !content.library.paused => "Download the search model to index images and text in added folders on this device.".into(),
-            (true, false) => {
-                format!("Download the search model and index {media} in {folder} on this device.")
-            }
-            (true,true) if owner.as_deref() != scope => {
-                let source = owner.as_deref().and_then(Path::file_name).map_or_default(|n|n.to_string_lossy());
-                format!("Add {media} from {folder} to the {source} index.")
-            }
-            (true, true) => format!("Index {media} in {folder} on this device."),
-            (false, false) => "Download the search model for offline use.".into(),
-            (false, true) => "EmbeddingGemma 2 is installed.".into(),
-        };
-        panel = panel.child(text);
-        if !content.installed {
-            panel = panel.child(self.automatic_control(cx));
-            panel = panel.child(format!(
+            .text_sm()
+            .child(text)
+            .child(self.automatic_control(cx))
+            .child(format!(
                 "{} MB download",
                 search::total().div_ceil(1_000_000)
             ));
-        }
-        if !content.installed && content.saved_bytes > 0 {
+        if content.saved_bytes > 0 {
             panel = panel.child(format!(
                 "{} MB already saved",
                 content.saved_bytes / 1_000_000
             ));
         }
-        let mut actions = h_flex().gap_1().flex_wrap();
-        if has_folder || !content.installed {
-            let label = if !has_folder {
-                "Download Model"
-            } else if content.installed {
-                "Index Folder"
-            } else if content.saved_bytes > 0 {
-                "Resume & Index"
-            } else {
-                "Download & Index"
-            };
-            actions = actions.child(Self::primary("search-start", label, cx));
-        }
+        let label = if content.saved_bytes > 0 {
+            "Resume Download"
+        } else {
+            "Download Model"
+        };
         panel = panel.child(
-            actions.child(
-                Button::new("search-dismiss")
-                    .small()
-                    .ghost()
-                    .label("Not Now")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dismiss_content(cx);
-                        this.focus_filter(window, cx);
-                    })),
-            ),
+            h_flex()
+                .gap_1()
+                .flex_wrap()
+                .child(Self::primary("search-start", label, cx))
+                .child(
+                    Button::new("search-dismiss")
+                        .small()
+                        .ghost()
+                        .label("Not Now")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_content(cx);
+                            this.focus_filter(window, cx);
+                        })),
+                ),
         );
-
         panel.into_any_element()
     }
 
@@ -132,7 +116,7 @@ impl ExplorerPanel {
             .text_sm();
         match &content.phase {
             Phase::Idle => return div().into_any_element(),
-            Phase::Offer => return self.offer_controls(cx),
+            Phase::DownloadOffer => return self.offer_controls(cx),
             Phase::Working(label) => panel = panel.child(label.clone()),
             Phase::Download(n) => {
                 let total = search::total();
@@ -289,9 +273,6 @@ impl ExplorerPanel {
         &self,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        if self.content.enabled {
-            return None;
-        }
         let label = match &self.content.phase {
             Phase::Matches(r) if !r.complete => {
                 format!("Indexing · {} of {}", r.indexed + r.failed, r.total)
@@ -310,8 +291,7 @@ impl ExplorerPanel {
         let Phase::Matches(r) = &self.content.phase else {
             return None;
         };
-        if !self.content.enabled
-            || self.content.input.read(cx).value().trim().is_empty()
+        if self.content.input.read(cx).value().trim().is_empty()
             || self.search_folder(cx) != self.content.folder
         {
             return None;

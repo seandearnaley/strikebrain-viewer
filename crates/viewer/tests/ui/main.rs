@@ -28,8 +28,7 @@ mod scale;
 #[path = "../support/search.rs"]
 mod search_support;
 use search_support::{
-    choose_popup_item, click, current, dispatch, open_app_with_session, press, read, row,
-    search_scope, type_query,
+    click, current, dispatch, open_app_with_session, press, read, row, search_scope, type_query,
 };
 mod search_bench;
 mod sidebar;
@@ -232,6 +231,10 @@ fn labels(window: &Window) -> Vec<String> {
         .filter(|row| row.visible())
         .map(|row| row.label().expect("every row has a label").to_owned())
         .collect()
+}
+
+fn choose_popup_item(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+    search_support::click_label(cx, handle, "popup-menu", label);
 }
 
 /// The labels of the rows on screen after a fresh frame.

@@ -61,8 +61,16 @@ pub(crate) fn catalog(base: &Path) -> Result<Vec<StoredIndex>> {
     Ok(list)
 }
 
+fn index_lock(path: &Path) -> std::io::Result<File> {
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+}
+
 pub(crate) fn delete_index(path: &Path) -> Result<()> {
-    let lock = File::create(path.with_extension("lock"))?;
+    let lock = index_lock(path)?;
     lock.try_lock()
         .context("Pause indexing this folder before deleting its index")?;
     Ok(fs::remove_file(path)?)
@@ -72,7 +80,7 @@ impl Index {
     pub(super) fn open(base: &Path, root: &Path) -> Result<Self> {
         fs::create_dir_all(index_dir(base))?;
         let path = index_path(base, root);
-        let lock = File::create(path.with_extension("lock"))?;
+        let lock = index_lock(&path)?;
         lock.lock_shared()?;
         let mut db = Connection::open(path)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -504,6 +512,8 @@ mod tests {
                 .unwrap()
                 .vectors(&file, |_| Ok(vec![0.1; WIDTH]))
                 .unwrap();
+            // A restored SQLite database may precede its local lock file.
+            fs::remove_file(index_path(&store, from).with_extension("lock")).unwrap();
             let mut next = Index::open(&store, to).unwrap();
             let reused = next
                 .vectors(&file, |_| panic!("unchanged overlapping file reencoded"))

@@ -8,7 +8,6 @@ use explorer::KindFilter;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -41,8 +40,8 @@ impl ExplorerPanel {
             .unwrap_or_default();
 
         let input = div()
-            .flex_1()
             .min_w_0()
+            .flex_1()
             .key_context(FILTER)
             .on_action(cx.listener(Self::cancel_filter))
             .when(self.content.enabled, |field| {
@@ -91,67 +90,35 @@ impl ExplorerPanel {
                     .children(KINDS.map(|(_, label)| Tab::new().flex_1().label(label))),
             );
 
-        // 8 px all round and between the input, the kinds and the header:
-        // the input sits as far under the title bar's rule as from the
-        // pane's sides.
+        let mode = TabBar::new("search-mode")
+            .segmented()
+            .small()
+            .w_full()
+            .selected_index(usize::from(self.content.enabled))
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                this.set_content_mode(*index == 1, cx);
+                this.focus_filter(window, cx);
+                cx.notify();
+            }))
+            .children(["File Names", "Contents"].map(|label| Tab::new().flex_1().label(label)));
+        let indexes = Button::new("index-settings")
+            .small()
+            .compact()
+            .ghost()
+            .label("Indexes")
+            .tooltip("Manage indexes")
+            .on_click(cx.listener(|this, _, _, cx| this.manage_content(cx)));
+
         v_flex()
             .flex_shrink_0()
             .p_2()
             .gap_2()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(input)
-                    .child(self.scope_selector(cx)),
-            )
+            .child(mode)
+            .child(h_flex().gap_1().items_center().child(input).child(indexes))
             .when(self.content.enabled, |panel| {
-                panel.child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().min_w_0().flex_1().child(self.scope_control(cx)))
-                        .child(
-                            Button::new("index-settings")
-                                .small()
-                                .ghost()
-                                .icon(IconName::Settings)
-                                .accessibility_label("Index settings")
-                                .tooltip("Index settings")
-                                .on_click(cx.listener(|this, _, _, cx| this.manage_content(cx))),
-                        ),
-                )
+                panel.child(self.scope_control(cx))
             })
             .child(kinds)
-    }
-
-    fn scope_selector(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let contents = self.content.enabled;
-        let panel = cx.weak_entity();
-        Button::new("search-scope")
-            .small()
-            .ghost()
-            .compact()
-            .label(if contents { "Contents" } else { "File Names" })
-            .child(Icon::new(IconName::ChevronDown).size_3())
-            .accessibility_label("Search scope")
-            .dropdown_menu(move |mut menu, _, _| {
-                for (scope, label) in [(false, "File Names"), (true, "Contents")] {
-                    let panel = panel.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(scope == contents)
-                            .on_click(move |_, window, cx| {
-                                let _alive = panel.update(cx, |this, cx| {
-                                    this.set_content_mode(scope, cx);
-                                    this.focus_filter(window, cx);
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
     }
 
     /// Esc in the filter input.

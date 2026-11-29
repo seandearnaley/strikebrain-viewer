@@ -114,3 +114,14 @@ cargo test -p viewer --lib benchmark_background_index -- --ignored
 ```
 
 The JSON result times maintenance after the explorer has supplied its listing. The local journal includes the operations and individual file durations that produced the total.
+
+
+## Reproducing the installed search experience
+
+The running application on the test Mac was the development bundle reporting 0.1.6. The signed installation in Applications reported 0.1.7. The 0.1.11 feed check had established that the update was available. Verifying the executable path and version identified the copy the user actually opened.
+
+Two problems also reproduced on the 0.1.11 source. With the model installed, automatic indexing off and a new source, submitting an image search entered the folder-consent screen. While a query was pending, Contents rendered the filename tree, so selecting Images could leave text filenames visible. Index management was reachable through a gear in Contents or a transient Details button. Search mode and index management now have persistent, labeled controls. Only model installation needs download consent. Submitting a query uses the existing automatic or on-demand indexing policy for its source.
+
+A separate run of the signed application used a SQLite backup of the 6,171-row Pics index and its five legacy subfolder indexes. The 6,804-file pass finished. Copying the databases without their transient lock files exposed a defect in overlap reuse. Opening a sibling lock returned a missing-file error for 30 source files that still existed. A regression test reproduces this with one file and two overlapping indexes. The reader now creates the shared lock before opening a related database. Rechecking that same snapshot yielded 6,802 indexed and two unsupported legacy text encodings in 13.9 seconds after listing. That timing includes reuse of entries saved during the preceding pass.
+
+The installed, signed 0.1.11 application also ran against the original Pics index in the normal user session. An image-only query returned results during the pass. The background worker finished in 459.6 seconds after listing with 6,802 of 6,804 files indexed. Its two file errors were a legacy .diz and .nfo. The running window showed 3,253 indexed images after completion. This run did not establish a cause for the previously reported exit.

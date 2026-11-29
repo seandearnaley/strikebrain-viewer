@@ -34,7 +34,7 @@ impl Related {
             };
             let Some(db_path) = known else { continue };
             if self.open.as_ref().is_none_or(|(p, _, _)| p != db_path) {
-                let lock = File::open(db_path.with_extension("lock"))?;
+                let lock = super::index_lock(db_path)?;
                 lock.lock_shared()?;
                 if !db_path.try_exists()? {
                     *known = None;

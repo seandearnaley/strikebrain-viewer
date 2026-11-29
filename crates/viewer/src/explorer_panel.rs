@@ -606,6 +606,13 @@ impl Render for ExplorerPanel {
         if state.is_empty() {
             return panel.child(self.render_without_tree(Some(Self::render_empty())));
         }
+        if self.content.enabled {
+            return panel
+                .child(self.render_filter_bar(cx))
+                .child(self.search_controls(cx))
+                .children(self.library_activity(cx))
+                .children(self.search_hits(cx));
+        }
         // The header labels rows, so it shows only with a tree.
         let (header, body) = match state.explorer() {
             Some(explorer) => (
@@ -619,18 +626,8 @@ impl Render for ExplorerPanel {
             None => (None, self.render_without_tree(None)),
         };
 
-        if let Some(hits) = self.search_hits(cx) {
-            return panel
-                .child(self.render_filter_bar(cx))
-                .child(self.search_controls(cx))
-                .children(self.library_activity(cx))
-                .child(hits);
-        }
         panel
             .child(self.render_filter_bar(cx))
-            .when(self.content.enabled, |el| {
-                el.child(self.search_controls(cx))
-            })
             .children(self.background_search(cx))
             .children(self.library_activity(cx))
             .children(header)
