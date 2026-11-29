@@ -81,6 +81,8 @@ cargo test -p viewer --test ui fresh_download_finds_semantic_matches_and_preview
 cargo test -p viewer --test ui automatic_indexing_follows_folder_lifecycle_after_consent -- --ignored
 ```
 
+For repeated background lifecycle runs, set `STRIKEBRAIN_TEST_MODEL_REVISION` to the installed viewer revision directory containing `model.safetensors`, `tokenizer.json` and `config.json`. The test copies those files into an isolated pending installation. Consent still triggers the normal size and digest checks. With the variable unset, the test fetches the files. The separate first-download smoke test always uses the network.
+
 ## What is indexed
 
 The viewer uses the Rust Lattice encoder with Google's published weights. It selects the Metal backend on Apple silicon and CPU on the other release targets. Glypr 0.4.0 also supported the intended retrieval flow, but its mandatory Hub client introduced a CA bundle whose license the repository's dependency policy rejects. Lattice reads the three verified local files directly. The app owns network access and uses its existing HTTPS client for the download. The pinned manifest totals 1,521,090,253 bytes. [Google model revision](https://huggingface.co/google/embeddinggemma-2/tree/f9972ac22e696a105c482202646979e33e4b5a1e) · [Lattice encoder](https://docs.rs/lattice-model-embeddinggemma2/0.18.0/lattice_model_embeddinggemma2/) · [Manifest](../../crates/viewer/src/search/pack.rs)

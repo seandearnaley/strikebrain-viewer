@@ -242,7 +242,7 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-#[ignore = "downloads the real model and exercises automatic indexing through the window"]
+#[ignore = "uses the real model and exercises automatic indexing through the window"]
 fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let folder = mixed_source();
@@ -259,6 +259,22 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
     type_query(cx, window, "waves crashing onto the shore");
     press(cx, window, "enter");
     assert!(storage.path().read_dir().unwrap().next().is_none());
+    // A completed download waiting for verification also exercises first-use consent.
+    // Copy into the isolated store so the app never writes to the supplied fixture.
+    if let Some(fixture) = std::env::var_os("STRIKEBRAIN_TEST_MODEL_REVISION") {
+        let fixture = PathBuf::from(fixture);
+        let mut name = fixture
+            .file_name()
+            .expect("model revision directory")
+            .to_owned();
+        name.push(".partial");
+        let staged = storage.path().join(name);
+        std::fs::create_dir(&staged).unwrap();
+        for file in std::fs::read_dir(fixture).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), staged.join(file.file_name())).unwrap();
+        }
+    }
     click(cx, window, "search-start");
     indexed(cx, window, "4 indexed");
     assert!(
