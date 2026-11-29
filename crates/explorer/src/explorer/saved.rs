@@ -351,6 +351,9 @@ fn find_all<S: AsRef<str>>(
         .map(|path| path.as_ref().trim_end_matches('/'))
         .filter(|path| !path.is_empty())
         .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
     let mut on_the_way: HashSet<&str> = HashSet::new();
     for path in &wanted {
         for (slash, _) in path.match_indices('/') {

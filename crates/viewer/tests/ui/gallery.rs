@@ -999,13 +999,18 @@ fn sidebar_arrows_preview_images_and_folder_images_browse_with_vertical_keys(
     for name in ["a.png", "b.png", "c.png"] {
         write(dir.path(), name, png(16, 16));
     }
+    write(dir.path(), "b.txt", "text between images");
     let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
     let a = node(cx, &view, "a.png");
     let c = node(cx, &view, "c.png");
     click(cx, handle, row(a));
-    for (key, name) in [("down", "b.png"), ("down", "c.png"), ("up", "b.png")] {
+    for (key, name, preview) in [
+        ("down", "b.png", Shown::Image("b.png".into())),
+        ("down", "b.txt", Shown::Code("b.txt".into())),
+        ("up", "b.png", Shown::Image("b.png".into())),
+    ] {
         press(cx, handle, key);
-        assert_eq!(shown(cx, handle), Some(Shown::Image(name.into())));
+        assert_eq!(shown(cx, handle), Some(preview));
         assert_eq!(crate::focus(cx, &view), Some(node(cx, &view, name)));
     }
     let root = crate::node_at(cx, &view, dir.path());
@@ -1015,9 +1020,39 @@ fn sidebar_arrows_preview_images_and_folder_images_browse_with_vertical_keys(
     assert_eq!(shown(cx, handle), Some(Shown::Image("b.png".into())));
     press(cx, handle, "down");
     assert_eq!(shown(cx, handle), Some(Shown::Image("c.png".into())));
+    press(cx, handle, "left");
+    assert_eq!(shown(cx, handle), Some(Shown::Code("b.txt".into())));
+    press(cx, handle, "right");
+    assert_eq!(shown(cx, handle), Some(Shown::Image("c.png".into())));
     press(cx, handle, "escape");
     assert_eq!(current(cx, &view), Some(root));
     press(cx, handle, "enter");
     assert_eq!(current(cx, &view), Some(c));
     assert_eq!(read(cx, &view, AppState::selected_count), 0);
+}
+
+#[gpui_kit::test]
+fn reopening_the_same_gallery_image_fits_it_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.png", png(64, 48));
+    write(dir.path(), "b.png", png(64, 48));
+    let (handle, _) = gallery_of(cx, dir.path());
+    press(cx, handle, "enter");
+    let bounds = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("zoom-picture").bounds()
+        })
+        .unwrap()
+    };
+    let fitted = bounds(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll("stage-image", ScrollDelta::Lines(point(0., 4.)), cx);
+    })
+    .unwrap();
+    assert!(bounds(cx).size.width > fitted.size.width);
+    press(cx, handle, "escape");
+    assert_eq!(view_of(cx, handle), View::Gallery);
+    press(cx, handle, "enter");
+    assert_eq!(bounds(cx), fitted);
 }

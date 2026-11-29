@@ -107,9 +107,10 @@ pub(crate) fn run(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut inventory = tree
-        .as_ref()
-        .map_or_else(Inventory::default, Inventory::discover);
+    let mut inventory = match &tree {
+        Some(tree) => Inventory::for_source(tree, explorer::NodeId::ROOT, &request.store)?,
+        None => Inventory::default(),
+    };
     let mut publish_now = true;
     let mut last = Instant::now();
     loop {
@@ -127,7 +128,7 @@ pub(crate) fn run(
             let path = tree.abs_path(id);
             let outcome = db.vectors(&path, |file| encoder.file(file, picture, cancel));
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            if let Some(entry) = inventory.record_file(picture, outcome, || tree.path(id)) {
+            if let Some(entry) = inventory.record_file(picture, outcome, || tree.path(id))? {
                 ranking.add(entries.len(), &entry);
                 entries.push(entry);
             }

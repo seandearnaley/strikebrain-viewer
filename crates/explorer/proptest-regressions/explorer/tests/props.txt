@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 9904bdf015e18f971bd71f57546b33c64bb0aa2477173a651415d36c33e9bd75 # shrinks to set = {}, steps = [ExpandAll]
+cc 447c9c05055d3e577f6db502bcbd60d738b0a06848c9e352c3829c96f2e9f742 # shrinks to set = {"A.TXT": 0, "Src/a.txt": 0, "a.txt": 0, "src/": 0}, steps = [Sort(Type, Ascending), AskGallery(0), Check(4)]

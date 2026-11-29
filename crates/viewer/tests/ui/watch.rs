@@ -426,3 +426,29 @@ fn changes_during_a_scan_rescan_exactly_once_after_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(read(cx, &view, AppState::scans), scans + 5);
 }
+
+// inotify and FSEvents report a rename of the watched root itself.
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn a_replaced_folder_still_reports_new_files(cx: &mut TestAppContext) {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("library");
+    std::fs::create_dir(&root).unwrap();
+    write(&root, "old.txt", "old");
+    let (_, view) = open_watching(cx, &root);
+    settled(cx, &view).await;
+    std::fs::rename(&root, parent.path().join("previous")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    write(&root, "replacement.txt", "new");
+    until(cx, "the replacement folder shows", |cx| {
+        has(cx, &view, "replacement.txt")
+    })
+    .await;
+    write(&root, "later.txt", "later");
+    until(
+        cx,
+        "the replacement folder reports subsequent changes",
+        |cx| has(cx, &view, "later.txt"),
+    )
+    .await;
+}

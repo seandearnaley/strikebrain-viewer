@@ -32,8 +32,7 @@ pub(crate) fn build(
     ensure!(pack::installed(store), "Search model has been removed");
     let mut db = index::Index::open(store, root)?;
     let mut encoder = None;
-    let storage = explorer::canonical(store)?;
-    let mut inventory = Inventory::within(tree, top, Some(&storage));
+    let mut inventory = Inventory::for_source(tree, top, store)?;
     let mut changes = Vec::new();
     let mut last = Instant::now();
     let query = Query::default();
@@ -70,12 +69,8 @@ pub(crate) fn build(
                 .and_then(Result::err)
                 .expect("model load failed"));
         }
-        let outcome = match outcome {
-            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
-            file => file,
-        };
         if let Some(Some(entry)) =
-            inventory.record_file(picture, outcome, || tree.path_from(top, id))
+            inventory.record_file(picture, outcome, || tree.path_from(top, id))?
             && listening.load(Ordering::Relaxed)
         {
             changes.push(entry);

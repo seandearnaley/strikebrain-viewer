@@ -65,6 +65,8 @@ enum Watched {
 enum Change {
     /// Something happened at these paths.
     Paths(Vec<PathBuf>),
+    /// The watched root moved or was removed. The old subscription is obsolete.
+    RootChanged,
     /// The watcher lost track or failed: only a full rescan is safe.
     Rescan,
 }
@@ -74,6 +76,7 @@ enum Change {
 struct Batch {
     paths: Vec<PathBuf>,
     rescan: bool,
+    root_changed: bool,
 }
 
 impl Batch {
@@ -81,6 +84,7 @@ impl Batch {
         match change {
             Change::Paths(paths) => self.paths.extend(paths),
             Change::Rescan => self.rescan = true,
+            Change::RootChanged => self.root_changed = true,
         }
     }
 }
@@ -215,6 +219,12 @@ async fn follow_changes(
             while let Ok(change) = changes.try_recv() {
                 batch.add(change);
             }
+            if batch.root_changed {
+                return this.update(cx, |this, cx| {
+                    this.follow(key, cx);
+                    this.folder_changed(key, cx);
+                });
+            }
             if batch.rescan {
                 break true;
             }
@@ -251,23 +261,10 @@ fn watch(
 ) -> notify::Result<RecommendedWatcher> {
     let root = explorer::canonical(root).map_err(notify::Error::io)?;
     let quiet: Vec<PathBuf> = quiet.iter().map(|path| canonical_file(path)).collect();
+    let watched_root = root.clone();
     let handler = move |event: notify::Result<Event>| {
-        let change = match event {
-            Ok(event) if event.need_rescan() && event.paths.is_empty() => Change::Rescan,
-            #[cfg(windows)]
-            Ok(event) if folder_times_only(&event) => return,
-            Ok(event) => {
-                let paths: Vec<PathBuf> = event
-                    .paths
-                    .into_iter()
-                    .filter(|path| !quiet.iter().any(|ignored| path.starts_with(ignored)))
-                    .collect();
-                if paths.is_empty() {
-                    return;
-                }
-                Change::Paths(paths)
-            }
-            Err(_) => Change::Rescan,
+        let Some(change) = reported_change(&watched_root, &quiet, event) else {
+            return;
         };
         // Once the folder is closed nothing listens, and the change goes
         // nowhere.
@@ -275,10 +272,43 @@ fn watch(
     };
     // Creations, removals and modifications; reads never matter, and on
     // some platforms the scan's own reads would report them.
-    let config = Config::default().with_event_kinds(EventKindMask::CORE);
+    let config = Config::default()
+        .with_follow_symlinks(false)
+        .with_event_kinds(EventKindMask::CORE);
     let mut watcher = RecommendedWatcher::new(handler, config)?;
     watcher.watch(&root, RecursiveMode::Recursive)?;
     Ok(watcher)
+}
+
+/// Translates a backend event into work for the folder's refresh task.
+fn reported_change(root: &Path, quiet: &[PathBuf], event: notify::Result<Event>) -> Option<Change> {
+    use notify::event::{EventKind, ModifyKind};
+
+    Some(match event {
+        Ok(event)
+            if matches!(
+                event.kind,
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+            ) && event.paths.iter().any(|p| p == root) =>
+        {
+            Change::RootChanged
+        }
+        Ok(event) if event.need_rescan() => Change::Rescan,
+        #[cfg(windows)]
+        Ok(event) if folder_times_only(&event) => return None,
+        Ok(event) => {
+            let paths: Vec<PathBuf> = event
+                .paths
+                .into_iter()
+                .filter(|path| !quiet.iter().any(|ignored| path.starts_with(ignored)))
+                .collect();
+            if paths.is_empty() {
+                return None;
+            }
+            Change::Paths(paths)
+        }
+        Err(_) => Change::Rescan,
+    })
 }
 
 /// Whether `event` says only that folders' own times or attributes
@@ -477,6 +507,34 @@ mod tests {
         // So does one the watcher asks to be rescanned.
         let rescan = event(modified, "src").set_flag(notify::event::Flag::Rescan);
         assert!(!super::folder_times_only(&rescan));
+    }
+
+    #[test]
+    fn an_overflow_with_a_quiet_path_still_requires_a_full_rescan() {
+        let path = PathBuf::from("state.json");
+        let event = notify::Event::new(notify::EventKind::Other)
+            .add_path(path.clone())
+            .set_flag(notify::event::Flag::Rescan);
+        assert!(matches!(
+            super::reported_change(std::path::Path::new("library"), &[path], Ok(event)),
+            Some(Change::Rescan)
+        ));
+    }
+
+    #[test]
+    fn removing_the_watched_root_requires_a_new_subscription() {
+        use notify::event::{EventKind, RemoveKind};
+        let root = std::path::Path::new("library");
+        let removed =
+            |path| Ok(notify::Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(path));
+        assert!(matches!(
+            super::reported_change(root, &[], removed(root.join("child"))),
+            Some(Change::Paths(_))
+        ));
+        assert!(matches!(
+            super::reported_change(root, &[], removed(root.to_owned())),
+            Some(Change::RootChanged)
+        ));
     }
 
     #[test]

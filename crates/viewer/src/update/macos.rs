@@ -338,13 +338,18 @@ pub(crate) fn stage(
 /// Checks `staged`, the copy [`stage`] made, once more as it is about to
 /// move into place: it may have sat beside the app for days. Its signature
 /// must still be whole and satisfy `signer`'s requirement ([`satisfies`]).
-/// A copy that fails is removed with its staging folder. Runs `codesign`.
-pub(crate) fn check_staged(staged: &Path, signer: &Signer) -> Result<(), Error> {
-    let checked = satisfies(staged, signer);
-    if checked.is_err() {
+/// A broken signature removes the staging folder. A valid bundle for a
+/// different release may belong to another offer. Runs `codesign` and `plutil`.
+pub(crate) fn check_staged(
+    staged: &Path,
+    signer: &Signer,
+    version: &semver::Version,
+) -> Result<(), Error> {
+    if let Err(error) = satisfies(staged, signer) {
         remove_staging(staged);
+        return Err(error);
     }
-    checked
+    check_version(staged, version)
 }
 
 /// Copies `app` to `staged`, in the folder `staging`, which is made afresh:
@@ -817,13 +822,31 @@ Chosen signature=1
     fn a_staged_app_that_fails_its_second_check_is_removed() {
         let tmp = tempfile::tempdir().unwrap();
         let (installed, staged) = installed_and_staged(tmp.path());
-        let result = check_staged(&staged, &ours());
+        let result = check_staged(&staged, &ours(), &semver::Version::new(9, 9, 9));
         assert!(
             matches!(result, Err(Error::Failed(CODESIGN, _))),
             "{result:?}"
         );
         assert_eq!(listing(tmp.path()), ["Strikebrain Viewer.app"]);
         assert_eq!(executable(&installed), "old");
+    }
+
+    #[test]
+    #[ignore = "set STRIKEBRAIN_SIGNED_APP to a released macOS bundle"]
+    fn a_validly_signed_staged_app_must_match_the_offered_version() {
+        let source = PathBuf::from(std::env::var_os("STRIKEBRAIN_SIGNED_APP").unwrap());
+        let signer = signed_by(&source).expect("a Developer ID signed bundle");
+        let version: semver::Version = version_of(&source).unwrap().unwrap().parse().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join(STAGING);
+        let staged = staging.join("Strikebrain Viewer.app");
+        copy(&source, &staging, &staged).unwrap();
+        check_staged(&staged, &signer, &version).unwrap();
+        let mut other = version.clone();
+        other.patch += 1;
+        let result = check_staged(&staged, &signer, &other);
+        assert!(matches!(result, Err(Error::Version { release, .. }) if release == other));
+        assert!(staged.is_dir());
     }
 
     #[test]

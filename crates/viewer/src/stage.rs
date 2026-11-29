@@ -415,10 +415,10 @@ impl Stage {
                 .zip(state.current())
                 .is_some_and(|(e, id)| explorer::is_image_extension(e.tree().extension(id)))
         {
-            match scroll {
-                Scroll::Up => self.state.update(cx, AppState::show_previous),
-                Scroll::Down => self.state.update(cx, AppState::show_next),
-                _ => {}
+            if matches!(scroll, Scroll::Up | Scroll::Down) {
+                self.state.update(cx, |state, cx| {
+                    state.step_folder_image(matches!(scroll, Scroll::Down), cx);
+                });
             }
             return;
         }

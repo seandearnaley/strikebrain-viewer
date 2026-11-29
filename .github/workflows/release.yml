@@ -150,13 +150,15 @@ jobs:
       # checked, and the binary inside run. A signed build must carry both
       # tickets and pass Gatekeeper.
       - name: Check the disk image
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           dmg=$(ls target/release/bundle/*.dmg)
           volume=$(hdiutil attach -nobrowse -readonly "$dmg" | tail -1 | cut -f3)
           app="$volume/Strikebrain Viewer.app"
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv --verbose=2 "$app" 2>&1 | grep -E "Authority|Signature|flags|Timestamp"
-          "$app/Contents/MacOS/strikebrain-viewer" --version
+          "$app/Contents/MacOS/strikebrain-viewer" --version | grep -Fx "strikebrain-viewer $VERSION"
           if [ "$SIGN" = true ]; then
             codesign -dvv "$app" 2>&1 | grep -Fx "Authority=$CODESIGN_IDENTITY"
             # The app carries its own ticket, for a first launch offline.
@@ -196,10 +198,13 @@ jobs:
       - run: just linux-packages
       # The package as a person gets it: installed, and the binary run.
       - name: Check the packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           sudo apt-get install -y ./target/release/bundle/*.deb
-          strikebrain-viewer --version
-          tar -tzf target/release/bundle/*.tar.gz
+          strikebrain-viewer --version | grep -Fx "strikebrain-viewer $VERSION"
+          tar -xzf target/release/bundle/*.tar.gz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/strikebrain-viewer-$VERSION-linux-$(uname -m)/bin/strikebrain-viewer" --version | grep -Fx "strikebrain-viewer $VERSION"
       - uses: actions/upload-artifact@v7
         with:
           name: linux
@@ -262,6 +267,7 @@ jobs:
       - name: Check the packages
         shell: pwsh
         env:
+          VERSION: ${{ needs.prepare.outputs.version }}
           STRIKEBRAIN_VIEWER_STATE: ${{ runner.temp }}\state.json
         run: |
           $ErrorActionPreference = 'Stop'
@@ -294,23 +300,24 @@ jobs:
           # A windowed program's output reaches a pipe, not the console.
           $version = & $exe --version | Out-String
           $version
-          if ($version -notmatch '^strikebrain-viewer \d') { throw 'the installed binary did not name its version' }
+          if ($version.Trim() -cne "strikebrain-viewer $env:VERSION") { throw "unexpected installed version: $version" }
           $exe.VersionInfo | Format-List ProductName, ProductVersion, FileDescription
           $viewer = Start-Process $exe -PassThru
           try {
             $limit = [DateTime]::UtcNow.AddSeconds(30)
-            while (!$viewer.HasExited -and !$viewer.MainWindowHandle -and [DateTime]::UtcNow -lt $limit) {
+            while (!$viewer.HasExited -and ($viewer.MainWindowHandle -eq [IntPtr]::Zero) -and [DateTime]::UtcNow -lt $limit) {
               Start-Sleep -Milliseconds 200
               $viewer.Refresh()
             }
-            if ($viewer.HasExited -or !$viewer.MainWindowHandle) { throw 'the installed app did not open its window' }
+            if ($viewer.HasExited -or ($viewer.MainWindowHandle -eq [IntPtr]::Zero)) { throw 'the installed app did not open its window' }
             "window: $($viewer.MainWindowTitle)"
           } finally {
             if (!$viewer.HasExited) { $viewer.Kill(); $viewer.WaitForExit() }
           }
           Expand-Archive (Get-Item "$out\*.zip") "$env:RUNNER_TEMP\unzipped"
           $portable = Get-Item "$env:RUNNER_TEMP\unzipped\*\strikebrain-viewer.exe"
-          & $portable --version | Out-String
+          $version = & $portable --version | Out-String
+          if ($version.Trim() -cne "strikebrain-viewer $env:VERSION") { throw "unexpected portable version: $version" }
           $uninstaller = Get-Item "$app\unins000.exe"
           $files = $setup, $exe, $uninstaller, $portable
           $files | ForEach-Object { Get-AuthenticodeSignature $_ } |
