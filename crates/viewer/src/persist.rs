@@ -114,6 +114,8 @@ pub struct Plan {
     /// The saved view, when a folder opened was saved: with only the
     /// folders that open.
     pub view: Option<SavedView>,
+    /// The preferred folder layout, including for newly opened folders.
+    pub folder_layout: crate::FolderLayout,
     /// The explorer's saved width.
     pub explorer_width: Option<f32>,
     /// Whether the explorer was hidden.
@@ -161,6 +163,7 @@ pub fn plan_launch(paths: Vec<PathBuf>, saved: Option<Saved>) -> Plan {
         } else {
             Launch::Folders(open)
         },
+        folder_layout: view.folder_layout,
         view: (!view.folders.is_empty()).then_some(view),
         explorer_width: saved.explorer_width,
         explorer_hidden: saved.explorer_hidden,

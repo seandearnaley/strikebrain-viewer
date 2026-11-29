@@ -112,14 +112,28 @@ impl Explorer {
     /// The adjacent visible file in the same folder, in display order.
     #[must_use]
     pub fn sibling_file(&self, id: NodeId, forward: bool) -> Option<NodeId> {
+        self.sibling_file_of_kind(id, forward, KindFilter::All)
+    }
+
+    /// The adjacent visible sibling file matching `kind` in display order.
+    #[must_use]
+    pub fn sibling_file_of_kind(
+        &self,
+        id: NodeId,
+        forward: bool,
+        kind: KindFilter,
+    ) -> Option<NodeId> {
         let siblings = self.children(self.tree.parent(id)?);
         let ix = siblings
             .binary_search_by_key(&self.order.position(id), |&child| {
                 self.order.position(child)
             })
             .ok()?;
-        let visible_file =
-            |child: &NodeId| self.tree.is_file(*child) && self.visibility.is_visible(*child);
+        let visible_file = |&child: &NodeId| {
+            self.tree.is_file(child)
+                && self.visibility.is_visible(child)
+                && kind.passes(self.tree.extension(child))
+        };
         if forward {
             siblings[ix + 1..].iter().copied().find(visible_file)
         } else {

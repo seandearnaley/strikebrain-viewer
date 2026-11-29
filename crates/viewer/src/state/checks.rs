@@ -1,7 +1,7 @@
 //! Checks and the stage: toggling, Select all and Clear, the file on the
 //! stage and moving through the gallery, and the presentation.
 
-use explorer::NodeId;
+use explorer::{KindFilter, NodeId};
 use gpui_kit::Context;
 
 use super::history::Record;
@@ -180,7 +180,19 @@ impl AppState {
         if self.view == super::StageView::Folder {
             return;
         }
-        let to = self.neighbour(forward);
+        self.move_to_neighbour(self.neighbour(forward), cx);
+    }
+
+    pub(crate) fn step_folder_image(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let to = self
+            .explorer
+            .as_ref()
+            .zip(self.current)
+            .and_then(|(e, id)| e.sibling_file_of_kind(id, forward, KindFilter::Images));
+        self.move_to_neighbour(to, cx);
+    }
+
+    fn move_to_neighbour(&mut self, to: Option<NodeId>, cx: &mut Context<Self>) {
         if let Some(to) = to {
             self.fragment = None;
             self.pending_link = None;

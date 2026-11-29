@@ -345,6 +345,13 @@ fn another_folder_opens_fresh_in_the_saved_window(cx: &mut TestAppContext) {
         window.within(row(a)).click("check", cx);
     })
     .unwrap();
+    let root = node_at(cx, &view, saved_folder.path());
+    crate::double_click(cx, handle, row(root));
+    dispatch(cx, handle, viewer::keys::FolderListView);
+    assert_eq!(
+        read(cx, &view, AppState::folder_layout),
+        viewer::FolderLayout::List
+    );
     drag_divider(cx, handle, 380.);
     cx.quit();
 
@@ -352,6 +359,10 @@ fn another_folder_opens_fresh_in_the_saved_window(cx: &mut TestAppContext) {
     let (handle, view) = launch(&mut cx, &[other.path()], &StateStore::at(store.path()));
     assert_eq!(rows_now(&mut cx, handle), under(other.path(), &["c.txt"]));
     assert_eq!(read(&mut cx, &view, AppState::selected_count), 0);
+    assert_eq!(
+        read(&mut cx, &view, AppState::folder_layout),
+        viewer::FolderLayout::List
+    );
     // The explorer keeps its width: that belongs to the window.
     let width = cx.update(|cx| view.read(cx).explorer_width(cx));
     assert_eq!(width, 380.);

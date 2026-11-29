@@ -46,6 +46,7 @@ impl Stage {
             self.load = None;
             self.preload = None;
             if !was.gallery {
+                self.zoom = super::zoom::Zoom::default();
                 self.focus_from_view(window, cx);
             }
         } else if asked.staged != was.staged || was.gallery {
