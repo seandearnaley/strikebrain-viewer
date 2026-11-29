@@ -323,6 +323,29 @@ fn content_scope_keeps_filename_search_independent(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_standalone_file_does_not_offer_an_empty_content_search_scope(cx: &mut TestAppContext) {
+    let dir = crate::folder(&[("single.md", "just this file")]);
+    let store = tempfile::tempdir().unwrap();
+    let (window, _) = crate::open_app_with_session(
+        cx,
+        viewer::Launch::Folders(vec![dir.path().join("single.md")]),
+        viewer::Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+    crate::search_scope(cx, window, "Contents");
+    type_query(cx, window, "ocean");
+    press(cx, window, "enter");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("content-folder").is_none());
+        assert!(w.try_find("search-consent").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn adding_folders_and_files_never_starts_a_model_download_and_the_setting_is_saved(
     cx: &mut TestAppContext,
 ) {

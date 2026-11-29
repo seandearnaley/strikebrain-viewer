@@ -186,9 +186,9 @@ impl ExplorerPanel {
         let folder = if tree.kind(id).is_folder() {
             id
         } else {
-            tree.folder_of(id)?;
             tree.parent(id)?
         };
+        tree.folder_of(folder)?;
         tree.kind(folder).is_folder().then(|| tree.abs_path(folder))
     }
 

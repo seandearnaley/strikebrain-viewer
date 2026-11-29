@@ -147,7 +147,8 @@ fn mixed_source() -> tempfile::TempDir {
 fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let folder = mixed_source();
-    let storage = tempfile::tempdir().unwrap();
+    // A user can add an ancestor of the app’s own search storage.
+    let storage = tempfile::tempdir_in(folder.path()).unwrap();
     let (window, view) = open_app_with_session(
         cx,
         Launch::Folders(vec![folder.path().to_owned()]),

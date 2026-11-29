@@ -30,17 +30,15 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
-    pub(super) fn discover(tree: &Tree) -> Self {
-        Self::within(tree, NodeId::ROOT, None)
+    pub(super) fn for_source(tree: &Tree, top: NodeId, store: &Path) -> anyhow::Result<Self> {
+        Ok(Self::within(tree, top, &explorer::canonical(store)?))
     }
 
-    pub(super) fn within(tree: &Tree, top: NodeId, excluded: Option<&Path>) -> Self {
-        if excluded.is_some_and(|dir| tree.abs_path(top).starts_with(dir)) {
+    fn within(tree: &Tree, top: NodeId, excluded: &Path) -> Self {
+        if tree.abs_path(top).starts_with(excluded) {
             return Self::default();
         }
-        let skip = excluded
-            .and_then(|dir| tree.find_abs(dir))
-            .map(|id| tree.subtree(id));
+        let skip = tree.find_abs(excluded).map(|id| tree.subtree(id));
         let mut inventory = Self::default();
         let range = tree.subtree(top);
         for id in tree.ids().skip(range.start).take(range.len()).filter(|id| {
@@ -93,19 +91,20 @@ impl Inventory {
         image: bool,
         outcome: anyhow::Result<T>,
         path: impl FnOnce() -> String,
-    ) -> Option<T> {
+    ) -> anyhow::Result<Option<T>> {
         let group = self.group(image);
         match outcome {
             Ok(entry) => {
                 group.indexed += 1;
-                Some(entry)
+                Ok(Some(entry))
             }
+            Err(error) if error.is::<rusqlite::Error>() => Err(error),
             Err(error) => {
                 group.failed += 1;
                 if group.details.len() < ISSUE_LIMIT {
                     group.details.push(format!("{} · {error}", path()));
                 }
-                None
+                Ok(None)
             }
         }
     }
@@ -157,25 +156,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_database_failure_interrupts_the_pass_instead_of_skipping_the_source_file() {
+        let mut inventory = Inventory::default();
+        let error = rusqlite::Connection::open_in_memory()
+            .unwrap()
+            .execute("DELETE FROM missing", [])
+            .unwrap_err();
+        let result = inventory.record_file::<()>(false, Err(error.into()), || "valid.md".into());
+        assert!(result.unwrap_err().is::<rusqlite::Error>());
+        assert_eq!(inventory.results(&Query::default()).failed, 0);
+    }
+
+    #[test]
     fn changing_kind_keeps_the_remaining_work_and_bounds_skip_details() {
         let images: Vec<_> = (0..12).map(|i| format!("image{i}.png")).collect();
         let mut paths: Vec<&str> = images.iter().map(String::as_str).collect();
         paths.extend(["notes.md", "outline.svg"]);
         let tree = Tree::from_paths(&paths).unwrap();
-        let mut inventory = Inventory::discover(&tree);
+        let mut inventory = Inventory::within(&tree, NodeId::ROOT, Path::new("search-store"));
         let (id, image) = inventory.next(KindFilter::Text).unwrap();
         assert_eq!(tree.name(id), "notes.md");
         assert!(!image);
-        inventory.record_file::<()>(image, Err(anyhow::anyhow!("unreadable text")), || {
-            tree.path(id)
-        });
+        inventory
+            .record_file::<()>(image, Err(anyhow::anyhow!("unreadable text")), || {
+                tree.path(id)
+            })
+            .unwrap();
         assert!(inventory.next(KindFilter::Text).is_none());
         assert!(!inventory.finished());
         while let Some((id, image)) = inventory.next(KindFilter::All) {
             assert!(image);
-            inventory.record_file::<()>(image, Err(anyhow::anyhow!("unreadable image")), || {
-                tree.path(id)
-            });
+            inventory
+                .record_file::<()>(image, Err(anyhow::anyhow!("unreadable image")), || {
+                    tree.path(id)
+                })
+                .unwrap();
         }
         let all = inventory.results(&Query::default());
         assert!(all.complete && inventory.finished());

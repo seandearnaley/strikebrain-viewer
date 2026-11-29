@@ -294,14 +294,38 @@ fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
 }
 
 fn stamp(meta: &Metadata) -> Result<i64> {
-    Ok(i64::try_from(
-        meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos(),
-    )?)
+    let nanos = match meta.modified()?.duration_since(UNIX_EPOCH) {
+        Ok(since) => i128::try_from(since.as_nanos())?,
+        Err(before) => -i128::try_from(before.duration().as_nanos())?,
+    };
+    Ok(i64::try_from(nanos)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pre_epoch_file_times_keep_their_order_and_reuse_cached_vectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("archive");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("letter.md");
+        let file = File::create(&path).unwrap();
+        file.set_modified(UNIX_EPOCH - std::time::Duration::from_secs(10))
+            .unwrap();
+        let mut index = Index::open(tmp.path(), &root).unwrap();
+        let saved = index.vectors(&path, |_| Ok(vec![1.; WIDTH])).unwrap();
+        assert_eq!(saved.hit.modified, -10_000_000_000);
+        assert_eq!(
+            index
+                .vectors(&path, |_| panic!("unchanged file was encoded"))
+                .unwrap()
+                .hit
+                .modified,
+            saved.hit.modified
+        );
+    }
+
     #[test]
     fn overlapping_folders_reuse_only_current_vectors_in_both_directions() {
         let tmp = tempfile::tempdir().unwrap();
