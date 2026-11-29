@@ -2,6 +2,7 @@
 //! filename filter continue to work while inference runs on a worker.
 mod controls;
 mod library;
+mod previews;
 mod render;
 mod storage;
 
@@ -31,8 +32,6 @@ enum Phase {
     Error(String),
     Unavailable(String),
     Ready,
-    Storage(storage::Storage),
-    Confirm(storage::Remove, String),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -116,13 +115,19 @@ pub(super) struct Content {
     pub(super) enabled: bool,
     pub(super) input: Entity<InputState>,
     phase: Phase,
+    settings: Option<storage::Settings>,
+    settings_generation: u64,
     library: library::Library,
     folder: Option<PathBuf>,
     query: String,
     scope: Option<PathBuf>,
     pub(super) kind: KindFilter,
     order: Order,
-    visible: Vec<PathBuf>,
+    limit: usize,
+    gallery: bool,
+    columns: usize,
+    previews: previews::Previews,
+    visible: Vec<search::Hit>,
     notice: Notice,
     job: Option<Job>,
     generation: u64,
@@ -135,6 +140,24 @@ pub(super) struct Content {
 }
 
 impl Content {
+    fn ordered(&self, r: &Results) -> Vec<search::Hit> {
+        self.order.sorted(&r.hits[..r.hits.len().min(self.limit)])
+    }
+
+    fn refresh_order(&mut self) {
+        if let Phase::Matches(r) = &self.phase {
+            self.visible = self.ordered(r);
+            if let Some(i) = self
+                .visible
+                .iter()
+                .position(|p| self.selected.as_ref() == Some(&p.path))
+            {
+                self.result_scroll
+                    .scroll_to_item(i / self.columns, gpui_kit::ScrollStrategy::Nearest);
+            }
+        }
+    }
+
     pub(super) fn new(
         session: &crate::Session,
         window: &mut Window,
@@ -157,11 +180,17 @@ impl Content {
             enabled: false,
             input: cx.new(|cx| InputState::new(window, cx).placeholder("Search contents")),
             phase: Phase::Idle,
+            settings: None,
+            settings_generation: 0,
             folder: None,
             query: String::new(),
             scope: None,
             kind: KindFilter::All,
             order: Order::Relevance,
+            limit: 20,
+            gallery: true,
+            columns: 1,
+            previews: previews::Previews::new(cx),
             visible: Vec::new(),
             notice: Notice::Collapsed,
             job: None,
@@ -192,18 +221,47 @@ impl ExplorerPanel {
         tree.kind(folder).is_folder().then(|| tree.abs_path(folder))
     }
 
+    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.read(cx).is_empty() {
+            self.manage_content(cx);
+            return;
+        }
+        self.set_content_mode(true, cx);
+        self.focus_filter(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn set_content_mode(&mut self, enabled: bool, cx: &App) {
         self.content.enabled = enabled;
-        if enabled && self.content.scope.is_none() {
-            self.content.scope = self.browsing_folder(cx);
+        self.content.settings = None;
+        if enabled {
+            if self.content.scope.is_none() {
+                self.content.scope = self.search_folder(cx);
+            }
+        } else {
+            self.content.scope = None;
         }
+    }
+
+    fn index_owner(&self, scope: &Path, cx: &App) -> Option<PathBuf> {
+        let state = self.state.read(cx);
+        let tree = state.explorer().map(explorer::Explorer::tree);
+        tree.into_iter()
+            .flat_map(|tree| {
+                tree.folders()
+                    .filter(|id| tree.kind(*id).is_folder())
+                    .map(|id| tree.abs_path(id))
+            })
+            .chain(self.content.library.roots().cloned())
+            .filter(|root| scope.starts_with(root))
+            .max_by_key(|root| root.components().count())
     }
 
     fn search_folder(&self, cx: &App) -> Option<PathBuf> {
         self.content
             .scope
             .clone()
-            .or_else(|| self.browsing_folder(cx))
+            .or_else(|| self.index_owner(&self.browsing_folder(cx)?, cx))
     }
 
     fn live_query(&self) -> Query {
@@ -277,12 +335,13 @@ impl ExplorerPanel {
                     }
                 }
                 if self.content.installed
-                    && (self.library_scope().is_some()
+                    && (self.library_scope(cx).is_some()
                         || self
                             .content
                             .folder
                             .as_deref()
-                            .is_some_and(|root| search::index_path(&store, root).is_file()))
+                            .and_then(|scope| self.index_owner(scope, cx))
+                            .is_some_and(|root| search::index_path(&store, &root).is_file()))
                 {
                     self.start_content(cx);
                     return;
@@ -328,13 +387,16 @@ impl ExplorerPanel {
         let folder = self.content.folder.clone();
         let request = Request {
             store,
+            owner: folder
+                .as_deref()
+                .and_then(|scope| self.index_owner(scope, cx)),
             folder,
             query: self.live_query(),
             show_ignored: self.state.read(cx).shows_ignored(),
             download: !self.content.installed,
         };
         let (tx, mut events) = futures::channel::mpsc::unbounded();
-        let root = self.library_scope();
+        let root = self.library_scope(cx);
         if let Some(root) = &root {
             self.listen_to_library(root);
         }
@@ -359,12 +421,16 @@ impl ExplorerPanel {
         );
         cx.notify();
         cx.spawn(async move |this, cx| {
-            while let Some(message) = events.next().await {
+            loop {
+                let message = events
+                    .next()
+                    .await
+                    .unwrap_or_else(|| Err("Search worker stopped unexpectedly".into()));
+                let finished = !matches!(&message, Ok(Some(_)));
                 if this
-                    .update(cx, |this, cx| {
-                        this.search_event(generation, message, cx);
-                    })
+                    .update(cx, |this, cx| this.search_event(generation, message, cx))
                     .is_err()
+                    || finished
                 {
                     break;
                 }
@@ -380,6 +446,14 @@ impl ExplorerPanel {
         cx: &mut Context<Self>,
     ) {
         if self.content.generation != generation {
+            return;
+        }
+        if matches!(self.content.phase, Phase::WaitingForWriter) {
+            if !matches!(message, Ok(Some(_))) {
+                self.content.job = None;
+                self.schedule_library(cx);
+                self.start_content(cx);
+            }
             return;
         }
         if matches!(self.content.phase, Phase::Pausing) {
@@ -398,14 +472,14 @@ impl ExplorerPanel {
             }
             Ok(Some(Event::Results(r))) => {
                 self.content.installed = true;
-                self.content.visible = self.content.order.sorted(&r.hits);
+                self.content.visible = self.content.ordered(&r);
                 Phase::Matches(r)
             }
             Ok(None) => {
                 self.content.job = None;
                 self.content.installed = true;
                 self.schedule_library(cx);
-                if self.content.folder.is_some() && self.library_scope().is_some() {
+                if self.content.folder.is_some() && self.library_scope(cx).is_some() {
                     self.start_content(cx);
                     return;
                 }
@@ -464,6 +538,10 @@ impl ExplorerPanel {
     }
 
     fn move_hit(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.step_hit(forward, self.content.columns, cx);
+    }
+
+    fn step_hit(&mut self, forward: bool, step: usize, cx: &mut Context<Self>) {
         let Phase::Matches(r) = &self.content.phase else {
             return;
         };
@@ -474,24 +552,24 @@ impl ExplorerPanel {
             .content
             .selected
             .as_ref()
-            .and_then(|p| self.content.visible.iter().position(|hit| hit == p));
+            .and_then(|p| self.content.visible.iter().position(|hit| &hit.path == p));
         let at = pos.map_or(0, |i| {
             if forward {
-                (i + 1).min(self.content.visible.len() - 1)
+                (i + step).min(self.content.visible.len() - 1)
             } else {
-                i.saturating_sub(1)
+                i.saturating_sub(step)
             }
         });
-        let hit = self.content.visible[at].clone();
+        let hit = self.content.visible[at].path.clone();
         self.content
             .result_scroll
-            .scroll_to_item(at, gpui_kit::ScrollStrategy::Nearest);
+            .scroll_to_item(at / self.content.columns, gpui_kit::ScrollStrategy::Nearest);
         self.open_hit(&hit, cx);
     }
 
     fn activate_hit(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.content.selected.clone()
-            && self.content.visible.contains(&path)
+            && self.content.visible.iter().any(|hit| hit.path == path)
         {
             self.open_hit(&path, cx);
         } else {

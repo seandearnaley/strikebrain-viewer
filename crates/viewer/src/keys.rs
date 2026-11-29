@@ -113,6 +113,8 @@ actions!(
         PreviousPane,
         /// Moves keyboard focus to the filter input.
         FocusFilter,
+        /// Search the contents of an added folder.
+        OpenContentSearch,
         /// Manage the optional content-search model.
         ManageContentSearch,
         /// Moves keyboard focus to the explorer's tree.

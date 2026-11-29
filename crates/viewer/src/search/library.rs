@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use super::Journal;
 use anyhow::{Result, ensure};
 use explorer::{KindFilter, Tree};
+use serde_json::json;
 
 use super::{Entry, Inventory, Query, Ranking, Results, encoder::Encoder, index, pack};
 
@@ -25,78 +27,92 @@ pub(crate) fn build(
     listening: &AtomicBool,
     mut publish: impl FnMut(Progress),
 ) -> Result<()> {
-    let top = tree
-        .find_abs(root)
-        .ok_or_else(|| anyhow::anyhow!("Folder is no longer in the library"))?;
-    let _lease = pack::lease(store)?;
-    ensure!(pack::installed(store), "Search model has been removed");
-    let mut db = index::Index::open(store, root)?;
-    let mut encoder = None;
-    let mut inventory = Inventory::for_source(tree, top, store)?;
-    let mut changes = Vec::new();
-    let mut last = Instant::now();
-    let query = Query::default();
-    let mut counts = inventory.results(&query);
-    counts.complete = false;
-    publish(Progress {
-        encoding: false,
-        counts,
-        changes: Vec::new(),
-    });
-    while let Some((id, picture)) = inventory.next(KindFilter::All) {
-        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-        let path = tree.abs_path(id);
-        let outcome = db.checkpoint(&path, false, |file| {
-            let model = encoder.get_or_insert_with(|| {
+    Journal::run(store, "background_index", Some(root), cancel, |log| {
+        let top = tree
+            .find_abs(root)
+            .ok_or_else(|| anyhow::anyhow!("Folder is no longer in the library"))?;
+        let _lease = pack::lease(store)?;
+        ensure!(pack::installed(store), "Search model has been removed");
+        let mut db = index::Index::open(store, root)?;
+        let mut encoder = None;
+        let mut inventory = Inventory::for_source(tree, top, store, log, cancel)?;
+        let mut changes = Vec::new();
+        let mut last = Instant::now();
+        let query = Query::default();
+        let mut counts = inventory.results(&query);
+        counts.complete = false;
+        publish(Progress {
+            encoding: false,
+            counts,
+            changes: Vec::new(),
+        });
+        while let Some((id, picture)) = inventory.next(KindFilter::All) {
+            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+            let path = tree.abs_path(id);
+            let relative = path.strip_prefix(root)?;
+            let outcome = log.processing(relative, || {
+                db.checkpoint(&path, picture, false, |file| {
+                    let model =
+                        encoder.get_or_insert_with(|| Encoder::load(&store.join(pack::REVISION)));
+                    match model {
+                        Ok(model) => {
+                            model.file(file, picture, cancel, relative, log, |done, total| {
+                                if total == 0 || last.elapsed() >= Duration::from_millis(100) {
+                                    publish(Progress {
+                                        counts: inventory.processing(
+                                            &query,
+                                            tree.name(id),
+                                            done,
+                                            total,
+                                        ),
+                                        changes: std::mem::take(&mut changes),
+                                        encoding: true,
+                                    });
+                                    last = Instant::now();
+                                }
+                            })
+                        }
+                        Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                    }
+                })
+            })?;
+            if encoder.as_ref().is_some_and(Result::is_err) {
+                return Err(encoder
+                    .take()
+                    .and_then(Result::err)
+                    .expect("model load failed"));
+            }
+            if let Some(Some(entry)) =
+                inventory.record_file(picture, outcome, || tree.path_from(top, id))?
+                && listening.load(Ordering::Relaxed)
+            {
+                changes.push(entry);
+            }
+            if last.elapsed() >= Duration::from_millis(100) {
                 let mut counts = inventory.results(&query);
-                counts.total += 1; // The current file has left the queue.
                 counts.complete = false;
                 publish(Progress {
+                    encoding: encoder.is_some(),
                     counts,
-                    changes: Vec::new(),
-                    encoding: true,
+                    changes: std::mem::take(&mut changes),
                 });
-                Encoder::load(&store.join(pack::REVISION))
-            });
-            match model {
-                Ok(model) => model.file(file, picture, cancel),
-                Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                last = Instant::now();
             }
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        std::fs::read_dir(root)?;
+        if !inventory.unreadable {
+            db.reconcile(KindFilter::All)?;
+        }
+        let counts = inventory.results(&query);
+        log.event("index_summary",json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}))?;
+        publish(Progress {
+            encoding: encoder.is_some(),
+            counts,
+            changes,
         });
-        if encoder.as_ref().is_some_and(Result::is_err) {
-            return Err(encoder
-                .take()
-                .and_then(Result::err)
-                .expect("model load failed"));
-        }
-        if let Some(Some(entry)) =
-            inventory.record_file(picture, outcome, || tree.path_from(top, id))?
-            && listening.load(Ordering::Relaxed)
-        {
-            changes.push(entry);
-        }
-        if last.elapsed() >= Duration::from_millis(100) {
-            let mut counts = inventory.results(&query);
-            counts.complete = false;
-            publish(Progress {
-                encoding: encoder.is_some(),
-                counts,
-                changes: std::mem::take(&mut changes),
-            });
-            last = Instant::now();
-        }
-    }
-    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-    std::fs::read_dir(root)?;
-    if !inventory.unreadable {
-        db.reconcile(KindFilter::All)?;
-    }
-    publish(Progress {
-        encoding: encoder.is_some(),
-        counts: inventory.results(&query),
-        changes,
-    });
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(crate) enum Read {
@@ -111,17 +127,6 @@ struct Matches {
     images: usize,
 }
 
-fn is_image(entry: &Entry) -> bool {
-    KindFilter::Images.passes(
-        entry
-            .hit
-            .path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default(),
-    )
-}
-
 impl Matches {
     fn from_disk(store: &Path, root: &Path, scope: &Path) -> Result<Self> {
         let entries = index::library_entries(store, root, scope)?;
@@ -130,7 +135,7 @@ impl Matches {
             .enumerate()
             .map(|(i, e)| (e.hit.path.clone(), i))
             .collect();
-        let images = entries.iter().filter(|e| is_image(e)).count();
+        let images = entries.iter().filter(|e| e.hit.image).count();
         Ok(Self {
             entries,
             positions,
@@ -145,10 +150,12 @@ impl Matches {
             .filter(|entry| entry.hit.path.starts_with(scope))
         {
             if let Some(&i) = self.positions.get(&entry.hit.path) {
+                self.images = self.images - usize::from(self.entries[i].hit.image)
+                    + usize::from(entry.hit.image);
                 self.entries[i] = entry;
                 replaced = true;
             } else {
-                self.images += usize::from(is_image(&entry));
+                self.images += usize::from(entry.hit.image);
                 let i = self.entries.len();
                 self.positions.insert(entry.hit.path.clone(), i);
                 ranking.add(i, &entry);
@@ -168,57 +175,93 @@ pub(crate) fn search(
     commands: &Receiver<Read>,
     mut publish: impl FnMut(Results),
 ) -> Result<()> {
-    let _lease = pack::lease(store)?;
-    let mut encoder = Encoder::load(&store.join(pack::REVISION))?;
-    let mut ranking = Ranking::new(query, &mut encoder)?;
-    let mut matches = Matches::from_disk(store, root, scope)?;
-    ranking.rebuild(&matches.entries);
-    loop {
-        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-        let indexed = match ranking.query.kind {
-            KindFilter::All => matches.entries.len(),
-            KindFilter::Images => matches.images,
-            KindFilter::Text => matches.entries.len() - matches.images,
-        };
-        publish(Results {
-            query: ranking.query.clone(),
-            hits: ranking.hits(&matches.entries),
-            total: indexed,
-            indexed,
-            complete: true,
-            ..Results::default()
-        });
-        let Ok(first) = commands.recv() else {
-            return Ok(());
-        };
-        let mut rebuild = false;
-        let mut reload = false;
-        let mut query = None;
-        for command in std::iter::once(first).chain(commands.try_iter()) {
-            match command {
-                Read::Query(next) => query = Some(next),
-                Read::Committed(delta) => rebuild |= matches.include(scope, delta, &mut ranking),
-                Read::Reconciled => reload = true,
+    Journal::run(store, "search_index", Some(root), cancel, |log| {
+        log.event("reading_index", json!({"scope":scope.to_string_lossy()}))?;
+        let _lease = pack::lease(store)?;
+        let mut encoder = Encoder::load(&store.join(pack::REVISION))?;
+        let start = Instant::now();
+        let mut ranking = Ranking::new(query, &mut encoder)?;
+        let mut matches = Matches::from_disk(store, root, scope)?;
+        ranking.rebuild(&matches.entries);
+        log.event("ranked", json!({"entries":matches.entries.len(),"kind":format!("{:?}",ranking.query.kind),"ms":start.elapsed().as_millis()}))?;
+        loop {
+            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+            let indexed = match ranking.query.kind {
+                KindFilter::All => matches.entries.len(),
+                KindFilter::Images => matches.images,
+                KindFilter::Text => matches.entries.len() - matches.images,
+            };
+            publish(Results {
+                query: ranking.query.clone(),
+                hits: ranking.hits(&matches.entries),
+                total: indexed,
+                indexed,
+                complete: true,
+                ..Results::default()
+            });
+            let Ok(first) = commands.recv() else {
+                return Ok(());
+            };
+            let mut rebuild = false;
+            let mut reload = false;
+            let mut query = None;
+            for command in std::iter::once(first).chain(commands.try_iter()) {
+                match command {
+                    Read::Query(next) => query = Some(next),
+                    Read::Committed(delta) => {
+                        rebuild |= matches.include(scope, delta, &mut ranking);
+                    }
+                    Read::Reconciled => reload = true,
+                }
+            }
+            if reload {
+                matches = Matches::from_disk(store, root, scope)?;
+                rebuild = true;
+            }
+            if let Some(next) = query
+                && next != ranking.query
+            {
+                let start = Instant::now();
+                ranking.update(next, &mut encoder, &matches.entries)?;
+                log.event("ranked",json!({"entries":matches.entries.len(),"kind":format!("{:?}",ranking.query.kind),"ms":start.elapsed().as_millis()}))?;
+            } else if rebuild {
+                ranking.rebuild(&matches.entries);
             }
         }
-        if reload {
-            matches = Matches::from_disk(store, root, scope)?;
-            rebuild = true;
-        }
-        if let Some(next) = query
-            && next != ranking.query
-        {
-            ranking.update(next, &mut encoder, &matches.entries)?;
-        } else if rebuild {
-            ranking.rebuild(&matches.entries);
-        }
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::search::encoder::WIDTH;
+
+    #[test]
+    #[ignore = "requires an explicit benchmark store and source"]
+    fn benchmark_background_index() {
+        let root = explorer::canonical(Path::new(&std::env::var_os("EXPLORER_SCAN_ROOT").unwrap()))
+            .unwrap();
+        let store = PathBuf::from(std::env::var_os("STRIKEBRAIN_VIEWER_SEARCH_DIR").unwrap());
+        let cancel = AtomicBool::new(false);
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
+        let mut final_counts = None;
+        let mut intra_file_updates = 0;
+        let started = Instant::now();
+        build(&store, &tree, &root, &cancel, &false.into(), |p| {
+            intra_file_updates += usize::from(p.counts.active_file.is_some());
+            if p.counts.complete {
+                final_counts = Some(p.counts);
+            }
+        })
+        .unwrap();
+        let counts = final_counts.unwrap();
+        let report = json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"seconds":started.elapsed().as_secs_f64(),"intra_file_updates":intra_file_updates});
+        std::fs::write(
+            std::env::var_os("STRIKEBRAIN_BENCH_RESULT").unwrap(),
+            report.to_string(),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn warm_maintenance_uses_the_accepted_listing_and_ignores_its_own_store() {

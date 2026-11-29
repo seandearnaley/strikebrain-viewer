@@ -87,6 +87,30 @@ For repeated background lifecycle runs, set `STRIKEBRAIN_TEST_MODEL_REVISION` to
 
 The viewer uses the Rust Lattice encoder with Google's published weights. It selects the Metal backend on Apple silicon and CPU on the other release targets. Glypr 0.4.0 also supported the intended retrieval flow, but its mandatory Hub client introduced a CA bundle whose license the repository's dependency policy rejects. Lattice reads the three verified local files directly. The app owns network access and uses its existing HTTPS client for the download. The pinned manifest totals 1,521,090,253 bytes. [Google model revision](https://huggingface.co/google/embeddinggemma-2/tree/f9972ac22e696a105c482202646979e33e4b5a1e) · [Lattice encoder](https://docs.rs/lattice-model-embeddinggemma2/0.18.0/lattice_model_embeddinggemma2/) · [Manifest](../../crates/viewer/src/search/pack.rs)
 
-A dedicated worker indexes raster images and UTF-8 text within the viewer's size limits. It uses Google's retrieval query and document prompts for text, divides documents into UTF-8-safe passages of up to 1,024 bytes and ranks each file by its best passage. An image contributes one embedding. The UI returns up to 20 files by exact dot product over normalized 256-dimensional vectors. Activating a match opens the file. This version indexes still images and text. Audio, video and jumping to the matched passage are further work. [Google model overview](https://blog.google/innovation-and-ai/technology/developers-tools/embeddinggemma-2/) · [Encoder](../../crates/viewer/src/search/encoder.rs)
+A dedicated worker indexes raster images and UTF-8 text within the viewer's size limits. It uses Google's retrieval query and document prompts for text, divides documents into UTF-8-safe passages of up to 1,024 bytes and ranks each file by its best passage. An image contributes one embedding. The UI defaults to 20 files and can show up to 100 by exact dot product over normalized 256-dimensional vectors. Activating a match opens the file. This version indexes still images and text. Audio, video and jumping to the matched passage are further work. [Google model overview](https://blog.google/innovation-and-ai/technology/developers-tools/embeddinggemma-2/) · [Encoder](../../crates/viewer/src/search/encoder.rs)
 
 A completed file is checkpointed with its size and modification time. An unchanged file reuses its stored vectors on the next search. Equal-length edits with a preserved modification time can evade that check. The worker holds vectors for the current scope in memory to rerank without reading the source again. Large text libraries and simultaneous searches in multiple windows can therefore have higher peak memory than this image sample.
+
+## Investigating a stalled file count
+
+A mounted folder had 6,171 completed rows in its top-level index and five older subfolder indexes. The original UI advanced after whole files. A 2.54 MB JavaScript file represented at least 2,485 independent inference calls before its counter could advance. An isolated test of that file and one image took 226.6 s. There was no crash report identifying the original stopping point.
+
+The replay used a SQLite backup of the installed indexes, the installed model weights, and read-only access to the source. These were sequential measurements on Apple silicon. The background pass started with the image work from the preceding row already saved.
+
+| Work | Outcome | Time |
+| --- | --- | ---: |
+| Images-only search from the copied installation | 3,253 indexed, including 25 extensionless images, zero skipped | 287.6 s |
+| Background pass over all 6,804 candidates | 6,802 indexed, two non-UTF-8 text files skipped | 226.1 s |
+| Repeat background pass over the same source | Same counts, all completed embeddings reused | 4.2 s |
+
+The journal attributed 223.0 s of the background pass to one HTML file. The JavaScript file reused embeddings from a related index on this run. The file directly after the last cached row is therefore insufficient evidence to identify the cause of an earlier interruption. The two skips were legacy text files with `.diz` and `.nfo` extensions.
+
+Three design changes address the symptoms. The index belongs to the added source even when a manual query narrows its scope. The worker classifies extensionless raster files from their headers and stores the resolved media kind with their vectors. Long documents report byte progress and journal their operations. The index checkpoints individual passage embeddings for documents over 64 KiB, then publishes the file as one result. In a forced process-exit test, the first 24 of 96 passages survived and all 24 were reused when the worker restarted.
+
+To repeat the background measurement with an isolated store containing the model and copies of the indexes, set `EXPLORER_SCAN_ROOT`, `STRIKEBRAIN_VIEWER_SEARCH_DIR` and `STRIKEBRAIN_BENCH_RESULT` as above and run the benchmark.
+
+```sh
+cargo test -p viewer --lib benchmark_background_index -- --ignored
+```
+
+The JSON result times maintenance after the explorer has supplied its listing. The local journal includes the operations and individual file durations that produced the total.

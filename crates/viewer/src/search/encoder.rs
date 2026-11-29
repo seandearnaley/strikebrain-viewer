@@ -51,16 +51,24 @@ impl Encoder {
 
     pub(super) fn file(
         &mut self,
-        file: std::fs::File,
+        mut source: super::index::SourceFile,
         picture: bool,
         cancel: &AtomicBool,
+        path: &Path,
+        log: &super::Journal,
+        mut progress: impl FnMut(usize, usize),
     ) -> Result<Vec<f32>> {
+        log.event(
+            "encoding",
+            serde_json::json!({"path":path.to_string_lossy(),"image":picture}),
+        )?;
+        progress(0, 0);
         if picture {
             ensure!(
-                file.metadata()?.len() <= IMAGE_LIMIT,
+                source.file.metadata()?.len() <= IMAGE_LIMIT,
                 "Image exceeds the viewer's size limit"
             );
-            let mut decoder = ImageReader::new(BufReader::new(file))
+            let mut decoder = ImageReader::new(BufReader::new(source.file))
                 .with_guessed_format()?
                 .into_decoder()?;
             let orientation = decoder.orientation()?;
@@ -91,25 +99,62 @@ impl Encoder {
                 .context("Missing image embedding");
         }
         ensure!(
-            file.metadata()?.len() <= TEXT_LIMIT,
+            source.file.metadata()?.len() <= TEXT_LIMIT,
             "Text exceeds the viewer's size limit"
         );
-        let mut text = String::new();
-        file.take(TEXT_LIMIT + 1).read_to_string(&mut text)?;
+        let mut bytes = Vec::new();
+        source
+            .file
+            .by_ref()
+            .take(TEXT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .context("Read text file")?;
         ensure!(
-            text.len() as u64 <= TEXT_LIMIT && !text.contains('\0'),
-            "Unsupported text file"
+            bytes.len() as u64 <= TEXT_LIMIT,
+            "Text exceeds the viewer's size limit"
         );
+        ensure!(!bytes.contains(&0), "Unsupported binary file");
+        let text =
+            std::str::from_utf8(&bytes).context("Unsupported text encoding (expected UTF-8)")?;
         // Bound attention cost, and give every passage a chance to match.
-        let mut rest = text.as_str();
+        let mut rest = text;
+        let mut milestone = 0;
+        let mut reused = 0;
+        let mut displayed = None;
         let mut vectors = Vec::new();
         while !rest.is_empty() {
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
             let (passage, tail) = rest.split_at(rest.floor_char_boundary(rest.len().min(1024)));
             if !passage.trim().is_empty() {
-                vectors.extend(self.text(passage, EmbeddingGemma2Task::Document)?);
+                let mut encode = || self.text(passage, EmbeddingGemma2Task::Document);
+                let vector = if text.len() as u64 > super::index::PASSAGE_CACHE_MIN {
+                    let (vector, cached) = source.passage(passage, encode)?;
+                    reused += usize::from(cached);
+                    vector
+                } else {
+                    encode()?
+                };
+                vectors.extend(vector);
             }
             rest = tail;
+            let done = text.len() - rest.len();
+            let percent = done.saturating_mul(100) / text.len();
+            if displayed != Some(percent) {
+                progress(done, text.len());
+                displayed = Some(percent);
+            }
+            // One record per twentieth of a long document, independent of UI repaint cadence.
+            let part = done.saturating_mul(20) / text.len();
+            if part > milestone && text.len() as u64 > super::index::PASSAGE_CACHE_MIN {
+                log.event(
+                    "text_progress",
+                    serde_json::json!({"path":path.to_string_lossy(),"bytes":done,"total_bytes":text.len()}),
+                )?;
+                milestone = part;
+            }
+        }
+        if text.len() as u64 > super::index::PASSAGE_CACHE_MIN {
+            log.event("document_encoded",serde_json::json!({"path":path.to_string_lossy(),"passages":vectors.len()/WIDTH,"reused":reused}))?;
         }
         ensure!(!vectors.is_empty(), "Empty text file");
         Ok(vectors)

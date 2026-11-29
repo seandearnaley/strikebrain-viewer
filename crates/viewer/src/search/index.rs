@@ -74,18 +74,28 @@ impl Index {
         let path = index_path(base, root);
         let lock = File::create(path.with_extension("lock"))?;
         lock.lock_shared()?;
-        let db = Connection::open(path)?;
-        db.execute_batch(
+        let mut db = Connection::open(path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, vectors BLOB NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS partial_text(path TEXT NOT NULL, digest BLOB NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(path,digest)) WITHOUT ROWID;
              CREATE TEMP TABLE seen(path TEXT PRIMARY KEY) WITHOUT ROWID;",
         )?;
-        db.execute_batch(
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
         )?;
-        db.execute(
+        if tx
+            .prepare("SELECT * FROM files")?
+            .column_index("image")
+            .is_err()
+        {
+            tx.execute_batch("ALTER TABLE files ADD COLUMN image INTEGER")?;
+        }
+        tx.execute(
             "INSERT OR IGNORE INTO source VALUES(1,?)",
             [root.to_string_lossy().as_ref()],
         )?;
+        tx.commit()?;
         Ok(Self {
             db,
             root: root.to_owned(),
@@ -95,34 +105,65 @@ impl Index {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn cached(&self) -> Result<Vec<Entry>> {
         read_entries(&self.db, &self.root, &self.root)
     }
 
+    pub(super) fn finish_scope(
+        &mut self,
+        scope: &Path,
+        kind: KindFilter,
+        inventory: &super::Inventory,
+    ) -> Result<bool> {
+        let finished = inventory.finished();
+        if !inventory.unreadable {
+            self.reconcile_scope(scope, if finished { KindFilter::All } else { kind })?;
+        }
+        Ok(finished)
+    }
+
     /// Only evict unseen rows for media whose inventory finished in this session.
     pub(super) fn reconcile(&mut self, kind: KindFilter) -> Result<()> {
+        self.reconcile_scope(&self.root.clone(), kind)
+    }
+
+    pub(super) fn reconcile_scope(&mut self, scope: &Path, kind: KindFilter) -> Result<()> {
+        let relative = scope
+            .strip_prefix(&self.root)?
+            .to_str()
+            .context("Invalid search scope")?;
+        let prefix = if relative.is_empty() {
+            String::new()
+        } else {
+            format!("{relative}{}", std::path::MAIN_SEPARATOR)
+        };
         if self.reconciled == Some(kind) {
             return Ok(());
         }
         if kind == KindFilter::All {
             self.db.execute(
-                "DELETE FROM files WHERE path NOT IN (SELECT path FROM seen)",
-                [],
+                "DELETE FROM files WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
+                [&prefix],
+            )?;
+            self.db.execute(
+                "DELETE FROM partial_text WHERE (?1 = '' OR substr(path,1,length(?1)) = ?1)",
+                [&prefix],
             )?;
         } else {
             let tx = self.db.transaction()?;
             let stale = {
-                let mut stmt =
-                    tx.prepare("SELECT path FROM files WHERE path NOT IN (SELECT path FROM seen)")?;
-                let mut rows = stmt.query([])?;
+                let mut stmt = tx.prepare(
+                    "SELECT path, image FROM files WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
+                )?;
+                let mut rows = stmt.query([&prefix])?;
                 let mut stale = Vec::new();
                 while let Some(row) = rows.next()? {
                     let key: &str = row.get_ref(0)?.as_str()?;
-                    if kind.passes(
-                        Path::new(key)
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or_default(),
+                    if super::results::matches_kind(
+                        kind,
+                        row.get::<_, Option<bool>>(1)?
+                            .unwrap_or_else(|| image_extension(Path::new(key))),
                     ) {
                         stale.push(key.to_owned());
                     }
@@ -139,13 +180,16 @@ impl Index {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn vectors(
         &mut self,
         path: &Path,
         encode: impl FnOnce(File) -> Result<Vec<f32>>,
     ) -> Result<Entry> {
         Ok(self
-            .checkpoint(path, true, encode)?
+            .checkpoint(path, image_extension(path), true, |source| {
+                encode(source.file)
+            })?
             .expect("search requests the vectors on a cache hit"))
     }
 
@@ -153,8 +197,9 @@ impl Index {
     pub(super) fn checkpoint(
         &mut self,
         path: &Path,
+        image: bool,
         read_cached: bool,
-        encode: impl FnOnce(File) -> Result<Vec<f32>>,
+        encode: impl FnOnce(SourceFile) -> Result<Vec<f32>>,
     ) -> Result<Option<Entry>> {
         let key = path
             .strip_prefix(&self.root)?
@@ -168,6 +213,7 @@ impl Index {
             path: path.to_owned(),
             size: meta.len(),
             modified: stamp,
+            image,
         };
         if !read_cached && self.db.prepare_cached(
             "INSERT OR IGNORE INTO seen SELECT path FROM files WHERE path=? AND size=? AND mtime=?"
@@ -183,11 +229,15 @@ impl Index {
             decode(&bytes)?
         } else if let Some(bytes) = self.related.find(path, size, stamp)? {
             let vectors = decode(&bytes)?;
-            self.store(key, size, stamp, &bytes)?;
+            self.store(key, size, stamp, &bytes, image)?;
             vectors
         } else {
             let (file, opened) = open_regular(path)?.context("File is no longer readable")?;
-            let vectors = encode(file)?;
+            let vectors = encode(SourceFile {
+                file,
+                db: &self.db,
+                key,
+            })?;
             let after = fs::symlink_metadata(path)?;
             ensure!(
                 after.is_file()
@@ -201,19 +251,63 @@ impl Index {
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
                 .collect();
-            self.store(key, size, stamp, &bytes)?;
+            self.store(key, size, stamp, &bytes, image)?;
             vectors
         };
+        if !image && meta.len() > PASSAGE_CACHE_MIN {
+            self.db
+                .prepare_cached("DELETE FROM partial_text WHERE path=?")?
+                .execute([key])?;
+        }
         self.db
             .prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
             .execute([key])?;
         Ok(Some(Entry { hit, vectors }))
     }
-    fn store(&self, key: &str, size: i64, stamp: i64, bytes: &[u8]) -> Result<()> {
+    fn store(&self, key: &str, size: i64, stamp: i64, bytes: &[u8], image: bool) -> Result<()> {
         self.db
-            .prepare_cached("INSERT OR REPLACE INTO files VALUES(?,?,?,?)")?
-            .execute(params![key, size, stamp, bytes])?;
+            .prepare_cached(
+                "INSERT OR REPLACE INTO files(path,size,mtime,vectors,image) VALUES(?,?,?,?,?)",
+            )?
+            .execute(params![key, size, stamp, bytes, image])?;
         Ok(())
+    }
+}
+
+/// Short documents finish in one visit. Long documents can span minutes or a restart.
+pub(super) const PASSAGE_CACHE_MIN: u64 = 64 * 1024;
+
+pub(super) struct SourceFile<'db> {
+    pub file: File,
+    db: &'db Connection,
+    key: &'db str,
+}
+
+impl SourceFile<'_> {
+    /// Each passage is encoded independently with the same document prompt. Reusing
+    /// its digest is valid even after an edit, and a partial file never enters results.
+    pub(super) fn passage(
+        &self,
+        text: &str,
+        encode: impl FnOnce() -> Result<Vec<f32>>,
+    ) -> Result<(Vec<f32>, bool)> {
+        let digest = Sha256::digest(text.as_bytes());
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .prepare_cached("SELECT vector FROM partial_text WHERE path=? AND digest=?")?
+            .query_row(params![self.key, &digest[..]], |r| r.get(0))
+            .optional()?;
+        if let Some(bytes) = bytes {
+            return Ok((decode(&bytes)?, true));
+        }
+        let vector = encode()?;
+        let bytes: Vec<_> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO partial_text(path,digest,vector) VALUES(?,?,?)",
+            )?
+            .execute(params![self.key, &digest[..], bytes])?;
+        Ok((vector, false))
     }
 }
 
@@ -235,16 +329,29 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
         .strip_prefix(root)?
         .to_str()
         .context("Invalid search scope")?;
+    // A read-only search can open a pre-upgrade index before its writer migrates it.
+    let image = if db
+        .prepare("SELECT * FROM files")?
+        .column_index("image")
+        .is_ok()
+    {
+        "image"
+    } else {
+        "NULL"
+    };
+    let select = format!("SELECT path, vectors, size, mtime, {image} FROM files");
     let mut stmt;
     let mut rows = if relative.is_empty() {
-        stmt = db.prepare("SELECT path, vectors, size, mtime FROM files ORDER BY path")?;
+        stmt = db.prepare(&format!("{select} ORDER BY path"))?;
         stmt.query([])?
     } else {
         // Paths are SQLite BINARY text keys. Bound the primary-key scan to descendants,
         // including literal wildcard characters and excluding siblings with the same prefix.
         let separator = std::path::MAIN_SEPARATOR;
         let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
-        stmt = db.prepare("SELECT path, vectors, size, mtime FROM files WHERE path >= ? AND path < ? ORDER BY path")?;
+        stmt = db.prepare(&format!(
+            "{select} WHERE path >= ? AND path < ? ORDER BY path"
+        ))?;
         stmt.query(params![
             format!("{relative}{separator}"),
             format!("{relative}{after}")
@@ -263,6 +370,9 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
         let path = root.join(relative);
         entries.push(Entry {
             hit: Hit {
+                image: row
+                    .get::<_, Option<bool>>(4)?
+                    .unwrap_or_else(|| image_extension(&path)),
                 path,
                 size: u64::try_from(row.get::<_, i64>(2)?)?,
                 modified: row.get(3)?,
@@ -271,6 +381,12 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
         });
     }
     Ok(entries)
+}
+
+fn image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(explorer::is_image_extension)
 }
 
 fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<Vec<u8>>> {
@@ -304,6 +420,54 @@ fn stamp(meta: &Metadata) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_interrupted_document_reuses_completed_passages_and_only_publishes_a_complete_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("book.txt");
+        File::create(&path)
+            .unwrap()
+            .set_len(PASSAGE_CACHE_MIN + 1)
+            .unwrap();
+        let mut index = Index::open(tmp.path(), &root).unwrap();
+        index
+            .checkpoint(&path, false, true, |s| {
+                s.passage("first", || Ok(vec![1.; WIDTH]))?;
+                anyhow::bail!("Interrupted")
+            })
+            .unwrap_err();
+        drop(index);
+        assert!(
+            library_entries(tmp.path(), &root, &root)
+                .unwrap()
+                .is_empty()
+        );
+        let mut index = Index::open(tmp.path(), &root).unwrap();
+        let full = index
+            .checkpoint(&path, false, true, |s| {
+                let (mut v, reused) =
+                    s.passage("first", || panic!("completed passage re-encoded"))?;
+                assert!(reused);
+                v.extend(
+                    s.passage("edited second passage", || Ok(vec![0.5; WIDTH]))?
+                        .0,
+                );
+                Ok(v)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.vectors.len(), 2 * WIDTH);
+        assert_eq!(
+            index
+                .db
+                .query_row("SELECT count(*) FROM partial_text", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
     #[test]
     fn pre_epoch_file_times_keep_their_order_and_reuse_cached_vectors() {
         let tmp = tempfile::tempdir().unwrap();
@@ -460,6 +624,69 @@ mod tests {
 #[cfg(test)]
 mod library_tests {
     use super::*;
+
+    #[test]
+    fn an_old_index_is_searchable_offline_and_migrates_without_reencoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("archive");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("image.png");
+        fs::write(&file, "cached fixture").unwrap();
+        let store = tmp.path().join("store");
+        let db = index_path(&store, &root);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let legacy = Connection::open(db).unwrap();
+        legacy.execute_batch("CREATE TABLE files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,mtime INTEGER NOT NULL,vectors BLOB NOT NULL) WITHOUT ROWID").unwrap();
+        let meta = file.metadata().unwrap();
+        legacy
+            .execute(
+                "INSERT INTO files VALUES('image.png',?,?,?)",
+                params![
+                    i64::try_from(meta.len()).unwrap(),
+                    stamp(&meta).unwrap(),
+                    vec![0u8; WIDTH * 4]
+                ],
+            )
+            .unwrap();
+        drop(legacy);
+        assert!(library_entries(&store, &root, &root).unwrap()[0].hit.image);
+        let mut writer = Index::open(&store, &root).unwrap();
+        assert!(
+            writer
+                .vectors(&file, |_| panic!("legacy vectors were re-encoded"))
+                .unwrap()
+                .hit
+                .image
+        );
+        assert_eq!(writer.cached().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scoped_maintenance_keeps_siblings_and_reopens_an_image_with_no_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let album = root.join("album");
+        let sibling = root.join("album-cover.txt");
+        let photo = album.join("untitled");
+        fs::create_dir_all(&album).unwrap();
+        for p in [&sibling, &photo] {
+            fs::write(p, "fixture").unwrap();
+        }
+        let store = tmp.path().join("store");
+        let mut db = Index::open(&store, &root).unwrap();
+        db.vectors(&sibling, |_| Ok(vec![1.; WIDTH])).unwrap();
+        drop(db);
+        let mut db = Index::open(&store, &root).unwrap();
+        db.checkpoint(&photo, true, false, |_| Ok(vec![1.; WIDTH]))
+            .unwrap();
+        db.reconcile_scope(&album, KindFilter::All).unwrap();
+        drop(db);
+        fs::remove_dir_all(&root).unwrap();
+        let all = library_entries(&store, &root, &root).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(library_entries(&store, &root, &album).unwrap()[0].hit.image);
+        assert!(!index_path(&store, &album).exists());
+    }
 
     #[test]
     fn searching_a_prepared_subfolder_uses_only_its_local_vectors() {

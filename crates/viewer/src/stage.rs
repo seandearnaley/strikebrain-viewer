@@ -42,7 +42,7 @@
 
 mod cache;
 mod folder;
-mod gallery;
+pub(crate) mod gallery;
 mod images;
 mod links;
 pub(crate) mod load;

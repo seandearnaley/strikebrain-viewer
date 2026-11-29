@@ -718,6 +718,17 @@ impl AppView {
     }
 
     /// ⌘F: the filter, showing the explorer if it is hidden.
+    fn open_content_search(
+        &mut self,
+        _: &crate::keys::OpenContentSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_explorer(window, cx);
+        self.explorer
+            .update(cx, |panel, cx| panel.open_search(window, cx));
+    }
+
     fn manage_search(
         &mut self,
         _: &crate::keys::ManageContentSearch,
@@ -824,6 +835,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::next_pane))
             .on_action(cx.listener(Self::previous_pane))
             .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::open_content_search))
             .on_action(cx.listener(Self::manage_search))
             .on_action(cx.listener(Self::focus_explorer))
             .on_action(cx.listener(Self::start_presenting))

@@ -22,11 +22,11 @@ impl ExplorerPanel {
 
     fn offer_controls(&self, cx: &Context<Self>) -> AnyElement {
         let content = &self.content;
-        let folder = content
-            .folder
-            .as_deref()
+        let scope = content.folder.as_deref();
+        let folder = scope
             .and_then(Path::file_name)
-            .map_or_default(|name| name.to_string_lossy());
+            .map_or_default(|n| n.to_string_lossy());
+        let owner = scope.and_then(|scope| self.index_owner(scope, cx));
         let mut panel = v_flex()
             .id("search-consent")
             .test_support()
@@ -44,6 +44,10 @@ impl ExplorerPanel {
             (_, false) if !content.library.paused => "Download the search model to index images and text in added folders on this device.".into(),
             (true, false) => {
                 format!("Download the search model and index {media} in {folder} on this device.")
+            }
+            (true,true) if owner.as_deref() != scope => {
+                let source = owner.as_deref().and_then(Path::file_name).map_or_default(|n|n.to_string_lossy());
+                format!("Add {media} from {folder} to the {source} index.")
             }
             (true, true) => format!("Index {media} in {folder} on this device."),
             (false, false) => "Download the search model for offline use.".into(),
@@ -94,6 +98,31 @@ impl ExplorerPanel {
 
     pub(in crate::explorer_panel) fn search_controls(&self, cx: &Context<Self>) -> AnyElement {
         let content = &self.content;
+        if let Some(settings) = &content.settings {
+            return match settings {
+                storage::Settings::Storage(s) => self.storage_controls(s, cx),
+                storage::Settings::Confirm(action, title) => {
+                    Self::remove_controls(action, title, cx)
+                }
+                storage::Settings::Reading => div()
+                    .p_2()
+                    .child("Reading index settings…")
+                    .into_any_element(),
+                storage::Settings::Error(s) => v_flex()
+                    .p_2()
+                    .child(s.clone())
+                    .child(
+                        Button::new("close-settings")
+                            .small()
+                            .label("Done")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.content.settings = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            };
+        }
         let mut panel = v_flex()
             .id("search-progress")
             .test_support()
@@ -145,8 +174,6 @@ impl ExplorerPanel {
                     ));
                 }
             }
-            Phase::Storage(storage) => return self.storage_controls(storage, cx),
-            Phase::Confirm(action, title) => return Self::remove_controls(action, title, cx),
             Phase::Unavailable(reason) => panel = panel.child(reason.clone()),
             Phase::Ready => panel = panel.child("Model ready"),
             Phase::Matches(r) => panel = panel.child(self.match_status(r, cx)),
@@ -215,6 +242,9 @@ impl ExplorerPanel {
                     },
                 ),
         );
+        if let Some(file) = &r.active_file {
+            panel = panel.child(div().truncate().text_xs().child(file.clone()));
+        }
         if let Some(reason) = &r.unavailable {
             panel = panel.child(reason.clone()).child(
                 Button::new("reconnect-index")
@@ -310,35 +340,24 @@ impl ExplorerPanel {
                 cx.listener(|this, _: &crate::keys::FocusPrevious, _, cx| this.move_hit(false, cx)),
             )
             .on_action(cx.listener(|this, _: &crate::keys::ShowFile, _, cx| this.activate_hit(cx)))
+            .on_action(
+                cx.listener(|this, _: &crate::keys::Expand, _, cx| this.step_hit(true, 1, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::keys::Collapse, _, cx| this.step_hit(false, 1, cx)),
+            )
             .child(self.result_toolbar(self.content.visible.len(), cx))
-            .child(
-                gpui_kit::uniform_list(
-                    "ranked-files",
-                    self.content.visible.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        let Phase::Matches(results) = &this.content.phase else {
-                            return Vec::new();
-                        };
-                        this.content.visible[range.clone()]
-                            .iter()
-                            .zip(range)
-                            .map(|(path, i)| {
-                                this.result_row(
-                                    path,
-                                    i,
-                                    results.unavailable.is_some() || this.offline_reader(),
-                                    cx,
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.content.result_scroll)
-                .size_full(),
-            );
+            .child(self.ranked_files(cx));
         Some(body.into_any_element())
     }
-    fn result_row(&self, path: &Path, i: usize, disabled: bool, cx: &Context<Self>) -> ListItem {
+    pub(super) fn result_row(
+        &self,
+        hit: &search::Hit,
+        i: usize,
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> ListItem {
+        let path = hit.path.as_path();
         let relative = self
             .content
             .folder
@@ -355,8 +374,20 @@ impl ExplorerPanel {
             .and_then(|e| e.to_str())
             .unwrap_or_default();
         let directory = relative.parent().filter(|p| !p.as_os_str().is_empty());
-        let location =
-            directory.map_or_else(|| ext.to_ascii_uppercase(), |p| p.display().to_string());
+        let location = directory.map_or_else(
+            || {
+                if ext.is_empty() {
+                    if hit.image {
+                        "Image".into()
+                    } else {
+                        "Text".into()
+                    }
+                } else {
+                    ext.to_ascii_uppercase()
+                }
+            },
+            |p| p.display().to_string(),
+        );
         let file = path.to_owned();
         let button = ListItem::new(("search-hit", i))
             .w_full()
@@ -387,6 +418,12 @@ impl ExplorerPanel {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(location),
                             ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(explorer::format_size(hit.size)),
                     ),
             );
         button.on_click(cx.listener(move |this, _, window, cx| {
