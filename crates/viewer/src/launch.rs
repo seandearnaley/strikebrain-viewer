@@ -62,6 +62,7 @@ pub fn open_main_window(
         indexing_paused: plan.indexing_paused,
         index_executor: None,
         view: plan.view,
+        folder_layout: plan.folder_layout,
         explorer_width: plan.explorer_width,
         explorer_hidden: plan.explorer_hidden,
         store,

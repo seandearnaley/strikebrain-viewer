@@ -63,6 +63,8 @@ pub struct StateOptions {
     /// when that folder's first scan lands, and the sort, the file on the
     /// stage and the top row as the folders land.
     pub view: Option<SavedView>,
+    /// The preferred folder layout, including for newly opened folders.
+    pub folder_layout: FolderLayout,
     /// Rescan a folder when something under it changes on disk.
     pub watch: bool,
     /// Ignore changes under these paths, including the app’s state and search storage.
@@ -292,7 +294,7 @@ impl AppState {
             tree_generation: 0,
             current: None,
             view: StageView::File,
-            folder_layout: FolderLayout::default(),
+            folder_layout: options.folder_layout,
             fragment: None,
             pending_link: None,
             tile: None,

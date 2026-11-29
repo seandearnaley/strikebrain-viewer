@@ -384,7 +384,9 @@ impl Updater {
         };
         cx.notify();
         let (staged, signer) = (swap.staged.clone(), swap.signer.clone());
-        let checking = cx.background_spawn(async move { macos::check_staged(&staged, &signer) });
+        let version = swap.version.clone();
+        let checking =
+            cx.background_spawn(async move { macos::check_staged(&staged, &signer, &version) });
         self.step = Some(cx.spawn(async move |this, cx| {
             let checked = checking.await;
             this.update(cx, |this, cx| this.swapped(checked, swap, cx))
@@ -397,7 +399,7 @@ impl Updater {
     /// reason the root view gives, and the disk image, checked against the
     /// release again, opens so the person can install it; an image that is
     /// no longer the release's is removed, and the release page opens in
-    /// its place. A copy that failed its check is removed, and the old app
+    /// its place. A copy with a broken signature is removed, and the old app
     /// is still in place. A swap that failed has put the old app back, or,
     /// if that failed too, left it in the staging folder, which the reason
     /// names.

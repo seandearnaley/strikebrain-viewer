@@ -76,6 +76,8 @@ pub struct Session {
     pub index_executor: Option<fn() -> gpui_kit::BackgroundExecutor>,
     /// The saved view of the folders being opened.
     pub view: Option<SavedView>,
+    /// The preferred folder layout, including for newly opened folders.
+    pub folder_layout: FolderLayout,
     /// The explorer's saved width, in pixels.
     pub explorer_width: Option<f32>,
     /// The explorer was hidden.
@@ -99,6 +101,7 @@ impl Session {
     fn take_state_options(&mut self) -> StateOptions {
         StateOptions {
             view: self.view.take(),
+            folder_layout: self.folder_layout,
             watch: self.watch,
             scan_cache: self.store.as_ref().map(|store| store.scan_cache.clone()),
             quiet: self
