@@ -65,8 +65,7 @@ pub struct StateOptions {
     pub view: Option<SavedView>,
     /// Rescan a folder when something under it changes on disk.
     pub watch: bool,
-    /// Changes to these files never cause a rescan: the app's own state
-    /// file and its temporary name, should an open folder hold them.
+    /// Ignore changes under these paths, including the app’s state and search storage.
     pub quiet: Vec<PathBuf>,
     /// Local storage for validated directory listings on SMB volumes.
     pub scan_cache: Option<PathBuf>,
@@ -257,6 +256,23 @@ impl std::fmt::Debug for AppState {
     }
 }
 
+/// Authoritative listings, shared with the content indexer after the explorer accepts them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LibraryChange {
+    Listed(PathBuf),
+    Unavailable(PathBuf),
+    Removed(PathBuf),
+}
+impl LibraryChange {
+    fn listed(tree: &Tree, readable: bool, cx: &mut Context<AppState>) {
+        cx.emit(if readable {
+            Self::Listed(tree.root_path().to_owned())
+        } else {
+            Self::Unavailable(tree.root_path().to_owned())
+        });
+    }
+}
+impl EventEmitter<LibraryChange> for AppState {}
 impl EventEmitter<StateEvent> for AppState {}
 
 impl AppState {

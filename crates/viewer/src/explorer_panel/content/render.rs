@@ -41,6 +41,7 @@ impl ExplorerPanel {
             explorer::KindFilter::Text => "text files",
         };
         let text = match (has_folder, content.installed) {
+            (_, false) if !content.library.paused => "Download the search model to index images and text in added folders on this device.".into(),
             (true, false) => {
                 format!("Download the search model and index {media} in {folder} on this device.")
             }
@@ -50,6 +51,7 @@ impl ExplorerPanel {
         };
         panel = panel.child(text);
         if !content.installed {
+            panel = panel.child(self.automatic_control(cx));
             panel = panel.child(format!(
                 "{} MB download",
                 search::total().div_ceil(1_000_000)
@@ -119,6 +121,7 @@ impl ExplorerPanel {
                             .xsmall(),
                     );
             }
+            Phase::WaitingForWriter => panel = panel.child("Finishing the current file…"),
             Phase::Pausing => panel = panel.child("Pausing…"),
             Phase::Paused | Phase::Error(_) => {
                 panel = panel
@@ -142,7 +145,7 @@ impl ExplorerPanel {
                     ));
                 }
             }
-            Phase::Storage(storage) => return Self::storage_controls(storage, cx),
+            Phase::Storage(storage) => return self.storage_controls(storage, cx),
             Phase::Confirm(action, title) => return Self::remove_controls(action, title, cx),
             Phase::Unavailable(reason) => panel = panel.child(reason.clone()),
             Phase::Ready => panel = panel.child("Model ready"),
@@ -174,8 +177,9 @@ impl ExplorerPanel {
             .and_then(Path::file_name)
             .map_or_default(|name| name.to_string_lossy());
         let mut panel = v_flex().gap_1();
-        let status = if r.unavailable.is_some() {
-            format!("{folder} unavailable · {} cached files", r.indexed)
+        let status = if r.unavailable.is_some() || self.offline_reader() {
+            let files = if r.indexed == 1 { "file" } else { "files" };
+            format!("{folder} unavailable · {} cached {files}", r.indexed)
         } else if r.complete {
             format!("{} indexed", r.indexed)
         } else {
@@ -235,7 +239,11 @@ impl ExplorerPanel {
         if r.failed > 0 && self.content.notice != Notice::Dismissed {
             panel = panel.child(self.skipped_notice(r, cx));
         }
-        if r.hits.is_empty() && r.complete && r.query == self.live_query() {
+        if r.hits.is_empty()
+            && r.complete
+            && !self.waiting_for_library()
+            && r.query == self.live_query()
+        {
             let message = match (r.total, r.query.kind) {
                 (0, explorer::KindFilter::Text) => "No text files in this folder",
                 (0, explorer::KindFilter::Images) => "No supported images in this folder",
@@ -315,7 +323,12 @@ impl ExplorerPanel {
                             .iter()
                             .zip(range)
                             .map(|(path, i)| {
-                                this.result_row(path, i, results.unavailable.is_some(), cx)
+                                this.result_row(
+                                    path,
+                                    i,
+                                    results.unavailable.is_some() || this.offline_reader(),
+                                    cx,
+                                )
                             })
                             .collect::<Vec<_>>()
                     }),

@@ -96,30 +96,7 @@ impl Index {
     }
 
     pub(super) fn cached(&self) -> Result<Vec<Entry>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT path, vectors, size, mtime FROM files ORDER BY path")?;
-        let mut rows = stmt.query([])?;
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next()? {
-            let relative = PathBuf::from(row.get::<_, String>(0)?);
-            ensure!(
-                !relative.as_os_str().is_empty()
-                    && relative
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_))),
-                "Invalid cached search path"
-            );
-            entries.push(Entry {
-                hit: Hit {
-                    path: self.root.join(relative),
-                    size: u64::try_from(row.get::<_, i64>(2)?)?,
-                    modified: row.get(3)?,
-                },
-                vectors: decode(&row.get::<_, Vec<u8>>(1)?)?,
-            });
-        }
-        Ok(entries)
+        read_entries(&self.db, &self.root, &self.root)
     }
 
     /// Only evict unseen rows for media whose inventory finished in this session.
@@ -167,6 +144,18 @@ impl Index {
         path: &Path,
         encode: impl FnOnce(File) -> Result<Vec<f32>>,
     ) -> Result<Entry> {
+        Ok(self
+            .checkpoint(path, true, encode)?
+            .expect("search requests the vectors on a cache hit"))
+    }
+
+    /// A background cache hit marks the row seen without reading its vector blob.
+    pub(super) fn checkpoint(
+        &mut self,
+        path: &Path,
+        read_cached: bool,
+        encode: impl FnOnce(File) -> Result<Vec<f32>>,
+    ) -> Result<Option<Entry>> {
         let key = path
             .strip_prefix(&self.root)?
             .to_str()
@@ -180,7 +169,16 @@ impl Index {
             size: meta.len(),
             modified: stamp,
         };
-        let own = lookup(&self.db, key, size, stamp)?;
+        if !read_cached && self.db.prepare_cached(
+            "INSERT OR IGNORE INTO seen SELECT path FROM files WHERE path=? AND size=? AND mtime=?"
+        )?.execute(params![key, size, stamp])? != 0 {
+            return Ok(None);
+        }
+        let own = if read_cached {
+            lookup(&self.db, key, size, stamp)?
+        } else {
+            None
+        };
         let vectors = if let Some(bytes) = own {
             decode(&bytes)?
         } else if let Some(bytes) = self.related.find(path, size, stamp)? {
@@ -209,7 +207,7 @@ impl Index {
         self.db
             .prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
             .execute([key])?;
-        Ok(Entry { hit, vectors })
+        Ok(Some(Entry { hit, vectors }))
     }
     fn store(&self, key: &str, size: i64, stamp: i64, bytes: &[u8]) -> Result<()> {
         self.db
@@ -217,6 +215,62 @@ impl Index {
             .execute(params![key, size, stamp, bytes])?;
         Ok(())
     }
+}
+
+pub(super) fn library_entries(store: &Path, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
+    let path = index_path(store, root);
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // The first reader may arrive between SQLite creating the file and committing its schema.
+    if !db.table_exists(None, "files")? {
+        return Ok(Vec::new());
+    }
+    read_entries(&db, root, scope)
+}
+
+fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
+    let relative = scope
+        .strip_prefix(root)?
+        .to_str()
+        .context("Invalid search scope")?;
+    let mut stmt;
+    let mut rows = if relative.is_empty() {
+        stmt = db.prepare("SELECT path, vectors, size, mtime FROM files ORDER BY path")?;
+        stmt.query([])?
+    } else {
+        // Paths are SQLite BINARY text keys. Bound the primary-key scan to descendants,
+        // including literal wildcard characters and excluding siblings with the same prefix.
+        let separator = std::path::MAIN_SEPARATOR;
+        let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
+        stmt = db.prepare("SELECT path, vectors, size, mtime FROM files WHERE path >= ? AND path < ? ORDER BY path")?;
+        stmt.query(params![
+            format!("{relative}{separator}"),
+            format!("{relative}{after}")
+        ])?
+    };
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let relative = PathBuf::from(row.get::<_, String>(0)?);
+        ensure!(
+            !relative.as_os_str().is_empty()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "Invalid cached search path"
+        );
+        let path = root.join(relative);
+        entries.push(Entry {
+            hit: Hit {
+                path,
+                size: u64::try_from(row.get::<_, i64>(2)?)?,
+                modified: row.get(3)?,
+            },
+            vectors: decode(&row.get::<_, Vec<u8>>(1)?)?,
+        });
+    }
+    Ok(entries)
 }
 
 fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<Vec<u8>>> {
@@ -376,5 +430,31 @@ mod tests {
         delete_index(&list[0].path).unwrap();
         assert!(path.exists());
         assert!(catalog(&store).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    #[test]
+    fn searching_a_prepared_subfolder_uses_only_its_local_vectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let scope = root.join("art");
+        let store = tmp.path().join("store");
+        for dir in [&scope, &root.join("artwork")] {
+            fs::create_dir_all(dir).unwrap();
+            let path = dir.join("sea.md");
+            fs::write(&path, "ocean").unwrap();
+            Index::open(&store, &root)
+                .unwrap()
+                .vectors(&path, |_| Ok(vec![0.25; WIDTH]))
+                .unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+        let entries = library_entries(&store, &root, &scope).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].hit.path, scope.join("sea.md"));
     }
 }

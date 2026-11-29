@@ -31,8 +31,23 @@ pub(super) struct Inventory {
 
 impl Inventory {
     pub(super) fn discover(tree: &Tree) -> Self {
+        Self::within(tree, NodeId::ROOT, None)
+    }
+
+    pub(super) fn within(tree: &Tree, top: NodeId, excluded: Option<&Path>) -> Self {
+        if excluded.is_some_and(|dir| tree.abs_path(top).starts_with(dir)) {
+            return Self::default();
+        }
+        let skip = excluded
+            .and_then(|dir| tree.find_abs(dir))
+            .map(|id| tree.subtree(id));
         let mut inventory = Self::default();
-        for id in tree.ids() {
+        let range = tree.subtree(top);
+        for id in tree.ids().skip(range.start).take(range.len()).filter(|id| {
+            !skip
+                .as_ref()
+                .is_some_and(|range| range.contains(&id.index()))
+        }) {
             let kind = tree.kind(id);
             if kind != Kind::File {
                 inventory.unreadable |= kind == Kind::Unreadable;
@@ -73,12 +88,12 @@ impl Inventory {
             &mut self.text
         }
     }
-    pub(super) fn record_file(
+    pub(super) fn record_file<T>(
         &mut self,
         image: bool,
-        outcome: anyhow::Result<Entry>,
+        outcome: anyhow::Result<T>,
         path: impl FnOnce() -> String,
-    ) -> Option<Entry> {
+    ) -> Option<T> {
         let group = self.group(image);
         match outcome {
             Ok(entry) => {
@@ -151,14 +166,14 @@ mod tests {
         let (id, image) = inventory.next(KindFilter::Text).unwrap();
         assert_eq!(tree.name(id), "notes.md");
         assert!(!image);
-        inventory.record_file(image, Err(anyhow::anyhow!("unreadable text")), || {
+        inventory.record_file::<()>(image, Err(anyhow::anyhow!("unreadable text")), || {
             tree.path(id)
         });
         assert!(inventory.next(KindFilter::Text).is_none());
         assert!(!inventory.finished());
         while let Some((id, image)) = inventory.next(KindFilter::All) {
             assert!(image);
-            inventory.record_file(image, Err(anyhow::anyhow!("unreadable image")), || {
+            inventory.record_file::<()>(image, Err(anyhow::anyhow!("unreadable image")), || {
                 tree.path(id)
             });
         }

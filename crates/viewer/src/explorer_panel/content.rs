@@ -1,6 +1,7 @@
 //! A submitted content query names its source. The folder tree and its
 //! filename filter continue to work while inference runs on a worker.
 mod controls;
+mod library;
 mod render;
 mod storage;
 
@@ -26,6 +27,7 @@ enum Phase {
     Matches(Results),
     Paused,
     Pausing,
+    WaitingForWriter,
     Error(String),
     Unavailable(String),
     Ready,
@@ -40,10 +42,70 @@ enum Notice {
     Dismissed,
 }
 
+enum Commands {
+    Manual(Sender<Query>),
+    Library(PathBuf, Sender<search::library::Read>),
+}
+impl Commands {
+    fn send(&self, query: Query) -> bool {
+        match self {
+            Self::Manual(tx) => tx.send(query).is_ok(),
+            Self::Library(_, tx) => tx.send(search::library::Read::Query(query)).is_ok(),
+        }
+    }
+}
+
 struct Job {
     stop: Arc<AtomicBool>,
-    queries: Sender<Query>,
+    queries: Commands,
 }
+impl Job {
+    fn launch(
+        mut request: Request,
+        root: Option<&Path>,
+        events: futures::channel::mpsc::UnboundedSender<Result<Option<Event>, String>>,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&stop);
+        let thread = std::thread::Builder::new().name("content-search".into());
+        let updates = events.clone();
+        let publish = move |event| {
+            let _alive = updates.unbounded_send(Ok(Some(event)));
+        };
+        let done = move |outcome: anyhow::Result<()>| {
+            let _done = events.unbounded_send(outcome.map(|()| None).map_err(|e| format!("{e:#}")));
+        };
+        let queries = if !request.download
+            && let (Some(root), Some(scope)) = (root, &request.folder)
+        {
+            let (sender, rx) = mpsc::channel();
+            let commands = Commands::Library(root.to_owned(), sender);
+            let root = root.to_owned();
+            let scope = scope.clone();
+            thread.spawn(move || {
+                done(search::library::search(
+                    &request.store,
+                    &root,
+                    &scope,
+                    request.query,
+                    &cancel,
+                    &rx,
+                    |r| publish(Event::Results(r)),
+                ));
+            })?;
+            commands
+        } else {
+            let (sender, rx) = mpsc::channel();
+            if root.is_some() && request.download {
+                request.folder = None;
+            }
+            thread.spawn(move || done(search::run(request, &cancel, &rx, publish)))?;
+            Commands::Manual(sender)
+        };
+        Ok(Self { stop, queries })
+    }
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -54,6 +116,7 @@ pub(super) struct Content {
     pub(super) enabled: bool,
     pub(super) input: Entity<InputState>,
     phase: Phase,
+    library: library::Library,
     folder: Option<PathBuf>,
     query: String,
     scope: Option<PathBuf>,
@@ -73,11 +136,19 @@ pub(super) struct Content {
 
 impl Content {
     pub(super) fn new(
-        store: Option<PathBuf>,
+        session: &crate::Session,
         window: &mut Window,
         cx: &mut Context<ExplorerPanel>,
     ) -> Self {
+        let store = session.search_dir.clone();
+        let installed = store.as_deref().is_some_and(search::installed);
         Self {
+            library: library::Library::new(
+                session.indexing_paused,
+                session
+                    .index_executor
+                    .map_or_else(|| cx.background_executor().clone(), |factory| factory()),
+            ),
             store,
             saved_bytes: 0,
             selected: None,
@@ -95,7 +166,7 @@ impl Content {
             notice: Notice::Collapsed,
             job: None,
             generation: 0,
-            installed: false,
+            installed,
         }
     }
 }
@@ -163,15 +234,13 @@ impl ExplorerPanel {
             return;
         };
         if self.content.folder.as_ref() == Some(&folder)
-            && self.content.indexed_generation == self.state.read(cx).staged().0
             && let Some(job) = &self.content.job
-            && job
-                .queries
-                .send(Query {
-                    text: query.clone(),
-                    kind: self.content.kind,
-                })
-                .is_ok()
+            && (matches!(job.queries, Commands::Library(_, _))
+                || self.content.indexed_generation == self.state.read(cx).staged().0)
+            && job.queries.send(Query {
+                text: query.clone(),
+                kind: self.content.kind,
+            })
         {
             self.content.query = query;
             cx.notify();
@@ -208,11 +277,12 @@ impl ExplorerPanel {
                     }
                 }
                 if self.content.installed
-                    && self
-                        .content
-                        .folder
-                        .as_deref()
-                        .is_some_and(|root| search::index_path(&store, root).is_file())
+                    && (self.library_scope().is_some()
+                        || self
+                            .content
+                            .folder
+                            .as_deref()
+                            .is_some_and(|root| search::index_path(&store, root).is_file()))
                 {
                     self.start_content(cx);
                     return;
@@ -250,6 +320,11 @@ impl ExplorerPanel {
                 return;
             }
         };
+        if self.library_writer_stopping() {
+            self.content.phase = Phase::WaitingForWriter;
+            cx.notify();
+            return;
+        }
         let folder = self.content.folder.clone();
         let request = Request {
             store,
@@ -258,30 +333,22 @@ impl ExplorerPanel {
             show_ignored: self.state.read(cx).shows_ignored(),
             download: !self.content.installed,
         };
-        let (commands, queries) = mpsc::channel();
         let (tx, mut events) = futures::channel::mpsc::unbounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&stop);
-        let launched = std::thread::Builder::new()
-            .name("content-search".into())
-            .spawn(move || {
-                let outcome = search::run(request, &cancel, &queries, |event| {
-                    let _sent = tx.unbounded_send(Ok(Some(event)));
-                });
-                let _sent = tx.unbounded_send(outcome.map(|()| None).map_err(|e| format!("{e:#}")));
-            });
-        if let Err(error) = launched {
-            self.content.phase = Phase::Error(error.to_string());
-            cx.notify();
-            return;
+        let root = self.library_scope();
+        if let Some(root) = &root {
+            self.listen_to_library(root);
+        }
+        match Job::launch(request, root.as_deref(), tx) {
+            Ok(job) => self.content.job = Some(job),
+            Err(error) => {
+                self.content.phase = Phase::Error(error.to_string());
+                cx.notify();
+                return;
+            }
         }
         self.content.indexed_generation = self.state.read(cx).staged().0;
         self.content.generation += 1;
         let generation = self.content.generation;
-        self.content.job = Some(Job {
-            stop,
-            queries: commands,
-        });
         self.content.phase = Phase::Working(
             if self.content.installed {
                 "Preparing search…"
@@ -337,6 +404,11 @@ impl ExplorerPanel {
             Ok(None) => {
                 self.content.job = None;
                 self.content.installed = true;
+                self.schedule_library(cx);
+                if self.content.folder.is_some() && self.library_scope().is_some() {
+                    self.start_content(cx);
+                    return;
+                }
                 Phase::Ready
             }
             Err(s) => {
@@ -357,7 +429,9 @@ impl ExplorerPanel {
     }
 
     fn open_hit(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if matches!(&self.content.phase, Phase::Matches(r) if r.unavailable.is_some()) {
+        if self.offline_reader()
+            || matches!(&self.content.phase, Phase::Matches(r) if r.unavailable.is_some())
+        {
             return;
         }
         self.content.selected = Some(path.to_owned());

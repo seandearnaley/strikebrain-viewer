@@ -43,7 +43,16 @@ struct StateFile {
     window: Option<WindowFile>,
     #[serde(default = "checks_updates")]
     check_updates: bool,
+    content_indexing: IndexingMode,
     last_update_check: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IndexingMode {
+    #[default]
+    Automatic,
+    OnDemand,
 }
 
 /// A file saved before updates checks for them.
@@ -214,6 +223,11 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         explorer_hidden: saved.explorer_hidden,
         window: saved.window.as_ref().and_then(window_file),
         check_updates: saved.check_updates,
+        content_indexing: if saved.indexing_paused {
+            IndexingMode::OnDemand
+        } else {
+            IndexingMode::Automatic
+        },
         last_update_check: saved.last_update_check,
     };
     serde_json::to_vec_pretty(&file).map_err(io::Error::other)
@@ -307,6 +321,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         explorer_hidden: file.explorer_hidden,
         window: file.window.and_then(saved_window),
         check_updates: file.check_updates,
+        indexing_paused: matches!(file.content_indexing, IndexingMode::OnDemand),
         last_update_check: file.last_update_check,
     })
 }
@@ -346,6 +361,7 @@ fn from_version_1(file: StateFileV1) -> StateFile {
         explorer_hidden: false,
         window: file.window,
         check_updates: checks_updates(),
+        content_indexing: IndexingMode::Automatic,
         last_update_check: None,
     }
 }

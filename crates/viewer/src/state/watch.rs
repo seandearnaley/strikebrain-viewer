@@ -260,7 +260,7 @@ fn watch(
                 let paths: Vec<PathBuf> = event
                     .paths
                     .into_iter()
-                    .filter(|path| !quiet.contains(path))
+                    .filter(|path| !quiet.iter().any(|ignored| path.starts_with(ignored)))
                     .collect();
                 if paths.is_empty() {
                     return;

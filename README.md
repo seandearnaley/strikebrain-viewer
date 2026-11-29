@@ -38,11 +38,13 @@ Click a folder in the sidebar to preview its contents. Up and Down preview each 
 
 ## Search file contents
 
-Choose **Contents** beside the explorer search field. **Search in** names the folder and includes its subfolders. Click the folder name to switch locations. Select **All**, **Images**, or **Text**, enter a description and press Return. On first use, **Download & Index** installs Google’s EmbeddingGemma 2 model (1.52 GB) and indexes the selected media on your device. Files and queries stay local.
+Once you install the local search model, adding a top-level folder prepares its images and text for search in the background. Reopening the viewer checks those folders for changes. Browsing into a subfolder or opening an individual file doesn’t start another indexing job.
 
-Matches arrive as files are indexed. Use **Relevance** to sort the best 20 matches by name, modification time or size. Click a match to preview it, or press Down from the search field and browse with the arrow keys. Click the skipped-file count for details, or dismiss its notice. **Skipped** reopens the details.
+Choose **Contents** beside the search field. **Search in** names the folder and includes its subfolders. Click the folder name to change the scope. Select **All**, **Images**, or **Text**, enter a description and press Return. On first use, **Download & Index** asks to install Google’s EmbeddingGemma 2 model (1.52 GB). Files and queries stay on your device.
 
-Switching media types continues from completed files. Searches in overlapping folders reuse compatible entries for files with the same size and modification time. **More → Content Search…** manages the model and folder indexes. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
+You can search an index while it grows. Click a match to preview it or press Down from the search field to browse the best 20 matches. **Relevance** also offers sorting by name, modification time and size.
+
+The sidebar shows which folder is indexing. **Details** opens per-folder progress and skipped files. You can dismiss a notice and find its details later under **More → Content Search…**. Turn off **Index folders automatically** there or during setup to index only the folders and media types you explicitly search. Unchanged files reuse their saved embeddings. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
 
 ## Keys
 

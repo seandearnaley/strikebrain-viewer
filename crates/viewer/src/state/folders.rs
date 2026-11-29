@@ -533,6 +533,13 @@ impl AppState {
             .map(|row| row.min(rows.len().saturating_sub(1)))
             .and_then(|at| Some((*rows.get(at)?, at)));
         let none_left = explorer.tree().folders().len() == 0;
+        if self
+            .folders
+            .iter()
+            .any(|folder| folder.path == path && !folder.file)
+        {
+            cx.emit(super::LibraryChange::Removed(path.clone()));
+        }
         self.folders.retain(|folder| folder.path != path);
         if self
             .pending_link

@@ -299,7 +299,7 @@ impl AppState {
         // are there.
         let first = !folder.shown && self.folder_node(&old).is_none();
         if first && self.listed(&path).is_some() {
-            let asked = self.take_folder(key);
+            let asked = self.take_folder(key, cx);
             self.settle_asked_inside(asked, cx);
             self.landed(cx);
             self.settle_asked_files(cx);
@@ -318,7 +318,7 @@ impl AppState {
                 .map(|other| other.key)
                 .collect();
             for each in taken {
-                let asked = self.take_folder(each);
+                let asked = self.take_folder(each, cx);
                 if let Some(folder) = self.folder_mut(key) {
                     folder.asked_inside.extend(asked);
                 }
@@ -350,6 +350,9 @@ impl AppState {
         folder.path.clone_from(&path);
         let readable = error.is_none();
         folder.error = error.map(Into::into);
+        if !folder.file {
+            super::LibraryChange::listed(&tree, readable, cx);
+        }
         let waiting = if readable {
             folder.waiting.take()
         } else {
@@ -444,11 +447,19 @@ impl AppState {
 
     /// Takes the folder `key` out of the list, stopping its scan and its
     /// watcher, and gives back what was asked for inside it meanwhile.
-    fn take_folder(&mut self, key: u64) -> Vec<(PathBuf, Option<SavedFolder>)> {
+    fn take_folder(
+        &mut self,
+        key: u64,
+        cx: &mut Context<Self>,
+    ) -> Vec<(PathBuf, Option<SavedFolder>)> {
         let Some(at) = self.folders.iter().position(|folder| folder.key == key) else {
             return Vec::new();
         };
-        std::mem::take(&mut self.folders.remove(at).asked_inside)
+        let mut removed = self.folders.remove(at);
+        if removed.shown && !removed.file {
+            cx.emit(super::LibraryChange::Removed(removed.path.clone()));
+        }
+        std::mem::take(&mut removed.asked_inside)
     }
 
     /// The sizes of the folder `key` on screen are in. Under a Size sort
@@ -590,6 +601,48 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(tops.borrow().last(), Some(&0));
+    }
+
+    #[gpui_kit::test]
+    fn only_top_level_directory_listings_drive_library_indexing(cx: &mut TestAppContext) {
+        use crate::state::LibraryChange::{self, Listed, Removed, Unavailable};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = explorer::canonical(tmp.path()).unwrap();
+        let root = base.join("art");
+        let child = root.join("paintings");
+        let file = base.join("standalone.txt");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(&file, "text").unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&state, move |_, event: &LibraryChange, _| {
+                seen.borrow_mut().push(event.clone());
+            })
+        });
+        state.update(cx, |s, cx| {
+            s.open_paths(vec![root.clone(), file], vec![], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), [Listed(root.clone())]);
+        state.update(cx, |s, cx| s.open_paths(vec![child], vec![], cx));
+        cx.run_until_parked();
+        assert_eq!(events.borrow().len(), 1);
+        std::fs::rename(&root, base.join("offline")).unwrap();
+        state.update(cx, AppState::refresh);
+        cx.run_until_parked();
+        assert_eq!(events.borrow().last(), Some(&Unavailable(root.clone())));
+        std::fs::rename(base.join("offline"), &root).unwrap();
+        state.update(cx, AppState::refresh);
+        cx.run_until_parked();
+        assert_eq!(events.borrow().last(), Some(&Listed(root.clone())));
+        state.update(cx, |s, cx| {
+            let top = s.folder_node(&root).unwrap();
+            s.remove_folder(top, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(events.borrow().last(), Some(&Removed(root)));
     }
 
     #[test]
