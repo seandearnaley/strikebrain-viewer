@@ -1,9 +1,11 @@
 //! Folder scope, result ordering and the nonblocking index-issue disclosure.
 use super::{ExplorerPanel, Notice, Order, Phase};
 use gpui_kit::assets::IconName as Icons;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div, prelude::*,
 };
@@ -123,19 +125,7 @@ impl ExplorerPanel {
                             .on_click(move |_, window, cx| {
                                 let _alive = panel.update(cx, |this, cx| {
                                     this.content.order = choice;
-                                    if let Phase::Matches(r) = &this.content.phase {
-                                        this.content.visible = choice.sorted(&r.hits);
-                                        if let Some(i) =
-                                            this.content.visible.iter().position(|path| {
-                                                Some(path) == this.content.selected.as_ref()
-                                            })
-                                        {
-                                            this.content.result_scroll.scroll_to_item(
-                                                i,
-                                                gpui_kit::ScrollStrategy::Nearest,
-                                            );
-                                        }
-                                    }
+                                    this.content.refresh_order();
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 });
@@ -144,25 +134,71 @@ impl ExplorerPanel {
                 }
                 menu
             });
-        let text = match count {
-            1 => "1 match".into(),
-            20 => "Top 20 matches".into(),
-            n => format!("{n} matches"),
+        let limit = self.content.limit;
+        let panel = cx.weak_entity();
+        let count_label = if count == limit {
+            format!("Top {limit} matches")
+        } else if count == 1 {
+            "1 match".to_owned()
+        } else {
+            format!("{count} matches")
         };
+        let count_menu = Button::new("match-limit")
+            .xsmall()
+            .ghost()
+            .label(count_label)
+            .child(Icon::new(IconName::ChevronDown).size_3())
+            .tooltip(format!("Show up to {limit} best matches"))
+            .accessibility_label("Number of best matches")
+            .dropdown_menu(move |mut menu, _, _| {
+                for n in [20, 50, 100] {
+                    let panel = panel.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Top {n}"))
+                            .checked(n == limit)
+                            .on_click(move |_, _, cx| {
+                                let _alive = panel.update(cx, |this, cx| {
+                                    this.content.limit = n;
+                                    this.content.refresh_order();
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        let views = ButtonGroup::new("result-views").compact().small().children(
+            [
+                ("results-gallery", "Gallery view", Icons::LayoutGrid, true),
+                ("results-list", "List view", Icons::List, false),
+            ]
+            .map(|(id, label, icon, gallery)| {
+                Button::new(id)
+                    .icon(icon)
+                    .tooltip(label)
+                    .accessibility_label(label)
+                    .selected(self.content.gallery == gallery)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.content.gallery = gallery;
+                        if !gallery {
+                            this.content.columns = 1;
+                        }
+                        this.content.refresh_order();
+                        cx.notify();
+                    }))
+            }),
+        );
         h_flex()
             .items_center()
             .justify_between()
             .flex_wrap()
+            .gap_1()
             .border_t_1()
             .border_color(cx.theme().border)
             .px_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text),
-            )
+            .child(count_menu)
             .child(sort)
+            .child(views)
             .into_any_element()
     }
 

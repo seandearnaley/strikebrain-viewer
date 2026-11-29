@@ -42,9 +42,18 @@ impl Grid {
     /// The grid for `tiles` tiles in a pane of `pane` size on a display of
     /// `scale` device pixels to a pixel.
     pub(crate) fn new(pane: Size<Pixels>, tiles: usize, scale: f32) -> Self {
+        Self::with_minimum(pane, tiles, scale, MIN_TILE)
+    }
+
+    pub(crate) fn with_minimum(
+        pane: Size<Pixels>,
+        tiles: usize,
+        scale: f32,
+        minimum: Pixels,
+    ) -> Self {
         let inner = (pane.width - GAP * 2.).max(px(1.));
         // Every column but the first brings a gap with it.
-        let fit = ((inner + GAP) / (MIN_TILE + GAP)).floor();
+        let fit = ((inner + GAP) / (minimum + GAP)).floor();
         let columns = whole(fit).max(1);
         let gaps = GAP * count(columns - 1);
         let width = ((inner - gaps) / count(columns)).floor().max(px(1.));

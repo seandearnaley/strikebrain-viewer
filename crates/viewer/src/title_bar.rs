@@ -221,29 +221,26 @@ fn more(state: &AppState, open: bool, automatic: Option<bool>) -> impl IntoEleme
         .tooltip("More")
         .accessibility_label("More")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-            menu.menu(
-                "Content Search…",
-                Box::new(crate::keys::ManageContentSearch),
-            )
-            .when(open, |menu| {
-                menu.menu_with_disabled(expand, Box::new(ExpandAll), !has_tree)
-                    .menu_with_disabled("Collapse All", Box::new(CollapseAll), !has_tree)
-                    .separator()
-                    .menu_with_check("Show Ignored", shows_ignored, Box::new(ToggleShowIgnored))
-                    .menu("Refresh", Box::new(Refresh))
-                    .separator()
-                    .menu_with_disabled(select, Box::new(SelectAllFiles), !has_tree)
-                    .menu_with_disabled("Deselect All", Box::new(DeselectAll), !checked)
-            })
-            .when_some(automatic, |menu, on| {
-                menu.when(open, PopupMenu::separator)
-                    .menu("Check for Updates…", Box::new(CheckForUpdates))
-                    .menu_with_check(
-                        "Check Automatically",
-                        on,
-                        Box::new(ToggleCheckAutomatically),
-                    )
-            })
+            menu.menu("Content Search…", Box::new(crate::keys::OpenContentSearch))
+                .when(open, |menu| {
+                    menu.menu_with_disabled(expand, Box::new(ExpandAll), !has_tree)
+                        .menu_with_disabled("Collapse All", Box::new(CollapseAll), !has_tree)
+                        .separator()
+                        .menu_with_check("Show Ignored", shows_ignored, Box::new(ToggleShowIgnored))
+                        .menu("Refresh", Box::new(Refresh))
+                        .separator()
+                        .menu_with_disabled(select, Box::new(SelectAllFiles), !has_tree)
+                        .menu_with_disabled("Deselect All", Box::new(DeselectAll), !checked)
+                })
+                .when_some(automatic, |menu, on| {
+                    menu.when(open, PopupMenu::separator)
+                        .menu("Check for Updates…", Box::new(CheckForUpdates))
+                        .menu_with_check(
+                            "Check Automatically",
+                            on,
+                            Box::new(ToggleCheckAutomatically),
+                        )
+                })
         })
 }
 

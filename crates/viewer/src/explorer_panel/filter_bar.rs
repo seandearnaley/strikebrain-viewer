@@ -106,7 +106,21 @@ impl ExplorerPanel {
                     .child(self.scope_selector(cx)),
             )
             .when(self.content.enabled, |panel| {
-                panel.child(self.scope_control(cx))
+                panel.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().min_w_0().flex_1().child(self.scope_control(cx)))
+                        .child(
+                            Button::new("index-settings")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Settings)
+                                .accessibility_label("Index settings")
+                                .tooltip("Index settings")
+                                .on_click(cx.listener(|this, _, _, cx| this.manage_content(cx))),
+                        ),
+                )
             })
             .child(kinds)
     }

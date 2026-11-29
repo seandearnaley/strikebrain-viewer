@@ -40,11 +40,13 @@ Click a folder in the sidebar to preview its contents. Up and Down preview each 
 
 Once you install the local search model, adding a top-level folder prepares its images and text for search in the background. Reopening the viewer checks those folders for changes. Browsing into a subfolder or opening an individual file doesn’t start another indexing job.
 
-Choose **Contents** beside the search field. **Search in** names the folder and includes its subfolders. Click the folder name to change the scope. Select **All**, **Images**, or **Text**, enter a description and press Return. On first use, **Download & Index** asks to install Google’s EmbeddingGemma 2 model (1.52 GB). Files and queries stay on your device.
+Choose **More → Content Search…** or **Contents** beside the search field. **Search in** starts at the added folder. Choose a subfolder to narrow the results within that folder's index. Select **All**, **Images**, or **Text**, enter a description and press Return. On first use, **Download & Index** asks to install Google’s EmbeddingGemma 2 model (1.52 GB). Files and queries stay on your device.
 
-You can search an index while it grows. Click a match to preview it or press Down from the search field to browse the best 20 matches. **Relevance** also offers sorting by name, modification time and size.
+Results appear as a thumbnail gallery. Switch to **List** for filenames, locations and sizes. The match-count menu offers the top 20, 50 or 100 within the selected media type. **Relevance** also offers sorting those matches by name, modification time or size. Click a match to preview it. Down from the search field moves into the results, where the arrow keys browse the previews.
 
-The sidebar shows which folder is indexing. **Details** opens per-folder progress and skipped files. You can dismiss a notice and find its details later under **More → Content Search…**. Turn off **Index folders automatically** there or during setup to index only the folders and media types you explicitly search. Unchanged files reuse their saved embeddings. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
+The sidebar shows the active folder and file. Background indexing processes images first. Text is embedded in passages, so one large file can take minutes. The viewer shows its percentage and saves completed passages in the local index. An interrupted pass can reuse them when it resumes. **Index settings** beside the folder selector and **Details** on an indexing notice open folder progress, skipped files and the automatic-indexing switch. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
+
+**Show Diagnostic Log** in Index Settings reveals `content-search/diagnostics/search.jsonl` in the app’s local data directory. It records worker starts and exits, file paths and errors, elapsed times, long-document progress, and result-ranking timings. It keeps the current and previous log, up to 4 MiB each. Logging is local. If you share a log for troubleshooting, it contains names and paths from your library.
 
 ## Keys
 

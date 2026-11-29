@@ -1,7 +1,9 @@
 //! Each file is visited at most once per session. A narrow search leaves the
 //! other queue untouched until the user asks for that kind.
+use anyhow::Context as _;
 use explorer::{Kind, KindFilter, NodeId, Tree, is_binary_extension, is_image_extension};
 use std::collections::VecDeque;
+use std::io::Read as _;
 use std::path::Path;
 
 use super::{Entry, Results, results::Query};
@@ -30,13 +32,27 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
-    pub(super) fn for_source(tree: &Tree, top: NodeId, store: &Path) -> anyhow::Result<Self> {
-        Ok(Self::within(tree, top, &explorer::canonical(store)?))
+    pub(super) fn for_source(
+        tree: &Tree,
+        top: NodeId,
+        store: &Path,
+        log: &super::Journal,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<Self> {
+        Self::within(tree, top, &explorer::canonical(store)?, |path| {
+            anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Paused");
+            log.processing(path, || sniff(path))
+        })
     }
 
-    fn within(tree: &Tree, top: NodeId, excluded: &Path) -> Self {
+    fn within(
+        tree: &Tree,
+        top: NodeId,
+        excluded: &Path,
+        mut inspect: impl FnMut(&Path) -> anyhow::Result<anyhow::Result<bool>>,
+    ) -> anyhow::Result<Self> {
         if tree.abs_path(top).starts_with(excluded) {
-            return Self::default();
+            return Ok(Self::default());
         }
         let skip = tree.find_abs(excluded).map(|id| tree.subtree(id));
         let mut inventory = Self::default();
@@ -56,25 +72,29 @@ impl Inventory {
                 .and_then(|e| e.to_str())
                 .unwrap_or_default();
             if !is_binary_extension(ext) && !ext.eq_ignore_ascii_case("svg") {
-                inventory
-                    .group(is_image_extension(ext))
-                    .pending
-                    .push_back(id);
+                let picture = if ext.is_empty() {
+                    let path = tree.abs_path(id);
+                    match inspect(&path)? {
+                        Ok(picture) => picture,
+                        Err(error) => {
+                            inventory
+                                .record_file::<()>(false, Err(error), || tree.path_from(top, id))?;
+                            continue;
+                        }
+                    }
+                } else {
+                    is_image_extension(ext)
+                };
+                inventory.group(picture).pending.push_back(id);
             }
         }
-        inventory
+        Ok(inventory)
     }
 
     pub(super) fn from_cached(entries: &[Entry]) -> Self {
         let mut inventory = Self::default();
         for entry in entries {
-            let ext = entry
-                .hit
-                .path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default();
-            inventory.group(is_image_extension(ext)).indexed += 1;
+            inventory.group(entry.hit.image).indexed += 1;
         }
         inventory
     }
@@ -98,7 +118,12 @@ impl Inventory {
                 group.indexed += 1;
                 Ok(Some(entry))
             }
-            Err(error) if error.is::<rusqlite::Error>() => Err(error),
+            Err(error)
+                if error.is::<rusqlite::Error>()
+                    || error.is::<super::diagnostics::JournalError>() =>
+            {
+                Err(error)
+            }
             Err(error) => {
                 group.failed += 1;
                 if group.details.len() < ISSUE_LIMIT {
@@ -113,14 +138,29 @@ impl Inventory {
         let image = match kind {
             KindFilter::Text => false,
             KindFilter::Images => true,
-            KindFilter::All => match (self.images.pending.front(), self.text.pending.front()) {
-                (Some(i), Some(t)) => i < t,
-                (Some(_), None) => true,
-                _ => false,
-            },
+            KindFilter::All => !self.images.pending.is_empty(),
         };
         self.group(image).pending.pop_front().map(|id| (id, image))
     }
+    pub(super) fn processing(
+        &self,
+        query: &Query,
+        name: &str,
+        bytes: usize,
+        total: usize,
+    ) -> Results {
+        let mut counts = self.results(query);
+        counts.total += 1;
+        counts.complete = false;
+        counts.active_file = Some(
+            bytes
+                .saturating_mul(100)
+                .checked_div(total)
+                .map_or_else(|| name.to_owned(), |percent| format!("{name} · {percent}%")),
+        );
+        counts
+    }
+
     pub(super) fn finished(&self) -> bool {
         self.images.pending.is_empty() && self.text.pending.is_empty()
     }
@@ -151,9 +191,39 @@ impl Inventory {
     }
 }
 
+fn sniff(path: &Path) -> anyhow::Result<bool> {
+    let (file, _) =
+        crate::stage::load::open_regular(path)?.context("File is no longer readable")?;
+    let mut head = Vec::with_capacity(12);
+    file.take(12).read_to_end(&mut head)?;
+    Ok(explorer::viewer_for("", &head) == explorer::Viewer::Image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_search_includes_extensionless_photos_and_excludes_extensionless_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(tmp.path().join("untitled"), b"\xff\xd8\xff\xe0").unwrap();
+        std::fs::write(tmp.path().join("README"), b"words").unwrap();
+        let tree =
+            explorer::scan(tmp.path(), explorer::ScanOptions::default(), &false.into()).unwrap();
+        let mut inventory =
+            Inventory::within(&tree, NodeId::ROOT, &store, |p| Ok(sniff(p))).unwrap();
+        let (id, _) = inventory
+            .next(KindFilter::Images)
+            .expect("image by signature");
+        assert_eq!(tree.name(id), "untitled");
+        assert!(inventory.next(KindFilter::Images).is_none());
+        assert_eq!(
+            tree.name(inventory.next(KindFilter::Text).unwrap().0),
+            "README"
+        );
+    }
 
     #[test]
     fn a_database_failure_interrupts_the_pass_instead_of_skipping_the_source_file() {
@@ -173,7 +243,11 @@ mod tests {
         let mut paths: Vec<&str> = images.iter().map(String::as_str).collect();
         paths.extend(["notes.md", "outline.svg"]);
         let tree = Tree::from_paths(&paths).unwrap();
-        let mut inventory = Inventory::within(&tree, NodeId::ROOT, Path::new("search-store"));
+        let mut inventory =
+            Inventory::within(&tree, NodeId::ROOT, Path::new("search-store"), |p| {
+                Ok(sniff(p))
+            })
+            .unwrap();
         let (id, image) = inventory.next(KindFilter::Text).unwrap();
         assert_eq!(tree.name(id), "notes.md");
         assert!(!image);

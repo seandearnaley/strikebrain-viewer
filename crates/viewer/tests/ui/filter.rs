@@ -323,6 +323,43 @@ fn content_scope_keeps_filename_search_independent(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn content_search_menu_in_a_subfolder_opens_the_root_with_media_filters(cx: &mut TestAppContext) {
+    let root = crate::folder(&[("album/photo.txt", "waves")]);
+    let store = tempfile::tempdir().unwrap();
+    let (window, view) = crate::open_app_with_session(
+        cx,
+        viewer::Launch::Folders(vec![root.path().to_owned()]),
+        viewer::Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+    let child = node(cx, &view, "album");
+    crate::double_click(cx, window, row(child));
+    assert_eq!(crate::current(cx, &view), Some(child));
+    cx.run_until_parked();
+    crate::click(cx, window, "more");
+    crate::choose_popup_item(cx, window, "Content Search…");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("content-folder").label(),
+            explorer::canonical(root.path()).unwrap().to_str()
+        );
+        assert!(w.find("content-kind").visible());
+        w.within("content-kind").click(ElementId::from(1usize), cx);
+    })
+    .unwrap();
+    crate::click(cx, window, "index-settings");
+    crate::click(cx, window, "search-done");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("content-kind").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn a_standalone_file_does_not_offer_an_empty_content_search_scope(cx: &mut TestAppContext) {
     let dir = crate::folder(&[("single.md", "just this file")]);
     let store = tempfile::tempdir().unwrap();

@@ -67,6 +67,9 @@ impl Library {
             active: None,
         }
     }
+    pub(super) fn roots(&self) -> impl Iterator<Item = &PathBuf> {
+        self.sources.iter().map(|s| &s.root)
+    }
     fn source(&mut self, root: &Path) -> Option<&mut Source> {
         self.sources.iter_mut().find(|s| s.root.as_path() == root)
     }
@@ -88,9 +91,11 @@ impl Library {
             .unwrap_or(active.root.as_os_str())
             .to_string_lossy();
         let source = self.sources.iter().find(|s| s.root == active.root)?;
-        let counts = source.counts.as_ref()?;
+        let Some(counts) = source.counts.as_ref() else {
+            return Some(format!("Preparing {name}…"));
+        };
         let done = counts.indexed + counts.failed;
-        if counts.complete || (!source.encoding && done == 0) {
+        if counts.complete {
             return None;
         }
         let verb = if source.encoding {
@@ -98,7 +103,12 @@ impl Library {
         } else {
             "Checking"
         };
-        Some(format!("{verb} {name} · {done} of {}", counts.total))
+        let mut status = format!("{verb} {name} · {done} of {}", counts.total);
+        if let Some(file) = &counts.active_file {
+            status.push_str(" · ");
+            status.push_str(file);
+        }
+        Some(status)
     }
 }
 
@@ -107,18 +117,15 @@ impl ExplorerPanel {
         self.content.library.paused
     }
 
-    pub(super) fn library_scope(&self) -> Option<PathBuf> {
+    pub(super) fn library_scope(&self, cx: &gpui_kit::App) -> Option<PathBuf> {
         let library = &self.content.library;
-        if library.paused {
-            return None;
-        }
-        let scope = self.content.folder.as_deref()?;
-        library
-            .sources
-            .iter()
-            .filter(|s| s.queue != QueueState::Excluded && scope.starts_with(s.root.as_path()))
-            .max_by_key(|s| s.root.as_path().components().count())
-            .map(|s| s.root.as_path().to_owned())
+        let owner = self.index_owner(self.content.folder.as_deref()?, cx)?;
+        (!library.paused
+            && !library
+                .sources
+                .iter()
+                .any(|s| s.root == owner && s.queue == QueueState::Excluded))
+        .then_some(owner)
     }
 
     pub(super) fn listen_to_library(&mut self, root: &Path) {
@@ -205,6 +212,10 @@ impl ExplorerPanel {
     }
 
     pub(super) fn schedule_library(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.content.phase, Phase::WaitingForWriter) && self.content.job.is_some() {
+            return;
+        }
+
         let library = &mut self.content.library;
         if library.paused || library.removing || !self.content.installed || library.active.is_some()
         {
@@ -265,13 +276,19 @@ impl ExplorerPanel {
             })
             .detach();
         cx.spawn(async move |this, cx| {
-            while let Some(event) = rx.next().await {
+            loop {
+                let event = rx
+                    .next()
+                    .await
+                    .unwrap_or_else(|| Err("Index worker stopped unexpectedly".into()));
+                let finished = !matches!(&event, Ok(Some(_)));
                 if this
                     .update(cx, |this, cx| match event {
                         Ok(Some(progress)) => this.library_progress(&root, progress, cx),
                         done => this.library_finished(&root, done.err(), cx),
                     })
                     .is_err()
+                    || finished
                 {
                     break;
                 }
@@ -400,7 +417,17 @@ impl ExplorerPanel {
     fn set_automatic(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.content.library.paused = !enabled;
         if enabled {
-            self.schedule_library(cx);
+            if self.content.installed
+                && self.library_scope(cx).is_some()
+                && let Some(job) = &self.content.job
+                && matches!(job.queries, Commands::Manual(_))
+            {
+                job.stop.store(true, Ordering::Relaxed);
+                let _wake = job.queries.send(self.live_query());
+                self.content.phase = Phase::WaitingForWriter;
+            } else {
+                self.schedule_library(cx);
+            }
         } else {
             self.content.library.stop();
         }

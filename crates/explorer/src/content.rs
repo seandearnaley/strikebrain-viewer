@@ -19,8 +19,8 @@ pub enum Viewer {
 
 /// Extensions shown as images and passed by the Images kind. Lowercase,
 /// without the dot.
-pub const IMAGE_EXTENSIONS: [&str; 10] = [
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg",
+pub const IMAGE_EXTENSIONS: [&str; 12] = [
+    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg",
 ];
 
 /// Extensions of formats that are not text and not shown as images, in
@@ -60,7 +60,7 @@ pub fn is_binary_extension(ext: &str) -> bool {
 
 /// How the stage shows the file called `name` whose first bytes are `head`
 /// (up to [`HEAD_LEN`]; fewer for a shorter file). An image extension wins;
-/// otherwise a NUL byte in `head` or a known binary extension means
+/// an extensionless raster image is recognized by its signature. Otherwise a NUL byte in `head` or a known binary extension means
 /// [`Viewer::Unsupported`], `md` and `markdown` are [`Viewer::Markdown`], and
 /// any other text is [`Viewer::Code`]. Extensions match in any case. The
 /// stage's own limits, such as the largest text file it opens, are applied
@@ -70,7 +70,7 @@ pub fn is_binary_extension(ext: &str) -> bool {
 #[must_use]
 pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     let ext = extension_of(name);
-    if is_image_extension(ext) {
+    if is_image_extension(ext) || (ext.is_empty() && raster_signature(head)) {
         Viewer::Image
     } else if head.contains(&0) || is_binary_extension(ext) {
         Viewer::Unsupported
@@ -79,6 +79,18 @@ pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     } else {
         Viewer::Code
     }
+}
+
+fn raster_signature(head: &[u8]) -> bool {
+    head.starts_with(b"\xff\xd8\xff")
+        || head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
+        || head.starts_with(b"II*\0")
+        || head.starts_with(b"MM\0*")
+        || head.starts_with(&[0, 0, 1, 0])
+        || (head.starts_with(b"BM") && head.get(6..10) == Some(&[0; 4]))
 }
 
 /// A byte count as the Size column shows it: whole bytes under 1 KB, then
@@ -136,7 +148,9 @@ mod tests {
     fn a_nul_byte_makes_any_other_file_unsupported() {
         assert_eq!(viewer_for("notes.txt", b"abc\0def"), Viewer::Unsupported);
         assert_eq!(viewer_for("README.md", b"# hi\0"), Viewer::Unsupported);
-        assert_eq!(viewer_for("blob", BINARY), Viewer::Unsupported);
+        assert_eq!(viewer_for("blob", b"unknown\0"), Viewer::Unsupported);
+        assert_eq!(viewer_for("untitled", BINARY), Viewer::Image);
+        assert_eq!(viewer_for("untitled", b"\xff\xd8\xff\xe0"), Viewer::Image);
     }
 
     #[test]

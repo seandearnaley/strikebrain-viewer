@@ -132,23 +132,7 @@ impl ExplorerPanel {
             .filter(|_| installed)
         {
             let path = source.root.as_path();
-            let status = if source.offline {
-                "Unavailable".into()
-            } else if source.queue == QueueState::Excluded {
-                "On demand".into()
-            } else if self.indexing_paused() && source.counts.as_ref().is_none_or(|r| !r.complete) {
-                "Paused".into()
-            } else if let Some(err) = &source.error {
-                err.clone()
-            } else if let Some(r) = &source.counts {
-                if r.complete {
-                    format!("{} indexed", r.indexed)
-                } else {
-                    format!("{} of {}", r.indexed + r.failed, r.total)
-                }
-            } else {
-                "Queued".into()
-            };
+            let status = source.status(self.indexing_paused());
             list = list.child(Self::index_row(
                 path,
                 Some(&status),
@@ -186,9 +170,24 @@ impl ExplorerPanel {
             }
         }
         for (root, (i, entry)) in stored {
+            let covered = self
+                .content
+                .library
+                .roots()
+                .filter(|owner| root.starts_with(owner))
+                .max_by_key(|owner| owner.components().count())
+                .map(|owner| {
+                    format!(
+                        "Previous subfolder index · covered by {}",
+                        owner
+                            .file_name()
+                            .unwrap_or(owner.as_os_str())
+                            .to_string_lossy()
+                    )
+                });
             list = list.child(Self::index_row(
                 root,
-                None,
+                covered.as_deref(),
                 Some((i, entry)),
                 format!("stored-source-{i}"),
                 cx,
@@ -259,5 +258,30 @@ impl ExplorerPanel {
                 .tooltip(format!("Delete the index for {}", entry.label))
             }))
             .into_any_element()
+    }
+}
+
+impl super::Source {
+    fn status(&self, paused: bool) -> String {
+        if self.offline {
+            "Unavailable".into()
+        } else if self.queue == QueueState::Excluded {
+            "On demand".into()
+        } else if paused && self.counts.as_ref().is_none_or(|r| !r.complete) {
+            "Paused".into()
+        } else if let Some(err) = &self.error {
+            err.clone()
+        } else if let Some(r) = &self.counts {
+            if r.complete {
+                format!("{} indexed", r.indexed)
+            } else {
+                let count = format!("{} of {}", r.indexed + r.failed, r.total);
+                r.active_file
+                    .as_ref()
+                    .map_or_else(|| count.clone(), |name| format!("{count} · {name}"))
+            }
+        } else {
+            "Queued".into()
+        }
     }
 }

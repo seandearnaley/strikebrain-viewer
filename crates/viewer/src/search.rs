@@ -1,5 +1,9 @@
 //! On-demand local content search. The worker owns inference and storage.
 //! GPUI receives bounded result lists and never opens source media here.
+mod diagnostics;
+use diagnostics::Journal;
+pub(crate) use diagnostics::path as diagnostics_path;
+use serde_json::json;
 mod encoder;
 mod index;
 mod inventory;
@@ -18,11 +22,14 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use explorer::{KindFilter, ScanOptions, scan};
+#[cfg(test)]
+use explorer::KindFilter;
+use explorer::{ScanOptions, scan};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Results {
     pub hits: Vec<Hit>,
+    pub active_file: Option<String>,
     pub indexed: usize,
     pub total: usize,
     pub failed: usize,
@@ -48,6 +55,7 @@ pub(crate) struct Entry {
 pub(crate) struct Request {
     pub store: PathBuf,
     pub folder: Option<PathBuf>,
+    pub owner: Option<PathBuf>,
     pub query: Query,
     pub show_ignored: bool,
     pub download: bool,
@@ -80,37 +88,43 @@ pub(crate) fn run(
     queries: &Receiver<Query>,
     mut emit: impl FnMut(Event),
 ) -> Result<()> {
+    let store = request.store.clone();
+    let folder = request.folder.clone();
+    Journal::run(&store, "content_search", folder.as_deref(), cancel, |log| {
+        run_logged(request, cancel, queries, &mut emit, log)
+    })
+}
+
+fn run_logged(
+    request: Request,
+    cancel: &AtomicBool,
+    queries: &Receiver<Query>,
+    mut emit: impl FnMut(Event),
+    log: &Journal,
+) -> Result<()> {
+    log.event("model_setup", json!({"download":request.download}))?;
     let dir = model_dir(&request, cancel, &mut emit)?;
     let Some(folder) = request.folder else {
         return Ok(());
     };
     emit(Event::Status("Preparing search…".into()));
     let _lease = pack::lease(&request.store)?;
+    log.event("loading_model", json!({}))?;
     let mut encoder = encoder::Encoder::load(&dir)?;
     let mut ranking = Ranking::new(request.query, &mut encoder)?;
     emit(Event::Status("Finding files…".into()));
-    let existed = index_path(&request.store, &folder).is_file();
-    let mut index = Some(index::Index::open(&request.store, &folder)?);
+    let owner = request.owner.as_deref().unwrap_or(&folder);
+    let existed = index_path(&request.store, owner).is_file();
+    let mut index = Some(index::Index::open(&request.store, owner)?);
     let mut entries = Vec::new();
-    let mut unavailable = None;
-    let tree = match scan(
+    let (tree, mut inventory, mut unavailable) = listing(
         &folder,
-        ScanOptions {
-            show_ignored: request.show_ignored,
-        },
+        &request.store,
+        request.show_ignored,
+        existed,
         cancel,
-    ) {
-        Ok(tree) => Some(tree),
-        Err(explorer::ScanError::Root(error)) if existed => {
-            unavailable = Some(error.to_string());
-            None
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let mut inventory = match &tree {
-        Some(tree) => Inventory::for_source(tree, explorer::NodeId::ROOT, &request.store)?,
-        None => Inventory::default(),
-    };
+        log,
+    )?;
     let mut publish_now = true;
     let mut last = Instant::now();
     loop {
@@ -126,7 +140,21 @@ pub(crate) fn run(
         {
             let db = index.as_mut().expect("pending files have an open index");
             let path = tree.abs_path(id);
-            let outcome = db.vectors(&path, |file| encoder.file(file, picture, cancel));
+            let relative = path.strip_prefix(&folder)?;
+            let outcome = log.processing(relative, || {
+                db.checkpoint(&path, picture, true, |file| {
+                    encoder.file(file, picture, cancel, relative, log, |done, total| {
+                        if total == 0 || last.elapsed() >= Duration::from_millis(100) {
+                            let mut r =
+                                inventory.processing(&ranking.query, tree.name(id), done, total);
+                            r.hits = ranking.hits(&entries);
+                            emit(Event::Results(r));
+                            last = Instant::now();
+                        }
+                    })
+                })
+                .map(|entry| entry.expect("manual searches request cached vectors"))
+            })?;
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
             if let Some(entry) = inventory.record_file(picture, outcome, || tree.path(id))? {
                 ranking.add(entries.len(), &entry);
@@ -148,22 +176,12 @@ pub(crate) fn run(
                 unavailable = std::fs::read_dir(&folder).err().map(|e| e.to_string());
             }
             if unavailable.is_some() {
-                entries = db.cached()?;
+                entries = index::library_entries(&request.store, owner, &folder)?;
                 inventory = Inventory::from_cached(&entries);
                 ranking.rebuild(&entries);
                 index = None;
-            } else {
-                let finished = inventory.finished();
-                if !inventory.unreadable {
-                    db.reconcile(if finished {
-                        KindFilter::All
-                    } else {
-                        ranking.query.kind
-                    })?;
-                }
-                if finished {
-                    index = None;
-                }
+            } else if db.finish_scope(&folder, ranking.query.kind, &inventory)? {
+                index = None;
             }
         }
         let mut result = inventory.results(&ranking.query);
@@ -181,6 +199,31 @@ pub(crate) fn run(
         publish_now = true;
     }
     Ok(())
+}
+
+fn listing(
+    folder: &std::path::Path,
+    store: &std::path::Path,
+    show_ignored: bool,
+    existed: bool,
+    cancel: &AtomicBool,
+    log: &Journal,
+) -> Result<(Option<explorer::Tree>, Inventory, Option<String>)> {
+    let mut unavailable = None;
+    log.event("listing", json!({}))?;
+    let tree = match scan(folder, ScanOptions { show_ignored }, cancel) {
+        Ok(tree) => Some(tree),
+        Err(explorer::ScanError::Root(error)) if existed => {
+            unavailable = Some(error.to_string());
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let inventory = match &tree {
+        Some(tree) => Inventory::for_source(tree, explorer::NodeId::ROOT, store, log, cancel)?,
+        None => Inventory::default(),
+    };
+    Ok((tree, inventory, unavailable))
 }
 
 pub(crate) fn store(state: Option<&crate::StateStore>) -> Option<PathBuf> {
@@ -215,6 +258,7 @@ mod tests {
         };
         let request = Request {
             folder: Some(folder.into()),
+            owner: None,
             store: store.into(),
             query: Query {
                 text: "album artwork".into(),

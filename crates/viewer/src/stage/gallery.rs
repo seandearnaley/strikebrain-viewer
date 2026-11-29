@@ -21,9 +21,9 @@
 //! focus is the state's; the gallery keeps it on screen and draws its
 //! ring after a key press, until a pointer press.
 
-mod grid;
-mod read;
-mod thumbs;
+pub(crate) mod grid;
+pub(crate) mod read;
+pub(crate) mod thumbs;
 mod tile;
 
 use std::collections::{HashMap, HashSet};

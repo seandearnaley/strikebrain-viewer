@@ -285,6 +285,9 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
     );
     click(cx, window, "dismiss-library-notice");
     assert!(status(cx, window, "library-activity").is_none());
+    choose_kind(cx, window, 1);
+    indexed(cx, window, "2 indexed");
+    change_result_layout(cx, window);
     choose_kind(cx, window, 2);
     indexed(cx, window, "2 indexed");
     click(cx, window, ("search-hit", 0usize));
@@ -333,4 +336,22 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
     cx.run_until_parked();
     assert!(status(cx, window, "search-status").is_none());
     assert!(status(cx, window, "library-activity").is_none());
+}
+
+fn change_result_layout(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    click(cx, window, "results-list");
+    click(cx, window, "result-sort");
+    crate::choose_popup_item(cx, window, "Name A–Z");
+    click(cx, window, "match-limit");
+    crate::choose_popup_item(cx, window, "Top 50");
+    click(cx, window, "results-gallery");
+    click(cx, window, "index-settings");
+    assert!(
+        cx.update_window(window, |_, w, _| w.find("search-diagnostics").visible())
+            .expect("open index settings")
+    );
+    click(cx, window, "search-done");
+    indexed(cx, window, "2 indexed");
+    click(cx, window, "result-sort");
+    crate::choose_popup_item(cx, window, "Relevance");
 }

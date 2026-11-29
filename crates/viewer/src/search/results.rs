@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Entry, encoder};
 
-pub(super) const LIMIT: usize = 20;
+pub(super) const LIMIT: usize = 100;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Query {
@@ -17,8 +17,13 @@ pub(crate) struct Query {
 #[derive(Clone, Debug)]
 pub(crate) struct Hit {
     pub path: PathBuf,
+    pub image: bool,
     pub size: u64,
     pub modified: i64,
+}
+
+pub(super) fn matches_kind(kind: KindFilter, image: bool) -> bool {
+    kind == KindFilter::All || (kind == KindFilter::Images) == image
 }
 
 fn name(path: &Path) -> &str {
@@ -56,7 +61,7 @@ impl Order {
         }
     }
 
-    pub(crate) fn sorted(self, ranked: &[Hit]) -> Vec<PathBuf> {
+    pub(crate) fn sorted(self, ranked: &[Hit]) -> Vec<Hit> {
         let mut order: Vec<_> = ranked.iter().collect();
         if self != Self::Relevance {
             order.sort_by(|a, b| {
@@ -72,7 +77,7 @@ impl Order {
                 }
             });
         }
-        order.into_iter().map(|hit| hit.path.clone()).collect()
+        order.into_iter().cloned().collect()
     }
 }
 
@@ -111,14 +116,7 @@ impl Ranking {
         }
     }
     pub(super) fn add(&mut self, i: usize, entry: &Entry) {
-        if !self.query.kind.passes(
-            entry
-                .hit
-                .path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default(),
-        ) {
+        if !matches_kind(self.query.kind, entry.hit.image) {
             return;
         }
         let score = entry
@@ -153,7 +151,7 @@ mod tests {
     #[test]
     fn kind_is_applied_before_the_match_limit_and_metadata_sorts_the_matches() {
         let mut entries = Vec::new();
-        for i in 0..25 {
+        for i in 0..LIMIT + 5 {
             entries.push(entry(format!("image-{i}.png"), 1.0, 0, 0));
         }
         entries.extend([
@@ -172,11 +170,18 @@ mod tests {
         let hits = ranking.hits(&entries);
         let z = PathBuf::from("z/file10.md");
         let a = PathBuf::from("a/file2.md");
-        assert_eq!(Order::Relevance.sorted(&hits), [z.clone(), a.clone()]);
-        assert_eq!(Order::Name.sorted(&hits), [a.clone(), z.clone()]);
-        assert_eq!(Order::NameDescending.sorted(&hits), [z.clone(), a.clone()]);
-        assert_eq!(Order::Largest.sorted(&hits), [a.clone(), z.clone()]);
-        assert_eq!(Order::Newest.sorted(&hits), [z, a]);
+        let paths = |order: Order| {
+            order
+                .sorted(&hits)
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(Order::Relevance), [z.clone(), a.clone()]);
+        assert_eq!(paths(Order::Name), [a.clone(), z.clone()]);
+        assert_eq!(paths(Order::NameDescending), [z.clone(), a.clone()]);
+        assert_eq!(paths(Order::Largest), [a.clone(), z.clone()]);
+        assert_eq!(paths(Order::Newest), [z, a]);
         ranking.query.kind = KindFilter::Images;
         ranking.rebuild(&entries);
         assert_eq!(ranking.hits(&entries).len(), LIMIT);
@@ -185,6 +190,9 @@ mod tests {
     fn entry(path: String, score: f32, size: u64, modified: i64) -> Entry {
         Entry {
             hit: Hit {
+                image: Path::new(&path)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png")),
                 path: path.into(),
                 size,
                 modified,
