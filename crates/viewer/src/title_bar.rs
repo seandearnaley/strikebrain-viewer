@@ -222,6 +222,10 @@ fn more(state: &AppState, open: bool, automatic: Option<bool>) -> impl IntoEleme
         .accessibility_label("More")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
             menu.menu("Content Search…", Box::new(crate::keys::OpenContentSearch))
+                .menu(
+                    "Manage Indexes…",
+                    Box::new(crate::keys::ManageContentSearch),
+                )
                 .when(open, |menu| {
                     menu.menu_with_disabled(expand, Box::new(ExpandAll), !has_tree)
                         .menu_with_disabled("Collapse All", Box::new(CollapseAll), !has_tree)

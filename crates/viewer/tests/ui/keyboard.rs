@@ -117,17 +117,22 @@ fn home_end_and_page_keys_jump_and_keep_focus_on_screen(cx: &mut TestAppContext)
     assert_eq!(focus(cx, &view), Some(node(cx, &view, "file000.txt")));
     assert!(focus_row_visible(cx));
 
-    // Under 140 px of the bar, filter, kinds and header, a 700 px window
-    // leaves a 560 px tree: 19 whole 29 px rows.
-    press(cx, "pagedown");
-    assert_eq!(focus(cx, &view), Some(node(cx, &view, "file019.txt")));
-    assert!(focus_row_visible(cx));
-    press(cx, "pagedown");
-    assert_eq!(focus(cx, &view), Some(node(cx, &view, "file038.txt")));
-    assert!(focus_row_visible(cx));
-    press(cx, "pageup");
-    assert_eq!(focus(cx, &view), Some(node(cx, &view, "file019.txt")));
-    assert!(focus_row_visible(cx));
+    let first = node(cx, &view, "file000.txt");
+    let page = cx
+        .update_window(handle, |_, w, _| {
+            let height = w.find("tree").bounds().size.height;
+            let row_height = w.find(row(first)).bounds().size.height;
+            (1_u16..200)
+                .take_while(|&n| row_height * f32::from(n) <= height)
+                .count()
+        })
+        .unwrap();
+    assert!(page > 1 && page * 2 < names.len());
+    for (key, index) in [("pagedown", page), ("pagedown", page * 2), ("pageup", page)] {
+        press(cx, key);
+        assert_eq!(focus(cx, &view), Some(node(cx, &view, &names[index])));
+        assert!(focus_row_visible(cx));
+    }
 }
 
 #[gpui_kit::test]

@@ -28,7 +28,6 @@ fn browsing_during_content_index(cx: &mut TestAppContext) {
     crate::search_scope(cx, window, "Contents");
     type_query(cx, window, "metallic skull sculpture");
     press(cx, window, "enter");
-    click(cx, window, "search-start");
     let started = Instant::now();
     while status(cx, window, "search-status").is_none() {
         assert!(
@@ -336,6 +335,44 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
     cx.run_until_parked();
     assert!(status(cx, window, "search-status").is_none());
     assert!(status(cx, window, "library-activity").is_none());
+}
+
+#[gpui_kit::test]
+#[ignore = "requires installed model weights for an isolated on-demand search"]
+fn installed_model_searches_images_without_per_folder_consent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = PathBuf::from(std::env::var_os("STRIKEBRAIN_TEST_MODEL_REVISION").unwrap());
+    let storage = tempfile::tempdir().unwrap();
+    let revision = storage.path().join(fixture.file_name().unwrap());
+    std::fs::create_dir(&revision).unwrap();
+    for file in std::fs::read_dir(&fixture).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), revision.join(file.file_name())).unwrap();
+    }
+    let source = mixed_source();
+    let (window, _) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![source.path().to_owned()]),
+        Session {
+            indexing_paused: true,
+            search_dir: Some(storage.path().to_owned()),
+            ..Session::default()
+        },
+    );
+    crate::search_scope(cx, window, "Contents");
+    choose_kind(cx, window, 1);
+    type_query(cx, window, "blue square");
+    press(cx, window, "enter");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("search-consent").is_none(),
+            "asked to index again after model installation"
+        );
+    })
+    .unwrap();
+    indexed(cx, window, "2 indexed");
+    click(cx, window, ("search-hit", 0usize));
 }
 
 fn change_result_layout(cx: &mut TestAppContext, window: AnyWindowHandle) {

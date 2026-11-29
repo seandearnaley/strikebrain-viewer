@@ -311,7 +311,14 @@ fn content_scope_keeps_filename_search_independent(cx: &mut TestAppContext) {
     })
     .unwrap();
     type_query(cx, window, "ocean waves");
-    assert!(rows_now(cx, window).iter().any(|row| row == "readme.md"));
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("tree").is_none(),
+            "filename rows appeared in Contents"
+        );
+    })
+    .unwrap();
     press(cx, window, "enter");
     cx.update_window(window, |_, window, _| {
         assert!(window.find("search-consent").visible());
@@ -320,6 +327,8 @@ fn content_scope_keeps_filename_search_independent(cx: &mut TestAppContext) {
     crate::click(cx, window, "search-dismiss");
     assert!(store.path().read_dir().unwrap().next().is_none());
     assert_eq!(filter_value(cx, window), "ocean waves");
+    crate::search_scope(cx, window, "File Names");
+    assert!(rows_now(cx, window).iter().any(|row| row == "readme.md"));
 }
 
 #[gpui_kit::test]
@@ -357,6 +366,24 @@ fn content_search_menu_in_a_subfolder_opens_the_root_with_media_filters(cx: &mut
         assert!(w.find("content-kind").visible());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn indexes_can_be_managed_directly_while_browsing(cx: &mut TestAppContext) {
+    let root = crate::folder(&[("album/photo.txt", "waves")]);
+    let store = tempfile::tempdir().unwrap();
+    let (window, _) = crate::open_app_with_session(
+        cx,
+        viewer::Launch::Folders(vec![root.path().to_owned()]),
+        viewer::Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+    crate::click(cx, window, "index-settings");
+    crate::click(cx, window, "search-done");
+    assert!(rows_now(cx, window).iter().any(|row| row == "album"));
+    assert!(store.path().read_dir().unwrap().next().is_none());
 }
 
 #[gpui_kit::test]

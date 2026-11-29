@@ -22,7 +22,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Window};
 enum Phase {
     #[default]
     Idle,
-    Offer,
+    DownloadOffer,
     Working(String),
     Download(u64),
     Matches(Results),
@@ -308,53 +308,34 @@ impl ExplorerPanel {
             // Keep the active source visible until its worker has stopped.
             self.content.stop();
         }
-        self.offer(Some(folder), query, cx);
-    }
-
-    fn offer(&mut self, folder: Option<PathBuf>, query: String, cx: &mut Context<Self>) {
         self.content.selected = None;
-        if self.content.folder != folder {
+        if self.content.folder.as_ref() != Some(&folder) {
             self.content.notice = Notice::Collapsed;
         }
-        self.content.folder = folder;
+        self.content.folder = Some(folder);
         self.content.query = query;
-        self.content.phase = match self
-            .content
-            .store
-            .clone()
-            .ok_or("Local search storage is unavailable")
-        {
-            Ok(store) => {
-                self.content.installed = search::installed(&store);
-                match search::partial_bytes(&store) {
-                    Ok(bytes) => self.content.saved_bytes = bytes,
-                    Err(error) => {
-                        self.content.phase = Phase::Error(error.to_string());
-                        cx.notify();
-                        return;
-                    }
-                }
-                if self.content.installed
-                    && (self.library_scope(cx).is_some()
-                        || self
-                            .content
-                            .folder
-                            .as_deref()
-                            .and_then(|scope| self.index_owner(scope, cx))
-                            .is_some_and(|root| search::index_path(&store, &root).is_file()))
-                {
-                    self.start_content(cx);
-                    return;
-                }
-                Phase::Offer
+        let Some(store) = &self.content.store else {
+            self.content.phase = Phase::Unavailable("Local search storage is unavailable".into());
+            cx.notify();
+            return;
+        };
+        self.content.installed = search::installed(store);
+        if self.content.installed {
+            self.start_content(cx);
+            return;
+        }
+        self.content.phase = match search::partial_bytes(store) {
+            Ok(bytes) => {
+                self.content.saved_bytes = bytes;
+                Phase::DownloadOffer
             }
-            Err(e) => Phase::Unavailable(e.to_string()),
+            Err(error) => Phase::Error(error.to_string()),
         };
         cx.notify();
     }
 
     pub(super) fn dismiss_content(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.content.phase, Phase::Offer) {
+        if matches!(self.content.phase, Phase::DownloadOffer) {
             self.content.phase = Phase::Idle;
         } else {
             self.content.enabled = false;
