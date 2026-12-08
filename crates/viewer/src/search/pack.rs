@@ -408,14 +408,37 @@ fn partial_bytes_target(base: &Path, target: InstallTarget) -> Result<u64> {
             candidates.push(legacy);
         }
         for file in candidates {
-            match fs::metadata(file) {
-                Ok(m) => bytes += m.len(),
+            match fs::metadata(&file) {
+                Ok(m) => {
+                    bytes += m.len();
+                    break;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
         }
     }
     Ok(bytes)
+}
+
+/// Renames pre-M4 BF16 partial files (`<stem>.part`) to the non-colliding
+/// `<filename>.part` convention before resuming, and deletes stale duplicates so
+/// they are never double-counted or published into the installed model directory.
+fn migrate_legacy_bf16_partials(staging: &Path, assets: &[Asset]) -> Result<()> {
+    for asset in assets {
+        let dest = staging.join(asset.local);
+        let partial = part_path(&dest);
+        let legacy = dest.with_extension("part");
+        if legacy == partial || !legacy.try_exists()? {
+            continue;
+        }
+        if !dest.try_exists()? && !partial.try_exists()? {
+            fs::rename(&legacy, &partial)?;
+        } else {
+            fs::remove_file(&legacy)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn lease(base: &Path) -> Result<File> {
@@ -544,6 +567,9 @@ fn install_target_files(
 
     let staging = stage_for(base, target);
     fs::create_dir_all(&staging)?;
+    if target == InstallTarget::Core(ModelProfile::FullBf16) {
+        migrate_legacy_bf16_partials(&staging, assets)?;
+    }
     let remaining = total_bytes.saturating_sub(partial_bytes_target(base, target)?);
     let free = fs2::available_space(base)?;
     ensure!(
@@ -573,11 +599,35 @@ fn install_target_files(
         done += asset.size;
     }
 
+    publish_target(base, target, &staging, &dest, &base.join(damaged_name))?;
+    Ok(dest)
+}
+
+/// Acquires exclusive `use.lock` before moving any installed audio module aside,
+/// publishes `staging` to `dest`, and restores the preserved audio module if
+/// publication fails.
+fn publish_target(
+    base: &Path,
+    target: InstallTarget,
+    staging: &Path,
+    dest: &Path,
+    damaged: &Path,
+) -> Result<()> {
+    let _readers_lock = if dest.try_exists()? {
+        let readers = File::create(base.join("use.lock"))?;
+        readers
+            .try_lock()
+            .context("Close active content searches before repairing the model")?;
+        Some(readers)
+    } else {
+        None
+    };
+
     // Preserve any existing optional audio module when repairing Compact (Q8) core files.
+    let existing_audio = audio_dir(base);
     let preserved_audio = if target == InstallTarget::Core(ModelProfile::CompactQ8)
         && audio_status(base) == ModelStatus::Installed
     {
-        let existing_audio = audio_dir(base);
         let temp_audio = base.join(format!("{ONNX_DIR_NAME}.audio.keep"));
         if temp_audio.exists() {
             fs::remove_dir_all(&temp_audio)?;
@@ -589,27 +639,26 @@ fn install_target_files(
         None
     };
 
-    let publish = replace_destination(base, &staging, &dest, &base.join(damaged_name));
+    let publish = replace_destination(staging, dest, damaged);
     if let Some(temp_audio) = preserved_audio {
         if publish.is_ok() {
-            if fs::rename(&temp_audio, audio_dir(base)).is_err() {
+            if fs::rename(&temp_audio, &existing_audio).is_err() {
                 drop(fs::remove_dir_all(&temp_audio));
             }
         } else {
-            drop(fs::remove_dir_all(&temp_audio));
+            let restored = (dest.exists() || fs::create_dir_all(dest).is_ok())
+                && fs::rename(&temp_audio, &existing_audio).is_ok();
+            if !restored {
+                drop(fs::remove_dir_all(&temp_audio));
+            }
         }
     }
-    publish?;
-    Ok(dest)
+    publish
 }
 
 /// Publishes `staging` at `dest`, clearing any damaged prior installation first.
-fn replace_destination(base: &Path, staging: &Path, dest: &Path, damaged: &Path) -> Result<()> {
+fn replace_destination(staging: &Path, dest: &Path, damaged: &Path) -> Result<()> {
     if dest.try_exists()? {
-        let readers = File::create(base.join("use.lock"))?;
-        readers
-            .try_lock()
-            .context("Close active content searches before repairing the model")?;
         remove_path_atomically(dest, damaged)?;
     }
     if let Some(parent) = dest.parent() {
@@ -887,8 +936,9 @@ mod tests {
             let file = File::create(p).unwrap();
             file.set_len(asset.size).unwrap();
         }
-        replace_destination(
+        publish_target(
             dir.path(),
+            InstallTarget::Core(profile),
             &staging,
             &rev,
             &dir.path().join(format!("{}.damaged", profile.dir_name())),
@@ -896,6 +946,87 @@ mod tests {
         .unwrap();
         assert_eq!(status_for(dir.path(), profile), ModelStatus::Installed);
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn migrates_legacy_bf16_partials_before_resuming_and_removes_stale_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = stage_for(dir.path(), InstallTarget::Core(ModelProfile::FullBf16));
+        fs::create_dir_all(&staging).unwrap();
+        // Legacy partial for model.safetensors (`model.part`) should migrate cleanly.
+        let legacy_model = staging.join("model.part");
+        fs::write(&legacy_model, b"12345").unwrap();
+        // Completed config.json plus a stale legacy `config.part`: stale file must be removed
+        // and not double-counted or published.
+        fs::write(staging.join("config.json"), b"ok").unwrap();
+        fs::write(staging.join("config.part"), b"stale").unwrap();
+
+        // Before migration, partial_bytes_for counts completed config.json (2) + legacy model.part (5) = 7.
+        assert_eq!(
+            partial_bytes_for(dir.path(), ModelProfile::FullBf16).unwrap(),
+            7
+        );
+
+        migrate_legacy_bf16_partials(&staging, &BF16_FILES).unwrap();
+        assert!(!legacy_model.exists());
+        assert!(!staging.join("config.part").exists());
+        assert_eq!(
+            fs::read(part_path(&staging.join("model.safetensors"))).unwrap(),
+            b"12345"
+        );
+        assert_eq!(
+            partial_bytes_for(dir.path(), ModelProfile::FullBf16).unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn failed_compact_q8_repair_preserves_installed_audio_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ModelProfile::CompactQ8;
+        create_sparse_installed_for(dir.path(), profile);
+        create_sparse_audio(dir.path());
+        // Damage core config while leaving audio module intact.
+        let rev = model_dir(dir.path(), profile);
+        fs::remove_file(rev.join("config.json")).unwrap();
+        assert_eq!(status_for(dir.path(), profile), ModelStatus::Damaged);
+        assert_eq!(audio_status(dir.path()), ModelStatus::Installed);
+
+        // Case 1: Active reader holds shared `use.lock` -> publish fails before moving audio.
+        let staging = stage_for(dir.path(), InstallTarget::Core(profile));
+        fs::create_dir_all(&staging).unwrap();
+        let damaged = dir.path().join(format!("{}.damaged", profile.dir_name()));
+        let reader_lock = File::create(dir.path().join("use.lock")).unwrap();
+        reader_lock.try_lock_shared().unwrap();
+        let err = publish_target(
+            dir.path(),
+            InstallTarget::Core(profile),
+            &staging,
+            &rev,
+            &damaged,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Close active content searches"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(audio_status(dir.path()), ModelStatus::Installed);
+        drop(reader_lock);
+
+        // Case 2: Exclusive lock succeeds, but publication fails because `staging` is missing ->
+        // preserved audio module must still be restored to `audio_dir`.
+        fs::remove_dir_all(&staging).unwrap();
+        assert!(
+            publish_target(
+                dir.path(),
+                InstallTarget::Core(profile),
+                &staging,
+                &rev,
+                &damaged,
+            )
+            .is_err()
+        );
+        assert_eq!(audio_status(dir.path()), ModelStatus::Installed);
     }
 
     #[test]
