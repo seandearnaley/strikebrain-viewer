@@ -494,13 +494,11 @@ pub(crate) fn query_fts_with_memory(
         if cancel.load(AtomicOrdering::Relaxed) {
             break;
         }
-        let mut hits = if let Some(store) = store
-            && fts::has_disk_fts(store, root)
-        {
+        let mut hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
+            mem.sync_scope(store, tree, root, sub_scope, cancel)?;
+            mem.query_scope(store, root, sub_scope, &query.text, limit)?
+        } else if let Some(store) = store {
             fts::query_root(store, root, sub_scope, &query.text, limit)?
-        } else if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
-            mem.populate_scope(tree, root, sub_scope, store, cancel)?;
-            mem.query(root, sub_scope, &query.text, limit)?
         } else {
             Vec::new()
         };
@@ -794,9 +792,11 @@ impl HybridSession {
                     if let Some(vec_store) = self.vectors.as_mut() {
                         vec_store.include(delta);
                     }
+                    self.memory_fts.clear();
                     changed = true;
                 }
                 Read::Reconciled => {
+                    self.memory_fts.clear();
                     reload = true;
                     changed = true;
                 }

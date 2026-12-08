@@ -5,14 +5,16 @@
 //! Readers open the DB read-only and degrade cleanly when opening a pre-FTS5
 //! index that has not yet been migrated by a writer.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, Metadata};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
-use explorer::{Kind, Tree, is_binary_extension, is_image_extension};
+use explorer::{Kind, Tree, compare_names, is_binary_extension, is_image_extension};
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
 use super::index::index_path;
@@ -153,81 +155,73 @@ pub(crate) fn build_query(raw: &str) -> Option<(String, Option<String>)> {
     Some((and_query, or_query))
 }
 
-/// Returns whether `store` already holds an on-disk SQLite FTS5 index with at
-/// least one indexed text document for `root`.
-pub(crate) fn has_disk_fts(store: &Path, root: &Path) -> bool {
-    let db_path = index_path(store, root);
-    let Ok(true) = db_path.try_exists() else {
-        return false;
-    };
-    let Ok(db) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return false;
-    };
-    if !db.table_exists(None, "text_docs").unwrap_or(false)
-        || !db.table_exists(None, "text_fts").unwrap_or(false)
-    {
-        return false;
-    }
-    db.query_row("SELECT EXISTS(SELECT 1 FROM text_docs)", [], |r| {
-        r.get::<_, i64>(0)
-    })
-    .is_ok_and(|exists| exists != 0)
+struct ScopeOverlay {
+    /// Relative keys whose on-disk `text_docs` row matches the current file's `(size, mtime)`.
+    valid_disk: HashSet<String>,
+    /// Whether the on-disk `text_docs` table has deleted or modified rows outside `valid_disk`.
+    has_stale_disk: bool,
+    /// In-memory FTS5 database holding only files missing or modified relative to disk `text_docs`.
+    delta_db: Option<Connection>,
 }
 
-/// In-memory SQLite FTS5 cache for model-free full-text search. Populated
-/// lazily from `explorer::Tree` when a root has no on-disk `text_docs` index
-/// yet, so full-text search works immediately without writing to storage.
+/// Reconciled FTS5 overlay cache for a workspace tree generation.
+///
+/// Reuses up-to-date on-disk `text_docs` rows without copying them into RAM,
+/// suppresses deleted or stale disk rows, and indexes missing or modified text
+/// files in an in-memory SQLite FTS5 table with zero disk writes.
 pub(crate) struct MemoryFts {
-    dbs: HashMap<PathBuf, Connection>,
-    populated: HashSet<(PathBuf, PathBuf)>,
+    scopes: HashMap<(PathBuf, PathBuf), ScopeOverlay>,
 }
 
 impl MemoryFts {
     pub(crate) fn new() -> Self {
         Self {
-            dbs: HashMap::new(),
-            populated: HashSet::new(),
+            scopes: HashMap::new(),
         }
     }
 
-    pub(crate) fn populate_scope(
+    pub(crate) fn clear(&mut self) {
+        self.scopes.clear();
+    }
+
+    pub(crate) fn sync_scope(
         &mut self,
+        store: Option<&Path>,
         tree: &Tree,
         root: &Path,
         scope: &Path,
-        excluded_store: Option<&Path>,
         cancel: &AtomicBool,
     ) -> Result<()> {
         let key = (root.to_owned(), scope.to_owned());
-        if self.populated.contains(&key) {
+        if self.scopes.contains_key(&key) {
             return Ok(());
         }
-        let Some(top) = tree.find_abs(scope) else {
+        let canonical_scope = explorer::canonical(scope).ok();
+        let Some(top) = tree
+            .find_abs(scope)
+            .or_else(|| canonical_scope.as_deref().and_then(|c| tree.find_abs(c)))
+        else {
             return Ok(());
         };
-        let excluded = excluded_store.and_then(|dir| explorer::canonical(dir).ok());
+        let tree_root = explorer::canonical(root).unwrap_or_else(|_| root.to_owned());
+        let disk_rows = store
+            .map(|dir| disk_inventory(dir, root, scope))
+            .transpose()?
+            .unwrap_or_default();
+        let excluded = store.and_then(|dir| explorer::canonical(dir).ok());
         let skip = excluded
             .as_deref()
             .and_then(|dir| tree.find_abs(dir).map(|id| tree.subtree(id)));
 
-        if !self.dbs.contains_key(root) {
-            let mut conn = Connection::open_in_memory()?;
-            let tx = conn.transaction()?;
-            ensure_schema(&tx)?;
-            tx.commit()?;
-            self.dbs.insert(root.to_owned(), conn);
-        }
-        let db = self.dbs.get_mut(root).expect("in-memory FTS DB exists");
-        let tx = db.transaction()?;
+        let mut valid_disk = HashSet::new();
+        let mut delta_docs = Vec::new();
         let range = tree.subtree(top);
         for id in tree.ids().skip(range.start).take(range.len()) {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            if skip.as_ref().is_some_and(|r| r.contains(&id.index())) {
-                continue;
-            }
-            if tree.kind(id) != Kind::File {
+            if skip.as_ref().is_some_and(|r| r.contains(&id.index())) || tree.kind(id) != Kind::File
+            {
                 continue;
             }
             let ext = tree.extension(id);
@@ -238,55 +232,180 @@ impl MemoryFts {
                 continue;
             }
             let abs = tree.abs_path(id);
-            let Some(rel_key) = abs.strip_prefix(root).ok().and_then(Path::to_str) else {
-                continue;
-            };
-            let Ok(Some((file, meta))) = open_regular(&abs) else {
-                continue;
-            };
-            if meta.len() > TEXT_LIMIT {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes).is_err()
-                || bytes.len() as u64 > TEXT_LIMIT
-                || bytes.contains(&0)
-            {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-            let stamp = meta
-                .modified()
+            let Some(rel_key) = abs
+                .strip_prefix(root)
+                .or_else(|_| abs.strip_prefix(&tree_root))
                 .ok()
-                .and_then(|m| match m.duration_since(UNIX_EPOCH) {
-                    Ok(since) => i64::try_from(since.as_nanos()).ok(),
-                    Err(before) => i128::try_from(before.duration().as_nanos())
-                        .ok()
-                        .and_then(|n| i64::try_from(-n).ok()),
-                })
-                .unwrap_or(0);
-            upsert_text(&tx, rel_key, size, stamp, text)?;
+                .and_then(Path::to_str)
+            else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > TEXT_LIMIT {
+                continue;
+            }
+            let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            let stamp = file_stamp(&meta);
+            if disk_rows.get(rel_key) == Some(&(size, stamp)) {
+                valid_disk.insert(rel_key.to_owned());
+                continue;
+            }
+            if let Some((actual_size, actual_stamp, text)) = read_text_file(&abs) {
+                delta_docs.push((rel_key.to_owned(), actual_size, actual_stamp, text));
+            }
         }
-        tx.commit()?;
-        self.populated.insert(key);
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let delta_db = if delta_docs.is_empty() {
+            None
+        } else {
+            let mut conn = Connection::open_in_memory()?;
+            let tx = conn.transaction()?;
+            ensure_schema(&tx)?;
+            for (rel_key, size, stamp, text) in &delta_docs {
+                upsert_text(&tx, rel_key, *size, *stamp, text)?;
+            }
+            tx.commit()?;
+            Some(conn)
+        };
+        let has_stale_disk = valid_disk.len() < disk_rows.len();
+        self.scopes.insert(
+            key,
+            ScopeOverlay {
+                valid_disk,
+                has_stale_disk,
+                delta_db,
+            },
+        );
         Ok(())
     }
 
-    pub(crate) fn query(
+    pub(crate) fn query_scope(
         &self,
+        store: Option<&Path>,
         root: &Path,
         scope: &Path,
         raw_query: &str,
         limit: usize,
     ) -> Result<Vec<FtsHit>> {
-        let Some(db) = self.dbs.get(root) else {
+        if limit == 0 {
             return Ok(Vec::new());
+        }
+        let Some(overlay) = self.scopes.get(&(root.to_owned(), scope.to_owned())) else {
+            return match store {
+                Some(store) => query_root(store, root, scope, raw_query, limit),
+                None => Ok(Vec::new()),
+            };
         };
-        query_connection(db, root, scope, raw_query, limit)
+        let mut hits = Vec::new();
+        if !overlay.valid_disk.is_empty()
+            && let Some(store) = store
+        {
+            let allowed = overlay.has_stale_disk.then_some(&overlay.valid_disk);
+            hits.extend(query_root_filtered(
+                store, root, scope, raw_query, limit, allowed,
+            )?);
+        }
+        if let Some(delta_db) = &overlay.delta_db {
+            hits.extend(query_connection(
+                delta_db, root, scope, raw_query, limit, None,
+            )?);
+        }
+        if hits.len() > 1 {
+            hits.sort_by(|a, b| {
+                a.bm25
+                    .partial_cmp(&b.bm25)
+                    .unwrap_or(CmpOrdering::Equal)
+                    .then_with(|| {
+                        let a_name = a
+                            .hit
+                            .path
+                            .file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                            .unwrap_or_default();
+                        let b_name = b
+                            .hit
+                            .path
+                            .file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                            .unwrap_or_default();
+                        compare_names(a_name, b_name)
+                    })
+                    .then_with(|| a.hit.path.cmp(&b.hit.path))
+            });
+            let mut seen = HashSet::new();
+            hits.retain(|h| seen.insert(h.hit.path.clone()));
+            hits.truncate(limit);
+        }
+        Ok(hits)
     }
+}
+
+fn disk_inventory(store: &Path, root: &Path, scope: &Path) -> Result<HashMap<String, (i64, i64)>> {
+    let db_path = index_path(store, root);
+    if !db_path.try_exists()? {
+        return Ok(HashMap::new());
+    }
+    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !db.table_exists(None, "text_docs")? || !db.table_exists(None, "text_fts")? {
+        return Ok(HashMap::new());
+    }
+    let relative = scope
+        .strip_prefix(root)
+        .context("Search scope outside index root")?
+        .to_str()
+        .context("Invalid search scope")?;
+    let mut stmt;
+    let mut rows = if relative.is_empty() {
+        stmt = db.prepare("SELECT path, size, mtime FROM text_docs")?;
+        stmt.query([])?
+    } else {
+        let separator = std::path::MAIN_SEPARATOR;
+        let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
+        stmt =
+            db.prepare("SELECT path, size, mtime FROM text_docs WHERE path >= ?1 AND path < ?2")?;
+        stmt.query(params![
+            format!("{relative}{separator}"),
+            format!("{relative}{after}")
+        ])?
+    };
+    let mut out = HashMap::new();
+    while let Some(row) = rows.next()? {
+        out.insert(row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?));
+    }
+    Ok(out)
+}
+
+fn file_stamp(meta: &Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|m| match m.duration_since(UNIX_EPOCH) {
+            Ok(since) => i64::try_from(since.as_nanos()).ok(),
+            Err(before) => i128::try_from(before.duration().as_nanos())
+                .ok()
+                .and_then(|n| i64::try_from(-n).ok()),
+        })
+        .unwrap_or(0)
+}
+
+fn read_text_file(abs: &Path) -> Option<(i64, i64, String)> {
+    let (file, meta) = open_regular(abs).ok()??;
+    if meta.len() > TEXT_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > TEXT_LIMIT
+        || bytes.contains(&0)
+    {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    Some((size, file_stamp(&meta), text))
 }
 
 /// Queries a single root's SQLite FTS5 index within `scope` (which must equal
@@ -299,6 +418,17 @@ pub(crate) fn query_root(
     raw_query: &str,
     limit: usize,
 ) -> Result<Vec<FtsHit>> {
+    query_root_filtered(store, root, scope, raw_query, limit, None)
+}
+
+fn query_root_filtered(
+    store: &Path,
+    root: &Path,
+    scope: &Path,
+    raw_query: &str,
+    limit: usize,
+    allowed: Option<&HashSet<String>>,
+) -> Result<Vec<FtsHit>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -310,7 +440,7 @@ pub(crate) fn query_root(
     if !db.table_exists(None, "text_fts")? || !db.table_exists(None, "text_docs")? {
         return Ok(Vec::new());
     }
-    query_connection(&db, root, scope, raw_query, limit)
+    query_connection(&db, root, scope, raw_query, limit, allowed)
 }
 
 fn query_connection(
@@ -319,6 +449,7 @@ fn query_connection(
     scope: &Path,
     raw_query: &str,
     limit: usize,
+    allowed: Option<&HashSet<String>>,
 ) -> Result<Vec<FtsHit>> {
     if limit == 0 {
         return Ok(Vec::new());
@@ -331,11 +462,11 @@ fn query_connection(
         .context("Search scope outside index root")?
         .to_str()
         .context("Invalid search scope")?;
-    let mut hits = run_match(db, root, relative, &primary, raw_query, limit)?;
+    let mut hits = run_match(db, root, relative, &primary, raw_query, limit, allowed)?;
     if hits.is_empty()
         && let Some(or_query) = fallback
     {
-        hits = run_match(db, root, relative, &or_query, raw_query, limit)?;
+        hits = run_match(db, root, relative, &or_query, raw_query, limit, allowed)?;
     }
     Ok(hits)
 }
@@ -347,8 +478,13 @@ fn run_match(
     fts_expr: &str,
     raw_query: &str,
     limit: usize,
+    allowed: Option<&HashSet<String>>,
 ) -> Result<Vec<FtsHit>> {
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let limit_i64 = if allowed.is_some() {
+        i64::MAX
+    } else {
+        i64::try_from(limit).unwrap_or(i64::MAX)
+    };
     let mut stmt;
     let mut rows = if relative.is_empty() {
         stmt = db.prepare(
@@ -379,7 +515,13 @@ fn run_match(
 
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let rel_path = PathBuf::from(row.get::<_, String>(0)?);
+        let rel_str: String = row.get(0)?;
+        if let Some(valid) = allowed
+            && !valid.contains(&rel_str)
+        {
+            continue;
+        }
+        let rel_path = PathBuf::from(rel_str);
         ensure!(
             !rel_path.as_os_str().is_empty()
                 && rel_path
@@ -406,6 +548,9 @@ fn run_match(
             },
             bm25,
         });
+        if out.len() >= limit {
+            break;
+        }
     }
     Ok(out)
 }
@@ -597,12 +742,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("store");
         let root = tmp.path().join("repo");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
 
         // Simulate a legacy pre-FTS5 index database with only `files` and `source`.
         let db_path = index_path(&store, &root);
-        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         {
             let legacy = Connection::open(&db_path).unwrap();
             legacy
@@ -624,8 +769,8 @@ mod tests {
         let mut index = Index::open(&store, &root).unwrap();
         let a = root.join("src").join("engine.rs");
         let b = root.join("docs").join("guide.md");
-        std::fs::write(&a, "pub fn reciprocal_rank_fusion() {}\n").unwrap();
-        std::fs::write(&b, "# Guide\nHow reciprocal rank works in prose.\n").unwrap();
+        fs::write(&a, "pub fn reciprocal_rank_fusion() {}\n").unwrap();
+        fs::write(&b, "# Guide\nHow reciprocal rank works in prose.\n").unwrap();
         let a_key = a.strip_prefix(&root).unwrap().to_str().unwrap().to_owned();
         let b_key = b.strip_prefix(&root).unwrap().to_str().unwrap().to_owned();
 
@@ -661,5 +806,88 @@ mod tests {
 
         // Verify SQLite FTS5 internal index integrity after insert + update.
         index.check_fts_integrity_for_test().unwrap();
+    }
+
+    #[test]
+    fn memory_fts_reconciles_partial_stale_and_deleted_disk_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap().join("workspace");
+        let store = explorer::canonical(tmp.path()).unwrap().join("store");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&store).unwrap();
+
+        let kept = root.join("kept.md");
+        let edited = root.join("edited.md");
+        let deleted = root.join("deleted.md");
+        fs::write(&kept, "steady harbor beacon").unwrap();
+        fs::write(&edited, "obsolete manuscript draft").unwrap();
+        fs::write(&deleted, "vanished chronicle archive").unwrap();
+
+        let mut index = Index::open(&store, &root).unwrap();
+        for (file, body) in [
+            (&kept, "steady harbor beacon"),
+            (&edited, "obsolete manuscript draft"),
+            (&deleted, "vanished chronicle archive"),
+        ] {
+            let meta = fs::symlink_metadata(file).unwrap();
+            let key = file.strip_prefix(&root).unwrap().to_str().unwrap();
+            index
+                .upsert_text_for_test(
+                    key,
+                    i64::try_from(meta.len()).unwrap(),
+                    file_stamp(&meta),
+                    body,
+                )
+                .unwrap();
+        }
+        drop(index);
+
+        // Mutate the workspace without updating the disk FTS DB (simulates removed model or partial index).
+        fs::write(&edited, "crimson revised edition longer").unwrap();
+        fs::remove_file(&deleted).unwrap();
+        let added = root.join("added.md");
+        fs::write(&added, "velvet telescope notes").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
+        let mut memory = MemoryFts::new();
+        memory
+            .sync_scope(Some(&store), &tree, &root, &root, &cancel)
+            .unwrap();
+
+        // Unchanged disk row matches cleanly from disk.
+        let kept_hits = memory
+            .query_scope(Some(&store), &root, &root, "harbor", 10)
+            .unwrap();
+        assert_eq!(kept_hits.len(), 1);
+        assert_eq!(kept_hits[0].hit.path, kept);
+
+        // Deleted file's stale disk row is suppressed.
+        assert!(
+            memory
+                .query_scope(Some(&store), &root, &root, "vanished", 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Edited file suppresses stale disk text and matches fresh text.
+        assert!(
+            memory
+                .query_scope(Some(&store), &root, &root, "obsolete", 10)
+                .unwrap()
+                .is_empty()
+        );
+        let edited_hits = memory
+            .query_scope(Some(&store), &root, &root, "crimson", 10)
+            .unwrap();
+        assert_eq!(edited_hits.len(), 1);
+        assert_eq!(edited_hits[0].hit.path, edited);
+
+        // Newly added file matches via the in-memory delta overlay.
+        let added_hits = memory
+            .query_scope(Some(&store), &root, &root, "velvet", 10)
+            .unwrap();
+        assert_eq!(added_hits.len(), 1);
+        assert_eq!(added_hits[0].hit.path, added);
     }
 }

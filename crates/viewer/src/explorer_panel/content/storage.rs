@@ -139,11 +139,11 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
-        let barrier = super::WorkerBarrier::default();
+        let mut barrier = super::WorkerBarrier::sealed();
         if let Some(action) = &remove {
             self.content.stop_download();
             if matches!(action, Remove::Model | Remove::Index(_)) {
-                cx.emit(super::IndexEvent::StopSearch(barrier.clone()));
+                barrier = Self::stop_search(cx);
             }
             if self.suspend_for_removal(action) {
                 self.content.settings = Some(Settings::Reading);

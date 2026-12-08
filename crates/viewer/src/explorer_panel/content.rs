@@ -49,27 +49,69 @@ impl WorkerDone {
     }
 }
 
+#[derive(Default)]
+struct BarrierState {
+    pending: Vec<Arc<WorkerDone>>,
+    sealed: bool,
+}
+
 /// Collector passed through [`IndexEvent::StopSearch`] so Stage Search can
-/// synchronously stop any active worker and hand back its completion handle.
+/// stop any active worker and hand back its completion handle before a
+/// background removal or repair task runs.
+///
+/// GPUI delivers `cx.emit` effects asynchronously when the current update
+/// flushes, so `wait_all` waits until the follow-up `cx.defer` seal fires
+/// (strictly after all `StopSearch` subscribers have run) before draining the
+/// registered handles.
 #[derive(Clone, Default)]
 pub(crate) struct WorkerBarrier {
-    pending: Arc<Mutex<Vec<Arc<WorkerDone>>>>,
+    inner: Arc<(Mutex<BarrierState>, Condvar)>,
 }
 
 impl WorkerBarrier {
+    /// Returns an already-sealed empty barrier for operations that do not stop
+    /// search workers.
+    pub(crate) fn sealed() -> Self {
+        let barrier = Self::default();
+        barrier.seal();
+        barrier
+    }
+
     pub(crate) fn register(&self, done: Arc<WorkerDone>) {
-        self.pending
-            .lock()
+        let (lock, _) = &*self.inner;
+        lock.lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .pending
             .push(done);
     }
 
+    pub(crate) fn seal(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.sealed = true;
+        cv.notify_all();
+    }
+
     pub(crate) fn wait_all(&self) {
-        let handles =
-            std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
+        let (lock, cv) = &*self.inner;
+        let handles = {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !state.sealed {
+                state = cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+            std::mem::take(&mut state.pending)
+        };
         for done in handles {
             done.wait();
         }
+    }
+}
+
+struct BarrierSeal(WorkerBarrier);
+
+impl Drop for BarrierSeal {
+    fn drop(&mut self) {
+        self.0.seal();
     }
 }
 
@@ -156,6 +198,16 @@ impl ExplorerPanel {
             .max_by_key(|root| root.components().count())
     }
 
+    /// Emits [`IndexEvent::StopSearch`] and seals the returned barrier in a
+    /// deferred effect queued strictly after subscribers process the event.
+    pub(super) fn stop_search(cx: &mut Context<Self>) -> WorkerBarrier {
+        let barrier = WorkerBarrier::default();
+        cx.emit(IndexEvent::StopSearch(barrier.clone()));
+        let seal = BarrierSeal(barrier.clone());
+        cx.defer(move |_| drop(seal));
+        barrier
+    }
+
     /// Starts downloading (or repairing) the local semantic search model on a
     /// worker thread, streaming progress to both the sidebar footer and Stage Search.
     pub(crate) fn start_model_download(&mut self, cx: &mut Context<Self>) {
@@ -170,8 +222,7 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
-        let barrier = WorkerBarrier::default();
-        cx.emit(IndexEvent::StopSearch(barrier.clone()));
+        let barrier = Self::stop_search(cx);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -294,5 +345,37 @@ impl ExplorerPanel {
             crate::title_bar::activity_label("search-activity", label.into(), cx)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn worker_barrier_waits_for_seal_before_draining_registered_workers() {
+        let barrier = WorkerBarrier::default();
+        let waiter_barrier = barrier.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+
+        let waiter = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            waiter_barrier.wait_all();
+            finished_tx.send(()).unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+        let worker_done = Arc::new(WorkerDone::default());
+        barrier.register(Arc::clone(&worker_done));
+        barrier.seal();
+
+        // Still blocked because the registered worker has not finished yet.
+        assert!(finished_rx.try_recv().is_err());
+
+        worker_done.mark_done();
+        finished_rx.recv().unwrap();
+        waiter.join().unwrap();
     }
 }
