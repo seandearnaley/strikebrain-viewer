@@ -29,6 +29,7 @@ SignTool=sign
 ; signonce: with a sign tool, the executable is signed where it lies before
 ; it is packed; without one the flag does nothing.
 Source: "{#Stage}\strikebrain-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion signonce
+Source: "{#Stage}\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\LICENSE-*"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

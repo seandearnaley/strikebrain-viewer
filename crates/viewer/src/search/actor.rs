@@ -1,7 +1,7 @@
-//! Single shared inference actor per search store.
+//! Single shared inference actor per `(search store, model profile)`.
 //!
 //! Coordinates background indexing and interactive search queries through one
-//! resident [`Encoder`] instance so the 1.5 GB model is never loaded twice,
+//! resident [`SearchBackend`] instance so weights are never loaded twice,
 //! interactive queries preempt queued background batches, scope switches reuse
 //! the warm model, and inactivity automatically unloads weights and releases
 //! `use.lock`.
@@ -14,11 +14,12 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
+use image::RgbImage;
 
-use super::encoder::Encoder;
-use super::pack;
+use super::backend::{self, SearchBackend};
+use super::pack::{self, ModelProfile};
 
-/// Default inactivity window before the resident model and GPU buffers unload.
+/// Default inactivity window before the resident model and buffers unload.
 pub(super) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Marker error indicating that loading the local model weights failed, so
@@ -39,12 +40,12 @@ impl std::error::Error for ModelLoadError {}
 pub(super) enum Priority {
     /// Foreground user query; always runs ahead of queued background batches.
     Interactive,
-    /// Background indexing passage batch or image.
+    /// Background indexing passage batch, image, or audio clip.
     Background,
 }
 
-pub(super) trait Backend: Send + 'static {
-    fn load(store: &Path) -> Result<Self>
+pub(super) trait ActorBackend: Send + 'static {
+    fn load(store: &Path, profile: ModelProfile) -> Result<Self>
     where
         Self: Sized;
 
@@ -56,29 +57,42 @@ pub(super) trait Backend: Send + 'static {
         cancel: &AtomicBool,
     ) -> Result<Vec<Vec<f32>>>;
 
-    fn encode_image(&mut self, file: File, cancel: &AtomicBool) -> Result<Vec<f32>>;
+    fn encode_image(&mut self, rgb: &RgbImage, cancel: &AtomicBool) -> Result<Vec<f32>>;
+
+    fn encode_audio(&mut self, pcm_16k_mono: &[f32], cancel: &AtomicBool) -> Result<Vec<f32>>;
 }
 
 pub(super) struct LiveBackend {
     _lease: File,
-    encoder: Encoder,
+    backend: Box<dyn SearchBackend>,
 }
 
-impl Backend for LiveBackend {
-    fn load(store: &Path) -> Result<Self> {
+impl ActorBackend for LiveBackend {
+    fn load(store: &Path, profile: ModelProfile) -> Result<Self> {
         let lease = pack::lease(store)?;
-        if !pack::installed(store) {
+        if !pack::installed_for(store, profile) {
             anyhow::bail!("Search model has been removed");
         }
-        let encoder = Encoder::load(&store.join(pack::REVISION))?;
+        let backend = backend::load_backend(store, profile)?;
+        let caps = backend.capabilities();
+        anyhow::ensure!(
+            caps.profile == profile
+                && caps.revision == profile.revision()
+                && caps.embedding_dim == backend::WIDTH
+                && caps.text
+                && caps.vision
+                && caps.text_batch_size > 0,
+            "Loaded backend capabilities do not match profile {}",
+            profile.label()
+        );
         Ok(Self {
             _lease: lease,
-            encoder,
+            backend,
         })
     }
 
     fn encode_query(&mut self, text: &str) -> Result<Vec<f32>> {
-        self.encoder.query(text)
+        self.backend.encode_query(text)
     }
 
     fn encode_passages(
@@ -86,12 +100,20 @@ impl Backend for LiveBackend {
         formatted_passages: &[String],
         cancel: &AtomicBool,
     ) -> Result<Vec<Vec<f32>>> {
-        self.encoder
-            .encode_formatted_passages(formatted_passages, cancel)
+        self.backend.encode_text_batch(formatted_passages, cancel)
     }
 
-    fn encode_image(&mut self, file: File, cancel: &AtomicBool) -> Result<Vec<f32>> {
-        self.encoder.encode_image_vectors(file, cancel)
+    fn encode_image(&mut self, rgb: &RgbImage, cancel: &AtomicBool) -> Result<Vec<f32>> {
+        self.backend.encode_image(rgb, cancel)
+    }
+
+    fn encode_audio(&mut self, pcm_16k_mono: &[f32], cancel: &AtomicBool) -> Result<Vec<f32>> {
+        anyhow::ensure!(
+            self.backend.capabilities().audio,
+            "Audio encoder is unavailable for {}",
+            self.backend.capabilities().profile.label()
+        );
+        self.backend.encode_audio(pcm_16k_mono, cancel)
     }
 }
 
@@ -106,7 +128,12 @@ enum Work {
         reply: mpsc::Sender<Result<Vec<Vec<f32>>>>,
     },
     Image {
-        file: File,
+        rgb: RgbImage,
+        cancel: Arc<AtomicBool>,
+        reply: mpsc::Sender<Result<Vec<f32>>>,
+    },
+    Audio {
+        pcm_16k_mono: Vec<f32>,
         cancel: Arc<AtomicBool>,
         reply: mpsc::Sender<Result<Vec<f32>>>,
     },
@@ -116,15 +143,15 @@ impl Work {
     fn is_cancelled(&self) -> bool {
         match self {
             Self::Query { .. } => false,
-            Self::Passages { cancel, .. } | Self::Image { cancel, .. } => {
-                cancel.load(Ordering::Relaxed)
-            }
+            Self::Passages { cancel, .. }
+            | Self::Image { cancel, .. }
+            | Self::Audio { cancel, .. } => cancel.load(Ordering::Relaxed),
         }
     }
 
     fn fail(self, error: anyhow::Error) {
         match self {
-            Self::Query { reply, .. } | Self::Image { reply, .. } => {
+            Self::Query { reply, .. } | Self::Image { reply, .. } | Self::Audio { reply, .. } => {
                 let _sent = reply.send(Err(error));
             }
             Self::Passages { reply, .. } => {
@@ -133,7 +160,7 @@ impl Work {
         }
     }
 
-    fn run<B: Backend>(self, backend: &mut B) {
+    fn run<B: ActorBackend>(self, backend: &mut B) {
         match self {
             Self::Query { text, reply } => {
                 let _sent = reply.send(backend.encode_query(&text));
@@ -145,12 +172,15 @@ impl Work {
             } => {
                 let _sent = reply.send(backend.encode_passages(&formatted, &cancel));
             }
-            Self::Image {
-                file,
+            Self::Image { rgb, cancel, reply } => {
+                let _sent = reply.send(backend.encode_image(&rgb, &cancel));
+            }
+            Self::Audio {
+                pcm_16k_mono,
                 cancel,
                 reply,
             } => {
-                let _sent = reply.send(backend.encode_image(file, &cancel));
+                let _sent = reply.send(backend.encode_audio(&pcm_16k_mono, &cancel));
             }
         }
     }
@@ -199,19 +229,25 @@ impl QueueState {
 }
 
 /// Shared priority-scheduled inference handle parameterized by backend.
-pub(super) struct Actor<B: Backend = LiveBackend> {
+pub(super) struct Actor<B: ActorBackend = LiveBackend> {
     store: PathBuf,
+    profile: ModelProfile,
     inner: Arc<(Mutex<QueueState>, Condvar)>,
     _backend: std::marker::PhantomData<fn() -> B>,
 }
 
-impl<B: Backend> Actor<B> {
-    pub(super) fn new(store: PathBuf, idle_timeout: Duration) -> Self {
+impl<B: ActorBackend> Actor<B> {
+    pub(super) fn new(store: PathBuf, profile: ModelProfile, idle_timeout: Duration) -> Self {
         Self {
             store,
+            profile,
             inner: Arc::new((Mutex::new(QueueState::new(idle_timeout)), Condvar::new())),
             _backend: std::marker::PhantomData,
         }
+    }
+
+    pub(super) const fn profile(&self) -> ModelProfile {
+        self.profile
     }
 
     fn ensure_worker(&self, state: &mut QueueState) -> Result<()> {
@@ -219,10 +255,11 @@ impl<B: Backend> Actor<B> {
             return Ok(());
         }
         let store = self.store.clone();
+        let profile = self.profile;
         let inner = Arc::clone(&self.inner);
         std::thread::Builder::new()
             .name("encoder-actor".into())
-            .spawn(move || worker_loop::<B>(&store, &inner))
+            .spawn(move || worker_loop::<B>(&store, profile, &inner))
             .context("Spawn shared encoder actor")?;
         state.lifecycle = WorkerLifecycle::Idle;
         Ok(())
@@ -279,8 +316,8 @@ impl<B: Backend> Actor<B> {
         rx.recv().context("Search encoder worker stopped")?
     }
 
-    /// Encodes one image file at [`Priority::Background`].
-    pub(super) fn encode_image(&self, file: File, cancel: &Arc<AtomicBool>) -> Result<Vec<f32>> {
+    /// Encodes one decoded RGB8 image at [`Priority::Background`].
+    pub(super) fn encode_image(&self, rgb: RgbImage, cancel: &Arc<AtomicBool>) -> Result<Vec<f32>> {
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("Paused");
         }
@@ -288,7 +325,32 @@ impl<B: Backend> Actor<B> {
         self.enqueue(
             Priority::Background,
             Work::Image {
-                file,
+                rgb,
+                cancel: Arc::clone(cancel),
+                reply: tx,
+            },
+        )?;
+        rx.recv().context("Search encoder worker stopped")?
+    }
+
+    /// Encodes one 16 kHz mono audio window at [`Priority::Background`].
+    #[expect(
+        dead_code,
+        reason = "wired for Milestone 5 audio and video indexing (ENG-16/ENG-17)"
+    )]
+    pub(super) fn encode_audio(
+        &self,
+        pcm_16k_mono: Vec<f32>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<f32>> {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("Paused");
+        }
+        let (tx, rx) = mpsc::channel();
+        self.enqueue(
+            Priority::Background,
+            Work::Audio {
+                pcm_16k_mono,
                 cancel: Arc::clone(cancel),
                 reply: tx,
             },
@@ -297,7 +359,7 @@ impl<B: Backend> Actor<B> {
     }
 
     /// Synchronously unloads any resident model (and its `use.lock` lease) so
-    /// model removal or repair can acquire an exclusive lock cleanly.
+    /// model removal, repair, or profile switching can acquire exclusive access.
     pub(super) fn unload_and_wait(&self) {
         let (lock, cv) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -335,7 +397,11 @@ impl<B: Backend> Actor<B> {
     }
 }
 
-fn drop_backend<B: Backend>(backend: &mut Option<B>, state: &mut QueueState, count_unload: bool) {
+fn drop_backend<B: ActorBackend>(
+    backend: &mut Option<B>,
+    state: &mut QueueState,
+    count_unload: bool,
+) {
     if backend.take().is_some() {
         state.loaded = false;
         if count_unload {
@@ -344,7 +410,11 @@ fn drop_backend<B: Backend>(backend: &mut Option<B>, state: &mut QueueState, cou
     }
 }
 
-fn worker_loop<B: Backend>(store: &Path, inner: &(Mutex<QueueState>, Condvar)) {
+fn worker_loop<B: ActorBackend>(
+    store: &Path,
+    profile: ModelProfile,
+    inner: &(Mutex<QueueState>, Condvar),
+) {
     let (lock, cv) = inner;
     let mut backend: Option<B> = None;
     let mut last_activity = Instant::now();
@@ -397,7 +467,7 @@ fn worker_loop<B: Backend>(store: &Path, inner: &(Mutex<QueueState>, Condvar)) {
         }
 
         if backend.is_none() {
-            match B::load(store) {
+            match B::load(store, profile) {
                 Ok(loaded) => {
                     backend = Some(loaded);
                     let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -418,32 +488,37 @@ fn worker_loop<B: Backend>(store: &Path, inner: &(Mutex<QueueState>, Condvar)) {
     }
 }
 
-static ACTORS: LazyLock<Mutex<HashMap<PathBuf, Arc<Actor<LiveBackend>>>>> =
+type ActorKey = (PathBuf, ModelProfile);
+
+static ACTORS: LazyLock<Mutex<HashMap<ActorKey, Arc<Actor<LiveBackend>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn registry_key(store: &Path) -> PathBuf {
     explorer::canonical(store).unwrap_or_else(|_| store.to_owned())
 }
 
-/// Returns the process-wide shared encoder actor for `store`.
-pub(super) fn for_store(store: &Path) -> Arc<Actor<LiveBackend>> {
-    let key = registry_key(store);
+/// Returns the process-wide shared encoder actor for `(store, profile)`.
+pub(super) fn for_store(store: &Path, profile: ModelProfile) -> Arc<Actor<LiveBackend>> {
+    let key = (registry_key(store), profile);
     let mut map = ACTORS.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(
         map.entry(key.clone())
-            .or_insert_with(|| Arc::new(Actor::new(key, DEFAULT_IDLE_TIMEOUT))),
+            .or_insert_with(|| Arc::new(Actor::new(key.0, key.1, DEFAULT_IDLE_TIMEOUT))),
     )
 }
 
-/// Unloads any resident model held for `store` and waits until its weights and
-/// `use.lock` lease have been dropped.
+/// Unloads any resident model held for `store` (across all profiles) and waits
+/// until weights and `use.lock` leases have been dropped.
 pub(super) fn unload_store(store: &Path) {
-    let key = registry_key(store);
-    let actor = {
+    let canonical = registry_key(store);
+    let actors: Vec<_> = {
         let map = ACTORS.lock().unwrap_or_else(PoisonError::into_inner);
-        map.get(&key).cloned()
+        map.iter()
+            .filter(|((path, _), _)| *path == canonical)
+            .map(|(_, actor)| Arc::clone(actor))
+            .collect()
     };
-    if let Some(actor) = actor {
+    for actor in actors {
         actor.unload_and_wait();
     }
 }
@@ -475,8 +550,8 @@ mod tests {
         }
     }
 
-    impl Backend for FakeBackend {
-        fn load(_store: &Path) -> Result<Self> {
+    impl ActorBackend for FakeBackend {
+        fn load(_store: &Path, _profile: ModelProfile) -> Result<Self> {
             let guard = FAKE_HOOK.lock().unwrap_or_else(PoisonError::into_inner);
             let hooks = guard.as_ref().expect("fake hooks configured");
             Ok(Self {
@@ -516,16 +591,23 @@ mod tests {
                 .collect())
         }
 
-        fn encode_image(&mut self, _file: File, _cancel: &AtomicBool) -> Result<Vec<f32>> {
+        fn encode_image(&mut self, _rgb: &RgbImage, _cancel: &AtomicBool) -> Result<Vec<f32>> {
             self.order
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push("image".into());
             Ok(vec![0.25; super::super::encoder::WIDTH])
         }
+
+        fn encode_audio(&mut self, _pcm: &[f32], _cancel: &AtomicBool) -> Result<Vec<f32>> {
+            self.order
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push("audio".into());
+            Ok(vec![0.125; super::super::encoder::WIDTH])
+        }
     }
 
-    // Serialize fake-backend tests since FakeBackend reads a static test hook.
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     #[test]
@@ -542,17 +624,16 @@ mod tests {
 
         let actor = Arc::new(Actor::<FakeBackend>::new(
             PathBuf::from("test-store"),
+            ModelProfile::CompactQ8,
             Duration::from_secs(60),
         ));
         let cancel = Arc::new(AtomicBool::new(false));
 
-        // Start bg-0 and wait until it is executing inside the actor.
         let a0 = Arc::clone(&actor);
         let c0 = Arc::clone(&cancel);
         let t0 = std::thread::spawn(move || a0.encode_passages(vec!["bg-0".into()], &c0).unwrap());
         entered.wait();
 
-        // Queue two background batches followed by an interactive query.
         let a1 = Arc::clone(&actor);
         let c1 = Arc::clone(&cancel);
         let t1 = std::thread::spawn(move || a1.encode_passages(vec!["bg-1".into()], &c1).unwrap());
@@ -560,7 +641,6 @@ mod tests {
         let c2 = Arc::clone(&cancel);
         let t2 = std::thread::spawn(move || a2.encode_passages(vec!["bg-2".into()], &c2).unwrap());
 
-        // Wait until both background jobs are queued before submitting the interactive query.
         let (lock, _) = &*actor.inner;
         while lock.lock().unwrap().background.len() < 2 {
             std::thread::yield_now();
@@ -571,7 +651,6 @@ mod tests {
             std::thread::yield_now();
         }
 
-        // Unblock bg-0; interactive query must run BEFORE bg-1 and bg-2.
         release.wait();
         t0.join().unwrap();
         tq.join().unwrap();
@@ -583,13 +662,11 @@ mod tests {
         assert_eq!(executed[1], "query:urgent");
         assert_eq!(executed.len(), 4);
 
-        // Only a single model load occurred across both background and interactive jobs.
         let (loaded, loads, unloads) = actor.metrics();
         assert!(loaded);
         assert_eq!(loads, 1);
         assert_eq!(unloads, 0);
 
-        // Explicit unload drops the resident model and a subsequent query reloads seamlessly.
         actor.unload_and_wait();
         let (loaded, loads, unloads) = actor.metrics();
         assert!(!loaded);
@@ -616,12 +693,14 @@ mod tests {
             unload_tx: Some(unload_tx),
         });
 
-        let actor =
-            Actor::<FakeBackend>::new(PathBuf::from("test-store-idle"), Duration::from_millis(5));
+        let actor = Actor::<FakeBackend>::new(
+            PathBuf::from("test-store-idle"),
+            ModelProfile::CompactQ8,
+            Duration::from_millis(5),
+        );
         actor.encode_query("first").unwrap();
         assert_eq!(actor.metrics().1, 1);
 
-        // Wait on the drop channel (no sleep) for the idle timer to unload the model.
         unload_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("idle timeout unloads resident backend");
@@ -631,7 +710,6 @@ mod tests {
         assert_eq!(loads, 1);
         assert_eq!(unloads, 1);
 
-        // Next query reloads seamlessly.
         actor.encode_query("second").unwrap();
         let (loaded, loads, unloads) = actor.metrics();
         assert!(loaded);

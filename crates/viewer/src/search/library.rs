@@ -13,7 +13,8 @@ use serde_json::json;
 
 use super::actor::{self, ModelLoadError};
 use super::hybrid::{self, HybridRequest};
-use super::{Entry, Inventory, Query, Results, encoder, index, pack};
+use super::pack::{self, ModelProfile};
+use super::{Entry, Inventory, Query, Results, encoder, index};
 
 pub(crate) struct Progress {
     pub encoding: bool,
@@ -33,6 +34,7 @@ pub(crate) enum ReconcileDelta {
 
 pub(crate) fn build(
     store: &Path,
+    profile: ModelProfile,
     tree: &Tree,
     root: &Path,
     cancel: &Arc<AtomicBool>,
@@ -44,9 +46,12 @@ pub(crate) fn build(
             .find_abs(root)
             .ok_or_else(|| anyhow::anyhow!("Folder is no longer in the library"))?;
         let _lease = pack::lease(store)?;
-        ensure!(pack::installed(store), "Search model has been removed");
-        let mut db = index::Index::open(store, root)?;
-        let actor = actor::for_store(store);
+        ensure!(
+            pack::installed_for(store, profile),
+            "Search model has been removed"
+        );
+        let mut db = index::Index::open(store, profile, root)?;
+        let actor = actor::for_store(store, profile);
         let mut encoded_any = false;
         let mut inventory = Inventory::for_source(tree, top, store, log, cancel)?;
         let mut changes = Vec::new();
@@ -168,7 +173,8 @@ mod tests {
         let mut final_counts = None;
         let mut intra_file_updates = 0;
         let started = Instant::now();
-        build(&store, &tree, &root, &cancel, &false.into(), |p| {
+        let profile = pack::resolve_profile(Some(&store), None);
+        build(&store, profile, &tree, &root, &cancel, &false.into(), |p| {
             intra_file_updates += usize::from(p.counts.active_file.is_some());
             if p.counts.complete {
                 final_counts = Some(p.counts);
@@ -189,11 +195,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = explorer::canonical(tmp.path()).unwrap();
         let store = root.join("search-storage");
+        let profile = ModelProfile::CompactQ8;
         pack::create_sparse_installed(&store);
         std::fs::write(store.join("internal.txt"), "never search the index itself").unwrap();
         let kept = root.join("kept.md");
         let gone = root.join("gone.md");
-        let mut db = index::Index::open(&store, &root).unwrap();
+        let mut db = index::Index::open(&store, profile, &root).unwrap();
         for file in [&kept, &gone] {
             std::fs::write(file, "checked").unwrap();
             db.vectors(file, |_| Ok(vec![0.5; WIDTH])).unwrap();
@@ -205,26 +212,36 @@ mod tests {
         // A second directory walk would try to encode this file with the empty test model.
         std::fs::write(root.join("after-listing.md"), "new").unwrap();
         let mut last = None;
-        build(&store, &tree, &root, &cancel, &AtomicBool::new(true), |p| {
-            assert!(
-                p.changes.is_empty(),
-                "warm files need no vector publication"
-            );
-            assert!(!p.encoding);
-            last = Some(p.counts);
-        })
+        build(
+            &store,
+            profile,
+            &tree,
+            &root,
+            &cancel,
+            &AtomicBool::new(true),
+            |p| {
+                assert!(
+                    p.changes.is_empty(),
+                    "warm files need no vector publication"
+                );
+                assert!(!p.encoding);
+                last = Some(p.counts);
+            },
+        )
         .unwrap();
         let report = last.unwrap();
         assert!(report.complete);
         assert_eq!((report.indexed, report.failed, report.total), (1, 0, 1));
         assert_eq!(
-            index::library_entries(&store, &root, &root).unwrap()[0]
+            index::library_entries(&store, profile, &root, &root).unwrap()[0]
                 .hit
                 .path,
             kept
         );
         assert_eq!(
-            index::library_entries(&store, &root, &root).unwrap().len(),
+            index::library_entries(&store, profile, &root, &root)
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -234,10 +251,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = explorer::canonical(tmp.path()).unwrap();
         let store = root.join("store");
+        let profile = ModelProfile::CompactQ8;
         pack::create_sparse_installed(&store);
         let stale = root.join("stale.md");
         std::fs::write(&stale, "old").unwrap();
-        index::Index::open(&store, &root)
+        index::Index::open(&store, profile, &root)
             .unwrap()
             .vectors(&stale, |_| Ok(vec![1.0; WIDTH]))
             .unwrap();
@@ -245,20 +263,28 @@ mod tests {
         std::fs::write(root.join("new.txt"), "new").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
-        let paused = build(&store, &tree, &root, &cancel, &cancel, |_| {
+        let paused = build(&store, profile, &tree, &root, &cancel, &cancel, |_| {
             cancel.store(true, Ordering::Relaxed);
         })
         .unwrap_err();
         assert_eq!(paused.to_string(), "Paused");
         cancel.store(false, Ordering::Relaxed);
         assert!(
-            build(&store, &tree, &root, &cancel, &cancel, |p| assert!(
-                !p.counts.complete
-            ))
+            build(
+                &store,
+                profile,
+                &tree,
+                &root,
+                &cancel,
+                &cancel,
+                |p| assert!(!p.counts.complete)
+            )
             .is_err()
         );
         assert_eq!(
-            index::library_entries(&store, &root, &root).unwrap().len(),
+            index::library_entries(&store, profile, &root, &root)
+                .unwrap()
+                .len(),
             1
         );
     }

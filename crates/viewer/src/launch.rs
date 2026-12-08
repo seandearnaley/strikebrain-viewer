@@ -65,6 +65,7 @@ pub fn open_main_window(
             .map(|store| store.thumbnail_cache.clone())
             .or_else(crate::stage::gallery::disk_cache::default_dir),
         indexing_paused: saved.indexing_paused,
+        model_profile: saved.model_profile,
         index_executor: None,
         view: None,
         folder_layout: saved.view.folder_layout,

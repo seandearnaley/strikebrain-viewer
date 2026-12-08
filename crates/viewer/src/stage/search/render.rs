@@ -328,12 +328,12 @@ impl StageSearch {
             .opacity(if theme.is_dark() { 0.45 } else { 0.55 });
         let (left, right) = match &self.banner.download {
             Some(ModelDownloadState::Progress { bytes, status }) => {
-                Self::render_download_progress(*bytes, status.as_deref(), cx)
+                Self::render_download_progress(self.profile, *bytes, status.as_deref(), cx)
             }
             Some(ModelDownloadState::Error(error)) => {
                 Self::render_download_error(error.clone(), cx)
             }
-            None => Self::render_download_offer(cx),
+            None => Self::render_download_offer(self.profile, cx),
         };
         h_flex()
             .id("search-model-banner")
@@ -353,12 +353,13 @@ impl StageSearch {
     }
 
     fn render_download_progress(
+        profile: crate::ModelProfile,
         bytes: u64,
         status: Option<&str>,
         cx: &Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let total = search::total().max(1);
+        let total = search::total(profile).max(1);
         let label = status.map_or_else(
             || {
                 format!(
@@ -443,9 +444,12 @@ impl StageSearch {
         (left, right)
     }
 
-    fn render_download_offer(cx: &Context<Self>) -> (AnyElement, AnyElement) {
+    fn render_download_offer(
+        profile: crate::ModelProfile,
+        cx: &Context<Self>,
+    ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let mb = search::total().div_ceil(1_000_000);
+        let mb = search::total(profile).div_ceil(1_000_000);
         let left = h_flex()
             .flex_1()
             .min_w_0()
@@ -460,7 +464,7 @@ impl StageSearch {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Semantic model · {mb} MB")),
+                    .child(format!("Semantic model · {} · {mb} MB", profile.label())),
             )
             .into_any_element();
         let right = h_flex()

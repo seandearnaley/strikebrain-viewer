@@ -10,6 +10,7 @@ use gpui_kit::{Bounds, Pixels, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
 use super::{Saved, SavedView, SavedWindow};
+use crate::search::ModelProfile;
 use crate::state::StageView;
 use crate::theme::Appearance;
 
@@ -48,6 +49,8 @@ struct StateFile {
     #[serde(default = "checks_updates")]
     check_updates: bool,
     content_indexing: IndexingMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_profile: Option<ModelProfile>,
     last_update_check: Option<u64>,
     appearance: Appearance,
 }
@@ -237,6 +240,7 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         } else {
             IndexingMode::Automatic
         },
+        model_profile: saved.model_profile,
         last_update_check: saved.last_update_check,
         appearance: saved.appearance,
     };
@@ -337,6 +341,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         window: file.window.and_then(saved_window),
         check_updates: file.check_updates,
         indexing_paused: matches!(file.content_indexing, IndexingMode::OnDemand),
+        model_profile: file.model_profile,
         last_update_check: file.last_update_check,
         appearance: file.appearance,
     })
@@ -380,6 +385,7 @@ fn from_version_1(file: StateFileV1) -> StateFile {
         window: file.window,
         check_updates: checks_updates(),
         content_indexing: IndexingMode::Automatic,
+        model_profile: None,
         last_update_check: None,
         appearance: Appearance::System,
     }

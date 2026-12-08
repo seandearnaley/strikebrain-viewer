@@ -1,37 +1,46 @@
 //! Join an installation already in progress in another window. Only the
 //! owner performs IO. Subscribers receive the same byte counts and result.
-use super::Progress;
-use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 
+use anyhow::{Result, ensure};
+
+use super::{InstallTarget, Progress};
+
 type Notice = Result<Progress, String>;
+
 #[derive(Default)]
 struct Observers {
     last: Option<Progress>,
     listeners: Vec<mpsc::Sender<Notice>>,
 }
 
-static ACTIVE: Mutex<BTreeMap<PathBuf, Observers>> = Mutex::new(BTreeMap::new());
-fn active() -> MutexGuard<'static, BTreeMap<PathBuf, Observers>> {
+type Key = (PathBuf, InstallTarget);
+
+static ACTIVE: Mutex<BTreeMap<Key, Observers>> = Mutex::new(BTreeMap::new());
+
+fn active() -> MutexGuard<'static, BTreeMap<Key, Observers>> {
     ACTIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct Owner<'a>(&'a Path);
-impl Drop for Owner<'_> {
+struct Owner(Key);
+
+impl Drop for Owner {
     fn drop(&mut self) {
-        active().remove(self.0);
+        active().remove(&self.0);
     }
 }
 
 pub(in crate::search) fn install(
     base: &Path,
+    target: InstallTarget,
     cancel: &AtomicBool,
     mut report: impl FnMut(Progress),
 ) -> Result<PathBuf> {
-    let joined = match active().entry(base.to_owned()) {
+    let key = (base.to_owned(), target);
+    let joined = match active().entry(key.clone()) {
         Entry::Occupied(mut entry) => {
             let observers = entry.get_mut();
             let (tx, rx) = mpsc::channel();
@@ -51,12 +60,15 @@ pub(in crate::search) fn install(
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
             report(update.map_err(anyhow::Error::msg)?);
         }
-        ensure!(super::installed(base), "Model installation did not finish");
-        return Ok(base.join(super::REVISION));
+        ensure!(
+            super::target_installed(base, target),
+            "Model installation did not finish"
+        );
+        return Ok(super::target_dir(base, target));
     }
-    let _owner = Owner(base);
-    let result = super::install_files(base, cancel, |p| {
-        if let Some(observers) = active().get_mut(base) {
+    let _owner = Owner(key.clone());
+    let result = super::install_target_files(base, target, cancel, |p| {
+        if let Some(observers) = active().get_mut(&key) {
             observers.last = Some(p);
             observers
                 .listeners
@@ -65,7 +77,7 @@ pub(in crate::search) fn install(
         report(p);
     });
     if let Err(e) = &result
-        && let Some(observers) = active().get_mut(base)
+        && let Some(observers) = active().get_mut(&key)
     {
         observers
             .listeners

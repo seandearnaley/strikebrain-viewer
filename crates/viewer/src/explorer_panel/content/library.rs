@@ -229,12 +229,14 @@ impl ExplorerPanel {
             stop: Arc::clone(&stop),
             listening: Arc::clone(&listening),
         });
+        let profile = self.content.profile;
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         library
             .executor
             .spawn_with_priority(gpui_kit::Priority::Low, async move {
                 let result = crate::search::library::build(
                     &store,
+                    profile,
                     &tree,
                     &owner,
                     &stop,
@@ -328,6 +330,18 @@ impl ExplorerPanel {
         false
     }
 
+    pub(super) fn reset_library_for_profile_switch(&mut self) {
+        let library = &mut self.content.library;
+        library.stop();
+        for source in &mut library.sources {
+            if source.queue != QueueState::Excluded {
+                source.queue = QueueState::Pending;
+            }
+            source.counts = None;
+            source.error = None;
+        }
+    }
+
     pub(super) fn removal_finished(&mut self, action: &Remove, success: bool) {
         let library = &mut self.content.library;
         library.removing = false;
@@ -336,11 +350,12 @@ impl ExplorerPanel {
         }
         match action {
             Remove::Index(file) => {
+                let profile = self.content.profile;
                 if let Some(store) = &self.content.store
                     && let Some(source) = library
                         .sources
                         .iter_mut()
-                        .find(|s| crate::search::index_path(store, &s.root) == *file)
+                        .find(|s| crate::search::index_path(store, profile, &s.root) == *file)
                 {
                     source.queue = QueueState::Excluded;
                     source.counts = None;
@@ -355,7 +370,7 @@ impl ExplorerPanel {
                     }
                 }
             }
-            Remove::Partial | Remove::Thumbnails => {}
+            Remove::Audio | Remove::AudioPartial | Remove::Partial | Remove::Thumbnails => {}
         }
     }
 

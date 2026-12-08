@@ -629,3 +629,83 @@ fn damaged_model_surfaces_repair_and_destructive_removals_confirm_in_alert_dialo
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn model_profile_defaults_to_compact_q8_switches_persists_and_manages_audio_module(
+    cx: &mut TestAppContext,
+) {
+    let root = crate::folder(&[("album/photo.txt", "waves")]);
+    let storage = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let store = viewer::StateStore::at(state_path.clone());
+
+    let (window, _) = crate::open_app_with_session(
+        cx,
+        viewer::Launch::Folders(vec![root.path().to_owned()]),
+        viewer::Session {
+            search_dir: Some(storage.path().to_owned()),
+            store: Some(store),
+            ..Default::default()
+        },
+    );
+
+    // Fresh installs open Index Settings on Compact (Q8) with the profile switcher visible.
+    crate::click(cx, window, "index-settings");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("search-storage").visible());
+        assert!(w.find("profile-compact-q8").visible());
+        assert!(w.find("profile-full-bf16").visible());
+        assert!(w.find("search-start").visible());
+        // Optional audio module row only appears once Compact (Q8) core is installed.
+        assert!(w.try_find("download-audio").is_none());
+    })
+    .unwrap();
+
+    // Switching to Full (BF16) updates the dialog and persists the chosen profile.
+    crate::click(cx, window, "profile-full-bf16");
+    cx.executor().advance_clock(viewer::SAVE_DELAY);
+    cx.run_until_parked();
+    let saved = viewer::StateStore::at(state_path).load().unwrap();
+    assert_eq!(saved.model_profile, Some(viewer::ModelProfile::FullBf16));
+
+    // Populate a sparse Compact (Q8) + Audio module pack and switch back to Compact (Q8).
+    let q8_dir = storage
+        .path()
+        .join("compact-q8-daa72c51243991dfcaf9f9137d2c573d8f7790c0");
+    std::fs::create_dir_all(q8_dir.join("onnx")).unwrap();
+    std::fs::create_dir_all(q8_dir.join("audio")).unwrap();
+    for (rel, size) in [
+        ("config.json", 5031_u64),
+        ("tokenizer.json", 32_170_510_u64),
+        ("onnx/model_quantized.onnx", 495_165_u64),
+        ("onnx/model_quantized.onnx_data", 313_724_928_u64),
+        ("onnx/vision_encoder_quantized.onnx", 162_495_u64),
+        ("onnx/vision_encoder_quantized.onnx_data", 195_228_672_u64),
+        ("audio/audio_encoder_quantized.onnx", 249_330_u64),
+        ("audio/audio_encoder_quantized.onnx_data", 340_058_624_u64),
+    ] {
+        let f = std::fs::File::create(q8_dir.join(rel)).unwrap();
+        f.set_len(size).unwrap();
+    }
+
+    crate::click(cx, window, "profile-compact-q8");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("remove-model").visible());
+        assert!(w.find("remove-audio").visible());
+    })
+    .unwrap();
+
+    // Removing the optional Audio encoder confirms via AlertDialog and keeps Compact (Q8) core installed.
+    crate::click(cx, window, "remove-audio");
+    crate::click(cx, window, "ok");
+    assert!(!q8_dir.join("audio").exists());
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("remove-model").visible());
+        assert!(w.find("download-audio").visible());
+    })
+    .unwrap();
+}

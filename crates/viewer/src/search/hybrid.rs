@@ -24,7 +24,7 @@ use super::encoder;
 use super::fts::{self, FtsHit};
 use super::index;
 use super::library::{Read, ReconcileDelta};
-use super::pack;
+use super::pack::{self, ModelProfile};
 use super::results::{Hit, LIMIT, MatchProvenance, Query, matches_kind};
 use super::{Entry, Results};
 
@@ -504,8 +504,13 @@ pub(crate) fn fuse_rrf(
 /// BM25 score across roots. Uses the on-disk SQLite FTS5 index where populated
 /// and falls back to `memory_fts` (populated lazily in RAM with zero disk writes)
 /// so full-text content search works immediately even without the semantic model.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "multi-root FTS5 query threads store, active profile, resolved scopes, tree, query, limit, cache, and cancellation"
+)]
 pub(crate) fn query_fts_with_memory(
     store: Option<&Path>,
+    profile: ModelProfile,
     scopes: &[(PathBuf, PathBuf)],
     tree: Option<&Tree>,
     query: &Query,
@@ -522,10 +527,10 @@ pub(crate) fn query_fts_with_memory(
             break;
         }
         let mut hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
-            mem.sync_scope(store, tree, root, sub_scope, cancel)?;
-            mem.query_scope(store, root, sub_scope, &query.text, limit)?
+            mem.sync_scope(store, profile, tree, root, sub_scope, cancel)?;
+            mem.query_scope(store, profile, root, sub_scope, &query.text, limit)?
         } else if let Some(store) = store {
-            fts::query_root(store, root, sub_scope, &query.text, limit)?
+            fts::query_root(store, profile, root, sub_scope, &query.text, limit)?
         } else {
             Vec::new()
         };
@@ -547,6 +552,7 @@ pub(crate) fn query_fts_with_memory(
 #[cfg(test)]
 pub(crate) fn phase1_lexical(
     store: Option<&Path>,
+    profile: ModelProfile,
     roots: &[PathBuf],
     scope: &SearchScope,
     tree: Option<&Tree>,
@@ -554,13 +560,27 @@ pub(crate) fn phase1_lexical(
 ) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
     let mut memory = fts::MemoryFts::new();
     let cancel = AtomicBool::new(false);
-    phase1_lexical_live(store, roots, scope, tree, query, &mut memory, &cancel)
+    phase1_lexical_live(
+        store,
+        profile,
+        roots,
+        scope,
+        tree,
+        query,
+        &mut memory,
+        &cancel,
+    )
 }
 
 /// Executes Phase 1 lexical search using a reusable in-memory FTS5 cache for
 /// roots without an on-disk SQLite FTS5 table yet.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Phase 1 lexical execution threads store, active model profile, scope, tree, query, and FTS cache"
+)]
 pub(crate) fn phase1_lexical_live(
     store: Option<&Path>,
+    profile: ModelProfile,
     roots: &[PathBuf],
     scope: &SearchScope,
     tree: Option<&Tree>,
@@ -572,6 +592,7 @@ pub(crate) fn phase1_lexical_live(
     let filenames = tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT));
     let fts_hits = query_fts_with_memory(
         store,
+        profile,
         &scopes,
         tree,
         query,
@@ -592,12 +613,12 @@ struct MultiRootVectors {
 }
 
 impl MultiRootVectors {
-    fn load(store: &Path, scopes: Vec<(PathBuf, PathBuf)>) -> Result<Self> {
+    fn load(store: &Path, profile: ModelProfile, scopes: Vec<(PathBuf, PathBuf)>) -> Result<Self> {
         let mut entries = Vec::new();
         let mut positions = HashMap::new();
         let mut images = 0;
         for (root, sub_scope) in &scopes {
-            for entry in index::library_entries(store, root, sub_scope)? {
+            for entry in index::library_entries(store, profile, root, sub_scope)? {
                 if positions.contains_key(&entry.hit.path) {
                     continue;
                 }
@@ -666,6 +687,7 @@ impl MultiRootVectors {
 /// Parameters for a two-phase progressive multi-root hybrid search session.
 pub(crate) struct HybridRequest {
     pub store: Option<PathBuf>,
+    pub profile: ModelProfile,
     pub roots: Vec<PathBuf>,
     pub scope: SearchScope,
     pub tree: Option<Arc<Tree>>,
@@ -674,6 +696,7 @@ pub(crate) struct HybridRequest {
 
 struct HybridSession {
     store: Option<PathBuf>,
+    profile: ModelProfile,
     roots: Vec<PathBuf>,
     scope: SearchScope,
     scopes: Vec<(PathBuf, PathBuf)>,
@@ -689,9 +712,13 @@ struct HybridSession {
 impl HybridSession {
     fn new(request: &HybridRequest) -> Self {
         let scopes = resolve_scopes(&request.roots, &request.scope);
-        let model_ready = request.store.as_deref().is_some_and(pack::installed);
+        let model_ready = request
+            .store
+            .as_deref()
+            .is_some_and(|dir| pack::installed_for(dir, request.profile));
         Self {
             store: request.store.clone(),
+            profile: request.profile,
             roots: request.roots.clone(),
             scope: request.scope.clone(),
             scopes,
@@ -716,6 +743,7 @@ impl HybridSession {
         let phase1_start = Instant::now();
         let (filenames, fts_hits, lexical_fused) = phase1_lexical_live(
             self.store.as_deref(),
+            self.profile,
             &self.roots,
             &self.scope,
             self.tree.as_deref(),
@@ -771,14 +799,18 @@ impl HybridSession {
             self.lease = Some(pack::lease(&store)?);
         }
         if self.vectors.is_none() {
-            self.vectors = Some(MultiRootVectors::load(&store, self.scopes.clone())?);
+            self.vectors = Some(MultiRootVectors::load(
+                &store,
+                self.profile,
+                self.scopes.clone(),
+            )?);
         }
         let vec_store = self.vectors.as_ref().expect("vector cache loaded");
         let semantic_hits = if vec_store.entries.is_empty() {
             Vec::new()
         } else {
             if self.last_query_text.as_deref() != Some(query.text.as_str()) {
-                let shared = actor::for_store(&store);
+                let shared = actor::for_store(&store, self.profile);
                 self.last_query_vec = shared.encode_query(&query.text)?;
                 self.last_query_text = Some(query.text.clone());
             }
@@ -850,7 +882,11 @@ impl HybridSession {
             }
         }
         if reload && let Some(store) = self.store.as_deref() {
-            self.vectors = Some(MultiRootVectors::load(store, self.scopes.clone())?);
+            self.vectors = Some(MultiRootVectors::load(
+                store,
+                self.profile,
+                self.scopes.clone(),
+            )?);
         }
         if let Some(next) = next_query {
             if next != *current_query {
@@ -1056,7 +1092,8 @@ mod tests {
         .unwrap();
 
         // Populate FTS5 in both roots without installing any neural model.
-        let mut idx_a = Index::open(&store, &root_a).unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let mut idx_a = Index::open(&store, profile, &root_a).unwrap();
         idx_a
             .upsert_text_for_test(
                 file_a.strip_prefix(&root_a).unwrap().to_str().unwrap(),
@@ -1066,7 +1103,7 @@ mod tests {
             )
             .unwrap();
         drop(idx_a);
-        let mut idx_b = Index::open(&store, &root_b).unwrap();
+        let mut idx_b = Index::open(&store, profile, &root_b).unwrap();
         idx_b
             .upsert_text_for_test(
                 file_b.strip_prefix(&root_b).unwrap().to_str().unwrap(),
@@ -1094,6 +1131,7 @@ mod tests {
         };
         let (_, _, all_hits) = phase1_lexical(
             Some(&store),
+            profile,
             &roots,
             &SearchScope::AllFolders,
             Some(&joined),
@@ -1107,6 +1145,7 @@ mod tests {
         // Single-root scope narrows strictly to root_b.
         let (_, _, b_hits) = phase1_lexical(
             Some(&store),
+            profile,
             &roots,
             &SearchScope::Folder(root_b.clone()),
             Some(&joined),
@@ -1123,6 +1162,7 @@ mod tests {
         run_hybrid(
             HybridRequest {
                 store: Some(store),
+                profile,
                 roots,
                 scope: SearchScope::AllFolders,
                 tree: Some(joined),

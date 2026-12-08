@@ -1,5 +1,7 @@
 # Browsing a network folder during local content indexing
 
+> **2026-12-08 update (Milestone 4):** For paired BF16 vs. Compact (Q8) retrieval quality, latency, throughput, and isolated Peak RSS benchmarks across Text, Image, and Audio, see [Paired BF16 vs. Compact (Q8) Benchmark Gate](2026-12-08-bf16-vs-q8-benchmark.md) and the [Quantized Multimodal Runtime ADR](2026-12-08-quantized-multimodal-runtime-adr.md).
+
 On an M4 Max, indexing 50 PNGs on an SMB share took 19.29–19.50 seconds. The first matching file appeared in 1.38–1.41 seconds. Opening a new viewer window and searching the unchanged folder took 0.66–0.68 seconds from Return to all 50 files being searchable. This includes opening the model and checking the files’ metadata against the local index.
 
 ## Preview latency

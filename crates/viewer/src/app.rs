@@ -78,6 +78,8 @@ pub struct Session {
     pub thumbnail_cache_dir: Option<PathBuf>,
     /// Search only on demand when automatic library indexing is paused.
     pub indexing_paused: bool,
+    /// Explicitly chosen semantic model profile (`None` auto-selects Compact Q8 or existing BF16).
+    pub model_profile: Option<crate::ModelProfile>,
     /// Use a native worker pool when benchmarking in a window with a simulated executor.
     pub index_executor: Option<fn() -> gpui_kit::BackgroundExecutor>,
     /// The saved view of the folders being opened.
@@ -652,6 +654,7 @@ impl AppView {
             window: self.window.clone(),
             check_updates: self.update_settings.automatic,
             indexing_paused: self.explorer.read(cx).indexing_paused(),
+            model_profile: self.explorer.read(cx).configured_model_profile(),
             last_update_check: self.update_settings.last_check,
             appearance: self.appearance,
         };

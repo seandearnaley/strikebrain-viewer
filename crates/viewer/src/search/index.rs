@@ -15,10 +15,12 @@ use sha2::{Digest as _, Sha256};
 
 use super::encoder::{EncodedFile, WIDTH};
 use super::fts;
-use super::pack::REVISION;
+use super::pack::ModelProfile;
 use super::results::MatchProvenance;
 use super::{Entry, Hit};
 use crate::stage::load::{TEXT_LIMIT, open_regular};
+
+const SCHEMA_VERSION: &str = "2";
 
 /// Storage encoding of vector blobs in SQLite (`NULL`/`0` = legacy `f32`, `1` = compact `f16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,13 +61,13 @@ pub(super) struct Index {
     reconciled: Option<KindFilter>,
 }
 
-fn index_dir(base: &Path) -> PathBuf {
-    base.join("indexes").join(format!("{REVISION}-{WIDTH}-v2"))
+fn index_dir(base: &Path, profile: ModelProfile) -> PathBuf {
+    base.join("indexes").join(profile.index_namespace(WIDTH))
 }
 
-pub(crate) fn index_path(base: &Path, root: &Path) -> PathBuf {
+pub(crate) fn index_path(base: &Path, profile: ModelProfile, root: &Path) -> PathBuf {
     let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
-    index_dir(base).join(format!("{}.sqlite", hex::encode(key)))
+    index_dir(base, profile).join(format!("{}.sqlite", hex::encode(key)))
 }
 
 #[derive(Debug)]
@@ -75,8 +77,8 @@ pub(crate) struct StoredIndex {
     pub bytes: u64,
 }
 
-pub(crate) fn catalog(base: &Path) -> Result<Vec<StoredIndex>> {
-    let dir = index_dir(base);
+pub(crate) fn catalog(base: &Path, profile: ModelProfile) -> Result<Vec<StoredIndex>> {
+    let dir = index_dir(base, profile);
     if !dir.try_exists()? {
         return Ok(Vec::new());
     }
@@ -114,9 +116,9 @@ pub(crate) fn delete_index(path: &Path) -> Result<()> {
 }
 
 impl Index {
-    pub(super) fn open(base: &Path, root: &Path) -> Result<Self> {
-        fs::create_dir_all(index_dir(base))?;
-        let path = index_path(base, root);
+    pub(super) fn open(base: &Path, profile: ModelProfile, root: &Path) -> Result<Self> {
+        fs::create_dir_all(index_dir(base, profile))?;
+        let path = index_path(base, profile, root);
         let lock = index_lock(&path)?;
         lock.lock_shared()?;
         let mut db = Connection::open(path)?;
@@ -124,8 +126,10 @@ impl Index {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, vectors BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS partial_text(path TEXT NOT NULL, digest BLOB NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(path,digest)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
              CREATE TEMP TABLE seen(path TEXT PRIMARY KEY) WITHOUT ROWID;",
         )?;
+        verify_or_seed_meta(&tx, profile)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
         )?;
@@ -160,7 +164,7 @@ impl Index {
             db,
             root: root.to_owned(),
             _lock: lock,
-            related: related::Related::new(base, root),
+            related: related::Related::new(base, profile, root),
             reconciled: None,
         })
     }
@@ -443,8 +447,13 @@ impl SourceFile<'_> {
     }
 }
 
-pub(super) fn library_entries(store: &Path, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
-    let path = index_path(store, root);
+pub(super) fn library_entries(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    scope: &Path,
+) -> Result<Vec<Entry>> {
+    let path = index_path(store, profile, root);
     if !path.try_exists()? {
         return Ok(Vec::new());
     }
@@ -453,7 +462,62 @@ pub(super) fn library_entries(store: &Path, root: &Path, scope: &Path) -> Result
     if !db.table_exists(None, "files")? {
         return Ok(Vec::new());
     }
+    if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
+        return Ok(Vec::new());
+    }
     read_entries(&db, root, scope)
+}
+
+fn expected_meta(profile: ModelProfile) -> [(&'static str, String); 4] {
+    [
+        ("profile_id", profile.id().to_owned()),
+        ("revision", profile.revision().to_owned()),
+        ("dim", WIDTH.to_string()),
+        ("schema_version", SCHEMA_VERSION.to_owned()),
+    ]
+}
+
+fn verify_or_seed_meta(tx: &rusqlite::Transaction<'_>, profile: ModelProfile) -> Result<()> {
+    for (key, expected) in expected_meta(profile) {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(found) => ensure!(
+                found == expected,
+                "Search index metadata mismatch for {key}: expected {expected}, found {found}"
+            ),
+            None => {
+                tx.execute(
+                    "INSERT INTO index_meta(key, value) VALUES(?1, ?2)",
+                    params![key, expected],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn meta_matches(db: &Connection, profile: ModelProfile) -> Result<bool> {
+    for (key, expected) in expected_meta(profile) {
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(found) = existing
+            && found != expected
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
@@ -631,7 +695,8 @@ mod tests {
             .unwrap()
             .set_len(PASSAGE_CACHE_MIN + 1)
             .unwrap();
-        let mut index = Index::open(tmp.path(), &root).unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let mut index = Index::open(tmp.path(), profile, &root).unwrap();
         index
             .checkpoint(&path, false, true, |s| {
                 s.passage("first", || Ok(vec![1.; WIDTH]))?;
@@ -640,11 +705,11 @@ mod tests {
             .unwrap_err();
         drop(index);
         assert!(
-            library_entries(tmp.path(), &root, &root)
+            library_entries(tmp.path(), profile, &root, &root)
                 .unwrap()
                 .is_empty()
         );
-        let mut index = Index::open(tmp.path(), &root).unwrap();
+        let mut index = Index::open(tmp.path(), profile, &root).unwrap();
         let full = index
             .checkpoint(&path, false, true, |s| {
                 let (mut v, reused) =
@@ -678,7 +743,7 @@ mod tests {
         let file = File::create(&path).unwrap();
         file.set_modified(UNIX_EPOCH - std::time::Duration::from_secs(10))
             .unwrap();
-        let mut index = Index::open(tmp.path(), &root).unwrap();
+        let mut index = Index::open(tmp.path(), ModelProfile::CompactQ8, &root).unwrap();
         let saved = index.vectors(&path, |_| Ok(vec![1.; WIDTH])).unwrap();
         assert_eq!(saved.hit.modified, -10_000_000_000);
         assert_eq!(
@@ -701,13 +766,14 @@ mod tests {
         fs::write(&file, "one").unwrap();
         for (n, (from, to)) in [(&child, &root), (&root, &child)].into_iter().enumerate() {
             let store = tmp.path().join(format!("store-{n}"));
-            Index::open(&store, from)
+            let profile = ModelProfile::CompactQ8;
+            Index::open(&store, profile, from)
                 .unwrap()
                 .vectors(&file, |_| Ok(vec![0.1; WIDTH]))
                 .unwrap();
             // A restored SQLite database may precede its local lock file.
-            fs::remove_file(index_path(&store, from).with_extension("lock")).unwrap();
-            let mut next = Index::open(&store, to).unwrap();
+            fs::remove_file(index_path(&store, profile, from).with_extension("lock")).unwrap();
+            let mut next = Index::open(&store, profile, to).unwrap();
             let reused = next
                 .vectors(&file, |_| panic!("unchanged overlapping file reencoded"))
                 .unwrap();
@@ -737,19 +803,23 @@ mod tests {
         for path in [&first, &second] {
             fs::write(path, "sea").unwrap();
         }
-        let mut index = Index::open(&store, &root).unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let mut index = Index::open(&store, profile, &root).unwrap();
         for path in [&first, &second] {
             index.vectors(path, |_| Ok(vec![0.25; WIDTH])).unwrap();
         }
         index.reconcile(KindFilter::All).unwrap();
         drop(index);
         fs::remove_file(&first).unwrap();
-        let mut index = Index::open(&store, &root).unwrap();
+        let mut index = Index::open(&store, profile, &root).unwrap();
         index.vectors(&second, |_| panic!("cached")).unwrap();
         index.reconcile(KindFilter::All).unwrap();
         drop(index);
         fs::remove_dir_all(&root).unwrap();
-        let entries = Index::open(&store, &root).unwrap().cached().unwrap();
+        let entries = Index::open(&store, profile, &root)
+            .unwrap()
+            .cached()
+            .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].hit.path, second);
         assert_eq!(entries[0].vectors, vec![f16::from_f32(0.25); WIDTH]);
@@ -762,14 +832,15 @@ mod tests {
         let store = tmp.path().join("indexes");
         let picture = root.join("sea.png");
         let text = root.join("sea.md");
-        let mut index = Index::open(&store, &root).unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let mut index = Index::open(&store, profile, &root).unwrap();
         for file in [&picture, &text] {
             fs::write(file, "waves").unwrap();
             index.vectors(file, |_| Ok(vec![0.5; WIDTH])).unwrap();
         }
         drop(index);
         fs::remove_file(text).unwrap();
-        let mut index = Index::open(&store, &root).unwrap();
+        let mut index = Index::open(&store, profile, &root).unwrap();
         index.reconcile(KindFilter::Text).unwrap();
         let remaining = index.cached().unwrap();
         assert_eq!(remaining.len(), 1);
@@ -784,7 +855,8 @@ mod tests {
         let store = tmp.path().join("data");
         let path = root.join("file.md");
         fs::write(&path, "sea").unwrap();
-        let mut index = Index::open(&store, &root).unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let mut index = Index::open(&store, profile, &root).unwrap();
         let first = vec![0.25_f32; WIDTH];
         let first_f16 = f32_to_f16(&first);
         assert_eq!(
@@ -792,7 +864,7 @@ mod tests {
             first_f16
         );
         drop(index);
-        let mut index = Index::open(&store, &root).unwrap();
+        let mut index = Index::open(&store, profile, &root).unwrap();
         assert_eq!(
             index
                 .vectors(&path, |_| panic!("unchanged source was encoded"))
@@ -815,13 +887,13 @@ mod tests {
                 .vectors,
             vec![f16::from_f32(0.75); WIDTH]
         );
-        let list = catalog(&store).unwrap();
+        let list = catalog(&store, profile).unwrap();
         assert_eq!(list.len(), 1);
         delete_index(&list[0].path).unwrap_err();
         drop(index);
         delete_index(&list[0].path).unwrap();
         assert!(path.exists());
-        assert!(catalog(&store).unwrap().is_empty());
+        assert!(catalog(&store, profile).unwrap().is_empty());
     }
 }
 
@@ -836,8 +908,9 @@ mod library_tests {
         fs::create_dir(&root).unwrap();
         let file = root.join("image.png");
         fs::write(&file, "cached fixture").unwrap();
+        let profile = ModelProfile::FullBf16;
         let store = tmp.path().join("store");
-        let db = index_path(&store, &root);
+        let db = index_path(&store, profile, &root);
         fs::create_dir_all(db.parent().unwrap()).unwrap();
         let legacy = Connection::open(db).unwrap();
         legacy.execute_batch("CREATE TABLE files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,mtime INTEGER NOT NULL,vectors BLOB NOT NULL) WITHOUT ROWID").unwrap();
@@ -853,8 +926,12 @@ mod library_tests {
             )
             .unwrap();
         drop(legacy);
-        assert!(library_entries(&store, &root, &root).unwrap()[0].hit.image);
-        let mut writer = Index::open(&store, &root).unwrap();
+        assert!(
+            library_entries(&store, profile, &root, &root).unwrap()[0]
+                .hit
+                .image
+        );
+        let mut writer = Index::open(&store, profile, &root).unwrap();
         assert!(
             writer
                 .vectors(&file, |_| panic!("legacy vectors were re-encoded"))
@@ -876,11 +953,12 @@ mod library_tests {
         for p in [&sibling, &photo] {
             fs::write(p, "fixture").unwrap();
         }
+        let profile = ModelProfile::CompactQ8;
         let store = tmp.path().join("store");
-        let mut db = Index::open(&store, &root).unwrap();
+        let mut db = Index::open(&store, profile, &root).unwrap();
         db.vectors(&sibling, |_| Ok(vec![1.; WIDTH])).unwrap();
         drop(db);
-        let mut db = Index::open(&store, &root).unwrap();
+        let mut db = Index::open(&store, profile, &root).unwrap();
         db.checkpoint(&photo, true, false, |_| {
             Ok(EncodedFile::vectors_only(vec![1.; WIDTH]))
         })
@@ -888,10 +966,14 @@ mod library_tests {
         db.reconcile_scope(&album, KindFilter::All).unwrap();
         drop(db);
         fs::remove_dir_all(&root).unwrap();
-        let all = library_entries(&store, &root, &root).unwrap();
+        let all = library_entries(&store, profile, &root, &root).unwrap();
         assert_eq!(all.len(), 2);
-        assert!(library_entries(&store, &root, &album).unwrap()[0].hit.image);
-        assert!(!index_path(&store, &album).exists());
+        assert!(
+            library_entries(&store, profile, &root, &album).unwrap()[0]
+                .hit
+                .image
+        );
+        assert!(!index_path(&store, profile, &album).exists());
     }
 
     #[test]
@@ -899,18 +981,19 @@ mod library_tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         let scope = root.join("art");
+        let profile = ModelProfile::CompactQ8;
         let store = tmp.path().join("store");
         for dir in [&scope, &root.join("artwork")] {
             fs::create_dir_all(dir).unwrap();
             let path = dir.join("sea.md");
             fs::write(&path, "ocean").unwrap();
-            Index::open(&store, &root)
+            Index::open(&store, profile, &root)
                 .unwrap()
                 .vectors(&path, |_| Ok(vec![0.25; WIDTH]))
                 .unwrap();
         }
         fs::remove_dir_all(&root).unwrap();
-        let entries = library_entries(&store, &root, &scope).unwrap();
+        let entries = library_entries(&store, profile, &root, &scope).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].hit.path, scope.join("sea.md"));
     }
@@ -927,7 +1010,8 @@ mod library_tests {
         fs::write(&keep, "keep me").unwrap();
         fs::write(&drop_file, "drop me").unwrap();
 
-        let mut db = Index::open(&store, &root).unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let mut db = Index::open(&store, profile, &root).unwrap();
         db.vectors(&keep, |_| Ok(vec![0.5; WIDTH])).unwrap();
         db.vectors(&drop_file, |_| Ok(vec![0.25; WIDTH])).unwrap();
 
@@ -945,9 +1029,51 @@ mod library_tests {
 
         // Reconcile after seeing only `keep.md` returns exactly `[drop_file]`.
         fs::remove_file(&drop_file).unwrap();
-        let mut db = Index::open(&store, &root).unwrap();
+        let mut db = Index::open(&store, profile, &root).unwrap();
         db.vectors(&keep, |_| panic!("cached")).unwrap();
         let removed = db.reconcile(KindFilter::All).unwrap();
         assert_eq!(removed, vec![drop_file]);
+    }
+
+    #[test]
+    fn model_profiles_isolate_vector_namespaces_and_reject_mismatched_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("note.md");
+        fs::write(&file, "quantized isolation check").unwrap();
+
+        let q8_path = index_path(&store, ModelProfile::CompactQ8, &root);
+        let bf16_path = index_path(&store, ModelProfile::FullBf16, &root);
+        assert_ne!(q8_path, bf16_path);
+
+        let mut q8 = Index::open(&store, ModelProfile::CompactQ8, &root).unwrap();
+        q8.vectors(&file, |_| Ok(vec![0.25; WIDTH])).unwrap();
+        drop(q8);
+
+        let mut bf16 = Index::open(&store, ModelProfile::FullBf16, &root).unwrap();
+        bf16.vectors(&file, |_| Ok(vec![0.75; WIDTH])).unwrap();
+        drop(bf16);
+
+        let q8_entries = library_entries(&store, ModelProfile::CompactQ8, &root, &root).unwrap();
+        let bf16_entries = library_entries(&store, ModelProfile::FullBf16, &root, &root).unwrap();
+        assert_eq!(q8_entries[0].vectors, vec![f16::from_f32(0.25); WIDTH]);
+        assert_eq!(bf16_entries[0].vectors, vec![f16::from_f32(0.75); WIDTH]);
+
+        // Manually tampering with index_meta profile_id must be rejected cleanly.
+        let raw = Connection::open(&q8_path).unwrap();
+        raw.execute(
+            "UPDATE index_meta SET value = 'full-bf16' WHERE key = 'profile_id'",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        assert!(Index::open(&store, ModelProfile::CompactQ8, &root).is_err());
+        assert!(
+            library_entries(&store, ModelProfile::CompactQ8, &root, &root)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
