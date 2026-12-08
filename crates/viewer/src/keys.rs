@@ -60,6 +60,12 @@ pub(crate) const SEARCH_RESULTS: &str = "SearchResults";
 /// The key context around the Stage Search query input.
 pub(crate) const SEARCH_INPUT: &str = "SearchInput";
 
+/// The key context around the Stage's floating in-file Find bar.
+pub(crate) const STAGE_FIND: &str = "StageFind";
+
+/// The Find input inside the Stage's floating Find bar.
+pub(crate) const STAGE_FIND_INPUT: &str = "StageFind > Input";
+
 /// The key context of the explorer's body while no tree is on screen.
 pub(crate) const EXPLORER_BODY: &str = "ExplorerBody";
 
@@ -117,8 +123,14 @@ actions!(
         NextPane,
         /// Moves keyboard focus to the previous pane.
         PreviousPane,
-        /// Moves keyboard focus to the filter input.
+        /// Moves keyboard focus to the filter input (or opens in-file Find when
+        /// reading a text or Markdown document on the Stage).
         FocusFilter,
+        /// Always shows and focuses the sidebar filter input regardless of what
+        /// is on the Stage.
+        FocusSidebarFilter,
+        /// Opens in-file Find on the active Stage text, code, or Markdown document.
+        FindInFile,
         /// Opens and focuses the full-width Stage Search view.
         OpenSearch,
         /// Search the contents of an added folder.
@@ -215,6 +227,12 @@ actions!(
         /// Esc in the file view: back to the gallery with two or more files
         /// checked, otherwise to the explorer.
         ShowGallery,
+        /// Jumps to the next match in the active in-file Find bar.
+        FindNext,
+        /// Jumps to the previous match in the active in-file Find bar.
+        FindPrevious,
+        /// Closes the active in-file Find bar and returns focus to the Stage.
+        CloseFind,
     ]
 );
 
@@ -319,12 +337,77 @@ fn search_results_bindings() -> [KeyBinding; 14] {
     ]
 }
 
+fn stage_bindings() -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    // The stage's keys, on the stage and over the editor inside it.
+    for stage in [Some(STAGE), Some(STAGE_EDITOR)] {
+        bindings.extend([
+            KeyBinding::new("right", NextFile, stage),
+            KeyBinding::new("left", PreviousFile, stage),
+            KeyBinding::new("up", ScrollUp, stage),
+            KeyBinding::new("down", ScrollDown, stage),
+            KeyBinding::new("pageup", ScrollPageUp, stage),
+            KeyBinding::new("pagedown", ScrollPageDown, stage),
+            KeyBinding::new("home", ScrollToTop, stage),
+            KeyBinding::new("end", ScrollToBottom, stage),
+            KeyBinding::new("space", Present, stage),
+            KeyBinding::new("enter", Present, stage),
+            KeyBinding::new("escape", ShowGallery, stage),
+            KeyBinding::new(secondary!("f"), FocusFilter, stage),
+            KeyBinding::new("tab", NextPane, stage),
+            KeyBinding::new("shift-tab", PreviousPane, stage),
+        ]);
+    }
+    for find in [Some(STAGE_FIND), Some(STAGE_FIND_INPUT)] {
+        bindings.extend([
+            KeyBinding::new("enter", FindNext, find),
+            KeyBinding::new("shift-enter", FindPrevious, find),
+            KeyBinding::new("escape", CloseFind, find),
+            KeyBinding::new(secondary!("f"), FindInFile, find),
+            KeyBinding::new("tab", NextPane, find),
+            KeyBinding::new("shift-tab", PreviousPane, find),
+        ]);
+    }
+    bindings
+}
+
+fn presentation_bindings() -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    // The presentation's keys, likewise. Space moves on, as in a slideshow.
+    for presentation in [Some(PRESENTATION), Some(PRESENTATION_EDITOR)] {
+        bindings.extend([
+            KeyBinding::new("right", NextFile, presentation),
+            KeyBinding::new("space", NextFile, presentation),
+            KeyBinding::new("left", PreviousFile, presentation),
+            KeyBinding::new("up", ScrollUp, presentation),
+            KeyBinding::new("down", ScrollDown, presentation),
+            KeyBinding::new("pageup", ScrollPageUp, presentation),
+            KeyBinding::new("pagedown", ScrollPageDown, presentation),
+            KeyBinding::new("home", ScrollToTop, presentation),
+            KeyBinding::new("end", ScrollToBottom, presentation),
+            KeyBinding::new("escape", LeavePresentation, presentation),
+            KeyBinding::new("enter", NoAction, presentation),
+            KeyBinding::new(secondary!("f"), NoAction, presentation),
+            KeyBinding::new(secondary!("alt-f"), NoAction, presentation),
+            KeyBinding::new(secondary!("k"), NoAction, presentation),
+            KeyBinding::new(secondary!("shift-f"), NoAction, presentation),
+            KeyBinding::new(secondary!("o"), NoAction, presentation),
+            KeyBinding::new("tab", NoAction, presentation),
+            KeyBinding::new("shift-tab", NoAction, presentation),
+            KeyBinding::new(SIDEBAR, NoAction, presentation),
+            KeyBinding::new(BACK, NoAction, presentation),
+            KeyBinding::new(FORWARD, NoAction, presentation),
+        ]);
+    }
+    bindings
+}
+
 /// Every key binding of the application.
 ///
 /// Learning exercise: Sean may rewrite this body; the tests below define it.
 #[must_use]
 pub(crate) fn bindings() -> Vec<KeyBinding> {
-    let (explorer, filter, stage) = (Some(EXPLORER), Some(FILTER), Some(STAGE));
+    let (explorer, filter) = (Some(EXPLORER), Some(FILTER));
     let body = Some(EXPLORER_BODY);
     let mut bindings = vec![
         KeyBinding::new("up", FocusPrevious, explorer),
@@ -351,6 +434,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CancelFilter, Some(SEARCH_INPUT)),
         KeyBinding::new("tab", NextPane, Some(SEARCH_INPUT)),
         KeyBinding::new("shift-tab", PreviousPane, Some(SEARCH_INPUT)),
+        KeyBinding::new(secondary!("alt-f"), FocusSidebarFilter, None),
         KeyBinding::new(secondary!("k"), OpenSearch, None),
         KeyBinding::new(secondary!("shift-f"), OpenSearch, None),
         KeyBinding::new(secondary!("o"), AddFolder, None),
@@ -376,52 +460,10 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
             KeyBinding::new("alt-cmd-h", HideOthers, None),
         ]);
     }
-    // The stage's keys, on the stage and over the editor inside it.
-    for stage in [stage, Some(STAGE_EDITOR)] {
-        bindings.extend([
-            KeyBinding::new("right", NextFile, stage),
-            KeyBinding::new("left", PreviousFile, stage),
-            KeyBinding::new("up", ScrollUp, stage),
-            KeyBinding::new("down", ScrollDown, stage),
-            KeyBinding::new("pageup", ScrollPageUp, stage),
-            KeyBinding::new("pagedown", ScrollPageDown, stage),
-            KeyBinding::new("home", ScrollToTop, stage),
-            KeyBinding::new("end", ScrollToBottom, stage),
-            KeyBinding::new("space", Present, stage),
-            KeyBinding::new("enter", Present, stage),
-            KeyBinding::new("escape", ShowGallery, stage),
-            KeyBinding::new(secondary!("f"), FocusFilter, stage),
-            KeyBinding::new("tab", NextPane, stage),
-            KeyBinding::new("shift-tab", PreviousPane, stage),
-        ]);
-    }
+    bindings.extend(stage_bindings());
     bindings.extend(gallery_bindings());
     bindings.extend(search_results_bindings());
-    // The presentation's keys, likewise. Space moves on, as in a slideshow.
-    for presentation in [Some(PRESENTATION), Some(PRESENTATION_EDITOR)] {
-        bindings.extend([
-            KeyBinding::new("right", NextFile, presentation),
-            KeyBinding::new("space", NextFile, presentation),
-            KeyBinding::new("left", PreviousFile, presentation),
-            KeyBinding::new("up", ScrollUp, presentation),
-            KeyBinding::new("down", ScrollDown, presentation),
-            KeyBinding::new("pageup", ScrollPageUp, presentation),
-            KeyBinding::new("pagedown", ScrollPageDown, presentation),
-            KeyBinding::new("home", ScrollToTop, presentation),
-            KeyBinding::new("end", ScrollToBottom, presentation),
-            KeyBinding::new("escape", LeavePresentation, presentation),
-            KeyBinding::new("enter", NoAction, presentation),
-            KeyBinding::new(secondary!("f"), NoAction, presentation),
-            KeyBinding::new(secondary!("k"), NoAction, presentation),
-            KeyBinding::new(secondary!("shift-f"), NoAction, presentation),
-            KeyBinding::new(secondary!("o"), NoAction, presentation),
-            KeyBinding::new("tab", NoAction, presentation),
-            KeyBinding::new("shift-tab", NoAction, presentation),
-            KeyBinding::new(SIDEBAR, NoAction, presentation),
-            KeyBinding::new(BACK, NoAction, presentation),
-            KeyBinding::new(FORWARD, NoAction, presentation),
-        ]);
-    }
+    bindings.extend(presentation_bindings());
     bindings
 }
 
@@ -536,11 +578,24 @@ mod tests {
     }
 
     #[test]
+    fn stage_find_bar_keys_navigate_and_dismiss() {
+        for context in [STAGE_FIND, STAGE_FIND_INPUT] {
+            assert_bound("enter", Some(context), &FindNext);
+            assert_bound("shift-enter", Some(context), &FindPrevious);
+            assert_bound("escape", Some(context), &CloseFind);
+            assert_bound(secondary!("f"), Some(context), &FindInFile);
+        }
+    }
+
+    #[test]
     fn the_presentation_hides_the_keys_it_leaves_out_but_not_quit() {
         for context in [PRESENTATION, PRESENTATION_EDITOR] {
             for key in [
                 "enter",
                 secondary!("f"),
+                secondary!("alt-f"),
+                secondary!("k"),
+                secondary!("shift-f"),
                 secondary!("o"),
                 "tab",
                 "shift-tab",
@@ -577,6 +632,7 @@ mod tests {
 
     #[test]
     fn the_window_commands_work_everywhere() {
+        assert_bound(secondary!("alt-f"), None, &FocusSidebarFilter);
         assert_bound(secondary!("k"), None, &OpenSearch);
         assert_bound(secondary!("shift-f"), None, &OpenSearch);
         assert_bound(secondary!("o"), None, &AddFolder);

@@ -41,6 +41,7 @@
 //! Esc leaves, shows no position, and gives an image the whole window.
 
 mod cache;
+mod find;
 mod folder;
 pub(crate) mod gallery;
 mod images;
@@ -65,6 +66,7 @@ use crate::keys::{LeavePresentation, NextFile, Present, PreviousFile};
 use crate::state::{AppState, StateEvent};
 
 use cache::Lru;
+use find::StageFind;
 use gallery::Gallery;
 pub use gallery::GalleryProbe;
 use images::StageImages;
@@ -271,6 +273,7 @@ pub(crate) struct Stage {
     zoom: zoom::Zoom,
     texts: Lru<Arc<Path>, CachedText>,
     text_views: TextViews,
+    find: StageFind,
     gallery: Entity<Gallery>,
     search: Entity<StageSearch>,
     renders: usize,
@@ -325,9 +328,12 @@ impl Stage {
             cx.new(|cx| StageSearch::new(state, session, window, cx))
         };
         let text_views = TextViews::new(window, cx);
+        let find = StageFind::new(window, cx);
         let markdown_observer =
             cx.observe_in(&text_views.markdown, window, |this, _, window, cx| {
                 this.reveal_fragment(window, cx);
+                this.reveal_match(window, cx);
+                this.sync_markdown_find(cx);
             });
         let mut this = Self {
             state,
@@ -341,6 +347,7 @@ impl Stage {
             zoom: zoom::Zoom::default(),
             texts: Lru::new(TEXT_CACHE_BYTES),
             text_views,
+            find,
             link_task: None,
             heading_task: None,
             section: None,
@@ -372,6 +379,7 @@ impl Stage {
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.contains_focused(window, cx)
             || self.search.read(cx).contains_focused(window, cx)
+            || self.find.contains_focused(window, cx)
     }
 
     /// What the gallery holds, for tests and probes.

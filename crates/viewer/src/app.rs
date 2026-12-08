@@ -38,10 +38,10 @@ use gpui_kit::{
 use crate::explorer_panel::{ExplorerFocus, ExplorerPanel, IndexEvent};
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CloseWindow,
-    CollapseAll, CopyPath, DeselectAll, ExpandAll, FocusExplorer, FocusFilter, FolderGalleryView,
-    FolderListView, GoBack, GoForward, InstallUpdate, Minimize, NextPane, OpenSearch, PreviousPane,
-    Refresh, Reveal, SelectAllFiles, StartPresenting, ToggleCheckAutomatically, ToggleFullScreen,
-    ToggleShowIgnored, ToggleSidebar, Zoom,
+    CollapseAll, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
+    FocusSidebarFilter, FolderGalleryView, FolderListView, GoBack, GoForward, InstallUpdate,
+    Minimize, NextPane, OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, StartPresenting,
+    ToggleCheckAutomatically, ToggleFullScreen, ToggleShowIgnored, ToggleSidebar, Zoom,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -815,8 +815,31 @@ impl AppView {
     }
 
     fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focused_pane(window, cx) == Some(Pane::Stage)
+            && self.stage.read(cx).can_find_in_file()
+        {
+            self.stage
+                .update(cx, |stage, cx| stage.open_find(window, cx));
+            return;
+        }
+        self.focus_sidebar_filter(&FocusSidebarFilter, window, cx);
+    }
+
+    fn focus_sidebar_filter(
+        &mut self,
+        _: &FocusSidebarFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.show_explorer(window, cx);
         self.focus_pane(Pane::Filter, window, cx);
+    }
+
+    fn find_in_file(&mut self, _: &FindInFile, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stage.read(cx).can_find_in_file() {
+            self.stage
+                .update(cx, |stage, cx| stage.open_find(window, cx));
+        }
     }
 
     /// Esc from the file view or the gallery: the tree, unless the explorer
@@ -956,6 +979,8 @@ impl Render for AppView {
             .on_action(cx.listener(Self::next_pane))
             .on_action(cx.listener(Self::previous_pane))
             .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::focus_sidebar_filter))
+            .on_action(cx.listener(Self::find_in_file))
             .on_action(cx.listener(Self::open_search))
             .on_action(cx.listener(Self::open_content_search))
             .on_action(cx.listener(Self::manage_search))

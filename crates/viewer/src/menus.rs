@@ -17,9 +17,9 @@ use gpui_kit::{App, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Windo
 
 use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
-    CloseWindow, CopyPath, FolderGalleryView, FolderListView, GoBack, GoForward, Hide, HideOthers,
-    Minimize, Quit, Refresh, Reveal, ShowAll, StartPresenting, ToggleCheckAutomatically,
-    ToggleShowIgnored, ToggleSidebar, Zoom,
+    CloseWindow, CopyPath, FindInFile, FocusSidebarFilter, FolderGalleryView, FolderListView,
+    GoBack, GoForward, Hide, HideOthers, Minimize, Quit, Refresh, Reveal, ShowAll, StartPresenting,
+    ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -86,6 +86,9 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find in File…", FindInFile),
+            MenuItem::action("Filter Sidebar…", FocusSidebarFilter),
         ]),
         Menu::new("View").items([
             MenuItem::action(
@@ -245,7 +248,18 @@ mod tests {
         );
         assert_eq!(
             items(2),
-            ["Undo", "Redo", "-", "Cut", "Copy", "Paste", "Select All"]
+            [
+                "Undo",
+                "Redo",
+                "-",
+                "Cut",
+                "Copy",
+                "Paste",
+                "Select All",
+                "-",
+                "Find in File…",
+                "Filter Sidebar…"
+            ]
         );
         assert_eq!(
             items(3),

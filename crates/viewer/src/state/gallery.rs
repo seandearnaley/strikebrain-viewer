@@ -161,21 +161,41 @@ impl AppState {
     }
 
     /// Opens a hit chosen from Stage Search on the stage, pushing it onto
-    /// navigation history after `Step::Search`.
-    pub fn open_search_hit(
+    /// navigation history after `Step::Search` and optionally carrying a
+    /// matched snippet location for jump-to-match.
+    pub(crate) fn open_search_hit(
         &mut self,
         path: &std::path::Path,
+        snippet: Option<crate::search::Snippet>,
         present: bool,
         cx: &mut Context<Self>,
     ) {
         if let Some(id) = self.explorer.as_ref().and_then(|e| e.tree().find_abs(path)) {
             self.show(id, cx);
+            self.pending_match = snippet.map(|snippet| super::PendingMatch {
+                path: path.to_owned(),
+                snippet,
+            });
             if present {
                 self.start_presenting(cx);
+            } else if self.pending_match.is_some() {
+                cx.notify();
             }
         } else {
+            self.pending_match = snippet.map(|snippet| super::PendingMatch {
+                path: path.to_owned(),
+                snippet,
+            });
             self.open_paths(vec![path.to_owned()], Vec::new(), cx);
         }
+    }
+
+    pub(crate) fn pending_match(&self) -> Option<&super::PendingMatch> {
+        self.pending_match.as_ref()
+    }
+
+    pub(crate) fn take_pending_match(&mut self) -> Option<super::PendingMatch> {
+        self.pending_match.take()
     }
 
     /// Canonical paths of all open top-level root folders in the workspace.
@@ -258,6 +278,7 @@ impl AppState {
     fn open(&mut self, id: NodeId, cx: &mut Context<Self>) {
         self.fragment = None;
         self.pending_link = None;
+        self.pending_match = None;
         self.current = Some(id);
         self.set_tile(Some(id));
         self.view = StageView::File;

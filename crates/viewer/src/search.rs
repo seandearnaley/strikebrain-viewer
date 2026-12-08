@@ -13,7 +13,7 @@ pub(crate) mod library;
 mod results;
 pub(crate) use hybrid::{HybridRequest, SearchScope};
 use inventory::Inventory;
-pub(crate) use results::{Hit, Order, Query};
+pub(crate) use results::{Hit, Order, Query, Snippet};
 mod pack;
 pub(crate) use index::{StoredIndex, catalog, delete_index, index_path};
 pub(crate) use pack::{
@@ -80,6 +80,15 @@ pub(crate) fn store(state: Option<&crate::StateStore>) -> Option<PathBuf> {
             .data_local_dir()
             .join("content-search"),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn seed_fts_for_test(store: &Path, root: &Path, entries: &[(&str, &str)]) -> Result<()> {
+    let mut db = index::Index::open(store, root)?;
+    for (key, body) in entries {
+        db.upsert_text_for_test(key, i64::try_from(body.len())?, 1, body)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -158,13 +158,15 @@ impl Render for Stage {
         self.renders += 1;
         if self.asked.search {
             let theme = cx.theme();
-            return v_flex()
-                .id("stage")
-                .test_support()
-                .size_full()
-                .bg(theme.background)
-                .text_color(theme.foreground)
-                .child(self.search.clone());
+            return div().relative().size_full().child(
+                v_flex()
+                    .id("stage")
+                    .test_support()
+                    .size_full()
+                    .bg(theme.background)
+                    .text_color(theme.foreground)
+                    .child(self.search.clone()),
+            );
         }
         let gallery = self.asked.gallery || self.asked.folder.is_some();
         let content = if gallery {
@@ -176,7 +178,9 @@ impl Render for Stage {
             .then(|| self.render_bar(cx));
         let theme = cx.theme();
 
-        v_flex()
+        let find_bar =
+            (self.find.is_open() && self.can_find_in_file()).then(|| self.render_find_bar(cx));
+        let stage = v_flex()
             .id("stage")
             .test_support()
             .track_focus(&self.focus_handle)
@@ -251,6 +255,7 @@ impl Render for Stage {
                     .w_full()
                     .children(content),
             )
-            .children(bar)
+            .children(bar);
+        div().relative().size_full().child(stage).children(find_bar)
     }
 }

@@ -591,9 +591,11 @@ impl StageSearch {
             return;
         };
         let path = hit.path.clone();
+        let snippet = hit.snippet.clone();
         self.selected = Some(index);
-        self.state
-            .update(cx, |state, cx| state.open_search_hit(&path, present, cx));
+        self.state.update(cx, |state, cx| {
+            state.open_search_hit(&path, snippet, present, cx);
+        });
     }
 
     fn submit_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {

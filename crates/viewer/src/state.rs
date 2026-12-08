@@ -173,6 +173,14 @@ pub(crate) struct Before {
     focus: Option<usize>,
 }
 
+/// Matched document location carried from Stage Search to jump directly to
+/// the matched line/span when the file opens on the Stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingMatch {
+    pub(crate) path: PathBuf,
+    pub(crate) snippet: crate::search::Snippet,
+}
+
 /// The application state. See the module docs.
 pub struct AppState {
     /// Every folder asked for, in the order added: being scanned, on
@@ -193,6 +201,7 @@ pub struct AppState {
     folder_layout: FolderLayout,
     fragment: Option<String>,
     pending_link: Option<folders::PendingLink>,
+    pending_match: Option<PendingMatch>,
     /// The tile with keyboard focus in the gallery, by node.
     tile: Option<NodeId>,
     /// Where `tile` was last seen in the gallery: where its focus goes if
@@ -303,6 +312,7 @@ impl AppState {
             folder_layout: options.folder_layout,
             fragment: None,
             pending_link: None,
+            pending_match: None,
             tile: None,
             tile_at: 0,
             gallery_changes: 0,

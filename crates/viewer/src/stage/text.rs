@@ -5,8 +5,10 @@
 //! The code view is read-only, with line numbers, `syntect` highlighting
 //! picked by the file's extension (or its name, for `Makefile` and the
 //! like) and no soft wrap: long lines scroll sideways. Plain prose (`.txt`,
-//! `.log`, `LICENSE`) is wrapped instead, with no line numbers. Search and the
-//! context menu are off: the stage shows code, it does not edit it.
+//! `.log`, `LICENSE`) is wrapped instead, with no line numbers. The editor's
+//! built-in search panel is off in favour of the stage's shared Find bar,
+//! while its context menu offers read-only actions (`Copy`, `Select All`,
+//! `Find in File…`).
 //! Folding stays on: blocks fold from chevrons that show only while the
 //! pointer is over the gutter, and their column is the gap that keeps the
 //! line numbers off the code.
@@ -29,7 +31,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Copy, Editor, EditorState, SelectAll};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, Image, ImageFormat, ImageSource,
@@ -113,7 +115,7 @@ impl TextViews {
                 .line_number(true)
                 .soft_wrap(false)
                 .searchable(false)
-                .context_menu(false)
+                .context_menu(true)
         });
         let markdown = cx.new(|cx| TextViewState::markdown("", cx).selectable(true));
         Self {
@@ -235,10 +237,91 @@ impl TextViews {
             .y
     }
 
+    pub(super) fn set_code_search<T: 'static>(
+        &self,
+        query: &str,
+        case_insensitive: bool,
+        scroll: bool,
+        cx: &mut Context<T>,
+    ) {
+        self.code.update(cx, |editor, cx| {
+            if query.is_empty() {
+                editor.close_search(cx);
+                return;
+            }
+            editor.set_search_query(query, case_insensitive, cx);
+            if scroll && !editor.search_session().matcher.is_empty() {
+                let _ = editor.previous_search_match(cx);
+                let _ = editor.next_search_match(cx);
+            }
+        });
+    }
+
+    pub(super) fn step_code_search<T: 'static>(&self, forward: bool, cx: &mut Context<T>) {
+        self.code.update(cx, |editor, cx| {
+            if forward {
+                let _ = editor.next_search_match(cx);
+            } else {
+                let _ = editor.previous_search_match(cx);
+            }
+        });
+    }
+
+    pub(super) fn close_code_search<T: 'static>(&self, cx: &mut Context<T>) {
+        self.code.update(cx, EditorState::close_search);
+    }
+
+    pub(super) fn code_search_counts(&self, cx: &App) -> (usize, usize) {
+        let editor = self.code.read(cx);
+        let matcher = &editor.search_session().matcher;
+        let total = matcher.len();
+        let current = matcher.current().map_or(0, |ix| ix + 1);
+        (current, total)
+    }
+
+    pub(super) fn clear_markdown_highlights<T: 'static>(&self, cx: &mut Context<T>) {
+        self.markdown
+            .update(cx, TextViewState::clear_range_highlights);
+    }
+
+    pub(super) fn code_needs_layout(&self, cx: &App) -> bool {
+        self.code.read(cx).input_bounds().size.height <= px(0.)
+    }
+
+    pub(super) fn select_code_range<T: 'static>(
+        &self,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<T>,
+    ) {
+        self.code
+            .update(cx, |editor, cx| editor.set_selected_range(range, cx));
+    }
+
+    /// Selects and scrolls the code viewer directly to `snippet`'s matched
+    /// byte span (or line start when `match_len == 0`).
+    pub(super) fn jump_to_code_match<T: 'static>(
+        &self,
+        snippet: &crate::search::Snippet,
+        cx: &mut Context<T>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.code.update(cx, |editor, cx| {
+            let total = editor.text().len();
+            if total == 0 {
+                return None;
+            }
+            let start = snippet.byte_offset.min(total);
+            let end = start.saturating_add(snippet.match_len).min(total);
+            let range = start..end;
+            editor.set_selected_range(range.clone(), cx);
+            Some(range)
+        })
+    }
+
     /// The code view, labelled with the file's name. The Kit keeps a code
     /// editor's left padding to 6 px; 8 px more here puts the line numbers
     /// on the 16 px inset the Markdown column and the explorer share.
     pub(crate) fn render_code(&self, name: SharedString) -> impl IntoElement {
+        let code = self.code.clone();
         div()
             .id("stage-code")
             .test_support()
@@ -250,6 +333,13 @@ impl TextViews {
                     .appearance(false)
                     .large()
                     .aria_label(name)
+                    .context_menu(move |menu, _, cx| {
+                        let empty = code.read(cx).selected_range().is_empty();
+                        menu.menu_with_disabled("Copy", empty, Box::new(Copy))
+                            .menu("Select All", Box::new(SelectAll))
+                            .separator()
+                            .menu("Find in File…", Box::new(crate::keys::FindInFile))
+                    })
                     .size_full(),
             )
     }

@@ -10,6 +10,7 @@ mod commands;
 mod context_menu;
 mod files;
 mod filter;
+mod find;
 mod flick;
 mod folders;
 mod gallery;

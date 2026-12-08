@@ -1133,6 +1133,51 @@ fn main() {
             &dir,
             &format!("stage-search-list-{suffix}"),
         ));
+
+        // Floating in-file Find bar over Code and Markdown views.
+        let mut cx = context();
+        let (handle, view) = open_sized(
+            &mut cx,
+            Launch::Folders(vec![stage.clone()]),
+            size(px(1200.), px(760.)),
+        );
+        cx.update_window(handle, |_, window, _| window.activate_window())
+            .expect("activate window");
+        cx.run_until_parked();
+        let code_row = node(&mut cx, &view, "e-lib.rs");
+        cx.update_window(handle, |_, window, cx| window.click(code_row, cx))
+            .expect("open code file");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage", cx);
+            window.press("secondary-f", cx);
+            window.input("counts", cx);
+        })
+        .expect("find in code");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-find-code-{suffix}"),
+        ));
+        let md_row = node(&mut cx, &view, "d-notes.md");
+        cx.update_window(handle, |_, window, cx| window.click(md_row, cx))
+            .expect("open markdown file");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage", cx);
+            window.press("secondary-f", cx);
+            window.input("km", cx);
+        })
+        .expect("find in markdown");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-find-markdown-{suffix}"),
+        ));
     }
 
     for path in written {
