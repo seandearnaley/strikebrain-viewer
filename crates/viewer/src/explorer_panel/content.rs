@@ -119,7 +119,7 @@ impl Drop for BarrierSeal {
 /// [`crate::stage::Stage`] to forward into Stage Search.
 pub(crate) enum IndexEvent {
     Committed(Vec<search::Entry>),
-    Reconciled,
+    Reconciled(search::library::ReconcileDelta),
     StopSearch(WorkerBarrier),
     ModelState {
         installed: bool,

@@ -115,21 +115,34 @@ impl ExplorerPanel {
                 |this, _, event: &crate::state::LibraryChange, cx| this.library_changed(event, cx),
             ),
             cx.observe(&state, |_, _, cx| cx.notify()),
-            cx.subscribe(&state, |this, _, event: &StateEvent, cx| match event {
-                StateEvent::RowsReplaced => this.reveal_focus(cx),
-                StateEvent::CurrentMoved => this.reveal_current(cx),
-                StateEvent::TopRow(row) => {
-                    // Strict: at the top even when it is already on screen.
-                    this.scroll.scroll_to_item_strict(*row, ScrollStrategy::Top);
-                }
-                StateEvent::RowsMoved {
-                    top,
-                    rows_before,
-                    focus_before,
-                } => this.rows_moved(*top, *rows_before, *focus_before, cx),
-                // The gallery's, search's, and the window's own.
-                StateEvent::RevealTile | StateEvent::FolderAdded | StateEvent::SearchOpened => {}
-            }),
+            cx.subscribe_in(
+                &state,
+                window,
+                |this, _, event: &StateEvent, window, cx| match event {
+                    StateEvent::RowsReplaced => this.reveal_focus(cx),
+                    StateEvent::CurrentMoved => this.reveal_current(cx),
+                    StateEvent::TopRow(row) => {
+                        // Strict: at the top even when it is already on screen.
+                        this.scroll.scroll_to_item_strict(*row, ScrollStrategy::Top);
+                    }
+                    StateEvent::RowsMoved {
+                        top,
+                        rows_before,
+                        focus_before,
+                    } => this.rows_moved(*top, *rows_before, *focus_before, cx),
+                    StateEvent::FilterSynced => {
+                        let query = this.state.read(cx).query().to_owned();
+                        this.filter.update(cx, |input, cx| {
+                            if input.value().as_ref() != query {
+                                input.set_value(query, window, cx);
+                            }
+                        });
+                    }
+                    // The gallery's, search's, and the window's own.
+                    StateEvent::RevealTile | StateEvent::FolderAdded | StateEvent::SearchOpened => {
+                    }
+                },
+            ),
             cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let text = input.read(cx).value();

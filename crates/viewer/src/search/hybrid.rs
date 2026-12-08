@@ -14,6 +14,8 @@ use anyhow::{Result, ensure};
 use explorer::{
     Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension, is_image_extension,
 };
+use half::f16;
+use half::slice::HalfFloatSliceExt as _;
 use serde_json::json;
 
 use super::actor;
@@ -21,7 +23,7 @@ use super::diagnostics::Journal;
 use super::encoder;
 use super::fts::{self, FtsHit};
 use super::index;
-use super::library::Read;
+use super::library::{Read, ReconcileDelta};
 use super::pack;
 use super::results::{Hit, LIMIT, MatchProvenance, Query, matches_kind};
 use super::{Entry, Results};
@@ -371,13 +373,29 @@ pub(crate) fn rank_semantic(
         .collect()
 }
 
-pub(super) fn max_cosine(vectors: &[f32], query_vec: &[f32]) -> f32 {
-    vectors
-        .as_chunks::<{ encoder::WIDTH }>()
-        .0
-        .iter()
-        .map(|vec| vec.iter().zip(query_vec).map(|(a, b)| a * b).sum::<f32>())
-        .fold(f32::NEG_INFINITY, f32::max)
+pub(super) fn max_cosine(vectors: &[f16], query_vec: &[f32]) -> f32 {
+    if query_vec.len() != encoder::WIDTH || vectors.is_empty() {
+        return f32::NEG_INFINITY;
+    }
+    let mut scratch = [0.0_f32; encoder::WIDTH];
+    let mut best = f32::NEG_INFINITY;
+    for chunk in vectors.as_chunks::<{ encoder::WIDTH }>().0 {
+        chunk.convert_to_f32_slice(&mut scratch);
+        let mut acc = [0.0_f32; 8];
+        for (a, b) in scratch
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(query_vec.as_chunks::<8>().0)
+        {
+            for i in 0..8 {
+                acc[i] = a[i].mul_add(b[i], acc[i]);
+            }
+        }
+        let dot = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
+        best = best.max(dot);
+    }
+    best
 }
 
 struct RrfAcc {
@@ -621,6 +639,21 @@ impl MultiRootVectors {
         }
     }
 
+    fn remove_paths(&mut self, removed: &[PathBuf]) -> bool {
+        let mut any = false;
+        for path in removed {
+            if let Some(idx) = self.positions.remove(path) {
+                let entry = self.entries.swap_remove(idx);
+                self.images -= usize::from(entry.hit.image);
+                if let Some(swapped) = self.entries.get(idx) {
+                    self.positions.insert(swapped.hit.path.clone(), idx);
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
     fn indexed_count(&self, kind: KindFilter) -> usize {
         match kind {
             KindFilter::All => self.entries.len(),
@@ -799,7 +832,17 @@ impl HybridSession {
                     self.memory_fts.clear();
                     changed = true;
                 }
-                Read::Reconciled => {
+                Read::Reconciled(ReconcileDelta::Pruned(paths)) => {
+                    self.memory_fts.clear();
+                    if let Some(vec_store) = self.vectors.as_mut() {
+                        if vec_store.remove_paths(&paths) {
+                            changed = true;
+                        }
+                    } else {
+                        changed = true;
+                    }
+                }
+                Read::Reconciled(ReconcileDelta::ReloadAll) => {
                     self.memory_fts.clear();
                     reload = true;
                     changed = true;
@@ -890,6 +933,14 @@ mod tests {
         v
     }
 
+    fn unit_f16(axis: usize) -> Vec<f16> {
+        index::f32_to_f16(&unit_vec(axis))
+    }
+
+    fn blend_f16(a: usize, b: usize, weight_a: f32) -> Vec<f16> {
+        index::f32_to_f16(&blend_vec(a, b, weight_a))
+    }
+
     fn make_hit(path: &str, image: bool) -> Hit {
         Hit {
             path: PathBuf::from(path),
@@ -959,19 +1010,19 @@ mod tests {
         let entries = vec![
             Entry {
                 hit: make_hit("/repo/relevant.png", true),
-                vectors: blend_vec(0, 1, 0.45),
+                vectors: blend_f16(0, 1, 0.45),
             },
             Entry {
                 hit: make_hit("/repo/borderline.png", true),
-                vectors: blend_vec(0, 1, 0.22),
+                vectors: blend_f16(0, 1, 0.22),
             },
             Entry {
                 hit: make_hit("/repo/noise.png", true),
-                vectors: blend_vec(0, 1, 0.12),
+                vectors: blend_f16(0, 1, 0.12),
             },
             Entry {
                 hit: make_hit("/repo/opposite.png", true),
-                vectors: unit_vec(2),
+                vectors: unit_f16(2),
             },
         ];
 
@@ -1158,5 +1209,77 @@ mod tests {
         assert_eq!(sorted[0].path, newer);
         assert_eq!(sorted[1].path, older);
         assert!(sorted[0].modified > sorted[1].modified);
+    }
+
+    #[test]
+    fn f16_max_cosine_stays_within_0_001_of_f32_baseline() {
+        // Deterministic pseudo-random normalized 256-dim query and passage vectors.
+        let make_norm = |seed: u64| -> Vec<f32> {
+            let mut state = seed;
+            let mut v = Vec::with_capacity(WIDTH);
+            for _ in 0..WIDTH {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "deterministic test vector generator"
+                )]
+                let x = ((state >> 33) as f32) / (u32::MAX as f32) * 2.0 - 1.0;
+                v.push(x);
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+        let query = make_norm(42);
+        let doc = make_norm(99);
+        let expected: f32 = query.iter().zip(&doc).map(|(a, b)| a * b).sum();
+        let half_doc = index::f32_to_f16(&doc);
+        let actual = max_cosine(&half_doc, &query);
+        assert!(
+            (actual - expected).abs() < 0.001,
+            "f16 cosine drift too large: expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn incremental_reconcile_updates_and_prunes_in_memory_without_sqlite_reload() {
+        let root = PathBuf::from("/workspace");
+        let keep = root.join("keep.md");
+        let drop_a = root.join("drop_a.png");
+        let added = root.join("added.md");
+        let mut store = MultiRootVectors {
+            scopes: vec![(root.clone(), root)],
+            entries: vec![
+                Entry {
+                    hit: make_hit(keep.to_str().unwrap(), false),
+                    vectors: unit_f16(0),
+                },
+                Entry {
+                    hit: make_hit(drop_a.to_str().unwrap(), true),
+                    vectors: unit_f16(1),
+                },
+            ],
+            positions: HashMap::from([(keep.clone(), 0), (drop_a.clone(), 1)]),
+            images: 1,
+        };
+        store.include(vec![Entry {
+            hit: make_hit(added.to_str().unwrap(), false),
+            vectors: unit_f16(2),
+        }]);
+        assert_eq!(store.indexed_count(KindFilter::All), 3);
+        assert_eq!(store.indexed_count(KindFilter::Images), 1);
+
+        // Removing `drop_a` via incremental delta updates entries, positions, and image count in O(1).
+        assert!(store.remove_paths(std::slice::from_ref(&drop_a)));
+        assert_eq!(store.indexed_count(KindFilter::All), 2);
+        assert_eq!(store.indexed_count(KindFilter::Images), 0);
+        assert_eq!(store.indexed_count(KindFilter::Text), 2);
+        assert!(!store.positions.contains_key(&drop_a));
+        assert_eq!(store.entries[store.positions[&added]].hit.path, added);
+        assert_eq!(store.entries[store.positions[&keep]].hit.path, keep);
     }
 }

@@ -173,7 +173,9 @@ impl ExplorerPanel {
                     this.removal_finished(action, storage.is_ok());
                     this.emit_model_state(cx);
                     if matches!(action, Remove::Index(_)) && storage.is_ok() {
-                        cx.emit(super::IndexEvent::Reconciled);
+                        cx.emit(super::IndexEvent::Reconciled(
+                            search::library::ReconcileDelta::ReloadAll,
+                        ));
                     }
                     this.schedule_library(cx);
                 }

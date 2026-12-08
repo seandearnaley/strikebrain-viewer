@@ -265,10 +265,12 @@ impl StageSearch {
                         .send(search::library::Read::Committed(entries.clone()));
                 }
             }
-            IndexEvent::Reconciled => {
+            IndexEvent::Reconciled(delta) => {
                 self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 if let Some(job) = &self.job {
-                    let _alive = job.commands.send(search::library::Read::Reconciled);
+                    let _alive = job
+                        .commands
+                        .send(search::library::Read::Reconciled(delta.clone()));
                 } else if self.state.read(cx).shows_search() {
                     if !self.query_text(cx).is_empty() {
                         self.run_search(cx);

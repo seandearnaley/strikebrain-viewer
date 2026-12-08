@@ -54,7 +54,7 @@ pub(crate) enum DownloadEvent {
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     hit: Hit,
-    vectors: Vec<f32>,
+    vectors: Vec<half::f16>,
 }
 
 /// Downloads and verifies the pinned semantic model pack into `store`,

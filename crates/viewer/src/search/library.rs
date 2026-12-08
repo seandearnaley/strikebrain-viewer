@@ -1,6 +1,6 @@
 //! Maintain the local index from the explorer's authoritative listing. A reader
 //! starts with a SQLite snapshot and receives newly committed entries as it runs.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -19,6 +19,16 @@ pub(crate) struct Progress {
     pub encoding: bool,
     pub counts: Results,
     pub changes: Vec<Entry>,
+    pub removed: Vec<PathBuf>,
+}
+
+/// Incremental vs. full reload signal sent to active hybrid search sessions.
+#[derive(Clone, Debug)]
+pub(crate) enum ReconcileDelta {
+    /// Remove only these pruned paths from the in-memory vector cache.
+    Pruned(Vec<PathBuf>),
+    /// Reload vectors from disk (used after deleting an entire folder index).
+    ReloadAll,
 }
 
 pub(crate) fn build(
@@ -48,6 +58,7 @@ pub(crate) fn build(
             encoding: false,
             counts,
             changes: Vec::new(),
+            removed: Vec::new(),
         });
         while let Some((id, picture)) = inventory.next(KindFilter::All) {
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
@@ -74,6 +85,7 @@ pub(crate) fn build(
                                     ),
                                     changes: std::mem::take(&mut changes),
                                     encoding: true,
+                                    removed: Vec::new(),
                                 });
                                 last = Instant::now();
                             }
@@ -99,21 +111,25 @@ pub(crate) fn build(
                     encoding: encoded_any,
                     counts,
                     changes: std::mem::take(&mut changes),
+                    removed: Vec::new(),
                 });
                 last = Instant::now();
             }
         }
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
         std::fs::read_dir(root)?;
-        if !inventory.unreadable {
-            db.reconcile(KindFilter::All)?;
-        }
+        let removed = if inventory.unreadable {
+            Vec::new()
+        } else {
+            db.reconcile(KindFilter::All)?
+        };
         let counts = inventory.results(&query);
         log.event("index_summary",json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}))?;
         publish(Progress {
             encoding: encoded_any,
             counts,
             changes,
+            removed,
         });
         Ok(())
     })
@@ -122,7 +138,7 @@ pub(crate) fn build(
 pub(crate) enum Read {
     Query(Query),
     Committed(Vec<Entry>),
-    Reconciled,
+    Reconciled(ReconcileDelta),
 }
 
 pub(crate) fn search(

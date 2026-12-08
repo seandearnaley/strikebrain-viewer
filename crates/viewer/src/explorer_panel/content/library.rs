@@ -277,7 +277,12 @@ impl ExplorerPanel {
             return;
         }
         if update.counts.complete {
-            cx.emit(IndexEvent::Reconciled);
+            if !update.changes.is_empty() {
+                cx.emit(IndexEvent::Committed(update.changes));
+            }
+            cx.emit(IndexEvent::Reconciled(
+                crate::search::library::ReconcileDelta::Pruned(update.removed),
+            ));
         } else if !update.changes.is_empty() {
             cx.emit(IndexEvent::Committed(update.changes));
         }

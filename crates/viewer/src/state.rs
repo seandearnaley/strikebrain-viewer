@@ -33,7 +33,7 @@ use gpui_kit::component::history::History;
 use gpui_kit::{Context, EventEmitter, Result, Task};
 
 use crate::persist::SavedView;
-use folders::{AskedFiles, Folder};
+use folders::{AskedFiles, Folder, PendingOpens};
 pub(crate) use gallery::{DrawnTile, TileMotion, clamp_tile_size, tile_after};
 pub use gallery::{
     FolderLayout, StageView, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
@@ -168,6 +168,8 @@ pub(crate) enum StateEvent {
     FolderAdded,
     /// Global Stage Search was opened or re-invoked (`⌘K`): focus the search input.
     SearchOpened,
+    /// Deferred launch restore updated the sidebar filter query out-of-band.
+    FilterSynced,
 }
 
 /// What the tree showed before a change of folders: see
@@ -246,6 +248,8 @@ pub struct AppState {
     /// Files asked for, grouped by the call that asked: each call's files
     /// wait for trees that list them, to show together.
     asked_files: Vec<AskedFiles>,
+    /// Background path-resolution state for launch, folder-add, and drop paths.
+    pending_opens: PendingOpens,
     /// The parts of a saved view that wait for the folders to land.
     restore: Option<Pending>,
     /// The saved top row, waiting for sizes before a Size sort settles.
@@ -339,6 +343,7 @@ impl AppState {
             show_ignored: false,
             scans: 0,
             asked_files: Vec::new(),
+            pending_opens: PendingOpens::default(),
             restore: None,
             restore_top: None,
             scan_cache: options.scan_cache,
@@ -355,7 +360,7 @@ impl AppState {
                 // The launch settles once every folder is on screen: at
                 // its saved top row, or at the top.
                 state.restore.get_or_insert_with(Pending::default);
-                state.open_paths(folders, waiting.unwrap_or_default(), cx);
+                state.open_launch_paths(folders, waiting.unwrap_or_default(), cx);
             }
             Launch::Tree(tree) => {
                 state.show_tree(tree);
@@ -388,13 +393,16 @@ impl AppState {
                 _ => {}
             }
         }
+        if status == ScanStatus::Idle && self.has_pending_opens() {
+            return ScanStatus::Scanning { slow: false };
+        }
         status
     }
 
     /// Whether no folder is open or being opened: the "Add Folder" state.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.explorer.is_none()
+        self.folders.is_empty() && self.explorer.is_none() && !self.has_pending_opens()
     }
 
     /// The file on the stage.

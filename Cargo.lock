@@ -8101,6 +8101,7 @@ dependencies = [
  "fs2",
  "futures",
  "gpui-kit",
+ "half",
  "hex",
  "image",
  "lattice-model-embeddinggemma2",

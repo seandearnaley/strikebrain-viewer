@@ -16,6 +16,7 @@ path = "src/main.rs"
 # Rust inference from local Google model files.
 lattice-model-embeddinggemma2 = "0.20.2"
 anyhow = "1"
+half = "2.7.1"
 hex = "0.4.3"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 fs2 = "0.4.3"

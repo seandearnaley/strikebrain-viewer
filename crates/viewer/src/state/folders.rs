@@ -16,17 +16,21 @@
 //! its folder neither read nor watched. Files asked for together are
 //! checked, so they show as the gallery.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use explorer::{Explorer, NodeId, SavedFolder};
-use gpui_kit::{Context, PathPromptOptions, Result, SharedString, Task, TaskExt as _};
+use explorer::{CacheMode, Explorer, NodeId, SavedFolder, Sort};
+use gpui_kit::{
+    AppContext as _, Context, PathPromptOptions, Result, SharedString, Task, TaskExt as _,
+};
 
 use super::history::Record;
+use super::restore::Pending;
 use super::{AppState, ScanStatus, StateEvent};
 use crate::menus::APP_NAME;
-use crate::persist::resolve;
+use crate::persist::{Saved, plan_launch_resolved};
 
 /// Work underway for this generation. Sizes can be read before a
 /// replacement is shown or after the first listing is on screen.
@@ -87,6 +91,26 @@ pub(super) struct Folder {
     /// A file opened on its own: its tree is the file alone, it is not
     /// followed on disk (Refresh reads it again), and it is never saved.
     pub(super) file: bool,
+    /// Metadata for a newly added path whose canonical path and file/folder
+    /// kind are being resolved inside its first background scan.
+    pub(super) pending_resolve: Option<PendingResolve>,
+}
+
+/// Resolution metadata carried by a folder until its first background scan
+/// returns its canonical path and file/folder classification.
+pub(super) struct PendingResolve {
+    pub(super) raw_path: PathBuf,
+    pub(super) announce: bool,
+    pub(super) batch: Option<(u64, usize)>,
+}
+
+/// Collects files and reveals resolved from a single `open_paths` call so
+/// multi-path opens preserve exact input order even when background tasks finish
+/// out of order.
+pub(super) struct PendingFileBatch {
+    remaining: usize,
+    slots: Vec<Option<PathBuf>>,
+    reveals: Vec<Option<NodeId>>,
 }
 
 /// The files one call asked for, in the order asked. They show together,
@@ -149,6 +173,7 @@ impl Folder {
             rescan_pending: false,
             asked_inside: Vec::new(),
             file: false,
+            pending_resolve: None,
         }
     }
 
@@ -172,6 +197,31 @@ impl Folder {
     /// Whether `path` is inside this folder, or is it.
     pub(super) fn holds(&self, path: &Path) -> bool {
         path.starts_with(&self.path)
+    }
+}
+
+/// Off-UI-thread launch planning and multi-path resolution state.
+#[derive(Default)]
+pub(super) struct PendingOpens {
+    launch_task: Option<Task<()>>,
+    pub(super) launch_waiting: Vec<SavedFolder>,
+    pub(super) pending_waiting: Vec<SavedFolder>,
+    next_batch: u64,
+    batches: HashMap<u64, PendingFileBatch>,
+    pub(super) rescan: bool,
+    pub(super) cache_mode: Option<CacheMode>,
+    pub(super) show_ignored_touched: bool,
+}
+
+impl PendingOpens {
+    pub(super) fn is_busy(&self) -> bool {
+        self.launch_task.is_some()
+    }
+
+    pub(super) fn waiting_folders(&self) -> impl Iterator<Item = &SavedFolder> {
+        self.launch_waiting
+            .iter()
+            .chain(self.pending_waiting.iter())
     }
 }
 
@@ -218,6 +268,85 @@ impl AppState {
     /// row. Several files in one call are checked as well, so they show as
     /// the gallery, with the files checked before. `waiting` holds saved
     /// views, each applied when its folder's first scan lands.
+    pub(super) fn has_pending_opens(&self) -> bool {
+        self.pending_opens.is_busy()
+    }
+
+    /// Resolves launch CLI paths and saved folders off the UI thread so slow
+    /// or sleeping volumes never block window creation.
+    pub(crate) fn start_deferred_launch(
+        &mut self,
+        paths: Vec<PathBuf>,
+        saved: Option<Saved>,
+        cx: &mut Context<Self>,
+    ) {
+        let had_cli = !paths.is_empty();
+        let pre_applied = if !had_cli
+            && let Some(saved_ref) = saved.as_ref()
+            && !saved_ref.view.folders.is_empty()
+        {
+            self.pending_opens.launch_waiting = self.take_view(saved_ref.view.clone());
+            cx.emit(StateEvent::FilterSynced);
+            true
+        } else {
+            false
+        };
+        if !had_cli && !pre_applied {
+            return;
+        }
+        let plan_task = cx.background_spawn(async move { plan_launch_resolved(paths, saved) });
+        self.pending_opens.launch_task = Some(cx.spawn(async move |this, cx| {
+            let (plan, resolved) = plan_task.await;
+            let _alive = this.update(cx, |this, cx| {
+                this.pending_opens.launch_task = None;
+                this.pending_opens.launch_waiting.clear();
+                let show_ignored_touched =
+                    std::mem::take(&mut this.pending_opens.show_ignored_touched);
+                let waiting = if let Some(view) = plan.view {
+                    if pre_applied {
+                        view.folders
+                    } else {
+                        let kept_show_ignored = show_ignored_touched.then_some(this.show_ignored);
+                        let waiting = this.take_view(view);
+                        if let Some(flag) = kept_show_ignored {
+                            this.show_ignored = flag;
+                        }
+                        cx.emit(StateEvent::FilterSynced);
+                        waiting
+                    }
+                } else {
+                    if pre_applied {
+                        this.query.clear();
+                        this.kind = explorer::KindFilter::All;
+                        if !show_ignored_touched {
+                            this.show_ignored = false;
+                        }
+                        this.sort = Sort::default();
+                        this.restore = None;
+                        cx.emit(StateEvent::FilterSynced);
+                    }
+                    Vec::new()
+                };
+                if resolved.is_empty() {
+                    cx.notify();
+                } else {
+                    this.restore.get_or_insert_with(Pending::default);
+                    this.open_resolved(resolved, waiting, false, cx);
+                }
+            });
+        }));
+    }
+
+    /// Opens launch folders without announcing `FolderAdded` (preserving hidden explorer state).
+    pub(super) fn open_launch_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        waiting: Vec<SavedFolder>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_asked(paths, waiting, false, cx);
+    }
+
     pub fn open_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -227,20 +356,266 @@ impl AppState {
         self.open_asked(paths, waiting, true, cx);
     }
 
-    /// Opens `paths` as [`AppState::open_paths`] does, each folder among
-    /// them emitting `StateEvent::FolderAdded` only with `announce`.
+    /// Queues `paths` for off-UI-thread canonicalization and file/folder classification
+    /// inside each folder's background scan, emitting `StateEvent::FolderAdded` only
+    /// with `announce`. Performs zero synchronous filesystem `stat`/`canonicalize`
+    /// calls on the UI thread.
     fn open_asked(
         &mut self,
         paths: Vec<PathBuf>,
+        waiting: Vec<SavedFolder>,
+        announce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let mode = self
+            .pending_opens
+            .cache_mode
+            .take()
+            .unwrap_or(CacheMode::Validate);
+        let rescan = std::mem::take(&mut self.pending_opens.rescan);
+        self.pending_opens.pending_waiting.extend(waiting);
+        let batch_id = self.pending_opens.next_batch;
+        self.pending_opens.next_batch += 1;
+        let total = paths.len();
+        let mut remaining = total;
+        let slots = vec![None; total];
+        let reveals = vec![None; total];
+        self.pending_opens.batches.insert(
+            batch_id,
+            PendingFileBatch {
+                remaining,
+                slots,
+                reveals,
+            },
+        );
+
+        for (index, raw_path) in paths.into_iter().enumerate() {
+            // Fast path with zero fs I/O: exact match against an already-open folder.
+            if let Some(existing) = self.folders.iter().find(|folder| {
+                !folder.file
+                    && (folder.path == raw_path
+                        || folder
+                            .pending_resolve
+                            .as_ref()
+                            .is_some_and(|p| p.raw_path == raw_path))
+            }) {
+                let existing_path = existing.path.clone();
+                if announce {
+                    cx.emit(StateEvent::FolderAdded);
+                }
+                if let Some(id) = self
+                    .listed(&existing_path)
+                    .or_else(|| self.folder_node(&existing_path))
+                {
+                    self.reveal(id, cx);
+                }
+                remaining -= 1;
+                if let Some(batch) = self.pending_opens.batches.get_mut(&batch_id) {
+                    batch.remaining = remaining;
+                }
+                continue;
+            }
+            let key = self.next_key;
+            self.next_key += 1;
+            let saved = self
+                .pending_opens
+                .pending_waiting
+                .iter()
+                .position(|view| view.path == raw_path)
+                .map(|at| self.pending_opens.pending_waiting.swap_remove(at));
+            let mut folder = Folder::new(key, raw_path.clone(), saved);
+            folder.pending_resolve = Some(PendingResolve {
+                raw_path,
+                announce,
+                batch: Some((batch_id, index)),
+            });
+            self.folders.push(folder);
+            self.start_scan(key, mode, cx);
+            if rescan && let Some(folder) = self.folder_mut(key) {
+                folder.rescan_pending = true;
+            }
+        }
+        if remaining == 0 {
+            self.pending_opens.batches.remove(&batch_id);
+        }
+        cx.notify();
+    }
+
+    fn record_batch_resolution(
+        &mut self,
+        batch: Option<(u64, usize)>,
+        file_path: Option<PathBuf>,
+        reveal_node: Option<NodeId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((batch_id, slot)) = batch else {
+            if let Some(id) = reveal_node {
+                self.reveal(id, cx);
+            }
+            return;
+        };
+        let done = if let Some(entry) = self.pending_opens.batches.get_mut(&batch_id) {
+            if let Some(path) = file_path
+                && let Some(cell) = entry.slots.get_mut(slot)
+            {
+                *cell = Some(path);
+            }
+            if let Some(id) = reveal_node
+                && let Some(cell) = entry.reveals.get_mut(slot)
+            {
+                *cell = Some(id);
+            }
+            entry.remaining = entry.remaining.saturating_sub(1);
+            entry.remaining == 0
+        } else {
+            false
+        };
+        if done && let Some(finished) = self.pending_opens.batches.remove(&batch_id) {
+            for id in finished.reveals.into_iter().flatten() {
+                self.reveal(id, cx);
+            }
+            let files: Vec<PathBuf> = finished.slots.into_iter().flatten().collect();
+            if !files.is_empty() {
+                let check = files.len() > 1;
+                self.asked_files.push(AskedFiles {
+                    paths: files,
+                    check,
+                });
+            }
+        }
+    }
+
+    fn finish_removed_resolve(&mut self, cx: &mut Context<Self>) {
+        if self.restore.is_some() && self.pending_opens.batches.is_empty() {
+            self.landed(cx);
+        }
+        self.settle_asked_files(cx);
+        cx.notify();
+    }
+
+    /// Reconciles a newly added path right after its canonical path and file/folder
+    /// kind resolve off the UI thread, BEFORE `explorer::scan_with_cache` runs.
+    /// Returns `Some(resolved)` when this folder should proceed to scan on disk,
+    /// or `None` when it was deduplicated or redirected to an existing folder.
+    pub(super) fn reconcile_resolved_path(
+        &mut self,
+        key: u64,
+        generation: u64,
+        resolved: PathBuf,
+        is_file: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        let pos = self.folders.iter().position(|f| f.key == key)?;
+        if self.folders[pos].generation != generation {
+            return None;
+        }
+        let Some(pending) = self.folders[pos].pending_resolve.take() else {
+            return Some(self.folders[pos].path.clone());
+        };
+        if is_file {
+            self.record_batch_resolution(pending.batch, Some(resolved.clone()), None, cx);
+            if let Some(existing_key) = self
+                .folders
+                .iter()
+                .find(|f| f.key != key && f.shown && f.path == resolved)
+                .map(|f| f.key)
+            {
+                self.folders.remove(pos);
+                self.scans = self.scans.saturating_sub(1);
+                self.refresh_folder(existing_key, cx);
+                self.finish_removed_resolve(cx);
+                return None;
+            }
+            let waits = self.listed(&resolved).is_some()
+                || self
+                    .folders
+                    .iter()
+                    .any(|f| f.key != key && !f.shown && f.holds(&resolved));
+            if waits {
+                self.folders.remove(pos);
+                self.scans = self.scans.saturating_sub(1);
+                self.finish_removed_resolve(cx);
+                return None;
+            }
+            let folder = &mut self.folders[pos];
+            folder.file = true;
+            folder.path.clone_from(&resolved);
+            return Some(resolved);
+        }
+
+        if pending.announce {
+            cx.emit(StateEvent::FolderAdded);
+        }
+        if self.folders[pos].waiting.is_none()
+            && let Some(at) = self
+                .pending_opens
+                .pending_waiting
+                .iter()
+                .position(|view| view.path == resolved)
+        {
+            self.folders[pos].waiting = Some(self.pending_opens.pending_waiting.swap_remove(at));
+        }
+        let already_open = self
+            .folders
+            .iter()
+            .any(|f| f.key != key && f.path == resolved);
+        if let Some(id) = self
+            .listed(&resolved)
+            .or_else(|| self.folder_node(&resolved))
+        {
+            self.folders.remove(pos);
+            self.scans = self.scans.saturating_sub(1);
+            self.record_batch_resolution(pending.batch, None, Some(id), cx);
+            self.finish_removed_resolve(cx);
+            return None;
+        }
+        self.record_batch_resolution(pending.batch, None, None, cx);
+        if already_open {
+            self.folders.remove(pos);
+            self.scans = self.scans.saturating_sub(1);
+            self.finish_removed_resolve(cx);
+            return None;
+        }
+        if let Some(outer_pos) = self
+            .folders
+            .iter()
+            .position(|f| f.key != key && !f.shown && f.holds(&resolved))
+        {
+            let waiting = self.folders[pos].waiting.take();
+            self.folders[outer_pos]
+                .asked_inside
+                .push((resolved, waiting));
+            self.folders.remove(pos);
+            self.scans = self.scans.saturating_sub(1);
+            self.finish_removed_resolve(cx);
+            return None;
+        }
+
+        self.folders[pos].path.clone_from(&resolved);
+        self.follow(key, cx);
+        Some(resolved)
+    }
+
+    fn open_resolved(
+        &mut self,
+        resolved: Vec<(PathBuf, bool)>,
         mut waiting: Vec<SavedFolder>,
         announce: bool,
         cx: &mut Context<Self>,
     ) {
+        let mode = self
+            .pending_opens
+            .cache_mode
+            .take()
+            .unwrap_or(CacheMode::Validate);
+        let rescan = std::mem::take(&mut self.pending_opens.rescan);
         let mut files = Vec::new();
-        for path in paths {
-            let path = resolve(&path);
+        for (path, is_file) in resolved {
             // A file shows on the stage; a folder, as its row.
-            if path.is_file() {
+            if is_file {
                 self.open_file(path.clone(), cx);
                 files.push(path);
                 continue;
@@ -273,7 +648,10 @@ impl AppState {
             self.next_key += 1;
             self.folders.push(Folder::new(key, path, saved));
             self.follow(key, cx);
-            self.start_scan(key, explorer::CacheMode::Validate, cx);
+            self.start_scan(key, mode, cx);
+            if rescan && let Some(folder) = self.folder_mut(key) {
+                folder.rescan_pending = true;
+            }
         }
         if !files.is_empty() {
             let check = files.len() > 1;
@@ -372,7 +750,7 @@ impl AppState {
         entry.file = true;
         self.folders.push(entry);
         self.follow(key, cx);
-        self.start_scan(key, explorer::CacheMode::Validate, cx);
+        self.start_scan(key, CacheMode::Validate, cx);
     }
 
     /// Shows the files each call asked for once a tree lists every one of
@@ -454,7 +832,7 @@ impl AppState {
         });
         if waits {
             Standing::Waits
-        } else if path.is_file() && !self.folders.iter().any(|folder| folder.path == path) {
+        } else if !self.folders.iter().any(|folder| folder.path == path) {
             Standing::Unlisted
         } else {
             Standing::Forgotten

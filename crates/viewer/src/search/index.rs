@@ -8,6 +8,8 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
 use explorer::KindFilter;
+use half::f16;
+use half::slice::HalfFloatSliceExt as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use sha2::{Digest as _, Sha256};
 
@@ -17,6 +19,37 @@ use super::pack::REVISION;
 use super::results::MatchProvenance;
 use super::{Entry, Hit};
 use crate::stage::load::{TEXT_LIMIT, open_regular};
+
+/// Storage encoding of vector blobs in SQLite (`NULL`/`0` = legacy `f32`, `1` = compact `f16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VecFormat {
+    F32 = 0,
+    F16 = 1,
+}
+
+impl VecFormat {
+    fn from_db(raw: Option<i64>) -> Result<Self> {
+        match raw {
+            None | Some(0) => Ok(Self::F32),
+            Some(1) => Ok(Self::F16),
+            Some(_) => anyhow::bail!("Unsupported vector format in search index"),
+        }
+    }
+}
+
+pub(super) fn f32_to_f16(values: &[f32]) -> Vec<f16> {
+    let mut out = vec![f16::ZERO; values.len()];
+    out.convert_from_f32_slice(values);
+    out
+}
+
+fn encode_f16_bytes(vectors: &[f16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vectors.len() * 2);
+    for v in vectors {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
 
 pub(super) struct Index {
     db: Connection,
@@ -103,6 +136,20 @@ impl Index {
         {
             tx.execute_batch("ALTER TABLE files ADD COLUMN image INTEGER")?;
         }
+        if tx
+            .prepare("SELECT * FROM files")?
+            .column_index("vec_fmt")
+            .is_err()
+        {
+            tx.execute_batch("ALTER TABLE files ADD COLUMN vec_fmt INTEGER")?;
+        }
+        if tx
+            .prepare("SELECT * FROM partial_text")?
+            .column_index("vec_fmt")
+            .is_err()
+        {
+            tx.execute_batch("ALTER TABLE partial_text ADD COLUMN vec_fmt INTEGER")?;
+        }
         tx.execute(
             "INSERT OR IGNORE INTO source VALUES(1,?)",
             [root.to_string_lossy().as_ref()],
@@ -124,11 +171,17 @@ impl Index {
     }
 
     /// Only evict unseen rows for media whose inventory finished in this session.
-    pub(super) fn reconcile(&mut self, kind: KindFilter) -> Result<()> {
+    /// Returns the absolute paths pruned from the index so readers can reconcile
+    /// incrementally without reloading SQLite.
+    pub(super) fn reconcile(&mut self, kind: KindFilter) -> Result<Vec<PathBuf>> {
         self.reconcile_scope(&self.root.clone(), kind)
     }
 
-    pub(super) fn reconcile_scope(&mut self, scope: &Path, kind: KindFilter) -> Result<()> {
+    pub(super) fn reconcile_scope(
+        &mut self,
+        scope: &Path,
+        kind: KindFilter,
+    ) -> Result<Vec<PathBuf>> {
         let relative = scope
             .strip_prefix(&self.root)?
             .to_str()
@@ -139,20 +192,32 @@ impl Index {
             format!("{relative}{}", std::path::MAIN_SEPARATOR)
         };
         if self.reconciled == Some(kind) {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        if kind == KindFilter::All {
-            self.db.execute(
+        let tx = self.db.transaction()?;
+        let removed_keys = if kind == KindFilter::All {
+            let stale = {
+                let mut stmt = tx.prepare(
+                    "SELECT path FROM files WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
+                )?;
+                let mut rows = stmt.query([&prefix])?;
+                let mut stale = Vec::new();
+                while let Some(row) = rows.next()? {
+                    stale.push(row.get::<_, String>(0)?);
+                }
+                stale
+            };
+            tx.execute(
                 "DELETE FROM files WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
                 [&prefix],
             )?;
-            self.db.execute(
+            tx.execute(
                 "DELETE FROM partial_text WHERE (?1 = '' OR substr(path,1,length(?1)) = ?1)",
                 [&prefix],
             )?;
-            fts::reconcile_text(&self.db, &prefix)?;
+            fts::reconcile_text(&tx, &prefix)?;
+            stale
         } else {
-            let tx = self.db.transaction()?;
             let stale = {
                 let mut stmt = tx.prepare(
                     "SELECT path, image FROM files WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
@@ -171,15 +236,19 @@ impl Index {
                 }
                 stale
             };
-            for key in stale {
+            for key in &stale {
                 tx.prepare_cached("DELETE FROM files WHERE path = ?")?
-                    .execute([&key])?;
-                fts::delete_text(&tx, &key)?;
+                    .execute([key])?;
+                fts::delete_text(&tx, key)?;
             }
-            tx.commit()?;
-        }
+            stale
+        };
+        tx.commit()?;
         self.reconciled = Some(kind);
-        Ok(())
+        Ok(removed_keys
+            .into_iter()
+            .map(|key| self.root.join(key))
+            .collect())
     }
 
     #[cfg(test)]
@@ -252,14 +321,19 @@ impl Index {
         } else {
             None
         };
-        let vectors = if let Some(bytes) = own {
+        let vectors = if let Some((bytes, fmt)) = own {
             if !image {
                 backfill_text(&self.db, path, key, size, stamp)?;
             }
-            decode(&bytes)?
-        } else if let Some(bytes) = self.related.find(path, size, stamp)? {
-            let vectors = decode(&bytes)?;
-            self.store(key, size, stamp, &bytes, image)?;
+            decode_vectors(&bytes, fmt)?
+        } else if let Some((bytes, fmt)) = self.related.find(path, size, stamp)? {
+            let vectors = decode_vectors(&bytes, fmt)?;
+            let compact = if fmt == VecFormat::F16 {
+                bytes
+            } else {
+                encode_f16_bytes(&vectors)
+            };
+            self.store(key, size, stamp, &compact, image)?;
             if !image {
                 backfill_text(&self.db, path, key, size, stamp)?;
             }
@@ -280,18 +354,15 @@ impl Index {
                     && self::stamp(&opened)? == stamp,
                 "File changed during indexing"
             );
-            let bytes: Vec<u8> = encoded
-                .vectors
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect();
+            let vectors = f32_to_f16(&encoded.vectors);
+            let bytes = encode_f16_bytes(&vectors);
             self.store(key, size, stamp, &bytes, image)?;
             if let Some(text) = encoded.text {
                 fts::upsert_text(&self.db, key, size, stamp, &text)?;
             } else if !image {
                 backfill_text(&self.db, path, key, size, stamp)?;
             }
-            encoded.vectors
+            vectors
         };
         if !image && meta.len() > PASSAGE_CACHE_MIN {
             self.db
@@ -306,9 +377,9 @@ impl Index {
     fn store(&self, key: &str, size: i64, stamp: i64, bytes: &[u8], image: bool) -> Result<()> {
         self.db
             .prepare_cached(
-                "INSERT OR REPLACE INTO files(path,size,mtime,vectors,image) VALUES(?,?,?,?,?)",
+                "INSERT OR REPLACE INTO files(path,size,mtime,vectors,image,vec_fmt) VALUES(?,?,?,?,?,?)",
             )?
-            .execute(params![key, size, stamp, bytes, image])?;
+            .execute(params![key, size, stamp, bytes, image, VecFormat::F16 as i64])?;
         Ok(())
     }
 }
@@ -326,23 +397,32 @@ impl SourceFile<'_> {
     /// Looks up a previously encoded passage vector by content digest.
     pub(super) fn cached_passage(&self, text: &str) -> Result<Option<Vec<f32>>> {
         let digest = Sha256::digest(text.as_bytes());
-        let bytes: Option<Vec<u8>> = self
+        let found: Option<(Vec<u8>, Option<i64>)> = self
             .db
-            .prepare_cached("SELECT vector FROM partial_text WHERE path=? AND digest=?")?
-            .query_row(params![self.key, &digest[..]], |r| r.get(0))
+            .prepare_cached("SELECT vector, vec_fmt FROM partial_text WHERE path=? AND digest=?")?
+            .query_row(params![self.key, &digest[..]], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
-        bytes.map(|b| decode(&b)).transpose()
+        found
+            .map(|(bytes, raw_fmt)| {
+                let half_vec = decode_vectors(&bytes, VecFormat::from_db(raw_fmt)?)?;
+                let mut out = vec![0.0_f32; half_vec.len()];
+                half_vec.convert_to_f32_slice(&mut out);
+                Ok(out)
+            })
+            .transpose()
     }
 
     /// Persists one encoded passage vector for resumable long-document indexing.
     pub(super) fn store_passage(&self, text: &str, vector: &[f32]) -> Result<()> {
         let digest = Sha256::digest(text.as_bytes());
-        let bytes: Vec<_> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = encode_f16_bytes(&f32_to_f16(vector));
         self.db
             .prepare_cached(
-                "INSERT OR REPLACE INTO partial_text(path,digest,vector) VALUES(?,?,?)",
+                "INSERT OR REPLACE INTO partial_text(path,digest,vector,vec_fmt) VALUES(?,?,?,?)",
             )?
-            .execute(params![self.key, &digest[..], bytes])?;
+            .execute(params![self.key, &digest[..], bytes, VecFormat::F16 as i64])?;
         Ok(())
     }
 
@@ -382,16 +462,19 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
         .to_str()
         .context("Invalid search scope")?;
     // A read-only search can open a pre-upgrade index before its writer migrates it.
-    let image = if db
-        .prepare("SELECT * FROM files")?
-        .column_index("image")
-        .is_ok()
-    {
+    let columns = db.prepare("SELECT * FROM files")?;
+    let image = if columns.column_index("image").is_ok() {
         "image"
     } else {
         "NULL"
     };
-    let select = format!("SELECT path, vectors, size, mtime, {image} FROM files");
+    let vec_fmt = if columns.column_index("vec_fmt").is_ok() {
+        "vec_fmt"
+    } else {
+        "0"
+    };
+    drop(columns);
+    let select = format!("SELECT path, vectors, size, mtime, {image}, {vec_fmt} FROM files");
     let mut stmt;
     let mut rows = if relative.is_empty() {
         stmt = db.prepare(&format!("{select} ORDER BY path"))?;
@@ -420,6 +503,7 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
             "Invalid cached search path"
         );
         let path = root.join(relative);
+        let fmt = VecFormat::from_db(row.get::<_, Option<i64>>(5)?)?;
         entries.push(Entry {
             hit: Hit {
                 image: row
@@ -431,7 +515,7 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
                 provenance: MatchProvenance::default(),
                 snippet: None,
             },
-            vectors: decode(&row.get::<_, Vec<u8>>(1)?)?,
+            vectors: decode_vectors(&row.get::<_, Vec<u8>>(1)?, fmt)?,
         });
     }
     Ok(entries)
@@ -443,11 +527,30 @@ fn image_extension(path: &Path) -> bool {
         .is_some_and(explorer::is_image_extension)
 }
 
-fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<Vec<u8>>> {
-    Ok(db
-        .prepare_cached("SELECT vectors FROM files WHERE path=? AND size=? AND mtime=?")?
-        .query_row(params![key, size, stamp], |row| row.get(0))
-        .optional()?)
+fn lookup(
+    db: &Connection,
+    key: &str,
+    size: i64,
+    stamp: i64,
+) -> Result<Option<(Vec<u8>, VecFormat)>> {
+    let has_fmt = db
+        .prepare_cached("SELECT * FROM files")?
+        .column_index("vec_fmt")
+        .is_ok();
+    let found: Option<(Vec<u8>, Option<i64>)> = if has_fmt {
+        db.prepare_cached("SELECT vectors, vec_fmt FROM files WHERE path=? AND size=? AND mtime=?")?
+            .query_row(params![key, size, stamp], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?
+    } else {
+        db.prepare_cached("SELECT vectors FROM files WHERE path=? AND size=? AND mtime=?")?
+            .query_row(params![key, size, stamp], |row| Ok((row.get(0)?, None)))
+            .optional()?
+    };
+    found
+        .map(|(bytes, raw_fmt)| Ok((bytes, VecFormat::from_db(raw_fmt)?)))
+        .transpose()
 }
 
 /// Populates FTS5 for an already-vectorized text file when upgrading from a
@@ -478,17 +581,33 @@ fn backfill_text(db: &Connection, path: &Path, key: &str, size: i64, stamp: i64)
     Ok(())
 }
 
-fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
-    ensure!(
-        !bytes.is_empty() && bytes.len().is_multiple_of(WIDTH * 4),
-        "Damaged search index"
-    );
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect())
+fn decode_vectors(bytes: &[u8], fmt: VecFormat) -> Result<Vec<f16>> {
+    match fmt {
+        VecFormat::F32 => {
+            ensure!(
+                !bytes.is_empty() && bytes.len().is_multiple_of(WIDTH * 4),
+                "Damaged search index"
+            );
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f16::from_f32(f32::from_le_bytes(*b)))
+                .collect())
+        }
+        VecFormat::F16 => {
+            ensure!(
+                !bytes.is_empty() && bytes.len().is_multiple_of(WIDTH * 2),
+                "Damaged search index"
+            );
+            Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f16::from_le_bytes(*b))
+                .collect())
+        }
+    }
 }
 
 fn stamp(meta: &Metadata) -> Result<i64> {
@@ -592,7 +711,7 @@ mod tests {
             let reused = next
                 .vectors(&file, |_| panic!("unchanged overlapping file reencoded"))
                 .unwrap();
-            assert_eq!(reused.vectors, vec![0.1; WIDTH]);
+            assert_eq!(reused.vectors, vec![f16::from_f32(0.1); WIDTH]);
             fs::write(
                 &file,
                 format!("new text {n} with a different length {}", "x".repeat(n)),
@@ -602,7 +721,7 @@ mod tests {
                 next.vectors(&file, |_| Ok(vec![0.2; WIDTH]))
                     .unwrap()
                     .vectors,
-                vec![0.2; WIDTH]
+                vec![f16::from_f32(0.2); WIDTH]
             );
         }
     }
@@ -633,7 +752,7 @@ mod tests {
         let entries = Index::open(&store, &root).unwrap().cached().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].hit.path, second);
-        assert_eq!(entries[0].vectors, vec![0.25; WIDTH]);
+        assert_eq!(entries[0].vectors, vec![f16::from_f32(0.25); WIDTH]);
     }
     #[test]
     fn a_completed_text_search_prunes_removed_text_and_keeps_unvisited_images() {
@@ -666,10 +785,11 @@ mod tests {
         let path = root.join("file.md");
         fs::write(&path, "sea").unwrap();
         let mut index = Index::open(&store, &root).unwrap();
-        let first = vec![0.25; WIDTH];
+        let first = vec![0.25_f32; WIDTH];
+        let first_f16 = f32_to_f16(&first);
         assert_eq!(
             index.vectors(&path, |_| Ok(first.clone())).unwrap().vectors,
-            first
+            first_f16
         );
         drop(index);
         let mut index = Index::open(&store, &root).unwrap();
@@ -678,7 +798,7 @@ mod tests {
                 .vectors(&path, |_| panic!("unchanged source was encoded"))
                 .unwrap()
                 .vectors,
-            first
+            first_f16
         );
         fs::write(&path, "mountains").unwrap();
         assert_eq!(
@@ -693,7 +813,7 @@ mod tests {
                 .vectors(&path, |_| Ok(vec![0.75; WIDTH]))
                 .unwrap()
                 .vectors,
-            vec![0.75; WIDTH]
+            vec![f16::from_f32(0.75); WIDTH]
         );
         let list = catalog(&store).unwrap();
         assert_eq!(list.len(), 1);
@@ -793,5 +913,41 @@ mod library_tests {
         let entries = library_entries(&store, &root, &scope).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].hit.path, scope.join("sea.md"));
+    }
+
+    #[test]
+    fn f16_storage_halves_blob_size_and_reconcile_reports_pruned_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&root).unwrap();
+
+        let keep = root.join("keep.md");
+        let drop_file = root.join("drop.md");
+        fs::write(&keep, "keep me").unwrap();
+        fs::write(&drop_file, "drop me").unwrap();
+
+        let mut db = Index::open(&store, &root).unwrap();
+        db.vectors(&keep, |_| Ok(vec![0.5; WIDTH])).unwrap();
+        db.vectors(&drop_file, |_| Ok(vec![0.25; WIDTH])).unwrap();
+
+        // Compact f16 blob is exactly half the size of f32 (WIDTH * 2 bytes).
+        let blob_len: i64 = db
+            .db
+            .query_row(
+                "SELECT length(vectors) FROM files WHERE path = 'keep.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blob_len, i64::try_from(WIDTH * 2).unwrap());
+        drop(db);
+
+        // Reconcile after seeing only `keep.md` returns exactly `[drop_file]`.
+        fs::remove_file(&drop_file).unwrap();
+        let mut db = Index::open(&store, &root).unwrap();
+        db.vectors(&keep, |_| panic!("cached")).unwrap();
+        let removed = db.reconcile(KindFilter::All).unwrap();
+        assert_eq!(removed, vec![drop_file]);
     }
 }
