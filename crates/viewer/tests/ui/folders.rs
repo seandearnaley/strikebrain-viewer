@@ -176,8 +176,8 @@ fn a_folder_with_no_match_hides_and_its_rows_sit_a_level_down(cx: &mut TestAppCo
     // A folder's own rows are indented one 12 px step from its row.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let mut check = |id| window.within(row(id)).find("check").bounds().left();
-        assert_eq!(check(a) - check(top_one), gpui_kit::px(12.));
+        let mut chevron = |id| window.within(row(id)).find("chevron").bounds().left();
+        assert_eq!(chevron(a) - chevron(top_one), gpui_kit::px(12.));
     })
     .unwrap();
 
@@ -193,7 +193,7 @@ fn a_folder_with_no_match_hides_and_its_rows_sit_a_level_down(cx: &mut TestAppCo
         ]
     );
     assert!(read(cx, &view, |state| state.explorer().unwrap().row_of(guide)).is_some());
-    type_query(cx, handle, " b");
+    type_query(cx, handle, " b.md");
     assert_eq!(rows_now(cx, handle), under(two.path(), &["b.md"]));
 }
 

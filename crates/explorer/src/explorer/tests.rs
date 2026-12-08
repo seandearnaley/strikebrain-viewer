@@ -198,9 +198,9 @@ fn closing_a_folder_under_a_filter_lasts_until_the_query_or_kind_changes() {
     explorer.toggle_folder(a);
     explorer.set_filter("x.", KindFilter::Text);
     assert_eq!(rows(&explorer), ["a", "a/x.md", "b", "b/x.md"]);
-    // A folder the filter did not open does not toggle.
+    // Filtering by a folder name opens it with its contents and lets it toggle.
     explorer.set_filter("a", KindFilter::All);
-    assert_eq!(rows(&explorer), ["a"]);
+    assert_eq!(rows(&explorer), ["a", "a/x.md", "a/y.md"]);
     explorer.toggle_folder(a);
     assert_eq!(rows(&explorer), ["a"]);
     // The stored open folders were never touched.
@@ -285,10 +285,13 @@ fn which_folders_can_open() {
     assert!(explorer.can_open(empty));
     assert!(!explorer.can_open(id(&explorer, "top.txt")));
     assert!(!explorer.can_open(NodeId::ROOT));
-    // "deep" shows `docs/deep` by its name alone: nothing below it to open.
+    // "deep" matches `docs/deep` and reveals its descendant `c.png`.
     explorer.set_filter("deep", KindFilter::All);
     assert!(explorer.can_open(docs));
-    assert!(!explorer.can_open(deep));
+    assert!(explorer.can_open(deep));
+    assert!(!explorer.can_open(empty));
+    // An empty folder matched by name has nothing below it to open.
+    explorer.set_filter("empty", KindFilter::All);
     assert!(!explorer.can_open(empty));
 
     let mut raw = RawTree::new("root", true).unwrap();
@@ -312,14 +315,20 @@ fn set_open_opens_and_closes_and_ignores_what_cannot_open() {
     assert_eq!(rows(&explorer).len(), 7);
     explorer.set_open(docs, false);
     assert_eq!(rows(&explorer), ["docs", "empty", "src", "top.txt"]);
-    // Under a filter it closes and reopens only what the filter opened.
+    // Under a filter it closes and reopens what the filter opened.
     explorer.set_filter("deep", KindFilter::All);
-    assert_eq!(rows(&explorer), ["docs", "docs/deep"]);
+    assert_eq!(rows(&explorer), ["docs", "docs/deep", "docs/deep/c.png"]);
     explorer.set_open(docs, false);
     assert_eq!(rows(&explorer), ["docs"]);
     explorer.set_open(docs, true);
-    explorer.set_open(id(&explorer, "docs/deep"), true);
+    explorer.set_open(id(&explorer, "docs/deep"), false);
     assert_eq!(rows(&explorer), ["docs", "docs/deep"]);
+    explorer.set_open(id(&explorer, "docs/deep"), true);
+    assert_eq!(rows(&explorer), ["docs", "docs/deep", "docs/deep/c.png"]);
+    // An empty folder matched by name cannot open.
+    explorer.set_filter("empty", KindFilter::All);
+    explorer.set_open(id(&explorer, "empty"), true);
+    assert_eq!(rows(&explorer), ["empty"]);
     // The stored open folders were not touched.
     explorer.set_filter("", KindFilter::All);
     assert_eq!(rows(&explorer), ["docs", "empty", "src", "top.txt"]);
@@ -864,4 +873,81 @@ fn folder_navigation_follows_sorted_visible_siblings_and_skips_directories() {
     assert_eq!(e.sibling_file(a, false), Some(c));
     assert_eq!(e.sibling_file(c, false), None);
     assert_eq!(e.sibling_file(a, true), None);
+}
+
+#[test]
+fn expand_and_collapse_subtree_affect_only_that_branch_and_respect_filters() {
+    let mut e = explorer(&[
+        "docs/a.md",
+        "src/app/ui/view.rs",
+        "src/main.rs",
+        "README.md",
+    ]);
+    let docs = id(&e, "docs");
+    let src = id(&e, "src");
+    let readme = id(&e, "README.md");
+
+    // Non-directories and root are ignored safely.
+    e.expand_subtree(NodeId::ROOT);
+    e.expand_subtree(readme);
+    assert_eq!(rows(&e), ["docs", "src", "README.md"]);
+
+    // Expanding `src` opens every nested folder under it while leaving `docs` closed.
+    e.expand_subtree(src);
+    assert_eq!(
+        rows(&e),
+        [
+            "docs",
+            "src",
+            "src/app",
+            "src/app/ui",
+            "src/app/ui/view.rs",
+            "src/main.rs",
+            "README.md"
+        ]
+    );
+
+    // Open `docs`, then collapse `src`: `docs` stays open and `src`'s nested folders close.
+    e.toggle_folder(docs);
+    e.collapse_subtree(src);
+    assert_eq!(rows(&e), ["docs", "docs/a.md", "src", "README.md"]);
+    e.toggle_folder(src);
+    assert_eq!(
+        rows(&e),
+        [
+            "docs",
+            "docs/a.md",
+            "src",
+            "src/app",
+            "src/main.rs",
+            "README.md"
+        ]
+    );
+
+    // Under an active filter, subtree collapse/expand stays temporary until the filter clears.
+    e.set_filter("view", KindFilter::All);
+    assert_eq!(
+        rows(&e),
+        ["src", "src/app", "src/app/ui", "src/app/ui/view.rs"]
+    );
+    e.collapse_subtree(src);
+    assert_eq!(rows(&e), ["src"]);
+    e.expand_subtree(src);
+    assert_eq!(
+        rows(&e),
+        ["src", "src/app", "src/app/ui", "src/app/ui/view.rs"]
+    );
+
+    e.set_filter("", KindFilter::All);
+    assert_eq!(
+        rows(&e),
+        [
+            "docs",
+            "docs/a.md",
+            "src",
+            "src/app",
+            "src/main.rs",
+            "README.md"
+        ]
+    );
 }

@@ -1,7 +1,7 @@
 //! Checks and the stage: toggling, Select all and Clear, the file on the
 //! stage and moving through the gallery, and the presentation.
 
-use explorer::{KindFilter, NodeId};
+use explorer::{Check, KindFilter, NodeId};
 use gpui_kit::Context;
 
 use super::history::Record;
@@ -29,6 +29,67 @@ impl AppState {
             self.leave_unchecked_current(current_was_checked);
         }
         self.checks_changed(before, cx);
+    }
+
+    /// Checks every checkable row in the visible range between `anchor` and
+    /// `id`. Collapsed folders check their visible descendants; expanded
+    /// folders check only the descendants that fall inside the range unless
+    /// the folder is the sole row in the range.
+    pub(super) fn range_check(&mut self, anchor: NodeId, id: NodeId, cx: &mut Context<Self>) {
+        let before = self.current;
+        let Some(explorer) = self.explorer.as_mut() else {
+            return;
+        };
+        let Some(end) = explorer.row_of(id) else {
+            return;
+        };
+        let start = explorer.row_of(anchor).unwrap_or(end);
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let range: Vec<NodeId> = explorer.rows()[lo..=hi].to_vec();
+        let single = range.len() == 1;
+        let mut changed = false;
+        for node in range {
+            if !explorer.can_check(node) {
+                continue;
+            }
+            if explorer.tree().is_file(node) {
+                if !explorer.is_selected(node) {
+                    explorer.toggle_check(node);
+                    changed = true;
+                }
+            } else if (single || !explorer.is_open(node)) && explorer.check(node) != Check::On {
+                explorer.toggle_check(node);
+                changed = true;
+            }
+        }
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(anchor);
+        }
+        if !changed {
+            return;
+        }
+        if explorer.tree().is_file(id) && explorer.is_selected(id) {
+            self.current = Some(id);
+        }
+        self.checks_changed(before, cx);
+    }
+
+    /// Toggles `id`'s check state from a context menu, guarded by tree generation.
+    pub(crate) fn toggle_check_node(
+        &mut self,
+        generation: u64,
+        id: NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.tree_generation {
+            return;
+        }
+        self.selection_anchor = Some(id);
+        self.toggle_check(id, cx);
     }
 
     /// Checks the file `id`, if it is not checked, and puts it on the
@@ -247,6 +308,7 @@ impl AppState {
     /// Space on the focus row.
     pub fn toggle_focus_check(&mut self, cx: &mut Context<Self>) {
         if let Some(focus) = self.focus {
+            self.selection_anchor = Some(focus);
             self.use_browsed_row(focus);
             self.toggle_check(focus, cx);
         }

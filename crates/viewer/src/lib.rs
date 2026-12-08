@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod columns;
+mod context_menu;
 mod explorer_panel;
 pub mod keys;
 mod launch;
@@ -24,6 +25,7 @@ pub use persist::{
 };
 pub use stage::{GalleryProbe, StageProbe};
 pub use state::{AppState, FolderLayout, Launch, ScanStatus, StageView, StateOptions};
+pub use theme::Appearance;
 pub use update::{Owner, UpdateOptions, UpdateSettings};
 
 use gpui_kit::App;

@@ -1049,6 +1049,54 @@ fn main() {
             &dir,
             &format!("unwatched-{suffix}"),
         ));
+
+        // Index Settings opened as a native dialog over the file tree.
+        let search_store = tempfile::tempdir().expect("temp search dir");
+        let mut cx = context();
+        let (handle, _) = open_with(
+            &mut cx,
+            fixture(),
+            size(px(900.), px(560.)),
+            Session {
+                search_dir: Some(search_store.path().to_owned()),
+                ..Session::default()
+            },
+        );
+        cx.update_window(handle, |_, window, cx| window.click("index-settings", cx))
+            .expect("open index settings dialog");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("index-settings-{suffix}"),
+        ));
+
+        // Right-click context menu on a real folder row.
+        let (_menu_dir, menu_root) = folder(
+            "project",
+            &[
+                ("src/main.rs", "fn main() {}\n"),
+                ("docs/guide.md", "# Guide\n"),
+                ("README.md", "# Project\n\nOverview.\n"),
+            ],
+        );
+        let mut cx = context();
+        let (handle, view) = open(&mut cx, Launch::Folders(vec![menu_root.clone()]));
+        let readme = node(&mut cx, &view, "README.md");
+        let root_row = folder_row(&mut cx, &view, &menu_root);
+        cx.update_window(handle, |_, window, cx| {
+            window.click(readme, cx);
+            window.right_click(root_row, cx);
+        })
+        .expect("open context menu");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("context-menu-{suffix}"),
+        ));
     }
 
     for path in written {

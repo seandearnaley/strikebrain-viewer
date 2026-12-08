@@ -12,12 +12,14 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    TestSupportExt as _, Window, div,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
 };
 
 use super::ExplorerPanel;
+use super::selection_bar::grouped;
 use crate::keys::{CancelFilter, FILTER};
+use crate::theme::TABULAR_FIGURES;
 
 /// The kinds in the order the segments show them, with their labels.
 const KINDS: [(KindFilter, &str); 3] = [
@@ -34,6 +36,7 @@ impl ExplorerPanel {
         } else {
             self.state.read(cx).kind()
         };
+        let match_count = self.filter_match_count(cx);
         let selected = KINDS
             .iter()
             .position(|(each, _)| *each == kind)
@@ -59,6 +62,9 @@ impl ExplorerPanel {
                         .size_4()
                         .text_color(theme.muted_foreground),
                 )
+                .when_some(match_count, |field, count| {
+                    field.suffix(filter_count_badge(count, theme.muted_foreground))
+                })
                 .cleanable(true),
             );
 
@@ -90,35 +96,62 @@ impl ExplorerPanel {
                     .children(KINDS.map(|(_, label)| Tab::new().flex_1().label(label))),
             );
 
-        let mode = TabBar::new("search-mode")
-            .segmented()
-            .small()
-            .w_full()
-            .selected_index(usize::from(self.content.enabled))
-            .on_click(cx.listener(|this, index: &usize, window, cx| {
-                this.set_content_mode(*index == 1, cx);
-                this.focus_filter(window, cx);
-                cx.notify();
-            }))
-            .children(["File Names", "Contents"].map(|label| Tab::new().flex_1().label(label)));
-        let indexes = Button::new("index-settings")
-            .small()
-            .compact()
-            .ghost()
-            .label("Indexes")
-            .tooltip("Manage indexes")
-            .on_click(cx.listener(|this, _, _, cx| this.manage_content(cx)));
-
         v_flex()
             .flex_shrink_0()
             .p_2()
             .gap_2()
-            .child(mode)
-            .child(h_flex().gap_1().items_center().child(input).child(indexes))
+            .children(self.content.enabled.then(|| Self::content_mode_header(cx)))
+            .child(h_flex().items_center().child(input))
             .when(self.content.enabled, |panel| {
                 panel.child(self.scope_control(cx))
             })
             .child(kinds)
+    }
+
+    fn filter_match_count(&self, cx: &Context<Self>) -> Option<usize> {
+        (!self.content.enabled)
+            .then(|| self.state.read(cx).explorer())
+            .flatten()
+            .filter(|explorer| explorer.is_filter_active())
+            .map(|explorer| {
+                let files = explorer
+                    .rows()
+                    .iter()
+                    .filter(|&&id| explorer.tree().is_file(id))
+                    .count();
+                if files > 0 {
+                    files
+                } else {
+                    explorer.rows().len()
+                }
+            })
+    }
+
+    fn content_mode_header(cx: &Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .items_center()
+            .justify_between()
+            .px_0p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
+                    .child("Content Search"),
+            )
+            .child(
+                Button::new("exit-content-search")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip("Back to File Tree")
+                    .accessibility_label("Back to File Tree")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_content_mode(false, cx);
+                        this.focus_filter(window, cx);
+                        cx.notify();
+                    })),
+            )
     }
 
     /// Esc in the filter input.
@@ -134,4 +167,18 @@ impl ExplorerPanel {
             self.clear_query(window, cx);
         }
     }
+}
+
+fn filter_count_badge(count: usize, color: gpui_kit::Hsla) -> impl IntoElement {
+    let text: SharedString = grouped(count).into();
+    div()
+        .id("filter-count")
+        .test_support()
+        .role(Role::Status)
+        .aria_label(text.clone())
+        .font_features(TABULAR_FIGURES.clone())
+        .text_xs()
+        .text_color(color)
+        .pr_1()
+        .child(text)
 }

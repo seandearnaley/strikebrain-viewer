@@ -117,6 +117,32 @@ impl ExplorerPanel {
         self.content.library.paused
     }
 
+    /// Whether `path` belongs to a folder that can be re-indexed right now.
+    pub(in crate::explorer_panel) fn can_reindex(&self, path: &Path, cx: &gpui_kit::App) -> bool {
+        self.content.store.is_some()
+            && self.content.installed
+            && self.index_owner(path, cx).is_some()
+    }
+
+    /// Queues the owning root folder of `path` for an immediate re-index pass.
+    pub(in crate::explorer_panel) fn reindex_folder(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.index_owner(path, cx) else {
+            return;
+        };
+        if let Some(source) = self.content.library.source(&root) {
+            source.queue = QueueState::Pending;
+            source.error = None;
+            source.dismissed = false;
+            self.content.library.preferred = Some(root);
+            self.schedule_library(cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn library_scope(&self, cx: &gpui_kit::App) -> Option<PathBuf> {
         let library = &self.content.library;
         let owner = self.index_owner(self.content.folder.as_deref()?, cx)?;

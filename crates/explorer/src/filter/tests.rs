@@ -134,20 +134,90 @@ fn an_exclude_only_query_hides_empty_folders() {
 }
 
 #[test]
-fn a_folder_whose_name_matches_stays_visible_without_matching_files() {
+fn a_folder_whose_name_matches_reveals_its_subtree_and_keeps_empty_matches() {
     let (tree, visibility) = run(
-        &["photos/notes.txt", "photos-old/", "other/"],
+        &[
+            "photos/notes.txt",
+            "photos/sub/pic.png",
+            "photos-old/",
+            "other/",
+        ],
         "photo",
         KindFilter::All,
     );
-    assert_eq!(visible(&tree, &visibility), ["photos", "photos-old"]);
-    assert!(!visibility.opens(id(&tree, "photos")));
+    assert_eq!(
+        visible(&tree, &visibility),
+        [
+            "photos",
+            "photos/sub",
+            "photos/sub/pic.png",
+            "photos/notes.txt",
+            "photos-old"
+        ]
+    );
+    assert!(visibility.opens(id(&tree, "photos")));
+    assert!(visibility.opens(id(&tree, "photos/sub")));
+    assert!(!visibility.opens(id(&tree, "photos-old")));
 }
 
 #[test]
-fn a_folder_name_match_needs_every_include_term() {
-    let (tree, visibility) = run(&["red/blue.txt", "red blue/"], "red blue", KindFilter::All);
-    assert_eq!(visible(&tree, &visibility), ["red blue"]);
+fn multi_term_queries_intersect_folder_and_descendant_matches() {
+    let (tree, visibility) = run(
+        &[
+            "red/blue.txt",
+            "red/green.txt",
+            "red/nested/blue-sky.png",
+            "blue/red/deep.txt",
+            "red blue/",
+        ],
+        "red blue",
+        KindFilter::All,
+    );
+    assert_eq!(
+        visible(&tree, &visibility),
+        [
+            "blue",
+            "blue/red",
+            "blue/red/deep.txt",
+            "red",
+            "red/nested",
+            "red/nested/blue-sky.png",
+            "red/blue.txt",
+            "red blue",
+        ]
+    );
+    assert!(visibility.opens(id(&tree, "red")));
+    assert!(visibility.opens(id(&tree, "blue/red")));
+}
+
+#[test]
+fn exclude_and_kind_filter_still_narrow_a_matched_folder_subtree() {
+    let (tree, visibility) = run(
+        &[
+            "assets/hero.png",
+            "assets/thumb-hero.png",
+            "assets/thumbs/small.png",
+            "assets/notes.txt",
+            "assets/empty/",
+        ],
+        "assets -thumb",
+        KindFilter::Images,
+    );
+    assert_eq!(visible(&tree, &visibility), ["assets", "assets/hero.png"]);
+    assert!(visibility.opens(id(&tree, "assets")));
+}
+
+#[test]
+fn refine_path_matches_ancestor_above_first_terms_small_hit_set() {
+    let mut paths: Vec<String> = (0..100).map(|i| format!("noise/item{i:03}.txt")).collect();
+    paths.push("views/src/button.rs".to_owned());
+    paths.push("other/src/plain.rs".to_owned());
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let (tree, visibility) = run(&refs, "src view", KindFilter::All);
+    assert_eq!(
+        visible(&tree, &visibility),
+        ["views", "views/src", "views/src/button.rs"]
+    );
 }
 
 #[test]
@@ -237,7 +307,7 @@ fn names_whose_lowercase_changes_length_match_at_the_right_node() {
     let (tree, visibility) = run(&names, "ẞe", KindFilter::All);
     assert_eq!(visible(&tree, &visibility), ["STRAẞE.md"]);
     let (tree, visibility) = run(&names, "i\u{307}z", KindFilter::All);
-    assert_eq!(visible(&tree, &visibility), ["İzmir"]);
+    assert_eq!(visible(&tree, &visibility), ["İzmir", "İzmir/a.txt"]);
     let (tree, visibility) = run(&names, "-İ plain", KindFilter::All);
     assert_eq!(visible(&tree, &visibility), ["plain"]);
 }
@@ -351,8 +421,21 @@ fn extension(folded: &str) -> &str {
     }
 }
 
-fn contains_every(name: &str, terms: &[String]) -> bool {
-    terms.iter().all(|term| name.contains(term.as_str()))
+fn path_contains(tree: &Tree, node: NodeId, term: &str) -> bool {
+    let mut current = node;
+    while current != NodeId::ROOT {
+        if fold(tree.name(current)).contains(term) {
+            return true;
+        }
+        current = tree.parent(current).unwrap();
+    }
+    false
+}
+
+fn contains_every(tree: &Tree, node: NodeId, terms: &[String]) -> bool {
+    terms
+        .iter()
+        .all(|term| path_contains(tree, node, term.as_str()))
 }
 
 /// The node or a folder above it, below the root, names an exclude term.
@@ -387,9 +470,12 @@ fn brute_visible(tree: &Tree, text: &str, kind: KindFilter, node: NodeId) -> boo
     }
     let name = fold(tree.name(node));
     if tree.is_file(node) {
-        contains_every(&name, &include) && kind.passes(extension(&name))
+        contains_every(tree, node, &include) && kind.passes(extension(&name))
     } else {
-        any_child() || (!include.is_empty() && contains_every(&name, &include))
+        any_child()
+            || (kind == KindFilter::All
+                && !include.is_empty()
+                && contains_every(tree, node, &include))
     }
 }
 

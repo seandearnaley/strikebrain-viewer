@@ -702,13 +702,14 @@ fn more_is_on_the_bar_with_nothing_open_where_there_is_no_menu_bar(cx: &mut Test
         })
         .unwrap();
     if cfg!(target_os = "macos") {
-        assert_eq!(names, ["Content Search…", "Manage Indexes…"]);
+        assert_eq!(names, ["Content Search…", "Manage Indexes…", "Appearance"]);
     } else {
         assert_eq!(
             names,
             [
                 "Content Search…",
                 "Manage Indexes…",
+                "Appearance",
                 "Check for Updates…",
                 "Check Automatically"
             ]
@@ -956,6 +957,7 @@ fn more_ends_with_the_update_commands_where_there_is_no_menu_bar(cx: &mut TestAp
         "Refresh",
         "Select All",
         "Deselect All",
+        "Appearance",
     ];
     if cfg!(target_os = "macos") {
         // The app menu has them.

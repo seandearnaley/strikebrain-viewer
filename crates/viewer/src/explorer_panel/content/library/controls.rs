@@ -6,21 +6,26 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _};
-use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _, TestSupportExt as _};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 impl ExplorerPanel {
     pub(in crate::explorer_panel::content) fn automatic_control(
         &self,
-        cx: &Context<Self>,
+        panel: &Entity<Self>,
     ) -> Switch {
+        let panel = panel.clone();
         Switch::new("automatic-indexing")
             .small()
             .checked(!self.indexing_paused())
             .label("Index folders automatically")
-            .on_change(cx.listener(|this, enabled, _, cx| this.set_automatic(*enabled, cx)))
+            .on_change(move |enabled, _, cx| {
+                panel.update(cx, |this, cx| this.set_automatic(*enabled, cx));
+            })
     }
 
     pub(in crate::explorer_panel) fn library_activity(
@@ -28,7 +33,7 @@ impl ExplorerPanel {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let library = &self.content.library;
-        if library.paused || self.managing_storage() {
+        if library.paused {
             return None;
         }
         let issue = library.sources.iter().find(|s| {
@@ -62,61 +67,53 @@ impl ExplorerPanel {
         })?;
         Some(
             h_flex()
+                .min_w_0()
+                .flex_1()
                 .items_center()
-                .justify_between()
-                .px_2()
+                .gap_1()
                 .child(crate::title_bar::activity_label(
                     "library-activity",
                     label.into(),
                     cx,
                 ))
-                .child(
-                    h_flex()
-                        .child(
-                            Button::new("library-options")
-                                .xsmall()
-                                .ghost()
-                                .label("Details")
-                                .on_click(cx.listener(|this, _, _, cx| this.manage_content(cx))),
-                        )
-                        .children(dismiss.map(|root| {
-                            Button::new("dismiss-library-notice")
-                                .xsmall()
-                                .ghost()
-                                .icon(gpui_kit::component::IconName::Close)
-                                .accessibility_label("Dismiss indexing notice")
-                                .tooltip("Dismiss notice")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(source) = this.content.library.source(&root) {
-                                        source.dismissed = true;
-                                    }
-                                    cx.notify();
-                                }))
-                        })),
-                )
+                .children(dismiss.map(|root| {
+                    Button::new("dismiss-library-notice")
+                        .xsmall()
+                        .ghost()
+                        .icon(gpui_kit::component::IconName::Close)
+                        .accessibility_label("Dismiss indexing notice")
+                        .tooltip("Dismiss notice")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(source) = this.content.library.source(&root) {
+                                source.dismissed = true;
+                            }
+                            cx.notify();
+                        }))
+                }))
                 .into_any_element(),
         )
     }
 
     pub(in crate::explorer_panel::content) fn source_states(
         &self,
+        panel: &Entity<Self>,
         indexes: &[StoredIndex],
         installed: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+        cx: &App,
+    ) -> Option<AnyElement> {
         let mut stored: BTreeMap<_, _> = indexes
             .iter()
             .enumerate()
             .map(|(i, entry)| (Path::new(&entry.label), (i, entry)))
             .collect();
         if stored.is_empty() && (!installed || self.content.library.sources.is_empty()) {
-            return gpui_kit::div().into_any_element();
+            return None;
         }
         let mut list = v_flex()
             .gap_2()
             .border_t_1()
             .border_color(cx.theme().border)
-            .pt_2()
+            .pt_3()
             .child(
                 gpui_kit::div()
                     .text_xs()
@@ -134,6 +131,7 @@ impl ExplorerPanel {
             let path = source.root.as_path();
             let status = source.status(self.indexing_paused());
             list = list.child(Self::index_row(
+                panel,
                 path,
                 Some(&status),
                 stored.remove(path),
@@ -142,19 +140,22 @@ impl ExplorerPanel {
             ));
             if source.error.is_some() && !self.indexing_paused() {
                 let root = path.to_owned();
+                let retry_panel = panel.clone();
                 list = list.child(
                     Button::new(("retry-library", i))
                         .small()
                         .ghost()
                         .label("Retry")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(source) = this.content.library.source(&root)
-                                && source.queue != QueueState::Excluded
-                            {
-                                source.queue = QueueState::Pending;
-                            }
-                            this.schedule_library(cx);
-                        })),
+                        .on_click(move |_, _, cx| {
+                            retry_panel.update(cx, |this, cx| {
+                                if let Some(source) = this.content.library.source(&root)
+                                    && source.queue != QueueState::Excluded
+                                {
+                                    source.queue = QueueState::Pending;
+                                }
+                                this.schedule_library(cx);
+                            });
+                        }),
                 );
             }
             if let Some(r) = &source.counts
@@ -186,6 +187,7 @@ impl ExplorerPanel {
                     )
                 });
             list = list.child(Self::index_row(
+                panel,
                 root,
                 covered.as_deref(),
                 Some((i, entry)),
@@ -193,15 +195,16 @@ impl ExplorerPanel {
                 cx,
             ));
         }
-        list.into_any_element()
+        Some(list.into_any_element())
     }
 
     fn index_row(
+        panel: &Entity<Self>,
         path: &Path,
         status: Option<&str>,
         stored: Option<(usize, &StoredIndex)>,
         id: String,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> AnyElement {
         let name = path
             .file_name()
@@ -247,11 +250,11 @@ impl ExplorerPanel {
             )
             .children(stored.map(|(i, entry)| {
                 Self::confirm_remove(
+                    panel,
                     Remove::Index(entry.path.clone()),
                     "Delete Folder Index",
                     entry.bytes,
                     ("remove-index", i),
-                    cx,
                 )
                 .xsmall()
                 .label("Delete…")

@@ -223,7 +223,7 @@ impl ExplorerPanel {
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.read(cx).is_empty() {
-            self.manage_content(cx);
+            self.manage_content(window, cx);
             return;
         }
         self.set_content_mode(true, cx);

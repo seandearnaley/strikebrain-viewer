@@ -1,14 +1,20 @@
-//! Storage management is opened explicitly from More. Filesystem work stays
-//! on the background executor, including deletion of a large model.
-use super::{Content, ExplorerPanel, Phase};
-use crate::search;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+//! Index & model settings, presented in a native GPUI Kit `Dialog` with
+//! destructive confirmations in `AlertDialog`. Filesystem work stays on the
+//! background executor, including deletion of a large model.
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogEntrance, DialogFooter};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
-use std::path::{Path, PathBuf};
+
+use super::{Content, ExplorerPanel, Phase};
+use crate::search::{self, ModelStatus};
 
 #[derive(Clone)]
 pub(super) enum Remove {
@@ -20,12 +26,11 @@ pub(super) enum Remove {
 pub(super) enum Settings {
     Reading,
     Storage(Storage),
-    Confirm(Remove, String),
     Error(String),
 }
 
 pub(super) struct Storage {
-    installed: bool,
+    model: ModelStatus,
     partial: u64,
     indexes: Vec<search::StoredIndex>,
     log: Option<PathBuf>,
@@ -37,20 +42,96 @@ impl Storage {
             log: search::diagnostics_path(dir)
                 .try_exists()?
                 .then(|| search::diagnostics_path(dir)),
-            installed: search::installed(dir),
+            model: search::model_status(dir),
             partial: search::partial_bytes(dir)?,
             indexes: search::catalog(dir)?,
         })
     }
 }
 
+/// Reactive body rendered inside the native Index Settings `Dialog`. Observing
+/// `ExplorerPanel` keeps the dialog live as background reads, deletions and
+/// indexing progress complete without reopening the overlay.
+struct IndexSettingsView {
+    panel: Entity<ExplorerPanel>,
+    _observe: Subscription,
+}
+
+impl IndexSettingsView {
+    fn new(panel: Entity<ExplorerPanel>, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&panel, |_, _, cx| cx.notify());
+        Self {
+            panel,
+            _observe: observe,
+        }
+    }
+}
+
+impl Render for IndexSettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.panel.clone();
+        let this = panel.read(cx);
+        match this.content.settings.as_ref() {
+            Some(Settings::Storage(storage)) => this.storage_controls(&panel, storage, cx),
+            Some(Settings::Reading) | None => div()
+                .id("search-storage")
+                .test_support()
+                .py_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Reading index settings…")
+                .into_any_element(),
+            Some(Settings::Error(message)) => div()
+                .id("search-storage")
+                .test_support()
+                .py_2()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(message.clone())
+                .into_any_element(),
+        }
+    }
+}
+
 impl ExplorerPanel {
-    pub(in crate::explorer_panel) fn managing_storage(&self) -> bool {
-        self.content.settings.is_some()
+    pub(crate) fn manage_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.storage_operation(None, cx);
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let panel = cx.entity();
+        let body = cx.new(|cx| IndexSettingsView::new(panel.clone(), cx));
+        let on_close = panel.downgrade();
+        let on_done = panel.downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let on_close = on_close.clone();
+            let on_done = on_done.clone();
+            dialog
+                .title("Index Settings")
+                .width(px(480.))
+                .centered()
+                .entrance(DialogEntrance::None)
+                .on_close(move |_, _, cx| {
+                    let _alive = on_close.update(cx, ExplorerPanel::close_settings);
+                })
+                .child(body.clone())
+                .footer(DialogFooter::new().child(
+                    Button::new("search-done").small().label("Done").on_click(
+                        move |_, window, cx| {
+                            let _alive = on_done.update(cx, ExplorerPanel::close_settings);
+                            window.close_dialog(cx);
+                        },
+                    ),
+                ))
+        });
     }
 
-    pub(crate) fn manage_content(&mut self, cx: &mut Context<Self>) {
-        self.storage_operation(None, cx);
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.content.settings = None;
+        if self.state.read(cx).is_empty() {
+            self.content.enabled = false;
+        }
+        cx.notify();
     }
 
     pub(super) fn storage_operation(&mut self, remove: Option<Remove>, cx: &mut Context<Self>) {
@@ -97,7 +178,7 @@ impl ExplorerPanel {
                 }
                 this.content.settings = Some(match storage {
                     Ok(storage) => {
-                        this.content.installed = storage.installed;
+                        this.content.installed = storage.model == ModelStatus::Installed;
                         Settings::Storage(storage)
                     }
                     Err(e) => Settings::Error(e.to_string()),
@@ -109,87 +190,34 @@ impl ExplorerPanel {
     }
 
     pub(super) fn confirm_remove(
+        panel: &Entity<Self>,
         action: Remove,
         label: &str,
         bytes: u64,
         id: impl Into<gpui_kit::ElementId>,
-        cx: &Context<Self>,
     ) -> Button {
-        let title = format!("{label} ({})?", explorer::format_size(bytes));
+        let title = if bytes > 0 {
+            format!("{label} ({})?", explorer::format_size(bytes))
+        } else {
+            format!("{label}?")
+        };
+        let panel = panel.clone();
         Button::new(id)
             .ghost()
             .small()
             .label(format!("{label}…"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.content.settings = Some(Settings::Confirm(action.clone(), title.clone()));
-                cx.notify();
-            }))
+            .on_click(move |_, window, cx| {
+                open_confirm_dialog(panel.clone(), action.clone(), title.clone(), window, cx);
+            })
     }
 
-    pub(super) fn remove_controls(action: &Remove, title: &str, cx: &Context<Self>) -> AnyElement {
-        let removal = action.clone();
-        v_flex()
-            .p_2()
-            .gap_1()
-            .child(title.to_owned())
-            .children(
-                matches!(action, Remove::Model)
-                    .then_some("Search will need a new download. Folder indexes are kept."),
-            )
-            .children(
-                matches!(action, Remove::Index(_))
-                    .then_some("Automatic indexing resumes when this folder is reopened."),
-            )
-            .child(
-                Button::new("confirm-remove")
-                    .small()
-                    .label("Remove")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.storage_operation(Some(removal.clone()), cx);
-                    })),
-            )
-            .child(
-                Button::new("cancel-remove")
-                    .small()
-                    .ghost()
-                    .label("Cancel")
-                    .on_click(cx.listener(|this, _, _, cx| this.manage_content(cx))),
-            )
-            .into_any_element()
-    }
-
-    pub(super) fn storage_controls(&self, storage: &Storage, cx: &Context<Self>) -> AnyElement {
-        let header = h_flex()
-            .justify_between()
+    fn storage_controls(&self, panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
+        let installed = storage.model == ModelStatus::Installed;
+        let top_row = h_flex()
             .items_center()
-            .child(
-                gpui_kit::div()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Index Settings"),
-            )
-            .child(
-                Button::new("search-done")
-                    .ghost()
-                    .small()
-                    .label("Done")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.content.settings = None;
-                        if this.state.read(cx).is_empty() {
-                            this.content.enabled = false;
-                        }
-                        cx.notify();
-                    })),
-            );
-        v_flex()
-            .id("search-storage")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_3()
-            .text_sm()
-            .child(header)
-            .child(self.automatic_control(cx))
+            .justify_between()
+            .gap_2()
+            .child(self.automatic_control(panel))
             .children(storage.log.clone().map(|path| {
                 Button::new("search-diagnostics")
                     .small()
@@ -197,47 +225,87 @@ impl ExplorerPanel {
                     .label("Show Diagnostic Log")
                     .tooltip("Local indexing and search activity")
                     .on_click(move |_, _, cx| cx.reveal_path(&path))
-            }))
-            .child(self.source_states(&storage.indexes, storage.installed, cx))
+            }));
+
+        v_flex()
+            .id("search-storage")
+            .test_support()
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .gap_3()
+            .text_sm()
+            .child(top_row)
+            .children(self.source_states(panel, &storage.indexes, installed, cx))
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .pt_2()
+                    .pt_3()
                     .child(
-                        gpui_kit::div()
+                        div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child("Local model"),
                     )
-                    .child(Self::model_controls(storage, cx)),
+                    .child(Self::model_controls(panel, storage, cx)),
             )
             .into_any_element()
     }
-    fn model_controls(storage: &Storage, cx: &Context<Self>) -> AnyElement {
-        let detail = if storage.installed {
-            format!("Installed · {}", explorer::format_size(search::total()))
-        } else {
-            format!("{} MB download", search::total().div_ceil(1_000_000))
+
+    fn model_controls(panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let (detail, detail_color) = match storage.model {
+            ModelStatus::Installed => (
+                format!("Installed · {}", explorer::format_size(search::total())),
+                theme.muted_foreground,
+            ),
+            ModelStatus::Damaged => ("Model files incomplete or damaged".into(), theme.warning),
+            ModelStatus::Missing => (
+                format!("{} MB download", search::total().div_ceil(1_000_000)),
+                theme.muted_foreground,
+            ),
         };
-        let mut model = v_flex().gap_1().child("EmbeddingGemma 2").child(
-            gpui_kit::div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(detail),
-        );
-        if storage.installed {
-            model = model.child(h_flex().child(Self::confirm_remove(
-                Remove::Model,
-                "Remove Model",
-                search::total(),
-                "remove-model",
-                cx,
-            )));
-        } else {
-            model = model.child(
-                h_flex().child(
+        let mut actions = h_flex().items_center().gap_2().flex_wrap();
+        match storage.model {
+            ModelStatus::Installed => {
+                actions = actions.child(Self::confirm_remove(
+                    panel,
+                    Remove::Model,
+                    "Remove Model",
+                    search::total(),
+                    "remove-model",
+                ));
+            }
+            ModelStatus::Damaged => {
+                let repair_panel = panel.clone();
+                actions = actions
+                    .child(
+                        Button::new("repair-model")
+                            .small()
+                            .primary()
+                            .label("Repair Model")
+                            .on_click(move |_, window, cx| {
+                                repair_panel.update(cx, |this, cx| {
+                                    this.content.settings = None;
+                                    this.content.enabled = true;
+                                    this.content.folder = None;
+                                    this.start_content(cx);
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(Self::confirm_remove(
+                        panel,
+                        Remove::Model,
+                        "Remove Damaged Files",
+                        0,
+                        "remove-model",
+                    ));
+            }
+            ModelStatus::Missing => {
+                let start_panel = panel.clone();
+                actions = actions.child(
                     Button::new("search-start")
                         .small()
                         .primary()
@@ -246,26 +314,77 @@ impl ExplorerPanel {
                         } else {
                             "Resume Download"
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.content.settings = None;
-                            this.content.enabled = true;
-                            this.content.folder = None;
-                            this.start_content(cx);
-                        })),
-                ),
-            );
-            if storage.partial > 0 {
-                model = model.child(Self::confirm_remove(
-                    Remove::Partial,
-                    "Discard Download",
-                    storage.partial,
-                    "discard-part",
-                    cx,
-                ));
+                        .on_click(move |_, window, cx| {
+                            start_panel.update(cx, |this, cx| {
+                                this.content.settings = None;
+                                this.content.enabled = true;
+                                this.content.folder = None;
+                                this.start_content(cx);
+                            });
+                            window.close_dialog(cx);
+                        }),
+                );
+                if storage.partial > 0 {
+                    actions = actions.child(Self::confirm_remove(
+                        panel,
+                        Remove::Partial,
+                        "Discard Download",
+                        storage.partial,
+                        "discard-part",
+                    ));
+                }
             }
         }
-        model.into_any_element()
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_0p5()
+                    .child("EmbeddingGemma 2")
+                    .child(div().text_xs().text_color(detail_color).child(detail)),
+            )
+            .child(actions)
+            .into_any_element()
     }
+}
+
+/// Opens a native confirmation `AlertDialog` above the current window/dialog
+/// before running a destructive removal on the background executor.
+pub(super) fn open_confirm_dialog(
+    panel: Entity<ExplorerPanel>,
+    action: Remove,
+    title: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let description: &'static str = match action {
+        Remove::Model => "Search will need a new download. Folder indexes are kept.",
+        Remove::Index(_) => "Automatic indexing resumes when this folder is reopened.",
+        Remove::Partial => "Saved download progress will be discarded.",
+    };
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let panel = panel.clone();
+        let action = action.clone();
+        alert
+            .confirm()
+            .centered()
+            .entrance(DialogEntrance::None)
+            .title(title.clone())
+            .description(description)
+            .ok_text("Remove")
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("Cancel")
+            .on_ok(move |_, _, cx| {
+                panel.update(cx, |this, cx| {
+                    this.storage_operation(Some(action.clone()), cx);
+                });
+                true
+            })
+    });
 }
 
 impl Content {

@@ -65,6 +65,7 @@ pub fn open_main_window(
         folder_layout: plan.folder_layout,
         explorer_width: plan.explorer_width,
         explorer_hidden: plan.explorer_hidden,
+        appearance: plan.appearance,
         store,
         watch,
         opened_at: window_bounds.map(|bounds| bounds.get_bounds()),

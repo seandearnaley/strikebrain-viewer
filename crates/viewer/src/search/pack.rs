@@ -52,8 +52,50 @@ pub(super) enum Progress {
     Verify,
 }
 
+/// Integrity status of the pinned local model pack on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelStatus {
+    /// The revision directory does not exist.
+    Missing,
+    /// Every required asset exists as a file with its exact declared byte size.
+    Installed,
+    /// The revision path exists, but one or more assets are missing or do not
+    /// match their declared byte sizes.
+    Damaged,
+}
+
+pub(crate) fn status(base: &Path) -> ModelStatus {
+    let dir = base.join(REVISION);
+    if !dir.exists() {
+        return ModelStatus::Missing;
+    }
+    if dir.is_dir() && has_expected_assets(&dir) {
+        ModelStatus::Installed
+    } else {
+        ModelStatus::Damaged
+    }
+}
+
+fn has_expected_assets(dir: &Path) -> bool {
+    FILES.iter().all(|asset| {
+        fs::metadata(dir.join(asset.name))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == asset.size)
+    })
+}
+
 pub(crate) fn installed(base: &Path) -> bool {
-    base.join(REVISION).is_dir()
+    status(base) == ModelStatus::Installed
+}
+
+#[cfg(test)]
+pub(super) fn create_sparse_installed(base: &Path) {
+    let dir = base.join(REVISION);
+    fs::create_dir_all(&dir).expect("create test model revision directory");
+    for asset in FILES {
+        let file = File::create(dir.join(asset.name)).expect("create sparse test model asset");
+        file.set_len(asset.size)
+            .expect("size sparse test model asset");
+    }
 }
 
 fn stage(base: &Path) -> PathBuf {
@@ -98,12 +140,24 @@ pub(crate) fn remove_model(base: &Path) -> Result<()> {
         .try_lock()
         .context("Close active content searches before removing the model")?;
     let dest = base.join(REVISION);
+    if !dest.try_exists()? {
+        return Ok(());
+    }
     let removed = base.join(format!("{REVISION}.removed"));
     if removed.try_exists()? {
-        fs::remove_dir_all(&removed)?;
+        if removed.is_dir() {
+            fs::remove_dir_all(&removed)?;
+        } else {
+            fs::remove_file(&removed)?;
+        }
     }
-    fs::rename(dest, &removed)?;
-    Ok(fs::remove_dir_all(removed)?)
+    if dest.is_dir() {
+        fs::rename(&dest, &removed)?;
+        fs::remove_dir_all(&removed)?;
+    } else {
+        fs::remove_file(&dest)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn discard(base: &Path) -> Result<()> {
@@ -120,11 +174,11 @@ fn install_files(
     mut report: impl FnMut(Progress),
 ) -> Result<PathBuf> {
     let dest = base.join(REVISION);
-    if dest.is_dir() {
+    if installed(base) {
         return Ok(dest);
     }
     let _lock = locked(base)?;
-    if dest.is_dir() {
+    if installed(base) {
         return Ok(dest);
     }
     let staging = stage(base);
@@ -153,8 +207,34 @@ fn install_files(
         }
         done += asset.size;
     }
-    fs::rename(staging, &dest)?;
+    replace_destination(base, &staging, &dest)?;
     Ok(dest)
+}
+
+/// Publishes `staging` at `dest`, clearing any damaged prior installation first.
+fn replace_destination(base: &Path, staging: &Path, dest: &Path) -> Result<()> {
+    if dest.try_exists()? {
+        let readers = File::create(base.join("use.lock"))?;
+        readers
+            .try_lock()
+            .context("Close active content searches before repairing the model")?;
+        let damaged = base.join(format!("{REVISION}.damaged"));
+        if damaged.try_exists()? {
+            if damaged.is_dir() {
+                fs::remove_dir_all(&damaged)?;
+            } else {
+                fs::remove_file(&damaged)?;
+            }
+        }
+        if dest.is_dir() {
+            fs::rename(dest, &damaged)?;
+            fs::remove_dir_all(&damaged)?;
+        } else {
+            fs::remove_file(dest)?;
+        }
+    }
+    fs::rename(staging, dest)?;
+    Ok(())
 }
 
 fn fetch(
@@ -358,5 +438,74 @@ mod tests {
             verify(&path, &TEST, &AtomicBool::new(false)).unwrap_err();
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn installed_requires_every_asset_with_its_declared_size() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Missing);
+        assert!(!installed(dir.path()));
+
+        // An empty revision directory is damaged, not installed.
+        let rev = dir.path().join(REVISION);
+        fs::create_dir(&rev).unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Damaged);
+        assert!(!installed(dir.path()));
+
+        // Populating all assets with exact declared byte lengths marks it installed.
+        create_sparse_installed(dir.path());
+        assert_eq!(status(dir.path()), ModelStatus::Installed);
+        assert!(installed(dir.path()));
+
+        // Truncating any required file by one byte marks the pack damaged.
+        let config = rev.join(FILES[0].name);
+        File::options()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_len(FILES[0].size - 1)
+            .unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Damaged);
+        assert!(!installed(dir.path()));
+
+        // Oversized or missing assets are also damaged.
+        File::options()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_len(FILES[0].size + 1)
+            .unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Damaged);
+
+        fs::remove_file(&config).unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Damaged);
+
+        // A directory in place of a model file is damaged.
+        fs::create_dir(&config).unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Damaged);
+
+        // Removing the damaged pack returns cleanly to Missing.
+        remove_model(dir.path()).unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Missing);
+        assert!(!rev.exists());
+    }
+
+    #[test]
+    fn replace_destination_clears_a_damaged_revision_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let rev = dir.path().join(REVISION);
+        fs::create_dir(&rev).unwrap();
+        fs::write(rev.join("config.json"), b"truncated").unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Damaged);
+
+        let staging = stage(dir.path());
+        fs::create_dir_all(&staging).unwrap();
+        for asset in FILES {
+            let file = File::create(staging.join(asset.name)).unwrap();
+            file.set_len(asset.size).unwrap();
+        }
+        replace_destination(dir.path(), &staging, &rev).unwrap();
+        assert_eq!(status(dir.path()), ModelStatus::Installed);
+        assert!(!staging.exists());
     }
 }

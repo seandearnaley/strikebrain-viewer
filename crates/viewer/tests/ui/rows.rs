@@ -38,14 +38,18 @@ fn rows_render_in_order_with_their_indent(cx: &mut TestAppContext) {
             ]
         );
 
-        // 28 px rows plus a 1 px rule; 12 px of indent per level.
+        // Borderless 28 px rows; 12 px of indent per level with aligned
+        // checkboxes in the left selection rail.
         let src_row = window.find(row(src)).bounds();
         let app_row = window.find(row(app)).bounds();
-        assert_eq!(src_row.size.height, px(29.));
-        assert_eq!(app_row.top() - src_row.top(), px(29.));
+        assert_eq!(src_row.size.height, px(28.));
+        assert_eq!(app_row.top() - src_row.top(), px(28.));
+        let src_chevron = window.within(row(src)).find("chevron").bounds();
+        let app_chevron = window.within(row(app)).find("chevron").bounds();
+        assert_eq!(app_chevron.left() - src_chevron.left(), px(12.));
         let src_check = window.within(row(src)).find("check").bounds();
         let app_check = window.within(row(app)).find("check").bounds();
-        assert_eq!(app_check.left() - src_check.left(), px(12.));
+        assert_eq!(app_check.left(), src_check.left());
     })
     .unwrap();
 }

@@ -132,7 +132,8 @@ fn more_holds_the_explorers_commands(cx: &mut TestAppContext) {
             "Show Ignored",
             "Refresh",
             "Select All",
-            "Deselect All"
+            "Deselect All",
+            "Appearance"
         ]
     );
 }

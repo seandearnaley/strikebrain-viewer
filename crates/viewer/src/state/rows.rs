@@ -33,12 +33,26 @@ impl AppState {
         if !still_drawn {
             return false;
         }
+        let previous_focus = self.focus;
         self.use_browsed_row(row.id);
         self.set_focus(row.id, row.ix);
         match action {
-            RowAction::Show => self.show(row.id, cx),
-            RowAction::Open => self.open_row(row.id, cx),
-            RowAction::ToggleCheck => self.toggle_check(row.id, cx),
+            RowAction::Show => {
+                self.selection_anchor = Some(row.id);
+                self.show(row.id, cx);
+            }
+            RowAction::Open => {
+                self.selection_anchor = Some(row.id);
+                self.open_row(row.id, cx);
+            }
+            RowAction::ToggleCheck => {
+                self.selection_anchor = Some(row.id);
+                self.toggle_check(row.id, cx);
+            }
+            RowAction::RangeCheck => {
+                let anchor = self.selection_anchor.or(previous_focus).unwrap_or(row.id);
+                self.range_check(anchor, row.id, cx);
+            }
             RowAction::ToggleOpen => self.toggle_folder(row.id, cx),
             RowAction::Remove => self.remove_folder(row.id, cx),
         }
@@ -157,6 +171,42 @@ impl AppState {
             explorer.collapse_all();
             self.rows_replaced(cx);
         }
+    }
+
+    /// Opens `id` and every readable folder under it, guarded by tree generation.
+    pub(crate) fn expand_subtree(&mut self, generation: u64, id: NodeId, cx: &mut Context<Self>) {
+        if generation != self.tree_generation {
+            return;
+        }
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.expand_subtree(id);
+            self.read_open_directory(id);
+            self.rows_replaced(cx);
+        }
+    }
+
+    /// Closes `id` and every folder under it, guarded by tree generation.
+    pub(crate) fn collapse_subtree(&mut self, generation: u64, id: NodeId, cx: &mut Context<Self>) {
+        if generation != self.tree_generation {
+            return;
+        }
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.collapse_subtree(id);
+            self.rows_replaced(cx);
+        }
+    }
+
+    /// Removes a top-level folder or standalone file, guarded by tree generation.
+    pub(crate) fn remove_folder_checked(
+        &mut self,
+        generation: u64,
+        id: NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.tree_generation {
+            return;
+        }
+        self.remove_folder(id, cx);
     }
 
     /// A click on a column header: sorts by `key`, or flips the direction

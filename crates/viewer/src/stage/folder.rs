@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use explorer::{Direction, Explorer, Kind, NodeId, Sort, SortKey, format_size};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{
     Anchor, App, ClickEvent, Entity, IntoElement, ParentElement as _, Role, Styled as _,
@@ -239,15 +239,29 @@ fn sort_button(sort: Sort, state: Entity<AppState>) -> impl IntoElement {
         })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DetailsRow {
+    pub(super) id: NodeId,
+    pub(super) generation: u64,
+    pub(super) columns: Columns,
+    pub(super) focused: bool,
+}
+
 pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     e: &Explorer,
-    id: NodeId,
-    columns: Columns,
-    focused: bool,
+    state: &Entity<AppState>,
+    row: DetailsRow,
     open: F,
     cx: &App,
 ) -> impl IntoElement + use<F> {
+    let DetailsRow {
+        id,
+        generation,
+        columns,
+        focused,
+    } = row;
     let tree = e.tree();
+    let menu_state = state.clone();
     let name = tree.name(id).to_owned();
     let ext = tree.extension(id);
     let (icon, kind) = match tree.kind(id) {
@@ -303,4 +317,7 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
             )
         })
         .on_click(open)
+        .context_menu(move |menu, _, cx| {
+            crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
+        })
 }

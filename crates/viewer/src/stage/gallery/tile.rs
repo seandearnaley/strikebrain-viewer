@@ -11,11 +11,12 @@
 use std::rc::Rc;
 
 use explorer::{Kind, NodeId};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::{ActiveTheme as _, Icon, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, IntoElement, ObjectFit, ParentElement as _, Pixels, RenderOnce,
-    Role, SharedString, Size, StatefulInteractiveElement, Styled as _, StyledImage as _,
-    TestSupportExt as _, Window, div, img, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, IntoElement, ObjectFit, ParentElement as _, Pixels,
+    RenderOnce, Role, SharedString, Size, StatefulInteractiveElement, Styled as _,
+    StyledImage as _, TestSupportExt as _, Window, div, img, prelude::*, px,
 };
 
 use super::grid::{NAME_GAP, NAME_LINE};
@@ -33,6 +34,7 @@ const INSET: Pixels = px(8.);
 const RING_OFFSET: Pixels = px(3.);
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// How the tile shows keyboard focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,7 @@ pub(crate) struct Tile {
     /// Where it sits in the grid: row, then column.
     at: (usize, usize),
     on_click: Handler,
+    context_menu: Option<MenuBuilder>,
 }
 
 impl Tile {
@@ -80,7 +83,16 @@ impl Tile {
             focus: Focus::Elsewhere,
             at: (0, 0),
             on_click: Rc::new(on_click),
+            context_menu: None,
         }
+    }
+
+    pub(crate) fn context_menu(
+        mut self,
+        build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        self.context_menu = Some(Rc::new(build));
+        self
     }
 
     pub(crate) fn folder_entry(mut self, kind: Option<Kind>) -> Self {
@@ -229,8 +241,9 @@ impl RenderOnce for Tile {
         };
         let frame = self.frame(cx);
         let on_click = Rc::clone(&self.on_click);
+        let context_menu = self.context_menu.clone();
 
-        v_flex()
+        let tile = v_flex()
             .id((
                 if self.folder_entry.is_some() {
                     "folder-entry"
@@ -263,6 +276,13 @@ impl RenderOnce for Tile {
                     .truncate()
                     .text_color(name_color)
                     .child(self.name),
-            )
+            );
+
+        if let Some(build) = context_menu {
+            tile.context_menu(move |menu, window, cx| build(menu, window, cx))
+                .into_any_element()
+        } else {
+            tile.into_any_element()
+        }
     }
 }

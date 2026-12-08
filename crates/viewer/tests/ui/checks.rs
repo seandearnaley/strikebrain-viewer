@@ -1,8 +1,7 @@
 //! Checkboxes, the selection bar and the file on the stage.
 
-use gpui_kit::AppContext as _;
-use gpui_kit::TestAppContext;
 use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Modifiers, TestAppContext};
 use viewer::keys::SelectAllFiles;
 
 use crate::{PROJECT, click, current, dispatch, node, open_app, press, row, stage_now, tree};
@@ -220,4 +219,62 @@ fn the_selection_bar_groups_the_digits_of_its_count(cx: &mut TestAppContext) {
         assert_eq!(window.find("selection-bar").label(), Some("1,234 selected"));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut TestAppContext) {
+    let (handle, view) = open_app(cx, tree(PROJECT));
+    let docs = node(cx, &view, "docs");
+    let a = node(cx, &view, "docs/a.md");
+    let b = node(cx, &view, "docs/b.md");
+    let file2 = node(cx, &view, "file2.txt");
+    let file10 = node(cx, &view, "file10.txt");
+    let readme = node(cx, &view, "README.md");
+
+    let secondary = cx.update(|cx| Modifiers::secondary_key(cx));
+
+    // ⌘/Ctrl-click toggles individual files without clearing existing checks.
+    cx.update_window(handle, |_, window, cx| {
+        window.click_with_modifiers(row(file2), secondary, cx);
+        window.click_with_modifiers(row(readme), secondary, cx);
+        assert_eq!(window.find(row(file2)).checked(), Some(true));
+        assert_eq!(window.find(row(file10)).checked(), Some(false));
+        assert_eq!(window.find(row(readme)).checked(), Some(true));
+    })
+    .unwrap();
+    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 2);
+    assert!(crate::read(cx, &view, viewer::AppState::shows_gallery));
+
+    // ⌘/Ctrl-clicking a checked row unchecks it cleanly.
+    cx.update_window(handle, |_, window, cx| {
+        window.click_with_modifiers(row(readme), secondary, cx);
+        assert_eq!(window.find(row(readme)).checked(), Some(false));
+        assert_eq!(window.find(row(file2)).checked(), Some(true));
+    })
+    .unwrap();
+    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 1);
+
+    // Click an anchor row, then Shift-click to check the entire visible range.
+    click(cx, handle, "clear-selection");
+    cx.update_window(handle, |_, window, cx| {
+        window.click(row(file2), cx);
+        window.click_with_modifiers(row(readme), Modifiers::shift(), cx);
+        assert_eq!(window.find(row(file2)).checked(), Some(true));
+        assert_eq!(window.find(row(file10)).checked(), Some(true));
+        assert_eq!(window.find(row(readme)).checked(), Some(true));
+    })
+    .unwrap();
+    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 3);
+
+    // Shift-click across an expanded folder checks only visible children inside the range.
+    click(cx, handle, "clear-selection");
+    cx.update_window(handle, |_, window, cx| {
+        window.within(row(docs)).click("chevron", cx);
+        window.click(row(docs), cx);
+        window.click_with_modifiers(row(a), Modifiers::shift(), cx);
+        assert_eq!(window.find(row(a)).checked(), Some(true));
+        assert_eq!(window.find(row(b)).checked(), Some(false));
+    })
+    .unwrap();
+    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 1);
 }

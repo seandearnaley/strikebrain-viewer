@@ -14,7 +14,9 @@ use results::Ranking;
 pub(crate) use results::{Hit, Order, Query};
 mod pack;
 pub(crate) use index::{StoredIndex, catalog, delete_index, index_path};
-pub(crate) use pack::{discard, installed, partial_bytes, remove_model, total};
+pub(crate) use pack::{
+    ModelStatus, discard, installed, partial_bytes, remove_model, status as model_status, total,
+};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -27,12 +27,14 @@ use explorer::{
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState, RoleOverride};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    AccessibleAction, App, Font, IntoElement, MouseButton, ParentElement as _, Pixels, Rems,
-    RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled as _, TestSupportExt as _,
-    Toggled, Window, container_query, div, font, prelude::*, rems,
+    AccessibleAction, AnyView, App, AppContext as _, Context, Empty, Font, FontWeight, IntoElement,
+    MouseButton, ParentElement as _, Pixels, Rems, Render, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement, Styled as _, TestSupportExt as _, Toggled, Window, container_query,
+    div, font, prelude::*, px, rems,
 };
 
 use crate::columns::{self, Columns};
@@ -42,9 +44,13 @@ use crate::theme::TABULAR_FIGURES;
 /// Indent per level below the top: 12 px. See the module docs.
 const INDENT: Rems = Rems(0.75);
 
+/// Horizontal offset from an ancestor's indent edge to the centre of its
+/// 20 px chevron, where its vertical indent guide sits: 10 px.
+const GUIDE_OFFSET: Rems = Rems(0.625);
+
 /// How far the focus ring stays in from the pane's edge and the divider:
-/// 2 px.
-const RING_INSET: Rems = Rems(0.125);
+/// 4 px, matching the row's rounded pill.
+const RING_INSET: Rems = Rems(0.25);
 
 /// What the chevron target holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +61,13 @@ enum Disclosure {
     Open,
     /// A warning: a folder that could not be read.
     Unreadable,
+}
+
+/// Whether the row's quiet checkbox indicator is revealed externally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckReveal {
+    Hidden,
+    Visible,
 }
 
 /// How the row shows keyboard focus.
@@ -69,6 +82,7 @@ enum Focus {
 
 type RowHandler = Rc<dyn Fn(&RowAction, &mut Window, &mut App)>;
 type HoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// One row, built fresh each frame from the engine's row view.
 #[derive(IntoElement)]
@@ -84,6 +98,9 @@ pub(crate) struct TreeRow {
     disclosure: Disclosure,
     size: Option<u64>,
     current: bool,
+    /// Whether the checkbox indicator is revealed by hover or an active
+    /// multi-selection (checked/mixed/ringed rows always reveal it).
+    check_reveal: CheckReveal,
     focus: Focus,
     /// A top-level row's full path, and why it could not be read.
     tooltip: Option<SharedString>,
@@ -92,6 +109,7 @@ pub(crate) struct TreeRow {
     removable: bool,
     on_event: RowHandler,
     on_hover: Option<HoverHandler>,
+    context_menu: Option<MenuBuilder>,
 }
 
 impl TreeRow {
@@ -116,12 +134,33 @@ impl TreeRow {
             disclosure,
             size: row.size,
             current: false,
+            check_reveal: CheckReveal::Hidden,
             focus: Focus::Elsewhere,
             tooltip: None,
             removable: false,
             on_event: Rc::new(on_event),
             on_hover: None,
+            context_menu: None,
         }
+    }
+
+    /// Attaches a right-click context menu builder to the row.
+    pub(crate) fn context_menu(
+        mut self,
+        build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        self.context_menu = Some(Rc::new(build));
+        self
+    }
+
+    /// Reveals the quiet checkbox indicator (for hover or active selection).
+    pub(crate) fn reveal_check(mut self, reveal: bool) -> Self {
+        self.check_reveal = if reveal {
+            CheckReveal::Visible
+        } else {
+            CheckReveal::Hidden
+        };
+        self
     }
 
     /// The row's tooltip, which is also its accessible description: a
@@ -176,15 +215,11 @@ impl TreeRow {
 impl RenderOnce for TreeRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
-        let (accent, border, ring) = (theme.accent, theme.border, theme.ring);
-        // The spec's half-strength muted is 2.5 % lightness from the light
-        // background and does not show; full strength does. In dark mode half
-        // strength shows, and full strength would come close to the current
-        // row's accent.
+        let (accent, ring, radius) = (theme.sidebar_accent, theme.ring, theme.radius);
         let hover = if theme.is_dark() {
-            theme.muted.opacity(0.5)
+            theme.sidebar_accent.opacity(0.6)
         } else {
-            theme.muted
+            theme.sidebar_accent.opacity(0.55)
         };
         let toggled = match self.check {
             Check::Off => Toggled::False,
@@ -196,8 +231,9 @@ impl RenderOnce for TreeRow {
         let (current, focus, disclosure) = (self.current, self.focus, self.disclosure);
         let tooltip = self.tooltip.clone();
         let on_hover = self.on_hover.clone();
+        let context_menu = self.context_menu.clone();
 
-        div()
+        let row = div()
             .id(("row", self.id.index()))
             .test_support()
             .role(Role::TreeItem)
@@ -225,59 +261,77 @@ impl RenderOnce for TreeRow {
             )
             .relative()
             .w_full()
-            .border_b_1()
-            .border_color(border)
-            .map(|row| {
-                if current {
-                    row.bg(accent)
-                } else {
-                    row.hover(|style| style.bg(hover))
-                }
-            })
+            .h_7()
             .on_click(move |event, window, cx| {
-                on_click(
-                    if event.click_count() == 2 {
-                        &RowAction::Open
-                    } else {
-                        &RowAction::Show
-                    },
-                    window,
-                    cx,
-                );
+                on_click(&row_click_action(event, cx), window, cx);
             })
             .when_some(on_hover, |row, on_hover| {
                 row.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
             })
             .when_some(tooltip, |row, tooltip| {
                 row.aria_description(tooltip.clone())
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| build_tooltip(tooltip.clone(), window, cx))
             })
             .child(
                 div()
-                    .h_7()
-                    .w_full()
+                    .size_full()
                     .child(container_query(move |size, window, cx| {
                         let columns = Columns::for_width(size.width, window.rem_size());
                         let shifts = BaselineShifts::new(window, cx);
-                        self.body(columns, shifts, cx)
+                        div().size_full().px_1().py(px(1.)).child(
+                            div()
+                                .relative()
+                                .size_full()
+                                .rounded(radius)
+                                .map(|pill| {
+                                    if current {
+                                        pill.bg(accent)
+                                    } else {
+                                        pill.hover(|style| style.bg(hover))
+                                    }
+                                })
+                                .child(self.body(columns, shifts, cx)),
+                        )
                     })),
             )
             .when(focus == Focus::Ringed, |row| {
-                row.child(
-                    div()
-                        .id("ring")
-                        .test_support()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(RING_INSET)
-                        .right(RING_INSET)
-                        .rounded_sm()
-                        .border_2()
-                        .border_color(ring),
-                )
-            })
+                row.child(focus_ring(ring, radius))
+            });
+
+        if let Some(build) = context_menu {
+            row.context_menu(move |menu, window, cx| build(menu, window, cx))
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
+}
+
+fn row_click_action(event: &gpui_kit::ClickEvent, cx: &App) -> RowAction {
+    let modifiers = event.modifiers();
+    if modifiers.shift {
+        RowAction::RangeCheck
+    } else if modifiers.secondary(cx) {
+        RowAction::ToggleCheck
+    } else if event.click_count() == 2 {
+        RowAction::Open
+    } else {
+        RowAction::Show
+    }
+}
+
+fn focus_ring(ring: gpui_kit::Hsla, radius: Pixels) -> impl IntoElement {
+    div()
+        .id("ring")
+        .test_support()
+        .absolute()
+        .top(px(1.))
+        .bottom(px(1.))
+        .left(RING_INSET)
+        .right(RING_INSET)
+        .rounded(radius)
+        .border_2()
+        .border_color(ring)
 }
 
 /// How far to move the 12 px Type and Size text down so it sits on the
@@ -311,35 +365,54 @@ impl BaselineShifts {
 }
 
 impl TreeRow {
-    /// Chevron, checkbox, icon and name, then the Type and Size cells that
-    /// `columns` shows.
+    /// Fixed left selection rail, indented chevron, icon and name with
+    /// vertical indent guides, then the Type and Size cells that `columns`
+    /// shows.
     fn body(self, columns: Columns, shifts: BaselineShifts, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let indent = INDENT * f32::from(self.depth.saturating_sub(1));
+        let levels = self.depth.saturating_sub(1);
+        let indent = INDENT * f32::from(levels);
+        let guide_color = theme.sidebar_border.opacity(0.7);
         let size = self.size;
         let mono = theme.mono_font_family.clone();
         let muted_foreground = theme.muted_foreground;
+        let current = self.current;
         let ext = self.ext.clone();
         let remove = self.removable.then(|| self.remove_button(cx));
 
-        columns::line()
+        // 4 px here + 4 px on the outer row = 8 px, matching `columns::line`.
+        h_flex()
+            .size_full()
+            .px_1()
+            .child(div().flex_shrink_0().mr_0p5().child(self.checkbox(cx)))
             .child(
                 h_flex()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .pl(indent)
-                    .gap_1p5()
+                    .gap_1()
+                    .children((0..levels).map(move |level| {
+                        div()
+                            .absolute()
+                            .top(px(-1.))
+                            .bottom(px(-1.))
+                            .left(INDENT * f32::from(level) + GUIDE_OFFSET)
+                            .w(px(1.))
+                            .bg(guide_color)
+                    }))
                     .child(self.chevron(cx))
-                    .child(self.checkbox(cx))
                     .child(self.icon(cx))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .pl_0p5()
                             .truncate()
                             .text_sm()
                             .line_height(rems(1.))
+                            .when(current, |name| name.font_weight(FontWeight::MEDIUM))
                             .text_color(theme.foreground)
                             .child(self.name),
                     ),
@@ -396,13 +469,13 @@ impl TreeRow {
             })
     }
 
-    /// The 24 px chevron target.
+    /// The 20 px chevron target.
     fn chevron(&self, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let target = div()
             .id("chevron")
             .test_support()
-            .size_6()
+            .size_5()
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -424,7 +497,7 @@ impl TreeRow {
         let on_event = Rc::clone(&self.on_event);
         target
             .rounded(theme.radius)
-            .hover(|style| style.bg(theme.muted))
+            .hover(|style| style.bg(theme.sidebar_accent))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 on_event(&RowAction::ToggleOpen, window, cx);
@@ -436,9 +509,9 @@ impl TreeRow {
             )
     }
 
-    /// The Kit's Base checkbox, drawn as the spec asks: primary when checked
-    /// or mixed with a white mark, the background with a primary border when
-    /// not. A click does not take focus from the tree.
+    /// Quiet selection checkbox in the left rail: invisible at rest when
+    /// nothing is selected, revealed on hover, selection or keyboard focus
+    /// without shifting row layout.
     fn checkbox(&self, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let state = self.checkbox_state();
@@ -447,17 +520,26 @@ impl TreeRow {
             CheckboxState::Indeterminate => Some(IconName::Minus),
             CheckboxState::Unchecked => None,
         };
+        let show = self.check != Check::Off
+            || self.check_reveal == CheckReveal::Visible
+            || self.focus == Focus::Ringed;
+        let rest_border = if self.check == Check::Off {
+            theme.muted_foreground.opacity(0.45)
+        } else {
+            theme.primary
+        };
         let on_event = Rc::clone(&self.on_event);
         // The row carries the name and the checked state; the checkbox is
-        // drawn, not announced a second time.
+        // drawn, not announced a second time. Keep the hit target mounted at
+        // full opacity and hide only the visual indicator at rest.
         Checkbox::new("check")
             .role(RoleOverride::Presentational)
             .state(state)
             .tab_stop(false)
             .disabled(!self.checkable)
-            .when(!self.checkable, |check| {
+            .when(show && !self.checkable, |check| {
                 check.opacity(0.45).tooltip(|window, cx| {
-                    Tooltip::new("Folder selection is available after indexing").build(window, cx)
+                    build_tooltip("Folder selection is available after indexing", window, cx)
                 })
             })
             .on_change(move |_, _, window, cx| {
@@ -475,12 +557,15 @@ impl TreeRow {
                     .justify_center()
                     .rounded_sm()
                     .border_1()
-                    .border_color(theme.primary)
+                    .border_color(rest_border)
                     .bg(theme.background)
+                    .when(!show, |indicator| indicator.opacity(0.))
                     .styles(|styles| {
                         styles
-                            .checked(|style| style.bg(theme.primary))
-                            .indeterminate(|style| style.bg(theme.primary))
+                            .checked(|style| style.bg(theme.primary).border_color(theme.primary))
+                            .indeterminate(|style| {
+                                style.bg(theme.primary).border_color(theme.primary)
+                            })
                     })
                     .when_some(mark, |indicator, mark| {
                         indicator.child(
@@ -510,19 +595,53 @@ impl TreeRow {
     }
 }
 
-/// A file's icon by its lowercase extension, in the kinds the stage tells
-/// apart: a picture, Markdown, other text or code, and anything else (a
-/// known binary format), as the Images and Text kinds sort them.
+/// A file's icon by its lowercase extension: images, plain text/prose,
+/// known binaries, and source/config code.
 pub(crate) fn file_icon(extension: &str) -> AssetIcon {
     if is_image_extension(extension) {
         AssetIcon::FileImage
-    } else if matches!(extension, "md" | "markdown") {
+    } else if matches!(
+        extension,
+        "" | "txt"
+            | "text"
+            | "md"
+            | "markdown"
+            | "mdx"
+            | "rst"
+            | "adoc"
+            | "org"
+            | "rtf"
+            | "log"
+            | "csv"
+            | "tsv"
+    ) {
         AssetIcon::FileText
     } else if is_binary_extension(extension) {
         AssetIcon::File
     } else {
         AssetIcon::FileCode
     }
+}
+
+struct HiddenTooltip;
+
+impl Render for HiddenTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// Builds a row tooltip unless a popup menu currently holds focus, preventing
+/// a delayed hover tooltip from painting over an open context menu.
+fn build_tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
+    if window
+        .context_stack()
+        .iter()
+        .any(|ctx| ctx.contains("PopupMenu"))
+    {
+        return cx.new(|_| HiddenTooltip).into();
+    }
+    Tooltip::new(text.into()).build(window, cx)
 }
 
 #[cfg(test)]
@@ -536,9 +655,11 @@ mod tests {
         assert_eq!(file_icon("png"), AssetIcon::FileImage);
         assert_eq!(file_icon("svg"), AssetIcon::FileImage);
         assert_eq!(file_icon("md"), AssetIcon::FileText);
+        assert_eq!(file_icon("txt"), AssetIcon::FileText);
+        assert_eq!(file_icon(""), AssetIcon::FileText);
+        assert_eq!(file_icon("csv"), AssetIcon::FileText);
         assert_eq!(file_icon("rs"), AssetIcon::FileCode);
-        assert_eq!(file_icon("txt"), AssetIcon::FileCode);
-        assert_eq!(file_icon(""), AssetIcon::FileCode);
+        assert_eq!(file_icon("toml"), AssetIcon::FileCode);
         assert_eq!(file_icon("zip"), AssetIcon::File);
     }
 }

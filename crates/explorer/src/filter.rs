@@ -241,15 +241,18 @@ impl Visibility {
 /// [`KindFilter::All`] the filter is inactive and every node is visible,
 /// empty folders included. Otherwise:
 ///
-/// - a file is visible when its name contains every include term and no
-///   exclude term, its kind passes, and no folder above it is removed;
+/// - a node satisfies an include term when its own name or any non-root
+///   ancestor folder's name contains the term;
+/// - a file is visible when it satisfies every include term, its kind passes,
+///   and neither it nor any folder above it contains an exclude term;
 /// - a folder whose name contains an exclude term is removed with
 ///   everything in it;
 /// - a folder that is not removed is visible when something below it is
-///   visible, or when its own name contains every include term of a
-///   non-empty include list.
+///   visible, or under [`KindFilter::All`] when it satisfies every include
+///   term of a non-empty include list.
 ///
-/// Names match in lowercase, as substrings; paths never match.
+/// Names match in lowercase, as substrings; a term containing `/` never
+/// spans across path separators.
 #[must_use]
 pub fn filter(tree: &Tree, query: &Query, kind: KindFilter) -> Visibility {
     let Ok(visibility) = run(tree, query, kind, &mut || Ok::<(), Infallible>(()));
@@ -284,19 +287,20 @@ fn run<E>(
     }
     let files = tree.files();
 
-    // Nodes whose names contain every include term; `None` with no terms.
+    // Nodes whose name (or a non-root ancestor folder's name) contains every
+    // include term; `None` with no terms.
     let mut matched: Option<FixedBitSet> = None;
     for term in query.include() {
         check()?;
         matched = Some(match matched {
             Some(found) if found.count_ones(..) < tree.node_count() / REFINE_BELOW => {
-                refine(tree, &found, term)
+                refine(tree, files, &found, term)
             }
             Some(mut found) => {
-                found.intersect_with(&containing(tree, term));
+                found.intersect_with(&matching_subtrees(tree, files, term));
                 found
             }
-            None => containing(tree, term),
+            None => matching_subtrees(tree, files, term),
         });
     }
     let mut excluded = FixedBitSet::with_capacity(tree.node_count());
@@ -313,11 +317,13 @@ fn run<E>(
     }
     if let Some(found) = &matched {
         visible.intersect_with(found);
-        // Folders that match by name.
-        let mut folders = found.clone();
-        folders.difference_with(files);
-        folders.remove(NodeId::ROOT.index());
-        visible.union_with(&folders);
+        if kind == KindFilter::All {
+            // Folders that satisfy every include term stay visible even if empty.
+            let mut folders = found.clone();
+            folders.difference_with(files);
+            folders.remove(NodeId::ROOT.index());
+            visible.union_with(&folders);
+        }
     }
     visible.difference_with(&excluded);
     // A removed folder takes its whole range; a nested one is already gone.
@@ -391,14 +397,69 @@ fn entry_at(ends: &[u32], start: usize, offset: usize) -> usize {
     }
 }
 
-/// The nodes of `found` whose lowercase name also contains `term`.
-fn refine(tree: &Tree, found: &FixedBitSet, term: &str) -> FixedBitSet {
-    let finder = Finder::new(term.as_bytes());
+/// Nodes whose lowercase name, or a non-root ancestor folder's lowercase
+/// name, contains `term`: one haystack pass plus one linear subtree sweep.
+fn matching_subtrees(tree: &Tree, files: &FixedBitSet, term: &str) -> FixedBitSet {
+    let mut hits = containing(tree, term);
+    hits.remove(NodeId::ROOT.index());
+    let mut cursor = 1;
+    while let Some(id) = bits::next_one(&hits, cursor) {
+        if files.contains(id) {
+            cursor = id + 1;
+        } else {
+            let range = tree.subtree(NodeId::from_index(id));
+            hits.insert_range(range.clone());
+            cursor = range.end;
+        }
+    }
+    hits
+}
+
+/// The nodes of `found` whose lowercase name, or a non-root ancestor
+/// folder's lowercase name, also contains `term`.
+fn refine(tree: &Tree, files: &FixedBitSet, found: &FixedBitSet, term: &str) -> FixedBitSet {
     let mut hits = FixedBitSet::with_capacity(tree.node_count());
-    for node in found.ones() {
-        let name = tree.lower_name(NodeId::from_index(node));
-        if finder.find(name.as_bytes()).is_some() {
-            hits.insert(node);
+    if term.contains('\0') {
+        return hits;
+    }
+    let finder = Finder::new(term.as_bytes());
+    let mut missed = FixedBitSet::with_capacity(tree.node_count());
+    let mut ancestors = Vec::new();
+    let mut cursor = 1;
+    'nodes: while let Some(id) = bits::next_one(found, cursor) {
+        ancestors.clear();
+        let mut parent = tree.parent(NodeId::from_index(id));
+        while let Some(ancestor) = parent {
+            if ancestor == NodeId::ROOT || missed.contains(ancestor.index()) {
+                break;
+            }
+            ancestors.push(ancestor);
+            parent = tree.parent(ancestor);
+        }
+        for &ancestor in ancestors.iter().rev() {
+            if finder.find(tree.lower_name(ancestor).as_bytes()).is_some() {
+                let range = tree.subtree(ancestor);
+                bits::or_range(&mut hits, found, range.clone());
+                cursor = range.end;
+                continue 'nodes;
+            }
+            missed.insert(ancestor.index());
+        }
+        let node = NodeId::from_index(id);
+        if finder.find(tree.lower_name(node).as_bytes()).is_some() {
+            if files.contains(id) {
+                hits.insert(id);
+                cursor = id + 1;
+            } else {
+                let range = tree.subtree(node);
+                bits::or_range(&mut hits, found, range.clone());
+                cursor = range.end;
+            }
+        } else {
+            if !files.contains(id) {
+                missed.insert(id);
+            }
+            cursor = id + 1;
         }
     }
     hits

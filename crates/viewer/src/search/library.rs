@@ -268,7 +268,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = explorer::canonical(tmp.path()).unwrap();
         let store = root.join("search-storage");
-        std::fs::create_dir_all(store.join(pack::REVISION)).unwrap();
+        pack::create_sparse_installed(&store);
         std::fs::write(store.join("internal.txt"), "never search the index itself").unwrap();
         let kept = root.join("kept.md");
         let gone = root.join("gone.md");
@@ -313,7 +313,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = explorer::canonical(tmp.path()).unwrap();
         let store = root.join("store");
-        std::fs::create_dir_all(store.join(pack::REVISION)).unwrap();
+        pack::create_sparse_installed(&store);
         let stale = root.join("stale.md");
         std::fs::write(&stale, "old").unwrap();
         index::Index::open(&store, &root)

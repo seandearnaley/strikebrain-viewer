@@ -37,18 +37,19 @@ use gpui_kit::{
 
 use crate::explorer_panel::{ExplorerFocus, ExplorerPanel};
 use crate::keys::{
-    AddFolder, CheckForUpdates, CloseWindow, CollapseAll, CopyPath, DeselectAll, ExpandAll,
-    FocusExplorer, FocusFilter, FolderGalleryView, FolderListView, GoBack, GoForward,
-    InstallUpdate, Minimize, NextPane, PreviousPane, Refresh, Reveal, SelectAllFiles,
-    StartPresenting, ToggleCheckAutomatically, ToggleFullScreen, ToggleShowIgnored, ToggleSidebar,
-    Zoom,
+    AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CloseWindow,
+    CollapseAll, CopyPath, DeselectAll, ExpandAll, FocusExplorer, FocusFilter, FolderGalleryView,
+    FolderListView, GoBack, GoForward, InstallUpdate, Minimize, NextPane, PreviousPane, Refresh,
+    Reveal, SelectAllFiles, StartPresenting, ToggleCheckAutomatically, ToggleFullScreen,
+    ToggleShowIgnored, ToggleSidebar, Zoom,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
 use crate::stage::{GalleryProbe, Stage, StageProbe};
 use crate::state::{AppState, FolderLayout, Launch, StateEvent, StateOptions};
+use crate::theme::{self, Appearance};
+use crate::title_bar;
 use crate::update::{UpdateEvent, UpdateOptions, UpdateSettings, Updater};
-use crate::{theme, title_bar};
 
 /// Starting width of the explorer pane, in pixels.
 pub const EXPLORER_WIDTH: f32 = 300.0;
@@ -82,6 +83,8 @@ pub struct Session {
     pub explorer_width: Option<f32>,
     /// The explorer was hidden.
     pub explorer_hidden: bool,
+    /// The window's colour appearance preference.
+    pub appearance: Appearance,
     /// Where to save. `None` saves nothing.
     pub store: Option<StateStore>,
     /// Rescan a folder when it changes on disk.
@@ -174,6 +177,8 @@ pub struct AppView {
     save_task: Option<Task<()>>,
     /// What the menu bar was last set with.
     menu_bar: MenuBar,
+    /// The window's colour appearance preference.
+    appearance: Appearance,
     /// Checks for updates and offers them, when this window does.
     updater: Option<Entity<Updater>>,
     /// The update settings to save: the session's, then the updater's as
@@ -209,6 +214,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let appearance = session.appearance;
+        theme::apply(appearance, Some(window), cx);
         let app_state =
             cx.new(|cx| AppState::with_options(launch, session.take_state_options(), cx));
         let explorer_hidden = session.explorer_hidden && !app_state.read(cx).is_empty();
@@ -240,7 +247,11 @@ impl AppView {
                     }
                 },
             ),
-            cx.observe_window_appearance(window, |_, window, cx| theme::follow_system(window, cx)),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if this.appearance == Appearance::System {
+                    theme::follow_system(window, cx);
+                }
+            }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.follow_fullscreen(window);
                 this.fit_split(window, cx);
@@ -301,6 +312,7 @@ impl AppView {
             store: session.store,
             save_task: None,
             menu_bar: MenuBar::default(),
+            appearance,
             updater,
             update_settings,
             _subscriptions: subscriptions,
@@ -384,6 +396,12 @@ impl AppView {
             .as_f32()
     }
 
+    /// The window's current appearance preference.
+    #[must_use]
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
     /// Whether the explorer is hidden.
     #[must_use]
     pub fn explorer_hidden(&self) -> bool {
@@ -420,6 +438,7 @@ impl AppView {
                 .updater
                 .as_ref()
                 .is_some_and(|updater| updater.read(cx).automatic()),
+            appearance: self.appearance,
         };
         if menu_bar != self.menu_bar {
             self.menu_bar = menu_bar;
@@ -565,6 +584,7 @@ impl AppView {
             check_updates: self.update_settings.automatic,
             indexing_paused: self.explorer.read(cx).indexing_paused(),
             last_update_check: self.update_settings.last_check,
+            appearance: self.appearance,
         };
         let ticket = store.ticket();
         Some(cx.background_spawn(async move {
@@ -660,6 +680,22 @@ impl AppView {
         cx.notify();
     }
 
+    fn set_appearance(
+        &mut self,
+        appearance: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.appearance == appearance {
+            return;
+        }
+        self.appearance = appearance;
+        theme::apply(appearance, Some(window), cx);
+        self.sync_menus(cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     /// The file or folder a command about one acts on: the file on the
     /// stage while the stage holds focus, the focus row otherwise.
     fn pointed(&self, window: &Window, cx: &App) -> Option<PathBuf> {
@@ -735,8 +771,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_explorer(window, cx);
-        self.explorer.update(cx, ExplorerPanel::manage_content);
+        self.explorer
+            .update(cx, |panel, cx| panel.manage_content(window, cx));
     }
 
     fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -814,6 +850,49 @@ impl AppView {
             }
         }
     }
+    fn render_panes(&self) -> gpui_kit::Div {
+        if self.explorer_hidden {
+            // The stage alone below the bar, as the presentation lays it
+            // out; the split is not drawn and keeps the explorer's width.
+            return div().flex_1().min_h_0().child(
+                div()
+                    .id("stage-pane")
+                    .test_support()
+                    .size_full()
+                    .child(self.stage.clone().cached(pane())),
+            );
+        }
+        div().flex_1().min_h_0().child(
+            h_resizable("panes")
+                .with_state(&self.split)
+                .child(
+                    resizable_panel()
+                        .size(self.explorer_width)
+                        .size_range(px(EXPLORER_MIN_WIDTH)..Pixels::MAX)
+                        // A window resize changes the stage's width, not
+                        // the explorer's.
+                        .fixed()
+                        .child(
+                            div()
+                                .id("explorer-pane")
+                                .test_support()
+                                .size_full()
+                                .child(self.explorer.clone().cached(pane())),
+                        ),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(STAGE_MIN_WIDTH)..Pixels::MAX)
+                        .child(
+                            div()
+                                .id("stage-pane")
+                                .test_support()
+                                .size_full()
+                                .child(self.stage.clone().cached(pane())),
+                        ),
+                ),
+        )
+    }
 }
 
 /// The explorer's width in a window `window` pixels wide: at least its
@@ -843,6 +922,15 @@ impl Render for AppView {
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::reveal))
             .on_action(cx.listener(Self::copy_path))
+            .on_action(cx.listener(|this, _: &AppearanceSystem, window, cx| {
+                this.set_appearance(Appearance::System, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AppearanceLight, window, cx| {
+                this.set_appearance(Appearance::Light, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AppearanceDark, window, cx| {
+                this.set_appearance(Appearance::Dark, window, cx);
+            }))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
@@ -862,52 +950,12 @@ impl Render for AppView {
         let bar = title_bar::window_bar(
             &self.state,
             (!self.explorer_hidden).then(|| px(self.explorer_width(cx))),
+            self.appearance,
             self.updater.as_ref().map(|updater| updater.read(cx)),
             window,
             cx,
         );
-        let panes = if self.explorer_hidden {
-            // The stage alone below the bar, as the presentation lays it
-            // out; the split is not drawn and keeps the explorer's width.
-            div().flex_1().min_h_0().child(
-                div()
-                    .id("stage-pane")
-                    .test_support()
-                    .size_full()
-                    .child(self.stage.clone().cached(pane())),
-            )
-        } else {
-            div().flex_1().min_h_0().child(
-                h_resizable("panes")
-                    .with_state(&self.split)
-                    .child(
-                        resizable_panel()
-                            .size(self.explorer_width)
-                            .size_range(px(EXPLORER_MIN_WIDTH)..Pixels::MAX)
-                            // A window resize changes the stage's width, not
-                            // the explorer's.
-                            .fixed()
-                            .child(
-                                div()
-                                    .id("explorer-pane")
-                                    .test_support()
-                                    .size_full()
-                                    .child(self.explorer.clone().cached(pane())),
-                            ),
-                    )
-                    .child(
-                        resizable_panel()
-                            .size_range(px(STAGE_MIN_WIDTH)..Pixels::MAX)
-                            .child(
-                                div()
-                                    .id("stage-pane")
-                                    .test_support()
-                                    .size_full()
-                                    .child(self.stage.clone().cached(pane())),
-                            ),
-                    ),
-            )
-        };
+        let panes = self.render_panes();
         // Folders and files dropped on the window open as those dropped on
         // the Dock icon do.
         root.on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {

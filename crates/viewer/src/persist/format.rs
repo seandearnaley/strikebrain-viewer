@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Saved, SavedView, SavedWindow};
 use crate::state::StageView;
+use crate::theme::Appearance;
 
 /// The schema version written. Version 1 is still read.
 const VERSION: u32 = 2;
@@ -45,6 +46,7 @@ struct StateFile {
     check_updates: bool,
     content_indexing: IndexingMode,
     last_update_check: Option<u64>,
+    appearance: Appearance,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -229,6 +231,7 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
             IndexingMode::Automatic
         },
         last_update_check: saved.last_update_check,
+        appearance: saved.appearance,
     };
     serde_json::to_vec_pretty(&file).map_err(io::Error::other)
 }
@@ -323,6 +326,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         check_updates: file.check_updates,
         indexing_paused: matches!(file.content_indexing, IndexingMode::OnDemand),
         last_update_check: file.last_update_check,
+        appearance: file.appearance,
     })
 }
 
@@ -363,6 +367,7 @@ fn from_version_1(file: StateFileV1) -> StateFile {
         check_updates: checks_updates(),
         content_indexing: IndexingMode::Automatic,
         last_update_check: None,
+        appearance: Appearance::System,
     }
 }
 

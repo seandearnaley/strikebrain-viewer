@@ -27,6 +27,7 @@ use explorer::{KindFilter, SavedFolder, Sort, ViewSnapshot};
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, size};
 
 use crate::state::{Launch, StageView};
+use crate::theme::Appearance;
 
 /// The bundle identifier. It also names the config folder on macOS.
 pub const APP_ID: &str = "ai.brainstrike.viewer";
@@ -90,6 +91,8 @@ pub struct Saved {
     pub indexing_paused: bool,
     /// When updates were last checked for, in seconds since the Unix epoch.
     pub last_update_check: Option<u64>,
+    /// The window's colour appearance preference.
+    pub appearance: Appearance,
 }
 
 impl Default for Saved {
@@ -102,6 +105,7 @@ impl Default for Saved {
             check_updates: true,
             indexing_paused: false,
             last_update_check: None,
+            appearance: Appearance::System,
         }
     }
 }
@@ -128,6 +132,8 @@ pub struct Plan {
     pub indexing_paused: bool,
     /// When updates were last checked for, in seconds since the Unix epoch.
     pub last_update_check: Option<u64>,
+    /// The window's colour appearance preference.
+    pub appearance: Appearance,
 }
 
 /// Decides what a launch opens. Folders from the command line open, or
@@ -171,6 +177,7 @@ pub fn plan_launch(paths: Vec<PathBuf>, saved: Option<Saved>) -> Plan {
         check_updates: saved.check_updates,
         indexing_paused: saved.indexing_paused,
         last_update_check: saved.last_update_check,
+        appearance: saved.appearance,
     }
 }
 
@@ -221,6 +228,7 @@ pub(crate) struct Snapshot {
     pub(crate) check_updates: bool,
     pub(crate) indexing_paused: bool,
     pub(crate) last_update_check: Option<u64>,
+    pub(crate) appearance: Appearance,
 }
 
 /// The view in a [`Snapshot`].
@@ -284,6 +292,7 @@ impl Snapshot {
             check_updates: self.check_updates,
             indexing_paused: self.indexing_paused,
             last_update_check: self.last_update_check,
+            appearance: self.appearance,
         }
     }
 }

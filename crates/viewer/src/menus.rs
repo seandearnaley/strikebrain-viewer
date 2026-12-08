@@ -16,17 +16,19 @@ use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{App, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Window};
 
 use crate::keys::{
-    About, AddFolder, CheckForUpdates, CloseWindow, CopyPath, FolderGalleryView, FolderListView,
-    GoBack, GoForward, Hide, HideOthers, Minimize, Quit, Refresh, Reveal, ShowAll, StartPresenting,
-    ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom,
+    About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
+    CloseWindow, CopyPath, FolderGalleryView, FolderListView, GoBack, GoForward, Hide, HideOthers,
+    Minimize, Quit, Refresh, Reveal, ShowAll, StartPresenting, ToggleCheckAutomatically,
+    ToggleShowIgnored, ToggleSidebar, Zoom,
 };
+use crate::theme::Appearance;
 use crate::update::UpdateEvent;
 
 /// The name the menus show.
 pub(crate) const APP_NAME: &str = "Strikebrain Viewer";
 
 /// What showing a file in the system's file manager is called.
-const REVEAL: &str = if cfg!(target_os = "macos") {
+pub(crate) const REVEAL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
 } else {
     "Show in File Manager"
@@ -42,6 +44,8 @@ pub(crate) struct MenuBar {
     pub(crate) explorer_hidden: bool,
     /// Whether Check Automatically is checked.
     pub(crate) check_updates: bool,
+    /// Which appearance option is checked in the Appearance submenu.
+    pub(crate) appearance: Appearance,
 }
 
 /// Sets the menu bar as `bar` says: Show Ignored checked while ignored
@@ -105,6 +109,17 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
                 .checked(bar.folder_layout == crate::FolderLayout::Gallery),
             MenuItem::action("As List", FolderListView)
                 .checked(bar.folder_layout == crate::FolderLayout::List),
+            MenuItem::separator(),
+            MenuItem::submenu(
+                Menu::new("Appearance").items([
+                    MenuItem::action("System", AppearanceSystem)
+                        .checked(bar.appearance == Appearance::System),
+                    MenuItem::action("Light", AppearanceLight)
+                        .checked(bar.appearance == Appearance::Light),
+                    MenuItem::action("Dark", AppearanceDark)
+                        .checked(bar.appearance == Appearance::Dark),
+                ]),
+            ),
         ]),
         Menu::new("Go").items([
             MenuItem::action("Back", GoBack),
@@ -246,7 +261,9 @@ mod tests {
                 "Refresh",
                 "-",
                 "As Gallery",
-                "As List"
+                "As List",
+                "-",
+                "Appearance"
             ]
         );
         assert_eq!(items(4), ["Back", "Forward"]);

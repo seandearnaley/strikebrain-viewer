@@ -3,6 +3,7 @@ use super::{ExplorerPanel, Notice, Phase, storage};
 use crate::search;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -45,7 +46,7 @@ impl ExplorerPanel {
             .pb_2()
             .text_sm()
             .child(text)
-            .child(self.automatic_control(cx))
+            .child(self.automatic_control(&cx.entity()))
             .child(format!(
                 "{} MB download",
                 search::total().div_ceil(1_000_000)
@@ -82,31 +83,6 @@ impl ExplorerPanel {
 
     pub(in crate::explorer_panel) fn search_controls(&self, cx: &Context<Self>) -> AnyElement {
         let content = &self.content;
-        if let Some(settings) = &content.settings {
-            return match settings {
-                storage::Settings::Storage(s) => self.storage_controls(s, cx),
-                storage::Settings::Confirm(action, title) => {
-                    Self::remove_controls(action, title, cx)
-                }
-                storage::Settings::Reading => div()
-                    .p_2()
-                    .child("Reading index settings…")
-                    .into_any_element(),
-                storage::Settings::Error(s) => v_flex()
-                    .p_2()
-                    .child(s.clone())
-                    .child(
-                        Button::new("close-settings")
-                            .small()
-                            .label("Done")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.content.settings = None;
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-            };
-        }
         let mut panel = v_flex()
             .id("search-progress")
             .test_support()
@@ -150,11 +126,11 @@ impl ExplorerPanel {
                     .child(Self::primary("search-resume", "Resume", cx));
                 if !content.installed && content.saved_bytes > 0 {
                     panel = panel.child(Self::confirm_remove(
+                        &cx.entity(),
                         storage::Remove::Partial,
                         "Discard Download",
                         content.saved_bytes,
                         "discard-download",
-                        cx,
                     ));
                 }
             }
@@ -336,7 +312,7 @@ impl ExplorerPanel {
         i: usize,
         disabled: bool,
         cx: &Context<Self>,
-    ) -> ListItem {
+    ) -> impl IntoElement + use<> {
         let path = hit.path.as_path();
         let relative = self
             .content
@@ -406,9 +382,14 @@ impl ExplorerPanel {
                             .child(explorer::format_size(hit.size)),
                     ),
             );
-        button.on_click(cx.listener(move |this, _, window, cx| {
-            window.focus(&this.focus_handle, cx);
-            this.open_hit(&file, cx);
-        }))
+        let menu_path = file.clone();
+        button
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.open_hit(&file, cx);
+            }))
+            .context_menu(move |menu, _, _| {
+                crate::context_menu::build_path_menu(menu, menu_path.clone())
+            })
     }
 }

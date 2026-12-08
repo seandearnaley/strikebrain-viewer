@@ -11,6 +11,18 @@ use std::sync::{Arc, LazyLock};
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle, ThemeStyle};
 use gpui_kit::component::{Colorize as _, Theme, ThemeConfig, ThemeConfigColors, ThemeMode, hsl};
 use gpui_kit::{App, FontFeatures, Hsla, SharedString, Window};
+use serde::{Deserialize, Serialize};
+
+/// The window's colour appearance: follow the operating system, or force
+/// light or dark mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
 
 /// Tabular figures, so numbers line up digit under digit: sizes in the
 /// tree, the stage's size and position. Made once; each use clones the
@@ -21,8 +33,12 @@ pub(crate) static TABULAR_FIGURES: LazyLock<FontFeatures> =
 /// One colour as `(hue, saturation %, lightness %)`, light then dark.
 type Pair = ((f32, f32, f32), (f32, f32, f32));
 
-// The six tokens the design spec lists.
+// The six tokens the design spec lists, plus the sidebar's recessed surface
+// so the explorer reads as chrome beside the brighter stage canvas.
 const BACKGROUND: Pair = ((30., 25., 99.), (30., 8., 9.));
+const SIDEBAR: Pair = ((30., 18., 95.5), (30., 7., 12.));
+const SIDEBAR_ACCENT: Pair = ((30., 14., 89.), (30., 7., 20.));
+const SIDEBAR_BORDER: Pair = ((30., 10., 88.), (30., 5., 19.));
 const PRIMARY: Pair = ((215., 55., 45.), (215., 50., 58.));
 const MUTED: Pair = ((30., 15., 94.), (30., 5., 18.));
 const ACCENT: Pair = ((30., 12., 90.), (30., 5., 22.));
@@ -44,11 +60,10 @@ const MUTED_FOREGROUND: Pair = ((25., 8., 42.), (30., 6., 59.));
 /// the input's ring reads as one soft ring, the tree's ring's twin.
 /// Brainstrike's opaque `hsl(25 12% 38%)` made a heavy double ring.
 const RING_ALPHA: f32 = 0.5;
-/// The kind control's track. The Kit draws the chosen segment in the
-/// background colour, so the track sits below it: muted in light mode, and
-/// darker than the background in dark mode, where muted would make the
-/// chosen segment look sunken.
-const SEGMENTED_TRACK: Pair = ((30., 15., 94.), (30., 8., 5.));
+/// The kind control's track on the sidebar surface. The Kit draws the
+/// chosen segment in the background colour, so the track sits slightly
+/// recessed below the sidebar in both modes.
+const SEGMENTED_TRACK: Pair = ((30., 14., 90.5), (30., 8., 7.));
 const WARNING: Pair = ((30., 90., 29.), (38., 88., 60.));
 const DANGER: Pair = ((8., 55., 39.), (8., 50., 75.));
 const POPOVER: Pair = ((0., 0., 100.), (30., 6., 14.));
@@ -86,6 +101,15 @@ pub(crate) fn follow_system(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
 }
 
+/// Applies `appearance` to the application's theme.
+pub(crate) fn apply(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
+    match appearance {
+        Appearance::System => Theme::sync_system_appearance(window, cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
+    }
+}
+
 fn config(mode: ThemeMode) -> ThemeConfig {
     let pick_alpha = |(light, dark): Pair, alpha: f32| -> Option<SharedString> {
         let (h, s, l) = if mode.is_dark() { dark } else { light };
@@ -96,6 +120,11 @@ fn config(mode: ThemeMode) -> ThemeConfig {
     let mut colors = ThemeConfigColors::default();
     colors.background = pick(BACKGROUND);
     colors.foreground = pick(FOREGROUND);
+    colors.sidebar = pick(SIDEBAR);
+    colors.sidebar_foreground = pick(FOREGROUND);
+    colors.sidebar_accent = pick(SIDEBAR_ACCENT);
+    colors.sidebar_accent_foreground = pick(FOREGROUND);
+    colors.sidebar_border = pick(SIDEBAR_BORDER);
     colors.primary = pick(PRIMARY);
     colors.primary_foreground = pick(PRIMARY_FOREGROUND);
     colors.secondary = pick(SECONDARY);
@@ -290,6 +319,31 @@ mod tests {
             assert_eq!(
                 style.editor_active_line_number,
                 Some(pick(MUTED_FOREGROUND))
+            );
+        }
+    }
+
+    #[test]
+    fn the_sidebar_surface_is_distinct_from_the_stage_and_keeps_text_contrast() {
+        let parse = |hex: Option<SharedString>| {
+            Hsla::parse_hex(&hex.expect("a colour")).expect("a hex colour")
+        };
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let colors = config(mode).colors;
+            assert_ne!(colors.sidebar, colors.background, "{mode:?}");
+            assert_ne!(colors.sidebar_accent, colors.sidebar, "{mode:?}");
+            let fg = parse(colors.sidebar_foreground);
+            let surface = parse(colors.sidebar);
+            let selected = parse(colors.sidebar_accent);
+            assert!(
+                contrast(fg, surface) >= 7.0,
+                "{mode:?} sidebar contrast: {:.2}",
+                contrast(fg, surface)
+            );
+            assert!(
+                contrast(fg, selected) >= 7.0,
+                "{mode:?} selected sidebar contrast: {:.2}",
+                contrast(fg, selected)
             );
         }
     }

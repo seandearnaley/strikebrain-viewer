@@ -20,7 +20,8 @@ icon_assets!(
         LayoutGrid,
         List,
         ListFilter,
-        ArrowUpDown
+        ArrowUpDown,
+        Database
     ]
 );
 
@@ -64,6 +65,7 @@ mod tests {
             IconName::List,
             IconName::ListFilter,
             IconName::ArrowUpDown,
+            IconName::Database,
         ] {
             assert!(AppAssets.load(&icon.path()).unwrap().is_some());
         }
