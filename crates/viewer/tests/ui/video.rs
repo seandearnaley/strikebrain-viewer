@@ -503,6 +503,50 @@ async fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut
     );
 }
 
+#[gpui_kit::test]
+fn switching_from_playing_audio_video_to_silent_video_stops_previous_soundtrack(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let with_sound = dir.path().join("a_with_sound.mkv");
+    let silent = dir.path().join("b_silent.mkv");
+    write_sample_mkv(
+        &with_sound,
+        &[(0, [220, 60, 60]), (1_000, [60, 200, 80])],
+        true,
+    );
+    write_sample_mkv(
+        &silent,
+        &[(0, [60, 90, 220]), (1_000, [220, 200, 60])],
+        false,
+    );
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let sound_id = node(cx, &view, "a_with_sound.mkv");
+    let silent_id = node(cx, &view, "b_silent.mkv");
+
+    click(cx, handle, row(sound_id));
+    click(cx, handle, "video-play-toggle");
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_engine_playing(),
+        "first video soundtrack should be playing"
+    );
+
+    // Switching directly to a silent video must stop the previous video's soundtrack.
+    click(cx, handle, row(silent_id));
+    let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+    assert!(
+        !probe.audio_engine_playing(),
+        "previous video soundtrack must stop when switching to a silent video"
+    );
+    assert!(!probe.video_playing());
+}
+
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {

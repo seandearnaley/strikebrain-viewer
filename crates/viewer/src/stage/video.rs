@@ -119,6 +119,11 @@ impl VideoView {
         start_ms: u64,
         cx: &mut Context<Self>,
     ) {
+        if let Some(prev) = &self.path
+            && self.engine.is_playing_path(prev)
+        {
+            self.engine.stop();
+        }
         self.release_frames(cx);
         let duration_ms = effective_duration_ms(&preview);
         let clamped_ms = start_ms.min(duration_ms);

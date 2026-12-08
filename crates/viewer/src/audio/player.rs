@@ -608,20 +608,8 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
         };
         let scale = gain * ramp;
 
-        for c in 0..out_channels {
-            let src_c = c % slot.channels;
-            let s0 = slot
-                .samples
-                .get(idx0 * slot.channels + src_c)
-                .copied()
-                .unwrap_or(0.0);
-            let s1 = slot
-                .samples
-                .get(idx1 * slot.channels + src_c)
-                .copied()
-                .unwrap_or(0.0);
-            out[frame * out_channels + c] = (s0 + (s1 - s0) * frac) * scale;
-        }
+        let dst = &mut out[frame * out_channels..(frame + 1) * out_channels];
+        mix_frame_channels(slot, idx0, idx1, frac, scale, dst);
 
         slot.cursor_frames += step;
     }
@@ -632,6 +620,135 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
     state
         .position_ms
         .store(pos_ms.min(slot.duration_ms), Ordering::Relaxed);
+}
+
+#[inline]
+fn interpolated_channel(slot: &TrackSlot, idx0: usize, idx1: usize, frac: f32, ch: usize) -> f32 {
+    let s0 = slot
+        .samples
+        .get(idx0 * slot.channels + ch)
+        .copied()
+        .unwrap_or(0.0);
+    let s1 = slot
+        .samples
+        .get(idx1 * slot.channels + ch)
+        .copied()
+        .unwrap_or(0.0);
+    s0 + (s1 - s0) * frac
+}
+
+/// Mixes one interpolated source frame into `dst` without dropping channels
+/// (e.g. mono downmix averages all channels; 5.1/7.1 → stereo applies standard
+/// ITU-R BS.775 center/surround downmix weights).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "channel counts are tiny (1..=16)"
+)]
+fn mix_frame_channels(
+    slot: &TrackSlot,
+    idx0: usize,
+    idx1: usize,
+    frac: f32,
+    scale: f32,
+    dst: &mut [f32],
+) {
+    const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let src_ch = slot.channels;
+    let out_ch = dst.len();
+    let sample = |ch| interpolated_channel(slot, idx0, idx1, frac, ch);
+
+    if src_ch == out_ch {
+        for (c, out_slot) in dst.iter_mut().enumerate() {
+            *out_slot = sample(c) * scale;
+        }
+        return;
+    }
+    if out_ch == 1 {
+        let sum: f32 = (0..src_ch).map(sample).sum();
+        dst[0] = (sum / src_ch.max(1) as f32) * scale;
+        return;
+    }
+    if src_ch == 1 {
+        let mono = sample(0) * scale;
+        dst[0] = mono;
+        dst[1] = mono;
+        return;
+    }
+    if out_ch == 2 && src_ch > 2 {
+        let (left, right) = downmix_to_stereo(src_ch, sample, INV_SQRT_2);
+        dst[0] = (left * scale).clamp(-1.0, 1.0);
+        dst[1] = (right * scale).clamp(-1.0, 1.0);
+        return;
+    }
+    // Multichannel output (`out_ch > 2`): copy direct channels and fold any
+    // excess source channels into L/R rather than dropping or wrapping onto LFE.
+    let copied = src_ch.min(out_ch);
+    for (c, out_slot) in dst.iter_mut().take(copied).enumerate() {
+        *out_slot = sample(c) * scale;
+    }
+    if src_ch > out_ch {
+        let mut extra_l = 0.0_f32;
+        let mut extra_r = 0.0_f32;
+        let mut weight_l = 1.0_f32;
+        let mut weight_r = 1.0_f32;
+        for c in out_ch..src_ch {
+            let s = sample(c) * INV_SQRT_2;
+            if c % 2 == 0 {
+                extra_l += s;
+                weight_l += INV_SQRT_2;
+            } else {
+                extra_r += s;
+                weight_r += INV_SQRT_2;
+            }
+        }
+        dst[0] = ((dst[0] + extra_l * scale) / weight_l).clamp(-1.0, 1.0);
+        dst[1] = ((dst[1] + extra_r * scale) / weight_r).clamp(-1.0, 1.0);
+    }
+}
+
+fn downmix_to_stereo(src_ch: usize, sample: impl Fn(usize) -> f32, inv_sqrt2: f32) -> (f32, f32) {
+    match src_ch {
+        // 3.0: FL, FR, C
+        3 => {
+            let center = sample(2) * inv_sqrt2;
+            let norm = 1.0 + inv_sqrt2;
+            ((sample(0) + center) / norm, (sample(1) + center) / norm)
+        }
+        // Quad: FL, FR, RL, RR
+        4 => {
+            let norm = 1.0 + inv_sqrt2;
+            (
+                (sample(0) + sample(2) * inv_sqrt2) / norm,
+                (sample(1) + sample(3) * inv_sqrt2) / norm,
+            )
+        }
+        // 5.0: FL, FR, C, RL, RR
+        5 => {
+            let center = sample(2) * inv_sqrt2;
+            let norm = 1.0 + 2.0 * inv_sqrt2;
+            (
+                (sample(0) + center + sample(3) * inv_sqrt2) / norm,
+                (sample(1) + center + sample(4) * inv_sqrt2) / norm,
+            )
+        }
+        // 5.1: FL, FR, C, LFE, RL, RR (and 7.1+ folding extra surround pairs)
+        n => {
+            let center = sample(2) * inv_sqrt2;
+            let lfe = sample(3) * 0.5;
+            let mut left = sample(0) + center + lfe + sample(4) * inv_sqrt2;
+            let mut right = sample(1) + center + lfe + sample(5) * inv_sqrt2;
+            let mut norm = 1.5 + 2.0 * inv_sqrt2;
+            for c in 6..n {
+                if c % 2 == 0 {
+                    left += sample(c) * inv_sqrt2;
+                    norm += inv_sqrt2;
+                } else {
+                    right += sample(c) * inv_sqrt2;
+                }
+            }
+            (left / norm, right / norm)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -727,6 +844,77 @@ mod tests {
         assert!(
             engine.snapshot().looping,
             "audio player's Loop preference must remain preserved"
+        );
+    }
+
+    #[test]
+    fn downmix_preserves_5_1_center_and_surrounds_on_stereo_and_right_channel_on_mono() {
+        // 1. 5.1 source with dialogue solely in center channel (ch 2) and ambience in RL (ch 4).
+        let frames = 64;
+        let mut samples_51 = vec![0.0_f32; frames * 6];
+        for i in 0..frames {
+            samples_51[i * 6 + 2] = 0.8; // Center
+            samples_51[i * 6 + 4] = 0.4; // Rear Left
+        }
+        let decoded_51 = DecodedAudio {
+            metadata: AudioMetadata {
+                duration_ms: 4,
+                sample_rate: 16_000,
+                channels: 6,
+                ..AudioMetadata::default()
+            },
+            samples: Arc::from(samples_51),
+            total_frames: frames as u64,
+            truncated: false,
+            peaks: WaveformPeaks::default(),
+        };
+        let engine = AudioEngine::null();
+        engine.set_volume(1.0);
+        engine.load(Path::new("/surround.wav").into(), &decoded_51, 0, true);
+        let mut stereo_out = vec![0.0_f32; frames * 2];
+        fill_buffer_f32(&engine.state, &mut stereo_out, 16_000, 2);
+        // Past the 2 ms fade-in ramp (~32 frames), both L and R carry center signal,
+        // and L is strictly louder than R due to Rear Left surround contribution.
+        let left = stereo_out[50 * 2];
+        let right = stereo_out[50 * 2 + 1];
+        assert!(
+            right > 0.15,
+            "5.1 center channel must be mixed into R: {right}"
+        );
+        assert!(
+            left > right + 0.05,
+            "5.1 rear-left surround must contribute to L: L={left}, R={right}"
+        );
+
+        // 2. Stereo source with signal exclusively in Right channel (ch 1) on mono output.
+        let mut samples_stereo = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            samples_stereo[i * 2 + 1] = 0.8;
+        }
+        let decoded_stereo = DecodedAudio {
+            metadata: AudioMetadata {
+                duration_ms: 4,
+                sample_rate: 16_000,
+                channels: 2,
+                ..AudioMetadata::default()
+            },
+            samples: Arc::from(samples_stereo),
+            total_frames: frames as u64,
+            truncated: false,
+            peaks: WaveformPeaks::default(),
+        };
+        engine.load(
+            Path::new("/right_only.wav").into(),
+            &decoded_stereo,
+            0,
+            true,
+        );
+        let mut mono_out = vec![0.0_f32; frames];
+        fill_buffer_f32(&engine.state, &mut mono_out, 16_000, 1);
+        assert!(
+            mono_out[50] > 0.35,
+            "stereo right channel must be preserved on mono output: {}",
+            mono_out[50]
         );
     }
 }
