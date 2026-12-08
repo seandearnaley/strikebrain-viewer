@@ -13,9 +13,8 @@ mod render;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use explorer::{KindFilter, NodeId};
 use futures::StreamExt as _;
@@ -25,7 +24,7 @@ use gpui_kit::{
     Result, ScrollStrategy, Subscription, SvgRenderer, Task, UniformListScrollHandle, Window,
 };
 
-use crate::explorer_panel::{IndexEvent, ModelDownloadState};
+use crate::explorer_panel::{IndexEvent, ModelDownloadState, WorkerDone};
 use crate::keys::{
     CancelFilter, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, OpenTile, Present,
@@ -68,6 +67,7 @@ struct ThumbWant {
 
 struct SearchJob {
     stop: Arc<AtomicBool>,
+    done: Arc<WorkerDone>,
     commands: mpsc::Sender<search::library::Read>,
     roots: Vec<PathBuf>,
     scope: SearchScope,
@@ -77,6 +77,14 @@ struct SearchJob {
 impl Drop for SearchJob {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+struct DoneGuard(Arc<WorkerDone>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
     }
 }
 
@@ -114,7 +122,11 @@ pub(crate) struct StageSearch {
     hovered: Option<usize>,
     error: Option<String>,
     job: Option<SearchJob>,
+    stopping_workers: Vec<Arc<WorkerDone>>,
     phase1_task: Option<Task<()>>,
+    phase1_cancel: Arc<AtomicBool>,
+    memory_fts: Arc<Mutex<search::fts::MemoryFts>>,
+    workspace_dirty: bool,
     search_generation: u64,
     last_tree_generation: u64,
     last_roots: Vec<PathBuf>,
@@ -203,7 +215,11 @@ impl StageSearch {
             hovered: None,
             error: None,
             job: None,
+            stopping_workers: Vec::new(),
             phase1_task: None,
+            phase1_cancel: Arc::new(AtomicBool::new(false)),
+            memory_fts: Arc::new(Mutex::new(search::fts::MemoryFts::new())),
+            workspace_dirty: false,
             search_generation: 0,
             last_tree_generation,
             last_roots,
@@ -224,7 +240,10 @@ impl StageSearch {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
-        if !self.query_text(cx).is_empty() && self.job.is_none() && self.phase1_task.is_none() {
+        let stale = std::mem::take(&mut self.workspace_dirty);
+        if stale
+            || (!self.query_text(cx).is_empty() && self.job.is_none() && self.phase1_task.is_none())
+        {
             self.run_search(cx);
         }
         cx.notify();
@@ -253,6 +272,17 @@ impl StageSearch {
                     self.run_search(cx);
                 }
             }
+            IndexEvent::StopSearch(barrier) => {
+                self.phase1_cancel.store(true, Ordering::Relaxed);
+                self.phase1_task = None;
+                self.search_generation += 1;
+                self.stop_job();
+                for done in &self.stopping_workers {
+                    barrier.register(Arc::clone(done));
+                }
+                self.workspace_dirty = true;
+                cx.notify();
+            }
             IndexEvent::ModelState {
                 installed,
                 downloading,
@@ -262,12 +292,27 @@ impl StageSearch {
                 self.banner.installed = *installed;
                 self.banner.download.clone_from(downloading);
                 if became_installed || removed {
-                    self.job = None;
+                    self.stop_job();
                     if self.state.read(cx).shows_search() && !self.query_text(cx).is_empty() {
                         self.run_search(cx);
+                    } else {
+                        self.workspace_dirty = true;
                     }
                 }
                 cx.notify();
+            }
+        }
+    }
+
+    /// Cancels and drops any active hybrid search worker, keeping its completion
+    /// handle until the OS thread exits so destructive removal waits for it.
+    fn stop_job(&mut self) {
+        self.stopping_workers.retain(|done| !done.is_done());
+        if let Some(job) = self.job.take() {
+            let done = Arc::clone(&job.done);
+            drop(job);
+            if !done.is_done() {
+                self.stopping_workers.push(done);
             }
         }
     }
@@ -281,13 +326,26 @@ impl StageSearch {
         self.last_tree_generation = generation;
         self.last_roots = roots;
 
+        if workspace_changed {
+            self.phase1_cancel.store(true, Ordering::Relaxed);
+            self.phase1_task = None;
+            self.stop_job();
+            self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
+            self.reconcile_scope(&self.last_roots.clone());
+        }
+
         if !shows_search {
+            if workspace_changed {
+                self.workspace_dirty = true;
+            }
             self.capture_browsed_folder(cx);
             return;
         }
-        if workspace_changed {
-            self.reconcile_scope(&self.last_roots.clone());
+        if workspace_changed || std::mem::take(&mut self.workspace_dirty) {
             if self.query_text(cx).is_empty() {
+                self.results = Results::default();
+                self.visible.clear();
+                self.selected = None;
                 cx.notify();
             } else {
                 self.run_search(cx);
@@ -344,7 +402,7 @@ impl StageSearch {
         self.error = None;
         if text.is_empty() {
             self.search_generation += 1;
-            self.job = None;
+            self.stop_job();
             self.phase1_task = None;
             self.results = Results::default();
             self.visible.clear();
@@ -402,20 +460,27 @@ impl StageSearch {
         query: Query,
         cx: &mut Context<Self>,
     ) {
-        self.job = None;
+        self.stop_job();
+        self.phase1_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.phase1_cancel = Arc::clone(&cancel);
         self.search_generation += 1;
         let generation = self.search_generation;
         let store = self.store.clone();
         let scope = self.scope.clone();
+        let memory_fts = Arc::clone(&self.memory_fts);
         self.phase1_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    search::hybrid::phase1_lexical(
+                    let mut guard = memory_fts.lock().unwrap_or_else(PoisonError::into_inner);
+                    search::hybrid::phase1_lexical_live(
                         store.as_deref(),
                         &roots,
                         &scope,
                         tree.as_deref(),
                         &query,
+                        &mut guard,
+                        &cancel,
                     )
                     .map(|(_, _, hits)| Results {
                         query,
@@ -447,11 +512,13 @@ impl StageSearch {
         query: Query,
         cx: &mut Context<Self>,
     ) {
-        self.job = None;
+        self.stop_job();
         self.search_generation += 1;
         let generation = self.search_generation;
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
+        let done = Arc::new(WorkerDone::default());
+        let done_signal = Arc::clone(&done);
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let updates = tx.clone();
@@ -465,6 +532,7 @@ impl StageSearch {
         let spawned = std::thread::Builder::new()
             .name("hybrid-search".into())
             .spawn(move || {
+                let _guard = DoneGuard(done_signal);
                 let outcome = search::library::search(request, &cancel, &cmd_rx, |results| {
                     let _alive = updates.unbounded_send(Ok(Some(results)));
                 });
@@ -477,6 +545,7 @@ impl StageSearch {
         }
         self.job = Some(SearchJob {
             stop,
+            done,
             commands: cmd_tx,
             roots,
             scope: self.scope.clone(),

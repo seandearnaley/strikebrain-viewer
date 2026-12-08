@@ -5,13 +5,19 @@
 //! Readers open the DB read-only and degrade cleanly when opening a pre-FTS5
 //! index that has not yet been migrated by a writer.
 
+use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
+use explorer::{Kind, Tree, is_binary_extension, is_image_extension};
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
 use super::index::index_path;
 use super::results::{Hit, MatchProvenance, Snippet};
+use crate::stage::load::{TEXT_LIMIT, open_regular};
 
 /// Maximum characters included in a search result snippet excerpt.
 const SNIPPET_CHARS: usize = 120;
@@ -147,6 +153,142 @@ pub(crate) fn build_query(raw: &str) -> Option<(String, Option<String>)> {
     Some((and_query, or_query))
 }
 
+/// Returns whether `store` already holds an on-disk SQLite FTS5 index with at
+/// least one indexed text document for `root`.
+pub(crate) fn has_disk_fts(store: &Path, root: &Path) -> bool {
+    let db_path = index_path(store, root);
+    let Ok(true) = db_path.try_exists() else {
+        return false;
+    };
+    let Ok(db) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return false;
+    };
+    if !db.table_exists(None, "text_docs").unwrap_or(false)
+        || !db.table_exists(None, "text_fts").unwrap_or(false)
+    {
+        return false;
+    }
+    db.query_row("SELECT EXISTS(SELECT 1 FROM text_docs)", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .is_ok_and(|exists| exists != 0)
+}
+
+/// In-memory SQLite FTS5 cache for model-free full-text search. Populated
+/// lazily from `explorer::Tree` when a root has no on-disk `text_docs` index
+/// yet, so full-text search works immediately without writing to storage.
+pub(crate) struct MemoryFts {
+    dbs: HashMap<PathBuf, Connection>,
+    populated: HashSet<(PathBuf, PathBuf)>,
+}
+
+impl MemoryFts {
+    pub(crate) fn new() -> Self {
+        Self {
+            dbs: HashMap::new(),
+            populated: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn populate_scope(
+        &mut self,
+        tree: &Tree,
+        root: &Path,
+        scope: &Path,
+        excluded_store: Option<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let key = (root.to_owned(), scope.to_owned());
+        if self.populated.contains(&key) {
+            return Ok(());
+        }
+        let Some(top) = tree.find_abs(scope) else {
+            return Ok(());
+        };
+        let excluded = excluded_store.and_then(|dir| explorer::canonical(dir).ok());
+        let skip = excluded
+            .as_deref()
+            .and_then(|dir| tree.find_abs(dir).map(|id| tree.subtree(id)));
+
+        if !self.dbs.contains_key(root) {
+            let mut conn = Connection::open_in_memory()?;
+            let tx = conn.transaction()?;
+            ensure_schema(&tx)?;
+            tx.commit()?;
+            self.dbs.insert(root.to_owned(), conn);
+        }
+        let db = self.dbs.get_mut(root).expect("in-memory FTS DB exists");
+        let tx = db.transaction()?;
+        let range = tree.subtree(top);
+        for id in tree.ids().skip(range.start).take(range.len()) {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if skip.as_ref().is_some_and(|r| r.contains(&id.index())) {
+                continue;
+            }
+            if tree.kind(id) != Kind::File {
+                continue;
+            }
+            let ext = tree.extension(id);
+            if is_binary_extension(ext)
+                || is_image_extension(ext)
+                || ext.eq_ignore_ascii_case("svg")
+            {
+                continue;
+            }
+            let abs = tree.abs_path(id);
+            let Some(rel_key) = abs.strip_prefix(root).ok().and_then(Path::to_str) else {
+                continue;
+            };
+            let Ok(Some((file, meta))) = open_regular(&abs) else {
+                continue;
+            };
+            if meta.len() > TEXT_LIMIT {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 > TEXT_LIMIT
+                || bytes.contains(&0)
+            {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            let stamp = meta
+                .modified()
+                .ok()
+                .and_then(|m| match m.duration_since(UNIX_EPOCH) {
+                    Ok(since) => i64::try_from(since.as_nanos()).ok(),
+                    Err(before) => i128::try_from(before.duration().as_nanos())
+                        .ok()
+                        .and_then(|n| i64::try_from(-n).ok()),
+                })
+                .unwrap_or(0);
+            upsert_text(&tx, rel_key, size, stamp, text)?;
+        }
+        tx.commit()?;
+        self.populated.insert(key);
+        Ok(())
+    }
+
+    pub(crate) fn query(
+        &self,
+        root: &Path,
+        scope: &Path,
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<FtsHit>> {
+        let Some(db) = self.dbs.get(root) else {
+            return Ok(Vec::new());
+        };
+        query_connection(db, root, scope, raw_query, limit)
+    }
+}
+
 /// Queries a single root's SQLite FTS5 index within `scope` (which must equal
 /// `root` or be a descendant of `root`). Returns BM25-ranked hits with snippets
 /// and 1-based line / byte-offset locations.
@@ -160,9 +302,6 @@ pub(crate) fn query_root(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let Some((primary, fallback)) = build_query(raw_query) else {
-        return Ok(Vec::new());
-    };
     let db_path = index_path(store, root);
     if !db_path.try_exists()? {
         return Ok(Vec::new());
@@ -171,16 +310,32 @@ pub(crate) fn query_root(
     if !db.table_exists(None, "text_fts")? || !db.table_exists(None, "text_docs")? {
         return Ok(Vec::new());
     }
+    query_connection(&db, root, scope, raw_query, limit)
+}
+
+fn query_connection(
+    db: &Connection,
+    root: &Path,
+    scope: &Path,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<FtsHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some((primary, fallback)) = build_query(raw_query) else {
+        return Ok(Vec::new());
+    };
     let relative = scope
         .strip_prefix(root)
         .context("Search scope outside index root")?
         .to_str()
         .context("Invalid search scope")?;
-    let mut hits = run_match(&db, root, relative, &primary, raw_query, limit)?;
+    let mut hits = run_match(db, root, relative, &primary, raw_query, limit)?;
     if hits.is_empty()
         && let Some(or_query) = fallback
     {
-        hits = run_match(&db, root, relative, &or_query, raw_query, limit)?;
+        hits = run_match(db, root, relative, &or_query, raw_query, limit)?;
     }
     Ok(hits)
 }

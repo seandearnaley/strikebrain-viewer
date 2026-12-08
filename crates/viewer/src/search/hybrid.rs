@@ -474,22 +474,36 @@ pub(crate) fn fuse_rrf(
 }
 
 /// Runs FTS5 across every `(root, sub_scope)` pair in scope and merges hits by
-/// BM25 score across roots.
-pub(crate) fn query_fts_scopes(
+/// BM25 score across roots. Uses the on-disk SQLite FTS5 index where populated
+/// and falls back to `memory_fts` (populated lazily in RAM with zero disk writes)
+/// so full-text content search works immediately even without the semantic model.
+pub(crate) fn query_fts_with_memory(
     store: Option<&Path>,
     scopes: &[(PathBuf, PathBuf)],
+    tree: Option<&Tree>,
     query: &Query,
     limit: usize,
+    mut memory_fts: Option<&mut fts::MemoryFts>,
+    cancel: &AtomicBool,
 ) -> Result<Vec<FtsHit>> {
-    let Some(store) = store else {
-        return Ok(Vec::new());
-    };
     if query.kind == KindFilter::Images || query.text.trim().is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     let mut combined = Vec::new();
     for (root, sub_scope) in scopes {
-        let mut hits = fts::query_root(store, root, sub_scope, &query.text, limit)?;
+        if cancel.load(AtomicOrdering::Relaxed) {
+            break;
+        }
+        let mut hits = if let Some(store) = store
+            && fts::has_disk_fts(store, root)
+        {
+            fts::query_root(store, root, sub_scope, &query.text, limit)?
+        } else if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
+            mem.populate_scope(tree, root, sub_scope, store, cancel)?;
+            mem.query(root, sub_scope, &query.text, limit)?
+        } else {
+            Vec::new()
+        };
         combined.append(&mut hits);
     }
     combined.sort_by(|a, b| {
@@ -505,6 +519,7 @@ pub(crate) fn query_fts_scopes(
 
 /// Executes Phase 1 lexical search (in-memory filename/path + multi-root FTS5)
 /// fused via RRF. Works immediately even when no semantic model is downloaded.
+#[cfg(test)]
 pub(crate) fn phase1_lexical(
     store: Option<&Path>,
     roots: &[PathBuf],
@@ -512,9 +527,33 @@ pub(crate) fn phase1_lexical(
     tree: Option<&Tree>,
     query: &Query,
 ) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
+    let mut memory = fts::MemoryFts::new();
+    let cancel = AtomicBool::new(false);
+    phase1_lexical_live(store, roots, scope, tree, query, &mut memory, &cancel)
+}
+
+/// Executes Phase 1 lexical search using a reusable in-memory FTS5 cache for
+/// roots without an on-disk SQLite FTS5 table yet.
+pub(crate) fn phase1_lexical_live(
+    store: Option<&Path>,
+    roots: &[PathBuf],
+    scope: &SearchScope,
+    tree: Option<&Tree>,
+    query: &Query,
+    memory_fts: &mut fts::MemoryFts,
+    cancel: &AtomicBool,
+) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
     let scopes = resolve_scopes(roots, scope);
     let filenames = tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT));
-    let fts_hits = query_fts_scopes(store, &scopes, query, SIGNAL_LIMIT)?;
+    let fts_hits = query_fts_with_memory(
+        store,
+        &scopes,
+        tree,
+        query,
+        SIGNAL_LIMIT,
+        Some(memory_fts),
+        cancel,
+    )?;
     let fused = fuse_rrf(&filenames, &fts_hits, &[], LIMIT);
     Ok((filenames, fts_hits, fused))
 }
@@ -602,6 +641,7 @@ struct HybridSession {
     model_ready: bool,
     encoder: Option<Encoder>,
     vectors: Option<MultiRootVectors>,
+    memory_fts: fts::MemoryFts,
     last_query_text: Option<String>,
     last_query_vec: Vec<f32>,
     lease: Option<std::fs::File>,
@@ -620,6 +660,7 @@ impl HybridSession {
             model_ready,
             encoder: None,
             vectors: None,
+            memory_fts: fts::MemoryFts::new(),
             last_query_text: None,
             last_query_vec: Vec::new(),
             lease: None,
@@ -635,12 +676,14 @@ impl HybridSession {
     ) -> Result<()> {
         ensure!(!cancel.load(AtomicOrdering::Relaxed), "Paused");
         let phase1_start = Instant::now();
-        let (filenames, fts_hits, lexical_fused) = phase1_lexical(
+        let (filenames, fts_hits, lexical_fused) = phase1_lexical_live(
             self.store.as_deref(),
             &self.roots,
             &self.scope,
             self.tree.as_deref(),
             query,
+            &mut self.memory_fts,
+            cancel,
         )?;
         let indexed_now = self
             .vectors

@@ -139,8 +139,12 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
+        let barrier = super::WorkerBarrier::default();
         if let Some(action) = &remove {
             self.content.stop_download();
+            if matches!(action, Remove::Model | Remove::Index(_)) {
+                cx.emit(super::IndexEvent::StopSearch(barrier.clone()));
+            }
             if self.suspend_for_removal(action) {
                 self.content.settings = Some(Settings::Reading);
                 cx.notify();
@@ -153,6 +157,7 @@ impl ExplorerPanel {
         self.content.settings = Some(Settings::Reading);
         cx.notify();
         let task = cx.background_spawn(async move {
+            barrier.wait_all();
             match remove {
                 Some(Remove::Model) => search::remove_model(&dir)?,
                 Some(Remove::Index(path)) => search::delete_index(&path)?,
@@ -167,6 +172,9 @@ impl ExplorerPanel {
                 if let Some(action) = &action {
                     this.removal_finished(action, storage.is_ok());
                     this.emit_model_state(cx);
+                    if matches!(action, Remove::Index(_)) && storage.is_ok() {
+                        cx.emit(super::IndexEvent::Reconciled);
+                    }
                     this.schedule_library(cx);
                 }
                 if this.content.settings.is_none() || this.content.settings_generation != generation

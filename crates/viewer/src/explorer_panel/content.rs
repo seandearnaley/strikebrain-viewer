@@ -5,8 +5,8 @@ mod library;
 mod storage;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use futures::StreamExt as _;
 use gpui_kit::{App, Context};
@@ -22,11 +22,63 @@ pub(crate) enum ModelDownloadState {
     Error(String),
 }
 
+/// Completion signal for a background search worker thread holding a shared
+/// model/index lease, waited on off the UI thread before destructive removal.
+#[derive(Default)]
+pub(crate) struct WorkerDone {
+    finished: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WorkerDone {
+    pub(crate) fn mark_done(&self) {
+        let mut done = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        *self.finished.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn wait(&self) {
+        let mut done = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = self.cv.wait(done).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Collector passed through [`IndexEvent::StopSearch`] so Stage Search can
+/// synchronously stop any active worker and hand back its completion handle.
+#[derive(Clone, Default)]
+pub(crate) struct WorkerBarrier {
+    pending: Arc<Mutex<Vec<Arc<WorkerDone>>>>,
+}
+
+impl WorkerBarrier {
+    pub(crate) fn register(&self, done: Arc<WorkerDone>) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(done);
+    }
+
+    pub(crate) fn wait_all(&self) {
+        let handles =
+            std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
+        for done in handles {
+            done.wait();
+        }
+    }
+}
+
 /// Indexing and model lifecycle events emitted by [`ExplorerPanel`] for
 /// [`crate::stage::Stage`] to forward into Stage Search.
 pub(crate) enum IndexEvent {
     Committed(Vec<search::Entry>),
     Reconciled,
+    StopSearch(WorkerBarrier),
     ModelState {
         installed: bool,
         downloading: Option<ModelDownloadState>,
@@ -118,6 +170,8 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
+        let barrier = WorkerBarrier::default();
+        cx.emit(IndexEvent::StopSearch(barrier.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -125,6 +179,7 @@ impl ExplorerPanel {
         let spawn_result = std::thread::Builder::new()
             .name("model-download".into())
             .spawn(move || {
+                barrier.wait_all();
                 let outcome = search::install_model(&store, &cancel, |event| {
                     let _alive = updates.unbounded_send(Ok(Some(event)));
                 });

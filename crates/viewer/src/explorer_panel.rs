@@ -37,7 +37,7 @@ use crate::keys::{
 use crate::row::TreeRow;
 use crate::state::{AppState, DrawnRow, Motion, RowAction, StateEvent};
 
-pub(crate) use content::{IndexEvent, ModelDownloadState};
+pub(crate) use content::{IndexEvent, ModelDownloadState, WorkerDone};
 use selection_bar::SelectionBar;
 pub(crate) use selection_bar::grouped;
 
