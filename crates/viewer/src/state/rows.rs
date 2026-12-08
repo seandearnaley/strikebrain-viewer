@@ -173,6 +173,42 @@ impl AppState {
         }
     }
 
+    /// Opens `id` and every readable folder under it, guarded by tree generation.
+    pub(crate) fn expand_subtree(&mut self, generation: u64, id: NodeId, cx: &mut Context<Self>) {
+        if generation != self.tree_generation {
+            return;
+        }
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.expand_subtree(id);
+            self.read_open_directory(id);
+            self.rows_replaced(cx);
+        }
+    }
+
+    /// Closes `id` and every folder under it, guarded by tree generation.
+    pub(crate) fn collapse_subtree(&mut self, generation: u64, id: NodeId, cx: &mut Context<Self>) {
+        if generation != self.tree_generation {
+            return;
+        }
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.collapse_subtree(id);
+            self.rows_replaced(cx);
+        }
+    }
+
+    /// Removes a top-level folder or standalone file, guarded by tree generation.
+    pub(crate) fn remove_folder_checked(
+        &mut self,
+        generation: u64,
+        id: NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.tree_generation {
+            return;
+        }
+        self.remove_folder(id, cx);
+    }
+
     /// A click on a column header: sorts by `key`, or flips the direction
     /// when the tree is already sorted by it.
     pub fn sort_by(&mut self, key: SortKey, cx: &mut Context<Self>) {

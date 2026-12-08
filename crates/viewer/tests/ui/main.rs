@@ -7,6 +7,7 @@
 mod bar;
 mod checks;
 mod commands;
+mod context_menu;
 mod files;
 mod filter;
 mod flick;

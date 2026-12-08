@@ -231,6 +231,51 @@ impl Explorer {
         self.rebuild_rows();
     }
 
+    /// Opens `id` and every readable folder inside its subtree. Under an
+    /// active filter, reopens matching folders in the subtree closed by hand
+    /// and leaves the stored open folders as they are.
+    pub fn expand_subtree(&mut self, id: NodeId) {
+        self.set_subtree_open(id, true);
+    }
+
+    /// Closes `id` and every folder inside its subtree. Under an active
+    /// filter, closes them only until the query or kind changes, and leaves
+    /// the stored open folders as they are.
+    pub fn collapse_subtree(&mut self, id: NodeId) {
+        self.set_subtree_open(id, false);
+    }
+
+    fn set_subtree_open(&mut self, id: NodeId, open: bool) {
+        self.catch_up();
+        if id == NodeId::ROOT || self.tree.kind(id) != Kind::Dir {
+            return;
+        }
+        let active = self.visibility.is_active();
+        let mut changed = false;
+        for index in self.tree.subtree(id) {
+            let node = NodeId::from_index(index);
+            if !self.can_open(node) {
+                continue;
+            }
+            if active {
+                let was = self.collapsed.contains(index);
+                if was == open {
+                    self.collapsed.set(index, !open);
+                    changed = true;
+                }
+            } else {
+                let was = self.expanded.contains(index);
+                if was != open {
+                    self.expanded.set(index, open);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rebuild_rows();
+        }
+    }
+
     /// Opens every folder above `id` so it is on screen, and returns its
     /// row. `None` for the root, or for a node the active filter hides.
     pub fn reveal(&mut self, id: NodeId) -> Option<usize> {

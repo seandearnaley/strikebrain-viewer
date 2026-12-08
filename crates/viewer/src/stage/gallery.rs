@@ -525,14 +525,76 @@ impl Gallery {
         if self.folder.is_none() || self.state.read(cx).folder_layout() == FolderLayout::Gallery {
             self.queue_pump(window, cx);
         }
+        if self.folder.is_some() && self.state.read(cx).folder_layout() == FolderLayout::List {
+            return self.render_list_rows(range, grid, window, cx);
+        }
+        self.render_tile_rows(range, grid, window, cx)
+    }
+
+    fn render_list_rows(
+        &self,
+        range: Range<usize>,
+        grid: Grid,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let state_entity = self.state.clone();
+        let state = self.state.read(cx);
+        let (Some(explorer), Some(folder)) = (state.explorer(), self.folder.as_ref()) else {
+            return Vec::new();
+        };
+        let generation = state.staged().0;
+        let focus = folder
+            .focused()
+            .and_then(|ix| folder.entries(explorer).get(ix))
+            .copied();
+        let columns = Columns::for_width(grid.tile.width, window.rem_size());
+        Items::new(explorer, Some(folder))
+            .from(range.start * grid.columns)
+            .take(range.len())
+            .enumerate()
+            .map(|(offset, id)| {
+                let entry = Entry::Child {
+                    index: range.start + offset,
+                    parent: folder.id,
+                    id,
+                    generation,
+                };
+                folder::details_row(
+                    explorer,
+                    &state_entity,
+                    folder::DetailsRow {
+                        id,
+                        generation,
+                        columns,
+                        focused: Some(id) == focus,
+                    },
+                    cx.listener(move |this, event, window, cx| {
+                        this.open(entry, event, window, cx);
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_tile_rows(
+        &mut self,
+        range: Range<usize>,
+        grid: Grid,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let state_entity = self.state.clone();
         let state = self.state.read(cx);
         let Some(explorer) = state.explorer() else {
             return Vec::new();
         };
+        let generation = state.staged().0;
         let tree = explorer.tree();
         let current = state.current();
         let folder = self.folder.as_ref();
-        let items = Items::new(explorer, folder);
         let focus = match folder {
             Some(f) => f
                 .focused()
@@ -541,37 +603,17 @@ impl Gallery {
             None => state.tile(),
         };
         let ring = self.ring && self.focus.is_focused(window);
+        let items = Items::new(explorer, folder);
         let mut files = items.from(range.start * grid.columns);
         let drawn = |id, index| match folder {
             Some(f) => Entry::Child {
                 index,
                 parent: f.id,
                 id,
-                generation: state.staged().0,
+                generation,
             },
             None => Entry::Checked(state.drawn_tile(id)),
         };
-        if folder.is_some() && state.folder_layout() == FolderLayout::List {
-            let columns = Columns::for_width(grid.tile.width, window.rem_size());
-            return files
-                .take(range.len())
-                .enumerate()
-                .map(|(offset, id)| {
-                    let entry = drawn(id, range.start + offset);
-                    folder::details_row(
-                        explorer,
-                        id,
-                        columns,
-                        Some(id) == focus,
-                        cx.listener(move |this, event, window, cx| {
-                            this.open(entry, event, window, cx);
-                        }),
-                        cx,
-                    )
-                    .into_any_element()
-                })
-                .collect();
-        }
         range
             .map(|row| {
                 let tiles: Vec<Tile> = (0..grid.columns)
@@ -585,14 +627,15 @@ impl Gallery {
                         } else {
                             Some(thumbs::Look::Icon)
                         };
-                        let drawn = drawn(id, row * grid.columns + column);
+                        let entry = drawn(id, row * grid.columns + column);
+                        let menu_state = state_entity.clone();
                         Tile::new(
                             id,
                             tree.name(id),
                             tree.extension(id),
                             grid.tile,
                             cx.listener(move |this, event, window, cx| {
-                                this.open(drawn, event, window, cx);
+                                this.open(entry, event, window, cx);
                             }),
                         )
                         .folder_entry(kind)
@@ -604,6 +647,16 @@ impl Gallery {
                             (true, true) => Focus::Ringed,
                         })
                         .at(row, column)
+                        .context_menu(move |menu, _, cx| {
+                            crate::context_menu::build_node_menu(
+                                menu,
+                                &menu_state,
+                                generation,
+                                id,
+                                None,
+                                cx,
+                            )
+                        })
                     })
                     .collect();
                 div()

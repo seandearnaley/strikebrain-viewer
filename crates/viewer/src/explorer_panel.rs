@@ -425,10 +425,13 @@ impl ExplorerPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<TreeRow> {
+        let state_entity = self.state.clone();
+        let panel = cx.weak_entity();
         let state = self.state.read(cx);
         let Some(explorer) = state.explorer() else {
             return Vec::new();
         };
+        let generation = state.staged().0;
         let ring = self.ring && self.focus_handle.is_focused(window);
         let (current, focus, hovered, any_selected) = (
             state.current(),
@@ -445,6 +448,19 @@ impl ExplorerPanel {
                 let is_hovered = hovered == Some(id);
                 // Focused as the ring shows it: after a key press.
                 let shown = is_hovered || (ring && focus == Some(id));
+                let reindex: Option<crate::context_menu::ReindexHandler> = row
+                    .kind
+                    .is_folder()
+                    .then(|| explorer.tree().abs_path(id))
+                    .filter(|path| self.can_reindex(path, cx))
+                    .map(|path| {
+                        let panel = panel.clone();
+                        Rc::new(move |cx: &mut App| {
+                            let _alive =
+                                panel.update(cx, |this, cx| this.reindex_folder(&path, cx));
+                        }) as crate::context_menu::ReindexHandler
+                    });
+                let menu_state = state_entity.clone();
                 TreeRow::new(
                     &row,
                     cx.listener(move |this, action: &RowAction, window, cx| {
@@ -457,6 +473,16 @@ impl ExplorerPanel {
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     this.hover(id, *hovered, cx);
                 }))
+                .context_menu(move |menu, _, cx| {
+                    crate::context_menu::build_node_menu(
+                        menu,
+                        &menu_state,
+                        generation,
+                        id,
+                        reindex.clone(),
+                        cx,
+                    )
+                })
                 .when(folder, |row| {
                     row.tooltip(state.folder_tooltip(id)).removable(shown)
                 })

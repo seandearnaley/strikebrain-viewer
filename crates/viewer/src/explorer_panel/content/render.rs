@@ -3,6 +3,7 @@ use super::{ExplorerPanel, Notice, Phase, storage};
 use crate::search;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -311,7 +312,7 @@ impl ExplorerPanel {
         i: usize,
         disabled: bool,
         cx: &Context<Self>,
-    ) -> ListItem {
+    ) -> impl IntoElement + use<> {
         let path = hit.path.as_path();
         let relative = self
             .content
@@ -381,9 +382,14 @@ impl ExplorerPanel {
                             .child(explorer::format_size(hit.size)),
                     ),
             );
-        button.on_click(cx.listener(move |this, _, window, cx| {
-            window.focus(&this.focus_handle, cx);
-            this.open_hit(&file, cx);
-        }))
+        let menu_path = file.clone();
+        button
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.open_hit(&file, cx);
+            }))
+            .context_menu(move |menu, _, _| {
+                crate::context_menu::build_path_menu(menu, menu_path.clone())
+            })
     }
 }

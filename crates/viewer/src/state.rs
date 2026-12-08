@@ -437,6 +437,16 @@ impl AppState {
         self.selected
     }
 
+    /// Canonical paths of all checked files, in gallery display order.
+    #[must_use]
+    pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
+        let Some(explorer) = self.explorer.as_ref() else {
+            return Vec::new();
+        };
+        let tree = explorer.tree();
+        explorer.gallery().map(|id| tree.abs_path(id)).collect()
+    }
+
     /// How many scans have started, across folders, the first included: a
     /// probe for tests of live refresh.
     #[must_use]

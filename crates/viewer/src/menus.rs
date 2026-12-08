@@ -28,7 +28,7 @@ use crate::update::UpdateEvent;
 pub(crate) const APP_NAME: &str = "Strikebrain Viewer";
 
 /// What showing a file in the system's file manager is called.
-const REVEAL: &str = if cfg!(target_os = "macos") {
+pub(crate) const REVEAL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
 } else {
     "Show in File Manager"

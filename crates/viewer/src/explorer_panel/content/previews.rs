@@ -6,6 +6,7 @@ use crate::stage::gallery::{
     thumbs::{Look, Thumbs},
 };
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, IntoElement, ObjectFit, ParentElement as _, Styled as _, StyledImage as _,
@@ -118,6 +119,7 @@ impl ExplorerPanel {
                         ),
                         None => frame,
                     };
+                    let menu_path = path.to_path_buf();
                     ListItem::new(("search-hit", i))
                         .w(grid.tile.width)
                         .selected(self.content.selected.as_deref() == Some(&path))
@@ -141,6 +143,9 @@ impl ExplorerPanel {
                             w.focus(&this.focus_handle, cx);
                             this.open_hit(&path, cx);
                         }))
+                        .context_menu(move |menu, _, _| {
+                            crate::context_menu::build_path_menu(menu, menu_path.clone())
+                        })
                 })
                 .collect::<Vec<_>>();
             h_flex()

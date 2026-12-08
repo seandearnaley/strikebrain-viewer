@@ -78,6 +78,20 @@ impl AppState {
         self.checks_changed(before, cx);
     }
 
+    /// Toggles `id`'s check state from a context menu, guarded by tree generation.
+    pub(crate) fn toggle_check_node(
+        &mut self,
+        generation: u64,
+        id: NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.tree_generation {
+            return;
+        }
+        self.selection_anchor = Some(id);
+        self.toggle_check(id, cx);
+    }
+
     /// Checks the file `id`, if it is not checked, and puts it on the
     /// stage as a check by hand does: a file opened with others. Records no
     /// step: the files opened together are one (see `settle_asked_files`).

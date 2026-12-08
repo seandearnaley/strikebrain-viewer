@@ -27,12 +27,14 @@ use explorer::{
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState, RoleOverride};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    AccessibleAction, App, Font, FontWeight, IntoElement, MouseButton, ParentElement as _, Pixels,
-    Rems, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled as _,
-    TestSupportExt as _, Toggled, Window, container_query, div, font, prelude::*, px, rems,
+    AccessibleAction, AnyView, App, AppContext as _, Context, Empty, Font, FontWeight, IntoElement,
+    MouseButton, ParentElement as _, Pixels, Rems, Render, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement, Styled as _, TestSupportExt as _, Toggled, Window, container_query,
+    div, font, prelude::*, px, rems,
 };
 
 use crate::columns::{self, Columns};
@@ -80,6 +82,7 @@ enum Focus {
 
 type RowHandler = Rc<dyn Fn(&RowAction, &mut Window, &mut App)>;
 type HoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// One row, built fresh each frame from the engine's row view.
 #[derive(IntoElement)]
@@ -106,6 +109,7 @@ pub(crate) struct TreeRow {
     removable: bool,
     on_event: RowHandler,
     on_hover: Option<HoverHandler>,
+    context_menu: Option<MenuBuilder>,
 }
 
 impl TreeRow {
@@ -136,7 +140,17 @@ impl TreeRow {
             removable: false,
             on_event: Rc::new(on_event),
             on_hover: None,
+            context_menu: None,
         }
+    }
+
+    /// Attaches a right-click context menu builder to the row.
+    pub(crate) fn context_menu(
+        mut self,
+        build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        self.context_menu = Some(Rc::new(build));
+        self
     }
 
     /// Reveals the quiet checkbox indicator (for hover or active selection).
@@ -217,8 +231,9 @@ impl RenderOnce for TreeRow {
         let (current, focus, disclosure) = (self.current, self.focus, self.disclosure);
         let tooltip = self.tooltip.clone();
         let on_hover = self.on_hover.clone();
+        let context_menu = self.context_menu.clone();
 
-        div()
+        let row = div()
             .id(("row", self.id.index()))
             .test_support()
             .role(Role::TreeItem)
@@ -255,7 +270,7 @@ impl RenderOnce for TreeRow {
             })
             .when_some(tooltip, |row, tooltip| {
                 row.aria_description(tooltip.clone())
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| build_tooltip(tooltip.clone(), window, cx))
             })
             .child(
                 div()
@@ -281,7 +296,14 @@ impl RenderOnce for TreeRow {
             )
             .when(focus == Focus::Ringed, |row| {
                 row.child(focus_ring(ring, radius))
-            })
+            });
+
+        if let Some(build) = context_menu {
+            row.context_menu(move |menu, window, cx| build(menu, window, cx))
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 }
 
@@ -517,7 +539,7 @@ impl TreeRow {
             .disabled(!self.checkable)
             .when(show && !self.checkable, |check| {
                 check.opacity(0.45).tooltip(|window, cx| {
-                    Tooltip::new("Folder selection is available after indexing").build(window, cx)
+                    build_tooltip("Folder selection is available after indexing", window, cx)
                 })
             })
             .on_change(move |_, _, window, cx| {
@@ -599,6 +621,27 @@ pub(crate) fn file_icon(extension: &str) -> AssetIcon {
     } else {
         AssetIcon::FileCode
     }
+}
+
+struct HiddenTooltip;
+
+impl Render for HiddenTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// Builds a row tooltip unless a popup menu currently holds focus, preventing
+/// a delayed hover tooltip from painting over an open context menu.
+fn build_tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
+    if window
+        .context_stack()
+        .iter()
+        .any(|ctx| ctx.contains("PopupMenu"))
+    {
+        return cx.new(|_| HiddenTooltip).into();
+    }
+    Tooltip::new(text.into()).build(window, cx)
 }
 
 #[cfg(test)]

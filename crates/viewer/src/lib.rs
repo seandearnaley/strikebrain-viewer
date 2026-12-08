@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod columns;
+mod context_menu;
 mod explorer_panel;
 pub mod keys;
 mod launch;

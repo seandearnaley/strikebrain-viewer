@@ -874,3 +874,80 @@ fn folder_navigation_follows_sorted_visible_siblings_and_skips_directories() {
     assert_eq!(e.sibling_file(c, false), None);
     assert_eq!(e.sibling_file(a, true), None);
 }
+
+#[test]
+fn expand_and_collapse_subtree_affect_only_that_branch_and_respect_filters() {
+    let mut e = explorer(&[
+        "docs/a.md",
+        "src/app/ui/view.rs",
+        "src/main.rs",
+        "README.md",
+    ]);
+    let docs = id(&e, "docs");
+    let src = id(&e, "src");
+    let readme = id(&e, "README.md");
+
+    // Non-directories and root are ignored safely.
+    e.expand_subtree(NodeId::ROOT);
+    e.expand_subtree(readme);
+    assert_eq!(rows(&e), ["docs", "src", "README.md"]);
+
+    // Expanding `src` opens every nested folder under it while leaving `docs` closed.
+    e.expand_subtree(src);
+    assert_eq!(
+        rows(&e),
+        [
+            "docs",
+            "src",
+            "src/app",
+            "src/app/ui",
+            "src/app/ui/view.rs",
+            "src/main.rs",
+            "README.md"
+        ]
+    );
+
+    // Open `docs`, then collapse `src`: `docs` stays open and `src`'s nested folders close.
+    e.toggle_folder(docs);
+    e.collapse_subtree(src);
+    assert_eq!(rows(&e), ["docs", "docs/a.md", "src", "README.md"]);
+    e.toggle_folder(src);
+    assert_eq!(
+        rows(&e),
+        [
+            "docs",
+            "docs/a.md",
+            "src",
+            "src/app",
+            "src/main.rs",
+            "README.md"
+        ]
+    );
+
+    // Under an active filter, subtree collapse/expand stays temporary until the filter clears.
+    e.set_filter("view", KindFilter::All);
+    assert_eq!(
+        rows(&e),
+        ["src", "src/app", "src/app/ui", "src/app/ui/view.rs"]
+    );
+    e.collapse_subtree(src);
+    assert_eq!(rows(&e), ["src"]);
+    e.expand_subtree(src);
+    assert_eq!(
+        rows(&e),
+        ["src", "src/app", "src/app/ui", "src/app/ui/view.rs"]
+    );
+
+    e.set_filter("", KindFilter::All);
+    assert_eq!(
+        rows(&e),
+        [
+            "docs",
+            "docs/a.md",
+            "src",
+            "src/app",
+            "src/main.rs",
+            "README.md"
+        ]
+    );
+}
