@@ -322,10 +322,20 @@ fn no_rows_after_filtering_leaves_the_tree_blank(cx: &mut TestAppContext) {
     assert_eq!(rows_now(cx, handle), Vec::<String>::new());
     cx.update_window(handle, |_, window, _| {
         assert!(window.find("tree").visible());
+        assert!(window.find("filter-empty").visible());
+        assert!(window.find("clear-filter").visible());
         assert!(window.find_all_by_role(Role::TreeItem).is_empty());
         assert!(window.find_all_by_role(Role::Label).is_empty());
     })
     .unwrap();
+
+    // Clicking Clear filter restores all rows and clears the filter input.
+    crate::click(cx, handle, "clear-filter");
+    assert_eq!(filter_value(cx, handle), "");
+    assert_eq!(
+        rows_now(cx, handle),
+        ["docs", "src", "file2.txt", "file10.txt", "README.md"]
+    );
 }
 
 #[gpui_kit::test]

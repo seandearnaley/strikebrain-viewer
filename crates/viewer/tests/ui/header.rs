@@ -102,10 +102,10 @@ fn header_cells_line_up_with_the_row_cells(cx: &mut TestAppContext) {
             );
         }
         // The Name label starts where the rows' content does: at the
-        // chevron's target, 8 px in.
+        // left selection rail, 8 px in.
         let name = window.find("header-name").bounds();
-        let chevron = window.within(row(alpha)).find("chevron").bounds();
-        assert_eq!(name.left(), chevron.left());
+        let check = window.within(row(alpha)).find("check").bounds();
+        assert_eq!(name.left(), check.left());
         assert_eq!(name.left() - header.left(), px(8.));
         let ext = window.within(row(d)).find("type");
         assert!(ext.visible());

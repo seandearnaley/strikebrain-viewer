@@ -1,9 +1,10 @@
 //! The menu bar's commands, dispatched by name as macOS does when an item
 //! is chosen, and the window title as folders open and files show.
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Action, AnyWindowHandle, AppContext as _, OwnedMenuItem, TestAppContext};
-use viewer::{AppState, Launch};
+use viewer::{AppState, Appearance, Launch, SAVE_DELAY, StateStore, open_main_window};
 
 use crate::{
     click, fixture_folder, folder, node, node_at, press, read, row, rows_now, state, under, write,
@@ -203,4 +204,93 @@ fn toggle_full_screen_fills_the_screen_and_comes_back(cx: &mut TestAppContext) {
     assert!(fullscreen(cx));
     choose(cx, handle, "viewer::ToggleFullScreen");
     assert!(!fullscreen(cx));
+}
+
+fn appearance_checks(cx: &mut TestAppContext) -> Vec<(String, bool)> {
+    let menus = cx.update(|cx| cx.get_menus().unwrap_or_default());
+    menus
+        .iter()
+        .flat_map(|menu| &menu.items)
+        .find_map(|item| match item {
+            OwnedMenuItem::Submenu(sub) if sub.name == "Appearance" => Some(
+                sub.items
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        OwnedMenuItem::Action { name, checked, .. } => {
+                            Some((name.clone(), *checked))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("the View menu has an Appearance submenu")
+}
+
+#[gpui_kit::test]
+fn appearance_switches_between_system_light_and_dark_and_persists(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        viewer::init(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::at(dir.path().join("state.json"));
+    let (handle, view) = cx
+        .update(|cx| open_main_window(Vec::new(), Some(store.clone()), false, false, cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|cx| view.read(cx).appearance()),
+        Appearance::System
+    );
+    assert_eq!(
+        appearance_checks(cx),
+        vec![
+            ("System".into(), true),
+            ("Light".into(), false),
+            ("Dark".into(), false),
+        ]
+    );
+
+    choose(cx, handle, "viewer::AppearanceDark");
+    assert_eq!(cx.update(|cx| view.read(cx).appearance()), Appearance::Dark);
+    assert!(cx.update(|cx| cx.theme().is_dark()));
+    assert_eq!(
+        appearance_checks(cx),
+        vec![
+            ("System".into(), false),
+            ("Light".into(), false),
+            ("Dark".into(), true),
+        ]
+    );
+
+    cx.executor().advance_clock(SAVE_DELAY);
+    cx.run_until_parked();
+    assert_eq!(store.load().unwrap().appearance, Appearance::Dark);
+
+    // Reopening from the same store restores Dark appearance immediately.
+    let (reopened, view2) = cx
+        .update(|cx| open_main_window(Vec::new(), Some(store.clone()), false, false, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view2.read(cx).appearance()),
+        Appearance::Dark
+    );
+    assert!(cx.update(|cx| cx.theme().is_dark()));
+
+    choose(cx, reopened, "viewer::AppearanceLight");
+    assert_eq!(
+        cx.update(|cx| view2.read(cx).appearance()),
+        Appearance::Light
+    );
+    assert!(!cx.update(|cx| cx.theme().is_dark()));
+
+    choose(cx, reopened, "viewer::AppearanceSystem");
+    assert_eq!(
+        cx.update(|cx| view2.read(cx).appearance()),
+        Appearance::System
+    );
 }

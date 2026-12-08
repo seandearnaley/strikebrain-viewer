@@ -116,8 +116,10 @@ pub(crate) enum RowAction {
     Show,
     /// Double-click to open and expand a folder.
     Open,
-    /// A press on the checkbox.
+    /// A press on the checkbox, or ⌘/Ctrl-click on a row.
     ToggleCheck,
+    /// Shift-click on a row: checks the visible range from the anchor.
+    RangeCheck,
     /// A press on the chevron, or Expand or Collapse from assistive
     /// technology.
     ToggleOpen,
@@ -206,6 +208,8 @@ pub struct AppState {
     focus_row: usize,
     /// How many files are checked, kept so a frame need not count them.
     selected: usize,
+    /// The row from which Shift-click extends a range selection.
+    selection_anchor: Option<NodeId>,
     presenting: bool,
     /// The filter text asked for, as typed. The tree shows it once its
     /// background job lands.
@@ -304,6 +308,7 @@ impl AppState {
             focus: None,
             focus_row: 0,
             selected: 0,
+            selection_anchor: None,
             presenting: false,
             query: String::new(),
             kind: KindFilter::All,
@@ -508,6 +513,7 @@ impl AppState {
     /// Call whenever the tree on screen is replaced or removed.
     fn tree_replaced(&mut self) {
         self.tree_generation += 1;
+        self.selection_anchor = None;
     }
 
     fn set_focus(&mut self, id: NodeId, row: usize) {

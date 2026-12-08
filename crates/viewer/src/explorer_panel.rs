@@ -15,9 +15,12 @@ use std::rc::Rc;
 
 use explorer::{Explorer, NodeId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
     ParentElement as _, Render, Role, ScrollStrategy, SharedString,
@@ -426,15 +429,21 @@ impl ExplorerPanel {
             return Vec::new();
         };
         let ring = self.ring && self.focus_handle.is_focused(window);
-        let (current, focus, hovered) = (state.current(), state.focus(), self.hovered);
+        let (current, focus, hovered, any_selected) = (
+            state.current(),
+            state.focus(),
+            self.hovered,
+            state.selected_count() > 0,
+        );
         range
             .filter_map(|ix| Some((ix, explorer.row(ix)?)))
             .map(|(ix, row)| {
                 let id = row.id;
                 let drawn = state.drawn_row(ix, id);
                 let folder = state.is_folder_row(id);
+                let is_hovered = hovered == Some(id);
                 // Focused as the ring shows it: after a key press.
-                let shown = hovered == Some(id) || (ring && focus == Some(id));
+                let shown = is_hovered || (ring && focus == Some(id));
                 TreeRow::new(
                     &row,
                     cx.listener(move |this, action: &RowAction, window, cx| {
@@ -442,13 +451,13 @@ impl ExplorerPanel {
                     }),
                 )
                 .current(current == Some(id))
+                .reveal_check(is_hovered || any_selected)
                 .focused(focus == Some(id), ring)
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.hover(id, *hovered, cx);
+                }))
                 .when(folder, |row| {
-                    row.tooltip(state.folder_tooltip(id))
-                        .removable(shown)
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            this.hover(id, *hovered, cx);
-                        }))
+                    row.tooltip(state.folder_tooltip(id)).removable(shown)
                 })
             })
             .collect()
@@ -464,6 +473,7 @@ impl ExplorerPanel {
         selected: usize,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let empty_filter = explorer.rows().is_empty() && explorer.is_filter_active();
         let tree = div()
             .id("tree")
             .test_support()
@@ -485,17 +495,25 @@ impl ExplorerPanel {
             .on_action(cx.listener(Self::remove_folder))
             .relative()
             .size_full()
-            .child(
-                uniform_list(
-                    "rows",
-                    explorer.rows().len(),
-                    cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)),
-                )
-                .track_scroll(&self.scroll)
-                .size_full()
-                .when(selected > 0, |list| list.pb(SelectionBar::clearance())),
-            )
-            .vertical_scrollbar(&self.scroll);
+            .map(|tree| {
+                if empty_filter {
+                    tree.child(Self::render_filter_empty(cx))
+                } else {
+                    tree.child(
+                        uniform_list(
+                            "rows",
+                            explorer.rows().len(),
+                            cx.processor(|this, range, window, cx| {
+                                this.render_rows(range, window, cx)
+                            }),
+                        )
+                        .track_scroll(&self.scroll)
+                        .size_full()
+                        .when(selected > 0, |list| list.pb(SelectionBar::clearance())),
+                    )
+                    .vertical_scrollbar(&self.scroll)
+                }
+            });
 
         div()
             .relative()
@@ -528,18 +546,81 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
-    /// No folder: one "Add Folder" button, centred.
-    fn render_empty() -> AnyElement {
+    /// No folder: canonical empty state with a dashed dropzone frame and
+    /// primary Add Folder action.
+    fn render_empty(cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
         div()
+            .id("empty-folders")
+            .test_support()
+            .size_full()
+            .p_4()
+            .flex()
+            .child(
+                Empty::new()
+                    .border_1()
+                    .border_color(theme.sidebar_border)
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(
+                                        Icon::new(IconName::FolderOpen)
+                                            .size_4()
+                                            .text_color(theme.info),
+                                    ),
+                            )
+                            .title(EmptyTitle::new().child("No Folders")),
+                    )
+                    .content(
+                        EmptyContent::new().child(
+                            Button::new("add-folder")
+                                .primary()
+                                .label("Add Folder")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(AddFolder), cx);
+                                }),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Filter matches nothing: centered empty state with a Clear filter
+    /// action.
+    fn render_filter_empty(cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        div()
+            .id("filter-empty")
+            .test_support()
             .size_full()
             .flex()
-            .items_center()
-            .justify_center()
             .child(
-                Button::new("add-folder")
-                    .primary()
-                    .label("Add Folder")
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(AddFolder), cx)),
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .size_4()
+                                            .text_color(theme.muted_foreground),
+                                    ),
+                            )
+                            .title(EmptyTitle::new().child("No matches")),
+                    )
+                    .content(
+                        EmptyContent::new().child(
+                            Button::new("clear-filter")
+                                .small()
+                                .label("Clear filter")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_filter(&ClearFilter, window, cx);
+                                })),
+                        ),
+                    ),
             )
             .into_any_element()
     }
@@ -596,7 +677,7 @@ impl Render for ExplorerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = v_flex()
             .size_full()
-            .bg(cx.theme().background)
+            .bg(cx.theme().sidebar)
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.pointer_down(cx)));
 
         let state = self.state.read(cx);
@@ -604,7 +685,7 @@ impl Render for ExplorerPanel {
             return panel.child(self.search_controls(cx));
         }
         if state.is_empty() {
-            return panel.child(self.render_without_tree(Some(Self::render_empty())));
+            return panel.child(self.render_without_tree(Some(Self::render_empty(cx))));
         }
         if self.content.enabled {
             return panel

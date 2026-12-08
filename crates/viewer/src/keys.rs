@@ -172,6 +172,12 @@ actions!(
         ToggleCheckAutomatically,
         /// Installs the update the bar offers.
         InstallUpdate,
+        /// Follow the operating system's light or dark appearance.
+        AppearanceSystem,
+        /// Always use the light appearance.
+        AppearanceLight,
+        /// Always use the dark appearance.
+        AppearanceDark,
     ]
 );
 
@@ -567,7 +573,7 @@ mod tests {
 
     #[test]
     fn the_menu_only_actions_have_no_key() {
-        let actions: [&dyn Action; 11] = [
+        let actions: [&dyn Action; 14] = [
             &About,
             &StartPresenting,
             &Zoom,
@@ -579,6 +585,9 @@ mod tests {
             &CheckForUpdates,
             &ToggleCheckAutomatically,
             &InstallUpdate,
+            &AppearanceSystem,
+            &AppearanceLight,
+            &AppearanceDark,
         ];
         for action in actions {
             assert!(

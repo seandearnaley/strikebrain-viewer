@@ -33,12 +33,26 @@ impl AppState {
         if !still_drawn {
             return false;
         }
+        let previous_focus = self.focus;
         self.use_browsed_row(row.id);
         self.set_focus(row.id, row.ix);
         match action {
-            RowAction::Show => self.show(row.id, cx),
-            RowAction::Open => self.open_row(row.id, cx),
-            RowAction::ToggleCheck => self.toggle_check(row.id, cx),
+            RowAction::Show => {
+                self.selection_anchor = Some(row.id);
+                self.show(row.id, cx);
+            }
+            RowAction::Open => {
+                self.selection_anchor = Some(row.id);
+                self.open_row(row.id, cx);
+            }
+            RowAction::ToggleCheck => {
+                self.selection_anchor = Some(row.id);
+                self.toggle_check(row.id, cx);
+            }
+            RowAction::RangeCheck => {
+                let anchor = self.selection_anchor.or(previous_focus).unwrap_or(row.id);
+                self.range_check(anchor, row.id, cx);
+            }
             RowAction::ToggleOpen => self.toggle_folder(row.id, cx),
             RowAction::Remove => self.remove_folder(row.id, cx),
         }

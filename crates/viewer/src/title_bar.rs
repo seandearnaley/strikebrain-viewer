@@ -25,7 +25,7 @@
 
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex,
@@ -36,11 +36,12 @@ use gpui_kit::{
 };
 
 use crate::keys::{
-    AddFolder, CheckForUpdates, CollapseAll, DeselectAll, ExpandAll, GoBack, GoForward,
-    InstallUpdate, Refresh, SelectAllFiles, StartPresenting, ToggleCheckAutomatically,
-    ToggleShowIgnored, ToggleSidebar,
+    AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
+    DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, Refresh, SelectAllFiles,
+    StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
+use crate::theme::Appearance;
 use crate::update::{How, Offer, Updater};
 
 /// The traffic lights' room at the bar's left, as the Kit's bar leaves it:
@@ -79,6 +80,7 @@ fn command(
 pub(crate) fn window_bar(
     app_state: &gpui_kit::Entity<AppState>,
     explorer: Option<Pixels>,
+    appearance: Appearance,
     updater: Option<&Updater>,
     window: &Window,
     cx: &App,
@@ -96,13 +98,18 @@ pub(crate) fn window_bar(
         .filter(|_| !cfg!(target_os = "macos"))
         .map(Updater::automatic);
     TitleBar::new()
-        .bg(cx.theme().background)
+        .bg(if fullscreen && explorer.is_some() {
+            cx.theme().sidebar
+        } else {
+            cx.theme().background
+        })
         .border_color(cx.theme().border)
         .pl_0()
         .child(explorer_part(
             state,
             explorer.map(|width| width - inset),
             lead(fullscreen),
+            appearance,
             automatic,
             cx,
         ))
@@ -117,6 +124,7 @@ fn explorer_part(
     state: &AppState,
     width: Option<Pixels>,
     lead: Pixels,
+    appearance: Appearance,
     automatic: Option<bool>,
     cx: &App,
 ) -> impl IntoElement {
@@ -138,6 +146,7 @@ fn explorer_part(
         state.explorer().is_none() && matches!(state.status(), ScanStatus::Scanning { slow: true });
     let warning = state.watch_error().cloned();
     part.w(width)
+        .bg(cx.theme().sidebar)
         .pr_2()
         .relative()
         // Empty, so the window moves from here.
@@ -155,7 +164,7 @@ fn explorer_part(
         })
         // Where More holds the update commands it shows with nothing open
         // too, holding only them: the explorer's would act on nothing.
-        .child(more(state, open, automatic))
+        .child(more(state, open, appearance, automatic))
         .when(slow, |part| {
             part.child(
                 div()
@@ -197,7 +206,12 @@ fn warning_refresh(message: &SharedString, cx: &App) -> Button {
 /// its key. With `automatic`, Check for Updates… and Check Automatically,
 /// checked as `automatic` says, after a separator when the explorer's
 /// commands come first.
-fn more(state: &AppState, open: bool, automatic: Option<bool>) -> impl IntoElement {
+fn more(
+    state: &AppState,
+    open: bool,
+    appearance: Appearance,
+    automatic: Option<bool>,
+) -> impl IntoElement {
     let has_tree = state.explorer().is_some();
     let partial = state
         .explorer()
@@ -220,7 +234,7 @@ fn more(state: &AppState, open: bool, automatic: Option<bool>) -> impl IntoEleme
         .icon(Icons::Ellipsis)
         .tooltip("More")
         .accessibility_label("More")
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
             menu.menu("Content Search…", Box::new(crate::keys::OpenContentSearch))
                 .menu(
                     "Manage Indexes…",
@@ -236,8 +250,26 @@ fn more(state: &AppState, open: bool, automatic: Option<bool>) -> impl IntoEleme
                         .menu_with_disabled(select, Box::new(SelectAllFiles), !has_tree)
                         .menu_with_disabled("Deselect All", Box::new(DeselectAll), !checked)
                 })
+                .separator()
+                .submenu("Appearance", window, cx, move |menu, _, _| {
+                    menu.menu_with_check(
+                        "System",
+                        appearance == Appearance::System,
+                        Box::new(AppearanceSystem),
+                    )
+                    .menu_with_check(
+                        "Light",
+                        appearance == Appearance::Light,
+                        Box::new(AppearanceLight),
+                    )
+                    .menu_with_check(
+                        "Dark",
+                        appearance == Appearance::Dark,
+                        Box::new(AppearanceDark),
+                    )
+                })
                 .when_some(automatic, |menu, on| {
-                    menu.when(open, PopupMenu::separator)
+                    menu.separator()
                         .menu("Check for Updates…", Box::new(CheckForUpdates))
                         .menu_with_check(
                             "Check Automatically",
@@ -261,6 +293,7 @@ fn stage_part(
     h_flex()
         .id("bar-stage")
         .test_support()
+        .bg(cx.theme().background)
         // The rest of the row, whatever the title's length. The Kit's row
         // holding both parts does not shrink and sets no minimum width, so
         // it is at least as wide as its content's narrowest layout, which

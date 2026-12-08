@@ -80,6 +80,7 @@ fn full(root: &Path) -> Saved {
         indexing_paused: true,
         check_updates: false,
         last_update_check: Some(1_764_158_400),
+        appearance: crate::Appearance::Dark,
     }
 }
 
@@ -492,6 +493,7 @@ fn a_snapshot_names_each_folder_in_order() {
         indexing_paused: false,
         check_updates: false,
         last_update_check: Some(7),
+        appearance: crate::Appearance::Light,
     }
     .saved();
     assert_eq!(
@@ -567,6 +569,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             indexing_paused: false,
             check_updates: true,
             last_update_check: None,
+            appearance: crate::Appearance::System,
         };
         let ui = started.elapsed();
         let saved = snapshot.saved();

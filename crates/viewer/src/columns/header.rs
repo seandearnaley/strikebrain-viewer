@@ -52,7 +52,7 @@ impl RenderOnce for ColumnHeader {
             .h_7()
             .w_full()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().sidebar_border)
             .child(container_query(move |size, window, cx| {
                 self.cells(Columns::for_width(size.width, window.rem_size()), cx)
             }))
