@@ -119,7 +119,7 @@ impl Drop for BarrierSeal {
 /// [`crate::stage::Stage`] to forward into Stage Search.
 pub(crate) enum IndexEvent {
     Committed(Vec<search::Entry>),
-    Reconciled,
+    Reconciled(search::library::ReconcileDelta),
     StopSearch(WorkerBarrier),
     ModelState {
         installed: bool,
@@ -142,6 +142,7 @@ pub(super) struct Content {
     settings: Option<storage::Settings>,
     settings_generation: u64,
     store: Option<PathBuf>,
+    thumbnail_cache_dir: Option<PathBuf>,
     installed: bool,
     download: Option<DownloadJob>,
     download_generation: u64,
@@ -163,6 +164,7 @@ impl Content {
             settings: None,
             settings_generation: 0,
             store,
+            thumbnail_cache_dir: session.thumbnail_cache_dir.clone(),
             installed,
             download: None,
             download_generation: 0,

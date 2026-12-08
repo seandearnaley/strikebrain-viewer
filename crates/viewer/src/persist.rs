@@ -155,23 +155,53 @@ pub struct Plan {
 /// Touches the disk: canonicalizing paths and asking what they are.
 #[must_use]
 pub fn plan_launch(paths: Vec<PathBuf>, saved: Option<Saved>) -> Plan {
+    plan_launch_resolved(paths, saved).0
+}
+
+/// Runs [`plan_launch`] while also returning the resolved `(path, is_file)`
+/// pairs so background launch planning avoids duplicate filesystem metadata calls.
+#[must_use]
+pub(crate) fn plan_launch_resolved(
+    paths: Vec<PathBuf>,
+    saved: Option<Saved>,
+) -> (Plan, Vec<(PathBuf, bool)>) {
     let saved = saved.unwrap_or_default();
     let mut view = saved.view;
-    let (files, folders): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.into_iter().partition(|path| resolve(path).is_file());
-    let mut open: Vec<PathBuf> = if folders.is_empty() {
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    let mut resolved_files = Vec::new();
+    let mut resolved_folders = Vec::new();
+    for path in paths {
+        let resolved = resolve(&path);
+        if resolved.is_file() {
+            resolved_files.push((resolved, true));
+            files.push(path);
+        } else {
+            resolved_folders.push((resolved, false));
+            folders.push(path);
+        }
+    }
+    let (mut open, mut resolved_open): (Vec<PathBuf>, Vec<(PathBuf, bool)>) = if folders.is_empty()
+    {
         view.folders.retain(|folder| folder.path.is_dir());
-        view.folders
+        let open: Vec<PathBuf> = view
+            .folders
             .iter()
             .map(|folder| folder.path.clone())
-            .collect()
+            .collect();
+        let resolved: Vec<(PathBuf, bool)> = open.iter().map(|p| (p.clone(), false)).collect();
+        (open, resolved)
     } else {
-        let asked: Vec<PathBuf> = folders.iter().map(|path| resolve(path)).collect();
-        view.folders.retain(|folder| asked.contains(&folder.path));
-        folders
+        view.folders.retain(|folder| {
+            resolved_folders
+                .iter()
+                .any(|(asked, _)| asked == &folder.path)
+        });
+        (folders, resolved_folders)
     };
     open.extend(files);
-    Plan {
+    resolved_open.extend(resolved_files);
+    let plan = Plan {
         launch: if open.is_empty() {
             Launch::Empty
         } else {
@@ -188,7 +218,8 @@ pub fn plan_launch(paths: Vec<PathBuf>, saved: Option<Saved>) -> Plan {
         indexing_paused: saved.indexing_paused,
         last_update_check: saved.last_update_check,
         appearance: saved.appearance,
-    }
+    };
+    (plan, resolved_open)
 }
 
 /// `path` made absolute and canonical as far as it exists: a folder that is
@@ -316,6 +347,7 @@ pub struct StateStore {
     written: Arc<Mutex<Written>>,
     pub(crate) scan_cache: PathBuf,
     pub(crate) search_dir: PathBuf,
+    pub(crate) thumbnail_cache: PathBuf,
 }
 
 /// What the store last wrote.
@@ -337,6 +369,7 @@ impl StateStore {
         Self {
             search_dir: path.with_added_extension("content-search"),
             scan_cache: path.with_added_extension("smb-listings-v1"),
+            thumbnail_cache: path.with_added_extension("thumbnails"),
             path,
             written: Arc::default(),
         }
@@ -352,6 +385,7 @@ impl StateStore {
         project_dirs().map(|dirs| Self {
             search_dir: dirs.data_local_dir().join("content-search"),
             scan_cache: dirs.cache_dir().join("smb-listings-v1"),
+            thumbnail_cache: dirs.cache_dir().join("thumbnails"),
             ..Self::at(dirs.config_dir().join("state.json"))
         })
     }

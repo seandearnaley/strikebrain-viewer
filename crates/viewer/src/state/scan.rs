@@ -81,6 +81,9 @@ impl AppState {
     /// folder. A folder not followed on disk because its watcher could not
     /// start is followed again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.has_pending_opens() {
+            self.pending_opens.cache_mode = Some(CacheMode::Rebuild);
+        }
         self.rescan_all(CacheMode::Rebuild, cx);
     }
 
@@ -109,10 +112,13 @@ impl AppState {
     /// Shows or hides the files the ignore rules leave out, by rescanning
     /// every folder. Does nothing for a tree with no folder.
     pub fn toggle_show_ignored(&mut self, cx: &mut Context<Self>) {
-        if self.folders.is_empty() {
+        if self.folders.is_empty() && !self.has_pending_opens() {
             return;
         }
         self.show_ignored = !self.show_ignored;
+        if self.has_pending_opens() {
+            self.pending_opens.show_ignored_touched = true;
+        }
         self.rescan_all(CacheMode::Validate, cx);
         cx.notify();
     }
@@ -160,43 +166,34 @@ impl AppState {
         });
         folder.browse = None;
         let root = folder.path.clone();
+        let needs_resolve = folder.pending_resolve.is_some();
 
         // Each task ends early with an error only when the state is gone.
-        let timer = cx.background_executor().timer(SLOW_SCAN);
-        folder.slow_task = Some(cx.spawn(async move |this, cx| {
-            timer.await;
-            this.update(cx, |this, cx| this.mark_slow(key, generation, cx))?;
-            // Sample the workers at the progress indicator's cadence. Walkers
-            // never wake the UI or contend with drawing on a per-entry basis.
-            loop {
-                let active = this.update(cx, |this, cx| {
-                    let Some(activity) = this
-                        .folder_mut(key)
-                        .filter(|f| f.generation == generation)
-                        .and_then(|f| f.activity.as_mut())
-                        .filter(|a| a.phase == ScanPhase::Listing)
-                    else {
-                        return false;
-                    };
-                    let found = reported.load(Ordering::Relaxed);
-                    if found != activity.found {
-                        activity.found = found;
-                        cx.notify();
-                    }
-                    true
-                })?;
-                if !active {
-                    return Ok(());
-                }
-                cx.background_executor().timer(SLOW_SCAN).await;
-            }
-        }));
+        folder.slow_task = Some(Self::spawn_slow_monitor(key, generation, reported, cx));
         folder.scan_task = Some(cx.spawn(async move |this, cx| {
+            let scan_root = if needs_resolve {
+                let (resolved, is_file) = cx
+                    .background_spawn(async move {
+                        let resolved = crate::persist::resolve(&root);
+                        let is_file = resolved.is_file();
+                        (resolved, is_file)
+                    })
+                    .await;
+                let proceed = this.update(cx, |this, cx| {
+                    this.reconcile_resolved_path(key, generation, resolved, is_file, cx)
+                })?;
+                let Some(resolved) = proceed else {
+                    return Ok(());
+                };
+                resolved
+            } else {
+                root
+            };
             let worker_cancel = Arc::clone(&cancel);
             let scanned = cx
                 .background_spawn(async move {
                     explorer::scan_with_cache(
-                        &root,
+                        &scan_root,
                         options,
                         &worker_cancel,
                         Some(&entries),
@@ -239,6 +236,43 @@ impl AppState {
             Ok(())
         }));
         cx.notify();
+    }
+
+    fn spawn_slow_monitor(
+        key: u64,
+        generation: u64,
+        reported: Arc<AtomicUsize>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<gpui_kit::Result<()>> {
+        let timer = cx.background_executor().timer(SLOW_SCAN);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |this, cx| this.mark_slow(key, generation, cx))?;
+            // Sample the workers at the progress indicator's cadence. Walkers
+            // never wake the UI or contend with drawing on a per-entry basis.
+            loop {
+                let active = this.update(cx, |this, cx| {
+                    let Some(activity) = this
+                        .folder_mut(key)
+                        .filter(|f| f.generation == generation)
+                        .and_then(|f| f.activity.as_mut())
+                        .filter(|a| a.phase == ScanPhase::Listing)
+                    else {
+                        return false;
+                    };
+                    let found = reported.load(Ordering::Relaxed);
+                    if found != activity.found {
+                        activity.found = found;
+                        cx.notify();
+                    }
+                    true
+                })?;
+                if !active {
+                    return Ok(());
+                }
+                cx.background_executor().timer(SLOW_SCAN).await;
+            }
+        })
     }
 
     fn measuring_before_display(&mut self, key: u64, generation: u64, cx: &mut Context<Self>) {
@@ -306,23 +340,7 @@ impl AppState {
             return None;
         }
         if error.is_none() {
-            // Entries this scan lists leave: folders, with what was asked
-            // inside them, and files opened on their own. The join takes in
-            // those on screen, with their checks and open folders.
-            let lists =
-                |other: &super::Folder| other.key != key && tree.find_abs(&other.path).is_some();
-            let taken: Vec<u64> = self
-                .folders
-                .iter()
-                .filter(|other| lists(other))
-                .map(|other| other.key)
-                .collect();
-            for each in taken {
-                let asked = self.take_folder(each, cx);
-                if let Some(folder) = self.folder_mut(key) {
-                    folder.asked_inside.extend(asked);
-                }
-            }
+            self.absorb_listed_folders(key, first, &tree, cx);
         }
         let before = self.before();
         let joined = self.install_folder(key, &old, &tree, error.is_some());
@@ -347,6 +365,7 @@ impl AppState {
             folder.slow_task = None;
         }
         folder.shown = true;
+        folder.pending_resolve = None;
         folder.path.clone_from(&path);
         let readable = error.is_none();
         folder.error = error.map(Into::into);
@@ -447,6 +466,42 @@ impl AppState {
 
     /// Takes the folder `key` out of the list, stopping its scan and its
     /// watcher, and gives back what was asked for inside it meanwhile.
+    /// Absorbs open folders and standalone files now listed by `tree`.
+    /// Placeholders whose background path resolution is still running are left
+    /// alone so their batch slot and reveal/file intent settle once resolution
+    /// finishes.
+    fn absorb_listed_folders(
+        &mut self,
+        key: u64,
+        first: bool,
+        tree: &Tree,
+        cx: &mut Context<Self>,
+    ) {
+        let taken: Vec<u64> = self
+            .folders
+            .iter()
+            .filter(|other| {
+                other.key != key
+                    && other.pending_resolve.is_none()
+                    && tree.find_abs(&other.path).is_some()
+            })
+            .map(|other| other.key)
+            .collect();
+        for each in taken {
+            let preserve = self
+                .folder(each)
+                .filter(|other| first && other.key > key && !other.file)
+                .map(|other| (other.path.clone(), other.waiting.clone()));
+            let asked = self.take_folder(each, cx);
+            if let Some(folder) = self.folder_mut(key) {
+                if let Some(entry) = preserve {
+                    folder.asked_inside.push(entry);
+                }
+                folder.asked_inside.extend(asked);
+            }
+        }
+    }
+
     fn take_folder(
         &mut self,
         key: u64,
@@ -456,6 +511,9 @@ impl AppState {
             return Vec::new();
         };
         let mut removed = self.folders.remove(at);
+        if let Some(pending) = removed.pending_resolve.take() {
+            self.record_batch_resolution(pending.batch, None, None, cx);
+        }
         if removed.shown && !removed.file {
             cx.emit(super::LibraryChange::Removed(removed.path.clone()));
         }

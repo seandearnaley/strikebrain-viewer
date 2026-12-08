@@ -102,6 +102,9 @@ impl AppState {
     /// Something changed on disk under every folder: rescan each, as its
     /// watcher would ask.
     pub fn disk_changed(&mut self, cx: &mut Context<Self>) {
+        if self.has_pending_opens() {
+            self.pending_opens.rescan = true;
+        }
         let keys: Vec<u64> = self.folders.iter().map(|folder| folder.key).collect();
         for key in keys {
             self.folder_changed(key, cx);

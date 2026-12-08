@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::app::{AppView, EXPLORER_MIN_WIDTH, STAGE_MIN_WIDTH, Session};
-use crate::persist::{APP_ID, SavedWindow, StateStore, fit, plan_launch};
+use crate::persist::{APP_ID, SavedWindow, StateStore, fit};
 use crate::update::{self, Owner, UpdateOptions, UpdateSettings};
 
 /// The shortest the window can be made, in pixels: the bar, the filter and
@@ -49,38 +49,42 @@ pub fn open_main_window(
     updates: bool,
     cx: &mut App,
 ) -> Result<(AnyWindowHandle, Entity<AppView>)> {
-    let plan = plan_launch(folders, store.as_ref().and_then(StateStore::load));
-    let (window_bounds, display_id) = match plan.window.as_ref() {
-        Some(saved) => {
-            let (bounds, display) = placement(saved, cx);
+    let saved_opt = store.as_ref().and_then(StateStore::load);
+    let saved = saved_opt.clone().unwrap_or_default();
+    let (window_bounds, display_id) = match saved.window.as_ref() {
+        Some(saved_window) => {
+            let (bounds, display) = placement(saved_window, cx);
             (Some(bounds), display)
         }
         None => (None, None),
     };
     let session = Session {
         search_dir: crate::search::store(store.as_ref()),
-        indexing_paused: plan.indexing_paused,
+        thumbnail_cache_dir: store
+            .as_ref()
+            .map(|store| store.thumbnail_cache.clone())
+            .or_else(crate::stage::gallery::disk_cache::default_dir),
+        indexing_paused: saved.indexing_paused,
         index_executor: None,
-        view: plan.view,
-        folder_layout: plan.folder_layout,
-        tile_size: plan.tile_size,
-        tile_crop: plan.tile_crop,
-        explorer_width: plan.explorer_width,
-        explorer_hidden: plan.explorer_hidden,
-        appearance: plan.appearance,
+        view: None,
+        folder_layout: saved.view.folder_layout,
+        tile_size: saved.view.tile_size,
+        tile_crop: saved.view.tile_crop,
+        explorer_width: saved.explorer_width,
+        explorer_hidden: saved.explorer_hidden,
+        appearance: saved.appearance,
         store,
         watch,
         opened_at: window_bounds.map(|bounds| bounds.get_bounds()),
         // Kept with or without an updater, so a window without one saves
         // them as they were.
         update_settings: UpdateSettings {
-            automatic: plan.check_updates,
-            last_check: plan.last_update_check,
+            automatic: saved.check_updates,
+            last_check: saved.last_update_check,
         },
         updates: updates.then(update_options),
     };
-    let launch = plan.launch;
-    let opened = gpui_kit::open_window(
+    gpui_kit::open_window(
         WindowOptions {
             window_bounds,
             display_id,
@@ -102,10 +106,11 @@ pub fn open_main_window(
                 cx.quit();
                 false
             });
-            cx.new(|cx| AppView::with_session(launch, session, window, cx))
+            // Resolve CLI and saved paths off the UI thread so slow mounts never block
+            // window creation, while initializing deferred state before sidebar visibility.
+            cx.new(|cx| AppView::with_deferred_launch(folders, saved_opt, session, window, cx))
         },
-    )?;
-    Ok(opened)
+    )
 }
 
 /// The updater's options for this installation: the feed, the running

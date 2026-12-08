@@ -21,6 +21,7 @@
 //! focus is the state's; the gallery keeps it on screen and draws its
 //! ring after a key press, until a pointer press.
 
+pub(crate) mod disk_cache;
 pub(crate) mod grid;
 pub(crate) mod read;
 pub(crate) mod thumbs;
@@ -211,6 +212,7 @@ pub(crate) struct Gallery {
     /// The rows of tiles the last frame built.
     drawn: Range<usize>,
     thumbs: Thumbs,
+    disk_cache: Option<Arc<disk_cache::DiskCache>>,
     /// The reads under way, by file.
     loading: HashMap<Arc<Path>, Load>,
     /// A look at what to read is waiting for the frame to end.
@@ -231,7 +233,12 @@ impl std::fmt::Debug for Gallery {
 }
 
 impl Gallery {
-    pub(crate) fn new(state: Entity<AppState>, focus: FocusHandle, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        state: Entity<AppState>,
+        focus: FocusHandle,
+        disk_cache: Option<Arc<disk_cache::DiskCache>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_tile_size = state.read(cx).tile_size();
         let density = cx.new(|_| {
             SliderState::new()
@@ -292,6 +299,7 @@ impl Gallery {
             density,
             drawn: 0..0,
             thumbs: Thumbs::with_budget(THUMBNAIL_BYTES),
+            disk_cache,
             loading: HashMap::new(),
             pump_queued: false,
             svg: cx.svg_renderer(),
@@ -835,6 +843,7 @@ impl Gallery {
     /// Reads one tile on the background executor.
     fn start(&mut self, want: Want, window: &mut Window, cx: &mut Context<Self>) {
         let svg = self.svg.clone();
+        let disk_cache = self.disk_cache.clone();
         let Want {
             path,
             name,
@@ -848,7 +857,15 @@ impl Gallery {
         let task = cx.spawn_in(window, async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
-                    read::read(&read_path, &name, held, fit, &svg, &read_stop)
+                    read::read(
+                        &read_path,
+                        &name,
+                        held,
+                        fit,
+                        &svg,
+                        disk_cache.as_deref(),
+                        &read_stop,
+                    )
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {

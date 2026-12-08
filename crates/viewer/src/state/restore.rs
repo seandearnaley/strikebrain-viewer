@@ -74,7 +74,7 @@ impl AppState {
     /// replaces the history's step: a launch's saved file or gallery is
     /// its first, unless files asked for show in its place next.
     pub(super) fn landed(&mut self, cx: &mut Context<Self>) {
-        if self.folders.iter().any(|folder| !folder.shown) {
+        if self.has_pending_opens() || self.folders.iter().any(|folder| !folder.shown) {
             return self.rows_replaced(cx);
         }
         if let Some(pending) = self.restore.take() {
@@ -177,7 +177,7 @@ impl AppState {
         };
         let sort = self.sort;
         let view = pending.map_or(self.view, |pending| pending.view);
-        let folders: Vec<FolderSnapshot> = self
+        let mut folders: Vec<FolderSnapshot> = self
             .folders
             .iter()
             // Files opened on their own last for the session.
@@ -197,6 +197,12 @@ impl AppState {
                 }),
             })
             .collect();
+        for waiting in self.pending_opens.waiting_folders() {
+            let already = self.folders.iter().any(|f| f.path == waiting.path);
+            if !already {
+                folders.push(FolderSnapshot::Waiting(waiting.clone()));
+            }
+        }
         let live = folders
             .iter()
             .any(|folder| matches!(folder, FolderSnapshot::Live(_)));

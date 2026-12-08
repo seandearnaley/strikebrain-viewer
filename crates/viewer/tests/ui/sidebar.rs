@@ -396,3 +396,54 @@ fn opening_a_file_leaves_the_explorer_hidden(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.update(|cx| view.read(cx).explorer_hidden()));
 }
+
+#[gpui_kit::test]
+fn relaunch_via_open_main_window_preserves_hidden_explorer(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        viewer::init(cx);
+    });
+    let dir = crate::folder(&[("a.txt", "a")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let store = StateStore::at(state_dir.path().join("state.json"));
+
+    let (handle, view) = cx
+        .update(|cx| {
+            viewer::open_main_window(
+                vec![dir.path().to_owned()],
+                Some(store.clone()),
+                false,
+                false,
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+    dispatch(cx, handle, ToggleSidebar);
+    assert!(cx.update(|cx| view.read(cx).explorer_hidden()));
+    cx.executor().advance_clock(SAVE_DELAY);
+    cx.run_until_parked();
+    assert!(store.load().expect("saved state").explorer_hidden);
+
+    // Relaunch from saved state: explorer stays hidden during and after deferred launch.
+    let (handle2, view2) = cx
+        .update(|cx| viewer::open_main_window(Vec::new(), Some(store.clone()), false, false, cx))
+        .unwrap();
+    assert!(cx.update(|cx| view2.read(cx).explorer_hidden()));
+    cx.run_until_parked();
+    assert!(cx.update(|cx| view2.read(cx).explorer_hidden()));
+    assert!(is_focused(cx, handle2, "stage"));
+    cx.executor().advance_clock(SAVE_DELAY);
+    cx.run_until_parked();
+    assert!(store.load().expect("re-saved state").explorer_hidden);
+
+    // If every saved folder is deleted before launch, the empty app reveals the explorer.
+    let gone = dir.path().to_owned();
+    drop(dir);
+    assert!(!gone.exists());
+    let (_handle3, view3) = cx
+        .update(|cx| viewer::open_main_window(Vec::new(), Some(store), false, false, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| view3.read(cx).explorer_hidden()));
+}

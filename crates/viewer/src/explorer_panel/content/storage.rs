@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogEntrance, DialogFooter};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
@@ -15,12 +15,14 @@ use gpui_kit::{
 
 use super::ExplorerPanel;
 use crate::search::{self, ModelStatus};
+use crate::stage::gallery::disk_cache;
 
 #[derive(Clone)]
 pub(super) enum Remove {
     Model,
     Partial,
     Index(PathBuf),
+    Thumbnails,
 }
 
 pub(super) enum Settings {
@@ -34,10 +36,11 @@ pub(super) struct Storage {
     partial: u64,
     indexes: Vec<search::StoredIndex>,
     log: Option<PathBuf>,
+    thumbnails: Option<u64>,
 }
 
 impl Storage {
-    fn read(dir: &Path) -> anyhow::Result<Self> {
+    fn read(dir: &Path, thumb_dir: Option<&Path>) -> anyhow::Result<Self> {
         Ok(Self {
             log: search::diagnostics_path(dir)
                 .try_exists()?
@@ -45,6 +48,7 @@ impl Storage {
             model: search::model_status(dir),
             partial: search::partial_bytes(dir)?,
             indexes: search::catalog(dir)?,
+            thumbnails: thumb_dir.map(disk_cache::disk_usage),
         })
     }
 }
@@ -139,8 +143,11 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
+        let thumb_dir = self.content.thumbnail_cache_dir.clone();
         let mut barrier = super::WorkerBarrier::sealed();
-        if let Some(action) = &remove {
+        if let Some(action) = &remove
+            && !matches!(action, Remove::Thumbnails)
+        {
             self.content.stop_download();
             if matches!(action, Remove::Model | Remove::Index(_)) {
                 barrier = Self::stop_search(cx);
@@ -162,18 +169,27 @@ impl ExplorerPanel {
                 Some(Remove::Model) => search::remove_model(&dir)?,
                 Some(Remove::Index(path)) => search::delete_index(&path)?,
                 Some(Remove::Partial) => search::discard(&dir)?,
+                Some(Remove::Thumbnails) => {
+                    if let Some(thumb_dir) = &thumb_dir {
+                        disk_cache::clear(thumb_dir)?;
+                    }
+                }
                 None => {}
             }
-            Storage::read(&dir)
+            Storage::read(&dir, thumb_dir.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let storage = task.await;
             let _alive = this.update(cx, |this, cx| {
-                if let Some(action) = &action {
+                if let Some(action) = &action
+                    && !matches!(action, Remove::Thumbnails)
+                {
                     this.removal_finished(action, storage.is_ok());
                     this.emit_model_state(cx);
                     if matches!(action, Remove::Index(_)) && storage.is_ok() {
-                        cx.emit(super::IndexEvent::Reconciled);
+                        cx.emit(super::IndexEvent::Reconciled(
+                            search::library::ReconcileDelta::ReloadAll,
+                        ));
                     }
                     this.schedule_library(cx);
                 }
@@ -256,6 +272,62 @@ impl ExplorerPanel {
                     )
                     .child(Self::model_controls(panel, storage, cx)),
             )
+            .children(storage.thumbnails.map(|bytes| {
+                v_flex()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .pt_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Thumbnail cache"),
+                    )
+                    .child(Self::thumbnail_controls(panel, bytes, cx))
+            }))
+            .into_any_element()
+    }
+
+    fn thumbnail_controls(panel: &Entity<Self>, bytes: u64, cx: &App) -> AnyElement {
+        let detail = if bytes == 0 {
+            "Empty".to_owned()
+        } else {
+            explorer::format_size(bytes)
+        };
+        let action = if bytes > 0 {
+            Self::confirm_remove(
+                panel,
+                Remove::Thumbnails,
+                "Clear Thumbnail Cache",
+                bytes,
+                "clear-thumbnails",
+            )
+        } else {
+            Button::new("clear-thumbnails")
+                .ghost()
+                .small()
+                .disabled(true)
+                .label("Clear Thumbnail Cache")
+        };
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_0p5()
+                    .child("Cached thumbnails")
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(detail),
+                    ),
+            )
+            .child(action)
             .into_any_element()
     }
 
@@ -363,10 +435,17 @@ pub(super) fn open_confirm_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let description: &'static str = match action {
-        Remove::Model => "Search will need a new download. Folder indexes are kept.",
-        Remove::Index(_) => "Automatic indexing resumes when this folder is reopened.",
-        Remove::Partial => "Saved download progress will be discarded.",
+    let (description, ok_text): (&'static str, &'static str) = match action {
+        Remove::Model => (
+            "Search will need a new download. Folder indexes are kept.",
+            "Remove",
+        ),
+        Remove::Index(_) => (
+            "Automatic indexing resumes when this folder is reopened.",
+            "Remove",
+        ),
+        Remove::Partial => ("Saved download progress will be discarded.", "Remove"),
+        Remove::Thumbnails => ("Thumbnails regenerate when folders are browsed.", "Clear"),
     };
     window.open_alert_dialog(cx, move |alert, _, _| {
         let panel = panel.clone();
@@ -377,7 +456,7 @@ pub(super) fn open_confirm_dialog(
             .entrance(DialogEntrance::None)
             .title(title.clone())
             .description(description)
-            .ok_text("Remove")
+            .ok_text(ok_text)
             .ok_variant(ButtonVariant::Danger)
             .cancel_text("Cancel")
             .on_ok(move |_, _, cx| {

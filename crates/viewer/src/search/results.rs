@@ -147,7 +147,7 @@ mod tests {
                 provenance: MatchProvenance::default(),
                 snippet: None,
             },
-            vectors: vec![score; encoder::WIDTH],
+            vectors: vec![half::f16::from_f32(score); encoder::WIDTH],
         }
     }
 }
