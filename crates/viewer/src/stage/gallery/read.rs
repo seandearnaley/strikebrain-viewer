@@ -24,11 +24,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use explorer::{HEAD_LEN, Viewer, viewer_for};
+use fast_image_resize::images::Image as FirImage;
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use gpui_kit::{DevicePixels, RenderImage, SharedString, SvgRenderer, SvgSize, size};
 use image::metadata::Orientation;
-use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader};
+use image::{
+    DynamicImage, GrayImage, ImageDecoder as _, ImageFormat, ImageReader, RgbImage, RgbaImage,
+};
 
 use super::super::load::{IMAGE_LIMIT, Stamp, TEXT_LIMIT, image_limit, open_regular};
+use super::disk_cache::{self, CachedFrame, DiskCache};
+
+/// Cap on raw decoded buffer bytes inside `jpeg-decoder` so malformed headers
+/// cannot allocate unbounded memory.
+const MAX_DECODE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// The most lines of a text file a tile keeps: more than the tallest tile
 /// shows at 9 px.
@@ -75,17 +84,20 @@ impl std::fmt::Debug for Read {
 }
 
 /// Reads what the tile of the file at `path`, named `name`, shows, unless
-/// it is as `held`: a picture fitted inside `fit`, in device pixels. Ends
-/// early once `stop` is set.
+/// it is as `held`: a picture fitted inside `fit`, in device pixels. When
+/// `cache` is provided, unchanged images load from the persistent thumbnail
+/// disk cache without opening or re-decoding the source file. Ends early once
+/// `stop` is set.
 pub(crate) fn read(
     path: &Path,
     name: &str,
     held: Option<Stamp>,
     fit: (u32, u32),
     svg: &SvgRenderer,
+    cache: Option<&DiskCache>,
     stop: &AtomicBool,
 ) -> Read {
-    try_read(path, name, held, fit, svg, stop).unwrap_or(Read::Unsupported { stamp: None })
+    try_read(path, name, held, fit, svg, cache, stop).unwrap_or(Read::Unsupported { stamp: None })
 }
 
 fn try_read(
@@ -94,6 +106,7 @@ fn try_read(
     held: Option<Stamp>,
     fit: (u32, u32),
     svg: &SvgRenderer,
+    cache: Option<&DiskCache>,
     stop: &AtomicBool,
 ) -> io::Result<Read> {
     let stopped = || stop.load(Ordering::Relaxed);
@@ -102,8 +115,25 @@ fn try_read(
     if !metadata.is_file() {
         return Ok(Read::Unsupported { stamp: None });
     }
-    if held == Some(Stamp::of(&metadata)) {
+    let meta_stamp = Stamp::of(&metadata);
+    if held == Some(meta_stamp) {
         return Ok(Read::Unchanged);
+    }
+    let has_image_ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(explorer::is_image_extension);
+    if has_image_ext
+        && meta_stamp.len() <= IMAGE_LIMIT
+        && !stopped()
+        && let Some(cache) = cache
+        && let Some((image, whole)) = cache.get(path, meta_stamp, fit)
+    {
+        return Ok(Read::Image {
+            stamp: meta_stamp,
+            image,
+            whole,
+        });
     }
     let Some((mut file, metadata)) = open_regular(path)? else {
         return Ok(Read::Unsupported { stamp: None });
@@ -119,13 +149,23 @@ fn try_read(
         Viewer::Image if stamp.len() > image_limit(name, &bytes) => unsupported,
         Viewer::Image if stopped() => Read::Stopped,
         Viewer::Image => {
+            if !has_image_ext
+                && let Some(cache) = cache
+                && let Some((image, whole)) = cache.get(path, stamp, fit)
+            {
+                return Ok(Read::Image {
+                    stamp,
+                    image,
+                    whole,
+                });
+            }
             let Some(bytes) = read_picture(file, bytes, stamp.len(), name)? else {
                 return Ok(unsupported);
             };
             if stopped() {
                 return Ok(Read::Stopped);
             }
-            match picture(&bytes, fit, svg) {
+            match picture_cached(path, stamp, &bytes, fit, svg, cache) {
                 Some((image, whole)) => Read::Image {
                     stamp,
                     image,
@@ -193,24 +233,81 @@ fn head(bytes: &[u8], whole: bool) -> SharedString {
     head.into()
 }
 
+struct RenderedThumb {
+    width: u32,
+    height: u32,
+    whole: bool,
+    bgra: Vec<u8>,
+}
+
 /// A picture from its bytes, fitted inside `fit`, and whether it already
-/// fitted. `None` when it cannot be decoded.
-fn picture(bytes: &[u8], fit: (u32, u32), svg: &SvgRenderer) -> Option<(Arc<RenderImage>, bool)> {
-    match image::guess_format(bytes) {
-        Ok(format) => raster(bytes, format, fit),
-        Err(_) => vector(bytes, fit, svg),
+/// fitted. When `cache` is provided, renders into the quantized bucket box so
+/// multiple grid aspect ratios share one disk cache entry, stores it, and fits
+/// down to `fit`.
+fn picture_cached(
+    path: &Path,
+    stamp: Stamp,
+    bytes: &[u8],
+    fit: (u32, u32),
+    svg: &SvgRenderer,
+    cache: Option<&DiskCache>,
+) -> Option<(Arc<RenderImage>, bool)> {
+    let target_box = if cache.is_some() {
+        let bucket = disk_cache::bucket_px(fit);
+        (bucket, bucket)
+    } else {
+        fit
+    };
+    if let Ok(format) = image::guess_format(bytes) {
+        let thumb = raster(bytes, format, target_box)?;
+        if let Some(cache) = cache {
+            cache.put(
+                path,
+                stamp,
+                fit,
+                CachedFrame {
+                    width: thumb.width,
+                    height: thumb.height,
+                    whole: thumb.whole,
+                    bgra: &thumb.bgra,
+                },
+            );
+        }
+        disk_cache::fit_bgra_to_image(thumb.width, thumb.height, thumb.whole, thumb.bgra, fit)
+    } else {
+        let (image, whole) = vector(bytes, target_box, svg)?;
+        if let Some(cache) = cache
+            && let Some((w, h)) = pixels(&image)
+            && let Some(bgra) = image.as_bytes(0)
+        {
+            cache.put(
+                path,
+                stamp,
+                fit,
+                CachedFrame {
+                    width: w,
+                    height: h,
+                    whole,
+                    bgra,
+                },
+            );
+            if w > fit.0 || h > fit.1 {
+                return disk_cache::fit_bgra_to_image(w, h, whole, bgra.to_vec(), fit);
+            }
+        }
+        Some((image, whole))
     }
 }
 
-/// Decodes a raster picture, scales it down to fit and turns it as its
-/// EXIF orientation says. A quarter turn swaps the box first; turning the
-/// small picture spares a turned copy of the large one. GPUI draws BGRA.
-fn raster(bytes: &[u8], format: ImageFormat, fit: (u32, u32)) -> Option<(Arc<RenderImage>, bool)> {
+/// Decodes a raster picture, scales it down to fit `target_box`, and turns it
+/// as its EXIF orientation says. JPEGs use DCT-scaled IDCT decoding (`1/8`,
+/// `1/4`, `1/2`, `1`) followed by SIMD downscaling; other raster formats
+/// decode once and downscale with SIMD (`fast_image_resize`). GPUI draws BGRA.
+fn raster(bytes: &[u8], format: ImageFormat, target_box: (u32, u32)) -> Option<RenderedThumb> {
     let mut decoder = ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .ok()?;
     let orientation = decoder.orientation().ok()?;
-    let image = DynamicImage::from_decoder(decoder).ok()?;
     let quarter = matches!(
         orientation,
         Orientation::Rotate90
@@ -218,19 +315,181 @@ fn raster(bytes: &[u8], format: ImageFormat, fit: (u32, u32)) -> Option<(Arc<Ren
             | Orientation::Rotate90FlipH
             | Orientation::Rotate270FlipH
     );
-    let fit = if quarter { (fit.1, fit.0) } else { fit };
-    let whole = image.width() <= fit.0 && image.height() <= fit.1;
+    let pre_turn_box = if quarter {
+        (target_box.1, target_box.0)
+    } else {
+        target_box
+    };
+
+    if format == ImageFormat::Jpeg
+        && let Some(thumb) = decode_jpeg_fast(bytes, pre_turn_box, orientation)
+    {
+        return Some(thumb);
+    }
+
+    let image = DynamicImage::from_decoder(decoder).ok()?;
+    let (orig_w, orig_h) = (image.width(), image.height());
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let whole = orig_w <= pre_turn_box.0 && orig_h <= pre_turn_box.1;
     let mut image = if whole {
         image
     } else {
-        image.thumbnail(fit.0, fit.1)
+        fast_downscale(image, pre_turn_box)?
     };
     image.apply_orientation(orientation);
-    let mut pixels = image.into_rgba8();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+    dynamic_to_bgra(image, whole)
+}
+
+/// Subsampled DCT JPEG decode (`1/8`, `1/4`, `1/2`, or `1`) + SIMD final
+/// resize + orientation on the tiny thumbnail. Returns `None` for CMYK/L16 or
+/// any format better handled by the general `image` decoder.
+fn decode_jpeg_fast(
+    bytes: &[u8],
+    pre_turn_box: (u32, u32),
+    orientation: Orientation,
+) -> Option<RenderedThumb> {
+    let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    dec.set_max_decoding_buffer_size(MAX_DECODE_BUFFER_BYTES);
+    dec.read_info().ok()?;
+    let info = dec.info()?;
+    if !matches!(
+        info.pixel_format,
+        jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
+    ) {
+        return None;
     }
-    Some((Arc::new(RenderImage::new(vec![Frame::new(pixels)])), whole))
+    let (orig_w, orig_h) = (u32::from(info.width), u32::from(info.height));
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let whole = orig_w <= pre_turn_box.0 && orig_h <= pre_turn_box.1;
+    let (dst_w, dst_h) = disk_cache::fit_dimensions(orig_w, orig_h, pre_turn_box);
+    if !whole {
+        // `jpeg-decoder`'s `scale` selects the smallest IDCT factor where
+        // EITHER axis meets the requested size. Pin the minor axis to
+        // `u16::MAX` so the major axis always stays >= `dst` with zero
+        // accidental upscaling on extreme aspect ratios.
+        let (req_w, req_h) = if orig_w >= orig_h {
+            (u16::try_from(dst_w).unwrap_or(u16::MAX), u16::MAX)
+        } else {
+            (u16::MAX, u16::try_from(dst_h).unwrap_or(u16::MAX))
+        };
+        dec.scale(req_w, req_h).ok()?;
+    }
+    let decoded = dec.decode().ok()?;
+    let out = dec.info()?;
+    let (dec_w, dec_h) = (u32::from(out.width), u32::from(out.height));
+
+    let mut image = match out.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            let pixels = if dec_w == dst_w && dec_h == dst_h {
+                decoded
+            } else {
+                resize_pixels(dec_w, dec_h, decoded, dst_w, dst_h, PixelType::U8x3, false)?
+            };
+            DynamicImage::ImageRgb8(RgbImage::from_raw(dst_w, dst_h, pixels)?)
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            let pixels = if dec_w == dst_w && dec_h == dst_h {
+                decoded
+            } else {
+                resize_pixels(dec_w, dec_h, decoded, dst_w, dst_h, PixelType::U8, false)?
+            };
+            DynamicImage::ImageLuma8(GrayImage::from_raw(dst_w, dst_h, pixels)?)
+        }
+        _ => return None,
+    };
+    image.apply_orientation(orientation);
+    dynamic_to_bgra(image, whole)
+}
+
+fn fast_downscale(image: DynamicImage, fit: (u32, u32)) -> Option<DynamicImage> {
+    let (orig_w, orig_h) = (image.width(), image.height());
+    let (dst_w, dst_h) = disk_cache::fit_dimensions(orig_w, orig_h, fit);
+    if image.color().has_alpha() {
+        let rgba = image.into_rgba8().into_raw();
+        let resized = resize_pixels(orig_w, orig_h, rgba, dst_w, dst_h, PixelType::U8x4, true)?;
+        Some(DynamicImage::ImageRgba8(RgbaImage::from_raw(
+            dst_w, dst_h, resized,
+        )?))
+    } else {
+        let rgb = image.into_rgb8().into_raw();
+        let resized = resize_pixels(orig_w, orig_h, rgb, dst_w, dst_h, PixelType::U8x3, false)?;
+        Some(DynamicImage::ImageRgb8(RgbImage::from_raw(
+            dst_w, dst_h, resized,
+        )?))
+    }
+}
+
+fn resize_pixels(
+    src_w: u32,
+    src_h: u32,
+    src_pixels: Vec<u8>,
+    dst_w: u32,
+    dst_h: u32,
+    pixel_type: PixelType,
+    use_alpha: bool,
+) -> Option<Vec<u8>> {
+    let src = FirImage::from_vec_u8(src_w, src_h, src_pixels, pixel_type).ok()?;
+    let mut dst = FirImage::new(dst_w, dst_h, pixel_type);
+    // Area averaging (`Box`) for steep >4x downscales avoids oversized
+    // convolution kernels; `Hamming` gives bicubic-grade sharpness at bilinear
+    // cost for moderate downscales (such as 1/8 DCT JPEG -> final tile size).
+    let filter = if src_w >= dst_w.saturating_mul(4) || src_h >= dst_h.saturating_mul(4) {
+        FilterType::Box
+    } else {
+        FilterType::Hamming
+    };
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(filter))
+        .use_alpha(use_alpha);
+    Resizer::new().resize(&src, &mut dst, &options).ok()?;
+    Some(dst.into_vec())
+}
+
+fn dynamic_to_bgra(image: DynamicImage, whole: bool) -> Option<RenderedThumb> {
+    let (width, height) = (image.width(), image.height());
+    let bgra = match image {
+        DynamicImage::ImageRgb8(rgb) => {
+            let raw = rgb.into_raw();
+            let mut out = Vec::with_capacity(
+                (width as usize)
+                    .checked_mul(height as usize)?
+                    .checked_mul(4)?,
+            );
+            for px in raw.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+            out
+        }
+        DynamicImage::ImageLuma8(gray) => {
+            let raw = gray.into_raw();
+            let mut out = Vec::with_capacity(
+                (width as usize)
+                    .checked_mul(height as usize)?
+                    .checked_mul(4)?,
+            );
+            for y in raw {
+                out.extend_from_slice(&[y, y, y, 255]);
+            }
+            out
+        }
+        other => {
+            let mut rgba = other.into_rgba8().into_raw();
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            rgba
+        }
+    };
+    Some(RenderedThumb {
+        width,
+        height,
+        whole,
+        bgra,
+    })
 }
 
 /// Draws an SVG at its own size, or at the largest size inside `fit` when
@@ -347,7 +606,7 @@ mod tests {
         fit: (u32, u32),
         svg: &SvgRenderer,
     ) -> Read {
-        super::read(path, name, held, fit, svg, &AtomicBool::new(false))
+        super::read(path, name, held, fit, svg, None, &AtomicBool::new(false))
     }
 
     /// A JPEG of `width` x `height` whose EXIF orientation says to turn it
@@ -445,6 +704,7 @@ mod tests {
             None,
             (64, 64),
             &svg(cx),
+            None,
             &AtomicBool::new(true),
         );
         assert!(matches!(stopped, Read::Stopped), "{stopped:?}");
@@ -638,5 +898,118 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         assert!(unsupported(&folder, "folder.txt"));
         assert!(unsupported(&dir.path().join("missing.txt"), "missing.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn subsampled_24mp_jpeg_and_extreme_aspect_jpeg_decode_accurately(cx: &mut TestAppContext) {
+        let svg = svg(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = super::DiskCache::new(dir.path().join("cache"));
+
+        // 24 MP (6000x4000) synthetic JPEG: top half warm, bottom half cool.
+        let mut raw = vec![0u8; 6000 * 4000 * 3];
+        for (idx, px) in raw.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            if idx < 6000 * 2000 {
+                px.copy_from_slice(&[210, 80, 40]);
+            } else {
+                px.copy_from_slice(&[40, 100, 210]);
+            }
+        }
+        let img = image::RgbImage::from_raw(6000, 4000, raw).unwrap();
+        let jpeg = encoded(
+            &image::DynamicImage::ImageRgb8(img),
+            image::ImageFormat::Jpeg,
+        );
+        let path = write(dir.path(), "photo_24mp.jpg", &jpeg);
+
+        let cold = super::read(
+            &path,
+            "photo_24mp.jpg",
+            None,
+            (320, 240),
+            &svg,
+            Some(&cache),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(picture(&cold), ((320, 213), false));
+        assert!(super::disk_cache::disk_usage(&dir.path().join("cache")) > 0);
+
+        // Warm hit returns exact fitted dimensions from disk cache.
+        let warm = super::read(
+            &path,
+            "photo_24mp.jpg",
+            None,
+            (320, 240),
+            &svg,
+            Some(&cache),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(picture(&warm), ((320, 213), false));
+
+        // Extreme aspect ratio (2000x10) must not lose major-axis width during DCT scale.
+        let banner = image::RgbImage::from_pixel(2000, 10, image::Rgb([30, 180, 90]));
+        let banner_jpg = encoded(
+            &image::DynamicImage::ImageRgb8(banner),
+            image::ImageFormat::Jpeg,
+        );
+        let banner_path = write(dir.path(), "banner.jpg", &banner_jpg);
+        let banner_read = read(&banner_path, "banner.jpg", None, (256, 256), &svg);
+        assert_eq!(picture(&banner_read), ((256, 1), false));
+    }
+
+    #[gpui_kit::test]
+    fn read_cached_invalidates_on_modification_and_recovers_from_corruption(
+        cx: &mut TestAppContext,
+    ) {
+        let svg = svg(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("thumbs");
+        let cache = super::DiskCache::new(cache_dir.clone());
+        let path = write(dir.path(), "sample.png", &png(400, 200));
+        let stop = AtomicBool::new(false);
+
+        let first = super::read(
+            &path,
+            "sample.png",
+            None,
+            (200, 200),
+            &svg,
+            Some(&cache),
+            &stop,
+        );
+        assert_eq!(picture(&first), ((200, 100), false));
+        assert!(super::disk_cache::disk_usage(&cache_dir) > 0);
+
+        // Corrupt every .sbt file on disk; next read transparently deletes and regenerates.
+        for shard in std::fs::read_dir(&cache_dir).unwrap().flatten() {
+            if shard.path().is_dir() {
+                for entry in std::fs::read_dir(shard.path()).unwrap().flatten() {
+                    std::fs::write(entry.path(), b"SBT1corrupt").unwrap();
+                }
+            }
+        }
+        let recovered = super::read(
+            &path,
+            "sample.png",
+            None,
+            (200, 200),
+            &svg,
+            Some(&cache),
+            &stop,
+        );
+        assert_eq!(picture(&recovered), ((200, 100), false));
+
+        // Overwrite with different dimensions -> mtime/size changes -> cache invalidates cleanly.
+        std::fs::write(&path, png(200, 400)).unwrap();
+        let updated = super::read(
+            &path,
+            "sample.png",
+            None,
+            (200, 200),
+            &svg,
+            Some(&cache),
+            &stop,
+        );
+        assert_eq!(picture(&updated), ((100, 200), false));
     }
 }

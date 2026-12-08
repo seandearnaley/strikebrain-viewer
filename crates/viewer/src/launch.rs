@@ -60,6 +60,10 @@ pub fn open_main_window(
     };
     let session = Session {
         search_dir: crate::search::store(store.as_ref()),
+        thumbnail_cache_dir: store
+            .as_ref()
+            .map(|store| store.thumbnail_cache.clone())
+            .or_else(crate::stage::gallery::disk_cache::default_dir),
         indexing_paused: saved.indexing_paused,
         index_executor: None,
         view: None,

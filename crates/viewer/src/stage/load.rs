@@ -75,6 +75,18 @@ impl Stamp {
     pub(crate) fn len(self) -> u64 {
         self.len
     }
+
+    /// Modification time as signed nanoseconds since the Unix epoch, if the
+    /// filesystem reported one.
+    pub(crate) fn modified_nanos(self) -> Option<i128> {
+        let modified = self.modified?;
+        match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(since) => i128::try_from(since.as_nanos()).ok(),
+            Err(before) => i128::try_from(before.duration().as_nanos())
+                .ok()
+                .map(|n| -n),
+        }
+    }
 }
 
 /// What the stage needs to show a file.

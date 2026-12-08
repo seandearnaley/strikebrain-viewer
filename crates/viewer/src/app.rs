@@ -73,6 +73,9 @@ pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 pub struct Session {
     /// Persistent model and index storage. Tests supply an isolated directory.
     pub search_dir: Option<PathBuf>,
+    /// Persistent bounded disk cache for gallery and search thumbnails.
+    /// `None` disables disk persistence (the default in tests).
+    pub thumbnail_cache_dir: Option<PathBuf>,
     /// Search only on demand when automatic library indexing is paused.
     pub indexing_paused: bool,
     /// Use a native worker pool when benchmarking in a window with a simulated executor.
@@ -121,6 +124,7 @@ impl Session {
                 .map_or_default(StateStore::own_files)
                 .into_iter()
                 .chain(self.search_dir.clone())
+                .chain(self.thumbnail_cache_dir.clone())
                 .collect(),
         }
     }

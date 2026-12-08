@@ -316,3 +316,116 @@ fn deep_breadcrumbs_collapse_middle_segments_into_navigable_overflow_menu(cx: &m
     cx.run_until_parked();
     assert_eq!(current(cx, &view), Some(crates_dir));
 }
+
+fn dir_sbt_bytes(root: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut total = 0;
+    for shard in entries.flatten() {
+        let path = shard.path();
+        if path.is_dir()
+            && let Ok(files) = std::fs::read_dir(path)
+        {
+            for file in files.flatten() {
+                if file.path().extension().and_then(|e| e.to_str()) == Some("sbt")
+                    && let Ok(meta) = file.metadata()
+                {
+                    total += meta.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+#[gpui_kit::test]
+fn thumbnail_disk_cache_persists_across_reopen_and_clears_from_index_settings(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..8 {
+        write_png(dir.path(), &format!("pic-{i:02}.png"), 320, 240);
+    }
+    let search_dir = tempfile::tempdir().unwrap();
+    let thumb_dir = tempfile::tempdir().unwrap();
+
+    // First session: browse folder gallery and wait for thumbnails to populate disk cache.
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            search_dir: Some(search_dir.path().to_owned()),
+            thumbnail_cache_dir: Some(thumb_dir.path().to_owned()),
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+    let root_dir = node(cx, &view, "");
+    click(cx, handle, row(root_dir));
+    for _ in 0..10 {
+        cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        if cx.update(|cx| view.read(cx).gallery_probe(cx).thumbnails()) >= 8 {
+            break;
+        }
+    }
+    assert!(
+        cx.update(|cx| view.read(cx).gallery_probe(cx).thumbnails()) >= 8,
+        "first window should load all gallery thumbnails"
+    );
+    assert!(
+        dir_sbt_bytes(thumb_dir.path()) > 0,
+        "disk thumbnail cache must hold .sbt files after browsing gallery"
+    );
+
+    // Second window (simulated restart with empty RAM cache) populates from the same disk cache.
+    let (handle2, view2) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            search_dir: Some(search_dir.path().to_owned()),
+            thumbnail_cache_dir: Some(thumb_dir.path().to_owned()),
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+    let root_dir2 = node(cx, &view2, "");
+    click(cx, handle2, row(root_dir2));
+    for _ in 0..10 {
+        cx.update_window(handle2, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        if cx.update(|cx| view2.read(cx).gallery_probe(cx).thumbnails()) >= 8 {
+            break;
+        }
+    }
+    assert!(
+        cx.update(|cx| view2.read(cx).gallery_probe(cx).thumbnails()) >= 8,
+        "reopened window should load all thumbnails cleanly from persistent cache"
+    );
+
+    // Open Index Settings and clear the thumbnail cache via AlertDialog confirmation.
+    click(cx, handle2, "index-settings");
+    for _ in 0..5 {
+        cx.update_window(handle2, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    click(cx, handle2, "clear-thumbnails");
+    click(cx, handle2, "ok");
+    for _ in 0..10 {
+        cx.update_window(handle2, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        if dir_sbt_bytes(thumb_dir.path()) == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        dir_sbt_bytes(thumb_dir.path()),
+        0,
+        "Clear Thumbnail Cache must empty the thumbnail cache directory"
+    );
+}

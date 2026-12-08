@@ -319,13 +319,18 @@ impl Stage {
                 }
             });
         let focus_handle = cx.focus_handle();
+        let disk_cache = session
+            .thumbnail_cache_dir
+            .clone()
+            .map(|dir| Arc::new(gallery::disk_cache::DiskCache::new(dir)));
         let gallery = {
-            let (state, focus) = (state.clone(), focus_handle.clone());
-            cx.new(|cx| Gallery::new(state, focus, cx))
+            let (state, focus, disk_cache) =
+                (state.clone(), focus_handle.clone(), disk_cache.clone());
+            cx.new(|cx| Gallery::new(state, focus, disk_cache, cx))
         };
         let search = {
             let state = state.clone();
-            cx.new(|cx| StageSearch::new(state, session, window, cx))
+            cx.new(|cx| StageSearch::new(state, session, disk_cache, window, cx))
         };
         let text_views = TextViews::new(window, cx);
         let find = StageFind::new(window, cx);

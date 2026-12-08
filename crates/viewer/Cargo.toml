@@ -42,6 +42,9 @@ gpui-kit = { workspace = true }
 # more of its generic functions (scaling, turning, RGBA). Tests and shots
 # also write PNG, JPEG and GIF files with it.
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+# Fast DCT-scaled JPEG decoding and SIMD downscaling for gallery thumbnails.
+jpeg-decoder = { version = "0.3.2", default-features = false }
+fast_image_resize = "6.2.0"
 # Live refresh. The 150 ms window runs on GPUI's timer, which tests drive,
 # so neither debouncer crate is used.
 notify = "9.0.0"

@@ -30,6 +30,7 @@ use crate::keys::{
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, OpenTile, Present,
 };
 use crate::search::{self, Hit, HybridRequest, Order, Query, Results, SearchScope};
+use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::grid::Grid;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
 use crate::stage::gallery::thumbs::{Reading, THUMBNAIL_BYTES, Thumbs};
@@ -111,6 +112,7 @@ pub(crate) struct StageSearch {
     grid: Option<Grid>,
     drawn: Range<usize>,
     thumbs: Thumbs,
+    disk_cache: Option<Arc<DiskCache>>,
     loading: HashMap<Arc<Path>, ThumbLoad>,
     pump_queued: bool,
     svg: SvgRenderer,
@@ -156,6 +158,7 @@ impl StageSearch {
     pub(crate) fn new(
         state: Entity<AppState>,
         session: &crate::Session,
+        disk_cache: Option<Arc<DiskCache>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -200,6 +203,7 @@ impl StageSearch {
             grid: None,
             drawn: 0..0,
             thumbs: Thumbs::with_budget(THUMBNAIL_BYTES),
+            disk_cache,
             loading: HashMap::new(),
             pump_queued: false,
             svg: cx.svg_renderer(),
@@ -907,6 +911,7 @@ impl StageSearch {
 
     fn start_thumb(&mut self, want: ThumbWant, window: &mut Window, cx: &mut Context<Self>) {
         let svg = self.svg.clone();
+        let disk_cache = self.disk_cache.clone();
         let ThumbWant {
             path,
             name,
@@ -920,7 +925,15 @@ impl StageSearch {
         let task = cx.spawn_in(window, async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
-                    thumb_read::read(&read_path, &name, held, fit, &svg, &read_stop)
+                    thumb_read::read(
+                        &read_path,
+                        &name,
+                        held,
+                        fit,
+                        &svg,
+                        disk_cache.as_deref(),
+                        &read_stop,
+                    )
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {

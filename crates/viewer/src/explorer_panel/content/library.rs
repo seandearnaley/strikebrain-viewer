@@ -355,7 +355,7 @@ impl ExplorerPanel {
                     }
                 }
             }
-            Remove::Partial => {}
+            Remove::Partial | Remove::Thumbnails => {}
         }
     }
 

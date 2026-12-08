@@ -1052,6 +1052,10 @@ fn main() {
 
         // Index Settings opened as a native dialog over the file tree.
         let search_store = tempfile::tempdir().expect("temp search dir");
+        let thumb_store = tempfile::tempdir().expect("temp thumb dir");
+        let shard = thumb_store.path().join("ab");
+        std::fs::create_dir_all(&shard).expect("thumb shard");
+        std::fs::write(shard.join("sample.sbt"), vec![0u8; 48_000]).expect("sample thumb");
         let mut cx = context();
         let (handle, _) = open_with(
             &mut cx,
@@ -1059,6 +1063,7 @@ fn main() {
             size(px(900.), px(560.)),
             Session {
                 search_dir: Some(search_store.path().to_owned()),
+                thumbnail_cache_dir: Some(thumb_store.path().to_owned()),
                 ..Session::default()
             },
         );

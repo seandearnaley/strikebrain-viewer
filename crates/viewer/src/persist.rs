@@ -347,6 +347,7 @@ pub struct StateStore {
     written: Arc<Mutex<Written>>,
     pub(crate) scan_cache: PathBuf,
     pub(crate) search_dir: PathBuf,
+    pub(crate) thumbnail_cache: PathBuf,
 }
 
 /// What the store last wrote.
@@ -368,6 +369,7 @@ impl StateStore {
         Self {
             search_dir: path.with_added_extension("content-search"),
             scan_cache: path.with_added_extension("smb-listings-v1"),
+            thumbnail_cache: path.with_added_extension("thumbnails"),
             path,
             written: Arc::default(),
         }
@@ -383,6 +385,7 @@ impl StateStore {
         project_dirs().map(|dirs| Self {
             search_dir: dirs.data_local_dir().join("content-search"),
             scan_cache: dirs.cache_dir().join("smb-listings-v1"),
+            thumbnail_cache: dirs.cache_dir().join("thumbnails"),
             ..Self::at(dirs.config_dir().join("state.json"))
         })
     }
