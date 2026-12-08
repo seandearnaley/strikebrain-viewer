@@ -29,6 +29,7 @@ impl Stage {
             Content::Blank => return None,
             Content::Image(file, len) => self.render_image(file, *len, window, cx),
             Content::Audio(_) => self.audio.clone().into_any_element(),
+            Content::Video(_) => self.video.clone().into_any_element(),
             Content::Markdown(file) => self
                 .text_views
                 .render_markdown(file.name.clone(), cx.weak_entity())

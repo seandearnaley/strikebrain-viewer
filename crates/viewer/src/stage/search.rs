@@ -140,6 +140,8 @@ pub(crate) struct StageSearch {
     selected: Option<usize>,
     ring: bool,
     hovered: Option<usize>,
+    /// Active hover-scrubbing `(card_index, frame_index)` for video search cards.
+    scrub: Option<(usize, usize)>,
     error: Option<String>,
     job: Option<SearchJob>,
     stopping_workers: Vec<Arc<WorkerDone>>,
@@ -251,6 +253,7 @@ impl StageSearch {
             selected: None,
             ring: false,
             hovered: None,
+            scrub: None,
             error: None,
             job: None,
             stopping_workers: Vec::new(),
@@ -508,6 +511,7 @@ impl StageSearch {
             self.visible.clear();
             self.selected = None;
             self.hovered = None;
+            self.scrub = None;
             self.stop_thumbs();
             cx.notify();
             return;
@@ -903,8 +907,21 @@ impl StageSearch {
             (false, Some(was)) if was == index => None,
             (false, was) => was,
         };
-        if next != self.hovered {
+        let scrub_cleared = if !hovered && self.scrub.is_some_and(|(ix, _)| ix == index) {
+            self.scrub = None;
+            true
+        } else {
+            false
+        };
+        if next != self.hovered || scrub_cleared {
             self.hovered = next;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn scrub_video(&mut self, index: usize, frame_idx: usize, cx: &mut Context<Self>) {
+        if self.scrub != Some((index, frame_idx)) {
+            self.scrub = Some((index, frame_idx));
             cx.notify();
         }
     }
@@ -974,7 +991,11 @@ impl StageSearch {
             let start = rows.start * grid.columns;
             let end = (rows.end * grid.columns).min(self.visible.len());
             for hit in self.visible.get(start..end).into_iter().flatten() {
-                if self.layout == SearchLayout::List && !hit.is_image() && !hit.is_audio() {
+                if self.layout == SearchLayout::List
+                    && !hit.is_image()
+                    && !hit.is_audio()
+                    && !hit.is_video()
+                {
                     continue;
                 }
                 if !hit.path.is_absolute() {

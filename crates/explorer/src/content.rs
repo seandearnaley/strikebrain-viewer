@@ -11,6 +11,8 @@ pub enum Viewer {
     Image,
     /// Decoded and played in the waveform audio player.
     Audio,
+    /// Decoded and played in the video preview player.
+    Video,
     /// Rendered as Markdown.
     Markdown,
     /// Shown as text in the read-only editor.
@@ -31,20 +33,24 @@ pub const AUDIO_EXTENSIONS: [&str; 9] = [
     "wav", "aif", "aiff", "flac", "mp3", "ogg", "m4a", "opus", "aac",
 ];
 
-/// Extensions of formats that are not text and not shown as images or audio,
-/// in alphabetical order: images the stage does not decode, video, office
-/// documents, archives and disk images, executables and object code, fonts,
-/// databases and opaque data. The Text kind leaves them out, and the stage
-/// never shows them as text. Lowercase, without the dot. Brainstrike's list,
-/// without its search-index and lock-file entries (`Cargo.lock` is text).
-/// Extensions that are often text, such as `obj` (Wavefront meshes) and
-/// `dat`, are left to the NUL test in [`viewer_for`].
+/// Extensions decoded as video and passed by the Video kind. Lowercase,
+/// without the dot.
+pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "mkv", "webm", "m4v"];
+
+/// Extensions of formats that are not text and not shown as images, audio, or
+/// video, in alphabetical order: images the stage does not decode, legacy video
+/// containers, office documents, archives and disk images, executables and
+/// object code, fonts, databases and opaque data. The Text kind leaves them
+/// out, and the stage never shows them as text. Lowercase, without the dot.
+/// Brainstrike's list, without its search-index and lock-file entries
+/// (`Cargo.lock` is text). Extensions that are often text, such as `obj`
+/// (Wavefront meshes) and `dat`, are left to the NUL test in [`viewer_for`].
 pub const BINARY_EXTENSIONS: &[&str] = &[
     "7z", "a", "arw", "avi", "avif", "bin", "br", "bz2", "class", "cr2", "db", "dll", "dmg", "dng",
     "doc", "docx", "dylib", "eot", "exe", "flv", "gz", "heic", "heif", "iso", "jar", "lz4", "lzma",
-    "m4v", "mkv", "mov", "mp4", "nef", "o", "odp", "ods", "odt", "otf", "pdf", "ppt", "pptx",
-    "psd", "pyc", "rar", "raw", "so", "sqlite", "sqlite3", "tar", "tgz", "ttf", "war", "wasm",
-    "webm", "wma", "wmv", "woff", "woff2", "xcf", "xls", "xlsx", "xz", "zip", "zst",
+    "nef", "o", "odp", "ods", "odt", "otf", "pdf", "ppt", "pptx", "psd", "pyc", "rar", "raw", "so",
+    "sqlite", "sqlite3", "tar", "tgz", "ttf", "war", "wasm", "wma", "wmv", "woff", "woff2", "xcf",
+    "xls", "xlsx", "xz", "zip", "zst",
 ];
 
 /// How many bytes of a file's start [`viewer_for`] expects.
@@ -62,6 +68,13 @@ pub fn is_image_extension(ext: &str) -> bool {
 #[must_use]
 pub fn is_audio_extension(ext: &str) -> bool {
     AUDIO_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Whether `ext`, without the dot and in any case, is a video format the
+/// stage decodes and previews.
+#[must_use]
+pub fn is_video_extension(ext: &str) -> bool {
+    VIDEO_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext))
 }
 
 /// Whether `ext`, without the dot and in any case, is a known binary format.
@@ -89,6 +102,8 @@ pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
         Viewer::Image
     } else if is_audio_extension(ext) || (ext.is_empty() && audio_signature(head)) {
         Viewer::Audio
+    } else if is_video_extension(ext) || (ext.is_empty() && video_signature(head)) {
+        Viewer::Video
     } else if head.contains(&0) || is_binary_extension(ext) {
         Viewer::Unsupported
     } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
@@ -96,6 +111,23 @@ pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     } else {
         Viewer::Code
     }
+}
+
+fn video_signature(head: &[u8]) -> bool {
+    // Matroska / WebM EBML header.
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return true;
+    }
+    // ISO Base Media File Format (`ftyp` box with common video major brands).
+    if head.get(4..8) == Some(b"ftyp")
+        && let Some(brand) = head.get(8..12)
+    {
+        return matches!(
+            brand,
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"qt  " | b"M4V "
+        );
+    }
+    false
 }
 
 fn audio_signature(head: &[u8]) -> bool {
@@ -150,8 +182,9 @@ pub fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUDIO_EXTENSIONS, BINARY_EXTENSIONS, IMAGE_EXTENSIONS, Viewer, format_size,
-        is_audio_extension, is_binary_extension, is_image_extension, viewer_for,
+        AUDIO_EXTENSIONS, BINARY_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, Viewer,
+        format_size, is_audio_extension, is_binary_extension, is_image_extension,
+        is_video_extension, viewer_for,
     };
     use crate::KindFilter;
 
@@ -194,10 +227,32 @@ mod tests {
     }
 
     #[test]
+    fn a_video_extension_or_signature_is_video_even_with_nul_bytes() {
+        assert_eq!(viewer_for("clip.mp4", b"\0\0\0\x18ftypisom"), Viewer::Video);
+        assert_eq!(viewer_for("Reel.MOV", b"\0\0\0\x14ftypqt  "), Viewer::Video);
+        assert_eq!(
+            viewer_for("untitled", b"\x1A\x45\xDF\xA3\0\0\0\0"),
+            Viewer::Video
+        );
+        assert_eq!(viewer_for("untitled", b"\0\0\0\x18ftypmp42"), Viewer::Video);
+        assert_eq!(
+            viewer_for("untitled", b"\0\0\0\x18ftypM4A "),
+            Viewer::Unsupported
+        );
+        for ext in VIDEO_EXTENSIONS {
+            assert_eq!(viewer_for(&format!("x.{ext}"), b""), Viewer::Video, "{ext}");
+            assert!(KindFilter::Video.passes(ext), "{ext}");
+            assert!(!KindFilter::Text.passes(ext), "{ext}");
+            assert!(!KindFilter::Images.passes(ext), "{ext}");
+            assert!(!KindFilter::Audio.passes(ext), "{ext}");
+        }
+    }
+
+    #[test]
     fn a_known_binary_extension_is_unsupported_without_a_nul() {
         assert_eq!(viewer_for("paper.pdf", b"%PDF-1.7"), Viewer::Unsupported);
         assert_eq!(viewer_for("archive.tar.GZ", TEXT), Viewer::Unsupported);
-        assert_eq!(viewer_for("clip.mp4", b""), Viewer::Unsupported);
+        assert_eq!(viewer_for("legacy.avi", b""), Viewer::Unsupported);
     }
 
     #[test]
@@ -238,16 +293,27 @@ mod tests {
         assert!(is_audio_extension("opus"));
         assert!(!is_audio_extension("png"));
         assert!(!is_audio_extension(""));
+        assert!(is_video_extension("MP4"));
+        assert!(is_video_extension("webm"));
+        assert!(!is_video_extension("avi"));
+        assert!(!is_video_extension(""));
         assert!(is_binary_extension("Zip"));
         assert!(!is_binary_extension("rs"));
         assert!(!is_binary_extension(""));
         for &ext in BINARY_EXTENSIONS {
             assert!(!is_image_extension(ext), "{ext}");
             assert!(!is_audio_extension(ext), "{ext}");
+            assert!(!is_video_extension(ext), "{ext}");
             assert_eq!(ext, ext.to_lowercase(), "{ext}");
         }
         for ext in AUDIO_EXTENSIONS {
             assert!(!is_image_extension(ext), "{ext}");
+            assert!(!is_video_extension(ext), "{ext}");
+            assert!(!is_binary_extension(ext), "{ext}");
+        }
+        for ext in VIDEO_EXTENSIONS {
+            assert!(!is_image_extension(ext), "{ext}");
+            assert!(!is_audio_extension(ext), "{ext}");
             assert!(!is_binary_extension(ext), "{ext}");
         }
     }

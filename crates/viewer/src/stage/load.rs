@@ -99,6 +99,11 @@ pub(crate) enum Loaded {
         stamp: Stamp,
         decoded: Box<crate::audio::DecodedAudio>,
     },
+    /// A decoded video preview ready for the Stage Video Preview Player.
+    Video {
+        stamp: Stamp,
+        preview: Box<crate::video::VideoPreview>,
+    },
     /// Text for the Markdown or the code view. `text` is `None` when the
     /// copy the caller holds, stamped as `cached`, is still the file's.
     Text {
@@ -182,6 +187,14 @@ fn try_load(path: &Path, name: &str, held: Held) -> io::Result<Loaded> {
                 Err(_) => unsupported,
             }
         }
+        Viewer::Video if stamp.len > crate::video::VIDEO_FILE_LIMIT => unsupported,
+        Viewer::Video => match crate::video::decode_video_preview(path) {
+            Ok(preview) => Loaded::Video {
+                stamp,
+                preview: Box::new(preview),
+            },
+            Err(_) => unsupported,
+        },
         Viewer::Unsupported => unsupported,
         _ if stamp.len > TEXT_LIMIT => unsupported,
         _ if cached == Some(stamp) => Loaded::Text {

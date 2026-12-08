@@ -1,8 +1,10 @@
 //! Rendering for the full-width Stage Search view: control bar, non-blocking
 //! model banner, and virtualized Grid and List result surfaces.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use explorer::{Check, KindFilter, NodeId, format_size};
@@ -21,10 +23,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, FontWeight, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, TestSupportExt as _, Window, container_query, div, img,
-    prelude::*, px, uniform_list,
+    Anchor, AnyElement, App, Bounds, Context, FontWeight, IntoElement, MouseButton, MouseMoveEvent,
+    ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
+    canvas, container_query, div, img, prelude::*, px, uniform_list,
 };
 
 use super::{ActiveDownload, BannerState, SearchLayout, StageSearch, StageSearchEvent};
@@ -36,10 +38,11 @@ use crate::stage::gallery::grid::{GAP, Grid};
 use crate::stage::gallery::thumbs::Look;
 use crate::theme::TABULAR_FIGURES;
 
-const KINDS: [(KindFilter, &str); 4] = [
+const KINDS: [(KindFilter, &str); 5] = [
     (KindFilter::All, "All"),
     (KindFilter::Images, "Images"),
     (KindFilter::Audio, "Audio"),
+    (KindFilter::Video, "Video"),
     (KindFilter::Text, "Text"),
 ];
 
@@ -787,6 +790,9 @@ impl StageSearch {
                                 CardAudition::Hidden
                             }
                         });
+                        let scrub_index = self
+                            .scrub
+                            .and_then(|(s_ix, f_ix)| (s_ix == ix).then_some(f_ix));
                         Self::render_grid_card(
                             CardCtx {
                                 index: ix,
@@ -796,6 +802,7 @@ impl StageSearch {
                                 focus,
                                 reveal_check,
                                 audition: audition_state,
+                                scrub_index,
                                 generation,
                                 node_info,
                                 roots: &roots,
@@ -840,7 +847,9 @@ impl StageSearch {
             .filter_map(|ix| {
                 let hit = self.visible.get(ix)?.clone();
                 let path: Arc<Path> = hit.path.as_path().into();
-                let look = if (hit.is_image() || hit.is_audio()) && hit.path.is_absolute() {
+                let look = if (hit.is_image() || hit.is_audio() || hit.is_video())
+                    && hit.path.is_absolute()
+                {
                     self.thumbs.get(&path)
                 } else {
                     None
@@ -1059,6 +1068,7 @@ struct CardCtx<'a> {
     focus: HitFocus,
     reveal_check: bool,
     audition: Option<CardAudition>,
+    scrub_index: Option<usize>,
     generation: u64,
     node_info: Option<(NodeId, Check)>,
     roots: &'a [PathBuf],
@@ -1103,7 +1113,15 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
             ctx.index, playing, play_path, start_ms, cx,
         ))
     });
-    let preview = render_card_preview(ctx.index, &ctx.hit, &ext, ctx.look.clone(), ctx.size, cx);
+    let preview = render_card_preview(
+        ctx.index,
+        &ctx.hit,
+        &ext,
+        ctx.look.clone(),
+        ctx.scrub_index,
+        ctx.size,
+        cx,
+    );
     div()
         .relative()
         .w_full()
@@ -1199,6 +1217,18 @@ fn render_list_thumb(look: Option<Look>, ext: &str, cx: &App) -> impl IntoElemen
             .items_center()
             .justify_center()
             .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
+            .into_any_element(),
+        Some(Look::Video { frames, .. }) if !frames.is_empty() => div()
+            .size_full()
+            .bg(gpui_kit::black().opacity(0.8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(Arc::clone(&frames[0]))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
             .into_any_element(),
         _ => div()
             .size_full()
@@ -1362,43 +1392,48 @@ fn timestamp_pill(ix: usize, text: SharedString, cx: &App) -> impl IntoElement +
         .child(text)
 }
 
+fn render_snippet_card(snip: &search::Snippet, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .absolute()
+        .inset(CARD_INSET)
+        .justify_between()
+        .overflow_hidden()
+        .child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(10.))
+                .line_height(px(14.))
+                .text_color(theme.foreground)
+                .child(snip.text.clone()),
+        )
+        .child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .font_features(TABULAR_FIGURES.clone())
+                .text_size(px(9.))
+                .text_color(theme.muted_foreground)
+                .child(format!("Line {}", snip.line)),
+        )
+        .into_any_element()
+}
+
 fn render_card_preview(
     ix: usize,
     hit: &Hit,
     ext: &str,
     look: Option<Look>,
+    scrub_index: Option<usize>,
     size: gpui_kit::Size<Pixels>,
-    cx: &App,
+    cx: &Context<StageSearch>,
 ) -> Option<AnyElement> {
     let theme = cx.theme();
     if let Some(snip) = &hit.snippet
         && !hit.is_image()
         && !hit.is_audio()
+        && !hit.is_video()
     {
-        return Some(
-            v_flex()
-                .absolute()
-                .inset(CARD_INSET)
-                .justify_between()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_size(px(10.))
-                        .line_height(px(14.))
-                        .text_color(theme.foreground)
-                        .child(snip.text.clone()),
-                )
-                .child(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .font_features(TABULAR_FIGURES.clone())
-                        .text_size(px(9.))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("Line {}", snip.line)),
-                )
-                .into_any_element(),
-        );
+        return Some(render_snippet_card(snip, cx));
     }
     let ts_badge = matched_timestamp_label(hit);
     let Some(look) = look else {
@@ -1429,6 +1464,10 @@ fn render_card_preview(
             bpm,
             musical_key,
         } => render_audio_card_preview(ix, image, duration_ms, bpm, musical_key, ts_badge, cx),
+        Look::Video {
+            frames,
+            duration_ms,
+        } => render_video_card_preview(ix, &frames, duration_ms, scrub_index, ts_badge, cx),
         Look::Text(head) => div()
             .absolute()
             .top(CARD_INSET)
@@ -1472,7 +1511,7 @@ fn render_card_preview(
 
 fn render_audio_card_preview(
     ix: usize,
-    image: Arc<gpui_kit::RenderImage>,
+    image: Arc<RenderImage>,
     duration_ms: u64,
     bpm: Option<u32>,
     musical_key: Option<String>,
@@ -1543,6 +1582,111 @@ fn render_audio_card_preview(
                         )),
                 ),
         )
+        .into_any_element()
+}
+
+fn render_video_card_preview(
+    ix: usize,
+    frames: &[Arc<RenderImage>],
+    duration_ms: u64,
+    scrub_index: Option<usize>,
+    ts_badge: Option<SharedString>,
+    cx: &Context<StageSearch>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let count = frames.len().max(1);
+    let active_idx = scrub_index.unwrap_or(0).min(count - 1);
+    let image = frames.get(active_idx).cloned();
+    let bounds_cell = Rc::new(Cell::new(Bounds::default()));
+    let bounds_paint = Rc::clone(&bounds_cell);
+    let scrub_bar = scrub_index.filter(|_| count > 1).map(|idx| {
+        #[expect(clippy::cast_precision_loss, reason = "scrub bar progress ratio")]
+        let pct = ((idx + 1) as f32 / count as f32).clamp(0.0, 1.0);
+        div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(2.5))
+            .bg(theme.background.opacity(0.45))
+            .child(div().h_full().w(gpui_kit::relative(pct)).bg(theme.primary))
+    });
+
+    div()
+        .absolute()
+        .inset_0()
+        .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.72 } else { 0.82 }))
+        .when_some(image, |card, frame| {
+            card.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .child(img(frame).size_full().object_fit(ObjectFit::Contain)),
+            )
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| bounds_paint.set(bounds),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            if count <= 1 {
+                return;
+            }
+            let bounds = bounds_cell.get();
+            let w: f32 = bounds.size.width.into();
+            if w <= 1.0 {
+                return;
+            }
+            let ox: f32 = bounds.origin.x.into();
+            let mx: f32 = ev.position.x.into();
+            let frac = ((mx - ox) / w).clamp(0.0, 0.9999);
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped fraction maps into 0..count frame index"
+            )]
+            let frame_idx = (frac * count as f32).floor() as usize;
+            this.scrub_video(ix, frame_idx.min(count - 1), cx);
+        }))
+        .child(
+            div()
+                .absolute()
+                .bottom_1p5()
+                .left_1p5()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme.background.opacity(0.84))
+                .child(Icon::new(Icons::Film).size_3().text_color(theme.foreground)),
+        )
+        .child(
+            h_flex()
+                .absolute()
+                .bottom_1p5()
+                .right_1p5()
+                .gap_1()
+                .when_some(ts_badge, |row, ts| row.child(timestamp_pill(ix, ts, cx)))
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme.background.opacity(0.84))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_color(theme.foreground)
+                        .child(crate::audio::format_duration_ms(duration_ms, false)),
+                ),
+        )
+        .children(scrub_bar)
         .into_any_element()
 }
 

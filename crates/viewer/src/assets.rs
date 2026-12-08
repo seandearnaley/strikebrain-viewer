@@ -12,6 +12,8 @@ icon_assets!(
     [
         FileImage,
         FileMusic,
+        FilePlay,
+        Film,
         FileCode,
         FileSymlink,
         AudioWaveform,
@@ -64,6 +66,8 @@ mod tests {
         for icon in [
             IconName::FileImage,
             IconName::FileMusic,
+            IconName::FilePlay,
+            IconName::Film,
             IconName::FileCode,
             IconName::FileText,
             IconName::FileSymlink,

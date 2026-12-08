@@ -207,6 +207,8 @@ pub(crate) struct Gallery {
     ring: bool,
     /// Tile currently under the pointer, for quiet hover checkboxes.
     hovered: Option<NodeId>,
+    /// Active hover-scrubbing `(tile_id, frame_index)` for video contact strips.
+    scrub: Option<(NodeId, usize)>,
     /// Tile density slider state, synced with `AppState::tile_size`.
     density: Entity<SliderState>,
     /// The rows of tiles the last frame built.
@@ -299,6 +301,7 @@ impl Gallery {
             reveal: true,
             ring: false,
             hovered: None,
+            scrub: None,
             density,
             drawn: 0..0,
             thumbs: Thumbs::with_budget(THUMBNAIL_BYTES),
@@ -320,8 +323,21 @@ impl Gallery {
             (false, Some(was)) if was == id => None,
             (false, other) => other,
         };
-        if now != self.hovered {
+        let scrub_cleared = if !hovered && self.scrub.is_some_and(|(n, _)| n == id) {
+            self.scrub = None;
+            true
+        } else {
+            false
+        };
+        if now != self.hovered || scrub_cleared {
             self.hovered = now;
+            cx.notify();
+        }
+    }
+
+    fn scrub_video(&mut self, id: NodeId, frame_idx: usize, cx: &mut Context<Self>) {
+        if self.scrub != Some((id, frame_idx)) {
+            self.scrub = Some((id, frame_idx));
             cx.notify();
         }
     }
@@ -680,6 +696,7 @@ impl Gallery {
         let is_audio = path.is_absolute()
             && kind.is_none_or(|k| k == Kind::File)
             && explorer::is_audio_extension(tree.extension(id));
+        let is_video = matches!(look, Some(thumbs::Look::Video { .. }));
         let playing_this = is_audio && self.audio_engine.is_playing_path(&path);
         let tile = Tile::new(
             id,
@@ -721,6 +738,17 @@ impl Gallery {
             tile.audition(playing_this, move |_, cx| {
                 drop(gallery_weak.update(cx, |this, cx| {
                     this.toggle_inline_audition(Arc::clone(&aud_path), cx);
+                }));
+            })
+        } else {
+            tile
+        };
+        let tile = if is_video {
+            let scrub_idx = self.scrub.and_then(|(n, ix)| (n == id).then_some(ix));
+            let gallery_weak = cx.weak_entity();
+            tile.scrub(scrub_idx, move |frame_idx, _, cx| {
+                drop(gallery_weak.update(cx, |this, cx| {
+                    this.scrub_video(id, frame_idx, cx);
                 }));
             })
         } else {

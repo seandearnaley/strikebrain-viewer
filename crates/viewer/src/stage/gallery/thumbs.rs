@@ -43,6 +43,11 @@ pub(crate) enum Look {
         bpm: Option<u32>,
         musical_key: Option<String>,
     },
+    /// A cached contact-strip of keyframes for a video file.
+    Video {
+        frames: Vec<Arc<RenderImage>>,
+        duration_ms: u64,
+    },
     /// The top of a text file.
     Text(SharedString),
     /// The file's kind: the file view cannot show it.
@@ -58,6 +63,14 @@ impl std::fmt::Debug for Look {
             } => f
                 .debug_struct("Audio")
                 .field("size", &image.size(0))
+                .field("duration_ms", duration_ms)
+                .finish_non_exhaustive(),
+            Self::Video {
+                frames,
+                duration_ms,
+            } => f
+                .debug_struct("Video")
+                .field("frames", &frames.len())
                 .field("duration_ms", duration_ms)
                 .finish_non_exhaustive(),
             Self::Text(head) => f.debug_tuple("Text").field(&head.len()).finish(),
@@ -179,6 +192,18 @@ impl Thumbs {
                 Some(stamp),
                 true,
             ),
+            Read::Video {
+                stamp,
+                frames,
+                duration_ms,
+            } => (
+                Look::Video {
+                    frames,
+                    duration_ms,
+                },
+                Some(stamp),
+                true,
+            ),
             Read::Text { stamp, head } => (Look::Text(head), Some(stamp), false),
             Read::Unsupported { stamp } => (Look::Icon, stamp, false),
         };
@@ -187,6 +212,10 @@ impl Thumbs {
                 Look::Picture(image) | Look::Audio { image, .. } => {
                     image.as_bytes(0).map_or(0, <[u8]>::len)
                 }
+                Look::Video { frames, .. } => frames
+                    .iter()
+                    .map(|f| f.as_bytes(0).map_or(0, <[u8]>::len))
+                    .sum(),
                 Look::Text(head) => head.len(),
                 Look::Icon => 0,
             };
@@ -200,9 +229,10 @@ impl Thumbs {
         self.cache
             .insert(path, entry, cost)
             .into_iter()
-            .filter_map(|evicted| match evicted.look {
-                Look::Picture(image) | Look::Audio { image, .. } => Some(image),
-                Look::Text(_) | Look::Icon => None,
+            .flat_map(|evicted| match evicted.look {
+                Look::Picture(image) | Look::Audio { image, .. } => vec![image],
+                Look::Video { frames, .. } => frames,
+                Look::Text(_) | Look::Icon => Vec::new(),
             })
             .collect()
     }
@@ -211,9 +241,10 @@ impl Thumbs {
     pub(crate) fn drain(&mut self) -> Vec<Arc<RenderImage>> {
         self.cache
             .drain()
-            .filter_map(|entry| match entry.look {
-                Look::Picture(image) | Look::Audio { image, .. } => Some(image),
-                Look::Text(_) | Look::Icon => None,
+            .flat_map(|entry| match entry.look {
+                Look::Picture(image) | Look::Audio { image, .. } => vec![image],
+                Look::Video { frames, .. } => frames,
+                Look::Text(_) | Look::Icon => Vec::new(),
             })
             .collect()
     }
@@ -234,6 +265,14 @@ impl Thumbs {
             .iter()
             .filter_map(|(_, entry)| match &entry.look {
                 Look::Picture(image) | Look::Audio { image, .. } => {
+                    let size = image.size(0);
+                    Some((
+                        u32::try_from(size.width.0).unwrap_or_default(),
+                        u32::try_from(size.height.0).unwrap_or_default(),
+                    ))
+                }
+                Look::Video { frames, .. } => {
+                    let image = frames.first()?;
                     let size = image.size(0);
                     Some((
                         u32::try_from(size.width.0).unwrap_or_default(),

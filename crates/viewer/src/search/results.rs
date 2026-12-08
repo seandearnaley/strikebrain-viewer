@@ -1,5 +1,7 @@
 //! Result types, media-kind predicate, and display sorting for hybrid search.
-use explorer::{KindFilter, compare_names, is_audio_extension, is_image_extension};
+use explorer::{
+    KindFilter, compare_names, is_audio_extension, is_image_extension, is_video_extension,
+};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +23,8 @@ impl MediaKind {
             Self::Image
         } else if is_audio_extension(ext) {
             Self::Audio
+        } else if is_video_extension(ext) {
+            Self::Video
         } else {
             Self::Text
         }
@@ -42,13 +46,11 @@ impl MediaKind {
             Some(3) => Self::Video,
             _ => match image {
                 Some(true) => Self::Image,
-                Some(false) => {
-                    if Self::from_path(path) == Self::Audio {
-                        Self::Audio
-                    } else {
-                        Self::Text
-                    }
-                }
+                Some(false) => match Self::from_path(path) {
+                    Self::Audio => Self::Audio,
+                    Self::Video => Self::Video,
+                    Self::Image | Self::Text => Self::Text,
+                },
                 None => Self::from_path(path),
             },
         }
@@ -59,6 +61,7 @@ impl MediaKind {
             KindFilter::All => true,
             KindFilter::Images => matches!(self, Self::Image),
             KindFilter::Audio => matches!(self, Self::Audio),
+            KindFilter::Video => matches!(self, Self::Video),
             KindFilter::Text => matches!(self, Self::Text),
         }
     }
@@ -119,6 +122,10 @@ impl Hit {
 
     pub(crate) const fn is_audio(&self) -> bool {
         matches!(self.kind, MediaKind::Audio)
+    }
+
+    pub(crate) const fn is_video(&self) -> bool {
+        matches!(self.kind, MediaKind::Video)
     }
 }
 

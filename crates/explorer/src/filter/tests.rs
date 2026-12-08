@@ -234,6 +234,8 @@ fn kinds_pass_images_or_text_by_extension() {
         "dir/h.webp",
         "samples/kick.wav",
         "samples/pad.FLAC",
+        "clips/reel.mp4",
+        "clips/intro.MKV",
     ];
     let (tree, images) = run(&paths, "", KindFilter::Images);
     assert!(images.is_active());
@@ -245,6 +247,11 @@ fn kinds_pass_images_or_text_by_extension() {
     assert_eq!(
         visible(&tree, &audio),
         ["samples", "samples/kick.wav", "samples/pad.FLAC"]
+    );
+    let (tree, video) = run(&paths, "", KindFilter::Video);
+    assert_eq!(
+        visible(&tree, &video),
+        ["clips", "clips/intro.MKV", "clips/reel.mp4"]
     );
     let (tree, text) = run(&paths, "", KindFilter::Text);
     assert_eq!(visible(&tree, &text), [".env", "c.rs", "d"]);
@@ -401,6 +408,7 @@ fn queries() -> impl Strategy<Value = (String, KindFilter)> {
                 KindFilter::All,
                 KindFilter::Images,
                 KindFilter::Audio,
+                KindFilter::Video,
                 KindFilter::Text,
             ][..],
         ),

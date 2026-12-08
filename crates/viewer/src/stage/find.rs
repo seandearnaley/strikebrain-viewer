@@ -149,6 +149,7 @@ impl Stage {
             Content::Blank
             | Content::Image(..)
             | Content::Audio(_)
+            | Content::Video(_)
             | Content::Unsupported { .. } => {}
         }
         cx.notify();
@@ -258,6 +259,7 @@ impl Stage {
             Content::Blank
             | Content::Image(..)
             | Content::Audio(_)
+            | Content::Video(_)
             | Content::Unsupported { .. } => {}
         }
         cx.notify();
@@ -283,6 +285,7 @@ impl Stage {
             Content::Blank
             | Content::Image(..)
             | Content::Audio(_)
+            | Content::Video(_)
             | Content::Unsupported { .. } => (0, 0),
         }
     }
@@ -770,5 +773,84 @@ mod tests {
             "expected second timestamp jump to seek >= 4000 ms, got {} ms",
             probe2.audio_position_ms()
         );
+    }
+
+    #[gpui_kit::test]
+    fn opening_timestamped_video_search_hit_seeks_video_player_to_matched_moment(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use image::{Rgb, RgbImage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let mkv = root.join("scene_reel.mkv");
+        let frames = vec![
+            (0_u64, RgbImage::from_pixel(160, 90, Rgb([220, 40, 40]))),
+            (2_000_u64, RgbImage::from_pixel(160, 90, Rgb([40, 210, 50]))),
+            (4_000_u64, RgbImage::from_pixel(160, 90, Rgb([40, 60, 230]))),
+        ];
+        crate::video::decode::write_test_mkv(&mkv, &frames, None).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        size(px(1000.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        crate::AppView::with_session(
+                            crate::Launch::Folders(vec![root.clone()]),
+                            crate::Session::default(),
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+
+        // Simulate opening a timestamped video search hit matched @ 0:02 (2,000 ms).
+        cx.update_window(window, |_, _, cx| {
+            let state = view.read(cx).state().clone();
+            state.update(cx, |s, cx| {
+                s.open_search(cx);
+                s.open_search_hit(&mkv, None, Some(2_000), false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        let probe = cx.update(|cx| view.read(cx).stage_probe(cx));
+        assert_eq!(probe.video_frames(), 3);
+        assert_eq!(probe.video_duration_ms(), 6_000);
+        assert_eq!(probe.video_position_ms(), 2_000);
+
+        // Jumping to a later matched frame on the already-open video seeks immediately.
+        cx.update_window(window, |_, _, cx| {
+            let state = view.read(cx).state().clone();
+            state.update(cx, |s, cx| {
+                s.open_search_hit(&mkv, None, Some(4_000), false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let probe2 = cx.update(|cx| view.read(cx).stage_probe(cx));
+        assert_eq!(probe2.video_position_ms(), 4_000);
     }
 }

@@ -52,6 +52,7 @@ mod loading;
 mod render;
 pub(crate) mod search;
 mod text;
+mod video;
 mod zoom;
 
 use std::path::Path;
@@ -79,6 +80,7 @@ use images::StageImages;
 use load::Stamp;
 use search::StageSearch;
 use text::{Scroll, TextViews};
+use video::{VideoProbe, VideoView};
 
 /// How much loaded text the stage keeps: 32 MB.
 const TEXT_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -159,6 +161,8 @@ enum Content {
     Image(File, u64),
     /// An audio file played in the Stage Waveform Player.
     Audio(File),
+    /// A video file played in the Stage Video Preview Player.
+    Video(File),
     Markdown(File),
     Code(File),
     Unsupported {
@@ -224,6 +228,7 @@ pub struct StageProbe {
     scroll: f32,
     wraps: bool,
     audio: AudioProbe,
+    video: VideoProbe,
 }
 
 impl StageProbe {
@@ -311,6 +316,30 @@ impl StageProbe {
     pub fn audio_duration_ms(&self) -> u64 {
         self.audio.duration_ms
     }
+
+    /// Whether the Stage video preview player is currently playing.
+    #[must_use]
+    pub fn video_playing(&self) -> bool {
+        self.video.playing
+    }
+
+    /// Active video playhead position in milliseconds.
+    #[must_use]
+    pub fn video_position_ms(&self) -> u64 {
+        self.video.position_ms
+    }
+
+    /// Active video duration in milliseconds.
+    #[must_use]
+    pub fn video_duration_ms(&self) -> u64 {
+        self.video.duration_ms
+    }
+
+    /// Number of decoded frames currently loaded in the Stage video preview player.
+    #[must_use]
+    pub fn video_frames(&self) -> usize {
+        self.video.frames
+    }
 }
 
 /// The stage pane. See the module docs.
@@ -328,6 +357,7 @@ pub(crate) struct Stage {
     images: Entity<StageImages>,
     audio_engine: AudioEngine,
     audio: Entity<AudioView>,
+    video: Entity<VideoView>,
     zoom: zoom::Zoom,
     texts: Lru<Arc<Path>, CachedText>,
     text_views: TextViews,
@@ -386,6 +416,10 @@ impl Stage {
             let eng = audio_engine.clone();
             cx.new(|cx| AudioView::new(eng, cx))
         };
+        let video = {
+            let eng = audio_engine.clone();
+            cx.new(|cx| VideoView::new(eng, cx))
+        };
         let gallery = {
             let (state, focus, disk_cache, eng) = (
                 state.clone(),
@@ -418,6 +452,7 @@ impl Stage {
             images: cx.new(StageImages::new),
             audio_engine,
             audio,
+            video,
             zoom: zoom::Zoom::default(),
             texts: Lru::new(TEXT_CACHE_BYTES),
             text_views,
@@ -469,6 +504,7 @@ impl Stage {
             Content::Blank
             | Content::Image(..)
             | Content::Audio(_)
+            | Content::Video(_)
             | Content::Unsupported { .. } => px(0.),
         };
         let audio_snap = self.audio_engine.snapshot();
@@ -489,6 +525,7 @@ impl Stage {
                 position_ms: audio_snap.position_ms,
                 duration_ms: audio_snap.duration_ms,
             },
+            video: self.video.read(cx).probe(),
         }
     }
 
@@ -503,13 +540,15 @@ impl Stage {
     }
 
     fn present(&mut self, _: &Present, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.asked.presenting
-            && !self.asked.gallery
-            && self.asked.folder.is_none()
-            && matches!(self.content, Content::Audio(_))
-        {
-            self.audio.update(cx, AudioView::toggle_play);
-            return;
+        if !self.asked.presenting && !self.asked.gallery && self.asked.folder.is_none() {
+            if matches!(self.content, Content::Audio(_)) {
+                self.audio.update(cx, AudioView::toggle_play);
+                return;
+            }
+            if matches!(self.content, Content::Video(_)) {
+                self.video.update(cx, VideoView::toggle_play);
+                return;
+            }
         }
         self.state.update(cx, AppState::start_presenting);
     }
@@ -517,6 +556,8 @@ impl Stage {
     fn toggle_audio_play(&mut self, _: &ToggleAudioPlay, _: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.content, Content::Audio(_)) {
             self.audio.update(cx, AudioView::toggle_play);
+        } else if matches!(self.content, Content::Video(_)) {
+            self.video.update(cx, VideoView::toggle_play);
         }
     }
 
@@ -529,6 +570,8 @@ impl Stage {
     fn toggle_audio_mute(&mut self, _: &ToggleAudioMute, _: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.content, Content::Audio(_)) {
             self.audio.update(cx, AudioView::toggle_mute);
+        } else if matches!(self.content, Content::Video(_)) {
+            self.video.update(cx, VideoView::toggle_mute);
         }
     }
 
@@ -591,6 +634,8 @@ impl Stage {
                 Some(explorer::KindFilter::Images)
             } else if explorer::is_audio_extension(ext) {
                 Some(explorer::KindFilter::Audio)
+            } else if explorer::is_video_extension(ext) {
+                Some(explorer::KindFilter::Video)
             } else {
                 None
             };
@@ -609,6 +654,7 @@ impl Stage {
             Content::Blank
             | Content::Image(..)
             | Content::Audio(_)
+            | Content::Video(_)
             | Content::Unsupported { .. } => {}
         }
     }

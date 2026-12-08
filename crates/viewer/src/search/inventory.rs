@@ -3,7 +3,7 @@
 use anyhow::Context as _;
 use explorer::{
     Kind, KindFilter, NodeId, Tree, Viewer, is_audio_extension, is_binary_extension,
-    is_image_extension,
+    is_image_extension, is_video_extension,
 };
 use std::collections::VecDeque;
 use std::io::Read as _;
@@ -32,6 +32,7 @@ impl Group {
 pub(super) struct Inventory {
     images: Group,
     audio: Group,
+    videos: Group,
     text: Group,
     pub(super) unreadable: bool,
 }
@@ -78,6 +79,8 @@ impl Inventory {
                 .unwrap_or_default();
             if is_audio_extension(ext) {
                 inventory.audio.pending.push_back(id);
+            } else if is_video_extension(ext) {
+                inventory.videos.pending.push_back(id);
             } else if !is_binary_extension(ext) && !ext.eq_ignore_ascii_case("svg") {
                 let media = if ext.is_empty() {
                     let path = tree.abs_path(id);
@@ -105,7 +108,8 @@ impl Inventory {
         match media {
             MediaKind::Image => &mut self.images,
             MediaKind::Audio => &mut self.audio,
-            MediaKind::Text | MediaKind::Video => &mut self.text,
+            MediaKind::Video => &mut self.videos,
+            MediaKind::Text => &mut self.text,
         }
     }
 
@@ -142,11 +146,14 @@ impl Inventory {
             KindFilter::Text => MediaKind::Text,
             KindFilter::Images => MediaKind::Image,
             KindFilter::Audio => MediaKind::Audio,
+            KindFilter::Video => MediaKind::Video,
             KindFilter::All => {
                 if !self.images.pending.is_empty() {
                     MediaKind::Image
                 } else if !self.audio.pending.is_empty() {
                     MediaKind::Audio
+                } else if !self.videos.pending.is_empty() {
+                    MediaKind::Video
                 } else {
                     MediaKind::Text
                 }
@@ -178,6 +185,7 @@ impl Inventory {
     pub(super) fn finished(&self) -> bool {
         self.images.pending.is_empty()
             && self.audio.pending.is_empty()
+            && self.videos.pending.is_empty()
             && self.text.pending.is_empty()
     }
 
@@ -189,6 +197,7 @@ impl Inventory {
         for (kind, group) in [
             (KindFilter::Images, &self.images),
             (KindFilter::Audio, &self.audio),
+            (KindFilter::Video, &self.videos),
             (KindFilter::Text, &self.text),
         ] {
             if query.kind == kind || query.kind == KindFilter::All {
@@ -217,6 +226,7 @@ fn sniff(path: &Path) -> anyhow::Result<MediaKind> {
     Ok(match explorer::viewer_for("", &head) {
         Viewer::Image => MediaKind::Image,
         Viewer::Audio => MediaKind::Audio,
+        Viewer::Video => MediaKind::Video,
         Viewer::Markdown | Viewer::Code | Viewer::Unsupported => MediaKind::Text,
     })
 }

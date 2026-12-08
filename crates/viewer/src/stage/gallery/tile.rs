@@ -8,7 +8,9 @@
 //! sidebar's selection language (revealed on hover, selection, or focus ring), and
 //! folder tiles carry subtle item-count badges.
 
+use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use explorer::{Check, Kind, NodeId};
 use gpui_kit::assets::IconName as AssetIcon;
@@ -16,9 +18,10 @@ use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, IntoElement, MouseButton, ObjectFit, ParentElement as _,
-    Pixels, RenderOnce, Role, SharedString, Size, StatefulInteractiveElement, Styled as _,
-    StyledImage as _, TestSupportExt as _, Window, div, img, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, IntoElement, MouseButton, MouseMoveEvent,
+    ObjectFit, ParentElement as _, Pixels, RenderImage, RenderOnce, Role, SharedString, Size,
+    StatefulInteractiveElement, Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas,
+    div, img, prelude::*, px,
 };
 
 use super::grid::{NAME_GAP, NAME_LINE};
@@ -40,6 +43,7 @@ const RING_OFFSET: Pixels = px(3.);
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type ToggleHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 type HoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+type ScrubHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// How the tile shows keyboard focus.
@@ -80,6 +84,8 @@ pub(crate) struct Tile {
     on_toggle_check: Option<ToggleHandler>,
     on_hover: Option<HoverHandler>,
     audition: Option<TileAudition>,
+    scrub_index: Option<usize>,
+    on_scrub: Option<ScrubHandler>,
     context_menu: Option<MenuBuilder>,
 }
 
@@ -110,8 +116,21 @@ impl Tile {
             on_toggle_check: None,
             on_hover: None,
             audition: None,
+            scrub_index: None,
+            on_scrub: None,
             context_menu: None,
         }
+    }
+
+    /// Attaches horizontal hover-scrubbing state for video contact-strip tiles.
+    pub(crate) fn scrub(
+        mut self,
+        index: Option<usize>,
+        on_scrub: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.scrub_index = index;
+        self.on_scrub = Some(Rc::new(on_scrub));
+        self
     }
 
     /// Attaches an inline hover audition toggle callback for audio tiles.
@@ -226,6 +245,10 @@ impl Tile {
                 bpm,
                 musical_key,
             } => self.render_audio_content(image, duration_ms, bpm, musical_key, cx),
+            Look::Video {
+                frames,
+                duration_ms,
+            } => self.render_video_content(&frames, duration_ms, cx),
             Look::Text(head) => div()
                 .id("tile-text")
                 .test_support()
@@ -379,7 +402,7 @@ impl Tile {
 
     fn render_audio_content(
         &self,
-        image: std::sync::Arc<gpui_kit::RenderImage>,
+        image: Arc<RenderImage>,
         duration_ms: u64,
         bpm: Option<u32>,
         musical_key: Option<String>,
@@ -447,6 +470,64 @@ impl Tile {
                             .child(duration),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_video_content(
+        &self,
+        frames: &[Arc<RenderImage>],
+        duration_ms: u64,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let count = frames.len().max(1);
+        let active_idx = self.scrub_index.unwrap_or(0).min(count - 1);
+        let image = frames.get(active_idx).cloned();
+        let (inset, fit) = match self.crop {
+            TileCrop::Fit => (px(0.), ObjectFit::Contain),
+            TileCrop::Fill => (px(0.), ObjectFit::Cover),
+        };
+        let bounds_cell = Rc::new(Cell::new(Bounds::default()));
+        let bounds_paint = Rc::clone(&bounds_cell);
+        let on_scrub = self.on_scrub.clone();
+        let current_scrub = self.scrub_index;
+
+        div()
+            .id("tile-video")
+            .test_support()
+            .role(Role::Image)
+            .aria_label(format!("Video {}", self.name))
+            .absolute()
+            .inset_0()
+            .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.72 } else { 0.82 }))
+            .when_some(image, |slot, frame| {
+                slot.child(
+                    div()
+                        .absolute()
+                        .inset(inset)
+                        .flex()
+                        .child(img(frame).size_full().object_fit(fit)),
+                )
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds_paint.set(bounds),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .when_some(on_scrub, |el, handler| {
+                el.on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
+                    if let Some(idx) = scrub_frame_index(bounds_cell.get(), ev.position.x, count)
+                        && current_scrub != Some(idx)
+                    {
+                        handler(idx, window, cx);
+                    }
+                })
+            })
+            .child(render_video_badges(duration_ms, cx))
+            .children(render_video_scrub_bar(self.scrub_index, count, cx))
             .into_any_element()
     }
 
@@ -614,4 +695,88 @@ impl RenderOnce for Tile {
             tile.into_any_element()
         }
     }
+}
+
+fn scrub_frame_index(bounds: Bounds<Pixels>, x: Pixels, count: usize) -> Option<usize> {
+    if count <= 1 {
+        return None;
+    }
+    let width: f32 = bounds.size.width.into();
+    if width <= 1.0 {
+        return None;
+    }
+    let ox: f32 = bounds.origin.x.into();
+    let mx: f32 = x.into();
+    let frac = ((mx - ox) / width).clamp(0.0, 0.9999);
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped fraction maps into 0..count frame index"
+    )]
+    let idx = (frac * count as f32).floor() as usize;
+    Some(idx.min(count - 1))
+}
+
+fn render_video_badges(duration_ms: u64, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let duration: SharedString = crate::audio::format_duration_ms(duration_ms, false).into();
+    h_flex()
+        .absolute()
+        .bottom_1p5()
+        .left_1p5()
+        .right_1p5()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme.background.opacity(0.84))
+                .child(
+                    Icon::new(AssetIcon::Film)
+                        .size_3()
+                        .text_color(theme.foreground),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme.background.opacity(0.84))
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(10.))
+                .line_height(px(12.))
+                .font_features(TABULAR_FIGURES.clone())
+                .text_color(theme.foreground)
+                .child(duration),
+        )
+}
+
+fn render_video_scrub_bar(
+    scrub_index: Option<usize>,
+    count: usize,
+    cx: &App,
+) -> Option<impl IntoElement + use<>> {
+    let idx = scrub_index.filter(|_| count > 1)?;
+    let theme = cx.theme();
+    #[expect(clippy::cast_precision_loss, reason = "scrub bar progress ratio")]
+    let pct = ((idx + 1) as f32 / count as f32).clamp(0.0, 1.0);
+    Some(
+        div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(2.5))
+            .bg(theme.background.opacity(0.45))
+            .child(div().h_full().w(gpui_kit::relative(pct)).bg(theme.primary)),
+    )
 }

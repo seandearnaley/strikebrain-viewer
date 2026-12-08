@@ -76,9 +76,15 @@ pub(crate) fn build(
                 inventory.record_file(media, outcome, || tree.path_from(top, id))?;
             } else {
                 let outcome = log.processing(relative, || {
+                    let target = encoder::EncodeTarget {
+                        abs_path: &path,
+                        relative_path: relative,
+                        kind: media,
+                        audio_vectors_enabled,
+                    };
                     db.checkpoint(&path, media, false, |file| {
                         encoded_any = true;
-                        encoder::encode_file(&actor, file, media, cancel, relative, log, |d, t| {
+                        encoder::encode_file(&actor, file, &target, cancel, log, |d, t| {
                             if t == 0 || last.elapsed() >= Duration::from_millis(100) {
                                 publish(Progress {
                                     counts: inventory.processing(&query, tree.name(id), d, t),

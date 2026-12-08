@@ -41,6 +41,7 @@ mod sidebar;
 mod stage;
 mod timing;
 mod updates;
+mod video;
 mod watch;
 
 use std::path::{Path, PathBuf};

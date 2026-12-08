@@ -67,6 +67,12 @@ pub(crate) enum Read {
         bpm: Option<u32>,
         musical_key: Option<String>,
     },
+    /// A cached contact-strip of keyframes for a video file.
+    Video {
+        stamp: Stamp,
+        frames: Vec<Arc<RenderImage>>,
+        duration_ms: u64,
+    },
     /// The top of a text, code or Markdown file.
     Text { stamp: Stamp, head: SharedString },
     /// Anything the file view cannot show: its kind's icon.
@@ -89,6 +95,15 @@ impl std::fmt::Debug for Read {
             } => f
                 .debug_struct("Audio")
                 .field("size", &image.size(0))
+                .field("duration_ms", duration_ms)
+                .finish_non_exhaustive(),
+            Self::Video {
+                frames,
+                duration_ms,
+                ..
+            } => f
+                .debug_struct("Video")
+                .field("frames", &frames.len())
                 .field("duration_ms", duration_ms)
                 .finish_non_exhaustive(),
             Self::Text { head, .. } => f.debug_struct("Text").field("head", head).finish(),
@@ -139,32 +154,10 @@ fn try_read(
         .and_then(|e| e.to_str())
         .unwrap_or_default();
     let has_image_ext = explorer::is_image_extension(ext);
-    let has_audio_ext = explorer::is_audio_extension(ext);
-    if has_image_ext
-        && meta_stamp.len() <= IMAGE_LIMIT
-        && !stopped()
-        && let Some(cache) = cache
-        && let Some((image, whole)) = cache.get(path, meta_stamp, fit)
+    if !stopped()
+        && let Some(fast) = try_read_fast_path(path, ext, meta_stamp, fit, cache)
     {
-        return Ok(Read::Image {
-            stamp: meta_stamp,
-            image,
-            whole,
-        });
-    }
-    if has_audio_ext
-        && meta_stamp.len() <= crate::audio::AUDIO_FILE_LIMIT
-        && !stopped()
-        && let Some((image, meta)) =
-            crate::audio::waveform_thumbnail_cached(path, meta_stamp, fit, cache)
-    {
-        return Ok(Read::Audio {
-            stamp: meta_stamp,
-            image,
-            duration_ms: meta.duration_ms,
-            bpm: meta.bpm,
-            musical_key: meta.musical_key,
-        });
+        return Ok(fast);
     }
     let Some((mut file, metadata)) = open_regular(path)? else {
         return Ok(Read::Unsupported { stamp: None });
@@ -217,12 +210,68 @@ fn try_read(
             },
             None => unsupported,
         },
+        Viewer::Video if stamp.len() > crate::video::VIDEO_FILE_LIMIT => unsupported,
+        Viewer::Video if stopped() => Read::Stopped,
+        Viewer::Video => match crate::video::video_contact_strip_cached(path, stamp, fit, cache) {
+            Some(strip) => Read::Video {
+                stamp,
+                frames: strip.frames,
+                duration_ms: strip.duration_ms,
+            },
+            None => unsupported,
+        },
         _ if stamp.len() > TEXT_LIMIT => unsupported,
         _ => Read::Text {
             stamp,
             head: head(&bytes, stamp.len() <= HEAD_LEN as u64),
         },
     })
+}
+
+/// Attempts to satisfy a tile read directly from extension + disk cache before
+/// opening the file to sniff headers.
+fn try_read_fast_path(
+    path: &Path,
+    ext: &str,
+    stamp: Stamp,
+    fit: (u32, u32),
+    cache: Option<&DiskCache>,
+) -> Option<Read> {
+    if explorer::is_image_extension(ext)
+        && stamp.len() <= IMAGE_LIMIT
+        && let Some(cache) = cache
+        && let Some((image, whole)) = cache.get(path, stamp, fit)
+    {
+        return Some(Read::Image {
+            stamp,
+            image,
+            whole,
+        });
+    }
+    if explorer::is_audio_extension(ext)
+        && stamp.len() <= crate::audio::AUDIO_FILE_LIMIT
+        && let Some((image, meta)) =
+            crate::audio::waveform_thumbnail_cached(path, stamp, fit, cache)
+    {
+        return Some(Read::Audio {
+            stamp,
+            image,
+            duration_ms: meta.duration_ms,
+            bpm: meta.bpm,
+            musical_key: meta.musical_key,
+        });
+    }
+    if explorer::is_video_extension(ext)
+        && stamp.len() <= crate::video::VIDEO_FILE_LIMIT
+        && let Some(strip) = crate::video::video_contact_strip_cached(path, stamp, fit, cache)
+    {
+        return Some(Read::Video {
+            stamp,
+            frames: strip.frames,
+            duration_ms: strip.duration_ms,
+        });
+    }
+    None
 }
 
 /// Reads the rest of a picture of `len` bytes after `bytes`, its head, into

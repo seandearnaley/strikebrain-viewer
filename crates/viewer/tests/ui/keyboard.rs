@@ -218,7 +218,7 @@ fn escape_in_the_tree_clears_the_query_and_the_kind(cx: &mut TestAppContext) {
     type_query(cx, handle, "a.md");
     // Text files only.
     cx.update_window(handle, |_, window, cx| {
-        window.within("kind").click(ElementId::from(3usize), cx);
+        window.within("kind").click(ElementId::from(4usize), cx);
     })
     .unwrap();
     press(cx, handle, "tab");

@@ -715,6 +715,7 @@ impl MultiRootVectors {
             KindFilter::All => self.entries.len(),
             KindFilter::Images => self.counts[MediaKind::Image.as_index()],
             KindFilter::Audio => self.counts[MediaKind::Audio.as_index()],
+            KindFilter::Video => self.counts[MediaKind::Video.as_index()],
             KindFilter::Text => self.counts[MediaKind::Text.as_index()],
         }
     }
@@ -1499,5 +1500,58 @@ mod tests {
         assert_eq!(fused.len(), 1);
         assert_eq!(fused[0].path, wav);
         assert!(fused[0].provenance.lexical);
+    }
+
+    #[test]
+    fn video_semantic_ranking_filters_by_kind_and_returns_matched_frame_timestamp() {
+        use super::super::results::SegmentSpan;
+
+        let clip = PathBuf::from("/workspace/broll/city_reel.mp4");
+        let photo = PathBuf::from("/workspace/broll/city_still.png");
+        let mut clip_vecs = Vec::new();
+        // Frame 0 @ 0 ms orthogonal, Frame 1 @ 8_500 ms matches query strongly, Frame 2 @ 18_000 ms weak.
+        clip_vecs.extend(blend_f16(0, 1, 0.05));
+        clip_vecs.extend(blend_f16(0, 1, 0.94));
+        clip_vecs.extend(blend_f16(0, 1, 0.25));
+        let clip_spans = vec![
+            SegmentSpan {
+                start_ms: 0,
+                end_ms: 8_500,
+            },
+            SegmentSpan {
+                start_ms: 8_500,
+                end_ms: 18_000,
+            },
+            SegmentSpan {
+                start_ms: 18_000,
+                end_ms: 25_000,
+            },
+        ];
+
+        let entries = vec![
+            Entry {
+                hit: make_hit(clip.to_str().unwrap(), false),
+                vectors: clip_vecs,
+                spans: clip_spans,
+            },
+            Entry {
+                hit: make_hit(photo.to_str().unwrap(), true),
+                vectors: blend_f16(0, 1, 0.96),
+                spans: Vec::new(),
+            },
+        ];
+
+        let query = unit_vec(0);
+        let video_only = rank_semantic(&entries, &query, KindFilter::Video, 10);
+        assert_eq!(video_only.len(), 1);
+        assert_eq!(video_only[0].path, clip);
+        assert_eq!(video_only[0].kind, MediaKind::Video);
+        assert_eq!(
+            video_only[0].span,
+            Some(SegmentSpan {
+                start_ms: 8_500,
+                end_ms: 18_000
+            })
+        );
     }
 }

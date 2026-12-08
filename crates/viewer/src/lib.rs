@@ -17,6 +17,7 @@ mod state;
 mod theme;
 mod title_bar;
 mod update;
+pub(crate) mod video;
 
 pub use app::{AppView, EXPLORER_MIN_WIDTH, EXPLORER_WIDTH, SAVE_DELAY, STAGE_MIN_WIDTH, Session};
 pub use assets::AppAssets;

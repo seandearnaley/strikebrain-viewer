@@ -44,6 +44,7 @@ impl Stage {
             self.load = None;
             self.preload = None;
             self.audio.update(cx, super::audio::AudioView::clear);
+            self.video.update(cx, super::video::VideoView::clear);
             cx.notify();
             return;
         }
@@ -55,6 +56,7 @@ impl Stage {
             self.load = None;
             self.preload = None;
             self.audio.update(cx, super::audio::AudioView::clear);
+            self.video.update(cx, super::video::VideoView::clear);
             self.focus_from_view(window, cx);
             self.content = Content::Blank;
             self.showing = None;
@@ -65,6 +67,7 @@ impl Stage {
             self.load = None;
             self.preload = None;
             self.audio.update(cx, super::audio::AudioView::clear);
+            self.video.update(cx, super::video::VideoView::clear);
             if !was.gallery {
                 self.zoom = super::zoom::Zoom::default();
                 self.focus_from_view(window, cx);
@@ -174,6 +177,7 @@ impl Stage {
                 // as it is, scrolled, with its selection and focus.
                 if let Content::Image(shown, _)
                 | Content::Audio(shown)
+                | Content::Video(shown)
                 | Content::Markdown(shown)
                 | Content::Code(shown) = &mut self.content
                 {
@@ -207,40 +211,31 @@ impl Stage {
                 let showing = Showing::new(&file, Viewer::Audio, Some(stamp));
                 (Content::Audio(file), showing)
             }
+            Loaded::Video { stamp, preview } => {
+                let start_ms = self.take_seek_for(&file.path, cx).unwrap_or(0);
+                self.video.update(cx, |video, cx| {
+                    video.show(
+                        Arc::clone(&file.path),
+                        file.name.clone(),
+                        stamp.len(),
+                        *preview,
+                        start_ms,
+                        cx,
+                    );
+                });
+                let showing = Showing::new(&file, Viewer::Video, Some(stamp));
+                (Content::Video(file), showing)
+            }
             Loaded::Text {
                 viewer,
                 stamp,
                 text,
             } => {
-                let text = if let Some(text) = text {
-                    let entry = CachedText {
-                        stamp,
-                        text: text.clone(),
-                    };
-                    self.texts.insert(Arc::clone(&file.path), entry, text.len());
-                    text
-                } else if let Some(cached) = self.texts.get(&file.path) {
-                    cached.text.clone()
-                } else {
-                    // Gone since the read started: read it whole.
+                let Some(pair) = self.apply_loaded_text(file, viewer, stamp, text, window, cx)
+                else {
                     return self.start_load(window, cx);
                 };
-                let showing = Showing::new(&file, viewer, Some(stamp));
-                if viewer == Viewer::Markdown {
-                    self.text_views.show_markdown(&file.path, stamp, &text, cx);
-                    (Content::Markdown(file), showing)
-                } else {
-                    self.text_views.show_code(
-                        &file.path,
-                        stamp,
-                        &text,
-                        &file.language,
-                        file.prose,
-                        window,
-                        cx,
-                    );
-                    (Content::Code(file), showing)
-                }
+                pair
             }
             Loaded::Unsupported { len } => {
                 let showing = Showing::new(&file, Viewer::Unsupported, None);
@@ -257,12 +252,52 @@ impl Stage {
         if !matches!(content, Content::Audio(_)) {
             self.audio.update(cx, super::audio::AudioView::clear);
         }
+        if !matches!(content, Content::Video(_)) {
+            self.video.update(cx, super::video::VideoView::clear);
+        }
         self.loads += 1;
         self.show(content, Some(showing), window, cx);
         self.reveal_fragment(window, cx);
         self.reveal_match(window, cx);
         self.reveal_seek(cx);
         self.preload_neighbours(window, cx);
+    }
+
+    fn apply_loaded_text(
+        &mut self,
+        file: File,
+        viewer: Viewer,
+        stamp: Stamp,
+        text: Option<gpui_kit::SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Content, Showing)> {
+        let text = if let Some(text) = text {
+            let entry = CachedText {
+                stamp,
+                text: text.clone(),
+            };
+            self.texts.insert(Arc::clone(&file.path), entry, text.len());
+            text
+        } else {
+            self.texts.get(&file.path)?.text.clone()
+        };
+        let showing = Showing::new(&file, viewer, Some(stamp));
+        if viewer == Viewer::Markdown {
+            self.text_views.show_markdown(&file.path, stamp, &text, cx);
+            Some((Content::Markdown(file), showing))
+        } else {
+            self.text_views.show_code(
+                &file.path,
+                stamp,
+                &text,
+                &file.language,
+                file.prose,
+                window,
+                cx,
+            );
+            Some((Content::Code(file), showing))
+        }
     }
 
     fn take_seek_for(&self, path: &Path, cx: &mut Context<Self>) -> Option<u64> {
@@ -280,10 +315,18 @@ impl Stage {
     }
 
     fn reveal_seek(&mut self, cx: &mut Context<Self>) {
-        if let Content::Audio(file) = &self.content
-            && let Some(ms) = self.take_seek_for(&file.path, cx)
-        {
-            self.audio.update(cx, |audio, cx| audio.seek_ms(ms, cx));
+        match &self.content {
+            Content::Audio(file) => {
+                if let Some(ms) = self.take_seek_for(&file.path, cx) {
+                    self.audio.update(cx, |audio, cx| audio.seek_ms(ms, cx));
+                }
+            }
+            Content::Video(file) => {
+                if let Some(ms) = self.take_seek_for(&file.path, cx) {
+                    self.video.update(cx, |video, cx| video.seek_ms(ms, cx));
+                }
+            }
+            _ => {}
         }
     }
 

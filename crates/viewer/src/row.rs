@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use explorer::{
     Check, Kind, NodeId, RowView, format_size, is_audio_extension, is_binary_extension,
-    is_image_extension,
+    is_image_extension, is_video_extension,
 };
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState, RoleOverride};
@@ -603,6 +603,8 @@ pub(crate) fn file_icon(extension: &str) -> AssetIcon {
         AssetIcon::FileImage
     } else if is_audio_extension(extension) {
         AssetIcon::FileMusic
+    } else if is_video_extension(extension) {
+        AssetIcon::FilePlay
     } else if matches!(
         extension,
         "" | "txt"
@@ -660,6 +662,9 @@ mod tests {
         assert_eq!(file_icon("wav"), AssetIcon::FileMusic);
         assert_eq!(file_icon("flac"), AssetIcon::FileMusic);
         assert_eq!(file_icon("opus"), AssetIcon::FileMusic);
+        assert_eq!(file_icon("mp4"), AssetIcon::FilePlay);
+        assert_eq!(file_icon("mkv"), AssetIcon::FilePlay);
+        assert_eq!(file_icon("mov"), AssetIcon::FilePlay);
         assert_eq!(file_icon("md"), AssetIcon::FileText);
         assert_eq!(file_icon("txt"), AssetIcon::FileText);
         assert_eq!(file_icon(""), AssetIcon::FileText);

@@ -1,0 +1,1292 @@
+//! Pure-Rust cross-platform video demuxing (`symphonia` ISO-MP4 & MKV/WebM)
+//! and frame decoding (`rust_h264` H.264/AVC + MJPEG), with a safe optional
+//! external `ffmpeg` CLI fallback for codecs not natively decoded in pure Rust
+//! (HEVC, VP8, VP9, AV1, `ProRes`).
+
+use std::fs::File;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+use fast_image_resize::images::Image;
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use gpui_kit::RenderImage;
+use image::{Frame, ImageFormat, RgbImage, RgbaImage};
+use rust_h264::decoder::{ChromaFormat, Decoder as H264Decoder, Frame as H264Frame};
+use rust_h264::nal::{NalUnitType, parse_annex_b, parse_avcc, parse_avcc_config};
+use symphonia::core::codecs::CodecParameters;
+use symphonia::core::codecs::video::well_known::{self, extra_data};
+use symphonia::core::codecs::video::{VideoCodecId, VideoCodecParameters};
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::{MetadataOptions, StandardTag};
+use symphonia::core::units::{Time, TimeBase};
+
+use crate::audio::{DecodedAudio, decode_audio};
+
+/// Maximum video file size inspected by the viewer: 4 GB.
+pub(crate) const VIDEO_FILE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum frames held in RAM for the Stage Video Preview Player.
+const MAX_STAGE_FRAMES: usize = 96;
+
+/// Maximum display dimension (width or height) for decoded Stage preview frames.
+const MAX_STAGE_DIM: u32 = 960;
+
+/// Maximum H.264 packets scanned after a coarse seek to locate the next picture.
+const MAX_PACKETS_PER_SEEK: usize = 90;
+
+/// Maximum sequential packets decoded for a short video clip.
+const MAX_SEQUENTIAL_PACKETS: usize = 450;
+
+/// Technical metadata extracted from a video container.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct VideoMetadata {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) duration_ms: u64,
+    pub(crate) fps: Option<f32>,
+    pub(crate) codec: String,
+    pub(crate) has_audio: bool,
+    pub(crate) title: Option<String>,
+}
+
+impl VideoMetadata {
+    /// Resolution label (e.g. `1920×1080`), or empty when unknown.
+    #[must_use]
+    pub(crate) fn resolution_label(&self) -> String {
+        if self.width > 0 && self.height > 0 {
+            format!("{}×{}", self.width, self.height)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Rounded frame-rate label (e.g. `24 fps` or `29.97 fps`).
+    #[must_use]
+    pub(crate) fn fps_label(&self) -> Option<String> {
+        let fps = self.fps?;
+        if !fps.is_finite() || fps < 1.0 {
+            return None;
+        }
+        let nearest = fps.round();
+        if (fps - nearest).abs() < 0.05 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "fps is verified in 1.0..=240.0 before rounding"
+            )]
+            Some(format!("{} fps", nearest as u32))
+        } else {
+            Some(format!("{fps:.2} fps"))
+        }
+    }
+
+    /// Lexical metadata text for SQLite FTS5 indexing.
+    #[must_use]
+    pub(crate) fn fts_text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(title) = &self.title {
+            parts.push(title.clone());
+        }
+        if !self.codec.is_empty() {
+            parts.push(self.codec.clone());
+        }
+        if self.width > 0 && self.height > 0 {
+            parts.push(format!("{}x{}", self.width, self.height));
+        }
+        parts.join(" ")
+    }
+}
+
+/// One decoded RGB8 video frame with its presentation timestamp in milliseconds.
+#[derive(Clone, Debug)]
+pub(crate) struct DecodedVideoFrame {
+    pub(crate) timestamp_ms: u64,
+    pub(crate) image: RgbImage,
+}
+
+/// One GPU-ready BGRA8 frame for the Stage Video Preview Player.
+#[derive(Clone)]
+pub(crate) struct StageVideoFrame {
+    pub(crate) timestamp_ms: u64,
+    pub(crate) image: Arc<RenderImage>,
+}
+
+impl PartialEq for StageVideoFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestamp_ms == other.timestamp_ms && Arc::ptr_eq(&self.image, &other.image)
+    }
+}
+
+/// Complete Stage Video Preview Player payload: metadata, ready-to-render
+/// playback/scrubbing frames, and optional synchronized audio track.
+#[derive(Clone, PartialEq)]
+pub(crate) struct VideoPreview {
+    pub(crate) metadata: VideoMetadata,
+    pub(crate) frames: Vec<StageVideoFrame>,
+    pub(crate) audio: Option<DecodedAudio>,
+}
+
+impl std::fmt::Debug for VideoPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoPreview")
+            .field("metadata", &self.metadata)
+            .field("frames", &self.frames.len())
+            .field("has_audio_decoded", &self.audio.is_some())
+            .finish()
+    }
+}
+
+fn codec_label(id: VideoCodecId) -> &'static str {
+    if id == well_known::CODEC_ID_H264 {
+        "H.264"
+    } else if id == well_known::CODEC_ID_HEVC {
+        "HEVC"
+    } else if id == well_known::CODEC_ID_VP9 {
+        "VP9"
+    } else if id == well_known::CODEC_ID_VP8 {
+        "VP8"
+    } else if id == well_known::CODEC_ID_AV1 {
+        "AV1"
+    } else if id == well_known::CODEC_ID_MJPEG {
+        "MJPEG"
+    } else if id == well_known::CODEC_ID_MPEG4 {
+        "MPEG-4"
+    } else if id == well_known::CODEC_ID_THEORA {
+        "Theora"
+    } else {
+        "Video"
+    }
+}
+
+fn time_to_ms(t: Time) -> u64 {
+    u64::try_from(t.as_millis()).unwrap_or(0)
+}
+
+fn open_container(path: &Path) -> Result<Box<dyn FormatReader>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    ensure!(len <= VIDEO_FILE_LIMIT, "video file exceeds size limit");
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("probe video container: {e}"))
+}
+
+fn read_container_info(
+    format: &mut dyn FormatReader,
+) -> Result<(VideoMetadata, u32, VideoCodecParameters, Option<TimeBase>)> {
+    let track = format
+        .default_track(TrackType::Video)
+        .ok_or_else(|| anyhow!("no video track found"))?;
+    let track_id = track.id;
+    let time_base = track.time_base;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(CodecParameters::video)
+        .ok_or_else(|| anyhow!("track missing video codec parameters"))?
+        .clone();
+
+    let track_dur_ms = match (track.duration, track.time_base) {
+        (Some(dur), Some(tb)) => Some(time_to_ms(tb.calc_duration_saturating(dur))),
+        _ => None,
+    };
+    let media = format.media_info();
+    let media_dur_ms = match (media.duration, media.time_base) {
+        (Some(dur), Some(tb)) => Some(time_to_ms(tb.calc_duration_saturating(dur))),
+        _ => None,
+    };
+    let audio_dur_ms = format.default_track(TrackType::Audio).and_then(|a| {
+        let dur = a.duration?;
+        let tb = a.time_base?;
+        Some(time_to_ms(tb.calc_duration_saturating(dur)))
+    });
+    let duration_ms = track_dur_ms
+        .filter(|&d| d > 0)
+        .or_else(|| media_dur_ms.filter(|&d| d > 0))
+        .or(audio_dur_ms)
+        .unwrap_or(0);
+
+    let fps = match (track.num_frames, duration_ms) {
+        (Some(frames), dur) if frames > 0 && dur > 0 => {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "frame rate ratio for display metadata"
+            )]
+            let rate = (frames as f64 / (dur as f64 / 1000.0)) as f32;
+            (1.0..=240.0).contains(&rate).then_some(rate)
+        }
+        _ => None,
+    };
+
+    let mut title = None;
+    if let Some(rev) = format.metadata().current() {
+        for tag in rev
+            .media
+            .tags
+            .iter()
+            .chain(rev.per_track.iter().flat_map(|t| t.metadata.tags.iter()))
+        {
+            if let Some(StandardTag::TrackTitle(v)) = &tag.std {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    title = Some(trimmed.to_owned());
+                    break;
+                }
+            }
+        }
+    }
+
+    let meta = VideoMetadata {
+        width: u32::from(params.width.unwrap_or(0)),
+        height: u32::from(params.height.unwrap_or(0)),
+        duration_ms,
+        fps,
+        codec: codec_label(params.codec).to_owned(),
+        has_audio: format.default_track(TrackType::Audio).is_some(),
+        title,
+    };
+    Ok((meta, track_id, params, time_base))
+}
+
+/// Fast header-only probe reading video container metadata without decoding frames.
+pub(crate) fn probe_video_metadata(path: &Path) -> Result<VideoMetadata> {
+    if let Ok(mut format) = open_container(path)
+        && let Ok((meta, _, _, _)) = read_container_info(format.as_mut())
+    {
+        return Ok(meta);
+    }
+    probe_with_ffprobe(path)
+}
+
+/// Extracts up to `max_frames` evenly sampled RGB8 frames (each bounded to
+/// `max_dim` on its longest edge) along with container metadata.
+pub(crate) fn extract_sampled_frames(
+    path: &Path,
+    max_frames: usize,
+    max_dim: u32,
+) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
+    let target = max_frames.max(1);
+    let mut format = match open_container(path) {
+        Ok(fmt) => fmt,
+        Err(err) => {
+            if let Ok(meta) = probe_with_ffprobe(path) {
+                let frames = extract_frames_ffmpeg(path, meta.duration_ms, target, max_dim);
+                return Ok((meta, frames));
+            }
+            return Err(err);
+        }
+    };
+    let (mut meta, track_id, params, time_base) = read_container_info(format.as_mut())?;
+
+    let mut frames = if params.codec == well_known::CODEC_ID_MJPEG {
+        decode_mjpeg_sampled(
+            format.as_mut(),
+            track_id,
+            time_base,
+            target,
+            max_dim,
+            &mut meta,
+        )
+    } else if params.codec == well_known::CODEC_ID_H264 {
+        decode_h264_sampled(
+            format.as_mut(),
+            track_id,
+            &params,
+            time_base,
+            target,
+            max_dim,
+            &mut meta,
+        )
+    } else {
+        Vec::new()
+    };
+
+    // Fallback to optional external `ffmpeg` on PATH for codecs not decoded in
+    // pure Rust (HEVC, VP8, VP9, AV1, ProRes), with zero GPL/LGPL linking.
+    if frames.is_empty() {
+        frames = extract_frames_ffmpeg(path, meta.duration_ms, target, max_dim);
+    }
+
+    if let Some(first) = frames.first()
+        && (meta.width == 0 || meta.height == 0)
+    {
+        meta.width = first.image.width();
+        meta.height = first.image.height();
+    }
+    if meta.duration_ms == 0
+        && let Some(last) = frames.last()
+    {
+        meta.duration_ms = last.timestamp_ms;
+    }
+
+    Ok((meta, frames))
+}
+
+/// Extracts representative frames for `EmbeddingGemma` 2 visual indexing (`ENG-17`),
+/// filtering out near-duplicate consecutive static frames so the frame budget
+/// focuses on distinct visual moments across the clip.
+pub(crate) fn extract_index_frames(
+    path: &Path,
+    max_frames: usize,
+) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
+    // Request a slightly denser pool and deduplicate near-identical static frames.
+    let pool_size = max_frames.saturating_mul(2).min(24).max(max_frames);
+    let (meta, pool) = extract_sampled_frames(path, pool_size, 512)?;
+    if pool.len() <= max_frames {
+        return Ok((meta, pool));
+    }
+    let mut kept: Vec<DecodedVideoFrame> = Vec::with_capacity(max_frames);
+    for frame in &pool {
+        if kept
+            .last()
+            .is_none_or(|prev| mean_luma_diff(&prev.image, &frame.image) >= 6.0)
+        {
+            kept.push(frame.clone());
+        }
+    }
+    if kept.len() > max_frames {
+        kept = pick_evenly(kept, max_frames);
+    } else if kept.is_empty()
+        && let Some(first) = pool.into_iter().next()
+    {
+        kept.push(first);
+    }
+    Ok((meta, kept))
+}
+
+/// Decodes a complete Stage Video Preview Player bundle (display-sized BGRA8
+/// frames + container metadata + optional synchronized audio track).
+pub(crate) fn decode_video_preview(path: &Path) -> Result<VideoPreview> {
+    let (meta, rgb_frames) = extract_sampled_frames(path, MAX_STAGE_FRAMES, MAX_STAGE_DIM)?;
+    let frames: Vec<StageVideoFrame> = rgb_frames
+        .into_iter()
+        .map(|f| StageVideoFrame {
+            timestamp_ms: f.timestamp_ms,
+            image: rgb_to_render_image(&f.image),
+        })
+        .collect();
+    let audio = if meta.has_audio {
+        decode_audio(path, 64).ok()
+    } else {
+        None
+    };
+    Ok(VideoPreview {
+        metadata: meta,
+        frames,
+        audio,
+    })
+}
+
+fn decode_mjpeg_sampled(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    time_base: Option<TimeBase>,
+    max_frames: usize,
+    max_dim: u32,
+    meta: &mut VideoMetadata,
+) -> Vec<DecodedVideoFrame> {
+    let mut raw_packets: Vec<(u64, Box<[u8]>)> = Vec::new();
+    let mut last_end_ms = 0u64;
+    let mut packet_idx = 0u64;
+
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id != track_id {
+            continue;
+        }
+        let ts_ms = time_base.map_or(packet_idx.saturating_mul(33), |tb| {
+            time_to_ms(tb.calc_time_saturating(packet.pts))
+        });
+        let dur_ms = time_base.map_or(33, |tb| time_to_ms(tb.calc_duration_saturating(packet.dur)));
+        last_end_ms = last_end_ms.max(ts_ms.saturating_add(dur_ms));
+        packet_idx += 1;
+        raw_packets.push((ts_ms, packet.data));
+        if raw_packets.len() >= MAX_SEQUENTIAL_PACKETS * 4 {
+            break;
+        }
+    }
+
+    if meta.duration_ms == 0 && last_end_ms > 0 {
+        meta.duration_ms = last_end_ms;
+    }
+    if meta.fps.is_none() && packet_idx > 1 && meta.duration_ms > 0 {
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "estimated fps from decoded packet count"
+        )]
+        let est = (packet_idx as f64 / (meta.duration_ms as f64 / 1000.0)) as f32;
+        if (1.0..=240.0).contains(&est) {
+            meta.fps = Some(est);
+        }
+    }
+
+    let chosen = pick_evenly(raw_packets, max_frames);
+    let mut out = Vec::with_capacity(chosen.len());
+    for (ts_ms, data) in chosen {
+        if let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Jpeg) {
+            let rgb = resize_rgb_max(img.into_rgb8(), max_dim);
+            out.push(DecodedVideoFrame {
+                timestamp_ms: ts_ms,
+                image: rgb,
+            });
+        }
+    }
+    out
+}
+
+fn decode_h264_sampled(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    params: &VideoCodecParameters,
+    time_base: Option<TimeBase>,
+    max_frames: usize,
+    max_dim: u32,
+    meta: &mut VideoMetadata,
+) -> Vec<DecodedVideoFrame> {
+    let avcc_bytes = params
+        .extra_data
+        .iter()
+        .find(|e| e.id == extra_data::VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG)
+        .or_else(|| params.extra_data.first())
+        .map(|e| e.data.as_ref());
+
+    // For long videos (>15 s) with a known duration, seek directly to target
+    // timestamps so thumbnails & index frames stay fast even on 2-hour movies.
+    if meta.duration_ms > 15_000 && max_frames <= 24 {
+        let seek_targets = target_timestamps(meta.duration_ms, max_frames);
+        let mut seek_frames = Vec::with_capacity(seek_targets.len());
+        for ts_ms in seek_targets {
+            if let Some(frame) =
+                decode_h264_at_seek(format, track_id, avcc_bytes, time_base, ts_ms, max_dim)
+            {
+                seek_frames.push(frame);
+            }
+        }
+        if !seek_frames.is_empty() {
+            return seek_frames;
+        }
+        let _rewound = format.seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: Time::from_millis_u64(0),
+                track_id: Some(track_id),
+            },
+        );
+    }
+
+    decode_h264_sequential(
+        format, track_id, avcc_bytes, time_base, max_frames, max_dim, meta,
+    )
+}
+
+fn make_h264_decoder(avcc_bytes: Option<&[u8]>) -> (H264Decoder, Option<usize>) {
+    let mut decoder = H264Decoder::new();
+    let mut length_size = None;
+    if let Some(raw) = avcc_bytes
+        && let Ok(cfg) = parse_avcc_config(raw)
+    {
+        length_size = Some(cfg.length_size);
+        for nal in cfg.sps_nals.iter().chain(cfg.pps_nals.iter()) {
+            let _ok = decoder.decode_nal(nal);
+        }
+    }
+    (decoder, length_size)
+}
+
+fn decode_h264_at_seek(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    avcc_bytes: Option<&[u8]>,
+    time_base: Option<TimeBase>,
+    target_ms: u64,
+    max_dim: u32,
+) -> Option<DecodedVideoFrame> {
+    format
+        .seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: Time::from_millis_u64(target_ms),
+                track_id: Some(track_id),
+            },
+        )
+        .ok()?;
+    let (mut decoder, length_size) = make_h264_decoder(avcc_bytes);
+    let mut seen_idr = false;
+    let mut last_ts = target_ms;
+
+    for _ in 0..MAX_PACKETS_PER_SEEK {
+        let Ok(Some(packet)) = format.next_packet() else {
+            break;
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let ts_ms = time_base.map_or(target_ms, |tb| {
+            time_to_ms(tb.calc_time_saturating(packet.pts))
+        });
+        let nals = if let Some(ls) = length_size {
+            parse_avcc(&packet.data, ls)
+        } else {
+            parse_annex_b(&packet.data)
+        };
+        for nal in &nals {
+            if nal.nal_unit_type == NalUnitType::SliceIdr {
+                seen_idr = true;
+            }
+            if !seen_idr
+                && !matches!(
+                    nal.nal_unit_type,
+                    NalUnitType::Sps | NalUnitType::Pps | NalUnitType::Sei
+                )
+            {
+                continue;
+            }
+            if let Ok(Some(frame)) = decoder.decode_nal(nal) {
+                return Some(DecodedVideoFrame {
+                    timestamp_ms: last_ts,
+                    image: resize_rgb_max(yuv_frame_to_rgb(&frame), max_dim),
+                });
+            }
+        }
+        if seen_idr {
+            last_ts = ts_ms;
+            if let Some(frame) = decoder.flush() {
+                return Some(DecodedVideoFrame {
+                    timestamp_ms: ts_ms,
+                    image: resize_rgb_max(yuv_frame_to_rgb(&frame), max_dim),
+                });
+            }
+        }
+    }
+    decoder.flush().map(|frame| DecodedVideoFrame {
+        timestamp_ms: last_ts,
+        image: resize_rgb_max(yuv_frame_to_rgb(&frame), max_dim),
+    })
+}
+
+fn decode_h264_sequential(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    avcc_bytes: Option<&[u8]>,
+    time_base: Option<TimeBase>,
+    max_frames: usize,
+    max_dim: u32,
+    meta: &mut VideoMetadata,
+) -> Vec<DecodedVideoFrame> {
+    let (mut decoder, length_size) = make_h264_decoder(avcc_bytes);
+    let mut gop: Vec<(i32, u64, H264Frame)> = Vec::new();
+    let mut pictures: Vec<(u64, H264Frame)> = Vec::new();
+    let mut prev_ts = 0u64;
+    let mut last_end_ms = 0u64;
+    let mut packets_read = 0usize;
+
+    let flush_gop = |gop: &mut Vec<(i32, u64, H264Frame)>, out: &mut Vec<(u64, H264Frame)>| {
+        gop.sort_by_key(|(poc, _, _)| *poc);
+        for (_, ts, frame) in gop.drain(..) {
+            out.push((ts, frame));
+        }
+    };
+
+    while packets_read < MAX_SEQUENTIAL_PACKETS {
+        let Ok(Some(packet)) = format.next_packet() else {
+            break;
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let ts_ms = time_base.map_or((packets_read as u64).saturating_mul(33), |tb| {
+            time_to_ms(tb.calc_time_saturating(packet.pts))
+        });
+        let dur_ms = time_base.map_or(33, |tb| time_to_ms(tb.calc_duration_saturating(packet.dur)));
+        last_end_ms = last_end_ms.max(ts_ms.saturating_add(dur_ms));
+        packets_read += 1;
+
+        let nals = if let Some(ls) = length_size {
+            parse_avcc(&packet.data, ls)
+        } else {
+            parse_annex_b(&packet.data)
+        };
+        for nal in &nals {
+            let is_idr = nal.nal_unit_type == NalUnitType::SliceIdr;
+            if let Ok(Some(frame)) = decoder.decode_nal(nal) {
+                gop.push((frame.pic_order_cnt, prev_ts, frame));
+            }
+            if is_idr && !gop.is_empty() {
+                flush_gop(&mut gop, &mut pictures);
+            }
+        }
+        prev_ts = ts_ms;
+    }
+    if let Some(frame) = decoder.flush() {
+        gop.push((frame.pic_order_cnt, prev_ts, frame));
+    }
+    flush_gop(&mut gop, &mut pictures);
+
+    if meta.duration_ms == 0 && last_end_ms > 0 {
+        meta.duration_ms = last_end_ms;
+    }
+    if meta.fps.is_none() && pictures.len() > 1 && meta.duration_ms > 0 {
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "estimated fps from decoded frame count"
+        )]
+        let est = (pictures.len() as f64 / (meta.duration_ms as f64 / 1000.0)) as f32;
+        if (1.0..=240.0).contains(&est) {
+            meta.fps = Some(est);
+        }
+    }
+
+    pick_evenly(pictures, max_frames)
+        .into_iter()
+        .map(|(ts_ms, frame)| DecodedVideoFrame {
+            timestamp_ms: ts_ms,
+            image: resize_rgb_max(yuv_frame_to_rgb(&frame), max_dim),
+        })
+        .collect()
+}
+
+/// Converts a decoded `rust_h264` YUV (8-bit or 10-bit, 4:2:0 or 4:2:2) frame
+/// into an `RgbImage` using ITU-R BT.709 coefficients.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "clamped 0..=255 RGB channel values convert cleanly to u8"
+)]
+pub(crate) fn yuv_frame_to_rgb(frame: &H264Frame) -> RgbImage {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let chroma_w = frame.chroma_width() as usize;
+    let shift_y = usize::from(frame.chroma_format == ChromaFormat::Yuv420);
+    let bit_shift = frame.bit_depth.saturating_sub(8);
+    let mut rgb = vec![0u8; width.saturating_mul(height).saturating_mul(3)];
+
+    for row in 0..height {
+        let chroma_row = (row >> shift_y) * chroma_w;
+        let luma_row = row * width;
+        for col in 0..width {
+            let chroma_col = col >> 1;
+            let luma_sample = i32::from(frame.sample(&frame.y, luma_row + col) >> bit_shift);
+            let blue_diff = i32::from(frame.sample(&frame.u, chroma_row + chroma_col) >> bit_shift);
+            let red_diff = i32::from(frame.sample(&frame.v, chroma_row + chroma_col) >> bit_shift);
+
+            let luma = (luma_sample - 16).max(0);
+            let chroma_u = blue_diff - 128;
+            let chroma_v = red_diff - 128;
+
+            // Fixed-point BT.709 limited-range YCbCr -> RGB.
+            let red = ((298 * luma + 459 * chroma_v + 128) >> 8).clamp(0, 255) as u8;
+            let green =
+                ((298 * luma - 55 * chroma_u - 136 * chroma_v + 128) >> 8).clamp(0, 255) as u8;
+            let blue = ((298 * luma + 541 * chroma_u + 128) >> 8).clamp(0, 255) as u8;
+
+            let out = (luma_row + col) * 3;
+            rgb[out] = red;
+            rgb[out + 1] = green;
+            rgb[out + 2] = blue;
+        }
+    }
+    RgbImage::from_raw(frame.width, frame.height, rgb)
+        .unwrap_or_else(|| RgbImage::new(frame.width.max(1), frame.height.max(1)))
+}
+
+/// Optional `ffprobe` metadata fallback when `symphonia` cannot inspect a container.
+fn probe_with_ffprobe(path: &Path) -> Result<VideoMetadata> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,width,height,codec_name,avg_frame_rate:format=duration",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .context("run ffprobe fallback")?;
+    ensure!(output.status.success(), "ffprobe failed on video");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let streams = json
+        .get("streams")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("ffprobe returned no streams"))?;
+    let stream = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(serde_json::Value::as_str) == Some("video"))
+        .ok_or_else(|| anyhow!("ffprobe returned no video stream"))?;
+    let has_audio = streams
+        .iter()
+        .any(|s| s.get("codec_type").and_then(serde_json::Value::as_str) == Some("audio"));
+    let width = u32::try_from(
+        stream
+            .get("width")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let height = u32::try_from(
+        stream
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let codec = stream
+        .get("codec_name")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| "Video".to_owned(), str::to_uppercase);
+    let fps = stream
+        .get("avg_frame_rate")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_fraction);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "duration seconds clamped non-negative before ms conversion"
+    )]
+    let duration_ms = json
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .map_or(0, |secs| (secs * 1000.0).round() as u64);
+
+    Ok(VideoMetadata {
+        width,
+        height,
+        duration_ms,
+        fps,
+        codec,
+        has_audio,
+        title: None,
+    })
+}
+
+fn parse_fraction(raw: &str) -> Option<f32> {
+    let (num, den) = raw.split_once('/')?;
+    let n: f64 = num.parse().ok()?;
+    let d: f64 = den.parse().ok()?;
+    if d <= 0.0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "frame rate fraction converts to f32 for metadata"
+    )]
+    let rate = (n / d) as f32;
+    (1.0..=240.0).contains(&rate).then_some(rate)
+}
+
+/// Optional external `ffmpeg` CLI frame extractor for codecs outside pure-Rust
+/// H.264/MJPEG (HEVC, VP8, VP9, AV1, `ProRes`). Never links GPL/LGPL libraries.
+fn extract_frames_ffmpeg(
+    path: &Path,
+    duration_ms: u64,
+    max_frames: usize,
+    max_dim: u32,
+) -> Vec<DecodedVideoFrame> {
+    let targets = target_timestamps(duration_ms, max_frames.min(16));
+    let scale_filter = format!(
+        "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+    );
+    let mut frames = Vec::with_capacity(targets.len());
+    for ts_ms in targets {
+        #[expect(clippy::cast_precision_loss, reason = "seek offset in seconds")]
+        let ss = format!("{:.3}", ts_ms as f64 / 1000.0);
+        let Ok(output) = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                &ss,
+                "-i",
+            ])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &scale_filter,
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "4",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            break;
+        };
+        if !output.status.success() || output.stdout.is_empty() {
+            continue;
+        }
+        if let Ok(img) = image::load_from_memory_with_format(&output.stdout, ImageFormat::Jpeg) {
+            frames.push(DecodedVideoFrame {
+                timestamp_ms: ts_ms,
+                image: img.into_rgb8(),
+            });
+        }
+    }
+    frames
+}
+
+fn target_timestamps(duration_ms: u64, count: usize) -> Vec<u64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if duration_ms == 0 || count == 1 {
+        return vec![duration_ms / 10];
+    }
+    // Span 5%..95% of duration so black fade-in/fade-out endpoints are avoided.
+    let start = duration_ms / 20;
+    let span = duration_ms.saturating_sub(start.saturating_mul(2)).max(1);
+    (0..count)
+        .map(|i| start + span.saturating_mul(i as u64) / ((count - 1) as u64))
+        .collect()
+}
+
+fn pick_evenly<T>(mut items: Vec<T>, count: usize) -> Vec<T> {
+    if items.len() <= count || count == 0 {
+        return items;
+    }
+    if count == 1 {
+        return items.into_iter().take(1).collect();
+    }
+    let total = items.len();
+    let mut keep = vec![false; total];
+    for i in 0..count {
+        let idx = i * (total - 1) / (count - 1);
+        keep[idx] = true;
+    }
+    let mut out = Vec::with_capacity(count);
+    for (idx, item) in items.drain(..).enumerate() {
+        if keep[idx] {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Downscales `rgb` proportionally if either edge exceeds `max_dim`.
+pub(crate) fn resize_rgb_max(rgb: RgbImage, max_dim: u32) -> RgbImage {
+    let (w, h) = rgb.dimensions();
+    if max_dim == 0 || (w <= max_dim && h <= max_dim) || w == 0 || h == 0 {
+        return rgb;
+    }
+    let scale = f64::from(max_dim) / f64::from(w.max(h));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "scale <= 1.0 preserves positive u32 bounds"
+    )]
+    let (dst_w, dst_h) = (
+        (f64::from(w) * scale).round().max(1.0) as u32,
+        (f64::from(h) * scale).round().max(1.0) as u32,
+    );
+    let Ok(src) = Image::from_vec_u8(w, h, rgb.into_raw(), PixelType::U8x3) else {
+        return RgbImage::new(dst_w, dst_h);
+    };
+    let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    if resizer.resize(&src, &mut dst, Some(&opts)).is_err() {
+        return RgbImage::new(dst_w, dst_h);
+    }
+    RgbImage::from_raw(dst_w, dst_h, dst.into_vec()).unwrap_or_else(|| RgbImage::new(dst_w, dst_h))
+}
+
+/// Converts an `RgbImage` into a GPUI `RenderImage` (BGRA8 premultiplied opaque).
+pub(crate) fn rgb_to_render_image(rgb: &RgbImage) -> Arc<RenderImage> {
+    let (w, h) = rgb.dimensions();
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for p in rgb.pixels() {
+        bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+    }
+    let rgba = RgbaImage::from_raw(w, h, bgra).expect("BGRA buffer matches dimensions");
+    Arc::new(RenderImage::new(vec![Frame::new(rgba)]))
+}
+
+fn mean_luma_diff(a: &RgbImage, b: &RgbImage) -> f32 {
+    if a.dimensions() != b.dimensions() {
+        return 255.0;
+    }
+    let a_raw = a.as_raw();
+    let b_raw = b.as_raw();
+    // Sample every 16th pixel for fast scene-change estimation.
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for idx in (0..a_raw.len().saturating_sub(2)).step_by(48) {
+        let la =
+            (u32::from(a_raw[idx]) + u32::from(a_raw[idx + 1]) * 2 + u32::from(a_raw[idx + 2])) / 4;
+        let lb =
+            (u32::from(b_raw[idx]) + u32::from(b_raw[idx + 1]) * 2 + u32::from(b_raw[idx + 2])) / 4;
+        sum += u64::from(la.abs_diff(lb));
+        count += 1;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "luma diff average")]
+    {
+        sum as f32 / count as f32
+    }
+}
+
+/// Writes a valid Matroska (`.mkv`) video container with a `V_MJPEG` video
+/// track (real JPEG-encoded RGB frames at exact timestamps) and an optional
+/// 16-bit mono PCM audio track (`A_PCM/INT/LIT`).
+///
+/// Used by deterministic cross-platform tests and offscreen `just shot`
+/// renders without requiring external `ffmpeg` binaries or GPU hardware.
+#[cfg(test)]
+pub(crate) fn write_test_mkv(
+    path: &Path,
+    frames: &[(u64, RgbImage)],
+    audio_pcm_16k: Option<&[i16]>,
+) -> Result<()> {
+    use image::codecs::jpeg::JpegEncoder;
+    use std::io::Cursor;
+
+    ensure!(!frames.is_empty(), "test mkv requires at least one frame");
+    let (width, height) = frames[0].1.dimensions();
+    let last_ts = frames.last().map_or(0, |(ts, _)| *ts);
+    let step_ms = if frames.len() > 1 {
+        frames[1].0.saturating_sub(frames[0].0).max(33)
+    } else {
+        100
+    };
+    let duration_ms = last_ts.saturating_add(step_ms);
+
+    let mut jpegs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(frames.len());
+    for (ts, img) in frames {
+        let mut buf = Cursor::new(Vec::new());
+        JpegEncoder::new_with_quality(&mut buf, 85).encode_image(img)?;
+        jpegs.push((*ts, buf.into_inner()));
+    }
+
+    // EBML Header
+    let mut ebml_body = Vec::new();
+    ebml_uint(&mut ebml_body, &[0x42, 0x86], 1); // EBMLVersion
+    ebml_uint(&mut ebml_body, &[0x42, 0xF7], 1); // EBMLReadVersion
+    ebml_uint(&mut ebml_body, &[0x42, 0xF2], 4); // EBMLMaxIDLength
+    ebml_uint(&mut ebml_body, &[0x42, 0xF3], 8); // EBMLMaxSizeLength
+    ebml_bytes(&mut ebml_body, &[0x42, 0x82], b"matroska"); // DocType
+    ebml_uint(&mut ebml_body, &[0x42, 0x87], 4); // DocTypeVersion
+    ebml_uint(&mut ebml_body, &[0x42, 0x85], 2); // DocTypeReadVersion
+
+    // Segment Info
+    let mut info_body = Vec::new();
+    ebml_uint(&mut info_body, &[0x2A, 0xD7, 0xB1], 1_000_000); // TimestampScale = 1 ms
+    #[expect(clippy::cast_precision_loss, reason = "test fixture duration in ms")]
+    ebml_f64(&mut info_body, &[0x44, 0x89], duration_ms as f64);
+    ebml_bytes(&mut info_body, &[0x4D, 0x80], b"strikebrain"); // MuxingApp
+    ebml_bytes(&mut info_body, &[0x57, 0x41], b"strikebrain"); // WritingApp
+
+    let tracks_body = build_test_mkv_tracks(width, height, audio_pcm_16k.is_some());
+
+    // Clusters: one cluster per 25 s keeps SimpleBlock i16 relative timestamps in range.
+    let mut clusters = Vec::new();
+    let mut cur_cluster_start: Option<u64> = None;
+    let mut cur_cluster = Vec::new();
+
+    let flush_cluster = |clusters: &mut Vec<u8>, body: &mut Vec<u8>| {
+        if !body.is_empty() {
+            ebml_element(clusters, &[0x1F, 0x43, 0xB6, 0x75], body);
+            body.clear();
+        }
+    };
+
+    for (ts_ms, jpeg) in &jpegs {
+        if cur_cluster_start.is_none_or(|start| ts_ms.saturating_sub(start) > 25_000) {
+            flush_cluster(&mut clusters, &mut cur_cluster);
+            cur_cluster_start = Some(*ts_ms);
+            ebml_uint(&mut cur_cluster, &[0xE7], *ts_ms); // Cluster Timestamp
+        }
+        let rel = i16::try_from(ts_ms.saturating_sub(cur_cluster_start.unwrap_or(0))).unwrap_or(0);
+        let mut block = Vec::with_capacity(4 + jpeg.len());
+        block.push(0x81); // track 1 as VINT
+        block.extend_from_slice(&rel.to_be_bytes());
+        block.push(0x80); // keyframe flag
+        block.extend_from_slice(jpeg);
+        ebml_bytes(&mut cur_cluster, &[0xA3], &block); // SimpleBlock
+    }
+    flush_cluster(&mut clusters, &mut cur_cluster);
+
+    if let Some(pcm) = audio_pcm_16k {
+        // Emit PCM audio in 100 ms blocks (1600 samples = 3200 bytes) starting at t=0.
+        let mut audio_cluster = Vec::new();
+        ebml_uint(&mut audio_cluster, &[0xE7], 0);
+        for (idx, chunk) in pcm.chunks(1600).enumerate() {
+            let rel = i16::try_from((idx as u64).saturating_mul(100)).unwrap_or(i16::MAX);
+            let mut block = Vec::with_capacity(4 + chunk.len() * 2);
+            block.push(0x82); // track 2 as VINT
+            block.extend_from_slice(&rel.to_be_bytes());
+            block.push(0x80);
+            for &sample in chunk {
+                block.extend_from_slice(&sample.to_le_bytes());
+            }
+            ebml_bytes(&mut audio_cluster, &[0xA3], &block);
+        }
+        ebml_element(&mut clusters, &[0x1F, 0x43, 0xB6, 0x75], &audio_cluster);
+    }
+
+    let mut seg_body = Vec::new();
+    ebml_element(&mut seg_body, &[0x15, 0x49, 0xA9, 0x66], &info_body);
+    ebml_element(&mut seg_body, &[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
+    seg_body.extend_from_slice(&clusters);
+
+    let mut out = Vec::new();
+    ebml_element(&mut out, &[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+    ebml_element(&mut out, &[0x18, 0x53, 0x80, 0x67], &seg_body);
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn build_test_mkv_tracks(width: u32, height: u32, with_audio: bool) -> Vec<u8> {
+    let mut video_settings = Vec::new();
+    ebml_uint(&mut video_settings, &[0xB0], u64::from(width));
+    ebml_uint(&mut video_settings, &[0xBA], u64::from(height));
+
+    let mut video_track = Vec::new();
+    ebml_uint(&mut video_track, &[0xD7], 1);
+    ebml_uint(&mut video_track, &[0x73, 0xC5], 1);
+    ebml_uint(&mut video_track, &[0x83], 1);
+    ebml_bytes(&mut video_track, &[0x86], b"V_MJPEG");
+    ebml_element(&mut video_track, &[0xE0], &video_settings);
+
+    let mut tracks_body = Vec::new();
+    ebml_element(&mut tracks_body, &[0xAE], &video_track);
+
+    if with_audio {
+        let mut audio_settings = Vec::new();
+        ebml_f64(&mut audio_settings, &[0xB5], 16_000.0);
+        ebml_uint(&mut audio_settings, &[0x9F], 1);
+        ebml_uint(&mut audio_settings, &[0x62, 0x64], 16);
+
+        let mut audio_track = Vec::new();
+        ebml_uint(&mut audio_track, &[0xD7], 2);
+        ebml_uint(&mut audio_track, &[0x73, 0xC5], 2);
+        ebml_uint(&mut audio_track, &[0x83], 2);
+        ebml_bytes(&mut audio_track, &[0x86], b"A_PCM/INT/LIT");
+        ebml_element(&mut audio_track, &[0xE1], &audio_settings);
+        ebml_element(&mut tracks_body, &[0xAE], &audio_track);
+    }
+    tracks_body
+}
+
+#[cfg(test)]
+fn ebml_vint_size(out: &mut Vec<u8>, len: usize) {
+    let val = len as u64;
+    if val < 0x7F {
+        out.push(0x80 | u8::try_from(val).expect("val < 127"));
+    } else if val < 0x3FFF {
+        let v = 0x4000 | u16::try_from(val).expect("val < 16383");
+        out.extend_from_slice(&v.to_be_bytes());
+    } else if val < 0x001F_FFFF {
+        let v = 0x0020_0000 | u32::try_from(val).expect("val < 2^21");
+        let b = v.to_be_bytes();
+        out.extend_from_slice(&b[1..4]);
+    } else {
+        let v = 0x1000_0000 | u32::try_from(val).expect("test mkv < 256MB");
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+#[cfg(test)]
+fn ebml_element(out: &mut Vec<u8>, id: &[u8], payload: &[u8]) {
+    out.extend_from_slice(id);
+    ebml_vint_size(out, payload.len());
+    out.extend_from_slice(payload);
+}
+
+#[cfg(test)]
+fn ebml_bytes(out: &mut Vec<u8>, id: &[u8], data: &[u8]) {
+    ebml_element(out, id, data);
+}
+
+#[cfg(test)]
+fn ebml_uint(out: &mut Vec<u8>, id: &[u8], val: u64) {
+    let raw = val.to_be_bytes();
+    let first_nz = raw.iter().position(|&b| b != 0).unwrap_or(7);
+    ebml_element(out, id, &raw[first_nz..]);
+}
+
+#[cfg(test)]
+fn ebml_f64(out: &mut Vec<u8>, id: &[u8], val: f64) {
+    ebml_element(out, id, &val.to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    fn solid_rgb(w: u32, h: u32, color: [u8; 3]) -> RgbImage {
+        RgbImage::from_pixel(w, h, Rgb(color))
+    }
+
+    #[test]
+    fn probes_and_decodes_mjpeg_mkv_frames_and_embedded_audio_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene_reel.mkv");
+        let frames = vec![
+            (0_u64, solid_rgb(160, 90, [220, 40, 40])),
+            (1_000_u64, solid_rgb(160, 90, [40, 210, 50])),
+            (2_000_u64, solid_rgb(160, 90, [40, 60, 230])),
+            (3_000_u64, solid_rgb(160, 90, [230, 210, 40])),
+        ];
+        // 1 second of 16 kHz mono 440 Hz tone.
+        let pcm: Vec<i16> = (0..16_000)
+            .map(|i| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "test audio tone"
+                )]
+                let sample =
+                    ((std::f32::consts::TAU * 440.0 * i as f32 / 16_000.0).sin() * 14_000.0) as i16;
+                sample
+            })
+            .collect();
+        write_test_mkv(&path, &frames, Some(&pcm)).unwrap();
+
+        // Must demux cleanly through pure-Rust symphonia without external ffprobe/ffmpeg.
+        open_container(&path).unwrap();
+
+        let meta = probe_video_metadata(&path).unwrap();
+        assert_eq!((meta.width, meta.height), (160, 90));
+        assert_eq!(meta.codec, "MJPEG");
+        assert!(meta.has_audio);
+        assert_eq!(meta.duration_ms, 4_000);
+
+        let (sampled_meta, decoded) = extract_sampled_frames(&path, 4, 160).unwrap();
+        assert_eq!(sampled_meta.width, 160);
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0].timestamp_ms, 0);
+        assert_eq!(decoded[2].timestamp_ms, 2_000);
+        // Frame 0 is predominantly red, frame 1 green, frame 2 blue.
+        let p0 = decoded[0].image.get_pixel(80, 45);
+        let p1 = decoded[1].image.get_pixel(80, 45);
+        let p2 = decoded[2].image.get_pixel(80, 45);
+        assert!(p0[0] > 180 && p0[1] < 80);
+        assert!(p1[1] > 170 && p1[0] < 80);
+        assert!(p2[2] > 180 && p2[0] < 80);
+
+        // Full Stage preview also decodes the embedded audio track cleanly.
+        let preview = decode_video_preview(&path).unwrap();
+        assert_eq!(preview.frames.len(), 4);
+        assert!(preview.audio.is_some());
+        assert_eq!(preview.audio.unwrap().metadata.sample_rate, 16_000);
+    }
+
+    #[test]
+    fn yuv_bt709_conversion_maps_luma_and_chroma_accurately() {
+        let frame = H264Frame {
+            width: 4,
+            height: 4,
+            y: vec![235; 16], // BT.709 peak white
+            u: vec![128; 4],
+            v: vec![128; 4],
+            pic_order_cnt: 0,
+            chroma_format: ChromaFormat::Yuv420,
+            bit_depth: 8,
+        };
+        let rgb = yuv_frame_to_rgb(&frame);
+        let p = rgb.get_pixel(1, 1);
+        assert!(p[0] >= 250 && p[1] >= 250 && p[2] >= 250, "got {p:?}");
+    }
+
+    #[test]
+    fn decodes_real_h264_mp4_via_pure_rust_when_ffmpeg_generates_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("real_h264.mp4");
+        let generated = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=128x96:d=1:r=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=128x96:d=1:r=10",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "10",
+            ])
+            .arg(&mp4)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let Ok(status) = generated else {
+            return; // CI runner without external ffmpeg binary skips this smoke check.
+        };
+        if !status.success() {
+            return;
+        }
+        // Directly exercise the pure-Rust symphonia isomp4 + rust_h264 decoder
+        // (never invoking extract_frames_ffmpeg).
+        let mut format = open_container(&mp4).expect("isomp4 opens real H.264 MP4");
+        let (mut meta, track_id, params, time_base) =
+            read_container_info(format.as_mut()).expect("read H.264 metadata");
+        assert_eq!((meta.width, meta.height), (128, 96));
+        assert_eq!(meta.codec, "H.264");
+        assert!(meta.duration_ms >= 1_800);
+        let frames = decode_h264_sampled(
+            format.as_mut(),
+            track_id,
+            &params,
+            time_base,
+            4,
+            128,
+            &mut meta,
+        );
+        assert!(
+            frames.len() >= 2,
+            "expected multiple pure-Rust H.264 frames"
+        );
+        // First frame is red, last frame is blue.
+        let first = frames.first().unwrap().image.get_pixel(64, 48);
+        let last = frames.last().unwrap().image.get_pixel(64, 48);
+        assert!(
+            first[0] > 180 && first[2] < 80,
+            "first frame should be red: {first:?}"
+        );
+        assert!(
+            last[2] > 180 && last[0] < 80,
+            "last frame should be blue: {last:?}"
+        );
+    }
+}

@@ -16,7 +16,7 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context as _, Result, ensure};
 use explorer::{
     Kind, KindFilter, Tree, compare_names, is_audio_extension, is_binary_extension,
-    is_image_extension,
+    is_image_extension, is_video_extension,
 };
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
@@ -230,14 +230,18 @@ impl MemoryFts {
                 continue;
             }
             let ext = tree.extension(id);
-            let is_audio = is_audio_extension(ext);
-            if !is_audio
-                && (is_binary_extension(ext)
-                    || is_image_extension(ext)
-                    || ext.eq_ignore_ascii_case("svg"))
+            let media = if is_audio_extension(ext) {
+                MediaKind::Audio
+            } else if is_video_extension(ext) {
+                MediaKind::Video
+            } else if is_binary_extension(ext)
+                || is_image_extension(ext)
+                || ext.eq_ignore_ascii_case("svg")
             {
                 continue;
-            }
+            } else {
+                MediaKind::Text
+            };
             let abs = tree.abs_path(id);
             let Some(rel_key) = abs
                 .strip_prefix(root)
@@ -250,7 +254,7 @@ impl MemoryFts {
             collect_delta_doc(
                 &abs,
                 rel_key,
-                is_audio,
+                media,
                 &disk_rows,
                 &mut valid_disk,
                 &mut delta_docs,
@@ -342,7 +346,7 @@ impl MemoryFts {
 fn collect_delta_doc(
     abs: &Path,
     rel_key: &str,
-    is_audio: bool,
+    media: MediaKind,
     disk_rows: &HashMap<String, (i64, i64)>,
     valid_disk: &mut HashSet<String>,
     delta_docs: &mut Vec<(String, i64, i64, String)>,
@@ -350,10 +354,10 @@ fn collect_delta_doc(
     let Ok(meta) = fs::symlink_metadata(abs) else {
         return;
     };
-    let limit = if is_audio {
-        crate::audio::AUDIO_FILE_LIMIT
-    } else {
-        TEXT_LIMIT
+    let limit = match media {
+        MediaKind::Audio => crate::audio::AUDIO_FILE_LIMIT,
+        MediaKind::Video => crate::video::VIDEO_FILE_LIMIT,
+        MediaKind::Text | MediaKind::Image => TEXT_LIMIT,
     };
     if !meta.is_file() || meta.len() > limit {
         return;
@@ -364,15 +368,28 @@ fn collect_delta_doc(
         valid_disk.insert(rel_key.to_owned());
         return;
     }
-    if is_audio {
-        if let Ok(audio_meta) = crate::audio::probe_audio_metadata(abs) {
-            let fts_text = audio_meta.fts_text();
-            if !fts_text.trim().is_empty() {
-                delta_docs.push((rel_key.to_owned(), size, stamp, fts_text));
+    match media {
+        MediaKind::Audio => {
+            if let Ok(audio_meta) = crate::audio::probe_audio_metadata(abs) {
+                let fts_text = audio_meta.fts_text();
+                if !fts_text.trim().is_empty() {
+                    delta_docs.push((rel_key.to_owned(), size, stamp, fts_text));
+                }
             }
         }
-    } else if let Some((actual_size, actual_stamp, text)) = read_text_file(abs) {
-        delta_docs.push((rel_key.to_owned(), actual_size, actual_stamp, text));
+        MediaKind::Video => {
+            if let Ok(video_meta) = crate::video::probe_video_metadata(abs) {
+                let fts_text = video_meta.fts_text();
+                if !fts_text.trim().is_empty() {
+                    delta_docs.push((rel_key.to_owned(), size, stamp, fts_text));
+                }
+            }
+        }
+        MediaKind::Text | MediaKind::Image => {
+            if let Some((actual_size, actual_stamp, text)) = read_text_file(abs) {
+                delta_docs.push((rel_key.to_owned(), actual_size, actual_stamp, text));
+            }
+        }
     }
 }
 
