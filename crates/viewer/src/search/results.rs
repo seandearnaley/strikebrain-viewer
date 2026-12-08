@@ -82,6 +82,14 @@ pub(crate) struct SegmentSpan {
 pub(crate) struct Query {
     pub text: String,
     pub kind: KindFilter,
+    /// Optional example file path for cross-modal "Find Similar" search.
+    pub seed: Option<PathBuf>,
+}
+
+impl Query {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.seed.is_none()
+    }
 }
 
 /// Which retrieval signals contributed to a hybrid search hit.

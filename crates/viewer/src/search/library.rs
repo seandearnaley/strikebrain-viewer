@@ -148,7 +148,7 @@ pub(crate) enum Read {
 
 pub(crate) fn search(
     request: HybridRequest,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     commands: &Receiver<Read>,
     publish: impl FnMut(Results),
 ) -> Result<()> {

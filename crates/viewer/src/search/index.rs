@@ -626,6 +626,49 @@ pub(super) fn library_entries(
     read_entries(&db, root, scope)
 }
 
+/// Reads stored embeddings for a single file directly from `root`'s SQLite
+/// index without scanning the full table or invoking any ML runtime. Returns
+/// `None` when the file is absent from the index or modified on disk since indexing.
+pub(super) fn read_file_vectors(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    path: &Path,
+) -> Result<Option<Vec<f32>>> {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let Some(key) = relative.to_str() else {
+        return Ok(None);
+    };
+    let db_path = index_path(store, profile, root);
+    if !db_path.try_exists()? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !db.table_exists(None, "files")? {
+        return Ok(None);
+    }
+    if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
+        return Ok(None);
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    let stamp = stamp(&meta)?;
+    let Some(stored) = lookup(&db, key, size, stamp)? else {
+        return Ok(None);
+    };
+    let f16s = decode_vectors(&stored.bytes, stored.fmt)?;
+    let mut f32s = vec![0.0_f32; f16s.len()];
+    half::slice::HalfFloatSliceExt::convert_to_f32_slice(f16s.as_slice(), &mut f32s);
+    Ok(Some(f32s))
+}
+
 fn expected_meta(profile: ModelProfile) -> [(&'static str, String); 4] {
     [
         ("profile_id", profile.id().to_owned()),

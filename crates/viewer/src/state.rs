@@ -168,6 +168,10 @@ pub(crate) enum StateEvent {
     FolderAdded,
     /// Global Stage Search was opened or re-invoked (`⌘K`): focus the search input.
     SearchOpened,
+    /// Cross-modal "Find Similar" was invoked on a file: seed Stage Search with it.
+    FindSimilarRequested,
+    /// Back/Forward navigation restored a different Stage Search similarity seed.
+    SearchSeedSynced,
     /// Deferred launch restore updated the sidebar filter query out-of-band.
     FilterSynced,
 }
@@ -221,6 +225,10 @@ pub struct AppState {
     pending_link: Option<folders::PendingLink>,
     pending_match: Option<PendingMatch>,
     pending_seek: Option<PendingSeek>,
+    /// Active example file seeded into Stage Search ("Find Similar"), mirrored for history.
+    search_seed: Option<PathBuf>,
+    /// Example file queued by `find_similar` for `StageSearch` to pick up.
+    pending_similar: Option<PathBuf>,
     /// The tile with keyboard focus in the gallery, by node.
     tile: Option<NodeId>,
     /// Where `tile` was last seen in the gallery: where its focus goes if
@@ -337,6 +345,8 @@ impl AppState {
             pending_link: None,
             pending_match: None,
             pending_seek: None,
+            search_seed: None,
+            pending_similar: None,
             tile: None,
             tile_at: 0,
             gallery_changes: 0,

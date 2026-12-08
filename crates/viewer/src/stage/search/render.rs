@@ -86,10 +86,80 @@ impl StageSearch {
         if self.banner.core == BannerState::Missing {
             return true;
         }
+        let audio_seed = self
+            .seed
+            .as_deref()
+            .is_some_and(|p| MediaKind::from_path(p) == MediaKind::Audio);
         self.banner.core == BannerState::Installed
             && self.profile.supports_audio()
             && self.banner.audio == BannerState::Missing
-            && self.kind == KindFilter::Audio
+            && (self.kind == KindFilter::Audio || audio_seed)
+    }
+
+    fn render_seed_chip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let seed = self.seed.as_ref()?;
+        let theme = cx.theme();
+        let name = file_name(seed);
+        let aria: SharedString = format!("Similar to: {name}").into();
+        Some(
+            h_flex()
+                .w_full()
+                .items_center()
+                .child(
+                    h_flex()
+                        .id("search-seed-chip")
+                        .test_support()
+                        .role(Role::Group)
+                        .aria_label(aria)
+                        .max_w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .pl_2p5()
+                        .pr_1()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(theme
+                            .primary
+                            .opacity(if theme.is_dark() { 0.16 } else { 0.12 }))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.35))
+                        .child(
+                            Icon::new(Icons::Sparkles)
+                                .size_3p5()
+                                .text_color(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Similar to:"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(360.))
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(name),
+                        )
+                        .child(
+                            Button::new("search-seed-clear")
+                                .xsmall()
+                                .compact()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Clear similar file")
+                                .accessibility_label("Clear similar file")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_seed(cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -140,6 +210,7 @@ impl StageSearch {
             .border_b_1()
             .border_color(theme.border)
             .child(input_row)
+            .children(self.render_seed_chip(cx))
             .child(filter_row)
     }
 
@@ -246,7 +317,7 @@ impl StageSearch {
                     .into_any_element(),
             );
         }
-        if self.query_text(cx).is_empty() {
+        if !self.has_active_query(cx) {
             return None;
         }
         let count = self.visible.len();
@@ -589,7 +660,7 @@ impl StageSearch {
     }
 
     fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let query_empty = self.query_text(cx).is_empty();
+        let query_empty = !self.has_active_query(cx);
         let has_hits = !self.visible.is_empty();
         let container = div()
             .id("search-results")
@@ -925,7 +996,7 @@ impl StageSearch {
                 Some((id, gen_id)) => {
                     crate::context_menu::build_node_menu(menu, &menu_state, gen_id, id, None, cx)
                 }
-                None => crate::context_menu::build_path_menu(menu, menu_path.clone()),
+                None => crate::context_menu::build_path_menu(menu, &menu_state, menu_path.clone()),
             })
             .child(frame)
             .child(caption)
@@ -1005,7 +1076,7 @@ impl StageSearch {
                 Some((id, gen_id)) => {
                     crate::context_menu::build_node_menu(menu, &menu_state, gen_id, id, None, cx)
                 }
-                None => crate::context_menu::build_path_menu(menu, menu_path.clone()),
+                None => crate::context_menu::build_path_menu(menu, &menu_state, menu_path.clone()),
             })
             .child(div().w_4().flex_shrink_0().children(check))
             .child(thumb)

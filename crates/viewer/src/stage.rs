@@ -399,13 +399,29 @@ impl Stage {
         // The state changes on every key in the tree; the stage acts only
         // when what it is asked to show does.
         let observe = cx.observe_in(&state, window, |this, _, window, cx| this.sync(window, cx));
-        let state_events =
-            cx.subscribe_in(&state, window, |this, _, event: &StateEvent, window, cx| {
-                if *event == StateEvent::SearchOpened {
+        let state_events = cx.subscribe_in(
+            &state,
+            window,
+            |this, state, event: &StateEvent, window, cx| match *event {
+                StateEvent::SearchOpened => {
                     this.search
                         .update(cx, |search, cx| search.focus_input(window, cx));
                 }
-            });
+                StateEvent::FindSimilarRequested => {
+                    if let Some(path) = state.update(cx, |s, _| s.take_pending_similar()) {
+                        this.search.update(cx, |search, cx| {
+                            search.start_find_similar(path, window, cx);
+                        });
+                    }
+                }
+                StateEvent::SearchSeedSynced => {
+                    let seed = state.read(cx).search_seed().map(Path::to_path_buf);
+                    this.search
+                        .update(cx, |search, cx| search.sync_seed_from_history(seed, cx));
+                }
+                _ => {}
+            },
+        );
         let focus_handle = cx.focus_handle();
         let disk_cache = session
             .thumbnail_cache_dir
@@ -413,12 +429,12 @@ impl Stage {
             .map(|dir| Arc::new(gallery::disk_cache::DiskCache::new(dir)));
         let audio_engine = AudioEngine::new();
         let audio = {
-            let eng = audio_engine.clone();
-            cx.new(|cx| AudioView::new(eng, cx))
+            let (state, eng) = (state.clone(), audio_engine.clone());
+            cx.new(|cx| AudioView::new(state, eng, cx))
         };
         let video = {
-            let eng = audio_engine.clone();
-            cx.new(|cx| VideoView::new(eng, cx))
+            let (state, eng) = (state.clone(), audio_engine.clone());
+            cx.new(|cx| VideoView::new(state, eng, cx))
         };
         let gallery = {
             let (state, focus, disk_cache, eng) = (

@@ -146,6 +146,27 @@ pub(crate) fn seed_fts_for_test(store: &Path, root: &Path, entries: &[(&str, &st
 }
 
 #[cfg(test)]
+pub(crate) fn seed_vectors_for_test(
+    store: &Path,
+    root: &Path,
+    entries: &[(&Path, Vec<f32>, Vec<SegmentSpan>)],
+) -> Result<()> {
+    let profile = resolve_profile(Some(store), None);
+    let mut db = index::Index::open(store, profile, root)?;
+    for (path, vecs, spans) in entries {
+        let kind = MediaKind::from_path(path);
+        db.checkpoint(path, kind, false, |_| {
+            Ok(encoder::EncodedFile {
+                vectors: vecs.clone(),
+                text: None,
+                spans: spans.clone(),
+            })
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

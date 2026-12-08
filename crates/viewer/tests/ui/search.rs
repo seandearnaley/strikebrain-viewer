@@ -451,3 +451,89 @@ async fn removing_model_stops_hidden_stage_search_worker_before_deleting(cx: &mu
     .await;
     assert!(!revision.exists());
 }
+
+#[gpui_kit::test]
+fn find_similar_entry_points_from_context_menu_and_image_hud_and_escape_cascade(
+    cx: &mut TestAppContext,
+) {
+    let dir = folder(&[("notes.md", "studio setup notes")]);
+    image::RgbImage::from_pixel(48, 48, image::Rgb([60, 140, 210]))
+        .save(dir.path().join("cover.png"))
+        .unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+
+    // 1. Right-click a sidebar file row -> "Find Similar" opens Stage Search with seed chip.
+    let notes = node(cx, &view, "notes.md");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.right_click(row(notes), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    choose_popup_item(cx, handle, "Find Similar");
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::Search);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("search-seed-chip").label(),
+            Some("Similar to: notes.md")
+        );
+    })
+    .unwrap();
+
+    // Typing refinement text, then pressing Esc clears text -> chip -> closes search.
+    type_stage_search(cx, handle, "cover");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("search-hit", 0usize)).label(), Some("cover.png"));
+    })
+    .unwrap();
+    press(cx, handle, "escape");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("search-seed-chip").is_some(),
+            "first Esc clears refinement text while preserving seed chip"
+        );
+    })
+    .unwrap();
+    press(cx, handle, "escape");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("search-seed-chip").is_none(),
+            "second Esc clears seed chip"
+        );
+    })
+    .unwrap();
+    press(cx, handle, "escape");
+    assert_ne!(read(cx, &view, AppState::stage_view), StageView::Search);
+
+    // 2. Stage Image HUD `stage-find-similar` button seeds Stage Search with the image.
+    let cover = node(cx, &view, "cover.png");
+    click(cx, handle, row(cover));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("image-hud").visible());
+        assert!(w.find("stage-find-similar").visible());
+    })
+    .unwrap();
+    click(cx, handle, "stage-find-similar");
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::Search);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("search-seed-chip").label(),
+            Some("Similar to: cover.png")
+        );
+    })
+    .unwrap();
+}

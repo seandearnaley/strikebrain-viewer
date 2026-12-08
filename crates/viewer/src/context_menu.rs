@@ -43,11 +43,21 @@ pub(crate) fn build_node_menu(
 
     if tree.is_file(id) {
         let open_path = path.clone();
-        menu = menu.item(
-            PopupMenuItem::new("Open in Default App")
-                .disabled(!on_disk)
-                .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
-        );
+        let similar_path = path.clone();
+        let similar_state = state.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::new("Open in Default App")
+                    .disabled(!on_disk)
+                    .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
+            )
+            .item(
+                PopupMenuItem::new("Find Similar")
+                    .disabled(!on_disk)
+                    .on_click(move |_, _, cx| {
+                        similar_state.update(cx, |s, cx| s.find_similar(similar_path.clone(), cx));
+                    }),
+            );
     }
 
     let reveal_path = path.clone();
@@ -175,14 +185,27 @@ fn add_subtree_items(
 
 /// Builds a file-level context menu for a standalone path on disk (such as a
 /// content-search result).
-pub(crate) fn build_path_menu(menu: PopupMenu, path: PathBuf) -> PopupMenu {
+pub(crate) fn build_path_menu(
+    menu: PopupMenu,
+    state: &Entity<AppState>,
+    path: PathBuf,
+) -> PopupMenu {
     let on_disk = path.is_absolute();
     let open_path = path.clone();
+    let similar_path = path.clone();
+    let similar_state = state.clone();
     let reveal_path = path.clone();
     menu.item(
         PopupMenuItem::new("Open in Default App")
             .disabled(!on_disk)
             .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
+    )
+    .item(
+        PopupMenuItem::new("Find Similar")
+            .disabled(!on_disk)
+            .on_click(move |_, _, cx| {
+                similar_state.update(cx, |s, cx| s.find_similar(similar_path.clone(), cx));
+            }),
     )
     .item(
         PopupMenuItem::new(REVEAL)

@@ -13,7 +13,7 @@ use explorer::format_size;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     ObjectFit, PaintQuad, ParentElement as _, Pixels, Render, Role, SharedString,
@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 
 use crate::audio::{AudioEngine, format_duration_ms};
+use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
 use crate::video::VideoPreview;
 
@@ -43,6 +44,7 @@ pub(super) struct VideoProbe {
 
 /// Stage entity that renders the active video preview player.
 pub(crate) struct VideoView {
+    state: Entity<AppState>,
     engine: AudioEngine,
     path: Option<Arc<Path>>,
     name: SharedString,
@@ -62,7 +64,11 @@ pub(crate) struct VideoView {
 }
 
 impl VideoView {
-    pub(crate) fn new(engine: AudioEngine, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        state: Entity<AppState>,
+        engine: AudioEngine,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_vol = engine.snapshot().volume;
         let volume = cx.new(|_| {
             SliderState::new()
@@ -86,6 +92,7 @@ impl VideoView {
         })
         .detach();
         Self {
+            state,
             engine,
             path: None,
             name: SharedString::default(),
@@ -661,6 +668,30 @@ impl Render for VideoView {
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
                                             .child(self.name.clone()),
+                                    )
+                                    .when_some(
+                                        self.path.as_ref().filter(|p| p.is_absolute()).cloned(),
+                                        |row, path| {
+                                            row.child(
+                                                Button::new("stage-find-similar")
+                                                    .icon(Icon::new(AssetIcon::Sparkles))
+                                                    .label("Similar")
+                                                    .small()
+                                                    .ghost()
+                                                    .tooltip("Find Similar")
+                                                    .accessibility_label("Find Similar")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.state.update(cx, |s, cx| {
+                                                                s.find_similar(
+                                                                    path.to_path_buf(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    )),
+                                            )
+                                        },
                                     ),
                             )
                             .child(specs_row),

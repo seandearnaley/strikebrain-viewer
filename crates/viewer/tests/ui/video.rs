@@ -358,6 +358,35 @@ fn video_kind_filter_folder_contact_strip_and_stage_search_video_pill(cx: &mut T
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn stage_video_player_find_similar_seeds_stage_search(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("launch_trailer.mkv");
+    write_sample_mkv(&clip, &[(0, [215, 55, 55]), (1_000, [55, 200, 85])], false);
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let clip_id = node(cx, &view, "launch_trailer.mkv");
+    click(cx, handle, row(clip_id));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("stage-video").is_some());
+        w.click("stage-find-similar", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("search-seed-chip").label(),
+            Some("Similar to: launch_trailer.mkv")
+        );
+    })
+    .unwrap();
+}
+
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {

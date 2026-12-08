@@ -60,11 +60,17 @@ fn sidebar_file_subfolder_and_top_level_rows_offer_target_specific_context_menus
     let src = node(cx, &view, "src");
     let readme = node(cx, &view, "README.md");
 
-    // File row: Open in Default App, Reveal, Copy Path, Select (no Remove or Subtree items).
+    // File row: Open in Default App, Find Similar, Reveal, Copy Path, Select (no Remove or Subtree items).
     right_click(cx, handle, row(readme));
     assert_eq!(
         menu_items(cx, handle),
-        ["Open in Default App", REVEAL, "Copy Path", "Select"]
+        [
+            "Open in Default App",
+            "Find Similar",
+            REVEAL,
+            "Copy Path",
+            "Select"
+        ]
     );
     choose_popup_item(cx, handle, "Copy Path");
     assert_eq!(
@@ -172,6 +178,7 @@ fn context_menu_respects_multi_selection_and_dismisses_on_escape(cx: &mut TestAp
         menu_items(cx, handle),
         [
             "Open in Default App",
+            "Find Similar",
             REVEAL,
             "Copy 3 Paths",
             "Deselect All"
@@ -232,7 +239,13 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
     right_click(cx, handle, ("folder-entry", alpha.index()));
     assert_eq!(
         menu_items(cx, handle),
-        ["Open in Default App", REVEAL, "Copy Path", "Select"]
+        [
+            "Open in Default App",
+            "Find Similar",
+            REVEAL,
+            "Copy Path",
+            "Select"
+        ]
     );
     choose_popup_item(cx, handle, "Select");
     assert_eq!(read(cx, &view, AppState::selected_count), 1);
@@ -250,6 +263,7 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
         menu_items(cx, handle),
         [
             "Open in Default App",
+            "Find Similar",
             REVEAL,
             "Copy 2 Paths",
             "Deselect All"

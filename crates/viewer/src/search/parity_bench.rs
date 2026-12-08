@@ -833,6 +833,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
             let query_obj = Query {
                 text: q.text.to_owned(),
                 kind,
+                seed: None,
             };
             let (filenames, fts_hits, _) = hybrid::phase1_lexical(
                 Some(idx_store.path()),

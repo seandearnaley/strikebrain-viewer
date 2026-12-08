@@ -319,6 +319,7 @@ mod tests {
         let text = inventory.results(&Query {
             text: String::new(),
             kind: KindFilter::Text,
+            seed: None,
         });
         assert_eq!((text.total, text.failed), (1, 1));
         assert_eq!(text.details, ["notes.md · unreadable text"]);

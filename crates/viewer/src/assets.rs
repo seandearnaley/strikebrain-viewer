@@ -32,7 +32,8 @@ icon_assets!(
         List,
         ListFilter,
         ArrowUpDown,
-        Database
+        Database,
+        Sparkles
     ]
 );
 
@@ -88,6 +89,7 @@ mod tests {
             IconName::ListFilter,
             IconName::ArrowUpDown,
             IconName::Database,
+            IconName::Sparkles,
         ] {
             assert!(AppAssets.load(&icon.path()).unwrap().is_some());
         }

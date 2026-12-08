@@ -1302,6 +1302,34 @@ fn main() {
             &format!("audio-player-{suffix}"),
         ));
 
+        // Cross-modal Find Similar invoked from Stage Audio Player (ENG-18).
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage-find-similar", cx);
+        })
+        .expect("invoke find similar from audio player");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage-search-input", cx);
+            window.input("128bpm", cx);
+        })
+        .expect("refine find similar search");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("pump find similar thumbnails");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("find-similar-{suffix}"),
+        ));
+        cx.update_window(handle, |_, window, cx| {
+            window.click("search-seed-clear", cx);
+        })
+        .expect("clear find similar seed before audio search shot");
+        cx.run_until_parked();
+
         // Stage Search over the audio library filtered to the Audio modality pill (ENG-16).
         dispatch(&mut cx, handle, viewer::keys::OpenSearch);
         cx.update_window(handle, |_, window, cx| {

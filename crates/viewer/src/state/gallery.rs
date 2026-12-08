@@ -201,6 +201,37 @@ impl AppState {
         cx.notify();
     }
 
+    /// Opens Stage Search seeded with `path` for cross-modal "Find Similar"
+    /// retrieval, recording a navigation history step so Back returns cleanly.
+    pub fn find_similar(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self.presenting {
+            self.presenting = false;
+        }
+        self.search_seed = Some(path.clone());
+        self.pending_similar = Some(path);
+        self.view = StageView::Search;
+        self.record(Record::Add);
+        cx.emit(StateEvent::FindSimilarRequested);
+        cx.notify();
+    }
+
+    pub(crate) fn take_pending_similar(&mut self) -> Option<std::path::PathBuf> {
+        self.pending_similar.take()
+    }
+
+    pub(crate) fn search_seed(&self) -> Option<&std::path::Path> {
+        self.search_seed.as_deref()
+    }
+
+    pub(crate) fn clear_search_seed(&mut self, cx: &mut Context<Self>) {
+        if self.search_seed.take().is_some() {
+            if self.view == StageView::Search {
+                self.record(Record::Replace);
+            }
+            cx.notify();
+        }
+    }
+
     /// Leaves Stage Search via history if possible, otherwise returns to the
     /// file view.
     pub fn close_search(&mut self, cx: &mut Context<Self>) {

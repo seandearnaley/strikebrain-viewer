@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 
 use crate::audio::{AudioEngine, DecodedAudio, WaveformPeaks, format_duration_ms};
+use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
 
 /// Horizontal padding inside the waveform canvas so click-to-seek aligns
@@ -34,6 +35,7 @@ const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
 /// Stage entity that renders the active audio file's waveform player and
 /// synchronizes with the shared [`AudioEngine`].
 pub(crate) struct AudioView {
+    state: Entity<AppState>,
     engine: AudioEngine,
     path: Option<Arc<Path>>,
     name: SharedString,
@@ -46,7 +48,11 @@ pub(crate) struct AudioView {
 }
 
 impl AudioView {
-    pub(crate) fn new(engine: AudioEngine, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        state: Entity<AppState>,
+        engine: AudioEngine,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_vol = engine.snapshot().volume;
         let volume = cx.new(|_| {
             SliderState::new()
@@ -62,6 +68,7 @@ impl AudioView {
             }
         });
         Self {
+            state,
             engine,
             path: None,
             name: SharedString::default(),
@@ -538,6 +545,30 @@ impl Render for AudioView {
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
                                             .child(self.name.clone()),
+                                    )
+                                    .when_some(
+                                        self.path.as_ref().filter(|p| p.is_absolute()).cloned(),
+                                        |row, path| {
+                                            row.child(
+                                                Button::new("stage-find-similar")
+                                                    .icon(Icon::new(AssetIcon::Sparkles))
+                                                    .label("Similar")
+                                                    .small()
+                                                    .ghost()
+                                                    .tooltip("Find Similar")
+                                                    .accessibility_label("Find Similar")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.state.update(cx, |s, cx| {
+                                                                s.find_similar(
+                                                                    path.to_path_buf(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    )),
+                                            )
+                                        },
                                     ),
                             )
                             .when_some(tag_subtitle, |col, sub| {

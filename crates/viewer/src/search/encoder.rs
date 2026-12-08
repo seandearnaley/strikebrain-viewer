@@ -176,6 +176,95 @@ fn read_utf8_document(file: &mut std::fs::File) -> Result<String> {
 /// Maximum representative keyframes encoded per video file for semantic search.
 const MAX_VIDEO_INDEX_FRAMES: usize = 12;
 
+/// Maximum frames / passages / windows encoded on demand for an unindexed seed
+/// file during interactive "Find Similar" queries.
+const MAX_SEED_VIDEO_FRAMES: usize = 6;
+const MAX_SEED_AUDIO_WINDOWS: usize = 6;
+const MAX_SEED_TEXT_PASSAGES: usize = 8;
+
+/// Encodes an unindexed seed file on demand through the shared [`Actor`] for
+/// interactive cross-modal "Find Similar" queries without mutating SQLite.
+pub(super) fn encode_seed_vectors(
+    actor: &Actor<LiveBackend>,
+    path: &Path,
+    audio_vectors_enabled: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<f32>> {
+    use explorer::{HEAD_LEN, Viewer, viewer_for};
+
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let Some((mut file, _)) = crate::stage::load::open_regular(path)? else {
+        anyhow::bail!("Seed file is not a regular file");
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let mut head = Vec::with_capacity(HEAD_LEN);
+    file.by_ref().take(HEAD_LEN as u64).read_to_end(&mut head)?;
+    let viewer = viewer_for(name, &head);
+
+    match viewer {
+        Viewer::Image => {
+            let (fresh, _) = crate::stage::load::open_regular(path)?
+                .context("Seed image is no longer readable")?;
+            let rgb = decode_oriented_rgb(fresh)?;
+            actor.encode_image(rgb, cancel)
+        }
+        Viewer::Audio => {
+            ensure!(
+                audio_vectors_enabled,
+                "Audio encoder module is not installed"
+            );
+            let (fresh, _) = crate::stage::load::open_regular(path)?
+                .context("Seed audio is no longer readable")?;
+            let (_, pcm_16k) = decode_mono_16k_from_file(fresh, path)?;
+            let windows = window_pcm_16k(&pcm_16k);
+            ensure!(!windows.is_empty(), "Empty audio seed file");
+            let mut vectors = Vec::with_capacity(windows.len().min(MAX_SEED_AUDIO_WINDOWS) * WIDTH);
+            for window in windows.into_iter().take(MAX_SEED_AUDIO_WINDOWS) {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                vectors.extend(actor.encode_audio(window.samples, cancel)?);
+            }
+            Ok(vectors)
+        }
+        Viewer::Video => {
+            let (meta, frames) = crate::video::extract_index_frames(path, MAX_SEED_VIDEO_FRAMES)?;
+            ensure!(!frames.is_empty(), "No decodable frames in video seed");
+            let mut vectors = Vec::with_capacity(frames.len() * WIDTH);
+            for frame in frames {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                vectors.extend(actor.encode_image(frame.image, cancel)?);
+            }
+            if meta.has_audio
+                && audio_vectors_enabled
+                && let Ok(Some((fresh, _))) = crate::stage::load::open_regular(path)
+                && let Ok((_, pcm)) = decode_mono_16k_from_file(fresh, path)
+            {
+                for window in window_pcm_16k(&pcm).into_iter().take(3) {
+                    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                    vectors.extend(actor.encode_audio(window.samples, cancel)?);
+                }
+            }
+            Ok(vectors)
+        }
+        Viewer::Markdown | Viewer::Code => {
+            let (mut fresh, _) = crate::stage::load::open_regular(path)?
+                .context("Seed text file is no longer readable")?;
+            let text = read_utf8_document(&mut fresh)?;
+            let passages: Vec<String> = split_passages(&text)
+                .into_iter()
+                .take(MAX_SEED_TEXT_PASSAGES)
+                .map(|(p, _)| format_passage(Path::new(name), p))
+                .collect();
+            ensure!(!passages.is_empty(), "Empty text seed file");
+            let encoded = actor.encode_passages(passages, cancel)?;
+            Ok(encoded.into_iter().flatten().collect())
+        }
+        Viewer::Unsupported => anyhow::bail!("Unsupported seed file format"),
+    }
+}
+
 /// Target metadata describing a local file being encoded into semantic vectors.
 pub(super) struct EncodeTarget<'a> {
     pub abs_path: &'a Path,
