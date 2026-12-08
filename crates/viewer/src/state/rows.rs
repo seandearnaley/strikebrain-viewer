@@ -209,6 +209,12 @@ impl AppState {
         self.remove_folder(id, cx);
     }
 
+    /// The active sort order.
+    #[must_use]
+    pub fn sort(&self) -> explorer::Sort {
+        self.sort
+    }
+
     /// A click on a column header: sorts by `key`, or flips the direction
     /// when the tree is already sorted by it.
     pub fn sort_by(&mut self, key: SortKey, cx: &mut Context<Self>) {

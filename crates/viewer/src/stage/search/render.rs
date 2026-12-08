@@ -1,0 +1,1334 @@
+//! Rendering for the full-width Stage Search view: control bar, non-blocking
+//! model banner, and virtualized Grid and List result surfaces.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use explorer::{Check, KindFilter, NodeId, format_size};
+use gpui_kit::assets::IconName as Icons;
+use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState, RoleOverride};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    Anchor, AnyElement, App, Context, FontWeight, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, TestSupportExt as _, Window, container_query, div, img,
+    prelude::*, px, uniform_list,
+};
+
+use super::{SearchLayout, StageSearch, StageSearchEvent};
+use crate::explorer_panel::ModelDownloadState;
+use crate::keys::{SEARCH_INPUT, SEARCH_RESULTS};
+use crate::row::file_icon;
+use crate::search::{self, Hit, Order, SearchScope};
+use crate::stage::gallery::grid::{GAP, Grid};
+use crate::stage::gallery::thumbs::Look;
+use crate::theme::TABULAR_FIGURES;
+
+const KINDS: [(KindFilter, &str); 3] = [
+    (KindFilter::All, "All"),
+    (KindFilter::Images, "Images"),
+    (KindFilter::Text, "Text"),
+];
+
+const CARD_MIN_WIDTH: Pixels = px(188.);
+const CARD_EXTRA_CAPTION: Pixels = px(18.);
+const LIST_ROW_HEIGHT: Pixels = px(64.);
+const CARD_INSET: Pixels = px(8.);
+const TEXT_SIZE: Pixels = px(9.);
+const TEXT_LINE: Pixels = px(12.);
+
+impl Render for StageSearch {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let show_banner = self.should_show_model_banner();
+        v_flex()
+            .id("stage-search")
+            .test_support()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.ring {
+                    this.ring = false;
+                    cx.notify();
+                }
+            }))
+            .child(self.render_controls(cx))
+            .when(show_banner, |view| view.child(self.render_model_banner(cx)))
+            .child(self.render_body(cx))
+    }
+}
+
+impl StageSearch {
+    fn should_show_model_banner(&self) -> bool {
+        self.banner.download.is_some()
+            || (!self.banner.installed && !self.banner.dismissed && self.store.is_some())
+    }
+
+    fn render_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let input_row = div()
+            .w_full()
+            .key_context(SEARCH_INPUT)
+            .on_action(cx.listener(Self::cancel_input))
+            .capture_key_down(cx.listener(Self::input_key_down))
+            .child(
+                Input::new(&self.input)
+                    .id("stage-search-input")
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .size_4()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .cleanable(true),
+            );
+
+        let filter_row = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.render_scope_menu(cx))
+                    .child(self.render_kind_tabs(cx)),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .children(self.render_status(cx))
+                    .child(self.render_sort_menu(cx))
+                    .child(self.render_layout_toggle(cx)),
+            );
+
+        v_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
+            .gap_2p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(input_row)
+            .child(filter_row)
+    }
+
+    fn render_scope_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        let scope = self.scope.clone();
+        let roots = self.state.read(cx).root_folders();
+        let browsed = self
+            .browsed_folder
+            .clone()
+            .filter(|dir| !roots.iter().any(|r| r == dir));
+        let label = scope_label(&scope);
+        Button::new("search-scope")
+            .small()
+            .ghost()
+            .icon(
+                Icon::new(Icons::Folder)
+                    .size_3p5()
+                    .text_color(cx.theme().info),
+            )
+            .label(label.clone())
+            .accessibility_label(label)
+            .tooltip("Search scope")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                let all_entity = entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("All Folders")
+                        .checked(scope == SearchScope::AllFolders)
+                        .on_click(move |_, _, cx| {
+                            all_entity
+                                .update(cx, |this, cx| this.set_scope(SearchScope::AllFolders, cx));
+                        }),
+                );
+                if let Some(dir) = &browsed {
+                    let sub_entity = entity.clone();
+                    let sub_path = dir.clone();
+                    let name = folder_name(dir);
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(format!("Current Folder ({name})"))
+                            .checked(scope == SearchScope::Folder(dir.clone()))
+                            .on_click(move |_, _, cx| {
+                                sub_entity.update(cx, |this, cx| {
+                                    this.set_scope(SearchScope::Folder(sub_path.clone()), cx);
+                                });
+                            }),
+                    );
+                }
+                if !roots.is_empty() {
+                    menu = menu.separator();
+                    for root in &roots {
+                        let root_entity = entity.clone();
+                        let root_path = root.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(folder_name(root))
+                                .checked(scope == SearchScope::Folder(root.clone()))
+                                .on_click(move |_, _, cx| {
+                                    root_entity.update(cx, |this, cx| {
+                                        this.set_scope(SearchScope::Folder(root_path.clone()), cx);
+                                    });
+                                }),
+                        );
+                    }
+                }
+                menu
+            })
+    }
+
+    fn render_kind_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let selected = KINDS
+            .iter()
+            .position(|(k, _)| *k == self.kind)
+            .unwrap_or_default();
+        div()
+            .id("search-kind")
+            .test_support()
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .child(
+                TabBar::new("search-kind-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(selected)
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        if let Some((kind, _)) = KINDS.get(*ix) {
+                            this.set_kind(*kind, cx);
+                        }
+                    }))
+                    .children(KINDS.map(|(_, label)| Tab::new().label(label))),
+            )
+    }
+
+    fn render_status(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        if let Some(error) = &self.error {
+            let text: SharedString = error.clone().into();
+            return Some(
+                div()
+                    .id("search-status")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        if self.query_text(cx).is_empty() {
+            return None;
+        }
+        let count = self.visible.len();
+        let label = if self.results.semantic_pending {
+            if count == 0 {
+                "Searching…".to_owned()
+            } else if count == 1 {
+                "1 match · Refining…".to_owned()
+            } else {
+                format!("{count} matches · Refining…")
+            }
+        } else if self.results.indexed > 0 {
+            if count == 1 {
+                format!("1 match · {} indexed", self.results.indexed)
+            } else {
+                format!("{count} matches · {} indexed", self.results.indexed)
+            }
+        } else if count == 1 {
+            "1 match".to_owned()
+        } else {
+            format!("{count} matches")
+        };
+        let text: SharedString = label.into();
+        Some(
+            div()
+                .id("search-status")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .font_features(TABULAR_FIGURES.clone())
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
+    fn render_sort_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        let current = self.order;
+        Button::new("search-sort")
+            .small()
+            .ghost()
+            .icon(Icons::ArrowUpDown)
+            .label(current.label())
+            .tooltip("Sort results")
+            .accessibility_label(format!("Sort: {}", current.label()))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for order in Order::ALL {
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(order.label())
+                            .checked(current == order)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.set_order(order, cx));
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn render_layout_toggle(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let layout = self.layout;
+        ButtonGroup::new("search-layout")
+            .small()
+            .compact()
+            .child(
+                Button::new("search-layout-grid")
+                    .icon(Icons::LayoutGrid)
+                    .tooltip("Grid view")
+                    .accessibility_label("Grid view")
+                    .selected(layout == SearchLayout::Grid)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_layout(SearchLayout::Grid, cx);
+                    })),
+            )
+            .child(
+                Button::new("search-layout-list")
+                    .icon(Icons::List)
+                    .tooltip("List view")
+                    .accessibility_label("List view")
+                    .selected(layout == SearchLayout::List)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_layout(SearchLayout::List, cx);
+                    })),
+            )
+    }
+
+    fn render_model_banner(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let bg = theme
+            .muted
+            .opacity(if theme.is_dark() { 0.45 } else { 0.55 });
+        let (left, right) = match &self.banner.download {
+            Some(ModelDownloadState::Progress { bytes, status }) => {
+                Self::render_download_progress(*bytes, status.as_deref(), cx)
+            }
+            Some(ModelDownloadState::Error(error)) => {
+                Self::render_download_error(error.clone(), cx)
+            }
+            None => Self::render_download_offer(cx),
+        };
+        h_flex()
+            .id("search-model-banner")
+            .test_support()
+            .flex_shrink_0()
+            .w_full()
+            .px_4()
+            .py_2()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .bg(bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(left)
+            .child(right)
+    }
+
+    fn render_download_progress(
+        bytes: u64,
+        status: Option<&str>,
+        cx: &Context<Self>,
+    ) -> (AnyElement, AnyElement) {
+        let theme = cx.theme();
+        let total = search::total().max(1);
+        let label = status.map_or_else(
+            || {
+                format!(
+                    "Downloading model · {} of {} MB",
+                    bytes / 1_000_000,
+                    total.div_ceil(1_000_000)
+                )
+            },
+            str::to_owned,
+        );
+        let progress = if status.is_some() {
+            Progress::new("model-progress").loading(true).xsmall()
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "download progress percentage is clamped to 0..=100 for coarse display"
+            )]
+            let pct = ((bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            Progress::new("model-progress").value(pct).xsmall()
+        };
+        let left = h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.foreground)
+                    .child(label),
+            )
+            .child(div().w(px(140.)).child(progress))
+            .into_any_element();
+        let right = Button::new("search-cancel-download")
+            .xsmall()
+            .ghost()
+            .label("Cancel")
+            .on_click(cx.listener(|_, _, _, cx| {
+                cx.emit(StageSearchEvent::CancelDownload);
+            }))
+            .into_any_element();
+        (left, right)
+    }
+
+    fn render_download_error(error: String, cx: &Context<Self>) -> (AnyElement, AnyElement) {
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_xs()
+            .text_color(cx.theme().danger)
+            .child(error)
+            .into_any_element();
+        let right = h_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("search-download-model")
+                    .xsmall()
+                    .primary()
+                    .label("Retry")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(StageSearchEvent::DownloadModel);
+                    })),
+            )
+            .child(
+                Button::new("search-dismiss-banner")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Dismiss")
+                    .accessibility_label("Dismiss")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.banner.download = None;
+                        this.banner.dismissed = true;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+        (left, right)
+    }
+
+    fn render_download_offer(cx: &Context<Self>) -> (AnyElement, AnyElement) {
+        let theme = cx.theme();
+        let mb = search::total().div_ceil(1_000_000);
+        let left = h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(
+                Icon::new(Icons::Database)
+                    .size_3p5()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Semantic model · {mb} MB")),
+            )
+            .into_any_element();
+        let right = h_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("search-download-model")
+                    .xsmall()
+                    .primary()
+                    .label("Download Model")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(StageSearchEvent::DownloadModel);
+                    })),
+            )
+            .child(
+                Button::new("search-dismiss-banner")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Dismiss")
+                    .accessibility_label("Dismiss")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.banner.dismissed = true;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+        (left, right)
+    }
+
+    fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let query_empty = self.query_text(cx).is_empty();
+        let has_hits = !self.visible.is_empty();
+        let container = div()
+            .id("search-results")
+            .test_support()
+            .track_focus(&self.focus_handle)
+            .key_context(SEARCH_RESULTS)
+            .on_action(cx.listener(Self::focus_previous))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_above))
+            .on_action(cx.listener(Self::focus_below))
+            .on_action(cx.listener(Self::focus_first))
+            .on_action(cx.listener(Self::focus_last))
+            .on_action(cx.listener(Self::focus_page_up))
+            .on_action(cx.listener(Self::focus_page_down))
+            .on_action(cx.listener(Self::open_selected))
+            .on_action(cx.listener(Self::present_selected))
+            .on_action(cx.listener(Self::cancel_results))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full();
+
+        if query_empty {
+            return container.child(Self::render_prompt_empty(cx));
+        }
+        if !has_hits && !self.results.semantic_pending {
+            return container.child(self.render_no_matches(cx));
+        }
+
+        let entity = cx.entity();
+        let scroll = self.scroll.clone();
+        let count = self.visible.len();
+        let layout = self.layout;
+        container.child(container_query(move |size, window, cx| {
+            let mut grid = match layout {
+                SearchLayout::Grid => {
+                    let mut g =
+                        Grid::with_minimum(size, count, window.scale_factor(), CARD_MIN_WIDTH);
+                    g.row_height += CARD_EXTRA_CAPTION;
+                    g
+                }
+                SearchLayout::List => Grid::list(size, count, LIST_ROW_HEIGHT),
+            };
+            if count == 0 {
+                grid.rows = 0;
+            }
+            entity.update(cx, |this, _| this.grid = Some(grid));
+            let rows = grid.rows;
+            let list_entity = entity.clone();
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    uniform_list("search-rows", rows, move |range, window, cx| {
+                        list_entity.update(cx, |this, cx| this.render_rows(range, grid, window, cx))
+                    })
+                    .track_scroll(&scroll)
+                    .size_full()
+                    .when(layout == SearchLayout::Grid, |l| l.pb(GAP)),
+                )
+                .vertical_scrollbar(&scroll)
+        }))
+    }
+
+    fn render_prompt_empty(cx: &Context<Self>) -> AnyElement {
+        div()
+            .id("search-idle")
+            .test_support()
+            .size_full()
+            .flex()
+            .child(
+                Empty::new().header(
+                    EmptyHeader::new()
+                        .media(
+                            EmptyMedia::new()
+                                .with_variant(EmptyMediaVariant::Icon)
+                                .child(
+                                    Icon::new(IconName::Search)
+                                        .size_4()
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                        )
+                        .title(EmptyTitle::new().child("Search")),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_no_matches(&self, cx: &Context<Self>) -> AnyElement {
+        let narrowed_scope = self.scope != SearchScope::AllFolders;
+        let narrowed_kind = self.kind != KindFilter::All;
+        let mut actions = h_flex().items_center().gap_2();
+        if narrowed_scope {
+            actions = actions.child(
+                Button::new("search-reset-scope")
+                    .small()
+                    .label("All Folders")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_scope(SearchScope::AllFolders, cx);
+                    })),
+            );
+        }
+        if narrowed_kind {
+            actions = actions.child(
+                Button::new("search-reset-kind")
+                    .small()
+                    .label("All Types")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_kind(KindFilter::All, cx);
+                    })),
+            );
+        }
+        div()
+            .id("search-empty")
+            .test_support()
+            .size_full()
+            .flex()
+            .child(
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .size_4()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            )
+                            .title(EmptyTitle::new().child("No matches")),
+                    )
+                    .when(narrowed_scope || narrowed_kind, |empty| {
+                        empty.content(EmptyContent::new().child(actions))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        grid: Grid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.drawn = range.clone();
+        self.queue_pump(window, cx);
+        match self.layout {
+            SearchLayout::Grid => self.render_grid_rows(range, grid, window, cx),
+            SearchLayout::List => self.render_list_rows(range, window, cx),
+        }
+    }
+
+    fn render_grid_rows(
+        &mut self,
+        range: Range<usize>,
+        grid: Grid,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ring = self.ring && self.focus_handle.is_focused(window);
+        let state_entity = self.state.clone();
+        let (generation, any_selected, roots) = {
+            let state = self.state.read(cx);
+            (
+                state.staged().0,
+                state.selected_count() > 0,
+                state.root_folders(),
+            )
+        };
+
+        range
+            .map(|row| {
+                let start = row * grid.columns;
+                let end = (start + grid.columns).min(self.visible.len());
+                let cards: Vec<AnyElement> = (start..end)
+                    .map(|ix| {
+                        let hit = self.visible[ix].clone();
+                        let path: Arc<Path> = hit.path.as_path().into();
+                        let look = if hit.path.is_absolute() {
+                            self.thumbs.get(&path)
+                        } else {
+                            Some(Look::Icon)
+                        };
+                        let node_info = self.node_check_info(&hit.path, cx);
+                        let focus = HitFocus::of(self.selected == Some(ix), ring);
+                        let reveal_check = self.hovered == Some(ix)
+                            || any_selected
+                            || node_info.is_some_and(|(_, c)| c != Check::Off);
+                        Self::render_grid_card(
+                            CardCtx {
+                                index: ix,
+                                hit,
+                                look,
+                                size: grid.tile,
+                                focus,
+                                reveal_check,
+                                generation,
+                                node_info,
+                                roots: &roots,
+                                state_entity: &state_entity,
+                            },
+                            cx,
+                        )
+                    })
+                    .collect();
+                div()
+                    .id(("search-grid-row", row))
+                    .role(Role::Row)
+                    .h(grid.row_height)
+                    .w_full()
+                    .pt(GAP)
+                    .px(GAP)
+                    .flex()
+                    .gap(GAP)
+                    .children(cards)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_list_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ring = self.ring && self.focus_handle.is_focused(window);
+        let state_entity = self.state.clone();
+        let (generation, any_selected, roots) = {
+            let state = self.state.read(cx);
+            (
+                state.staged().0,
+                state.selected_count() > 0,
+                state.root_folders(),
+            )
+        };
+        range
+            .filter_map(|ix| {
+                let hit = self.visible.get(ix)?.clone();
+                let look = if hit.image && hit.path.is_absolute() {
+                    let path: Arc<Path> = hit.path.as_path().into();
+                    self.thumbs.get(&path)
+                } else {
+                    None
+                };
+                let node_info = self.node_check_info(&hit.path, cx);
+                let focus = HitFocus::of(self.selected == Some(ix), ring);
+                let reveal_check = self.hovered == Some(ix)
+                    || any_selected
+                    || node_info.is_some_and(|(_, c)| c != Check::Off);
+                Some(Self::render_list_row(
+                    RowCtx {
+                        index: ix,
+                        hit,
+                        look,
+                        focus,
+                        reveal_check,
+                        generation,
+                        node_info,
+                        roots: &roots,
+                        state_entity: &state_entity,
+                    },
+                    cx,
+                ))
+            })
+            .collect()
+    }
+
+    fn node_check_info(&self, path: &Path, cx: &App) -> Option<(NodeId, Check)> {
+        let state = self.state.read(cx);
+        let explorer = state.explorer()?;
+        let id = explorer.tree().find_abs(path)?;
+        Some((id, explorer.check(id)))
+    }
+
+    fn render_grid_card(ctx: CardCtx<'_>, cx: &Context<Self>) -> AnyElement {
+        let name = file_name(&ctx.hit.path);
+        let parent = relative_parent(&ctx.hit.path, ctx.roots);
+        let badge = provenance_label(&ctx.hit);
+        let ix = ctx.index;
+        let frame = render_card_frame(&ctx, cx);
+        let caption = render_card_caption(name.clone(), parent, badge, cx);
+        let menu_state = ctx.state_entity.clone();
+        let menu_node = ctx.node_info.map(|(id, _)| (id, ctx.generation));
+        let menu_path = ctx.hit.path;
+
+        v_flex()
+            .id(("search-hit", ix))
+            .test_support()
+            .role(Role::GridCell)
+            .aria_label(name)
+            .aria_selected(ctx.focus.is_selected())
+            .flex_shrink_0()
+            .w(ctx.size.width)
+            .gap_1p5()
+            .cursor_pointer()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(ix, *hovered, cx);
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_hit(ix, false, cx);
+            }))
+            .context_menu(move |menu, _, cx| match menu_node {
+                Some((id, gen_id)) => {
+                    crate::context_menu::build_node_menu(menu, &menu_state, gen_id, id, None, cx)
+                }
+                None => crate::context_menu::build_path_menu(menu, menu_path.clone()),
+            })
+            .child(frame)
+            .child(caption)
+            .into_any_element()
+    }
+
+    fn render_list_row(ctx: RowCtx<'_>, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let name = file_name(&ctx.hit.path);
+        let ext = file_ext(&ctx.hit.path);
+        let parent = relative_parent(&ctx.hit.path, ctx.roots);
+        let badge = provenance_label(&ctx.hit);
+        let size_text: SharedString = format_size(ctx.hit.size).into();
+        let ix = ctx.index;
+        let check = ctx.node_info.map(|(id, state)| {
+            render_hit_checkbox(
+                ("search-check", ix),
+                state,
+                ctx.reveal_check,
+                ctx.state_entity.clone(),
+                ctx.generation,
+                id,
+                cx,
+            )
+        });
+        let thumb = render_list_thumb(ctx.look, &ext, cx);
+        let snippet_line = ctx
+            .hit
+            .snippet
+            .as_ref()
+            .map(|snip| format!("L{} · {}", snip.line, snip.text.trim()));
+        let menu_state = ctx.state_entity.clone();
+        let menu_node = ctx.node_info.map(|(id, _)| (id, ctx.generation));
+        let menu_path = ctx.hit.path;
+        let hover = theme
+            .accent
+            .opacity(if theme.is_dark() { 0.5 } else { 0.6 });
+        let selected = ctx.focus.is_selected();
+
+        h_flex()
+            .id(("search-hit", ix))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(name.clone())
+            .aria_selected(selected)
+            .w_full()
+            .h(LIST_ROW_HEIGHT)
+            .px_4()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.6))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(theme.accent))
+            .when(!selected, |row| row.hover(move |s| s.bg(hover)))
+            .when(ctx.focus == HitFocus::Ringed, |row| {
+                row.border_2().border_color(theme.ring)
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(ix, *hovered, cx);
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_hit(ix, false, cx);
+            }))
+            .context_menu(move |menu, _, cx| match menu_node {
+                Some((id, gen_id)) => {
+                    crate::context_menu::build_node_menu(menu, &menu_state, gen_id, id, None, cx)
+                }
+                None => crate::context_menu::build_path_menu(menu, menu_path.clone()),
+            })
+            .child(div().w_4().flex_shrink_0().children(check))
+            .child(thumb)
+            .child(render_list_meta(ix, name, parent, badge, snippet_line, cx))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(theme.mono_font_family.clone())
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(size_text),
+            )
+            .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitFocus {
+    Idle,
+    Selected,
+    Ringed,
+}
+
+impl HitFocus {
+    const fn of(selected: bool, ring: bool) -> Self {
+        match (selected, ring) {
+            (false, _) => Self::Idle,
+            (true, false) => Self::Selected,
+            (true, true) => Self::Ringed,
+        }
+    }
+
+    const fn is_selected(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+struct CardCtx<'a> {
+    index: usize,
+    hit: Hit,
+    look: Option<Look>,
+    size: gpui_kit::Size<Pixels>,
+    focus: HitFocus,
+    reveal_check: bool,
+    generation: u64,
+    node_info: Option<(NodeId, Check)>,
+    roots: &'a [PathBuf],
+    state_entity: &'a gpui_kit::Entity<crate::state::AppState>,
+}
+
+struct RowCtx<'a> {
+    index: usize,
+    hit: Hit,
+    look: Option<Look>,
+    focus: HitFocus,
+    reveal_check: bool,
+    generation: u64,
+    node_info: Option<(NodeId, Check)>,
+    roots: &'a [PathBuf],
+    state_entity: &'a gpui_kit::Entity<crate::state::AppState>,
+}
+
+fn render_card_frame(ctx: &CardCtx<'_>, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let ext = file_ext(&ctx.hit.path);
+    let check_overlay = ctx.node_info.map(|(id, check)| {
+        render_hit_checkbox(
+            ("search-check", ctx.index),
+            check,
+            ctx.reveal_check,
+            ctx.state_entity.clone(),
+            ctx.generation,
+            id,
+            cx,
+        )
+    });
+    let preview = render_card_preview(&ctx.hit, &ext, ctx.look.clone(), ctx.size, cx);
+    div()
+        .relative()
+        .w_full()
+        .h(ctx.size.height)
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .rounded(theme.radius)
+                .bg(if ctx.focus.is_selected() {
+                    theme.accent
+                } else {
+                    theme.muted
+                })
+                .hover(|s| {
+                    s.bg(theme
+                        .accent
+                        .opacity(if theme.is_dark() { 0.6 } else { 0.7 }))
+                })
+                .children(preview)
+                .when_some(check_overlay, |frame, check| {
+                    frame.child(div().absolute().top_2().left_2().child(check))
+                }),
+        )
+        .when(ctx.focus == HitFocus::Ringed, |frame| {
+            frame.child(
+                div()
+                    .id("search-ring")
+                    .test_support()
+                    .absolute()
+                    .top(px(-3.))
+                    .bottom(px(-3.))
+                    .left(px(-3.))
+                    .right(px(-3.))
+                    .rounded(theme.radius + px(3.))
+                    .border_2()
+                    .border_color(theme.ring),
+            )
+        })
+}
+
+fn render_card_caption(
+    name: SharedString,
+    parent: SharedString,
+    badge: Option<SharedString>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    v_flex()
+        .w_full()
+        .gap_0p5()
+        .child(
+            div()
+                .h_4()
+                .w_full()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .text_color(theme.foreground)
+                .child(name),
+        )
+        .child(
+            h_flex()
+                .h_4()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(parent),
+                )
+                .when_some(badge, |row, text| row.child(provenance_pill(text, cx))),
+        )
+}
+
+fn render_list_thumb(look: Option<Look>, ext: &str, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let inner = match look {
+        Some(Look::Picture(image)) => div()
+            .size_full()
+            .p_0p5()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
+            .into_any_element(),
+        _ => div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(file_icon(ext))
+                    .size_4()
+                    .text_color(theme.muted_foreground),
+            )
+            .into_any_element(),
+    };
+    div()
+        .w(px(48.))
+        .h(px(36.))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .rounded(theme.radius)
+        .bg(theme.muted)
+        .child(inner)
+}
+
+fn render_list_meta(
+    ix: usize,
+    name: SharedString,
+    parent: SharedString,
+    badge: Option<SharedString>,
+    snippet_line: Option<String>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_0p5()
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .text_color(theme.foreground)
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(parent),
+                )
+                .when_some(badge, |row, text| row.child(provenance_pill(text, cx))),
+        )
+        .when_some(snippet_line, |col, snip| {
+            col.child(
+                div()
+                    .id(("search-snippet", ix))
+                    .test_support()
+                    .w_full()
+                    .truncate()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(snip),
+            )
+        })
+}
+
+fn render_card_preview(
+    hit: &Hit,
+    ext: &str,
+    look: Option<Look>,
+    size: gpui_kit::Size<Pixels>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let theme = cx.theme();
+    if let Some(snip) = &hit.snippet
+        && !hit.image
+    {
+        return Some(
+            v_flex()
+                .absolute()
+                .inset(CARD_INSET)
+                .justify_between()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(px(10.))
+                        .line_height(px(14.))
+                        .text_color(theme.foreground)
+                        .child(snip.text.clone()),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_size(px(9.))
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Line {}", snip.line)),
+                )
+                .into_any_element(),
+        );
+    }
+    Some(match look? {
+        Look::Picture(image) => div()
+            .absolute()
+            .inset(CARD_INSET)
+            .flex()
+            .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
+            .into_any_element(),
+        Look::Text(head) => div()
+            .absolute()
+            .top(CARD_INSET)
+            .left(CARD_INSET)
+            .right(CARD_INSET)
+            .h(TEXT_LINE
+                * ((size.height - CARD_INSET * 2.) / TEXT_LINE)
+                    .floor()
+                    .max(0.))
+            .overflow_hidden()
+            .font_family(theme.mono_font_family.clone())
+            .text_size(TEXT_SIZE)
+            .line_height(TEXT_LINE)
+            .whitespace_nowrap()
+            .text_color(theme.foreground)
+            .child(head)
+            .into_any_element(),
+        Look::Icon => div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(file_icon(ext))
+                    .size_8()
+                    .text_color(theme.muted_foreground),
+            )
+            .into_any_element(),
+    })
+}
+
+fn render_hit_checkbox(
+    id: (&'static str, usize),
+    check: Check,
+    show: bool,
+    state: gpui_kit::Entity<crate::state::AppState>,
+    generation: u64,
+    node_id: NodeId,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let cb_state = match check {
+        Check::Off => CheckboxState::Unchecked,
+        Check::Mixed => CheckboxState::Indeterminate,
+        Check::On => CheckboxState::Checked,
+    };
+    let mark = match cb_state {
+        CheckboxState::Checked => Some(IconName::Check),
+        CheckboxState::Indeterminate => Some(IconName::Minus),
+        CheckboxState::Unchecked => None,
+    };
+    let border = if check == Check::Off {
+        theme.muted_foreground.opacity(0.55)
+    } else {
+        theme.primary
+    };
+    Checkbox::new(id)
+        .role(RoleOverride::Presentational)
+        .state(cb_state)
+        .tab_stop(false)
+        .on_change(move |_, _, _, cx| {
+            cx.stop_propagation();
+            state.update(cx, |s, cx| s.toggle_check_node(generation, node_id, cx));
+        })
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+        })
+        .flex_shrink_0()
+        .child(
+            CheckboxIndicator::new()
+                .state(cb_state)
+                .size_4()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .border_color(border)
+                .bg(theme.background.opacity(0.92))
+                .when(!show, |indicator| indicator.opacity(0.))
+                .styles(|styles| {
+                    styles
+                        .checked(|style| style.bg(theme.primary).border_color(theme.primary))
+                        .indeterminate(|style| style.bg(theme.primary).border_color(theme.primary))
+                })
+                .when_some(mark, |indicator, mark| {
+                    indicator.child(
+                        Icon::new(mark)
+                            .size_3()
+                            .text_color(theme.primary_foreground),
+                    )
+                }),
+        )
+}
+
+fn provenance_label(hit: &Hit) -> Option<SharedString> {
+    let mut parts: Vec<&'static str> = Vec::with_capacity(3);
+    if hit.provenance.filename {
+        parts.push("Name");
+    }
+    if hit.provenance.lexical {
+        parts.push("Text");
+    }
+    if hit.provenance.semantic {
+        parts.push(if hit.image { "Visual" } else { "Semantic" });
+    }
+    (!parts.is_empty()).then(|| parts.join(" · ").into())
+}
+
+fn provenance_pill(text: SharedString, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(theme
+            .background
+            .opacity(if theme.is_dark() { 0.82 } else { 0.9 }))
+        .border_1()
+        .border_color(theme.border)
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .text_color(theme.muted_foreground)
+        .child(text)
+}
+
+fn scope_label(scope: &SearchScope) -> String {
+    match scope {
+        SearchScope::AllFolders => "All Folders".into(),
+        SearchScope::Folder(path) => folder_name(path),
+    }
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn file_name(path: &Path) -> SharedString {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+        .into()
+}
+
+fn file_ext(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map_or_default(str::to_lowercase)
+}
+
+fn relative_parent(path: &Path, roots: &[PathBuf]) -> SharedString {
+    let parent = path.parent().unwrap_or(path);
+    for root in roots {
+        if let Ok(rel) = parent.strip_prefix(root) {
+            let root_name = folder_name(root);
+            return if rel.as_os_str().is_empty() {
+                root_name.into()
+            } else if roots.len() > 1 {
+                format!("{root_name}/{}", rel.display()).into()
+            } else {
+                rel.display().to_string().into()
+            };
+        }
+    }
+    parent.display().to_string().into()
+}

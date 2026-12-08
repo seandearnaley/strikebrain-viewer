@@ -8,11 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::StreamExt as _;
 use gpui_kit::Context;
 
-use super::{Commands, ExplorerPanel, Phase, storage::Remove};
-use crate::search::{
-    Results,
-    library::{Progress, Read},
-};
+use super::{ExplorerPanel, IndexEvent, storage::Remove};
+use crate::search::{Results, library::Progress};
 use crate::state::LibraryChange;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -73,9 +70,9 @@ impl Library {
     fn source(&mut self, root: &Path) -> Option<&mut Source> {
         self.sources.iter_mut().find(|s| s.root.as_path() == root)
     }
-    pub(super) fn stop_listening(&self) {
-        if let Some(active) = &self.active {
-            active.listening.store(false, Ordering::Relaxed);
+    pub(super) fn set_listening(&self, active: bool) {
+        if let Some(active_job) = &self.active {
+            active_job.listening.store(active, Ordering::Relaxed);
         }
     }
     fn stop(&self) {
@@ -143,36 +140,6 @@ impl ExplorerPanel {
         }
     }
 
-    pub(super) fn library_scope(&self, cx: &gpui_kit::App) -> Option<PathBuf> {
-        let library = &self.content.library;
-        let owner = self.index_owner(self.content.folder.as_deref()?, cx)?;
-        (!library.paused
-            && !library
-                .sources
-                .iter()
-                .any(|s| s.root == owner && s.queue == QueueState::Excluded))
-        .then_some(owner)
-    }
-
-    pub(super) fn listen_to_library(&mut self, root: &Path) {
-        let library = &mut self.content.library;
-        if library
-            .sources
-            .iter()
-            .any(|s| s.root == root && !s.offline && s.queue == QueueState::Pending)
-        {
-            library.preferred = Some(root.to_owned());
-            if library.active.as_ref().is_some_and(|a| a.root != root) {
-                library.stop();
-            }
-        }
-        if let Some(active) = &self.content.library.active {
-            active
-                .listening
-                .store(active.root == root, Ordering::Relaxed);
-        }
-    }
-
     pub(in crate::explorer_panel) fn library_changed(
         &mut self,
         event: &LibraryChange,
@@ -214,23 +181,6 @@ impl ExplorerPanel {
                 if library.active.as_ref().is_some_and(|a| &a.root == path) {
                     library.stop();
                 }
-                if self
-                    .content
-                    .folder
-                    .as_ref()
-                    .is_some_and(|folder| folder.starts_with(path))
-                    || self
-                        .content
-                        .scope
-                        .as_ref()
-                        .is_some_and(|scope| scope.starts_with(path))
-                {
-                    self.content.stop();
-                    self.content.phase =
-                        Phase::Unavailable("Search folder is no longer available".into());
-                    self.content.scope = None;
-                    self.content.folder = None;
-                }
             }
         }
         self.schedule_library(cx);
@@ -238,10 +188,6 @@ impl ExplorerPanel {
     }
 
     pub(super) fn schedule_library(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.content.phase, Phase::WaitingForWriter) && self.content.job.is_some() {
-            return;
-        }
-
         let library = &mut self.content.library;
         if library.paused || library.removing || !self.content.installed || library.active.is_some()
         {
@@ -276,8 +222,7 @@ impl ExplorerPanel {
         let tree = Arc::clone(explorer.tree());
         let root = source.root.clone();
         let owner = root.clone();
-        let listening = matches!(self.content.job.as_ref().map(|j| &j.queries), Some(Commands::Library(r,_)) if r == &root);
-        let listening = Arc::new(AtomicBool::new(listening));
+        let listening = Arc::new(AtomicBool::new(self.content.search_listening));
         let stop = Arc::new(AtomicBool::new(false));
         library.active = Some(Active {
             root: root.clone(),
@@ -331,15 +276,10 @@ impl ExplorerPanel {
         if active.stop.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(Commands::Library(owner, sender)) =
-            self.content.job.as_ref().map(|j| &j.queries)
-            && owner == root
-        {
-            if update.counts.complete {
-                let _alive = sender.send(Read::Reconciled);
-            } else if !update.changes.is_empty() {
-                let _alive = sender.send(Read::Committed(update.changes));
-            }
+        if update.counts.complete {
+            cx.emit(IndexEvent::Reconciled);
+        } else if !update.changes.is_empty() {
+            cx.emit(IndexEvent::Committed(update.changes));
         }
         if let Some(source) = self.content.library.source(root) {
             source.encoding = update.encoding;
@@ -366,16 +306,10 @@ impl ExplorerPanel {
         }
         if let Some(remove) = self.content.library.deferred.take() {
             self.storage_operation(Some(remove), cx);
-        } else if matches!(self.content.phase, Phase::WaitingForWriter) {
-            self.start_content(cx);
         } else {
             self.schedule_library(cx);
         }
         cx.notify();
-    }
-
-    pub(super) fn library_writer_stopping(&self) -> bool {
-        self.content.library.paused && self.content.library.active.is_some()
     }
 
     pub(super) fn suspend_for_removal(&mut self, remove: &Remove) -> bool {
@@ -420,40 +354,10 @@ impl ExplorerPanel {
         }
     }
 
-    pub(super) fn waiting_for_library(&self) -> bool {
-        let Some(Commands::Library(root, _)) = self.content.job.as_ref().map(|j| &j.queries) else {
-            return false;
-        };
-        self.content
-            .library
-            .sources
-            .iter()
-            .find(|s| &s.root == root)
-            .is_some_and(|s| {
-                s.offline
-                    || s.error.is_some()
-                    || s.queue == QueueState::Pending
-                    || s.counts.as_ref().is_none_or(|r| !r.complete)
-            })
-    }
-    pub(super) fn offline_reader(&self) -> bool {
-        self.content.job.as_ref().is_some_and(|j| matches!(&j.queries, Commands::Library(root, _) if self.content.library.sources.iter().any(|s| &s.root == root && s.offline)))
-    }
-
     fn set_automatic(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.content.library.paused = !enabled;
         if enabled {
-            if self.content.installed
-                && self.library_scope(cx).is_some()
-                && let Some(job) = &self.content.job
-                && matches!(job.queries, Commands::Manual(_))
-            {
-                job.stop.store(true, Ordering::Relaxed);
-                let _wake = job.queries.send(self.live_query());
-                self.content.phase = Phase::WaitingForWriter;
-            } else {
-                self.schedule_library(cx);
-            }
+            self.schedule_library(cx);
         } else {
             self.content.library.stop();
         }

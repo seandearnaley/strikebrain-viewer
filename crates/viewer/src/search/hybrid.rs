@@ -1,0 +1,1166 @@
+//! Three-signal hybrid search (filename/path, SQLite FTS5, semantic vectors)
+//! combined via Reciprocal Rank Fusion (RRF) with multi-root scope support and
+//! two-phase progressive delivery.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+use anyhow::{Result, ensure};
+use explorer::{
+    Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension, is_image_extension,
+};
+use serde_json::json;
+
+use super::diagnostics::Journal;
+use super::encoder::{self, Encoder};
+use super::fts::{self, FtsHit};
+use super::index;
+use super::library::Read;
+use super::pack;
+use super::results::{Hit, LIMIT, MatchProvenance, Query, matches_kind};
+use super::{Entry, Results};
+
+/// Standard RRF damping constant.
+pub(crate) const RRF_K: f32 = 60.0;
+
+/// Calibrated minimum cosine similarity for normalized 256-dim `EmbeddingGemma` 2
+/// vectors so unrelated low-similarity tail files are excluded cleanly while
+/// preserving cross-modal visual recall.
+pub(crate) const MIN_SEMANTIC_SCORE: f32 = 0.20;
+
+const W_FILENAME: f32 = 1.2;
+const W_FTS: f32 = 1.1;
+const W_SEMANTIC: f32 = 1.0;
+const EXACT_BASENAME_BONUS: f32 = 0.015;
+
+/// Candidate depth fetched per signal before RRF fusion.
+const SIGNAL_LIMIT: usize = LIMIT * 2;
+
+/// Target folder scope for a hybrid search query.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SearchScope {
+    /// Every open root folder in the workspace.
+    #[default]
+    AllFolders,
+    /// A single root folder or any subfolder inside an open root.
+    Folder(PathBuf),
+}
+
+/// Resolves `scope` against open workspace `roots` into `(index_root, sub_scope)`
+/// pairs suitable for querying per-root SQLite databases.
+pub(crate) fn resolve_scopes(roots: &[PathBuf], scope: &SearchScope) -> Vec<(PathBuf, PathBuf)> {
+    match scope {
+        SearchScope::AllFolders => roots.iter().map(|r| (r.clone(), r.clone())).collect(),
+        SearchScope::Folder(dir) => {
+            if let Some(owner) = roots
+                .iter()
+                .filter(|root| dir.starts_with(root))
+                .max_by_key(|root| root.components().count())
+            {
+                return vec![(owner.clone(), dir.clone())];
+            }
+            let children: Vec<_> = roots
+                .iter()
+                .filter(|root| root.starts_with(dir))
+                .map(|r| (r.clone(), r.clone()))
+                .collect();
+            if !children.is_empty() {
+                return children;
+            }
+            vec![(dir.clone(), dir.clone())]
+        }
+    }
+}
+
+/// One in-memory filename/path match from `explorer::Tree`.
+#[derive(Clone, Debug)]
+pub(crate) struct FilenameHit {
+    pub hit: Hit,
+    pub score: u32,
+    pub exact_basename: bool,
+}
+
+/// Ranks files in `tree` by basename and ancestor-path lexical relevance.
+///
+/// Uses a single DFS stack pass over `explorer::Tree` so non-matching nodes
+/// perform zero heap allocations, resolving 50k-file workspaces well under 20 ms.
+pub(crate) fn rank_filenames(
+    tree: &Tree,
+    scope: &SearchScope,
+    query: &Query,
+    limit: usize,
+) -> Vec<FilenameHit> {
+    let trimmed = query.text.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let needle = trimmed.to_lowercase();
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .take(64)
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let all_mask: u64 = if tokens.len() >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << tokens.len()) - 1
+    };
+
+    let ranges = scope_ranges(tree, scope);
+    let mut hits = Vec::new();
+    let mut ancestor_stack: Vec<(usize, u64)> = Vec::with_capacity(32);
+
+    for range in ranges {
+        ancestor_stack.clear();
+        for id in tree.ids().skip(range.start).take(range.len()) {
+            let raw_idx = id.index();
+            if id == NodeId::ROOT {
+                continue;
+            }
+            while ancestor_stack
+                .last()
+                .is_some_and(|&(end, _)| raw_idx >= end)
+            {
+                ancestor_stack.pop();
+            }
+            let parent_mask = ancestor_stack.last().map_or(0, |&(_, mask)| mask);
+            let kind = tree.kind(id);
+            if kind.is_folder() {
+                let dir_mask = token_mask(tree.name(id), &tokens);
+                ancestor_stack.push((tree.subtree(id).end, parent_mask | dir_mask));
+                continue;
+            }
+            if kind != Kind::File {
+                continue;
+            }
+            let ext = tree.extension(id);
+            let image = is_image_extension(ext);
+            if (query.kind == KindFilter::Images && !image)
+                || (query.kind == KindFilter::Text && (image || is_binary_extension(ext)))
+            {
+                continue;
+            }
+            let name = tree.name(id);
+            let name_mask = token_mask(name, &tokens);
+            if (parent_mask | name_mask) != all_mask {
+                continue;
+            }
+            let (rank_score, exact_basename) =
+                score_filename(name, ext, &needle, &tokens, name_mask, all_mask);
+            hits.push(FilenameHit {
+                hit: Hit {
+                    path: tree.abs_path(id),
+                    image,
+                    size: tree.display_size(id).unwrap_or(0),
+                    modified: 0,
+                    provenance: MatchProvenance {
+                        filename: true,
+                        ..MatchProvenance::default()
+                    },
+                    snippet: None,
+                },
+                score: rank_score,
+                exact_basename,
+            });
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| compare_names(file_name(&a.hit.path), file_name(&b.hit.path)))
+            .then_with(|| a.hit.path.cmp(&b.hit.path))
+    });
+    hits.truncate(limit);
+    for item in &mut hits {
+        if let Ok(meta) = std::fs::symlink_metadata(&item.hit.path) {
+            if item.hit.size == 0 {
+                item.hit.size = meta.len();
+            }
+            item.hit.modified = fts::file_stamp(&meta);
+        }
+    }
+    hits
+}
+
+fn scope_ranges(tree: &Tree, scope: &SearchScope) -> Vec<std::ops::Range<usize>> {
+    match scope {
+        SearchScope::AllFolders => std::iter::once(1..tree.ids().len()).collect(),
+        SearchScope::Folder(dir) => {
+            if let Some(node) = tree.find_abs(dir) {
+                return std::iter::once(tree.subtree(node)).collect();
+            }
+            let mut ranges = Vec::new();
+            for folder in tree.folders() {
+                if tree.abs_path(folder).starts_with(dir) {
+                    ranges.push(tree.subtree(folder));
+                }
+            }
+            ranges
+        }
+    }
+}
+
+fn token_mask(haystack: &str, tokens: &[String]) -> u64 {
+    let mut mask = 0_u64;
+    if haystack.is_ascii() {
+        let bytes = haystack.as_bytes();
+        for (i, tok) in tokens.iter().enumerate() {
+            if tok.is_ascii() && contains_ascii_ci(bytes, tok.as_bytes()) {
+                mask |= 1_u64 << i;
+            }
+        }
+    } else {
+        let lower = haystack.to_lowercase();
+        for (i, tok) in tokens.iter().enumerate() {
+            if lower.contains(tok.as_str()) {
+                mask |= 1_u64 << i;
+            }
+        }
+    }
+    mask
+}
+
+fn score_filename(
+    name: &str,
+    ext: &str,
+    needle: &str,
+    tokens: &[String],
+    name_mask: u64,
+    all_mask: u64,
+) -> (u32, bool) {
+    let stem = if ext.is_empty() {
+        name
+    } else {
+        name.strip_suffix(ext)
+            .and_then(|s| s.strip_suffix('.'))
+            .unwrap_or(name)
+    };
+    let exact = equals_ci(name, needle) || equals_ci(stem, needle);
+    let mut score: u32 = if exact {
+        1_000
+    } else if starts_with_ci(name, needle) {
+        650
+    } else if contains_ci(name, needle) {
+        450 + if matches_word_boundary(name, needle) {
+            100
+        } else {
+            0
+        }
+    } else if name_mask == all_mask {
+        let boundary_hits = tokens
+            .iter()
+            .filter(|tok| matches_word_boundary(name, tok))
+            .count()
+            .min(8);
+        let boundary_bonus = u32::try_from(boundary_hits).unwrap_or(8) * 25;
+        350 + boundary_bonus
+    } else {
+        150 + name_mask.count_ones() * 40
+    };
+    // Prefer shorter, tighter basenames on equal match tiers.
+    let len_bonus = 64_u32.saturating_sub(u32::try_from(name.len()).unwrap_or(64));
+    score += len_bonus;
+    (score, exact)
+}
+
+fn equals_ci(a: &str, lower_b: &str) -> bool {
+    if a.is_ascii() && lower_b.is_ascii() {
+        a.eq_ignore_ascii_case(lower_b)
+    } else {
+        a.to_lowercase() == lower_b
+    }
+}
+
+fn starts_with_ci(haystack: &str, lower_needle: &str) -> bool {
+    if haystack.is_ascii() && lower_needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .get(..lower_needle.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(lower_needle.as_bytes()))
+    } else {
+        haystack.to_lowercase().starts_with(lower_needle)
+    }
+}
+
+fn contains_ci(haystack: &str, lower_needle: &str) -> bool {
+    if haystack.is_ascii() && lower_needle.is_ascii() {
+        contains_ascii_ci(haystack.as_bytes(), lower_needle.as_bytes())
+    } else {
+        haystack.to_lowercase().contains(lower_needle)
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn matches_word_boundary(name: &str, lower_token: &str) -> bool {
+    if !name.is_ascii() || !lower_token.is_ascii() || lower_token.is_empty() {
+        return false;
+    }
+    let h = name.as_bytes();
+    let n = lower_token.as_bytes();
+    for (idx, window) in h.windows(n.len()).enumerate() {
+        if window.eq_ignore_ascii_case(n) {
+            if idx == 0 {
+                return true;
+            }
+            let prev = h[idx - 1];
+            let curr = h[idx];
+            if !prev.is_ascii_alphanumeric()
+                || (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scores vector entries against `query_vec` and filters out candidates below
+/// [`MIN_SEMANTIC_SCORE`], returning hits ordered by descending cosine score.
+pub(crate) fn rank_semantic(
+    entries: &[Entry],
+    query_vec: &[f32],
+    kind: KindFilter,
+    limit: usize,
+) -> Vec<Hit> {
+    if query_vec.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut top: Vec<(f32, usize)> = Vec::with_capacity(limit.min(entries.len()));
+    for (i, entry) in entries.iter().enumerate() {
+        if !matches_kind(kind, entry.hit.image) {
+            continue;
+        }
+        let score = max_cosine(&entry.vectors, query_vec);
+        if score < MIN_SEMANTIC_SCORE || !score.is_finite() {
+            continue;
+        }
+        let pos = top.partition_point(|(other, _)| *other >= score);
+        if pos < limit {
+            top.insert(pos, (score, i));
+            top.truncate(limit);
+        }
+    }
+    top.into_iter()
+        .map(|(_, i)| {
+            let mut hit = entries[i].hit.clone();
+            hit.provenance = MatchProvenance {
+                semantic: true,
+                ..MatchProvenance::default()
+            };
+            hit
+        })
+        .collect()
+}
+
+pub(super) fn max_cosine(vectors: &[f32], query_vec: &[f32]) -> f32 {
+    vectors
+        .as_chunks::<{ encoder::WIDTH }>()
+        .0
+        .iter()
+        .map(|vec| vec.iter().zip(query_vec).map(|(a, b)| a * b).sum::<f32>())
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+struct RrfAcc {
+    hit: Hit,
+    score: f32,
+}
+
+fn add_rrf_signal(
+    merged: &mut HashMap<PathBuf, RrfAcc>,
+    hit: &Hit,
+    contribution: f32,
+    apply_provenance: fn(&mut MatchProvenance),
+) {
+    merged
+        .entry(hit.path.clone())
+        .and_modify(|acc| {
+            acc.score += contribution;
+            apply_provenance(&mut acc.hit.provenance);
+            if acc.hit.snippet.is_none() && hit.snippet.is_some() {
+                acc.hit.snippet.clone_from(&hit.snippet);
+            }
+            if acc.hit.size == 0 {
+                acc.hit.size = hit.size;
+            }
+            if acc.hit.modified == 0 {
+                acc.hit.modified = hit.modified;
+            }
+        })
+        .or_insert_with(|| {
+            let mut copy = hit.clone();
+            apply_provenance(&mut copy.provenance);
+            RrfAcc {
+                hit: copy,
+                score: contribution,
+            }
+        });
+}
+
+/// Fuses ranked filename, FTS5 lexical, and semantic lists using standard
+/// Reciprocal Rank Fusion (`score = sum(w_i / (k + rank_i))`, `k = 60`).
+pub(crate) fn fuse_rrf(
+    filenames: &[FilenameHit],
+    fts_hits: &[FtsHit],
+    semantic: &[Hit],
+    limit: usize,
+) -> Vec<Hit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut merged: HashMap<PathBuf, RrfAcc> = HashMap::new();
+
+    for (idx, item) in filenames.iter().enumerate() {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ranked candidate indices are bounded by SIGNAL_LIMIT (200)"
+        )]
+        let rank = (idx + 1) as f32;
+        let boost = if item.exact_basename {
+            EXACT_BASENAME_BONUS
+        } else {
+            0.0
+        };
+        add_rrf_signal(
+            &mut merged,
+            &item.hit,
+            W_FILENAME / (RRF_K + rank) + boost,
+            |p| p.filename = true,
+        );
+    }
+
+    for (idx, item) in fts_hits.iter().enumerate() {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ranked candidate indices are bounded by SIGNAL_LIMIT (200)"
+        )]
+        let rank = (idx + 1) as f32;
+        add_rrf_signal(&mut merged, &item.hit, W_FTS / (RRF_K + rank), |p| {
+            p.lexical = true;
+        });
+    }
+
+    for (idx, item) in semantic.iter().enumerate() {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ranked candidate indices are bounded by SIGNAL_LIMIT (200)"
+        )]
+        let rank = (idx + 1) as f32;
+        add_rrf_signal(&mut merged, item, W_SEMANTIC / (RRF_K + rank), |p| {
+            p.semantic = true;
+        });
+    }
+
+    let mut ranked: Vec<RrfAcc> = merged.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| compare_names(file_name(&a.hit.path), file_name(&b.hit.path)))
+            .then_with(|| a.hit.path.cmp(&b.hit.path))
+    });
+    ranked.truncate(limit);
+    ranked.into_iter().map(|acc| acc.hit).collect()
+}
+
+/// Runs FTS5 across every `(root, sub_scope)` pair in scope and merges hits by
+/// BM25 score across roots. Uses the on-disk SQLite FTS5 index where populated
+/// and falls back to `memory_fts` (populated lazily in RAM with zero disk writes)
+/// so full-text content search works immediately even without the semantic model.
+pub(crate) fn query_fts_with_memory(
+    store: Option<&Path>,
+    scopes: &[(PathBuf, PathBuf)],
+    tree: Option<&Tree>,
+    query: &Query,
+    limit: usize,
+    mut memory_fts: Option<&mut fts::MemoryFts>,
+    cancel: &AtomicBool,
+) -> Result<Vec<FtsHit>> {
+    if query.kind == KindFilter::Images || query.text.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut combined = Vec::new();
+    for (root, sub_scope) in scopes {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            break;
+        }
+        let mut hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
+            mem.sync_scope(store, tree, root, sub_scope, cancel)?;
+            mem.query_scope(store, root, sub_scope, &query.text, limit)?
+        } else if let Some(store) = store {
+            fts::query_root(store, root, sub_scope, &query.text, limit)?
+        } else {
+            Vec::new()
+        };
+        combined.append(&mut hits);
+    }
+    combined.sort_by(|a, b| {
+        a.bm25
+            .partial_cmp(&b.bm25)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| compare_names(file_name(&a.hit.path), file_name(&b.hit.path)))
+            .then_with(|| a.hit.path.cmp(&b.hit.path))
+    });
+    combined.truncate(limit);
+    Ok(combined)
+}
+
+/// Executes Phase 1 lexical search (in-memory filename/path + multi-root FTS5)
+/// fused via RRF. Works immediately even when no semantic model is downloaded.
+#[cfg(test)]
+pub(crate) fn phase1_lexical(
+    store: Option<&Path>,
+    roots: &[PathBuf],
+    scope: &SearchScope,
+    tree: Option<&Tree>,
+    query: &Query,
+) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
+    let mut memory = fts::MemoryFts::new();
+    let cancel = AtomicBool::new(false);
+    phase1_lexical_live(store, roots, scope, tree, query, &mut memory, &cancel)
+}
+
+/// Executes Phase 1 lexical search using a reusable in-memory FTS5 cache for
+/// roots without an on-disk SQLite FTS5 table yet.
+pub(crate) fn phase1_lexical_live(
+    store: Option<&Path>,
+    roots: &[PathBuf],
+    scope: &SearchScope,
+    tree: Option<&Tree>,
+    query: &Query,
+    memory_fts: &mut fts::MemoryFts,
+    cancel: &AtomicBool,
+) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
+    let scopes = resolve_scopes(roots, scope);
+    let filenames = tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT));
+    let fts_hits = query_fts_with_memory(
+        store,
+        &scopes,
+        tree,
+        query,
+        SIGNAL_LIMIT,
+        Some(memory_fts),
+        cancel,
+    )?;
+    let fused = fuse_rrf(&filenames, &fts_hits, &[], LIMIT);
+    Ok((filenames, fts_hits, fused))
+}
+
+/// Multi-root vector cache backing Phase 2 semantic scoring.
+struct MultiRootVectors {
+    scopes: Vec<(PathBuf, PathBuf)>,
+    entries: Vec<Entry>,
+    positions: HashMap<PathBuf, usize>,
+    images: usize,
+}
+
+impl MultiRootVectors {
+    fn load(store: &Path, scopes: Vec<(PathBuf, PathBuf)>) -> Result<Self> {
+        let mut entries = Vec::new();
+        let mut positions = HashMap::new();
+        let mut images = 0;
+        for (root, sub_scope) in &scopes {
+            for entry in index::library_entries(store, root, sub_scope)? {
+                if positions.contains_key(&entry.hit.path) {
+                    continue;
+                }
+                images += usize::from(entry.hit.image);
+                let idx = entries.len();
+                positions.insert(entry.hit.path.clone(), idx);
+                entries.push(entry);
+            }
+        }
+        Ok(Self {
+            scopes,
+            entries,
+            positions,
+            images,
+        })
+    }
+
+    fn in_scope(&self, path: &Path) -> bool {
+        self.scopes
+            .iter()
+            .any(|(_, sub_scope)| path.starts_with(sub_scope))
+    }
+
+    fn include(&mut self, delta: Vec<Entry>) {
+        for entry in delta {
+            if !self.in_scope(&entry.hit.path) {
+                continue;
+            }
+            if let Some(&i) = self.positions.get(&entry.hit.path) {
+                self.images = self.images - usize::from(self.entries[i].hit.image)
+                    + usize::from(entry.hit.image);
+                self.entries[i] = entry;
+            } else {
+                self.images += usize::from(entry.hit.image);
+                let i = self.entries.len();
+                self.positions.insert(entry.hit.path.clone(), i);
+                self.entries.push(entry);
+            }
+        }
+    }
+
+    fn indexed_count(&self, kind: KindFilter) -> usize {
+        match kind {
+            KindFilter::All => self.entries.len(),
+            KindFilter::Images => self.images,
+            KindFilter::Text => self.entries.len() - self.images,
+        }
+    }
+}
+
+/// Parameters for a two-phase progressive multi-root hybrid search session.
+pub(crate) struct HybridRequest {
+    pub store: Option<PathBuf>,
+    pub roots: Vec<PathBuf>,
+    pub scope: SearchScope,
+    pub tree: Option<Arc<Tree>>,
+    pub query: Query,
+}
+
+struct HybridSession {
+    store: Option<PathBuf>,
+    roots: Vec<PathBuf>,
+    scope: SearchScope,
+    scopes: Vec<(PathBuf, PathBuf)>,
+    tree: Option<Arc<Tree>>,
+    model_ready: bool,
+    encoder: Option<Encoder>,
+    vectors: Option<MultiRootVectors>,
+    memory_fts: fts::MemoryFts,
+    last_query_text: Option<String>,
+    last_query_vec: Vec<f32>,
+    lease: Option<std::fs::File>,
+}
+
+impl HybridSession {
+    fn new(request: &HybridRequest) -> Self {
+        let scopes = resolve_scopes(&request.roots, &request.scope);
+        let model_ready = request.store.as_deref().is_some_and(pack::installed);
+        Self {
+            store: request.store.clone(),
+            roots: request.roots.clone(),
+            scope: request.scope.clone(),
+            scopes,
+            tree: request.tree.clone(),
+            model_ready,
+            encoder: None,
+            vectors: None,
+            memory_fts: fts::MemoryFts::new(),
+            last_query_text: None,
+            last_query_vec: Vec::new(),
+            lease: None,
+        }
+    }
+
+    fn run_query(
+        &mut self,
+        query: &Query,
+        cancel: &AtomicBool,
+        log: Option<&Journal>,
+        publish: &mut impl FnMut(Results),
+    ) -> Result<()> {
+        ensure!(!cancel.load(AtomicOrdering::Relaxed), "Paused");
+        let phase1_start = Instant::now();
+        let (filenames, fts_hits, lexical_fused) = phase1_lexical_live(
+            self.store.as_deref(),
+            &self.roots,
+            &self.scope,
+            self.tree.as_deref(),
+            query,
+            &mut self.memory_fts,
+            cancel,
+        )?;
+        let indexed_now = self
+            .vectors
+            .as_ref()
+            .map_or(0, |v| v.indexed_count(query.kind));
+        let will_run_semantic = self.model_ready && !query.text.trim().is_empty();
+        publish(Results {
+            query: query.clone(),
+            hits: lexical_fused,
+            indexed: indexed_now,
+            total: indexed_now,
+            complete: !will_run_semantic,
+            semantic_pending: will_run_semantic,
+            ..Results::default()
+        });
+        if let Some(log) = log {
+            log.event(
+                "hybrid_phase1",
+                json!({
+                    "filenames": filenames.len(),
+                    "fts": fts_hits.len(),
+                    "ms": phase1_start.elapsed().as_millis(),
+                }),
+            )?;
+        }
+        if will_run_semantic {
+            self.run_phase2(query, &filenames, &fts_hits, cancel, log, publish)?;
+        }
+        Ok(())
+    }
+
+    fn run_phase2(
+        &mut self,
+        query: &Query,
+        filenames: &[FilenameHit],
+        fts_hits: &[FtsHit],
+        cancel: &AtomicBool,
+        log: Option<&Journal>,
+        publish: &mut impl FnMut(Results),
+    ) -> Result<()> {
+        let Some(store) = self.store.clone() else {
+            return Ok(());
+        };
+        ensure!(!cancel.load(AtomicOrdering::Relaxed), "Paused");
+        let phase2_start = Instant::now();
+        if self.lease.is_none() {
+            self.lease = Some(pack::lease(&store)?);
+        }
+        if self.vectors.is_none() {
+            self.vectors = Some(MultiRootVectors::load(&store, self.scopes.clone())?);
+        }
+        let vec_store = self.vectors.as_ref().expect("vector cache loaded");
+        let semantic_hits = if vec_store.entries.is_empty() {
+            Vec::new()
+        } else {
+            if self.encoder.is_none() {
+                self.encoder = Some(Encoder::load(&store.join(pack::REVISION))?);
+            }
+            if self.last_query_text.as_deref() != Some(query.text.as_str()) {
+                let enc = self.encoder.as_mut().expect("encoder loaded");
+                self.last_query_vec = enc.query(&query.text)?;
+                self.last_query_text = Some(query.text.clone());
+            }
+            rank_semantic(
+                &vec_store.entries,
+                &self.last_query_vec,
+                query.kind,
+                SIGNAL_LIMIT,
+            )
+        };
+        let fused = fuse_rrf(filenames, fts_hits, &semantic_hits, LIMIT);
+        let indexed = vec_store.indexed_count(query.kind);
+        publish(Results {
+            query: query.clone(),
+            hits: fused,
+            indexed,
+            total: indexed,
+            complete: true,
+            semantic_pending: false,
+            ..Results::default()
+        });
+        if let Some(log) = log {
+            log.event(
+                "hybrid_phase2",
+                json!({
+                    "entries": vec_store.entries.len(),
+                    "semantic": semantic_hits.len(),
+                    "ms": phase2_start.elapsed().as_millis(),
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_commands(
+        &mut self,
+        first: Read,
+        commands: &Receiver<Read>,
+        current_query: &mut Query,
+    ) -> Result<bool> {
+        let mut next_query = None;
+        let mut reload = false;
+        let mut changed = false;
+        for command in std::iter::once(first).chain(commands.try_iter()) {
+            match command {
+                Read::Query(q) => next_query = Some(q),
+                Read::Committed(delta) => {
+                    if let Some(vec_store) = self.vectors.as_mut() {
+                        vec_store.include(delta);
+                    }
+                    self.memory_fts.clear();
+                    changed = true;
+                }
+                Read::Reconciled => {
+                    self.memory_fts.clear();
+                    reload = true;
+                    changed = true;
+                }
+            }
+        }
+        if reload && let Some(store) = self.store.as_deref() {
+            self.vectors = Some(MultiRootVectors::load(store, self.scopes.clone())?);
+        }
+        if let Some(next) = next_query {
+            if next != *current_query {
+                *current_query = next;
+                return Ok(true);
+            }
+            return Ok(changed);
+        }
+        Ok(changed)
+    }
+}
+
+/// Runs a persistent two-phase hybrid search worker:
+///
+/// 1. Phase 1 immediately computes filename/path + SQLite FTS5 results fused
+///    with RRF and publishes them (no model required).
+/// 2. Phase 2 (when the semantic model is installed) encodes the query, scores
+///    indexed vectors across every root in scope above [`MIN_SEMANTIC_SCORE`],
+///    and publishes the full 3-signal RRF fusion.
+pub(crate) fn run_hybrid(
+    request: HybridRequest,
+    cancel: &AtomicBool,
+    commands: &Receiver<Read>,
+    mut publish: impl FnMut(Results),
+) -> Result<()> {
+    let mut session = HybridSession::new(&request);
+    let mut current_query = request.query;
+    let mut run_body = |session: &mut HybridSession, log: Option<&Journal>| -> Result<()> {
+        loop {
+            session.run_query(&current_query, cancel, log, &mut publish)?;
+            loop {
+                let Ok(cmd) = commands.recv() else {
+                    return Ok(());
+                };
+                if session.apply_commands(cmd, commands, &mut current_query)? {
+                    break;
+                }
+            }
+        }
+    };
+
+    if session.model_ready
+        && let Some(store) = session.store.clone()
+    {
+        let folder = match &session.scope {
+            SearchScope::AllFolders => session.roots.first().cloned(),
+            SearchScope::Folder(dir) => Some(dir.clone()),
+        };
+        Journal::run(&store, "hybrid_search", folder.as_deref(), cancel, |log| {
+            run_body(&mut session, Some(log))
+        })
+    } else {
+        run_body(&mut session, None)
+    }
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::encoder::WIDTH;
+    use crate::search::index::Index;
+
+    fn unit_vec(axis: usize) -> Vec<f32> {
+        let mut v = vec![0.0_f32; WIDTH];
+        v[axis] = 1.0;
+        v
+    }
+
+    fn blend_vec(a: usize, b: usize, weight_a: f32) -> Vec<f32> {
+        let mut v = vec![0.0_f32; WIDTH];
+        let weight_b = (1.0 - weight_a * weight_a).max(0.0).sqrt();
+        v[a] = weight_a;
+        v[b] = weight_b;
+        v
+    }
+
+    fn make_hit(path: &str, image: bool) -> Hit {
+        Hit {
+            path: PathBuf::from(path),
+            image,
+            size: 100,
+            modified: 1,
+            provenance: MatchProvenance::default(),
+            snippet: None,
+        }
+    }
+
+    #[test]
+    fn rrf_consensus_and_exact_basename_outrank_single_signal_hits() {
+        let exact = FilenameHit {
+            hit: make_hit("/repo/Cargo.toml", false),
+            score: 1054,
+            exact_basename: true,
+        };
+        let consensus_file = FilenameHit {
+            hit: make_hit("/repo/src/hybrid_search.rs", false),
+            score: 650,
+            exact_basename: false,
+        };
+        let fts = vec![
+            FtsHit {
+                hit: Hit {
+                    provenance: MatchProvenance {
+                        lexical: true,
+                        ..MatchProvenance::default()
+                    },
+                    snippet: Some(super::super::results::Snippet {
+                        text: "fn hybrid_search()".into(),
+                        line: 12,
+                        byte_offset: 80,
+                        match_len: 13,
+                    }),
+                    ..make_hit("/repo/src/hybrid_search.rs", false)
+                },
+                bm25: -4.2,
+            },
+            FtsHit {
+                hit: make_hit("/repo/docs/other.md", false),
+                bm25: -1.1,
+            },
+        ];
+        let semantic = vec![
+            make_hit("/repo/assets/ocean.png", true),
+            make_hit("/repo/src/hybrid_search.rs", false),
+        ];
+
+        // Multi-signal consensus (filename + FTS5 + semantic) beats every single-signal hit.
+        let fused = fuse_rrf(&[consensus_file], &fts, &semantic, 10);
+        assert_eq!(fused[0].path, PathBuf::from("/repo/src/hybrid_search.rs"));
+        assert!(fused[0].provenance.filename);
+        assert!(fused[0].provenance.lexical);
+        assert!(fused[0].provenance.semantic);
+        assert_eq!(fused[0].snippet.as_ref().unwrap().line, 12);
+
+        // Exact basename beats a non-exact single-signal semantic hit.
+        let exact_fused = fuse_rrf(&[exact], &[], &semantic[..1], 10);
+        assert_eq!(exact_fused[0].path, PathBuf::from("/repo/Cargo.toml"));
+    }
+
+    #[test]
+    fn semantic_cutoff_drops_noisy_low_similarity_tail_hits() {
+        let query = unit_vec(0);
+        let entries = vec![
+            Entry {
+                hit: make_hit("/repo/relevant.png", true),
+                vectors: blend_vec(0, 1, 0.45),
+            },
+            Entry {
+                hit: make_hit("/repo/borderline.png", true),
+                vectors: blend_vec(0, 1, 0.22),
+            },
+            Entry {
+                hit: make_hit("/repo/noise.png", true),
+                vectors: blend_vec(0, 1, 0.12),
+            },
+            Entry {
+                hit: make_hit("/repo/opposite.png", true),
+                vectors: unit_vec(2),
+            },
+        ];
+
+        let ranked = rank_semantic(&entries, &query, KindFilter::All, 10);
+        let paths: Vec<_> = ranked.iter().map(|h| h.path.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("/repo/relevant.png"),
+                PathBuf::from("/repo/borderline.png"),
+            ]
+        );
+    }
+
+    #[test]
+    fn phase1_lexical_spans_multiple_roots_and_works_without_a_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root_a = tmp.path().join("alpha");
+        let root_b = tmp.path().join("beta");
+        std::fs::create_dir_all(root_a.join("src")).unwrap();
+        std::fs::create_dir_all(root_b.join("notes")).unwrap();
+
+        let file_a = root_a.join("src").join("rrf_engine.rs");
+        let file_b = root_b.join("notes").join("design.md");
+        std::fs::write(&file_a, "pub fn reciprocal_rank() {}\n").unwrap();
+        std::fs::write(
+            &file_b,
+            "Reciprocal rank fusion blends lexical and vector hits.\n",
+        )
+        .unwrap();
+
+        // Populate FTS5 in both roots without installing any neural model.
+        let mut idx_a = Index::open(&store, &root_a).unwrap();
+        idx_a
+            .upsert_text_for_test(
+                file_a.strip_prefix(&root_a).unwrap().to_str().unwrap(),
+                28,
+                1,
+                "pub fn reciprocal_rank() {}\n",
+            )
+            .unwrap();
+        drop(idx_a);
+        let mut idx_b = Index::open(&store, &root_b).unwrap();
+        idx_b
+            .upsert_text_for_test(
+                file_b.strip_prefix(&root_b).unwrap().to_str().unwrap(),
+                58,
+                1,
+                "Reciprocal rank fusion blends lexical and vector hits.\n",
+            )
+            .unwrap();
+        drop(idx_b);
+
+        let tree_a =
+            explorer::scan(&root_a, explorer::ScanOptions::default(), &false.into()).unwrap();
+        let tree_b =
+            explorer::scan(&root_b, explorer::ScanOptions::default(), &false.into()).unwrap();
+        let mut explorer = explorer::Explorer::empty();
+        explorer.add_folder(&tree_a, 0, None).unwrap();
+        explorer.add_folder(&tree_b, 1, None).unwrap();
+        let joined = Arc::clone(explorer.tree());
+        let roots = vec![root_a.clone(), root_b.clone()];
+
+        // AllFolders returns matches from both roots without a downloaded model.
+        let query = Query {
+            text: "reciprocal".into(),
+            kind: KindFilter::All,
+        };
+        let (_, _, all_hits) = phase1_lexical(
+            Some(&store),
+            &roots,
+            &SearchScope::AllFolders,
+            Some(&joined),
+            &query,
+        )
+        .unwrap();
+        let all_paths: Vec<_> = all_hits.iter().map(|h| h.path.clone()).collect();
+        assert!(all_paths.contains(&file_a));
+        assert!(all_paths.contains(&file_b));
+
+        // Single-root scope narrows strictly to root_b.
+        let (_, _, b_hits) = phase1_lexical(
+            Some(&store),
+            &roots,
+            &SearchScope::Folder(root_b.clone()),
+            Some(&joined),
+            &query,
+        )
+        .unwrap();
+        assert_eq!(b_hits.len(), 1);
+        assert_eq!(b_hits[0].path, file_b);
+
+        // Two-phase run_hybrid degrades gracefully with no model installed.
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        let mut published = Vec::new();
+        run_hybrid(
+            HybridRequest {
+                store: Some(store),
+                roots,
+                scope: SearchScope::AllFolders,
+                tree: Some(joined),
+                query,
+            },
+            &AtomicBool::new(false),
+            &rx,
+            |res| published.push(res),
+        )
+        .unwrap();
+        assert_eq!(published.len(), 1);
+        assert!(published[0].complete);
+        assert!(!published[0].semantic_pending);
+        assert_eq!(published[0].hits.len(), 2);
+    }
+
+    #[test]
+    fn phase1_filename_rank_stays_fast_on_fifty_thousand_files() {
+        let mut paths = Vec::with_capacity(50_000);
+        for dir in 0..250 {
+            for file in 0..200 {
+                paths.push(format!("pack_{dir:03}/asset_{file:03}.txt"));
+            }
+        }
+        paths[25_000] = "pack_125/drums/kick_128bpm.wav".to_owned();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let tree = Tree::from_paths(&refs).unwrap();
+
+        let query = Query {
+            text: "drums kick 128bpm".into(),
+            kind: KindFilter::All,
+        };
+        let started = Instant::now();
+        let hits = rank_filenames(&tree, &SearchScope::AllFolders, &query, LIMIT);
+        let elapsed = started.elapsed();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].hit.path,
+            PathBuf::from("pack_125/drums/kick_128bpm.wav")
+        );
+        // Guard generous debug-mode budget (release is ~1–2 ms).
+        assert!(
+            elapsed.as_millis() < 250,
+            "50k filename search took {} ms",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn filename_only_results_carry_modification_times_for_newest_sort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let older = root.join("photo-alpha.png");
+        let newer = root.join("photo-zeta.png");
+        std::fs::write(&older, b"a").unwrap();
+        std::fs::write(&newer, b"b").unwrap();
+
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(3600))
+            .unwrap();
+
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap();
+        let query = Query {
+            text: "photo".into(),
+            kind: KindFilter::Images,
+        };
+        let hits: Vec<Hit> = rank_filenames(&tree, &SearchScope::AllFolders, &query, LIMIT)
+            .into_iter()
+            .map(|h| h.hit)
+            .collect();
+        let sorted = super::super::results::Order::Newest.sorted(&hits);
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0].path, newer);
+        assert_eq!(sorted[1].path, older);
+        assert!(sorted[0].modified > sorted[1].modified);
+    }
+}

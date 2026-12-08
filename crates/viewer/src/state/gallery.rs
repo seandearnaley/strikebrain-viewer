@@ -32,6 +32,8 @@ pub enum StageView {
     Folder,
     /// A file opened from a folder, navigated among its visible siblings.
     FolderFile,
+    /// Full-width hybrid search on the stage.
+    Search,
 }
 
 /// How the immediate children of an opened folder are displayed.
@@ -43,6 +45,36 @@ pub enum FolderLayout {
     Gallery,
     /// Rows with sortable columns.
     List,
+}
+
+/// How gallery and folder tile thumbnails fit inside their 4:3 frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TileCrop {
+    /// Whole thumbnail inset inside the 4:3 frame without cropping.
+    #[default]
+    Fit,
+    /// Thumbnail fills the 4:3 frame edge-to-edge.
+    Fill,
+}
+
+/// Default minimum width of a gallery tile, in pixels.
+pub const TILE_SIZE_DEFAULT: f32 = 180.0;
+
+/// Narrowest allowed minimum tile width, in pixels.
+pub const TILE_SIZE_MIN: f32 = 120.0;
+
+/// Widest allowed minimum tile width, in pixels.
+pub const TILE_SIZE_MAX: f32 = 320.0;
+
+/// Clamps a persisted or slider tile width into the valid range.
+#[must_use]
+pub(crate) fn clamp_tile_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(TILE_SIZE_MIN, TILE_SIZE_MAX)
+    } else {
+        TILE_SIZE_DEFAULT
+    }
 }
 
 /// A keyboard movement over the tiles, in gallery order.
@@ -109,6 +141,34 @@ impl AppState {
         }
     }
 
+    /// Preferred minimum width of gallery and folder tiles, in pixels.
+    #[must_use]
+    pub fn tile_size(&self) -> f32 {
+        self.tile_size
+    }
+
+    pub(crate) fn set_tile_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = clamp_tile_size(size);
+        if (self.tile_size - clamped).abs() >= 0.5 {
+            self.tile_size = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Preferred thumbnail aspect handling inside gallery and folder tiles.
+    #[must_use]
+    pub fn tile_crop(&self) -> TileCrop {
+        self.tile_crop
+    }
+
+    pub(crate) fn toggle_tile_crop(&mut self, cx: &mut Context<Self>) {
+        self.tile_crop = match self.tile_crop {
+            TileCrop::Fit => TileCrop::Fill,
+            TileCrop::Fill => TileCrop::Fit,
+        };
+        cx.notify();
+    }
+
     /// Which view the stage is asked for. While presenting the stage shows
     /// the file whatever this says, and returns to it after.
     #[must_use]
@@ -123,10 +183,99 @@ impl AppState {
         self.view == StageView::Gallery && !self.presenting
     }
 
+    /// Whether the stage shows global hybrid search now.
+    #[must_use]
+    pub fn shows_search(&self) -> bool {
+        self.view == StageView::Search && !self.presenting
+    }
+
+    /// Opens the full-width Stage Search view and records it in navigation
+    /// history so Back returns directly to Search after opening a match.
+    pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        if self.presenting {
+            return;
+        }
+        self.view = StageView::Search;
+        self.record(Record::Add);
+        cx.emit(StateEvent::SearchOpened);
+        cx.notify();
+    }
+
+    /// Leaves Stage Search via history if possible, otherwise returns to the
+    /// file view.
+    pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        if self.view != StageView::Search {
+            return;
+        }
+        if self.can_go_back() {
+            self.go_back(cx);
+            if self.view != StageView::Search {
+                return;
+            }
+        }
+        self.view = StageView::File;
+        self.settle_view();
+        cx.notify();
+    }
+
+    /// Opens a hit chosen from Stage Search on the stage, pushing it onto
+    /// navigation history after `Step::Search` and optionally carrying a
+    /// matched snippet location for jump-to-match.
+    pub(crate) fn open_search_hit(
+        &mut self,
+        path: &std::path::Path,
+        snippet: Option<crate::search::Snippet>,
+        present: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.explorer.as_ref().and_then(|e| e.tree().find_abs(path)) {
+            self.show(id, cx);
+            self.pending_match = snippet.map(|snippet| super::PendingMatch {
+                path: path.to_owned(),
+                snippet,
+            });
+            if present {
+                self.start_presenting(cx);
+            } else if self.pending_match.is_some() {
+                cx.notify();
+            }
+        } else {
+            self.pending_match = snippet.map(|snippet| super::PendingMatch {
+                path: path.to_owned(),
+                snippet,
+            });
+            self.open_paths(vec![path.to_owned()], Vec::new(), cx);
+        }
+    }
+
+    pub(crate) fn pending_match(&self) -> Option<&super::PendingMatch> {
+        self.pending_match.as_ref()
+    }
+
+    pub(crate) fn take_pending_match(&mut self) -> Option<super::PendingMatch> {
+        self.pending_match.take()
+    }
+
+    /// Canonical paths of all open top-level root folders in the workspace.
+    #[must_use]
+    pub fn root_folders(&self) -> Vec<std::path::PathBuf> {
+        let Some(explorer) = self.explorer.as_ref() else {
+            return Vec::new();
+        };
+        let tree = explorer.tree();
+        tree.folders()
+            .filter(|&id| tree.kind(id).is_folder())
+            .map(|id| tree.abs_path(id))
+            .collect()
+    }
+
     /// What the bar names the stage by: the file in the file view, "Gallery"
-    /// while the gallery shows, nothing while the stage is blank.
+    /// while the gallery shows, "Search" while search shows, nothing while blank.
     #[must_use]
     pub fn stage_title(&self) -> Option<SharedString> {
+        if self.shows_search() {
+            return Some("Search".into());
+        }
         if self.shows_gallery() {
             return Some("Gallery".into());
         }
@@ -187,6 +336,7 @@ impl AppState {
     fn open(&mut self, id: NodeId, cx: &mut Context<Self>) {
         self.fragment = None;
         self.pending_link = None;
+        self.pending_match = None;
         self.current = Some(id);
         self.set_tile(Some(id));
         self.view = StageView::File;
@@ -294,6 +444,9 @@ impl AppState {
     /// file on the stage when the gallery was not showing or the change
     /// moved that file; otherwise it stays where it was.
     pub(super) fn show_for_checks(&mut self, before: Option<NodeId>, cx: &mut Context<Self>) {
+        if self.view == StageView::Search {
+            return;
+        }
         match self.gallery_len() {
             0 => {
                 self.current = None;

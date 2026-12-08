@@ -23,12 +23,28 @@ impl Stage {
         let asked = Asked::of(self.state.read(cx));
         if asked == self.asked {
             self.reveal_fragment(window, cx);
+            self.reveal_match(window, cx);
             return;
         }
         if self.asked.staged.1 != asked.staged.1 {
             self.link_task = None;
         }
         let was = std::mem::replace(&mut self.asked, asked);
+        if asked.presenting || asked.search || asked.gallery || asked.folder.is_some() {
+            self.close_find(false, window, cx);
+        }
+        if was.search && !asked.search {
+            self.search.update(cx, |search, _| search.on_hidden());
+            if self.search.read(cx).contains_focused(window, cx) {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+        if asked.search {
+            self.load = None;
+            self.preload = None;
+            cx.notify();
+            return;
+        }
         if asked.folder.is_some() || was.folder.is_some() {
             self.gallery
                 .update(cx, |gallery, cx| gallery.sync_folder(was.staged, cx));
@@ -49,8 +65,8 @@ impl Stage {
                 self.zoom = super::zoom::Zoom::default();
                 self.focus_from_view(window, cx);
             }
-        } else if asked.staged != was.staged || was.gallery {
-            if was.gallery {
+        } else if asked.staged != was.staged || was.gallery || was.search {
+            if was.gallery || was.search {
                 let file = self.asked_file(cx).map(|file| file.path);
                 let same = file
                     .zip(self.showing.as_ref())
@@ -62,7 +78,15 @@ impl Stage {
             }
             self.start_load(window, cx);
         }
-        let shape = |asked: Asked| (asked.position, asked.presenting, asked.gallery, asked.back);
+        let shape = |asked: Asked| {
+            (
+                asked.position,
+                asked.presenting,
+                asked.gallery,
+                asked.search,
+                asked.back,
+            )
+        };
         if shape(asked) != shape(was) || was.folder.is_some() {
             cx.notify();
         }
@@ -149,6 +173,8 @@ impl Stage {
                 {
                     shown.staged = file.staged;
                 }
+                self.reveal_fragment(window, cx);
+                self.reveal_match(window, cx);
                 return self.preload_neighbours(window, cx);
             }
             Loaded::Image(stamp) => {
@@ -209,6 +235,7 @@ impl Stage {
         self.loads += 1;
         self.show(content, Some(showing), window, cx);
         self.reveal_fragment(window, cx);
+        self.reveal_match(window, cx);
         self.preload_neighbours(window, cx);
     }
 
@@ -229,10 +256,14 @@ impl Stage {
         };
         if !same_view {
             self.zoom = super::zoom::Zoom::default();
+            self.close_find(false, window, cx);
             self.focus_from_view(window, cx);
         }
         self.content = content;
         self.showing = showing;
+        if same_view && self.find.is_open() {
+            self.apply_find(false, cx);
+        }
         cx.notify();
     }
 

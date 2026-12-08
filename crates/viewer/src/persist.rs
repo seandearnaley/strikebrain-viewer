@@ -59,6 +59,10 @@ pub struct SavedView {
     pub view: StageView,
     /// The last layout used to browse folders.
     pub folder_layout: crate::FolderLayout,
+    /// Preferred minimum width of gallery and folder tiles, in pixels.
+    pub tile_size: Option<f32>,
+    /// Preferred thumbnail aspect handling inside gallery and folder tiles.
+    pub tile_crop: crate::TileCrop,
 }
 
 /// Where the window was, relative to the display it was on, and that
@@ -120,6 +124,10 @@ pub struct Plan {
     pub view: Option<SavedView>,
     /// The preferred folder layout, including for newly opened folders.
     pub folder_layout: crate::FolderLayout,
+    /// The preferred minimum tile width for gallery and folder grids.
+    pub tile_size: Option<f32>,
+    /// The preferred thumbnail crop mode for gallery and folder grids.
+    pub tile_crop: crate::TileCrop,
     /// The explorer's saved width.
     pub explorer_width: Option<f32>,
     /// Whether the explorer was hidden.
@@ -170,6 +178,8 @@ pub fn plan_launch(paths: Vec<PathBuf>, saved: Option<Saved>) -> Plan {
             Launch::Folders(open)
         },
         folder_layout: view.folder_layout,
+        tile_size: view.tile_size,
+        tile_crop: view.tile_crop,
         view: (!view.folders.is_empty()).then_some(view),
         explorer_width: saved.explorer_width,
         explorer_hidden: saved.explorer_hidden,

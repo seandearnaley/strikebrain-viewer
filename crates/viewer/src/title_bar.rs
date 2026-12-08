@@ -25,7 +25,7 @@
 
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex,
@@ -37,7 +37,7 @@ use gpui_kit::{
 
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
-    DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, Refresh, SelectAllFiles,
+    DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, OpenSearch, Refresh, SelectAllFiles,
     StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
@@ -97,6 +97,7 @@ pub(crate) fn window_bar(
     let automatic = updater
         .filter(|_| !cfg!(target_os = "macos"))
         .map(Updater::automatic);
+    let stage_width = (window.viewport_size().width - explorer.unwrap_or(px(0.))).max(px(0.));
     TitleBar::new()
         .bg(if fullscreen && explorer.is_some() {
             cx.theme().sidebar
@@ -113,7 +114,13 @@ pub(crate) fn window_bar(
             automatic,
             cx,
         ))
-        .child(stage_part(app_state, explorer.is_some(), updater, cx))
+        .child(stage_part(
+            app_state,
+            explorer.is_some(),
+            stage_width,
+            updater,
+            cx,
+        ))
 }
 
 /// The part over the explorer: `width` wide, or only the lights' room and
@@ -235,7 +242,7 @@ fn more(
         .tooltip("More")
         .accessibility_label("More")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-            menu.menu("Content Search…", Box::new(crate::keys::OpenContentSearch))
+            menu.menu("Search…", Box::new(OpenSearch))
                 .menu(
                     "Manage Indexes…",
                     Box::new(crate::keys::ManageContentSearch),
@@ -286,10 +293,19 @@ fn more(
 fn stage_part(
     app_state: &gpui_kit::Entity<AppState>,
     beside_explorer: bool,
+    stage_width: Pixels,
     updater: Option<&Updater>,
     cx: &App,
 ) -> impl IntoElement {
     let state = app_state.read(cx);
+    let reserved = if state.is_empty() {
+        px(130.)
+    } else if updater.and_then(Updater::offer).is_some() {
+        px(360.)
+    } else {
+        px(230.)
+    };
+    let available_title = (stage_width - reserved).max(px(120.));
     h_flex()
         .id("bar-stage")
         .test_support()
@@ -325,7 +341,7 @@ fn stage_part(
                     .truncate()
                     .text_sm()
                     .text_color(cx.theme().foreground)
-                    .child(breadcrumbs(app_state, title, cx)),
+                    .child(breadcrumbs(app_state, title, available_title, cx)),
             )
         })
         // Empty, so the window moves from here.
@@ -342,12 +358,80 @@ fn stage_part(
         .when_some(updater.and_then(Updater::offer), |part, offer| {
             part.child(update_button(offer))
         })
+        .when(!state.is_empty(), |part| {
+            part.child(search_pill(state.shows_search(), cx))
+        })
         .child(
             // Disabled while the stage is blank, which is when it has no
-            // title.
+            // title, or while showing a folder or search grid.
             command("present", Icons::Play, "Present", StartPresenting).disabled(
-                state.stage_title().is_none() || state.stage_view() == crate::StageView::Folder,
+                state.stage_title().is_none()
+                    || matches!(
+                        state.stage_view(),
+                        crate::StageView::Folder | crate::StageView::Search
+                    ),
             ),
+        )
+}
+
+/// Crisp Title Bar search entry pill showing the platform shortcut (`⌘K` / `Ctrl+K`).
+fn search_pill(active: bool, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘K"
+    } else {
+        "Ctrl+K"
+    };
+    let bg = if active {
+        theme.accent
+    } else {
+        theme
+            .muted
+            .opacity(if theme.is_dark() { 0.55 } else { 0.65 })
+    };
+    let hover = theme
+        .accent
+        .opacity(if theme.is_dark() { 0.8 } else { 0.9 });
+    h_flex()
+        .id("title-search")
+        .test_support()
+        .role(Role::Button)
+        .aria_label("Search")
+        .h_6()
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(if active {
+            theme.ring.opacity(0.55)
+        } else {
+            theme.border
+        })
+        .bg(bg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSearch), cx))
+        .child(
+            Icon::new(IconName::Search)
+                .size_3p5()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child("Search"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground.opacity(0.8))
+                .child(shortcut),
         )
 }
 
@@ -388,11 +472,144 @@ fn install_label(how: How) -> &'static str {
     }
 }
 
+/// Whether a breadcrumb trail of `names` should collapse its middle segments
+/// into a `…` overflow menu for a title slot of `available_px`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "segment counts and character counts are small UI dimensions"
+)]
+fn should_collapse_breadcrumbs(names: &[&str], available_px: f32) -> bool {
+    if names.len() <= 3 {
+        return false;
+    }
+    if names.len() >= 5 {
+        return true;
+    }
+    let estimated: f32 = names
+        .iter()
+        .map(|n| n.chars().count() as f32 * 7.8)
+        .sum::<f32>()
+        + (names.len() - 1) as f32 * 22.0;
+    estimated > available_px
+}
+
+fn crumb_separator(cx: &App) -> impl IntoElement + use<> {
+    Icon::new(Icons::ChevronRight)
+        .size_3p5()
+        .flex_shrink_0()
+        .text_color(cx.theme().muted_foreground)
+}
+
+fn crumb_link(
+    id: &'static str,
+    name: String,
+    generation: u64,
+    node: explorer::NodeId,
+    state: gpui_kit::Entity<AppState>,
+    max_width: Pixels,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let hover = theme.foreground;
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Link)
+        .aria_label(name.clone())
+        .min_w_0()
+        .max_w(max_width)
+        .truncate()
+        .cursor_pointer()
+        .text_color(theme.muted_foreground)
+        .hover(move |s| s.text_color(hover))
+        .on_click(move |_, _, cx| {
+            state.update(cx, |state, cx| state.navigate(generation, node, cx));
+        })
+        .child(name)
+}
+
+fn collapsed_breadcrumbs(
+    state: &gpui_kit::Entity<AppState>,
+    tree: &explorer::Tree,
+    ancestors: &[explorer::NodeId],
+    generation: u64,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let len = ancestors.len();
+    let root = ancestors[0];
+    let parent = ancestors[len - 2];
+    let current = ancestors[len - 1];
+    let middle: Vec<(explorer::NodeId, String)> = ancestors[1..len - 2]
+        .iter()
+        .map(|&node| (node, tree.name(node).to_owned()))
+        .collect();
+    let menu_state = state.clone();
+    let overflow = Button::new("breadcrumb-overflow")
+        .ghost()
+        .xsmall()
+        .compact()
+        .icon(Icons::Ellipsis)
+        .tooltip("Parent folders")
+        .accessibility_label("Collapsed folders")
+        .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+            for (node, name) in &middle {
+                let node = *node;
+                let nav = menu_state.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(name.clone())
+                        .icon(Icons::Folder)
+                        .on_click(move |_, _, cx| {
+                            nav.update(cx, |s, cx| s.navigate(generation, node, cx));
+                        }),
+                );
+            }
+            menu
+        });
+    h_flex()
+        .min_w_0()
+        .overflow_hidden()
+        .items_center()
+        .gap_1p5()
+        .text_sm()
+        .child(crumb_link(
+            "breadcrumb-root",
+            tree.name(root).to_owned(),
+            generation,
+            root,
+            state.clone(),
+            px(140.),
+            cx,
+        ))
+        .child(crumb_separator(cx))
+        .child(overflow)
+        .child(crumb_separator(cx))
+        .child(crumb_link(
+            "breadcrumb-parent",
+            tree.name(parent).to_owned(),
+            generation,
+            parent,
+            state.clone(),
+            px(160.),
+            cx,
+        ))
+        .child(crumb_separator(cx))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(cx.theme().foreground)
+                .child(tree.name(current).to_owned()),
+        )
+        .into_any_element()
+}
+
 /// The path inside the open root, alongside Back and Forward. The current
-/// entry is the last crumb and each ancestor opens its directory.
+/// entry is the last crumb and each ancestor opens its directory. Deep paths
+/// collapse middle segments into a clickable `…` menu (`root / … / parent / file`).
 fn breadcrumbs(
     state: &gpui_kit::Entity<AppState>,
     title: SharedString,
+    available_width: Pixels,
     cx: &App,
 ) -> gpui_kit::AnyElement {
     use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
@@ -400,7 +617,7 @@ fn breadcrumbs(
     let Some((tree, id)) = model
         .explorer()
         .zip(model.current())
-        .filter(|_| !model.shows_gallery())
+        .filter(|_| !model.shows_gallery() && !model.shows_search())
     else {
         return title.into_any_element();
     };
@@ -412,6 +629,10 @@ fn breadcrumbs(
         return title.into_any_element();
     }
     ancestors.reverse();
+    let names: Vec<&str> = ancestors.iter().map(|&n| tree.tree().name(n)).collect();
+    if should_collapse_breadcrumbs(&names, available_width.as_f32()) {
+        return collapsed_breadcrumbs(state, tree.tree(), &ancestors, generation, cx);
+    }
     let items = ancestors.into_iter().map(|node| {
         let item = BreadcrumbItem::new(tree.tree().name(node).to_owned())
             .min_w_0()
@@ -433,12 +654,38 @@ fn breadcrumbs(
 
 #[cfg(test)]
 mod tests {
-    use super::install_label;
+    use super::{install_label, should_collapse_breadcrumbs};
     use crate::update::How;
 
     #[test]
     fn the_update_button_says_how_the_update_installs() {
         assert_eq!(install_label(How::Restart), "Restart to Update");
         assert_eq!(install_label(How::Install), "Install Update");
+    }
+
+    #[test]
+    fn deep_or_crowded_breadcrumbs_collapse_middle_segments() {
+        assert!(!should_collapse_breadcrumbs(&["root", "file.rs"], 200.));
+        assert!(!should_collapse_breadcrumbs(
+            &["root", "src", "file.rs"],
+            200.
+        ));
+        assert!(should_collapse_breadcrumbs(
+            &["root", "a", "b", "c", "file.rs"],
+            1200.
+        ));
+        assert!(!should_collapse_breadcrumbs(
+            &["root", "src", "ui", "a.rs"],
+            400.
+        ));
+        assert!(should_collapse_breadcrumbs(
+            &[
+                "project",
+                "very-long-intermediate-directory",
+                "sub",
+                "file.rs"
+            ],
+            240.
+        ));
     }
 }

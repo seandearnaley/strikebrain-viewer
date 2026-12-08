@@ -2,6 +2,7 @@
 //! vectors and identifying metadata commit together, including on pause.
 mod related;
 use std::fs::{self, File, Metadata};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -10,9 +11,12 @@ use explorer::KindFilter;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use sha2::{Digest as _, Sha256};
 
+use super::encoder::{EncodedFile, WIDTH};
+use super::fts;
 use super::pack::REVISION;
-use super::{Entry, Hit, encoder::WIDTH};
-use crate::stage::load::open_regular;
+use super::results::MatchProvenance;
+use super::{Entry, Hit};
+use crate::stage::load::{TEXT_LIMIT, open_regular};
 
 pub(super) struct Index {
     db: Connection,
@@ -103,6 +107,7 @@ impl Index {
             "INSERT OR IGNORE INTO source VALUES(1,?)",
             [root.to_string_lossy().as_ref()],
         )?;
+        fts::ensure_schema(&tx)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -116,19 +121,6 @@ impl Index {
     #[cfg(test)]
     pub(super) fn cached(&self) -> Result<Vec<Entry>> {
         read_entries(&self.db, &self.root, &self.root)
-    }
-
-    pub(super) fn finish_scope(
-        &mut self,
-        scope: &Path,
-        kind: KindFilter,
-        inventory: &super::Inventory,
-    ) -> Result<bool> {
-        let finished = inventory.finished();
-        if !inventory.unreadable {
-            self.reconcile_scope(scope, if finished { KindFilter::All } else { kind })?;
-        }
-        Ok(finished)
     }
 
     /// Only evict unseen rows for media whose inventory finished in this session.
@@ -158,6 +150,7 @@ impl Index {
                 "DELETE FROM partial_text WHERE (?1 = '' OR substr(path,1,length(?1)) = ?1)",
                 [&prefix],
             )?;
+            fts::reconcile_text(&self.db, &prefix)?;
         } else {
             let tx = self.db.transaction()?;
             let stale = {
@@ -180,11 +173,32 @@ impl Index {
             };
             for key in stale {
                 tx.prepare_cached("DELETE FROM files WHERE path = ?")?
-                    .execute([key])?;
+                    .execute([&key])?;
+                fts::delete_text(&tx, &key)?;
             }
             tx.commit()?;
         }
         self.reconciled = Some(kind);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn upsert_text_for_test(
+        &mut self,
+        key: &str,
+        size: i64,
+        stamp: i64,
+        content: &str,
+    ) -> Result<()> {
+        fts::upsert_text(&self.db, key, size, stamp, content)
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_fts_integrity_for_test(&self) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO text_fts(text_fts) VALUES('integrity-check')",
+            [],
+        )?;
         Ok(())
     }
 
@@ -196,7 +210,7 @@ impl Index {
     ) -> Result<Entry> {
         Ok(self
             .checkpoint(path, image_extension(path), true, |source| {
-                encode(source.file)
+                encode(source.file).map(EncodedFile::vectors_only)
             })?
             .expect("search requests the vectors on a cache hit"))
     }
@@ -207,7 +221,7 @@ impl Index {
         path: &Path,
         image: bool,
         read_cached: bool,
-        encode: impl FnOnce(SourceFile) -> Result<Vec<f32>>,
+        encode: impl FnOnce(SourceFile) -> Result<EncodedFile>,
     ) -> Result<Option<Entry>> {
         let key = path
             .strip_prefix(&self.root)?
@@ -222,10 +236,15 @@ impl Index {
             size: meta.len(),
             modified: stamp,
             image,
+            provenance: MatchProvenance::default(),
+            snippet: None,
         };
         if !read_cached && self.db.prepare_cached(
             "INSERT OR IGNORE INTO seen SELECT path FROM files WHERE path=? AND size=? AND mtime=?"
         )?.execute(params![key, size, stamp])? != 0 {
+            if !image {
+                backfill_text(&self.db, path, key, size, stamp)?;
+            }
             return Ok(None);
         }
         let own = if read_cached {
@@ -234,14 +253,20 @@ impl Index {
             None
         };
         let vectors = if let Some(bytes) = own {
+            if !image {
+                backfill_text(&self.db, path, key, size, stamp)?;
+            }
             decode(&bytes)?
         } else if let Some(bytes) = self.related.find(path, size, stamp)? {
             let vectors = decode(&bytes)?;
             self.store(key, size, stamp, &bytes, image)?;
+            if !image {
+                backfill_text(&self.db, path, key, size, stamp)?;
+            }
             vectors
         } else {
             let (file, opened) = open_regular(path)?.context("File is no longer readable")?;
-            let vectors = encode(SourceFile {
+            let encoded = encode(SourceFile {
                 file,
                 db: &self.db,
                 key,
@@ -255,12 +280,18 @@ impl Index {
                     && self::stamp(&opened)? == stamp,
                 "File changed during indexing"
             );
-            let bytes: Vec<u8> = vectors
+            let bytes: Vec<u8> = encoded
+                .vectors
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
                 .collect();
             self.store(key, size, stamp, &bytes, image)?;
-            vectors
+            if let Some(text) = encoded.text {
+                fts::upsert_text(&self.db, key, size, stamp, &text)?;
+            } else if !image {
+                backfill_text(&self.db, path, key, size, stamp)?;
+            }
+            encoded.vectors
         };
         if !image && meta.len() > PASSAGE_CACHE_MIN {
             self.db
@@ -384,6 +415,8 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
                 path,
                 size: u64::try_from(row.get::<_, i64>(2)?)?,
                 modified: row.get(3)?,
+                provenance: MatchProvenance::default(),
+                snippet: None,
             },
             vectors: decode(&row.get::<_, Vec<u8>>(1)?)?,
         });
@@ -402,6 +435,34 @@ fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<Ve
         .prepare_cached("SELECT vectors FROM files WHERE path=? AND size=? AND mtime=?")?
         .query_row(params![key, size, stamp], |row| row.get(0))
         .optional()?)
+}
+
+/// Populates FTS5 for an already-vectorized text file when upgrading from a
+/// pre-FTS5 index or reusing vectors from a related index, without invoking
+/// neural inference.
+fn backfill_text(db: &Connection, path: &Path, key: &str, size: i64, stamp: i64) -> Result<()> {
+    if fts::has_current_text(db, key, size, stamp)? {
+        return Ok(());
+    }
+    if u64::try_from(size).is_err_and(|_| true)
+        || u64::try_from(size).unwrap_or(u64::MAX) > TEXT_LIMIT
+    {
+        return Ok(());
+    }
+    let Ok(Some((file, _))) = open_regular(path) else {
+        return Ok(());
+    };
+    let mut bytes = Vec::new();
+    if file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes).is_err() {
+        return Ok(());
+    }
+    if bytes.len() as u64 > TEXT_LIMIT || bytes.contains(&0) {
+        return Ok(());
+    }
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        fts::upsert_text(db, key, size, stamp, text)?;
+    }
+    Ok(())
 }
 
 fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
@@ -461,7 +522,7 @@ mod tests {
                     s.passage("edited second passage", || Ok(vec![0.5; WIDTH]))?
                         .0,
                 );
-                Ok(v)
+                Ok(EncodedFile::vectors_only(v))
             })
             .unwrap()
             .unwrap();
@@ -687,8 +748,10 @@ mod library_tests {
         db.vectors(&sibling, |_| Ok(vec![1.; WIDTH])).unwrap();
         drop(db);
         let mut db = Index::open(&store, &root).unwrap();
-        db.checkpoint(&photo, true, false, |_| Ok(vec![1.; WIDTH]))
-            .unwrap();
+        db.checkpoint(&photo, true, false, |_| {
+            Ok(EncodedFile::vectors_only(vec![1.; WIDTH]))
+        })
+        .unwrap();
         db.reconcile_scope(&album, KindFilter::All).unwrap();
         drop(db);
         fs::remove_dir_all(&root).unwrap();

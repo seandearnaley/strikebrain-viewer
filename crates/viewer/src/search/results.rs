@@ -1,10 +1,7 @@
-//! Rank within the requested media kind, then order the best matches for display.
-use anyhow::Result;
+//! Result types, media-kind predicate, and display sorting for hybrid search.
 use explorer::{KindFilter, compare_names};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-
-use super::{Entry, encoder};
 
 pub(super) const LIMIT: usize = 100;
 
@@ -14,12 +11,34 @@ pub(crate) struct Query {
     pub kind: KindFilter,
 }
 
+/// Which retrieval signals contributed to a hybrid search hit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MatchProvenance {
+    pub filename: bool,
+    pub lexical: bool,
+    pub semantic: bool,
+}
+
+/// Matched text passage and exact location for snippet display and jump-to-match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Snippet {
+    pub text: String,
+    /// 1-based line number of the first match in the document.
+    pub line: usize,
+    /// UTF-8 byte offset of the first match in the document.
+    pub byte_offset: usize,
+    /// Byte length of the matched span.
+    pub match_len: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Hit {
     pub path: PathBuf,
     pub image: bool,
     pub size: u64,
     pub modified: i64,
+    pub provenance: MatchProvenance,
+    pub snippet: Option<Snippet>,
 }
 
 pub(super) fn matches_kind(kind: KindFilter, image: bool) -> bool {
@@ -81,73 +100,11 @@ impl Order {
     }
 }
 
-pub(super) struct Ranking {
-    pub query: Query,
-    vector: Vec<f32>,
-    top: Vec<(f32, usize)>,
-}
-
-impl Ranking {
-    pub(super) fn new(query: Query, encoder: &mut encoder::Encoder) -> Result<Self> {
-        let vector = encoder.query(&query.text)?;
-        Ok(Self {
-            query,
-            vector,
-            top: Vec::new(),
-        })
-    }
-    pub(super) fn update(
-        &mut self,
-        query: Query,
-        encoder: &mut encoder::Encoder,
-        entries: &[Entry],
-    ) -> Result<()> {
-        if query.text != self.query.text {
-            self.vector = encoder.query(&query.text)?;
-        }
-        self.query = query;
-        self.rebuild(entries);
-        Ok(())
-    }
-    pub(super) fn rebuild(&mut self, entries: &[Entry]) {
-        self.top.clear();
-        for (i, entry) in entries.iter().enumerate() {
-            self.add(i, entry);
-        }
-    }
-    pub(super) fn add(&mut self, i: usize, entry: &Entry) {
-        if !matches_kind(self.query.kind, entry.hit.image) {
-            return;
-        }
-        let score = entry
-            .vectors
-            .as_chunks::<{ encoder::WIDTH }>()
-            .0
-            .iter()
-            .map(|vec| {
-                vec.iter()
-                    .zip(&self.vector)
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>()
-            })
-            .fold(f32::NEG_INFINITY, f32::max);
-        let pos = self.top.partition_point(|(other, _)| *other >= score);
-        if pos < LIMIT {
-            self.top.insert(pos, (score, i));
-            self.top.truncate(LIMIT);
-        }
-    }
-    pub(super) fn hits(&self, entries: &[Entry]) -> Vec<Hit> {
-        self.top
-            .iter()
-            .map(|(_, i)| entries[*i].hit.clone())
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::{Entry, encoder, hybrid};
+
     #[test]
     fn kind_is_applied_before_the_match_limit_and_metadata_sorts_the_matches() {
         let mut entries = Vec::new();
@@ -158,16 +115,8 @@ mod tests {
             entry("z/file10.md".into(), 0.3, 1, 5),
             entry("a/file2.md".into(), 0.2, 9, 2),
         ]);
-        let mut ranking = Ranking {
-            query: Query {
-                text: "sea".into(),
-                kind: KindFilter::Text,
-            },
-            vector: vec![1.0; encoder::WIDTH],
-            top: Vec::new(),
-        };
-        ranking.rebuild(&entries);
-        let hits = ranking.hits(&entries);
+        let query_vec = vec![1.0; encoder::WIDTH];
+        let hits = hybrid::rank_semantic(&entries, &query_vec, KindFilter::Text, LIMIT);
         let z = PathBuf::from("z/file10.md");
         let a = PathBuf::from("a/file2.md");
         let paths = |order: Order| {
@@ -182,9 +131,8 @@ mod tests {
         assert_eq!(paths(Order::NameDescending), [z.clone(), a.clone()]);
         assert_eq!(paths(Order::Largest), [a.clone(), z.clone()]);
         assert_eq!(paths(Order::Newest), [z, a]);
-        ranking.query.kind = KindFilter::Images;
-        ranking.rebuild(&entries);
-        assert_eq!(ranking.hits(&entries).len(), LIMIT);
+        let image_hits = hybrid::rank_semantic(&entries, &query_vec, KindFilter::Images, LIMIT);
+        assert_eq!(image_hits.len(), LIMIT);
     }
 
     fn entry(path: String, score: f32, size: u64, modified: i64) -> Entry {
@@ -196,6 +144,8 @@ mod tests {
                 path: path.into(),
                 size,
                 modified,
+                provenance: MatchProvenance::default(),
+                snippet: None,
             },
             vectors: vec![score; encoder::WIDTH],
         }

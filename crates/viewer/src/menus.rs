@@ -17,9 +17,9 @@ use gpui_kit::{App, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Windo
 
 use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
-    CloseWindow, CopyPath, FolderGalleryView, FolderListView, GoBack, GoForward, Hide, HideOthers,
-    Minimize, Quit, Refresh, Reveal, ShowAll, StartPresenting, ToggleCheckAutomatically,
-    ToggleShowIgnored, ToggleSidebar, Zoom,
+    CloseWindow, CopyPath, FindInFile, FocusSidebarFilter, FolderGalleryView, FolderListView,
+    GoBack, GoForward, Hide, HideOthers, Minimize, Quit, Refresh, Reveal, ShowAll, StartPresenting,
+    ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -86,6 +86,9 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find in File…", FindInFile),
+            MenuItem::action("Filter Sidebar…", FocusSidebarFilter),
         ]),
         Menu::new("View").items([
             MenuItem::action(
@@ -97,10 +100,14 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
                 ToggleSidebar,
             ),
             MenuItem::separator(),
-            MenuItem::action("Content Search…", crate::keys::OpenContentSearch),
+            MenuItem::action("Search…", crate::keys::OpenSearch),
             MenuItem::action("Manage Indexes…", crate::keys::ManageContentSearch),
             MenuItem::separator(),
             MenuItem::action("Present", StartPresenting),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Zoom to Fit", ZoomReset),
             MenuItem::separator(),
             MenuItem::action("Show Ignored", ToggleShowIgnored).checked(bar.shows_ignored),
             MenuItem::action("Refresh", Refresh),
@@ -245,17 +252,32 @@ mod tests {
         );
         assert_eq!(
             items(2),
-            ["Undo", "Redo", "-", "Cut", "Copy", "Paste", "Select All"]
+            [
+                "Undo",
+                "Redo",
+                "-",
+                "Cut",
+                "Copy",
+                "Paste",
+                "Select All",
+                "-",
+                "Find in File…",
+                "Filter Sidebar…"
+            ]
         );
         assert_eq!(
             items(3),
             [
                 "Hide Sidebar",
                 "-",
-                "Content Search…",
+                "Search…",
                 "Manage Indexes…",
                 "-",
                 "Present",
+                "-",
+                "Zoom In",
+                "Zoom Out",
+                "Zoom to Fit",
                 "-",
                 "Show Ignored",
                 "Refresh",
@@ -268,9 +290,12 @@ mod tests {
         );
         assert_eq!(items(4), ["Back", "Forward"]);
         assert_eq!(items(5), ["Minimize", "Zoom"]);
-        assert!(!bar[3].1[7].1);
+        assert!(!bar[3].1[11].1);
         assert!(!bar[0].1[2].1);
+    }
 
+    #[gpui_kit::test]
+    fn menu_bar_reflects_checked_and_sidebar_states(cx: &mut TestAppContext) {
         let checked = |cx: &mut TestAppContext, bar: MenuBar| {
             cx.update(|cx| install(bar, cx));
             menus(cx)
@@ -280,7 +305,7 @@ mod tests {
             ..MenuBar::default()
         };
         assert!(
-            checked(cx, shows_ignored)[3].1[7].1,
+            checked(cx, shows_ignored)[3].1[11].1,
             "Show Ignored is checked"
         );
         let hidden = MenuBar {

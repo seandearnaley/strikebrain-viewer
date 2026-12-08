@@ -63,6 +63,8 @@ pub fn open_main_window(
         index_executor: None,
         view: plan.view,
         folder_layout: plan.folder_layout,
+        tile_size: plan.tile_size,
+        tile_crop: plan.tile_crop,
         explorer_width: plan.explorer_width,
         explorer_hidden: plan.explorer_hidden,
         appearance: plan.appearance,

@@ -13,7 +13,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px,
 };
 
-use super::{Content, ExplorerPanel, Phase};
+use super::ExplorerPanel;
 use crate::search::{self, ModelStatus};
 
 #[derive(Clone)]
@@ -128,9 +128,6 @@ impl ExplorerPanel {
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.content.settings = None;
-        if self.state.read(cx).is_empty() {
-            self.content.enabled = false;
-        }
         cx.notify();
     }
 
@@ -142,9 +139,12 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
+        let mut barrier = super::WorkerBarrier::sealed();
         if let Some(action) = &remove {
-            self.content.stop();
-            self.content.phase = Phase::Idle;
+            self.content.stop_download();
+            if matches!(action, Remove::Model | Remove::Index(_)) {
+                barrier = Self::stop_search(cx);
+            }
             if self.suspend_for_removal(action) {
                 self.content.settings = Some(Settings::Reading);
                 cx.notify();
@@ -157,6 +157,7 @@ impl ExplorerPanel {
         self.content.settings = Some(Settings::Reading);
         cx.notify();
         let task = cx.background_spawn(async move {
+            barrier.wait_all();
             match remove {
                 Some(Remove::Model) => search::remove_model(&dir)?,
                 Some(Remove::Index(path)) => search::delete_index(&path)?,
@@ -170,6 +171,10 @@ impl ExplorerPanel {
             let _alive = this.update(cx, |this, cx| {
                 if let Some(action) = &action {
                     this.removal_finished(action, storage.is_ok());
+                    this.emit_model_state(cx);
+                    if matches!(action, Remove::Index(_)) && storage.is_ok() {
+                        cx.emit(super::IndexEvent::Reconciled);
+                    }
                     this.schedule_library(cx);
                 }
                 if this.content.settings.is_none() || this.content.settings_generation != generation
@@ -179,6 +184,7 @@ impl ExplorerPanel {
                 this.content.settings = Some(match storage {
                     Ok(storage) => {
                         this.content.installed = storage.model == ModelStatus::Installed;
+                        this.emit_model_state(cx);
                         Settings::Storage(storage)
                     }
                     Err(e) => Settings::Error(e.to_string()),
@@ -288,9 +294,7 @@ impl ExplorerPanel {
                             .on_click(move |_, window, cx| {
                                 repair_panel.update(cx, |this, cx| {
                                     this.content.settings = None;
-                                    this.content.enabled = true;
-                                    this.content.folder = None;
-                                    this.start_content(cx);
+                                    this.start_model_download(cx);
                                 });
                                 window.close_dialog(cx);
                             }),
@@ -317,9 +321,7 @@ impl ExplorerPanel {
                         .on_click(move |_, window, cx| {
                             start_panel.update(cx, |this, cx| {
                                 this.content.settings = None;
-                                this.content.enabled = true;
-                                this.content.folder = None;
-                                this.start_content(cx);
+                                this.start_model_download(cx);
                             });
                             window.close_dialog(cx);
                         }),
@@ -385,12 +387,4 @@ pub(super) fn open_confirm_dialog(
                 true
             })
     });
-}
-
-impl Content {
-    pub(super) fn stop(&mut self) {
-        self.generation += 1;
-        self.library.stop_listening();
-        self.job = None;
-    }
 }

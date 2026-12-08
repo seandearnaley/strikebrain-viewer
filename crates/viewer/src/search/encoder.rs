@@ -16,6 +16,22 @@ use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT};
 
 pub(super) const WIDTH: usize = 256;
 
+/// Output of encoding one local file: normalized vectors plus the extracted
+/// UTF-8 document text (for text files) so FTS5 indexes it in the same pass.
+pub(super) struct EncodedFile {
+    pub vectors: Vec<f32>,
+    pub text: Option<String>,
+}
+
+impl EncodedFile {
+    pub(super) const fn vectors_only(vectors: Vec<f32>) -> Self {
+        Self {
+            vectors,
+            text: None,
+        }
+    }
+}
+
 pub(super) struct Encoder {
     model: EmbeddingGemma2Model,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -49,6 +65,43 @@ impl Encoder {
         self.text(text, EmbeddingGemma2Task::Query)
     }
 
+    fn encode_image(&mut self, file: std::fs::File, cancel: &AtomicBool) -> Result<EncodedFile> {
+        ensure!(
+            file.metadata()?.len() <= IMAGE_LIMIT,
+            "Image exceeds the viewer's size limit"
+        );
+        let mut decoder = ImageReader::new(BufReader::new(file))
+            .with_guessed_format()?
+            .into_decoder()?;
+        let orientation = decoder.orientation()?;
+        let mut image = DynamicImage::from_decoder(decoder)?;
+        image.apply_orientation(orientation);
+        let rgb = image.into_rgb8();
+        let part = EmbeddingGemma2Part::Image(EmbeddingGemma2Rgb8Image::new(
+            rgb.width() as usize,
+            rgb.height() as usize,
+            rgb.into_raw(),
+        )?);
+        let mut cancelled = || cancel.load(Ordering::Relaxed);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (encoded, _) = self.model.encode_parts_at_widths_metal(
+            &mut self.metal,
+            &[part],
+            &[WIDTH],
+            &mut cancelled,
+        )?;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let encoded = self
+            .model
+            .encode_parts_at_widths(&[part], &[WIDTH], &mut cancelled)?;
+        let vectors = encoded
+            .embeddings
+            .into_iter()
+            .next()
+            .context("Missing image embedding")?;
+        Ok(EncodedFile::vectors_only(vectors))
+    }
+
     pub(super) fn file(
         &mut self,
         mut source: super::index::SourceFile,
@@ -57,46 +110,14 @@ impl Encoder {
         path: &Path,
         log: &super::Journal,
         mut progress: impl FnMut(usize, usize),
-    ) -> Result<Vec<f32>> {
+    ) -> Result<EncodedFile> {
         log.event(
             "encoding",
             serde_json::json!({"path":path.to_string_lossy(),"image":picture}),
         )?;
         progress(0, 0);
         if picture {
-            ensure!(
-                source.file.metadata()?.len() <= IMAGE_LIMIT,
-                "Image exceeds the viewer's size limit"
-            );
-            let mut decoder = ImageReader::new(BufReader::new(source.file))
-                .with_guessed_format()?
-                .into_decoder()?;
-            let orientation = decoder.orientation()?;
-            let mut image = DynamicImage::from_decoder(decoder)?;
-            image.apply_orientation(orientation);
-            let rgb = image.into_rgb8();
-            let part = EmbeddingGemma2Part::Image(EmbeddingGemma2Rgb8Image::new(
-                rgb.width() as usize,
-                rgb.height() as usize,
-                rgb.into_raw(),
-            )?);
-            let mut cancelled = || cancel.load(Ordering::Relaxed);
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            let (encoded, _) = self.model.encode_parts_at_widths_metal(
-                &mut self.metal,
-                &[part],
-                &[WIDTH],
-                &mut cancelled,
-            )?;
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            let encoded = self
-                .model
-                .encode_parts_at_widths(&[part], &[WIDTH], &mut cancelled)?;
-            return encoded
-                .embeddings
-                .into_iter()
-                .next()
-                .context("Missing image embedding");
+            return self.encode_image(source.file, cancel);
         }
         ensure!(
             source.file.metadata()?.len() <= TEXT_LIMIT,
@@ -115,9 +136,9 @@ impl Encoder {
         );
         ensure!(!bytes.contains(&0), "Unsupported binary file");
         let text =
-            std::str::from_utf8(&bytes).context("Unsupported text encoding (expected UTF-8)")?;
+            String::from_utf8(bytes).context("Unsupported text encoding (expected UTF-8)")?;
         // Bound attention cost, and give every passage a chance to match.
-        let mut rest = text;
+        let mut rest = text.as_str();
         let mut milestone = 0;
         let mut reused = 0;
         let mut displayed = None;
@@ -157,6 +178,9 @@ impl Encoder {
             log.event("document_encoded",serde_json::json!({"path":path.to_string_lossy(),"passages":vectors.len()/WIDTH,"reused":reused}))?;
         }
         ensure!(!vectors.is_empty(), "Empty text file");
-        Ok(vectors)
+        Ok(EncodedFile {
+            vectors,
+            text: Some(text),
+        })
     }
 }

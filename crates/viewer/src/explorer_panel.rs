@@ -23,8 +23,8 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
-    ParentElement as _, Render, Role, ScrollStrategy, SharedString,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     UniformListScrollHandle, Window, div, point, prelude::*, uniform_list,
 };
@@ -37,6 +37,7 @@ use crate::keys::{
 use crate::row::TreeRow;
 use crate::state::{AppState, DrawnRow, Motion, RowAction, StateEvent};
 
+pub(crate) use content::{IndexEvent, ModelDownloadState, WorkerDone};
 use selection_bar::SelectionBar;
 pub(crate) use selection_bar::grouped;
 
@@ -68,8 +69,10 @@ pub(crate) struct ExplorerPanel {
     /// a top-level folder's.
     hovered: Option<NodeId>,
     content: content::Content,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 4],
 }
+
+impl EventEmitter<IndexEvent> for ExplorerPanel {}
 
 impl std::fmt::Debug for ExplorerPanel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,19 +108,12 @@ impl ExplorerPanel {
         state.update(cx, |state, _| {
             state.probe_top_row(Rc::new(move |rows| top_index(&probe, rows)));
         });
-        let content = content::Content::new(session, window, cx);
+        let content = content::Content::new(session, cx);
         let subscriptions = [
             cx.subscribe(
                 &state,
                 |this, _, event: &crate::state::LibraryChange, cx| this.library_changed(event, cx),
             ),
-            cx.subscribe(&content.input, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_content(cx);
-                } else if matches!(event, InputEvent::Change) {
-                    this.edit_content(cx);
-                }
-            }),
             cx.observe(&state, |_, _, cx| cx.notify()),
             cx.subscribe(&state, |this, _, event: &StateEvent, cx| match event {
                 StateEvent::RowsReplaced => this.reveal_focus(cx),
@@ -131,8 +127,8 @@ impl ExplorerPanel {
                     rows_before,
                     focus_before,
                 } => this.rows_moved(*top, *rows_before, *focus_before, cx),
-                // The gallery's own, and the window's.
-                StateEvent::RevealTile | StateEvent::FolderAdded => {}
+                // The gallery's, search's, and the window's own.
+                StateEvent::RevealTile | StateEvent::FolderAdded | StateEvent::SearchOpened => {}
             }),
             cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -159,13 +155,7 @@ impl ExplorerPanel {
 
     /// Which part of the pane holds keyboard focus, if any.
     pub(crate) fn focused(&self, window: &Window, cx: &App) -> Option<ExplorerFocus> {
-        if self.filter.focus_handle(cx).contains_focused(window, cx)
-            || self
-                .content
-                .input
-                .focus_handle(cx)
-                .contains_focused(window, cx)
-        {
+        if self.filter.focus_handle(cx).contains_focused(window, cx) {
             Some(ExplorerFocus::Filter)
         } else if self.focus_handle.contains_focused(window, cx) {
             Some(ExplorerFocus::Tree)
@@ -186,12 +176,7 @@ impl ExplorerPanel {
         if !self.filter_on_screen(cx) {
             return;
         }
-        let input = if self.content.enabled {
-            &self.content.input
-        } else {
-            &self.filter
-        };
-        input.update(cx, |input, cx| {
+        self.filter.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
@@ -658,7 +643,7 @@ impl ExplorerPanel {
         let theme = cx.theme();
         let status = self
             .library_activity(cx)
-            .or_else(|| self.background_search(cx))
+            .or_else(|| self.download_activity(cx))
             .or_else(|| {
                 self.state.read(cx).folder_activity().map(|label| {
                     crate::title_bar::activity_label("folder-activity", label, cx)
@@ -762,18 +747,7 @@ impl Render for ExplorerPanel {
 
         let state = self.state.read(cx);
         if state.is_empty() {
-            return if self.content.enabled {
-                panel.child(self.search_controls(cx))
-            } else {
-                panel.child(self.render_without_tree(Some(Self::render_empty(cx))))
-            };
-        }
-        if self.content.enabled {
-            return panel
-                .child(self.render_filter_bar(cx))
-                .child(self.search_controls(cx))
-                .children(self.search_hits(cx))
-                .child(self.render_footer(cx));
+            return panel.child(self.render_without_tree(Some(Self::render_empty(cx))));
         }
         // The header labels rows, so it shows only with a tree.
         let (header, body) = match state.explorer() {

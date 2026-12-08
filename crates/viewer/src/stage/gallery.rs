@@ -34,9 +34,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::folder::{self, Folder};
 use crate::columns::{self, Columns};
-use crate::state::{FolderLayout, StageView, tile_after};
-use explorer::{Explorer, Kind, NodeId};
+use crate::state::{FolderLayout, StageView, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop, tile_after};
+use explorer::{Explorer, Kind, NodeId, Sort};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
@@ -74,6 +75,18 @@ struct Seen {
     version: (u64, u64),
     current: Option<NodeId>,
     tile: Option<NodeId>,
+    sort: Sort,
+    tile_size_px: u16,
+    tile_crop: TileCrop,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "tile_size is clamped to 120..=320"
+)]
+fn tile_size_key(size: f32) -> u16 {
+    size.round().clamp(TILE_SIZE_MIN, TILE_SIZE_MAX) as u16
 }
 
 impl Seen {
@@ -84,6 +97,9 @@ impl Seen {
             version: state.gallery_version(),
             current: state.current(),
             tile: state.tile(),
+            sort: state.sort(),
+            tile_size_px: tile_size_key(state.tile_size()),
+            tile_crop: state.tile_crop(),
         }
     }
 }
@@ -186,9 +202,12 @@ pub(crate) struct Gallery {
     grid: Option<Grid>,
     /// Scroll the focused tile into view at the next layout.
     reveal: bool,
-    /// Whether the focus ring shows: after a key press, until a pointer
-    /// press.
+    /// The focus ring shows: after a key press, until a pointer press.
     ring: bool,
+    /// Tile currently under the pointer, for quiet hover checkboxes.
+    hovered: Option<NodeId>,
+    /// Tile density slider state, synced with `AppState::tile_size`.
+    density: Entity<SliderState>,
     /// The rows of tiles the last frame built.
     drawn: Range<usize>,
     thumbs: Thumbs,
@@ -199,7 +218,7 @@ pub(crate) struct Gallery {
     svg: SvgRenderer,
     seen: Seen,
     renders: usize,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl std::fmt::Debug for Gallery {
@@ -213,6 +232,15 @@ impl std::fmt::Debug for Gallery {
 
 impl Gallery {
     pub(crate) fn new(state: Entity<AppState>, focus: FocusHandle, cx: &mut Context<Self>) -> Self {
+        let initial_tile_size = state.read(cx).tile_size();
+        let density = cx.new(|_| {
+            SliderState::new()
+                .min(TILE_SIZE_MIN)
+                .max(TILE_SIZE_MAX)
+                .step(10.0)
+                .default_value(initial_tile_size)
+        });
+        let slider_state = state.clone();
         let subscriptions = [
             // The state changes on every key in the tree; the gallery
             // redraws only when what it shows does.
@@ -239,6 +267,11 @@ impl Gallery {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&density, move |_, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(value) = *event {
+                    slider_state.update(cx, |s, cx| s.set_tile_size(value.end(), cx));
+                }
+            }),
         ];
         cx.on_release(|this, cx| {
             for image in this.thumbs.drain() {
@@ -255,6 +288,8 @@ impl Gallery {
             grid: None,
             reveal: true,
             ring: false,
+            hovered: None,
+            density,
             drawn: 0..0,
             thumbs: Thumbs::with_budget(THUMBNAIL_BYTES),
             loading: HashMap::new(),
@@ -263,6 +298,18 @@ impl Gallery {
             seen,
             renders: 0,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn hover(&mut self, id: NodeId, hovered: bool, cx: &mut Context<Self>) {
+        let now = match (hovered, self.hovered) {
+            (true, _) => Some(id),
+            (false, Some(was)) if was == id => None,
+            (false, other) => other,
+        };
+        if now != self.hovered {
+            self.hovered = now;
+            cx.notify();
         }
     }
 
@@ -579,6 +626,82 @@ impl Gallery {
             .collect()
     }
 
+    fn build_tile(
+        &mut self,
+        id: NodeId,
+        at: (usize, usize),
+        grid: Grid,
+        ring: bool,
+        focus: Option<NodeId>,
+        cx: &Context<Self>,
+    ) -> Option<Tile> {
+        let state_entity = self.state.clone();
+        let state = self.state.read(cx);
+        let explorer = state.explorer()?;
+        let tree = explorer.tree();
+        let generation = state.staged().0;
+        let folder = self.folder.as_ref();
+        let kind = folder.map(|_| tree.kind(id));
+        let path: Arc<Path> = tree.abs_path(id).into();
+        let look = if path.is_absolute() && kind.is_none_or(|k| k == Kind::File) {
+            self.thumbs.get(&path)
+        } else {
+            Some(thumbs::Look::Icon)
+        };
+        let folder_count = (kind == Some(Kind::Dir)
+            && (!tree.is_partial(id) || !tree.children(id).is_empty()))
+        .then(|| tree.children(id).len());
+        let reveal_check =
+            self.hovered == Some(id) || (folder.is_some() && state.selected_count() > 0);
+        let entry = match folder {
+            Some(f) => Entry::Child {
+                index: at.0 * grid.columns + at.1,
+                parent: f.id,
+                id,
+                generation,
+            },
+            None => Entry::Checked(state.drawn_tile(id)),
+        };
+        let menu_state = state_entity.clone();
+        let check_state = state_entity;
+        Some(
+            Tile::new(
+                id,
+                tree.name(id),
+                tree.extension(id),
+                grid.tile,
+                cx.listener(move |this, event, window, cx| {
+                    this.open(entry, event, window, cx);
+                }),
+            )
+            .folder_entry(kind)
+            .folder_count(folder_count)
+            .look(look)
+            .crop(state.tile_crop())
+            .selection(
+                explorer.check(id),
+                explorer.can_check(id),
+                reveal_check,
+                move |_, cx| {
+                    check_state.update(cx, |s, cx| s.toggle_tile_check(generation, id, cx));
+                },
+            )
+            .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
+                this.hover(id, *entered, cx);
+            }))
+            .current(state.current() == Some(id) || (folder.is_some() && focus == Some(id)))
+            .focus(match (focus == Some(id), ring) {
+                (false, _) => Focus::Elsewhere,
+                (true, false) => Focus::Here,
+                (true, true) => Focus::Ringed,
+            })
+            .at(at.0, at.1)
+            .context_menu(move |menu, _, cx| {
+                crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
+            }),
+        )
+    }
+
     fn render_tile_rows(
         &mut self,
         range: Range<usize>,
@@ -586,77 +709,34 @@ impl Gallery {
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let state_entity = self.state.clone();
-        let state = self.state.read(cx);
-        let Some(explorer) = state.explorer() else {
-            return Vec::new();
-        };
-        let generation = state.staged().0;
-        let tree = explorer.tree();
-        let current = state.current();
-        let folder = self.folder.as_ref();
-        let focus = match folder {
-            Some(f) => f
-                .focused()
-                .and_then(|ix| f.entries(explorer).get(ix))
-                .copied(),
-            None => state.tile(),
+        let (focus, ids): (Option<NodeId>, Vec<NodeId>) = {
+            let state = self.state.read(cx);
+            let Some(explorer) = state.explorer() else {
+                return Vec::new();
+            };
+            let folder = self.folder.as_ref();
+            let focus = match folder {
+                Some(f) => f
+                    .focused()
+                    .and_then(|ix| f.entries(explorer).get(ix))
+                    .copied(),
+                None => state.tile(),
+            };
+            let items = Items::new(explorer, folder);
+            let ids = items
+                .from(range.start * grid.columns)
+                .take(range.len() * grid.columns)
+                .collect();
+            (focus, ids)
         };
         let ring = self.ring && self.focus.is_focused(window);
-        let items = Items::new(explorer, folder);
-        let mut files = items.from(range.start * grid.columns);
-        let drawn = |id, index| match folder {
-            Some(f) => Entry::Child {
-                index,
-                parent: f.id,
-                id,
-                generation,
-            },
-            None => Entry::Checked(state.drawn_tile(id)),
-        };
+        let mut files = ids.into_iter();
         range
             .map(|row| {
                 let tiles: Vec<Tile> = (0..grid.columns)
                     .map_while(|column| Some((column, files.next()?)))
-                    .map(|(column, id)| {
-                        let path: Arc<Path> = tree.abs_path(id).into();
-                        // A tree built in memory names files it has not got.
-                        let kind = folder.map(|_| tree.kind(id));
-                        let look = if path.is_absolute() && kind.is_none_or(|k| k == Kind::File) {
-                            self.thumbs.get(&path)
-                        } else {
-                            Some(thumbs::Look::Icon)
-                        };
-                        let entry = drawn(id, row * grid.columns + column);
-                        let menu_state = state_entity.clone();
-                        Tile::new(
-                            id,
-                            tree.name(id),
-                            tree.extension(id),
-                            grid.tile,
-                            cx.listener(move |this, event, window, cx| {
-                                this.open(entry, event, window, cx);
-                            }),
-                        )
-                        .folder_entry(kind)
-                        .look(look)
-                        .current(current == Some(id) || (folder.is_some() && focus == Some(id)))
-                        .focus(match (focus == Some(id), ring) {
-                            (false, _) => Focus::Elsewhere,
-                            (true, false) => Focus::Here,
-                            (true, true) => Focus::Ringed,
-                        })
-                        .at(row, column)
-                        .context_menu(move |menu, _, cx| {
-                            crate::context_menu::build_node_menu(
-                                menu,
-                                &menu_state,
-                                generation,
-                                id,
-                                None,
-                                cx,
-                            )
-                        })
+                    .filter_map(|(column, id)| {
+                        self.build_tile(id, (row, column), grid, ring, focus, cx)
                     })
                     .collect();
                 div()
@@ -862,10 +942,25 @@ struct Want {
     tree: u64,
 }
 
-impl Render for Gallery {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.renders += 1;
+struct RenderState {
+    tile_size: f32,
+    tile_crop: TileCrop,
+    sort: Sort,
+    tiles: usize,
+    folder_bar: Option<folder::FolderToolbar>,
+    list: bool,
+    header: Option<AnyElement>,
+    empty: Option<&'static str>,
+    is_folder: bool,
+}
+
+impl Gallery {
+    fn snapshot_render(&self, cx: &App) -> RenderState {
         let state = self.state.read(cx);
+        let tile_size = state.tile_size();
+        let tile_crop = state.tile_crop();
+        let sort = state.sort();
+        let folder_layout = state.folder_layout();
         let folder = self
             .folder
             .as_ref()
@@ -875,23 +970,53 @@ impl Render for Gallery {
             .explorer()
             .map_or(0, |e| Items::new(e, folder.map(|(f, _)| f)).len());
         let options = folder.map(|(f, e)| folder::Options::new(e, f.id));
-        let toolbar = folder.zip(options).map(|((f, e), opts)| {
-            folder::toolbar(
-                opts,
-                state.folder_layout(),
-                tiles,
-                e.children(f.id).len(),
-                &self.state,
-            )
+        let folder_bar = folder.map(|(f, e)| folder::FolderToolbar {
+            layout: folder_layout,
+            total: e.children(f.id).len(),
+            filtered: e.is_filter_active(),
         });
-        let list = folder.is_some() && state.folder_layout() == FolderLayout::List;
-        let header = options
-            .filter(|_| list)
-            .map(|o| columns::column_header("folder-header", o.sort, self.state.clone()));
+        let list = folder.is_some() && folder_layout == FolderLayout::List;
+        let header = options.filter(|_| list).map(|o| {
+            columns::column_header("folder-header", o.sort, self.state.clone()).into_any_element()
+        });
         let empty = folder.filter(|_| tiles == 0).map(|(f, e)| f.empty_label(e));
-        let surface = if list {
+        RenderState {
+            tile_size,
+            tile_crop,
+            sort,
+            tiles,
+            folder_bar,
+            list,
+            header,
+            empty,
+            is_folder: folder.is_some(),
+        }
+    }
+}
+
+impl Render for Gallery {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        let snap = self.snapshot_render(cx);
+        if (self.density.read(cx).value().end() - snap.tile_size).abs() >= 0.5 {
+            self.density.update(cx, |slider, cx| {
+                slider.set_value(snap.tile_size, window, cx);
+            });
+        }
+        let toolbar = folder::toolbar(
+            folder::Toolbar {
+                sort: snap.sort,
+                crop: snap.tile_crop,
+                count: snap.tiles,
+                folder: snap.folder_bar,
+                density: self.density.clone(),
+                state: self.state.clone(),
+            },
+            cx,
+        );
+        let surface = if snap.list {
             "folder-list"
-        } else if folder.is_some() {
+        } else if snap.is_folder {
             "folder-gallery"
         } else {
             "gallery"
@@ -903,13 +1028,13 @@ impl Render for Gallery {
         });
         let laid_out = cx.processor(|this, grid: Grid, _, cx| this.laid_out(grid, cx));
         let scroll = self.scroll.clone();
+        let (list, tiles, tile_size) = (snap.list, snap.tiles, snap.tile_size);
 
         let body = div()
             .id(surface)
             .test_support()
             .role(if list { Role::List } else { Role::Grid })
             .aria_label(if list { "Folder contents" } else { "Gallery" })
-            // As last laid out: the list builds only the rows on screen.
             .when_some(self.grid.filter(|_| !list), |grid, laid_out| {
                 grid.aria_row_count(laid_out.rows)
                     .aria_column_count(laid_out.columns)
@@ -921,7 +1046,7 @@ impl Render for Gallery {
                 let grid = if list {
                     Grid::list(size, tiles, row_height)
                 } else {
-                    Grid::new(size, tiles, scale)
+                    Grid::with_minimum(size, tiles, scale, px(tile_size))
                 };
                 laid_out(grid, window, cx);
                 uniform_list("tiles", grid.rows, move |range, window, cx| {
@@ -934,10 +1059,10 @@ impl Render for Gallery {
             .vertical_scrollbar(&self.scroll);
         v_flex()
             .size_full()
-            .children(toolbar)
-            .children(header)
+            .child(toolbar)
+            .children(snap.header)
             .child(div().flex_1().min_h_0().relative().child(body).when_some(
-                empty,
+                snap.empty,
                 |view, label| {
                     view.child(
                         div()

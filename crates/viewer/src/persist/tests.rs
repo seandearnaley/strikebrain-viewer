@@ -67,6 +67,8 @@ fn full(root: &Path) -> Saved {
             top_row: Some(root.join("src/app")),
             view: StageView::Gallery,
             folder_layout: crate::FolderLayout::List,
+            tile_size: Some(240.0),
+            tile_crop: crate::TileCrop::Fill,
         },
         explorer_width: Some(412.5),
         explorer_hidden: true,
@@ -110,6 +112,8 @@ fn a_state_survives_the_trip_through_json() {
         "{text}"
     );
     assert!(text.contains("\"last_update_check\": 1764158400"), "{text}");
+    assert!(text.contains("\"tile_size\": 240.0"), "{text}");
+    assert!(text.contains("\"tile_crop\": \"fill\""), "{text}");
 }
 
 #[test]

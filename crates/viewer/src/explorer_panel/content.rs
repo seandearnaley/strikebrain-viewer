@@ -1,168 +1,156 @@
-//! A submitted content query names its source. The folder tree and its
-//! filename filter continue to work while inference runs on a worker.
-mod controls;
+//! Background library indexing, model downloads, and Index Settings storage
+//! management. Search results themselves live full-width on the Stage
+//! (`stage/search.rs`), keeping the sidebar purely for the file tree and filter.
 mod library;
-mod previews;
-mod render;
 mod storage;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use futures::StreamExt as _;
+use gpui_kit::{App, Context};
 
 use super::ExplorerPanel;
-use crate::search::{self, Event, Order, Query, Request, Results};
-use explorer::KindFilter;
-use futures::StreamExt as _;
-use gpui_kit::component::input::InputState;
-use gpui_kit::{App, AppContext as _, Context, Entity, Window};
+use crate::search::{self, DownloadEvent};
 
-#[derive(Default)]
-enum Phase {
-    #[default]
-    Idle,
-    DownloadOffer,
-    Working(String),
-    Download(u64),
-    Matches(Results),
-    Paused,
-    Pausing,
-    WaitingForWriter,
+/// Live model download progress reported to both the sidebar footer and the
+/// Stage Search non-blocking model banner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelDownloadState {
+    Progress { bytes: u64, status: Option<String> },
     Error(String),
-    Unavailable(String),
-    Ready,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Notice {
-    Collapsed,
-    Expanded,
-    Dismissed,
+/// Completion signal for a background search worker thread holding a shared
+/// model/index lease, waited on off the UI thread before destructive removal.
+#[derive(Default)]
+pub(crate) struct WorkerDone {
+    finished: Mutex<bool>,
+    cv: Condvar,
 }
 
-enum Commands {
-    Manual(Sender<Query>),
-    Library(PathBuf, Sender<search::library::Read>),
-}
-impl Commands {
-    fn send(&self, query: Query) -> bool {
-        match self {
-            Self::Manual(tx) => tx.send(query).is_ok(),
-            Self::Library(_, tx) => tx.send(search::library::Read::Query(query)).is_ok(),
+impl WorkerDone {
+    pub(crate) fn mark_done(&self) {
+        let mut done = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        *self.finished.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn wait(&self) {
+        let mut done = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = self.cv.wait(done).unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
 
-struct Job {
-    stop: Arc<AtomicBool>,
-    queries: Commands,
+#[derive(Default)]
+struct BarrierState {
+    pending: Vec<Arc<WorkerDone>>,
+    sealed: bool,
 }
-impl Job {
-    fn launch(
-        mut request: Request,
-        root: Option<&Path>,
-        events: futures::channel::mpsc::UnboundedSender<Result<Option<Event>, String>>,
-    ) -> std::io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&stop);
-        let thread = std::thread::Builder::new().name("content-search".into());
-        let updates = events.clone();
-        let publish = move |event| {
-            let _alive = updates.unbounded_send(Ok(Some(event)));
-        };
-        let done = move |outcome: anyhow::Result<()>| {
-            let _done = events.unbounded_send(outcome.map(|()| None).map_err(|e| format!("{e:#}")));
-        };
-        let queries = if !request.download
-            && let (Some(root), Some(scope)) = (root, &request.folder)
-        {
-            let (sender, rx) = mpsc::channel();
-            let commands = Commands::Library(root.to_owned(), sender);
-            let root = root.to_owned();
-            let scope = scope.clone();
-            thread.spawn(move || {
-                done(search::library::search(
-                    &request.store,
-                    &root,
-                    &scope,
-                    request.query,
-                    &cancel,
-                    &rx,
-                    |r| publish(Event::Results(r)),
-                ));
-            })?;
-            commands
-        } else {
-            let (sender, rx) = mpsc::channel();
-            if root.is_some() && request.download {
-                request.folder = None;
+
+/// Collector passed through [`IndexEvent::StopSearch`] so Stage Search can
+/// stop any active worker and hand back its completion handle before a
+/// background removal or repair task runs.
+///
+/// GPUI delivers `cx.emit` effects asynchronously when the current update
+/// flushes, so `wait_all` waits until the follow-up `cx.defer` seal fires
+/// (strictly after all `StopSearch` subscribers have run) before draining the
+/// registered handles.
+#[derive(Clone, Default)]
+pub(crate) struct WorkerBarrier {
+    inner: Arc<(Mutex<BarrierState>, Condvar)>,
+}
+
+impl WorkerBarrier {
+    /// Returns an already-sealed empty barrier for operations that do not stop
+    /// search workers.
+    pub(crate) fn sealed() -> Self {
+        let barrier = Self::default();
+        barrier.seal();
+        barrier
+    }
+
+    pub(crate) fn register(&self, done: Arc<WorkerDone>) {
+        let (lock, _) = &*self.inner;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .push(done);
+    }
+
+    pub(crate) fn seal(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.sealed = true;
+        cv.notify_all();
+    }
+
+    pub(crate) fn wait_all(&self) {
+        let (lock, cv) = &*self.inner;
+        let handles = {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !state.sealed {
+                state = cv.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
-            thread.spawn(move || done(search::run(request, &cancel, &rx, publish)))?;
-            Commands::Manual(sender)
+            std::mem::take(&mut state.pending)
         };
-        Ok(Self { stop, queries })
+        for done in handles {
+            done.wait();
+        }
     }
 }
 
-impl Drop for Job {
+struct BarrierSeal(WorkerBarrier);
+
+impl Drop for BarrierSeal {
+    fn drop(&mut self) {
+        self.0.seal();
+    }
+}
+
+/// Indexing and model lifecycle events emitted by [`ExplorerPanel`] for
+/// [`crate::stage::Stage`] to forward into Stage Search.
+pub(crate) enum IndexEvent {
+    Committed(Vec<search::Entry>),
+    Reconciled,
+    StopSearch(WorkerBarrier),
+    ModelState {
+        installed: bool,
+        downloading: Option<ModelDownloadState>,
+    },
+}
+
+struct DownloadJob {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for DownloadJob {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
 
 pub(super) struct Content {
-    pub(super) enabled: bool,
-    pub(super) input: Entity<InputState>,
-    phase: Phase,
+    library: library::Library,
     settings: Option<storage::Settings>,
     settings_generation: u64,
-    library: library::Library,
-    folder: Option<PathBuf>,
-    query: String,
-    scope: Option<PathBuf>,
-    pub(super) kind: KindFilter,
-    order: Order,
-    limit: usize,
-    gallery: bool,
-    columns: usize,
-    previews: previews::Previews,
-    visible: Vec<search::Hit>,
-    notice: Notice,
-    job: Option<Job>,
-    generation: u64,
-    installed: bool,
     store: Option<PathBuf>,
-    saved_bytes: u64,
-    selected: Option<PathBuf>,
-    indexed_generation: u64,
-    result_scroll: gpui_kit::UniformListScrollHandle,
+    installed: bool,
+    download: Option<DownloadJob>,
+    download_generation: u64,
+    download_state: Option<ModelDownloadState>,
+    search_listening: bool,
 }
 
 impl Content {
-    fn ordered(&self, r: &Results) -> Vec<search::Hit> {
-        self.order.sorted(&r.hits[..r.hits.len().min(self.limit)])
-    }
-
-    fn refresh_order(&mut self) {
-        if let Phase::Matches(r) = &self.phase {
-            self.visible = self.ordered(r);
-            if let Some(i) = self
-                .visible
-                .iter()
-                .position(|p| self.selected.as_ref() == Some(&p.path))
-            {
-                self.result_scroll
-                    .scroll_to_item(i / self.columns, gpui_kit::ScrollStrategy::Nearest);
-            }
-        }
-    }
-
-    pub(super) fn new(
-        session: &crate::Session,
-        window: &mut Window,
-        cx: &mut Context<ExplorerPanel>,
-    ) -> Self {
+    pub(super) fn new(session: &crate::Session, cx: &mut Context<ExplorerPanel>) -> Self {
         let store = session.search_dir.clone();
         let installed = store.as_deref().is_some_and(search::installed);
         Self {
@@ -172,78 +160,31 @@ impl Content {
                     .index_executor
                     .map_or_else(|| cx.background_executor().clone(), |factory| factory()),
             ),
-            store,
-            saved_bytes: 0,
-            selected: None,
-            indexed_generation: 0,
-            result_scroll: gpui_kit::UniformListScrollHandle::new(),
-            enabled: false,
-            input: cx.new(|cx| InputState::new(window, cx).placeholder("Search contents")),
-            phase: Phase::Idle,
             settings: None,
             settings_generation: 0,
-            folder: None,
-            query: String::new(),
-            scope: None,
-            kind: KindFilter::All,
-            order: Order::Relevance,
-            limit: 20,
-            gallery: true,
-            columns: 1,
-            previews: previews::Previews::new(cx),
-            visible: Vec::new(),
-            notice: Notice::Collapsed,
-            job: None,
-            generation: 0,
+            store,
             installed,
+            download: None,
+            download_generation: 0,
+            download_state: None,
+            search_listening: false,
         }
+    }
+
+    pub(super) fn stop_download(&mut self) {
+        self.download_generation += 1;
+        self.download = None;
+        self.download_state = None;
     }
 }
 
 impl ExplorerPanel {
-    fn browsing_folder(&self, cx: &App) -> Option<PathBuf> {
-        let state = self.state.read(cx);
-        let tree = state.explorer()?.tree();
-        let id = state
-            .current()
-            .or(state.focus())
-            .or_else(|| tree.folders().next())?;
-        if !tree.kind(id).is_folder() && self.content.selected.as_ref() == Some(&tree.abs_path(id))
-        {
-            return self.content.folder.clone();
-        }
-        let folder = if tree.kind(id).is_folder() {
-            id
-        } else {
-            tree.parent(id)?
-        };
-        tree.folder_of(folder)?;
-        tree.kind(folder).is_folder().then(|| tree.abs_path(folder))
+    pub(crate) fn set_search_listening(&mut self, active: bool) {
+        self.content.search_listening = active;
+        self.content.library.set_listening(active);
     }
 
-    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.read(cx).is_empty() {
-            self.manage_content(window, cx);
-            return;
-        }
-        self.set_content_mode(true, cx);
-        self.focus_filter(window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn set_content_mode(&mut self, enabled: bool, cx: &App) {
-        self.content.enabled = enabled;
-        self.content.settings = None;
-        if enabled {
-            if self.content.scope.is_none() {
-                self.content.scope = self.search_folder(cx);
-            }
-        } else {
-            self.content.scope = None;
-        }
-    }
-
-    fn index_owner(&self, scope: &Path, cx: &App) -> Option<PathBuf> {
+    pub(super) fn index_owner(&self, scope: &Path, cx: &App) -> Option<PathBuf> {
         let state = self.state.read(cx);
         let tree = state.explorer().map(explorer::Explorer::tree);
         tree.into_iter()
@@ -257,159 +198,69 @@ impl ExplorerPanel {
             .max_by_key(|root| root.components().count())
     }
 
-    fn search_folder(&self, cx: &App) -> Option<PathBuf> {
-        self.content
-            .scope
-            .clone()
-            .or_else(|| self.index_owner(&self.browsing_folder(cx)?, cx))
+    /// Emits [`IndexEvent::StopSearch`] and seals the returned barrier in a
+    /// deferred effect queued strictly after subscribers process the event.
+    pub(super) fn stop_search(cx: &mut Context<Self>) -> WorkerBarrier {
+        let barrier = WorkerBarrier::default();
+        cx.emit(IndexEvent::StopSearch(barrier.clone()));
+        let seal = BarrierSeal(barrier.clone());
+        cx.defer(move |_| drop(seal));
+        barrier
     }
 
-    fn live_query(&self) -> Query {
-        Query {
-            text: self.content.query.clone(),
-            kind: self.content.kind,
-        }
-    }
-
-    pub(super) fn filter_content(&mut self, kind: KindFilter, cx: &mut Context<Self>) {
-        self.content.kind = kind;
-        if !self.content.query.is_empty()
-            && let Some(job) = &self.content.job
-        {
-            let _alive = job.queries.send(self.live_query());
-        }
-        cx.notify();
-    }
-
-    pub(super) fn submit_content(&mut self, cx: &mut Context<Self>) {
-        let query = self.content.input.read(cx).value().trim().to_owned();
-        if query.is_empty() {
+    /// Starts downloading (or repairing) the local semantic search model on a
+    /// worker thread, streaming progress to both the sidebar footer and Stage Search.
+    pub(crate) fn start_model_download(&mut self, cx: &mut Context<Self>) {
+        if self.content.download.is_some() {
             return;
         }
-        let Some(folder) = self.search_folder(cx) else {
-            self.content.phase = Phase::Unavailable("Select a folder to search".into());
+        let Some(store) = self.content.store.clone() else {
+            self.content.download_state = Some(ModelDownloadState::Error(
+                "Local search storage is unavailable".into(),
+            ));
+            self.emit_model_state(cx);
             cx.notify();
             return;
         };
-        if self.content.folder.as_ref() == Some(&folder)
-            && let Some(job) = &self.content.job
-            && (matches!(job.queries, Commands::Library(_, _))
-                || self.content.indexed_generation == self.state.read(cx).staged().0)
-            && job.queries.send(Query {
-                text: query.clone(),
-                kind: self.content.kind,
-            })
-        {
-            self.content.query = query;
+        let barrier = Self::stop_search(cx);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&stop);
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let updates = tx.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("model-download".into())
+            .spawn(move || {
+                barrier.wait_all();
+                let outcome = search::install_model(&store, &cancel, |event| {
+                    let _alive = updates.unbounded_send(Ok(Some(event)));
+                });
+                let _done = tx.unbounded_send(outcome.map(|_| None).map_err(|e| format!("{e:#}")));
+            });
+        if let Err(error) = spawn_result {
+            self.content.download_state = Some(ModelDownloadState::Error(error.to_string()));
+            self.emit_model_state(cx);
             cx.notify();
             return;
         }
-        if self.content.job.is_some() {
-            // Keep the active source visible until its worker has stopped.
-            self.content.stop();
-        }
-        self.content.selected = None;
-        if self.content.folder.as_ref() != Some(&folder) {
-            self.content.notice = Notice::Collapsed;
-        }
-        self.content.folder = Some(folder);
-        self.content.query = query;
-        let Some(store) = &self.content.store else {
-            self.content.phase = Phase::Unavailable("Local search storage is unavailable".into());
-            cx.notify();
-            return;
-        };
-        self.content.installed = search::installed(store);
-        if self.content.installed {
-            self.start_content(cx);
-            return;
-        }
-        self.content.phase = match search::partial_bytes(store) {
-            Ok(bytes) => {
-                self.content.saved_bytes = bytes;
-                Phase::DownloadOffer
-            }
-            Err(error) => Phase::Error(error.to_string()),
-        };
+        self.content.download = Some(DownloadJob { stop });
+        self.content.download_generation += 1;
+        let generation = self.content.download_generation;
+        self.content.download_state = Some(ModelDownloadState::Progress {
+            bytes: 0,
+            status: Some("Connecting…".into()),
+        });
+        self.emit_model_state(cx);
         cx.notify();
-    }
 
-    pub(super) fn dismiss_content(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.content.phase, Phase::DownloadOffer) {
-            self.content.phase = Phase::Idle;
-        } else {
-            self.content.enabled = false;
-        }
-        cx.notify();
-    }
-
-    pub(super) fn start_content(&mut self, cx: &mut Context<Self>) {
-        if self.content.job.is_some() {
-            return;
-        }
-        let store = match self
-            .content
-            .store
-            .clone()
-            .ok_or("Local search storage is unavailable")
-        {
-            Ok(dir) => dir,
-            Err(e) => {
-                self.content.phase = Phase::Error(e.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        if self.library_writer_stopping() {
-            self.content.phase = Phase::WaitingForWriter;
-            cx.notify();
-            return;
-        }
-        let folder = self.content.folder.clone();
-        let request = Request {
-            store,
-            owner: folder
-                .as_deref()
-                .and_then(|scope| self.index_owner(scope, cx)),
-            folder,
-            query: self.live_query(),
-            show_ignored: self.state.read(cx).shows_ignored(),
-            download: !self.content.installed,
-        };
-        let (tx, mut events) = futures::channel::mpsc::unbounded();
-        let root = self.library_scope(cx);
-        if let Some(root) = &root {
-            self.listen_to_library(root);
-        }
-        match Job::launch(request, root.as_deref(), tx) {
-            Ok(job) => self.content.job = Some(job),
-            Err(error) => {
-                self.content.phase = Phase::Error(error.to_string());
-                cx.notify();
-                return;
-            }
-        }
-        self.content.indexed_generation = self.state.read(cx).staged().0;
-        self.content.generation += 1;
-        let generation = self.content.generation;
-        self.content.phase = Phase::Working(
-            if self.content.installed {
-                "Preparing search…"
-            } else {
-                "Connecting…"
-            }
-            .into(),
-        );
-        cx.notify();
         cx.spawn(async move |this, cx| {
             loop {
-                let message = events
+                let msg = rx
                     .next()
                     .await
-                    .unwrap_or_else(|| Err("Search worker stopped unexpectedly".into()));
-                let finished = !matches!(&message, Ok(Some(_)));
+                    .unwrap_or_else(|| Err("Model download stopped unexpectedly".into()));
+                let finished = !matches!(&msg, Ok(Some(_)));
                 if this
-                    .update(cx, |this, cx| this.search_event(generation, message, cx))
+                    .update(cx, |this, cx| this.download_event(generation, msg, cx))
                     .is_err()
                     || finished
                 {
@@ -420,157 +271,111 @@ impl ExplorerPanel {
         .detach();
     }
 
-    fn search_event(
+    pub(crate) fn cancel_model_download(&mut self, cx: &mut Context<Self>) {
+        if self.content.download.is_some() {
+            self.content.stop_download();
+            self.emit_model_state(cx);
+            cx.notify();
+        }
+    }
+
+    fn download_event(
         &mut self,
         generation: u64,
-        message: Result<Option<Event>, String>,
+        message: Result<Option<DownloadEvent>, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.content.generation != generation {
+        if self.content.download_generation != generation {
             return;
         }
-        if matches!(self.content.phase, Phase::WaitingForWriter) {
-            if !matches!(message, Ok(Some(_))) {
-                self.content.job = None;
-                self.schedule_library(cx);
-                self.start_content(cx);
+        match message {
+            Ok(Some(DownloadEvent::Progress(bytes))) => {
+                self.content.download_state = Some(ModelDownloadState::Progress {
+                    bytes,
+                    status: None,
+                });
             }
-            return;
-        }
-        if matches!(self.content.phase, Phase::Pausing) {
-            if !matches!(message, Ok(Some(_))) {
-                self.content.job = None;
-                self.content.phase = Phase::Paused;
-                cx.notify();
-            }
-            return;
-        }
-        self.content.phase = match message {
-            Ok(Some(Event::Status(s))) => Phase::Working(s),
-            Ok(Some(Event::Download(n))) => {
-                self.content.saved_bytes = n;
-                Phase::Download(n)
-            }
-            Ok(Some(Event::Results(r))) => {
-                self.content.installed = true;
-                self.content.visible = self.content.ordered(&r);
-                Phase::Matches(r)
+            Ok(Some(DownloadEvent::Status(status))) => {
+                let bytes = match &self.content.download_state {
+                    Some(ModelDownloadState::Progress { bytes, .. }) => *bytes,
+                    _ => 0,
+                };
+                self.content.download_state = Some(ModelDownloadState::Progress {
+                    bytes,
+                    status: Some(status),
+                });
             }
             Ok(None) => {
-                self.content.job = None;
+                self.content.download = None;
+                self.content.download_state = None;
                 self.content.installed = true;
                 self.schedule_library(cx);
-                if self.content.folder.is_some() && self.library_scope(cx).is_some() {
-                    self.start_content(cx);
-                    return;
-                }
-                Phase::Ready
             }
-            Err(s) => {
-                self.content.job = None;
-                Phase::Error(s)
+            Err(error) => {
+                self.content.download = None;
+                self.content.download_state = Some(ModelDownloadState::Error(error));
             }
-        };
+        }
+        self.emit_model_state(cx);
         cx.notify();
     }
 
-    fn pause_content(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = self.content.job.as_ref() {
-            job.stop.store(true, Ordering::Relaxed);
-            let _wake = job.queries.send(self.live_query());
-        }
-        self.content.phase = Phase::Pausing;
-        cx.notify();
-    }
-
-    fn open_hit(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.offline_reader()
-            || matches!(&self.content.phase, Phase::Matches(r) if r.unavailable.is_some())
-        {
-            return;
-        }
-        self.content.selected = Some(path.to_owned());
-        self.state.update(cx, |state, cx| {
-            if let Some(id) = state.explorer().and_then(|e| e.tree().find_abs(path)) {
-                state.show(id, cx);
-            } else {
-                state.open_paths(vec![path.to_owned()], Vec::new(), cx);
-            }
+    pub(super) fn emit_model_state(&self, cx: &mut Context<Self>) {
+        cx.emit(IndexEvent::ModelState {
+            installed: self.content.installed,
+            downloading: self.content.download_state.clone(),
         });
     }
 
-    pub(super) fn preview_from_input(
-        &mut self,
-        event: &gpui_kit::KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.keystroke.key != "down"
-            || event.keystroke.modifiers != gpui_kit::Modifiers::default()
-            || !matches!(&self.content.phase, Phase::Matches(r) if r.query == self.live_query() && r.unavailable.is_none())
-            || self.content.visible.is_empty()
-        {
-            return;
-        }
-        cx.stop_propagation();
-        window.prevent_default();
-        window.focus(&self.focus_handle, cx);
-        self.move_hit(true, cx);
-    }
-
-    fn move_hit(&mut self, forward: bool, cx: &mut Context<Self>) {
-        self.step_hit(forward, self.content.columns, cx);
-    }
-
-    fn step_hit(&mut self, forward: bool, step: usize, cx: &mut Context<Self>) {
-        let Phase::Matches(r) = &self.content.phase else {
-            return;
+    pub(in crate::explorer_panel) fn download_activity(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        use gpui_kit::IntoElement as _;
+        let label = match self.content.download_state.as_ref()? {
+            ModelDownloadState::Progress {
+                status: Some(s), ..
+            } => s.clone(),
+            ModelDownloadState::Progress { bytes, .. } => {
+                format!("Downloading model · {} MB", bytes / 1_000_000)
+            }
+            ModelDownloadState::Error(_) => return None,
         };
-        if self.content.visible.is_empty() || r.query != self.live_query() {
-            return;
-        }
-        let pos = self
-            .content
-            .selected
-            .as_ref()
-            .and_then(|p| self.content.visible.iter().position(|hit| &hit.path == p));
-        let at = pos.map_or(0, |i| {
-            if forward {
-                (i + step).min(self.content.visible.len() - 1)
-            } else {
-                i.saturating_sub(step)
-            }
+        Some(
+            crate::title_bar::activity_label("search-activity", label.into(), cx)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn worker_barrier_waits_for_seal_before_draining_registered_workers() {
+        let barrier = WorkerBarrier::default();
+        let waiter_barrier = barrier.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+
+        let waiter = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            waiter_barrier.wait_all();
+            finished_tx.send(()).unwrap();
         });
-        let hit = self.content.visible[at].path.clone();
-        self.content
-            .result_scroll
-            .scroll_to_item(at / self.content.columns, gpui_kit::ScrollStrategy::Nearest);
-        self.open_hit(&hit, cx);
-    }
 
-    fn activate_hit(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.content.selected.clone()
-            && self.content.visible.iter().any(|hit| hit.path == path)
-        {
-            self.open_hit(&path, cx);
-        } else {
-            self.move_hit(true, cx);
-        }
-    }
+        entered_rx.recv().unwrap();
+        let worker_done = Arc::new(WorkerDone::default());
+        barrier.register(Arc::clone(&worker_done));
+        barrier.seal();
 
-    pub(super) fn edit_content(&mut self, cx: &mut Context<Self>) {
-        let value = self.content.input.read(cx).value().trim().to_owned();
-        if self.content.enabled
-            && self.content.folder.is_some()
-            && self.content.folder == self.search_folder(cx)
-        {
-            self.content.query.clone_from(&value);
-            if !value.is_empty()
-                && let Some(job) = &self.content.job
-            {
-                let _alive = job.queries.send(self.live_query());
-            }
-        }
-        cx.notify();
+        // Still blocked because the registered worker has not finished yet.
+        assert!(finished_rx.try_recv().is_err());
+
+        worker_done.mark_done();
+        finished_rx.recv().unwrap();
+        waiter.join().unwrap();
     }
 }

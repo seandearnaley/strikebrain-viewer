@@ -7,6 +7,7 @@ use explorer::{Direction, Explorer, Kind, NodeId, Sort, SortKey, format_size};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{
     Anchor, App, ClickEvent, Entity, IntoElement, ParentElement as _, Role, Styled as _,
@@ -14,7 +15,7 @@ use gpui_kit::{
 };
 
 use crate::columns::{self, Columns};
-use crate::state::{AppState, FolderLayout};
+use crate::state::{AppState, FolderLayout, TileCrop};
 use crate::theme::TABULAR_FIGURES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,32 +111,39 @@ impl Folder {
     }
 }
 
-pub(super) fn toolbar(
-    options: Options,
-    layout: FolderLayout,
-    count: usize,
-    total: usize,
-    state: &Entity<AppState>,
-) -> impl IntoElement {
-    let state = state.clone();
+pub(super) struct Toolbar {
+    pub(super) sort: Sort,
+    pub(super) crop: TileCrop,
+    pub(super) count: usize,
+    pub(super) folder: Option<FolderToolbar>,
+    pub(super) density: Entity<SliderState>,
+    pub(super) state: Entity<AppState>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FolderToolbar {
+    pub(super) layout: FolderLayout,
+    pub(super) total: usize,
+    pub(super) filtered: bool,
+}
+
+pub(super) fn toolbar(bar: Toolbar, cx: &App) -> impl IntoElement + use<> {
+    let border = cx.theme().border.opacity(0.6);
     div()
+        .id("stage-toolbar")
+        .test_support()
         .h_9()
         .w_full()
         .flex_shrink_0()
-        .child(container_query(move |size, _, _| {
-            toolbar_contents(options, layout, count, total, state, size.width >= px(360.))
+        .border_b_1()
+        .border_color(border)
+        .child(container_query(move |size, _, cx| {
+            toolbar_contents(bar, size.width, cx)
         }))
 }
 
-fn toolbar_contents(
-    options: Options,
-    layout: FolderLayout,
-    count: usize,
-    total: usize,
-    state: Entity<AppState>,
-    labels: bool,
-) -> impl IntoElement {
-    let switch = ButtonGroup::new("folder-views").small().compact().children(
+fn layout_switch(layout: FolderLayout, labels: bool) -> impl IntoElement + use<> {
+    ButtonGroup::new("folder-views").small().compact().children(
         [
             (
                 "folder-gallery-view",
@@ -172,42 +180,136 @@ fn toolbar_contents(
                     }
                 })
         }),
-    );
-    let items = if count != total {
-        format!("{count} of {total} items")
+    )
+}
+
+fn toolbar_count(count: usize, folder: Option<FolderToolbar>) -> String {
+    if let Some(folder) = folder {
+        if count != folder.total {
+            format!("{count} of {} items", folder.total)
+        } else if count == 1 {
+            "1 item".into()
+        } else {
+            format!("{count} items")
+        }
     } else if count == 1 {
-        "1 item".into()
+        "1 selected".into()
     } else {
-        format!("{count} items")
+        format!("{count} selected")
+    }
+}
+
+fn crop_button(crop: TileCrop, state: Entity<AppState>) -> impl IntoElement + use<> {
+    let (label, tip) = match crop {
+        TileCrop::Fit => ("Fit", "Fit thumbnails inside frame (click for Fill)"),
+        TileCrop::Fill => ("Fill", "Fill tile frames edge-to-edge (click for Fit)"),
     };
+    Button::new("tile-crop")
+        .ghost()
+        .small()
+        .compact()
+        .label(label)
+        .selected(crop == TileCrop::Fill)
+        .tooltip(tip)
+        .accessibility_label(label)
+        .on_click(move |_, _, cx| state.update(cx, AppState::toggle_tile_crop))
+}
+
+fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl IntoElement + use<> {
+    let Toolbar {
+        sort,
+        crop,
+        count,
+        folder,
+        density,
+        state,
+    } = bar;
+    let is_list = folder.is_some_and(|f| f.layout == FolderLayout::List);
+    let labels = width >= px(440.);
+    let show_sort_label = if folder.is_some() {
+        width >= px(500.)
+    } else {
+        width >= px(360.)
+    };
+    let slider_width = if width >= px(420.) {
+        Some(px(88.))
+    } else if width >= px(300.) {
+        Some(px(64.))
+    } else {
+        None
+    };
+
     h_flex()
         .w_full()
         .flex_shrink_0()
-        .h_9()
+        .h_full()
+        .items_center()
         .px_2()
         .gap_1()
-        .child(div().flex_1().min_w_0().truncate().text_xs().child(items))
         .child(
-            Button::new("folder-filter")
-                .ghost()
-                .small()
-                .icon(Icons::ListFilter)
-                .tooltip("Filter files")
-                .accessibility_label("Filter files")
-                .selected(options.filter != 0)
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(crate::keys::FocusFilter), cx);
-                }),
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .font_features(TABULAR_FIGURES.clone())
+                .text_color(cx.theme().muted_foreground)
+                .child(toolbar_count(count, folder)),
         )
-        .child(sort_button(options.sort, state))
-        .child(switch)
+        .when_some((!is_list).then_some(slider_width).flatten(), |row, w| {
+            row.child(
+                div()
+                    .id("tile-density")
+                    .test_support()
+                    .w(w)
+                    .px_1()
+                    .flex_shrink_0()
+                    .child(
+                        Slider::new(&density)
+                            .horizontal()
+                            .tab_stop(false)
+                            .accessibility_label("Tile size"),
+                    ),
+            )
+        })
+        .when(!is_list, |row| row.child(crop_button(crop, state.clone())))
+        .when_some(folder, |row, folder| {
+            row.child(
+                Button::new("folder-filter")
+                    .ghost()
+                    .small()
+                    .icon(Icons::ListFilter)
+                    .tooltip("Filter files")
+                    .accessibility_label("Filter files")
+                    .selected(folder.filtered)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::keys::FocusFilter), cx);
+                    }),
+            )
+        })
+        .child(sort_button(sort, show_sort_label, state))
+        .children(folder.map(|f| layout_switch(f.layout, labels)))
 }
 
-fn sort_button(sort: Sort, state: Entity<AppState>) -> impl IntoElement {
+fn sort_label(sort: Sort) -> String {
+    let key = match sort.key {
+        SortKey::Name => "Name",
+        SortKey::Type => "Type",
+        SortKey::Size => "Size",
+    };
+    let arrow = match sort.direction {
+        Direction::Ascending => "↑",
+        Direction::Descending => "↓",
+    };
+    format!("{key} {arrow}")
+}
+
+fn sort_button(sort: Sort, show_label: bool, state: Entity<AppState>) -> impl IntoElement {
     Button::new("folder-sort")
         .small()
         .ghost()
         .icon(Icons::ArrowUpDown)
+        .when(show_label, |btn| btn.label(sort_label(sort)))
         .tooltip("Sort by")
         .accessibility_label("Sort by")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {

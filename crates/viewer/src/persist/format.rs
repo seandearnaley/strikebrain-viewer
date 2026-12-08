@@ -35,6 +35,9 @@ struct StateFile {
     file_navigation: FileNavigation,
     view: ViewFile,
     folder_layout: crate::FolderLayout,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tile_size: Option<f32>,
+    tile_crop: crate::TileCrop,
     query: String,
     kind: KindFile,
     sort: SortFile,
@@ -199,8 +202,12 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
             FileNavigation::Checked
         },
         folder_layout: view.folder_layout,
+        tile_size: view.tile_size.filter(|size| size.is_finite()),
+        tile_crop: view.tile_crop,
         view: match view.view {
-            StageView::File | StageView::Folder | StageView::FolderFile => ViewFile::File,
+            StageView::File | StageView::Folder | StageView::FolderFile | StageView::Search => {
+                ViewFile::File
+            }
             StageView::Gallery => ViewFile::Gallery,
         },
         query: view.query.clone(),
@@ -315,6 +322,11 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         top_row: absolute(file.first_visible_row),
         view: stage,
         folder_layout: file.folder_layout,
+        tile_size: file
+            .tile_size
+            .filter(|size| size.is_finite())
+            .map(crate::state::clamp_tile_size),
+        tile_crop: file.tile_crop,
     };
     Some(Saved {
         view,
@@ -343,6 +355,8 @@ fn from_version_1(file: StateFileV1) -> StateFile {
         file_navigation: FileNavigation::Checked,
         view: ViewFile::File,
         folder_layout: crate::FolderLayout::default(),
+        tile_size: None,
+        tile_crop: crate::TileCrop::default(),
         first_visible_row: under(file.first_visible_row),
         folders: root
             .iter()

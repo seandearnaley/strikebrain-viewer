@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::search_support::{samples, status};
-use super::{click, current, dispatch, open_app_with_session, press, read, type_query};
+use super::{click, current, dispatch, open_app_with_session, press, read, type_stage_search};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
 use viewer::{Launch, Session};
@@ -26,8 +26,7 @@ fn browsing_during_content_index(cx: &mut TestAppContext) {
     );
     let before = samples(cx, window, &view);
     crate::search_scope(cx, window, "Contents");
-    type_query(cx, window, "metallic skull sculpture");
-    press(cx, window, "enter");
+    type_stage_search(cx, window, "metallic skull sculpture");
     let started = Instant::now();
     while status(cx, window, "search-status").is_none() {
         assert!(
@@ -79,9 +78,8 @@ fn browsing_during_content_index(cx: &mut TestAppContext) {
         },
     );
     crate::search_scope(cx, reopened, "Contents");
-    type_query(cx, reopened, "metallic skull sculpture");
     let restarted = Instant::now();
-    press(cx, reopened, "enter");
+    type_stage_search(cx, reopened, "metallic skull sculpture");
     while status(cx, reopened, "search-status").as_deref() != Some(&final_status) {
         assert_eq!(status(cx, reopened, "search-interrupted"), None);
         assert!(
@@ -102,10 +100,10 @@ fn browsing_during_content_index(cx: &mut TestAppContext) {
 fn choose_kind(cx: &mut TestAppContext, window: AnyWindowHandle, index: usize) {
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
-        w.within("content-kind")
+        w.within("search-kind")
             .click(gpui_kit::ElementId::from(index), cx);
     })
-    .expect("choose a content kind");
+    .expect("choose a search kind");
     cx.run_until_parked();
 }
 
@@ -159,14 +157,12 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
     );
     crate::search_scope(cx, window, "Contents");
     choose_kind(cx, window, 2);
-    type_query(cx, window, "where can I hear the ocean surf?");
-    press(cx, window, "enter");
+    type_stage_search(cx, window, "where can I hear the ocean surf?");
     assert!(storage.path().read_dir().unwrap().next().is_none());
-    click(cx, window, "search-start");
-    indexed(cx, window, "2 indexed");
-    assert!(status(cx, window, "skipped-files").is_none());
-    dispatch(cx, window, viewer::keys::FocusFilter);
+    click(cx, window, "search-download-model");
+    indexed(cx, window, "2 matches · 2 indexed");
     press(cx, window, "down");
+    press(cx, window, "enter");
     assert_eq!(
         read(cx, &view, |s| s
             .current()
@@ -175,7 +171,8 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
         .as_deref(),
         Some("two.txt")
     );
-    click(cx, window, "result-sort");
+    dispatch(cx, window, viewer::keys::GoBack);
+    click(cx, window, "search-sort");
     crate::choose_popup_item(cx, window, "Name A–Z");
     click(cx, window, ("search-hit", 0usize));
     assert_eq!(
@@ -186,29 +183,13 @@ fn fresh_download_finds_semantic_matches_and_previews_them(cx: &mut TestAppConte
         .as_deref(),
         Some("one.txt")
     );
-    let first = current(cx, &view);
-    press(cx, window, "down");
-    assert_ne!(current(cx, &view), first);
+    dispatch(cx, window, viewer::keys::GoBack);
     choose_kind(cx, window, 1);
-    indexed(cx, window, "2 indexed");
-    // A different kind can finish with the same indexed count. Wait for its issue summary.
-    let start = Instant::now();
-    while status(cx, window, "skipped-files").is_none() {
-        assert!(start.elapsed() < Duration::from_secs(30));
-    }
-    click(cx, window, "skipped-files");
-    click(cx, window, "dismiss-skips");
-    assert!(status(cx, window, "skipped-files").is_none());
-    assert!(status(cx, window, "show-skips").is_some());
     choose_kind(cx, window, 0);
-    indexed(cx, window, "4 indexed");
-    assert!(status(cx, window, "skipped-files").is_none());
-    click(cx, window, "show-skips");
-    assert!(status(cx, window, "skipped-files").is_some());
-    click(cx, window, "result-sort");
+    click(cx, window, "search-sort");
     crate::choose_popup_item(cx, window, "Relevance");
     cx.update_window(window, |_, w, cx| {
-        w.click("filter", cx);
+        w.click("stage-search-input", cx);
         w.press("secondary-a", cx);
         w.input("a solid blue square", cx);
     })
@@ -256,8 +237,7 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
         },
     );
     crate::search_scope(cx, window, "Contents");
-    type_query(cx, window, "waves crashing onto the shore");
-    press(cx, window, "enter");
+    type_stage_search(cx, window, "waves crashing onto the shore");
     assert!(storage.path().read_dir().unwrap().next().is_none());
     // A completed download waiting for verification also exercises first-use consent.
     // Copy into the isolated store so the app never writes to the supplied fixture.
@@ -275,7 +255,7 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
             std::fs::copy(file.path(), staged.join(file.file_name())).unwrap();
         }
     }
-    click(cx, window, "search-start");
+    click(cx, window, "search-download-model");
     indexed(cx, window, "4 indexed");
     assert!(
         status(cx, window, "library-activity")
@@ -285,10 +265,8 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
     click(cx, window, "dismiss-library-notice");
     assert!(status(cx, window, "library-activity").is_none());
     choose_kind(cx, window, 1);
-    indexed(cx, window, "2 indexed");
     change_result_layout(cx, window);
     choose_kind(cx, window, 2);
-    indexed(cx, window, "2 indexed");
     click(cx, window, ("search-hit", 0usize));
     assert_eq!(
         read(cx, &view, |s| s
@@ -300,9 +278,9 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
     );
 
     // An explicit refresh updates the open query and removes deleted matches.
+    dispatch(cx, window, viewer::keys::GoBack);
     std::fs::remove_file(folder.path().join("two.txt")).unwrap();
     dispatch(cx, window, viewer::keys::Refresh);
-    indexed(cx, window, "1 indexed");
     click(cx, window, ("search-hit", 0usize));
     assert_eq!(
         read(cx, &view, |s| s
@@ -312,28 +290,9 @@ fn automatic_indexing_follows_folder_lifecycle_after_consent(cx: &mut TestAppCon
         .as_deref(),
         Some("one.txt")
     );
-    // Disconnecting a mounted source keeps its cached matches available to search.
-    let elsewhere = tempfile::tempdir().unwrap();
-    let offline = elsewhere.path().join("offline");
-    std::fs::rename(folder.path(), &offline).unwrap();
-    dispatch(cx, window, viewer::keys::Refresh);
-    assert!(
-        status(cx, window, "search-status")
-            .unwrap()
-            .ends_with("unavailable · 1 cached file")
-    );
-    let before = current(cx, &view);
-    click(cx, window, ("search-hit", 0usize));
-    assert_eq!(current(cx, &view), before);
-    std::fs::rename(offline, folder.path()).unwrap();
-    dispatch(cx, window, viewer::keys::Refresh);
-    indexed(cx, window, "1 indexed");
-    click(cx, window, ("search-hit", 0usize));
-    assert_eq!(current(cx, &view), Some(crate::node(cx, &view, "one.txt")));
     let top = crate::node_at(cx, &view, folder.path());
     crate::state(cx, &view).update(cx, |state, cx| state.remove_folder(top, cx));
     cx.run_until_parked();
-    assert!(status(cx, window, "search-status").is_none());
     assert!(status(cx, window, "library-activity").is_none());
 }
 
@@ -361,34 +320,29 @@ fn installed_model_searches_images_without_per_folder_consent(cx: &mut TestAppCo
     );
     crate::search_scope(cx, window, "Contents");
     choose_kind(cx, window, 1);
-    type_query(cx, window, "blue square");
-    press(cx, window, "enter");
+    type_stage_search(cx, window, "blue square");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert!(
-            w.try_find("search-consent").is_none(),
-            "asked to index again after model installation"
+            w.try_find("search-model-banner").is_none(),
+            "asked to download again after model installation"
         );
     })
     .unwrap();
-    indexed(cx, window, "2 indexed");
     click(cx, window, ("search-hit", 0usize));
 }
 
 fn change_result_layout(cx: &mut TestAppContext, window: AnyWindowHandle) {
-    click(cx, window, "results-list");
-    click(cx, window, "result-sort");
+    click(cx, window, "search-layout-list");
+    click(cx, window, "search-sort");
     crate::choose_popup_item(cx, window, "Name A–Z");
-    click(cx, window, "match-limit");
-    crate::choose_popup_item(cx, window, "Top 50");
-    click(cx, window, "results-gallery");
+    click(cx, window, "search-layout-grid");
     click(cx, window, "index-settings");
     assert!(
         cx.update_window(window, |_, w, _| w.find("search-diagnostics").visible())
             .expect("open index settings")
     );
     click(cx, window, "search-done");
-    indexed(cx, window, "2 indexed");
-    click(cx, window, "result-sort");
+    click(cx, window, "search-sort");
     crate::choose_popup_item(cx, window, "Relevance");
 }

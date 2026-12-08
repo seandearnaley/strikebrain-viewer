@@ -34,8 +34,10 @@ use gpui_kit::{Context, EventEmitter, Result, Task};
 
 use crate::persist::SavedView;
 use folders::{AskedFiles, Folder};
-pub(crate) use gallery::{DrawnTile, TileMotion, tile_after};
-pub use gallery::{FolderLayout, StageView};
+pub(crate) use gallery::{DrawnTile, TileMotion, clamp_tile_size, tile_after};
+pub use gallery::{
+    FolderLayout, StageView, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
+};
 use history::{Record, Step};
 use restore::Pending;
 use watch::Watching;
@@ -65,6 +67,10 @@ pub struct StateOptions {
     pub view: Option<SavedView>,
     /// The preferred folder layout, including for newly opened folders.
     pub folder_layout: FolderLayout,
+    /// The preferred minimum tile width for gallery and folder grids.
+    pub tile_size: Option<f32>,
+    /// The preferred thumbnail crop mode for gallery and folder grids.
+    pub tile_crop: TileCrop,
     /// Rescan a folder when something under it changes on disk.
     pub watch: bool,
     /// Ignore changes under these paths, including the app’s state and search storage.
@@ -160,6 +166,8 @@ pub(crate) enum StateEvent {
     /// folder it is inside. The window shows the explorer. A launch's
     /// folders emit it before the window listens.
     FolderAdded,
+    /// Global Stage Search was opened or re-invoked (`⌘K`): focus the search input.
+    SearchOpened,
 }
 
 /// What the tree showed before a change of folders: see
@@ -169,6 +177,14 @@ pub(crate) struct Before {
     top: Option<(usize, NodeId)>,
     rows: usize,
     focus: Option<usize>,
+}
+
+/// Matched document location carried from Stage Search to jump directly to
+/// the matched line/span when the file opens on the Stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingMatch {
+    pub(crate) path: PathBuf,
+    pub(crate) snippet: crate::search::Snippet,
 }
 
 /// The application state. See the module docs.
@@ -189,8 +205,11 @@ pub struct AppState {
     /// Which of the stage's views shows: the gallery or the file.
     view: StageView,
     folder_layout: FolderLayout,
+    tile_size: f32,
+    tile_crop: TileCrop,
     fragment: Option<String>,
     pending_link: Option<folders::PendingLink>,
+    pending_match: Option<PendingMatch>,
     /// The tile with keyboard focus in the gallery, by node.
     tile: Option<NodeId>,
     /// Where `tile` was last seen in the gallery: where its focus goes if
@@ -299,8 +318,11 @@ impl AppState {
             current: None,
             view: StageView::File,
             folder_layout: options.folder_layout,
+            tile_size: options.tile_size.map_or(TILE_SIZE_DEFAULT, clamp_tile_size),
+            tile_crop: options.tile_crop,
             fragment: None,
             pending_link: None,
+            pending_match: None,
             tile: None,
             tile_at: 0,
             gallery_changes: 0,

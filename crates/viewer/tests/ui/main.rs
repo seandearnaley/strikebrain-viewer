@@ -10,6 +10,7 @@ mod commands;
 mod context_menu;
 mod files;
 mod filter;
+mod find;
 mod flick;
 mod folders;
 mod gallery;
@@ -20,16 +21,19 @@ mod launch;
 mod layout;
 mod menus;
 mod persist;
+mod polish;
 mod presentation;
 mod races;
 mod redraw;
 mod refresh;
 mod rows;
 mod scale;
+mod search;
 #[path = "../support/search.rs"]
 mod search_support;
 use search_support::{
-    click, current, dispatch, open_app_with_session, press, read, row, search_scope, type_query,
+    click, current, dispatch, open_app_with_session, press, read, row, search_scope,
+    type_stage_search,
 };
 mod search_bench;
 mod sidebar;
@@ -73,6 +77,17 @@ fn sized_tree(paths: &[(&str, u64)]) -> Launch {
     Launch::Tree(Arc::new(
         Tree::from_paths_with_sizes(paths).expect("the fixture paths form a tree"),
     ))
+}
+
+/// Clicks into the sidebar filter input, types `text` there and lets the filter
+/// job land.
+fn type_query(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.click("filter", cx);
+        window.input(text, cx);
+    })
+    .expect("type into the filter");
+    cx.run_until_parked();
 }
 
 /// The folder `tests/fixture`, scanned from disk.
