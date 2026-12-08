@@ -13,8 +13,16 @@ name = "strikebrain-viewer"
 path = "src/main.rs"
 
 [dependencies]
-# Rust inference from local Google model files.
+# Rust inference from local Google model files (Full BF16 profile).
 lattice-model-embeddinggemma2 = "0.20.2"
+# Shared Gemma 4 BPE tokenizer already built transitively by lattice-model-embeddinggemma2.
+lattice-tokenizer = "0.20.2"
+# ONNX Runtime dynamic bindings for the Compact (Q8) 4-modality profile.
+# `load-dynamic` omits `download-binaries`/`tls-*` (which pull webpki-root-certs)
+# and keeps cargo check/clippy/test offline with zero link-time downloads.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+# Pure-Rust FFT for Gemma 4 log-mel audio spectrogram feature extraction.
+rustfft = "6.4.1"
 anyhow = "1"
 half = "2.7.1"
 hex = "0.4.3"

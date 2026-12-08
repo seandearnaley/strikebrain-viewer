@@ -80,6 +80,7 @@ fn full(root: &Path) -> Saved {
             display: Some("4A1B".into()),
         }),
         indexing_paused: true,
+        model_profile: Some(crate::ModelProfile::FullBf16),
         check_updates: false,
         last_update_check: Some(1_764_158_400),
         appearance: crate::Appearance::Dark,
@@ -128,6 +129,7 @@ fn a_state_with_no_update_settings_checks_for_updates() {
     }
     let off = Saved {
         indexing_paused: false,
+        model_profile: None,
         check_updates: false,
         ..Saved::default()
     };
@@ -495,6 +497,7 @@ fn a_snapshot_names_each_folder_in_order() {
         explorer_hidden: true,
         window: None,
         indexing_paused: false,
+        model_profile: None,
         check_updates: false,
         last_update_check: Some(7),
         appearance: crate::Appearance::Light,
@@ -571,6 +574,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             explorer_hidden: false,
             window: None,
             indexing_paused: false,
+            model_profile: None,
             check_updates: true,
             last_update_check: None,
             appearance: crate::Appearance::System,

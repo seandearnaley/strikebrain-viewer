@@ -18,6 +18,7 @@ use explorer::{Kind, Tree, compare_names, is_binary_extension, is_image_extensio
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
 use super::index::index_path;
+use super::pack::ModelProfile;
 use super::results::{Hit, MatchProvenance, Snippet};
 use crate::stage::load::{TEXT_LIMIT, open_regular};
 
@@ -187,6 +188,7 @@ impl MemoryFts {
     pub(crate) fn sync_scope(
         &mut self,
         store: Option<&Path>,
+        profile: ModelProfile,
         tree: &Tree,
         root: &Path,
         scope: &Path,
@@ -205,7 +207,7 @@ impl MemoryFts {
         };
         let tree_root = explorer::canonical(root).unwrap_or_else(|_| root.to_owned());
         let disk_rows = store
-            .map(|dir| disk_inventory(dir, root, scope))
+            .map(|dir| disk_inventory(dir, profile, root, scope))
             .transpose()?
             .unwrap_or_default();
         let excluded = store.and_then(|dir| explorer::canonical(dir).ok());
@@ -286,6 +288,7 @@ impl MemoryFts {
     pub(crate) fn query_scope(
         &self,
         store: Option<&Path>,
+        profile: ModelProfile,
         root: &Path,
         scope: &Path,
         raw_query: &str,
@@ -296,7 +299,7 @@ impl MemoryFts {
         }
         let Some(overlay) = self.scopes.get(&(root.to_owned(), scope.to_owned())) else {
             return match store {
-                Some(store) => query_root(store, root, scope, raw_query, limit),
+                Some(store) => query_root(store, profile, root, scope, raw_query, limit),
                 None => Ok(Vec::new()),
             };
         };
@@ -306,7 +309,7 @@ impl MemoryFts {
         {
             let allowed = overlay.has_stale_disk.then_some(&overlay.valid_disk);
             hits.extend(query_root_filtered(
-                store, root, scope, raw_query, limit, allowed,
+                store, profile, root, scope, raw_query, limit, allowed,
             )?);
         }
         if let Some(delta_db) = &overlay.delta_db {
@@ -344,8 +347,13 @@ impl MemoryFts {
     }
 }
 
-fn disk_inventory(store: &Path, root: &Path, scope: &Path) -> Result<HashMap<String, (i64, i64)>> {
-    let db_path = index_path(store, root);
+fn disk_inventory(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    scope: &Path,
+) -> Result<HashMap<String, (i64, i64)>> {
+    let db_path = index_path(store, profile, root);
     if !db_path.try_exists()? {
         return Ok(HashMap::new());
     }
@@ -413,16 +421,18 @@ fn read_text_file(abs: &Path) -> Option<(i64, i64, String)> {
 /// and 1-based line / byte-offset locations.
 pub(crate) fn query_root(
     store: &Path,
+    profile: ModelProfile,
     root: &Path,
     scope: &Path,
     raw_query: &str,
     limit: usize,
 ) -> Result<Vec<FtsHit>> {
-    query_root_filtered(store, root, scope, raw_query, limit, None)
+    query_root_filtered(store, profile, root, scope, raw_query, limit, None)
 }
 
 fn query_root_filtered(
     store: &Path,
+    profile: ModelProfile,
     root: &Path,
     scope: &Path,
     raw_query: &str,
@@ -432,7 +442,7 @@ fn query_root_filtered(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let db_path = index_path(store, root);
+    let db_path = index_path(store, profile, root);
     if !db_path.try_exists()? {
         return Ok(Vec::new());
     }
@@ -746,7 +756,8 @@ mod tests {
         fs::create_dir_all(root.join("docs")).unwrap();
 
         // Simulate a legacy pre-FTS5 index database with only `files` and `source`.
-        let db_path = index_path(&store, &root);
+        let profile = ModelProfile::CompactQ8;
+        let db_path = index_path(&store, profile, &root);
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         {
             let legacy = Connection::open(&db_path).unwrap();
@@ -760,13 +771,13 @@ mod tests {
         }
         // Read-only query on pre-migrated DB returns empty cleanly without error.
         assert!(
-            query_root(&store, &root, &root, "hybrid", 10)
+            query_root(&store, profile, &root, &root, "hybrid", 10)
                 .unwrap()
                 .is_empty()
         );
 
         // Opening via Index migrates seamlessly and adds FTS5 triggers.
-        let mut index = Index::open(&store, &root).unwrap();
+        let mut index = Index::open(&store, profile, &root).unwrap();
         let a = root.join("src").join("engine.rs");
         let b = root.join("docs").join("guide.md");
         fs::write(&a, "pub fn reciprocal_rank_fusion() {}\n").unwrap();
@@ -791,16 +802,17 @@ mod tests {
             .upsert_text_for_test(&b_key, 50, 200, "# Guide\nUpdated bm25 ranking notes.\n")
             .unwrap();
 
-        let old_hits = query_root(&store, &root, &root, "prose", 10).unwrap();
+        let old_hits = query_root(&store, profile, &root, &root, "prose", 10).unwrap();
         assert!(old_hits.is_empty(), "updated doc must not match stale term");
 
-        let bm25_hits = query_root(&store, &root, &root, "bm25", 10).unwrap();
+        let bm25_hits = query_root(&store, profile, &root, &root, "bm25", 10).unwrap();
         assert_eq!(bm25_hits.len(), 1);
         assert_eq!(bm25_hits[0].hit.path, b);
         assert_eq!(bm25_hits[0].hit.snippet.as_ref().unwrap().line, 2);
 
         // Subfolder scope filters cleanly to descendants.
-        let scoped = query_root(&store, &root, &root.join("src"), "reciprocal", 10).unwrap();
+        let scoped =
+            query_root(&store, profile, &root, &root.join("src"), "reciprocal", 10).unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].hit.path, a);
 
@@ -823,7 +835,8 @@ mod tests {
         fs::write(&edited, "obsolete manuscript draft").unwrap();
         fs::write(&deleted, "vanished chronicle archive").unwrap();
 
-        let mut index = Index::open(&store, &root).unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let mut index = Index::open(&store, profile, &root).unwrap();
         for (file, body) in [
             (&kept, "steady harbor beacon"),
             (&edited, "obsolete manuscript draft"),
@@ -852,12 +865,12 @@ mod tests {
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
         let mut memory = MemoryFts::new();
         memory
-            .sync_scope(Some(&store), &tree, &root, &root, &cancel)
+            .sync_scope(Some(&store), profile, &tree, &root, &root, &cancel)
             .unwrap();
 
         // Unchanged disk row matches cleanly from disk.
         let kept_hits = memory
-            .query_scope(Some(&store), &root, &root, "harbor", 10)
+            .query_scope(Some(&store), profile, &root, &root, "harbor", 10)
             .unwrap();
         assert_eq!(kept_hits.len(), 1);
         assert_eq!(kept_hits[0].hit.path, kept);
@@ -865,7 +878,7 @@ mod tests {
         // Deleted file's stale disk row is suppressed.
         assert!(
             memory
-                .query_scope(Some(&store), &root, &root, "vanished", 10)
+                .query_scope(Some(&store), profile, &root, &root, "vanished", 10)
                 .unwrap()
                 .is_empty()
         );
@@ -873,19 +886,19 @@ mod tests {
         // Edited file suppresses stale disk text and matches fresh text.
         assert!(
             memory
-                .query_scope(Some(&store), &root, &root, "obsolete", 10)
+                .query_scope(Some(&store), profile, &root, &root, "obsolete", 10)
                 .unwrap()
                 .is_empty()
         );
         let edited_hits = memory
-            .query_scope(Some(&store), &root, &root, "crimson", 10)
+            .query_scope(Some(&store), profile, &root, &root, "crimson", 10)
             .unwrap();
         assert_eq!(edited_hits.len(), 1);
         assert_eq!(edited_hits[0].hit.path, edited);
 
         // Newly added file matches via the in-memory delta overlay.
         let added_hits = memory
-            .query_scope(Some(&store), &root, &root, "velvet", 10)
+            .query_scope(Some(&store), profile, &root, &root, "velvet", 10)
             .unwrap();
         assert_eq!(added_hits.len(), 1);
         assert_eq!(added_hits[0].hit.path, added);

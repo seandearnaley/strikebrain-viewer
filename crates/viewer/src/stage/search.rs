@@ -29,7 +29,7 @@ use crate::keys::{
     CancelFilter, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, OpenTile, Present,
 };
-use crate::search::{self, Hit, HybridRequest, Order, Query, Results, SearchScope};
+use crate::search::{self, Hit, HybridRequest, ModelProfile, Order, Query, Results, SearchScope};
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::grid::Grid;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
@@ -99,6 +99,7 @@ struct ModelBanner {
 pub(crate) struct StageSearch {
     state: Entity<AppState>,
     store: Option<PathBuf>,
+    profile: ModelProfile,
     focus_handle: FocusHandle,
     input: Entity<InputState>,
     scope: SearchScope,
@@ -163,7 +164,10 @@ impl StageSearch {
         cx: &mut Context<Self>,
     ) -> Self {
         let store = session.search_dir.clone();
-        let model_installed = store.as_deref().is_some_and(search::installed);
+        let profile = search::resolve_profile(store.as_deref(), session.model_profile);
+        let model_installed = store
+            .as_deref()
+            .is_some_and(|dir| search::installed(dir, profile));
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files and contents"));
         let subscriptions =
@@ -192,6 +196,7 @@ impl StageSearch {
         Self {
             state,
             store,
+            profile,
             focus_handle: cx.focus_handle(),
             input,
             scope: SearchScope::AllFolders,
@@ -296,14 +301,21 @@ impl StageSearch {
                 cx.notify();
             }
             IndexEvent::ModelState {
+                profile,
                 installed,
                 downloading,
             } => {
+                let profile_changed = self.profile != *profile;
                 let became_installed = !self.banner.installed && *installed;
                 let removed = self.banner.installed && !*installed;
+                self.profile = *profile;
                 self.banner.installed = *installed;
                 self.banner.download.clone_from(downloading);
-                if became_installed || removed {
+                if profile_changed {
+                    self.banner.dismissed = false;
+                    self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
+                }
+                if profile_changed || became_installed || removed {
                     self.stop_job();
                     if self.state.read(cx).shows_search() && !self.query_text(cx).is_empty() {
                         self.run_search(cx);
@@ -479,6 +491,7 @@ impl StageSearch {
         self.search_generation += 1;
         let generation = self.search_generation;
         let store = self.store.clone();
+        let profile = self.profile;
         let scope = self.scope.clone();
         let memory_fts = Arc::clone(&self.memory_fts);
         self.phase1_task = Some(cx.spawn(async move |this, cx| {
@@ -487,6 +500,7 @@ impl StageSearch {
                     let mut guard = memory_fts.lock().unwrap_or_else(PoisonError::into_inner);
                     search::hybrid::phase1_lexical_live(
                         store.as_deref(),
+                        profile,
                         &roots,
                         &scope,
                         tree.as_deref(),
@@ -536,6 +550,7 @@ impl StageSearch {
         let updates = tx.clone();
         let request = HybridRequest {
             store: self.store.clone(),
+            profile: self.profile,
             roots: roots.clone(),
             scope: self.scope.clone(),
             tree,

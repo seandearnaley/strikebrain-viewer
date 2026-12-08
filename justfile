@@ -59,6 +59,71 @@ shot:
 brand:
     brand/build.sh
 
+# Fetch and SHA-256-verify the pinned official Microsoft ONNX Runtime shared
+# library (v1.32.0) into target/ort/v1.32.0/ for Compact (Q8) multimodal search.
+[macos]
+fetch-ort:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out="target/ort/v1.32.0"
+    lib="$out/libonnxruntime.dylib"
+    if [ -f "$lib" ]; then
+        exit 0
+    fi
+    url="https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz"
+    sha="8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043"
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL "$url" -o "$work/ort.tgz"
+    echo "$sha  $work/ort.tgz" | shasum -a 256 -c -
+    tar -xzf "$work/ort.tgz" -C "$work" "onnxruntime-osx-arm64-1.32.0/lib/libonnxruntime.1.32.0.dylib"
+    mkdir -p "$out"
+    install -m755 "$work/onnxruntime-osx-arm64-1.32.0/lib/libonnxruntime.1.32.0.dylib" "$lib"
+
+[linux]
+fetch-ort:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out="target/ort/v1.32.0"
+    lib="$out/libonnxruntime.so"
+    if [ -f "$lib" ]; then
+        exit 0
+    fi
+    url="https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz"
+    sha="bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL "$url" -o "$work/ort.tgz"
+    echo "$sha  $work/ort.tgz" | sha256sum -c -
+    tar -xzf "$work/ort.tgz" -C "$work" "onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so.1.32.0"
+    mkdir -p "$out"
+    install -m644 "$work/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so.1.32.0" "$lib"
+
+[windows]
+[extension(".ps1")]
+fetch-ort:
+    #!pwsh
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandUseErrorActionPreference = $true
+    $out = Join-Path (Get-Location) 'target\ort\v1.32.0'
+    $lib = Join-Path $out 'onnxruntime.dll'
+    if (Test-Path $lib) { exit 0 }
+    $url = 'https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip'
+    $expected = 'aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127'
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ("ort-" + [System.Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $work | Out-Null
+    try {
+        $zip = Join-Path $work 'ort.zip'
+        Invoke-WebRequest -Uri $url -OutFile $zip
+        $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) { throw "ONNX Runtime SHA-256 mismatch: got $actual, expected $expected" }
+        Expand-Archive -Path $zip -DestinationPath $work -Force
+        New-Item -ItemType Directory -Force $out | Out-Null
+        Copy-Item (Join-Path $work 'onnxruntime-win-x64-1.32.0\lib\onnxruntime.dll') $lib
+    } finally {
+        Remove-Item -Recurse -Force $work -ErrorAction Ignore
+    }
+
 # The Info.plist template lives in crates/viewer/bundle and the icon in the
 # brand pack: Assets.car, which macOS 26 and later show with Liquid Glass
 # and macOS 11 to 15 flattened, and an .icns beside it. The version comes
@@ -68,23 +133,25 @@ brand:
 # requires.
 # Build the macOS app: target/release/bundle/osx/Strikebrain Viewer.app.
 [macos]
-bundle:
+bundle: fetch-ort
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release --locked -p viewer
     version=$(cargo pkgid -p viewer | sed 's/.*[#@]//')
     app="target/release/bundle/osx/Strikebrain Viewer.app"
     rm -rf "$app"
-    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
     cp target/release/strikebrain-viewer "$app/Contents/MacOS/"
+    install -m755 target/ort/v1.32.0/libonnxruntime.dylib "$app/Contents/Frameworks/libonnxruntime.dylib"
     sed "s/@VERSION@/$version/g" crates/viewer/bundle/Info.plist > "$app/Contents/Info.plist"
     plutil -lint -s "$app/Contents/Info.plist"
     cp brand/Strikebrain-Production-Pack/platform/apple/{Assets.car,AppIcon.icns} "$app/Contents/Resources/"
     identity="${CODESIGN_IDENTITY:--}"
     # A secure timestamp needs Apple's server and a real certificate.
     timestamp=$([ "$identity" = "-" ] && echo --timestamp=none || echo --timestamp)
+    codesign --force --options runtime "$timestamp" -s "$identity" "$app/Contents/Frameworks/libonnxruntime.dylib"
     codesign --force --options runtime "$timestamp" -s "$identity" "$app"
-    codesign --verify --strict "$app"
+    codesign --verify --deep --strict "$app"
     echo "$app ($version)"
 
 # The image holds the app beside a link to /Applications, and is signed
@@ -140,7 +207,7 @@ dmg: bundle
 # The icons are the brand pack's hicolor set. Needs dpkg-dev.
 # Build the Linux packages, a .tar.gz and a .deb, in target/release/bundle.
 [linux]
-linux-packages:
+linux-packages: fetch-ort
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release --locked -p viewer
@@ -149,6 +216,7 @@ linux-packages:
     id=ai.brainstrike.viewer
     stage() {
         install -Dm755 target/release/strikebrain-viewer "$1/bin/strikebrain-viewer"
+        install -Dm644 target/ort/v1.32.0/libonnxruntime.so "$1/lib/strikebrain-viewer/libonnxruntime.so"
         install -Dm644 "crates/viewer/bundle/$id.desktop" "$1/share/applications/$id.desktop"
         mkdir -p "$1/share/icons"
         cp -R brand/Strikebrain-Production-Pack/platform/linux/hicolor "$1/share/icons/"
@@ -166,7 +234,7 @@ linux-packages:
     # Wayland client library and the Vulkan loader are opened at run time,
     # so they are named by hand.
     depends=$(cd "$out" && mkdir -p debian && touch debian/control \
-        && dpkg-shlibdeps -O deb/usr/bin/strikebrain-viewer | sed 's/^shlibs:Depends=//')
+        && dpkg-shlibdeps -O deb/usr/bin/strikebrain-viewer deb/usr/lib/strikebrain-viewer/libonnxruntime.so | sed 's/^shlibs:Depends=//')
     rm -r "$out/debian"
     cat > "$out/deb/DEBIAN/control" <<CONTROL
     Package: strikebrain-viewer
@@ -200,7 +268,7 @@ linux-packages:
 # Build the Windows packages, a .zip and an installer, in target\release\bundle.
 [windows]
 [extension(".ps1")]
-windows-packages:
+windows-packages: fetch-ort
     #!pwsh
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $true
@@ -211,7 +279,7 @@ windows-packages:
     $stage = Join-Path $out $name
     Remove-Item -Recurse -Force $stage -ErrorAction Ignore
     New-Item -ItemType Directory -Force $stage | Out-Null
-    Copy-Item target\release\strikebrain-viewer.exe, LICENSE-MIT, LICENSE-APACHE $stage
+    Copy-Item target\release\strikebrain-viewer.exe, target\ort\v1.32.0\onnxruntime.dll, LICENSE-MIT, LICENSE-APACHE $stage
     $sign = @()
     if ($env:SIGNTOOL) {
         # Inno Setup writes a quote in a sign tool's command as $q, and the

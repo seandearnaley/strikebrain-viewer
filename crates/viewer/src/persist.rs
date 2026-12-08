@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use explorer::{KindFilter, SavedFolder, Sort, ViewSnapshot};
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, size};
 
+use crate::search::ModelProfile;
 use crate::state::{Launch, StageView};
 use crate::theme::Appearance;
 
@@ -93,6 +94,8 @@ pub struct Saved {
     pub check_updates: bool,
     /// Whether automatic content indexing has been turned off.
     pub indexing_paused: bool,
+    /// Explicitly chosen semantic model precision profile (`None` = auto-resolve).
+    pub model_profile: Option<ModelProfile>,
     /// When updates were last checked for, in seconds since the Unix epoch.
     pub last_update_check: Option<u64>,
     /// The window's colour appearance preference.
@@ -108,6 +111,7 @@ impl Default for Saved {
             window: None,
             check_updates: true,
             indexing_paused: false,
+            model_profile: None,
             last_update_check: None,
             appearance: Appearance::System,
         }
@@ -138,6 +142,8 @@ pub struct Plan {
     pub check_updates: bool,
     /// Whether automatic content indexing has been turned off.
     pub indexing_paused: bool,
+    /// Explicitly chosen semantic model precision profile (`None` = auto-resolve).
+    pub model_profile: Option<ModelProfile>,
     /// When updates were last checked for, in seconds since the Unix epoch.
     pub last_update_check: Option<u64>,
     /// The window's colour appearance preference.
@@ -216,6 +222,7 @@ pub(crate) fn plan_launch_resolved(
         window: saved.window,
         check_updates: saved.check_updates,
         indexing_paused: saved.indexing_paused,
+        model_profile: saved.model_profile,
         last_update_check: saved.last_update_check,
         appearance: saved.appearance,
     };
@@ -268,6 +275,7 @@ pub(crate) struct Snapshot {
     pub(crate) window: Option<SavedWindow>,
     pub(crate) check_updates: bool,
     pub(crate) indexing_paused: bool,
+    pub(crate) model_profile: Option<ModelProfile>,
     pub(crate) last_update_check: Option<u64>,
     pub(crate) appearance: Appearance,
 }
@@ -332,6 +340,7 @@ impl Snapshot {
             window: self.window,
             check_updates: self.check_updates,
             indexing_paused: self.indexing_paused,
+            model_profile: self.model_profile,
             last_update_check: self.last_update_check,
             appearance: self.appearance,
         }

@@ -6,17 +6,21 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use crate::search::pack::ModelProfile;
+
 pub(super) struct Related {
     base: PathBuf,
+    profile: ModelProfile,
     scope: PathBuf,
     known: HashMap<PathBuf, Option<PathBuf>>,
     open: Option<(PathBuf, Connection, File)>,
 }
 
 impl Related {
-    pub(super) fn new(base: &Path, scope: &Path) -> Self {
+    pub(super) fn new(base: &Path, profile: ModelProfile, scope: &Path) -> Self {
         Self {
             base: base.to_owned(),
+            profile,
             scope: scope.to_owned(),
             known: HashMap::new(),
             open: None,
@@ -32,7 +36,7 @@ impl Related {
             let known = match self.known.entry(parent.to_owned()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let candidate = super::index_path(&self.base, parent);
+                    let candidate = super::index_path(&self.base, self.profile, parent);
                     let exists = candidate.try_exists()?;
                     e.insert(exists.then_some(candidate))
                 }

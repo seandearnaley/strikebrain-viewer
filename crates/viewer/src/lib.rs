@@ -23,6 +23,7 @@ pub use launch::{open_main_window, path_from_url};
 pub use persist::{
     APP_ID, Plan, STATE_FILE_VAR, Saved, SavedView, SavedWindow, StateStore, fit, plan_launch,
 };
+pub use search::ModelProfile;
 pub use stage::{GalleryProbe, StageProbe};
 pub use state::{
     AppState, FolderLayout, Launch, ScanStatus, StageView, StateOptions, TILE_SIZE_DEFAULT,

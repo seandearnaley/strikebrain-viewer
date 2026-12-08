@@ -1,27 +1,23 @@
-//! The encoder only accepts local files. Its output is normalized by the
-//! vendor at the requested Matryoshka width.
+//! Local file decoding, passage chunking, and encoding via the shared [`Actor`].
+//!
+//! Talks exclusively to [`Actor`] (which delegates to [`super::backend::SearchBackend`]),
+//! keeping text/image extraction decoupled from any specific ML runtime.
+
 use std::io::{BufReader, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
-use image::{DynamicImage, ImageDecoder as _, ImageReader};
-use lattice_model_embeddinggemma2::EmbeddingGemma2Model;
-use lattice_model_embeddinggemma2::image::EmbeddingGemma2Rgb8Image;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
-use lattice_model_embeddinggemma2::model::{
-    EmbeddingGemma2Part, EmbeddingGemma2Task, format_titled_document,
-};
+use image::{DynamicImage, ImageDecoder as _, ImageReader, RgbImage};
 
 use super::actor::{Actor, LiveBackend};
+pub(super) use super::backend::WIDTH;
+use super::pack::ModelProfile;
 use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT};
 
-pub(super) const WIDTH: usize = 256;
-
 /// Target window size per text passage (~750–900 tokens, cleanly inside
-/// `EmbeddingGemma` 2's 8K context while cutting GPU dispatches 3× vs. 1 KB).
+/// `EmbeddingGemma` 2's 8K context while cutting dispatches 3× vs. 1 KB).
 pub(super) const PASSAGE_TARGET_BYTES: usize = 3072;
 
 /// Minimum offset inside a window where we prefer a natural paragraph, line,
@@ -40,15 +36,24 @@ const MINIFIED_AVG_LINE_BYTES: usize = 500;
 /// bundle cannot stall background indexing for minutes.
 pub(super) const MINIFIED_MAX_PASSAGES: usize = 4;
 
-/// Number of uncached passages submitted per background actor job.
-///
-/// Metal runs one sequence per forward pass, so submitting one passage per job
-/// keeps interactive query preemption latency under a single GPU dispatch
-/// (`<100 ms`). CPU packs multiple sequences via `encode_ids_batch`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const PASSAGE_BATCH_SIZE: usize = 1;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-const PASSAGE_BATCH_SIZE: usize = 4;
+fn passage_batch_size(profile: ModelProfile) -> usize {
+    match profile {
+        // ONNX CPU packs micro-batches cleanly (~2× faster throughput at batch=4).
+        ModelProfile::CompactQ8 => 4,
+        // Lattice Metal runs one sequence per GPU dispatch; yielding after each
+        // passage keeps interactive query preemption under ~30 ms.
+        ModelProfile::FullBf16 => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                1
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                4
+            }
+        }
+    }
+}
 
 /// Output of encoding one local file: normalized vectors plus the extracted
 /// UTF-8 document text (for text files) so FTS5 indexes it in the same pass.
@@ -66,112 +71,19 @@ impl EncodedFile {
     }
 }
 
-pub(super) struct Encoder {
-    model: EmbeddingGemma2Model,
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    metal: MetalEmbeddingGemma2State,
-}
-
-impl Encoder {
-    pub(super) fn load(dir: &Path) -> Result<Self> {
-        let model = EmbeddingGemma2Model::from_model_dir(dir)?;
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let metal = MetalEmbeddingGemma2State::new(&model)?;
-        Ok(Self {
-            model,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            metal,
-        })
-    }
-
-    fn encode_formatted_single(&mut self, formatted: &str) -> Result<Vec<f32>> {
-        let ids = self.model.tokenize(formatted)?;
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let vectors = self
-            .model
-            .encode_ids_at_widths_metal(&mut self.metal, &ids, &[WIDTH])?;
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let vectors = self.model.encode_ids_at_widths(&ids, &[WIDTH])?;
-        vectors.into_iter().next().context("Missing text embedding")
-    }
-
-    pub(super) fn query(&mut self, text: &str) -> Result<Vec<f32>> {
-        self.encode_formatted_single(&EmbeddingGemma2Task::Query.format(text))
-    }
-
-    /// Encodes a batch of already-formatted document passages.
-    pub(super) fn encode_formatted_passages(
-        &mut self,
-        formatted_passages: &[String],
-        cancel: &AtomicBool,
-    ) -> Result<Vec<Vec<f32>>> {
-        if formatted_passages.is_empty() {
-            return Ok(Vec::new());
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let mut out = Vec::with_capacity(formatted_passages.len());
-            for formatted in formatted_passages {
-                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                out.push(self.encode_formatted_single(formatted)?);
-            }
-            Ok(out)
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        {
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            if formatted_passages.len() == 1 {
-                return Ok(vec![self.encode_formatted_single(&formatted_passages[0])?]);
-            }
-            let mut batch = Vec::with_capacity(formatted_passages.len());
-            for formatted in formatted_passages {
-                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                batch.push(self.model.tokenize(formatted)?);
-            }
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            Ok(self.model.encode_ids_batch(&batch, WIDTH)?)
-        }
-    }
-
-    pub(super) fn encode_image_vectors(
-        &mut self,
-        file: std::fs::File,
-        cancel: &AtomicBool,
-    ) -> Result<Vec<f32>> {
-        ensure!(
-            file.metadata()?.len() <= IMAGE_LIMIT,
-            "Image exceeds the viewer's size limit"
-        );
-        let mut decoder = ImageReader::new(BufReader::new(file))
-            .with_guessed_format()?
-            .into_decoder()?;
-        let orientation = decoder.orientation()?;
-        let mut image = DynamicImage::from_decoder(decoder)?;
-        image.apply_orientation(orientation);
-        let rgb = image.into_rgb8();
-        let part = EmbeddingGemma2Part::Image(EmbeddingGemma2Rgb8Image::new(
-            rgb.width() as usize,
-            rgb.height() as usize,
-            rgb.into_raw(),
-        )?);
-        let mut cancelled = || cancel.load(Ordering::Relaxed);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let (encoded, _) = self.model.encode_parts_at_widths_metal(
-            &mut self.metal,
-            &[part],
-            &[WIDTH],
-            &mut cancelled,
-        )?;
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let encoded = self
-            .model
-            .encode_parts_at_widths(&[part], &[WIDTH], &mut cancelled)?;
-        encoded
-            .embeddings
-            .into_iter()
-            .next()
-            .context("Missing image embedding")
-    }
+/// Decodes and EXIF-orients a bounded local image file into tightly packed RGB8.
+pub(super) fn decode_oriented_rgb(file: std::fs::File) -> Result<RgbImage> {
+    ensure!(
+        file.metadata()?.len() <= IMAGE_LIMIT,
+        "Image exceeds the viewer's size limit"
+    );
+    let mut decoder = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image.into_rgb8())
 }
 
 /// Returns whether `text` looks like a minified or generated single-line bundle
@@ -234,7 +146,7 @@ fn choose_split_offset(rest: &str) -> usize {
 /// `EmbeddingGemma` 2 retrieval.
 pub(super) fn format_passage(relative_path: &Path, passage: &str) -> String {
     let title = relative_path.to_string_lossy().replace('\\', "/");
-    format_titled_document(&title, passage)
+    format!("title: {title} | text: {passage}")
 }
 
 fn read_utf8_document(file: &mut std::fs::File) -> Result<String> {
@@ -273,7 +185,8 @@ pub(super) fn encode_file(
     )?;
     progress(0, 0);
     if picture {
-        let vectors = actor.encode_image(source.file, cancel)?;
+        let rgb = decode_oriented_rgb(source.file)?;
+        let vectors = actor.encode_image(rgb, cancel)?;
         return Ok(EncodedFile::vectors_only(vectors));
     }
     let text = read_utf8_document(&mut source.file)?;
@@ -288,9 +201,8 @@ pub(super) fn encode_file(
     let mut displayed = None;
     let total_bytes = passages.last().map_or(text.len(), |&(_, end)| end).max(1);
 
-    // Flush uncached passages in small batches so CPU packs forward passes and
-    // Metal yields back to the actor's priority queue between every passage.
-    let mut pending: Vec<(String, usize)> = Vec::with_capacity(PASSAGE_BATCH_SIZE);
+    let batch_size = passage_batch_size(actor.profile());
+    let mut pending: Vec<(String, usize)> = Vec::with_capacity(batch_size);
     for (passage, end_offset) in passages {
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
         let formatted = format_passage(relative_path, passage);
@@ -324,7 +236,7 @@ pub(super) fn encode_file(
             continue;
         }
         pending.push((formatted, end_offset));
-        if pending.len() >= PASSAGE_BATCH_SIZE {
+        if pending.len() >= batch_size {
             flush_passage_batch(
                 actor,
                 &source,
@@ -359,12 +271,7 @@ pub(super) fn encode_file(
     if cache_passages || minified {
         log.event(
             "document_encoded",
-            serde_json::json!({
-                "path": relative_path.to_string_lossy(),
-                "passages": vectors.len() / WIDTH,
-                "reused": reused,
-                "minified": minified,
-            }),
+            serde_json::json!({"path": relative_path.to_string_lossy(), "passages": vectors.len() / WIDTH, "reused": reused, "minified": minified}),
         )?;
     }
     ensure!(!vectors.is_empty(), "Empty text file");
@@ -472,7 +379,7 @@ mod tests {
 
     #[test]
     fn split_passages_respects_utf8_boundaries_without_spaces() {
-        let text = "é".repeat(3000); // 6,000 UTF-8 bytes, zero whitespace
+        let text = "é".repeat(3000);
         let passages = split_passages(&text);
         assert_eq!(passages.len(), 2);
         for (chunk, _) in &passages {
@@ -483,7 +390,6 @@ mod tests {
 
     #[test]
     fn minified_bundle_guard_caps_passages_on_multi_megabyte_single_line() {
-        // Simulates a 2.5 MB minified JS bundle (previously 2,485 GPU dispatches).
         let bundle = "function a(x){return x+1;}".repeat(100_000);
         assert!(bundle.len() > 2_500_000);
         assert!(is_minified_text(&bundle));
@@ -494,7 +400,7 @@ mod tests {
     #[test]
     fn large_normal_source_file_is_not_flagged_minified_and_respects_max_cap() {
         let line = "let value = compute_metric(input, config);\n";
-        let huge_source = line.repeat(10_000); // ~430 KB normal code
+        let huge_source = line.repeat(10_000);
         assert!(!is_minified_text(&huge_source));
         let passages = split_passages(&huge_source);
         assert_eq!(passages.len(), MAX_PASSAGES_PER_FILE);

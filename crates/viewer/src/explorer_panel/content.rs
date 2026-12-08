@@ -12,7 +12,13 @@ use futures::StreamExt as _;
 use gpui_kit::{App, Context};
 
 use super::ExplorerPanel;
-use crate::search::{self, DownloadEvent};
+use crate::search::{self, DownloadEvent, ModelProfile};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadKind {
+    Core(ModelProfile),
+    Audio,
+}
 
 /// Live model download progress reported to both the sidebar footer and the
 /// Stage Search non-blocking model banner.
@@ -122,12 +128,14 @@ pub(crate) enum IndexEvent {
     Reconciled(search::library::ReconcileDelta),
     StopSearch(WorkerBarrier),
     ModelState {
+        profile: ModelProfile,
         installed: bool,
         downloading: Option<ModelDownloadState>,
     },
 }
 
 struct DownloadJob {
+    kind: DownloadKind,
     stop: Arc<AtomicBool>,
 }
 
@@ -143,6 +151,8 @@ pub(super) struct Content {
     settings_generation: u64,
     store: Option<PathBuf>,
     thumbnail_cache_dir: Option<PathBuf>,
+    profile: ModelProfile,
+    configured_profile: Option<ModelProfile>,
     installed: bool,
     download: Option<DownloadJob>,
     download_generation: u64,
@@ -153,7 +163,10 @@ pub(super) struct Content {
 impl Content {
     pub(super) fn new(session: &crate::Session, cx: &mut Context<ExplorerPanel>) -> Self {
         let store = session.search_dir.clone();
-        let installed = store.as_deref().is_some_and(search::installed);
+        let profile = search::resolve_profile(store.as_deref(), session.model_profile);
+        let installed = store
+            .as_deref()
+            .is_some_and(|dir| search::installed(dir, profile));
         Self {
             library: library::Library::new(
                 session.indexing_paused,
@@ -165,6 +178,8 @@ impl Content {
             settings_generation: 0,
             store,
             thumbnail_cache_dir: session.thumbnail_cache_dir.clone(),
+            profile,
+            configured_profile: session.model_profile,
             installed,
             download: None,
             download_generation: 0,
@@ -181,6 +196,10 @@ impl Content {
 }
 
 impl ExplorerPanel {
+    pub(crate) const fn configured_model_profile(&self) -> Option<ModelProfile> {
+        self.content.configured_profile
+    }
+
     pub(crate) fn set_search_listening(&mut self, active: bool) {
         self.content.search_listening = active;
         self.content.library.set_listening(active);
@@ -210,9 +229,19 @@ impl ExplorerPanel {
         barrier
     }
 
-    /// Starts downloading (or repairing) the local semantic search model on a
-    /// worker thread, streaming progress to both the sidebar footer and Stage Search.
+    /// Starts downloading (or repairing) the active semantic search model profile
+    /// on a worker thread, streaming progress to both the sidebar footer and Stage Search.
     pub(crate) fn start_model_download(&mut self, cx: &mut Context<Self>) {
+        self.start_download(DownloadKind::Core(self.content.profile), cx);
+    }
+
+    /// Starts downloading (or repairing) the optional Compact (Q8) audio encoder
+    /// module on a worker thread.
+    pub(super) fn start_audio_download(&mut self, cx: &mut Context<Self>) {
+        self.start_download(DownloadKind::Audio, cx);
+    }
+
+    fn start_download(&mut self, kind: DownloadKind, cx: &mut Context<Self>) {
         if self.content.download.is_some() {
             return;
         }
@@ -233,9 +262,16 @@ impl ExplorerPanel {
             .name("model-download".into())
             .spawn(move || {
                 barrier.wait_all();
-                let outcome = search::install_model(&store, &cancel, |event| {
-                    let _alive = updates.unbounded_send(Ok(Some(event)));
-                });
+                let outcome = match kind {
+                    DownloadKind::Core(profile) => {
+                        search::install_model(&store, profile, &cancel, |event| {
+                            let _alive = updates.unbounded_send(Ok(Some(event)));
+                        })
+                    }
+                    DownloadKind::Audio => search::install_audio(&store, &cancel, |event| {
+                        let _alive = updates.unbounded_send(Ok(Some(event)));
+                    }),
+                };
                 let _done = tx.unbounded_send(outcome.map(|_| None).map_err(|e| format!("{e:#}")));
             });
         if let Err(error) = spawn_result {
@@ -244,7 +280,7 @@ impl ExplorerPanel {
             cx.notify();
             return;
         }
-        self.content.download = Some(DownloadJob { stop });
+        self.content.download = Some(DownloadJob { kind, stop });
         self.content.download_generation += 1;
         let generation = self.content.download_generation;
         self.content.download_state = Some(ModelDownloadState::Progress {
@@ -308,9 +344,13 @@ impl ExplorerPanel {
                 });
             }
             Ok(None) => {
-                self.content.download = None;
+                let finished_kind = self.content.download.take().map(|job| job.kind);
                 self.content.download_state = None;
-                self.content.installed = true;
+                if let Some(DownloadKind::Core(profile)) = finished_kind
+                    && profile == self.content.profile
+                {
+                    self.content.installed = true;
+                }
                 self.schedule_library(cx);
             }
             Err(error) => {
@@ -324,6 +364,7 @@ impl ExplorerPanel {
 
     pub(super) fn emit_model_state(&self, cx: &mut Context<Self>) {
         cx.emit(IndexEvent::ModelState {
+            profile: self.content.profile,
             installed: self.content.installed,
             downloading: self.content.download_state.clone(),
         });
@@ -334,12 +375,21 @@ impl ExplorerPanel {
         cx: &Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         use gpui_kit::IntoElement as _;
+        let is_audio = self
+            .content
+            .download
+            .as_ref()
+            .is_some_and(|job| job.kind == DownloadKind::Audio);
         let label = match self.content.download_state.as_ref()? {
             ModelDownloadState::Progress {
                 status: Some(s), ..
             } => s.clone(),
             ModelDownloadState::Progress { bytes, .. } => {
-                format!("Downloading model · {} MB", bytes / 1_000_000)
+                if is_audio {
+                    format!("Downloading audio encoder · {} MB", bytes / 1_000_000)
+                } else {
+                    format!("Downloading model · {} MB", bytes / 1_000_000)
+                }
             }
             ModelDownloadState::Error(_) => return None,
         };
