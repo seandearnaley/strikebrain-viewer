@@ -29,6 +29,18 @@ impl Stage {
             self.link_task = None;
         }
         let was = std::mem::replace(&mut self.asked, asked);
+        if was.search && !asked.search {
+            self.search.update(cx, |search, _| search.on_hidden());
+            if self.search.read(cx).contains_focused(window, cx) {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+        if asked.search {
+            self.load = None;
+            self.preload = None;
+            cx.notify();
+            return;
+        }
         if asked.folder.is_some() || was.folder.is_some() {
             self.gallery
                 .update(cx, |gallery, cx| gallery.sync_folder(was.staged, cx));
@@ -49,8 +61,8 @@ impl Stage {
                 self.zoom = super::zoom::Zoom::default();
                 self.focus_from_view(window, cx);
             }
-        } else if asked.staged != was.staged || was.gallery {
-            if was.gallery {
+        } else if asked.staged != was.staged || was.gallery || was.search {
+            if was.gallery || was.search {
                 let file = self.asked_file(cx).map(|file| file.path);
                 let same = file
                     .zip(self.showing.as_ref())
@@ -62,7 +74,15 @@ impl Stage {
             }
             self.start_load(window, cx);
         }
-        let shape = |asked: Asked| (asked.position, asked.presenting, asked.gallery, asked.back);
+        let shape = |asked: Asked| {
+            (
+                asked.position,
+                asked.presenting,
+                asked.gallery,
+                asked.search,
+                asked.back,
+            )
+        };
         if shape(asked) != shape(was) || was.folder.is_some() {
             cx.notify();
         }

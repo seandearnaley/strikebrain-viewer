@@ -1097,6 +1097,42 @@ fn main() {
             &dir,
             &format!("context-menu-{suffix}"),
         ));
+
+        // Full-width Stage Search view in Grid and List layouts (with real
+        // thumbnails and text cards, plus non-blocking semantic model banner).
+        let search_store = tempfile::tempdir().expect("temp search dir");
+        let mut cx = context();
+        let (handle, _) = open_with(
+            &mut cx,
+            Launch::Folders(vec![stage.clone()]),
+            size(px(1200.), px(760.)),
+            Session {
+                search_dir: Some(search_store.path().to_owned()),
+                ..Session::default()
+            },
+        );
+        dispatch(&mut cx, handle, viewer::keys::OpenSearch);
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage-search-input", cx);
+            window.input("-", cx);
+        })
+        .expect("type stage search query");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-search-{suffix}"),
+        ));
+        click(&mut cx, handle, "search-layout-list");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-search-list-{suffix}"),
+        ));
     }
 
     for path in written {

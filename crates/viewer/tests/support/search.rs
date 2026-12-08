@@ -71,11 +71,21 @@ pub(crate) fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl I
 
 pub(crate) fn search_scope(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
     if label == "Contents" {
-        dispatch(cx, handle, viewer::keys::OpenContentSearch);
+        dispatch(cx, handle, viewer::keys::OpenSearch);
     } else {
         assert_eq!(label, "File Names", "unknown search scope: {label}");
-        click(cx, handle, "exit-content-search");
+        dispatch(cx, handle, viewer::keys::FocusFilter);
     }
+}
+
+/// Clicks into the Stage Search query input and types `text`.
+pub(crate) fn type_stage_search(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.click("stage-search-input", cx);
+        window.input(text, cx);
+    })
+    .expect("type into stage search");
+    cx.run_until_parked();
 }
 
 /// Dispatches `action` from the focused element, as a key, a menu item or
@@ -91,17 +101,6 @@ pub(crate) fn dispatch(
         window.dispatch_action(Box::new(action), cx);
     })
     .expect("dispatch an action");
-    cx.run_until_parked();
-}
-
-/// Clicks into the filter input, types `text` there and lets the filter
-/// job land.
-pub(crate) fn type_query(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
-    cx.update_window(handle, |_, window, cx| {
-        window.click("filter", cx);
-        window.input(text, cx);
-    })
-    .expect("type into the filter");
     cx.run_until_parked();
 }
 

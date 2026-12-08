@@ -35,16 +35,17 @@ use gpui_kit::{
     WindowBounds, div, prelude::*, px,
 };
 
-use crate::explorer_panel::{ExplorerFocus, ExplorerPanel};
+use crate::explorer_panel::{ExplorerFocus, ExplorerPanel, IndexEvent};
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CloseWindow,
     CollapseAll, CopyPath, DeselectAll, ExpandAll, FocusExplorer, FocusFilter, FolderGalleryView,
-    FolderListView, GoBack, GoForward, InstallUpdate, Minimize, NextPane, PreviousPane, Refresh,
-    Reveal, SelectAllFiles, StartPresenting, ToggleCheckAutomatically, ToggleFullScreen,
+    FolderListView, GoBack, GoForward, InstallUpdate, Minimize, NextPane, OpenSearch, PreviousPane,
+    Refresh, Reveal, SelectAllFiles, StartPresenting, ToggleCheckAutomatically, ToggleFullScreen,
     ToggleShowIgnored, ToggleSidebar, Zoom,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
+use crate::stage::search::StageSearchEvent;
 use crate::stage::{GalleryProbe, Stage, StageProbe};
 use crate::state::{AppState, FolderLayout, Launch, StateEvent, StateOptions};
 use crate::theme::{self, Appearance};
@@ -219,8 +220,9 @@ impl AppView {
         let app_state =
             cx.new(|cx| AppState::with_options(launch, session.take_state_options(), cx));
         let explorer_hidden = session.explorer_hidden && !app_state.read(cx).is_empty();
-        let stage = cx.new(|cx| Stage::new(app_state.clone(), window, cx));
+        let stage = cx.new(|cx| Stage::new(app_state.clone(), &session, window, cx));
         let stage_focus = stage.focus_handle(cx);
+        let stage_search = stage.read(cx).search().clone();
         let explorer =
             cx.new(|cx| ExplorerPanel::new(app_state.clone(), stage_focus, &session, window, cx));
         let split = cx.new(|_| ResizableState::default());
@@ -228,59 +230,8 @@ impl AppView {
         let updater = session
             .updates
             .map(|options| cx.new(|cx| Updater::new(options, update_settings, cx)));
-        let mut subscriptions = vec![
-            cx.observe_in(&app_state, window, |this, _, window, cx| {
-                this.sync_title(window, cx);
-                this.sync_presentation(window, cx);
-                this.sync_menus(cx);
-                this.schedule_save(cx);
-                // The bar shows the state.
-                cx.notify();
-            }),
-            cx.subscribe_in(
-                &app_state,
-                window,
-                |this, _, event: &StateEvent, window, cx| {
-                    // Adding a folder shows it: its row is what adding shows.
-                    if *event == StateEvent::FolderAdded {
-                        this.show_explorer(window, cx);
-                    }
-                },
-            ),
-            cx.observe_window_appearance(window, |this, window, cx| {
-                if this.appearance == Appearance::System {
-                    theme::follow_system(window, cx);
-                }
-            }),
-            cx.observe_window_bounds(window, |this, window, cx| {
-                this.follow_fullscreen(window);
-                this.fit_split(window, cx);
-                this.window = Some(this.place(window, cx));
-                this.schedule_save(cx);
-            }),
-            cx.subscribe(&split, |this, _, _: &ResizablePanelEvent, cx| {
-                this.schedule_save(cx);
-            }),
-            // The bar's explorer part follows the split while it is dragged.
-            // The split notifies whenever a panel's bounds change, a move as
-            // well as a resize (a taller window, the stage's edge in a drag),
-            // so this redraws the bar only when the explorer's width moved.
-            cx.observe(&split, |this, split, cx| {
-                let width = split.read(cx).sizes().first().copied();
-                if width != this.bar_width {
-                    this.bar_width = width;
-                    cx.notify();
-                }
-            }),
-            cx.on_app_quit(|this, cx| {
-                let saved = this.save(cx);
-                async move {
-                    if let Some(saved) = saved {
-                        saved.await;
-                    }
-                }
-            }),
-        ];
+        let mut subscriptions =
+            Self::wire_subscriptions(&app_state, &explorer, &stage_search, &split, window, cx);
         if let Some(updater) = &updater {
             subscriptions.extend(Self::follow_updater(updater, window, cx));
         }
@@ -321,6 +272,82 @@ impl AppView {
         view.sync_title(window, cx);
         view.sync_menus(cx);
         view
+    }
+
+    fn wire_subscriptions(
+        app_state: &Entity<AppState>,
+        explorer: &Entity<ExplorerPanel>,
+        stage_search: &Entity<crate::stage::search::StageSearch>,
+        split: &Entity<ResizableState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.subscribe(explorer, |this, _, event: &IndexEvent, cx| {
+                this.stage
+                    .update(cx, |stage, cx| stage.forward_index_event(event, cx));
+            }),
+            cx.subscribe(stage_search, |this, _, event: &StageSearchEvent, cx| {
+                this.explorer.update(cx, |panel, cx| match event {
+                    StageSearchEvent::DownloadModel => panel.start_model_download(cx),
+                    StageSearchEvent::CancelDownload => panel.cancel_model_download(cx),
+                });
+            }),
+            cx.observe_in(app_state, window, |this, _, window, cx| {
+                let shows_search = this.state.read(cx).shows_search();
+                this.explorer
+                    .update(cx, |panel, _| panel.set_search_listening(shows_search));
+                this.sync_title(window, cx);
+                this.sync_presentation(window, cx);
+                this.sync_menus(cx);
+                this.schedule_save(cx);
+                // The bar shows the state.
+                cx.notify();
+            }),
+            cx.subscribe_in(
+                app_state,
+                window,
+                |this, _, event: &StateEvent, window, cx| {
+                    // Adding a folder shows it: its row is what adding shows.
+                    if *event == StateEvent::FolderAdded {
+                        this.show_explorer(window, cx);
+                    }
+                },
+            ),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if this.appearance == Appearance::System {
+                    theme::follow_system(window, cx);
+                }
+            }),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.follow_fullscreen(window);
+                this.fit_split(window, cx);
+                this.window = Some(this.place(window, cx));
+                this.schedule_save(cx);
+            }),
+            cx.subscribe(split, |this, _, _: &ResizablePanelEvent, cx| {
+                this.schedule_save(cx);
+            }),
+            // The bar's explorer part follows the split while it is dragged.
+            // The split notifies whenever a panel's bounds change, a move as
+            // well as a resize (a taller window, the stage's edge in a drag),
+            // so this redraws the bar only when the explorer's width moved.
+            cx.observe(split, |this, split, cx| {
+                let width = split.read(cx).sizes().first().copied();
+                if width != this.bar_width {
+                    this.bar_width = width;
+                    cx.notify();
+                }
+            }),
+            cx.on_app_quit(|this, cx| {
+                let saved = this.save(cx);
+                async move {
+                    if let Some(saved) = saved {
+                        saved.await;
+                    }
+                }
+            }),
+        ]
     }
 
     /// Follows `updater`: saves its settings when they change, keeps the
@@ -753,16 +780,28 @@ impl AppView {
         self.cycle_pane(false, window, cx);
     }
 
-    /// ⌘F: the filter, showing the explorer if it is hidden.
+    /// ⌘K / ⌘⇧F: open full-width hybrid search on the Stage (or Index Settings
+    /// when no folders are open yet).
+    fn open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_search(window, cx);
+    }
+
     fn open_content_search(
         &mut self,
         _: &crate::keys::OpenContentSearch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_explorer(window, cx);
-        self.explorer
-            .update(cx, |panel, cx| panel.open_search(window, cx));
+        self.trigger_search(window, cx);
+    }
+
+    fn trigger_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.read(cx).is_empty() {
+            self.explorer
+                .update(cx, |panel, cx| panel.manage_content(window, cx));
+            return;
+        }
+        self.state.update(cx, AppState::open_search);
     }
 
     fn manage_search(
@@ -794,7 +833,7 @@ impl AppView {
         match self.explorer.read(cx).focused(window, cx) {
             Some(ExplorerFocus::Filter) => Some(Pane::Filter),
             Some(ExplorerFocus::Tree) => Some(Pane::Tree),
-            None if self.stage.focus_handle(cx).contains_focused(window, cx) => Some(Pane::Stage),
+            None if self.stage.read(cx).contains_focused(window, cx) => Some(Pane::Stage),
             None => None,
         }
     }
@@ -845,8 +884,11 @@ impl AppView {
                 .explorer
                 .update(cx, |explorer, cx| explorer.focus_tree(window, cx)),
             Pane::Stage => {
-                window.focus(&self.stage.focus_handle(cx), cx);
-                self.stage.update(cx, Stage::focused_by_key);
+                if !self.state.read(cx).shows_search() {
+                    window.focus(&self.stage.focus_handle(cx), cx);
+                }
+                self.stage
+                    .update(cx, |stage, cx| stage.focused_by_key(window, cx));
             }
         }
     }
@@ -914,6 +956,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::next_pane))
             .on_action(cx.listener(Self::previous_pane))
             .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::open_search))
             .on_action(cx.listener(Self::open_content_search))
             .on_action(cx.listener(Self::manage_search))
             .on_action(cx.listener(Self::focus_explorer))

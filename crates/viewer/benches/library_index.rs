@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{AppContext as _, TestAppContext};
 use search_support::{
-    click, current, dispatch, open_app_with_session, press, samples, search_scope, status,
-    type_query,
+    click, current, dispatch, open_app_with_session, samples, search_scope, status,
+    type_stage_search,
 };
 use viewer::{Launch, Session};
 
@@ -47,10 +47,9 @@ fn measure(cx: &mut TestAppContext) {
     let active = samples(cx, window, &view);
     let during = status(cx, window, "library-activity").expect("indexing overlaps the previews");
     search_scope(cx, window, "Contents");
-    type_query(cx, window, "metallic skull sculpture");
     let submitted = Instant::now();
-    press(cx, window, "enter");
-    while status(cx, window, "search-status").is_none_or(|s| s == "0 indexed") {
+    type_stage_search(cx, window, "metallic skull sculpture");
+    while status(cx, window, "search-status").is_none_or(|s| s.ends_with("0 indexed")) {
         assert!(submitted.elapsed() < Duration::from_secs(30));
     }
     let first = submitted.elapsed();
@@ -93,10 +92,9 @@ fn measure(cx: &mut TestAppContext) {
     let warm = reopened.elapsed();
     click(cx, window, "search-done");
     search_scope(cx, window, "Contents");
-    type_query(cx, window, "metallic skull sculpture");
     let submitted = Instant::now();
-    press(cx, window, "enter");
-    while status(cx, window, "search-status").as_deref() != Some(expected.as_str()) {
+    type_stage_search(cx, window, "metallic skull sculpture");
+    while status(cx, window, "search-status").is_none_or(|s| !s.ends_with(&expected)) {
         assert!(submitted.elapsed() < Duration::from_secs(30));
     }
     let report = serde_json::json!({

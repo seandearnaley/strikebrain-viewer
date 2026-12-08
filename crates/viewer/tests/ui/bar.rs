@@ -125,7 +125,7 @@ fn more_holds_the_explorers_commands(cx: &mut TestAppContext) {
     assert_eq!(
         items,
         [
-            "Content Search…",
+            "Search…",
             "Manage Indexes…",
             "Expand All",
             "Collapse All",

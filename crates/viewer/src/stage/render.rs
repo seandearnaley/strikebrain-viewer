@@ -156,6 +156,16 @@ pub(super) fn unsupported(name: SharedString, size: Option<u64>, muted: Hsla) ->
 impl Render for Stage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        if self.asked.search {
+            let theme = cx.theme();
+            return v_flex()
+                .id("stage")
+                .test_support()
+                .size_full()
+                .bg(theme.background)
+                .text_color(theme.foreground)
+                .child(self.search.clone());
+        }
         let gallery = self.asked.gallery || self.asked.folder.is_some();
         let content = if gallery {
             Some(self.gallery.clone().into_any_element())

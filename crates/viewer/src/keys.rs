@@ -54,6 +54,12 @@ pub(crate) const STAGE: &str = "Stage";
 /// The key context the stage declares while it shows the gallery.
 pub(crate) const GALLERY: &str = "Gallery";
 
+/// The key context the stage declares while showing hybrid search results.
+pub(crate) const SEARCH_RESULTS: &str = "SearchResults";
+
+/// The key context around the Stage Search query input.
+pub(crate) const SEARCH_INPUT: &str = "SearchInput";
+
 /// The key context of the explorer's body while no tree is on screen.
 pub(crate) const EXPLORER_BODY: &str = "ExplorerBody";
 
@@ -113,6 +119,8 @@ actions!(
         PreviousPane,
         /// Moves keyboard focus to the filter input.
         FocusFilter,
+        /// Opens and focuses the full-width Stage Search view.
+        OpenSearch,
         /// Search the contents of an added folder.
         OpenContentSearch,
         /// Manage the optional content-search model.
@@ -290,6 +298,27 @@ fn gallery_bindings() -> [KeyBinding; 14] {
     ]
 }
 
+/// Keyboard navigation in Stage Search results.
+fn search_results_bindings() -> [KeyBinding; 14] {
+    let results = Some(SEARCH_RESULTS);
+    [
+        KeyBinding::new("left", FocusPreviousTile, results),
+        KeyBinding::new("right", FocusNextTile, results),
+        KeyBinding::new("up", FocusTileAbove, results),
+        KeyBinding::new("down", FocusTileBelow, results),
+        KeyBinding::new("home", FocusFirstTile, results),
+        KeyBinding::new("end", FocusLastTile, results),
+        KeyBinding::new("pageup", FocusTilePageUp, results),
+        KeyBinding::new("pagedown", FocusTilePageDown, results),
+        KeyBinding::new("enter", OpenTile, results),
+        KeyBinding::new("space", Present, results),
+        KeyBinding::new("escape", CancelFilter, results),
+        KeyBinding::new(secondary!("f"), FocusFilter, results),
+        KeyBinding::new("tab", NextPane, results),
+        KeyBinding::new("shift-tab", PreviousPane, results),
+    ]
+}
+
 /// Every key binding of the application.
 ///
 /// Learning exercise: Sean may rewrite this body; the tests below define it.
@@ -319,6 +348,11 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("f"), FocusFilter, body),
         KeyBinding::new("tab", NextPane, body),
         KeyBinding::new("shift-tab", PreviousPane, body),
+        KeyBinding::new("escape", CancelFilter, Some(SEARCH_INPUT)),
+        KeyBinding::new("tab", NextPane, Some(SEARCH_INPUT)),
+        KeyBinding::new("shift-tab", PreviousPane, Some(SEARCH_INPUT)),
+        KeyBinding::new(secondary!("k"), OpenSearch, None),
+        KeyBinding::new(secondary!("shift-f"), OpenSearch, None),
         KeyBinding::new(secondary!("o"), AddFolder, None),
         KeyBinding::new(secondary!("q"), Quit, None),
         KeyBinding::new(secondary!("w"), CloseWindow, None),
@@ -362,6 +396,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         ]);
     }
     bindings.extend(gallery_bindings());
+    bindings.extend(search_results_bindings());
     // The presentation's keys, likewise. Space moves on, as in a slideshow.
     for presentation in [Some(PRESENTATION), Some(PRESENTATION_EDITOR)] {
         bindings.extend([
@@ -377,6 +412,8 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
             KeyBinding::new("escape", LeavePresentation, presentation),
             KeyBinding::new("enter", NoAction, presentation),
             KeyBinding::new(secondary!("f"), NoAction, presentation),
+            KeyBinding::new(secondary!("k"), NoAction, presentation),
+            KeyBinding::new(secondary!("shift-f"), NoAction, presentation),
             KeyBinding::new(secondary!("o"), NoAction, presentation),
             KeyBinding::new("tab", NoAction, presentation),
             KeyBinding::new("shift-tab", NoAction, presentation),
@@ -540,6 +577,8 @@ mod tests {
 
     #[test]
     fn the_window_commands_work_everywhere() {
+        assert_bound(secondary!("k"), None, &OpenSearch);
+        assert_bound(secondary!("shift-f"), None, &OpenSearch);
         assert_bound(secondary!("o"), None, &AddFolder);
         assert_bound(secondary!("q"), None, &Quit);
         assert_bound(secondary!("w"), None, &CloseWindow);

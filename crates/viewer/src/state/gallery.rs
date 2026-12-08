@@ -32,6 +32,8 @@ pub enum StageView {
     Folder,
     /// A file opened from a folder, navigated among its visible siblings.
     FolderFile,
+    /// Full-width hybrid search on the stage.
+    Search,
 }
 
 /// How the immediate children of an opened folder are displayed.
@@ -123,10 +125,79 @@ impl AppState {
         self.view == StageView::Gallery && !self.presenting
     }
 
+    /// Whether the stage shows global hybrid search now.
+    #[must_use]
+    pub fn shows_search(&self) -> bool {
+        self.view == StageView::Search && !self.presenting
+    }
+
+    /// Opens the full-width Stage Search view and records it in navigation
+    /// history so Back returns directly to Search after opening a match.
+    pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        if self.presenting {
+            return;
+        }
+        self.view = StageView::Search;
+        self.record(Record::Add);
+        cx.emit(StateEvent::SearchOpened);
+        cx.notify();
+    }
+
+    /// Leaves Stage Search via history if possible, otherwise returns to the
+    /// file view.
+    pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        if self.view != StageView::Search {
+            return;
+        }
+        if self.can_go_back() {
+            self.go_back(cx);
+            if self.view != StageView::Search {
+                return;
+            }
+        }
+        self.view = StageView::File;
+        self.settle_view();
+        cx.notify();
+    }
+
+    /// Opens a hit chosen from Stage Search on the stage, pushing it onto
+    /// navigation history after `Step::Search`.
+    pub fn open_search_hit(
+        &mut self,
+        path: &std::path::Path,
+        present: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.explorer.as_ref().and_then(|e| e.tree().find_abs(path)) {
+            self.show(id, cx);
+            if present {
+                self.start_presenting(cx);
+            }
+        } else {
+            self.open_paths(vec![path.to_owned()], Vec::new(), cx);
+        }
+    }
+
+    /// Canonical paths of all open top-level root folders in the workspace.
+    #[must_use]
+    pub fn root_folders(&self) -> Vec<std::path::PathBuf> {
+        let Some(explorer) = self.explorer.as_ref() else {
+            return Vec::new();
+        };
+        let tree = explorer.tree();
+        tree.folders()
+            .filter(|&id| tree.kind(id).is_folder())
+            .map(|id| tree.abs_path(id))
+            .collect()
+    }
+
     /// What the bar names the stage by: the file in the file view, "Gallery"
-    /// while the gallery shows, nothing while the stage is blank.
+    /// while the gallery shows, "Search" while search shows, nothing while blank.
     #[must_use]
     pub fn stage_title(&self) -> Option<SharedString> {
+        if self.shows_search() {
+            return Some("Search".into());
+        }
         if self.shows_gallery() {
             return Some("Gallery".into());
         }
@@ -294,6 +365,9 @@ impl AppState {
     /// file on the stage when the gallery was not showing or the change
     /// moved that file; otherwise it stays where it was.
     pub(super) fn show_for_checks(&mut self, before: Option<NodeId>, cx: &mut Context<Self>) {
+        if self.view == StageView::Search {
+            return;
+        }
         match self.gallery_len() {
             0 => {
                 self.current = None;

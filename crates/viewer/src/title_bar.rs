@@ -37,7 +37,7 @@ use gpui_kit::{
 
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
-    DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, Refresh, SelectAllFiles,
+    DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, OpenSearch, Refresh, SelectAllFiles,
     StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
@@ -235,7 +235,7 @@ fn more(
         .tooltip("More")
         .accessibility_label("More")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-            menu.menu("Content Search…", Box::new(crate::keys::OpenContentSearch))
+            menu.menu("Search…", Box::new(OpenSearch))
                 .menu(
                     "Manage Indexes…",
                     Box::new(crate::keys::ManageContentSearch),
@@ -342,12 +342,80 @@ fn stage_part(
         .when_some(updater.and_then(Updater::offer), |part, offer| {
             part.child(update_button(offer))
         })
+        .when(!state.is_empty(), |part| {
+            part.child(search_pill(state.shows_search(), cx))
+        })
         .child(
             // Disabled while the stage is blank, which is when it has no
-            // title.
+            // title, or while showing a folder or search grid.
             command("present", Icons::Play, "Present", StartPresenting).disabled(
-                state.stage_title().is_none() || state.stage_view() == crate::StageView::Folder,
+                state.stage_title().is_none()
+                    || matches!(
+                        state.stage_view(),
+                        crate::StageView::Folder | crate::StageView::Search
+                    ),
             ),
+        )
+}
+
+/// Crisp Title Bar search entry pill showing the platform shortcut (`⌘K` / `Ctrl+K`).
+fn search_pill(active: bool, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘K"
+    } else {
+        "Ctrl+K"
+    };
+    let bg = if active {
+        theme.accent
+    } else {
+        theme
+            .muted
+            .opacity(if theme.is_dark() { 0.55 } else { 0.65 })
+    };
+    let hover = theme
+        .accent
+        .opacity(if theme.is_dark() { 0.8 } else { 0.9 });
+    h_flex()
+        .id("title-search")
+        .test_support()
+        .role(Role::Button)
+        .aria_label("Search")
+        .h_6()
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(if active {
+            theme.ring.opacity(0.55)
+        } else {
+            theme.border
+        })
+        .bg(bg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSearch), cx))
+        .child(
+            Icon::new(IconName::Search)
+                .size_3p5()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child("Search"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground.opacity(0.8))
+                .child(shortcut),
         )
 }
 
@@ -400,7 +468,7 @@ fn breadcrumbs(
     let Some((tree, id)) = model
         .explorer()
         .zip(model.current())
-        .filter(|_| !model.shows_gallery())
+        .filter(|_| !model.shows_gallery() && !model.shows_search())
     else {
         return title.into_any_element();
     };

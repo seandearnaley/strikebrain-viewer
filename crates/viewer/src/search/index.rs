@@ -123,19 +123,6 @@ impl Index {
         read_entries(&self.db, &self.root, &self.root)
     }
 
-    pub(super) fn finish_scope(
-        &mut self,
-        scope: &Path,
-        kind: KindFilter,
-        inventory: &super::Inventory,
-    ) -> Result<bool> {
-        let finished = inventory.finished();
-        if !inventory.unreadable {
-            self.reconcile_scope(scope, if finished { KindFilter::All } else { kind })?;
-        }
-        Ok(finished)
-    }
-
     /// Only evict unseen rows for media whose inventory finished in this session.
     pub(super) fn reconcile(&mut self, kind: KindFilter) -> Result<()> {
         self.reconcile_scope(&self.root.clone(), kind)

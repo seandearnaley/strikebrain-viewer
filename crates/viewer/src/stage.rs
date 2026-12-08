@@ -48,6 +48,7 @@ mod links;
 pub(crate) mod load;
 mod loading;
 mod render;
+pub(crate) mod search;
 mod text;
 mod zoom;
 
@@ -61,13 +62,14 @@ use gpui_kit::{
 };
 
 use crate::keys::{LeavePresentation, NextFile, Present, PreviousFile};
-use crate::state::AppState;
+use crate::state::{AppState, StateEvent};
 
 use cache::Lru;
 use gallery::Gallery;
 pub use gallery::GalleryProbe;
 use images::StageImages;
 use load::Stamp;
+use search::StageSearch;
 use text::{Scroll, TextViews};
 
 /// How much loaded text the stage keeps: 32 MB.
@@ -85,6 +87,8 @@ struct Asked {
     presenting: bool,
     /// The gallery shows, not the file view.
     gallery: bool,
+    /// Full-width hybrid search shows on the stage.
+    search: bool,
     folder: Option<folder::Options>,
     /// The file view offers the way back to the gallery: two or more
     /// files are checked.
@@ -95,17 +99,19 @@ impl Asked {
     fn of(state: &AppState) -> Self {
         let presenting = state.is_presenting();
         let gallery = state.shows_gallery();
+        let search = state.shows_search();
         let folder = state
             .explorer()
             .zip(state.current())
             .filter(|_| state.stage_view() == crate::StageView::Folder)
             .map(|(e, id)| folder::Options::new(e, id));
-        let file_view = !presenting && !gallery && folder.is_none();
+        let file_view = !presenting && !gallery && !search && folder.is_none();
         Self {
             staged: state.staged(),
             position: state.position().filter(|_| file_view),
             presenting,
             gallery,
+            search,
             folder,
             back: match state.stage_view() {
                 crate::StageView::FolderFile if file_view => Some(crate::StageView::Folder),
@@ -266,12 +272,14 @@ pub(crate) struct Stage {
     texts: Lru<Arc<Path>, CachedText>,
     text_views: TextViews,
     gallery: Entity<Gallery>,
+    search: Entity<StageSearch>,
     renders: usize,
     loads: usize,
     link_task: Option<Task<Result<()>>>,
     heading_task: Option<Task<Result<()>>>,
     section: Option<(Arc<Path>, String)>,
     _markdown_observer: Subscription,
+    _state_events: Subscription,
     _observe: Subscription,
 }
 
@@ -293,16 +301,28 @@ impl Focusable for Stage {
 impl Stage {
     pub(crate) fn new(
         state: Entity<AppState>,
+        session: &crate::Session,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         // The state changes on every key in the tree; the stage acts only
         // when what it is asked to show does.
         let observe = cx.observe_in(&state, window, |this, _, window, cx| this.sync(window, cx));
+        let state_events =
+            cx.subscribe_in(&state, window, |this, _, event: &StateEvent, window, cx| {
+                if *event == StateEvent::SearchOpened {
+                    this.search
+                        .update(cx, |search, cx| search.focus_input(window, cx));
+                }
+            });
         let focus_handle = cx.focus_handle();
         let gallery = {
             let (state, focus) = (state.clone(), focus_handle.clone());
             cx.new(|cx| Gallery::new(state, focus, cx))
+        };
+        let search = {
+            let state = state.clone();
+            cx.new(|cx| StageSearch::new(state, session, window, cx))
         };
         let text_views = TextViews::new(window, cx);
         let markdown_observer =
@@ -325,13 +345,33 @@ impl Stage {
             heading_task: None,
             section: None,
             _markdown_observer: markdown_observer,
+            _state_events: state_events,
             gallery,
+            search,
             renders: 0,
             loads: 0,
             _observe: observe,
         };
         this.sync(window, cx);
         this
+    }
+
+    pub(crate) fn search(&self) -> &Entity<StageSearch> {
+        &self.search
+    }
+
+    pub(crate) fn forward_index_event(
+        &mut self,
+        event: &crate::explorer_panel::IndexEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.search
+            .update(cx, |search, cx| search.handle_index_event(event, cx));
+    }
+
+    pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+            || self.search.read(cx).contains_focused(window, cx)
     }
 
     /// What the gallery holds, for tests and probes.
@@ -400,9 +440,12 @@ impl Stage {
     }
 
     /// Tab or shift-Tab brought keyboard focus to the stage: the gallery's
-    /// focus ring shows, as the tree's does.
-    pub(crate) fn focused_by_key(&mut self, cx: &mut Context<Self>) {
-        if self.asked.gallery || self.asked.folder.is_some() {
+    /// focus ring shows, or Stage Search focuses its query input.
+    pub(crate) fn focused_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asked.search {
+            self.search
+                .update(cx, |search, cx| search.focus_input(window, cx));
+        } else if self.asked.gallery || self.asked.folder.is_some() {
             self.gallery.update(cx, Gallery::key_pressed);
         }
     }

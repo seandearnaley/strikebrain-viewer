@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io::Read as _;
 use std::path::Path;
 
-use super::{Entry, Results, results::Query};
+use super::{Results, results::Query};
 
 const ISSUE_LIMIT: usize = 8;
 
@@ -91,14 +91,6 @@ impl Inventory {
         Ok(inventory)
     }
 
-    pub(super) fn from_cached(entries: &[Entry]) -> Self {
-        let mut inventory = Self::default();
-        for entry in entries {
-            inventory.group(entry.hit.image).indexed += 1;
-        }
-        inventory
-    }
-
     fn group(&mut self, image: bool) -> &mut Group {
         if image {
             &mut self.images
@@ -161,6 +153,7 @@ impl Inventory {
         counts
     }
 
+    #[cfg(test)]
     pub(super) fn finished(&self) -> bool {
         self.images.pending.is_empty() && self.text.pending.is_empty()
     }

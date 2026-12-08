@@ -97,7 +97,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
                 ToggleSidebar,
             ),
             MenuItem::separator(),
-            MenuItem::action("Content Search…", crate::keys::OpenContentSearch),
+            MenuItem::action("Search…", crate::keys::OpenSearch),
             MenuItem::action("Manage Indexes…", crate::keys::ManageContentSearch),
             MenuItem::separator(),
             MenuItem::action("Present", StartPresenting),
@@ -252,7 +252,7 @@ mod tests {
             [
                 "Hide Sidebar",
                 "-",
-                "Content Search…",
+                "Search…",
                 "Manage Indexes…",
                 "-",
                 "Present",

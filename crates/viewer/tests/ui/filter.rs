@@ -339,9 +339,12 @@ fn no_rows_after_filtering_leaves_the_tree_blank(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn content_scope_keeps_filename_search_independent(cx: &mut TestAppContext) {
+fn stage_search_keeps_sidebar_filter_independent_and_never_touches_storage_until_download(
+    cx: &mut TestAppContext,
+) {
     let folder = tempfile::tempdir().unwrap();
     crate::write(folder.path(), "readme.md", "sea cliffs");
+    crate::write(folder.path(), "ocean-notes.txt", "waves");
     let store = tempfile::tempdir().unwrap();
     let (window, _) = crate::open_app_with_session(
         cx,
@@ -351,39 +354,54 @@ fn content_scope_keeps_filename_search_independent(cx: &mut TestAppContext) {
             ..Default::default()
         },
     );
-    crate::search_scope(cx, window, "Contents");
+    // Sidebar filter narrows only the tree.
+    type_query(cx, window, "readme");
+    assert_eq!(
+        rows_now(cx, window),
+        [
+            folder.path().file_name().unwrap().to_str().unwrap(),
+            "readme.md"
+        ]
+    );
+
+    // Opening Stage Search (`⌘K` / Title Bar) leaves sidebar tree and filter intact.
+    crate::click(cx, window, "title-search");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
+        assert!(w.find("tree").visible());
+        assert!(w.find("stage-search").visible());
+        assert!(w.find("search-scope").visible());
+        assert!(w.find("search-kind").visible());
+        assert!(w.find("search-model-banner").visible());
+    })
+    .unwrap();
+
+    // Instant Phase 1 lexical search works without downloading the model and writes zero files to storage.
+    crate::type_stage_search(cx, window, "ocean");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find(("search-hit", 0usize)).visible());
         assert_eq!(
-            w.find("content-folder").label(),
-            explorer::canonical(folder.path()).unwrap().to_str()
+            w.find(("search-hit", 0usize)).label(),
+            Some("ocean-notes.txt")
         );
-        assert!(w.find("content-kind").visible());
     })
     .unwrap();
-    type_query(cx, window, "ocean waves");
+    crate::click(cx, window, "search-dismiss-banner");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
-        assert!(
-            w.try_find("tree").is_none(),
-            "filename rows appeared in Contents"
-        );
+        assert!(w.try_find("search-model-banner").is_none());
     })
     .unwrap();
-    press(cx, window, "enter");
-    cx.update_window(window, |_, window, _| {
-        assert!(window.find("search-consent").visible());
-    })
-    .unwrap();
-    crate::click(cx, window, "search-dismiss");
     assert!(store.path().read_dir().unwrap().next().is_none());
-    assert_eq!(filter_value(cx, window), "ocean waves");
-    crate::search_scope(cx, window, "File Names");
-    assert!(rows_now(cx, window).iter().any(|row| row == "readme.md"));
+    // Sidebar filter query was never overwritten by Stage Search.
+    assert_eq!(filter_value(cx, window), "readme");
 }
 
 #[gpui_kit::test]
-fn content_search_menu_in_a_subfolder_opens_the_root_with_media_filters(cx: &mut TestAppContext) {
+fn more_menu_search_opens_stage_search_and_keeps_scope_and_modality_controls(
+    cx: &mut TestAppContext,
+) {
     let root = crate::folder(&[("album/photo.txt", "waves")]);
     let store = tempfile::tempdir().unwrap();
     let (window, view) = crate::open_app_with_session(
@@ -399,22 +417,21 @@ fn content_search_menu_in_a_subfolder_opens_the_root_with_media_filters(cx: &mut
     assert_eq!(crate::current(cx, &view), Some(child));
     cx.run_until_parked();
     crate::click(cx, window, "more");
-    crate::choose_popup_item(cx, window, "Content Search…");
+    crate::choose_popup_item(cx, window, "Search…");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
-        assert_eq!(
-            w.find("content-folder").label(),
-            explorer::canonical(root.path()).unwrap().to_str()
-        );
-        assert!(w.find("content-kind").visible());
-        w.within("content-kind").click(ElementId::from(1usize), cx);
+        assert!(w.find("stage-search").visible());
+        assert_eq!(w.find("search-scope").label(), Some("All Folders"));
+        assert!(w.find("search-kind").visible());
+        w.within("search-kind").click(ElementId::from(1usize), cx);
     })
     .unwrap();
     crate::click(cx, window, "index-settings");
     crate::click(cx, window, "search-done");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
-        assert!(w.find("content-kind").visible());
+        assert!(w.find("stage-search").visible());
+        assert!(w.find("search-kind").visible());
     })
     .unwrap();
 }
@@ -445,7 +462,7 @@ fn indexes_can_be_managed_directly_while_browsing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_standalone_file_does_not_offer_an_empty_content_search_scope(cx: &mut TestAppContext) {
+fn a_standalone_file_searches_by_name_without_touching_storage(cx: &mut TestAppContext) {
     let dir = crate::folder(&[("single.md", "just this file")]);
     let store = tempfile::tempdir().unwrap();
     let (window, _) = crate::open_app_with_session(
@@ -457,14 +474,14 @@ fn a_standalone_file_does_not_offer_an_empty_content_search_scope(cx: &mut TestA
         },
     );
     crate::search_scope(cx, window, "Contents");
-    type_query(cx, window, "ocean");
-    press(cx, window, "enter");
+    crate::type_stage_search(cx, window, "single");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
-        assert!(w.try_find("content-folder").is_none());
-        assert!(w.try_find("search-consent").is_none());
+        assert!(w.find(("search-hit", 0usize)).visible());
+        assert_eq!(w.find(("search-hit", 0usize)).label(), Some("single.md"));
     })
     .unwrap();
+    assert!(store.path().read_dir().unwrap().next().is_none());
 }
 
 #[gpui_kit::test]

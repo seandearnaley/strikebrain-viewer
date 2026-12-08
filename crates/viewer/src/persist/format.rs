@@ -200,7 +200,9 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         },
         folder_layout: view.folder_layout,
         view: match view.view {
-            StageView::File | StageView::Folder | StageView::FolderFile => ViewFile::File,
+            StageView::File | StageView::Folder | StageView::FolderFile | StageView::Search => {
+                ViewFile::File
+            }
             StageView::Gallery => ViewFile::Gallery,
         },
         query: view.query.clone(),

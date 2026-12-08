@@ -22,6 +22,8 @@ pub(crate) enum Step {
     Entry(PathBuf, Option<String>, StageView),
     /// The gallery.
     Gallery,
+    /// Full-width hybrid search on the stage.
+    Search,
 }
 
 /// How a change to what the stage shows enters the history.
@@ -36,6 +38,9 @@ pub(super) enum Record {
 impl AppState {
     /// What the stage shows as a step; `None` while it is blank.
     fn step_now(&self) -> Option<Step> {
+        if self.view == StageView::Search {
+            return Some(Step::Search);
+        }
         if self.view == StageView::Gallery && self.gallery_len() >= 2 {
             return Some(Step::Gallery);
         }
@@ -65,6 +70,7 @@ impl AppState {
     /// Whether `step` can be shown now.
     fn can_show(&self, step: &Step) -> bool {
         match step {
+            Step::Search => !self.is_empty(),
             Step::Gallery => self.gallery_len() >= 2,
             Step::Entry(path, _, _) => self.explorer.as_ref().is_some_and(|explorer| {
                 let tree = explorer.tree();
@@ -160,6 +166,9 @@ impl AppState {
                 self.view = StageView::Gallery;
                 self.set_tile(self.nearest_tile(self.current));
                 cx.emit(StateEvent::RevealTile);
+            }
+            Step::Search => {
+                self.view = StageView::Search;
             }
         }
         cx.notify();

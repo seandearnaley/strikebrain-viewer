@@ -160,6 +160,8 @@ pub(crate) enum StateEvent {
     /// folder it is inside. The window shows the explorer. A launch's
     /// folders emit it before the window listens.
     FolderAdded,
+    /// Global Stage Search was opened or re-invoked (`⌘K`): focus the search input.
+    SearchOpened,
 }
 
 /// What the tree showed before a change of folders: see
