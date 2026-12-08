@@ -189,6 +189,14 @@ pub(crate) struct PendingMatch {
     pub(crate) snippet: crate::search::Snippet,
 }
 
+/// Matched millisecond timestamp carried from Stage Search to seek directly
+/// into an audio or video file when it opens on the Stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingSeek {
+    pub(crate) path: PathBuf,
+    pub(crate) timestamp_ms: u64,
+}
+
 /// The application state. See the module docs.
 pub struct AppState {
     /// Every folder asked for, in the order added: being scanned, on
@@ -212,6 +220,7 @@ pub struct AppState {
     fragment: Option<String>,
     pending_link: Option<folders::PendingLink>,
     pending_match: Option<PendingMatch>,
+    pending_seek: Option<PendingSeek>,
     /// The tile with keyboard focus in the gallery, by node.
     tile: Option<NodeId>,
     /// Where `tile` was last seen in the gallery: where its focus goes if
@@ -327,6 +336,7 @@ impl AppState {
             fragment: None,
             pending_link: None,
             pending_match: None,
+            pending_seek: None,
             tile: None,
             tile_at: 0,
             gallery_changes: 0,

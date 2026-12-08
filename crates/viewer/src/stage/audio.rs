@@ -161,6 +161,24 @@ impl AudioView {
             .is_some_and(|p| self.engine.is_playing_path(p))
     }
 
+    /// Seeks the currently displayed track directly to `ms` (e.g., when opening
+    /// a timestamped audio search hit while the file is already on the Stage).
+    pub(crate) fn seek_ms(&mut self, ms: u64, cx: &mut Context<Self>) {
+        if let Some(path) = self.path.as_ref()
+            && self.engine.snapshot().path.as_deref() != Some(path.as_ref())
+            && let Some(decoded) = &self.decoded
+        {
+            let should_play = self.engine.auto_audition();
+            self.engine.load(Arc::clone(path), decoded, ms, should_play);
+            if should_play {
+                self.start_playhead_ticker(cx);
+            }
+        } else {
+            self.engine.seek_ms(ms);
+        }
+        cx.notify();
+    }
+
     fn start_playhead_ticker(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         self.playhead_task = Some(cx.spawn(async move |this, cx| {

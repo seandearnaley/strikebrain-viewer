@@ -24,6 +24,7 @@ use gpui_kit::{
     Result, ScrollStrategy, Subscription, SvgRenderer, Task, UniformListScrollHandle, Window,
 };
 
+use crate::audio::AudioEngine;
 use crate::explorer_panel::{IndexEvent, ModelDownloadState, WorkerDone};
 use crate::keys::{
     CancelFilter, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
@@ -50,6 +51,7 @@ pub(crate) enum SearchLayout {
 /// Actions emitted by [`StageSearch`] up to [`crate::AppView`].
 pub(crate) enum StageSearchEvent {
     DownloadModel,
+    DownloadAudio,
     CancelDownload,
 }
 
@@ -89,10 +91,23 @@ impl Drop for DoneGuard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BannerState {
+    Installed,
+    Missing,
+    Dismissed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveDownload {
+    for_audio: bool,
+    state: ModelDownloadState,
+}
+
 struct ModelBanner {
-    installed: bool,
-    download: Option<ModelDownloadState>,
-    dismissed: bool,
+    core: BannerState,
+    audio: BannerState,
+    download: Option<ActiveDownload>,
 }
 
 /// Full-width Stage Search entity owned by [`crate::stage::Stage`].
@@ -100,6 +115,8 @@ pub(crate) struct StageSearch {
     state: Entity<AppState>,
     store: Option<PathBuf>,
     profile: ModelProfile,
+    audio_engine: AudioEngine,
+    audition_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     input: Entity<InputState>,
     scope: SearchScope,
@@ -160,6 +177,7 @@ impl StageSearch {
         state: Entity<AppState>,
         session: &crate::Session,
         disk_cache: Option<Arc<DiskCache>>,
+        audio_engine: AudioEngine,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -168,6 +186,7 @@ impl StageSearch {
         let model_installed = store
             .as_deref()
             .is_some_and(|dir| search::installed(dir, profile));
+        let audio_installed = store.as_deref().is_some_and(search::audio_installed);
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files and contents"));
         let subscriptions =
@@ -197,6 +216,8 @@ impl StageSearch {
             state,
             store,
             profile,
+            audio_engine,
+            audition_task: None,
             focus_handle: cx.focus_handle(),
             input,
             scope: SearchScope::AllFolders,
@@ -213,9 +234,17 @@ impl StageSearch {
             pump_queued: false,
             svg: cx.svg_renderer(),
             banner: ModelBanner {
-                installed: model_installed,
+                core: if model_installed {
+                    BannerState::Installed
+                } else {
+                    BannerState::Missing
+                },
+                audio: if audio_installed {
+                    BannerState::Installed
+                } else {
+                    BannerState::Missing
+                },
                 download: None,
-                dismissed: false,
             },
             results: Results::default(),
             visible: Vec::new(),
@@ -258,10 +287,37 @@ impl StageSearch {
         cx.notify();
     }
 
-    /// Stops background thumbnail reads when leaving Stage Search while keeping
-    /// the query, results, and scroll state warm for Back navigation.
+    /// Stops background thumbnail reads and any inline hover audition when
+    /// leaving Stage Search while keeping the query, results, and scroll warm.
     pub(crate) fn on_hidden(&mut self) {
         self.stop_thumbs();
+        self.audition_task = None;
+    }
+
+    pub(super) fn toggle_audition(
+        &mut self,
+        path: Arc<Path>,
+        start_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.audio_engine.is_playing_path(&path) {
+            self.audio_engine.stop();
+            self.audition_task = None;
+            cx.notify();
+            return;
+        }
+        let engine = self.audio_engine.clone();
+        let decode_path = Arc::clone(&path);
+        self.audition_task = Some(cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_spawn(async move { crate::audio::decode_audio(&decode_path, 48).ok() })
+                .await;
+            if let Some(decoded) = decoded {
+                engine.load(path, &decoded, start_ms, true);
+                let _alive = this.update(cx, |_, cx| cx.notify());
+            }
+        }));
+        cx.notify();
     }
 
     /// Handles indexing and model lifecycle events forwarded from [`crate::explorer_panel::ExplorerPanel`].
@@ -303,19 +359,39 @@ impl StageSearch {
             IndexEvent::ModelState {
                 profile,
                 installed,
+                audio_installed,
+                downloading_audio,
                 downloading,
             } => {
                 let profile_changed = self.profile != *profile;
-                let became_installed = !self.banner.installed && *installed;
-                let removed = self.banner.installed && !*installed;
+                let was_installed = self.banner.core == BannerState::Installed;
+                let was_audio = self.banner.audio == BannerState::Installed;
+                let became_installed = !was_installed && *installed;
+                let removed = was_installed && !*installed;
+                let audio_changed = was_audio != *audio_installed;
                 self.profile = *profile;
-                self.banner.installed = *installed;
-                self.banner.download.clone_from(downloading);
+                self.banner.core = if *installed {
+                    BannerState::Installed
+                } else if profile_changed || was_installed {
+                    BannerState::Missing
+                } else {
+                    self.banner.core
+                };
+                self.banner.audio = if *audio_installed {
+                    BannerState::Installed
+                } else if profile_changed || was_audio {
+                    BannerState::Missing
+                } else {
+                    self.banner.audio
+                };
+                self.banner.download = downloading.as_ref().map(|state| ActiveDownload {
+                    for_audio: *downloading_audio,
+                    state: state.clone(),
+                });
                 if profile_changed {
-                    self.banner.dismissed = false;
                     self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 }
-                if profile_changed || became_installed || removed {
+                if profile_changed || became_installed || removed || audio_changed {
                     self.stop_job();
                     if self.state.read(cx).shows_search() && !self.query_text(cx).is_empty() {
                         self.run_search(cx);
@@ -451,7 +527,7 @@ impl StageSearch {
             kind: self.kind,
         };
 
-        if !self.banner.installed {
+        if self.banner.core != BannerState::Installed {
             self.run_phase1_only(roots, tree, query, cx);
             return;
         }
@@ -688,9 +764,10 @@ impl StageSearch {
         };
         let path = hit.path.clone();
         let snippet = hit.snippet.clone();
+        let timestamp_ms = hit.span.map(|s| s.start_ms);
         self.selected = Some(index);
         self.state.update(cx, |state, cx| {
-            state.open_search_hit(&path, snippet, present, cx);
+            state.open_search_hit(&path, snippet, timestamp_ms, present, cx);
         });
     }
 
@@ -897,7 +974,7 @@ impl StageSearch {
             let start = rows.start * grid.columns;
             let end = (rows.end * grid.columns).min(self.visible.len());
             for hit in self.visible.get(start..end).into_iter().flatten() {
-                if self.layout == SearchLayout::List && !hit.image {
+                if self.layout == SearchLayout::List && !hit.is_image() && !hit.is_audio() {
                     continue;
                 }
                 if !hit.path.is_absolute() {

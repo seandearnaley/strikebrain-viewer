@@ -24,6 +24,7 @@ impl Stage {
         if asked == self.asked {
             self.reveal_fragment(window, cx);
             self.reveal_match(window, cx);
+            self.reveal_seek(cx);
             return;
         }
         if self.asked.staged.1 != asked.staged.1 {
@@ -180,6 +181,7 @@ impl Stage {
                 }
                 self.reveal_fragment(window, cx);
                 self.reveal_match(window, cx);
+                self.reveal_seek(cx);
                 return self.preload_neighbours(window, cx);
             }
             Loaded::Image(stamp) => {
@@ -191,13 +193,14 @@ impl Stage {
                 (Content::Image(file, stamp.len()), showing)
             }
             Loaded::Audio { stamp, decoded } => {
+                let start_ms = self.take_seek_for(&file.path, cx).unwrap_or(0);
                 self.audio.update(cx, |audio, cx| {
                     audio.show(
                         Arc::clone(&file.path),
                         file.name.clone(),
                         stamp.len(),
                         *decoded,
-                        0,
+                        start_ms,
                         cx,
                     );
                 });
@@ -258,7 +261,30 @@ impl Stage {
         self.show(content, Some(showing), window, cx);
         self.reveal_fragment(window, cx);
         self.reveal_match(window, cx);
+        self.reveal_seek(cx);
         self.preload_neighbours(window, cx);
+    }
+
+    fn take_seek_for(&self, path: &Path, cx: &mut Context<Self>) -> Option<u64> {
+        let matches = self
+            .state
+            .read(cx)
+            .pending_seek()
+            .is_some_and(|pending| pending.path.as_path() == path);
+        if matches {
+            self.state
+                .update(cx, |s, _| s.take_pending_seek().map(|p| p.timestamp_ms))
+        } else {
+            None
+        }
+    }
+
+    fn reveal_seek(&mut self, cx: &mut Context<Self>) {
+        if let Content::Audio(file) = &self.content
+            && let Some(ms) = self.take_seek_for(&file.path, cx)
+        {
+            self.audio.update(cx, |audio, cx| audio.seek_ms(ms, cx));
+        }
     }
 
     /// Puts `content`, which shows `showing`, on the stage. Keyboard focus

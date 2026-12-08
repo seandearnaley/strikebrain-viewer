@@ -1,14 +1,16 @@
 //! Each file is visited at most once per session. A narrow search leaves the
-//! other queue untouched until the user asks for that kind.
+//! other queues untouched until the user asks for that kind.
 use anyhow::Context as _;
 use explorer::{
-    Kind, KindFilter, NodeId, Tree, is_audio_extension, is_binary_extension, is_image_extension,
+    Kind, KindFilter, NodeId, Tree, Viewer, is_audio_extension, is_binary_extension,
+    is_image_extension,
 };
 use std::collections::VecDeque;
 use std::io::Read as _;
 use std::path::Path;
 
-use super::{Results, results::Query};
+use super::Results;
+use super::results::{MediaKind, Query};
 
 const ISSUE_LIMIT: usize = 8;
 
@@ -29,6 +31,7 @@ impl Group {
 #[derive(Default)]
 pub(super) struct Inventory {
     images: Group,
+    audio: Group,
     text: Group,
     pub(super) unreadable: bool,
 }
@@ -51,7 +54,7 @@ impl Inventory {
         tree: &Tree,
         top: NodeId,
         excluded: &Path,
-        mut inspect: impl FnMut(&Path) -> anyhow::Result<anyhow::Result<bool>>,
+        mut inspect: impl FnMut(&Path) -> anyhow::Result<anyhow::Result<MediaKind>>,
     ) -> anyhow::Result<Self> {
         if tree.abs_path(top).starts_with(excluded) {
             return Ok(Self::default());
@@ -73,43 +76,46 @@ impl Inventory {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or_default();
-            if !is_binary_extension(ext)
-                && !is_audio_extension(ext)
-                && !ext.eq_ignore_ascii_case("svg")
-            {
-                let picture = if ext.is_empty() {
+            if is_audio_extension(ext) {
+                inventory.audio.pending.push_back(id);
+            } else if !is_binary_extension(ext) && !ext.eq_ignore_ascii_case("svg") {
+                let media = if ext.is_empty() {
                     let path = tree.abs_path(id);
                     match inspect(&path)? {
-                        Ok(picture) => picture,
+                        Ok(media) => media,
                         Err(error) => {
-                            inventory
-                                .record_file::<()>(false, Err(error), || tree.path_from(top, id))?;
+                            inventory.record_file::<()>(MediaKind::Text, Err(error), || {
+                                tree.path_from(top, id)
+                            })?;
                             continue;
                         }
                     }
+                } else if is_image_extension(ext) {
+                    MediaKind::Image
                 } else {
-                    is_image_extension(ext)
+                    MediaKind::Text
                 };
-                inventory.group(picture).pending.push_back(id);
+                inventory.group(media).pending.push_back(id);
             }
         }
         Ok(inventory)
     }
 
-    fn group(&mut self, image: bool) -> &mut Group {
-        if image {
-            &mut self.images
-        } else {
-            &mut self.text
+    fn group(&mut self, media: MediaKind) -> &mut Group {
+        match media {
+            MediaKind::Image => &mut self.images,
+            MediaKind::Audio => &mut self.audio,
+            MediaKind::Text | MediaKind::Video => &mut self.text,
         }
     }
+
     pub(super) fn record_file<T>(
         &mut self,
-        image: bool,
+        media: MediaKind,
         outcome: anyhow::Result<T>,
         path: impl FnOnce() -> String,
     ) -> anyhow::Result<Option<T>> {
-        let group = self.group(image);
+        let group = self.group(media);
         match outcome {
             Ok(entry) => {
                 group.indexed += 1;
@@ -131,15 +137,24 @@ impl Inventory {
         }
     }
 
-    pub(super) fn next(&mut self, kind: KindFilter) -> Option<(NodeId, bool)> {
-        let image = match kind {
-            KindFilter::Audio => return None,
-            KindFilter::Text => false,
-            KindFilter::Images => true,
-            KindFilter::All => !self.images.pending.is_empty(),
+    pub(super) fn next(&mut self, kind: KindFilter) -> Option<(NodeId, MediaKind)> {
+        let media = match kind {
+            KindFilter::Text => MediaKind::Text,
+            KindFilter::Images => MediaKind::Image,
+            KindFilter::Audio => MediaKind::Audio,
+            KindFilter::All => {
+                if !self.images.pending.is_empty() {
+                    MediaKind::Image
+                } else if !self.audio.pending.is_empty() {
+                    MediaKind::Audio
+                } else {
+                    MediaKind::Text
+                }
+            }
         };
-        self.group(image).pending.pop_front().map(|id| (id, image))
+        self.group(media).pending.pop_front().map(|id| (id, media))
     }
+
     pub(super) fn processing(
         &self,
         query: &Query,
@@ -161,8 +176,11 @@ impl Inventory {
 
     #[cfg(test)]
     pub(super) fn finished(&self) -> bool {
-        self.images.pending.is_empty() && self.text.pending.is_empty()
+        self.images.pending.is_empty()
+            && self.audio.pending.is_empty()
+            && self.text.pending.is_empty()
     }
+
     pub(super) fn results(&self, query: &Query) -> Results {
         let mut r = Results {
             query: query.clone(),
@@ -170,6 +188,7 @@ impl Inventory {
         };
         for (kind, group) in [
             (KindFilter::Images, &self.images),
+            (KindFilter::Audio, &self.audio),
             (KindFilter::Text, &self.text),
         ] {
             if query.kind == kind || query.kind == KindFilter::All {
@@ -190,12 +209,16 @@ impl Inventory {
     }
 }
 
-fn sniff(path: &Path) -> anyhow::Result<bool> {
+fn sniff(path: &Path) -> anyhow::Result<MediaKind> {
     let (file, _) =
         crate::stage::load::open_regular(path)?.context("File is no longer readable")?;
     let mut head = Vec::with_capacity(12);
     file.take(12).read_to_end(&mut head)?;
-    Ok(explorer::viewer_for("", &head) == explorer::Viewer::Image)
+    Ok(match explorer::viewer_for("", &head) {
+        Viewer::Image => MediaKind::Image,
+        Viewer::Audio => MediaKind::Audio,
+        Viewer::Markdown | Viewer::Code | Viewer::Unsupported => MediaKind::Text,
+    })
 }
 
 #[cfg(test)]
@@ -203,25 +226,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_search_includes_extensionless_photos_and_excludes_extensionless_text() {
+    fn inventory_sniffs_extensionless_images_and_audio_and_tracks_audio_files() {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("store");
         std::fs::create_dir(&store).unwrap();
         std::fs::write(tmp.path().join("untitled"), b"\xff\xd8\xff\xe0").unwrap();
+        std::fs::write(tmp.path().join("clip"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
+        std::fs::write(tmp.path().join("kick.wav"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
         std::fs::write(tmp.path().join("README"), b"words").unwrap();
         let tree =
             explorer::scan(tmp.path(), explorer::ScanOptions::default(), &false.into()).unwrap();
         let mut inventory =
             Inventory::within(&tree, NodeId::ROOT, &store, |p| Ok(sniff(p))).unwrap();
-        let (id, _) = inventory
+        let (id, kind) = inventory
             .next(KindFilter::Images)
             .expect("image by signature");
         assert_eq!(tree.name(id), "untitled");
+        assert_eq!(kind, MediaKind::Image);
         assert!(inventory.next(KindFilter::Images).is_none());
-        assert_eq!(
-            tree.name(inventory.next(KindFilter::Text).unwrap().0),
-            "README"
-        );
+
+        let mut audio_names = Vec::new();
+        while let Some((aid, akind)) = inventory.next(KindFilter::Audio) {
+            assert_eq!(akind, MediaKind::Audio);
+            audio_names.push(tree.name(aid).to_owned());
+        }
+        audio_names.sort();
+        assert_eq!(audio_names, ["clip", "kick.wav"]);
+
+        let (tid, tkind) = inventory.next(KindFilter::Text).unwrap();
+        assert_eq!(tree.name(tid), "README");
+        assert_eq!(tkind, MediaKind::Text);
     }
 
     #[test]
@@ -231,7 +265,8 @@ mod tests {
             .unwrap()
             .execute("DELETE FROM missing", [])
             .unwrap_err();
-        let result = inventory.record_file::<()>(false, Err(error.into()), || "valid.md".into());
+        let result =
+            inventory.record_file::<()>(MediaKind::Text, Err(error.into()), || "valid.md".into());
         assert!(result.unwrap_err().is::<rusqlite::Error>());
         assert_eq!(inventory.results(&Query::default()).failed, 0);
     }
@@ -240,27 +275,27 @@ mod tests {
     fn changing_kind_keeps_the_remaining_work_and_bounds_skip_details() {
         let images: Vec<_> = (0..12).map(|i| format!("image{i}.png")).collect();
         let mut paths: Vec<&str> = images.iter().map(String::as_str).collect();
-        paths.extend(["notes.md", "outline.svg"]);
+        paths.extend(["notes.md", "outline.svg", "kick.wav"]);
         let tree = Tree::from_paths(&paths).unwrap();
         let mut inventory =
             Inventory::within(&tree, NodeId::ROOT, Path::new("search-store"), |p| {
                 Ok(sniff(p))
             })
             .unwrap();
-        let (id, image) = inventory.next(KindFilter::Text).unwrap();
+        let (id, media) = inventory.next(KindFilter::Text).unwrap();
         assert_eq!(tree.name(id), "notes.md");
-        assert!(!image);
+        assert_eq!(media, MediaKind::Text);
         inventory
-            .record_file::<()>(image, Err(anyhow::anyhow!("unreadable text")), || {
+            .record_file::<()>(media, Err(anyhow::anyhow!("unreadable text")), || {
                 tree.path(id)
             })
             .unwrap();
         assert!(inventory.next(KindFilter::Text).is_none());
         assert!(!inventory.finished());
-        while let Some((id, image)) = inventory.next(KindFilter::All) {
-            assert!(image);
+        while let Some((id, media)) = inventory.next(KindFilter::All) {
+            assert!(matches!(media, MediaKind::Image | MediaKind::Audio));
             inventory
-                .record_file::<()>(image, Err(anyhow::anyhow!("unreadable image")), || {
+                .record_file::<()>(media, Err(anyhow::anyhow!("unreadable media")), || {
                     tree.path(id)
                 })
                 .unwrap();
@@ -269,7 +304,7 @@ mod tests {
         assert!(all.complete && inventory.finished());
         assert_eq!(
             (all.total, all.failed, all.details.len()),
-            (13, 13, ISSUE_LIMIT)
+            (14, 14, ISSUE_LIMIT)
         );
         let text = inventory.results(&Query {
             text: String::new(),

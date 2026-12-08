@@ -14,6 +14,7 @@ use serde_json::json;
 use super::actor::{self, ModelLoadError};
 use super::hybrid::{self, HybridRequest};
 use super::pack::{self, ModelProfile};
+use super::results::MediaKind;
 use super::{Entry, Inventory, Query, Results, encoder, index};
 
 pub(crate) struct Progress {
@@ -52,6 +53,7 @@ pub(crate) fn build(
         );
         let mut db = index::Index::open(store, profile, root)?;
         let actor = actor::for_store(store, profile);
+        let audio_vectors_enabled = profile.supports_audio() && pack::audio_installed(store);
         let mut encoded_any = false;
         let mut inventory = Inventory::for_source(tree, top, store, log, cancel)?;
         let mut changes = Vec::new();
@@ -65,49 +67,41 @@ pub(crate) fn build(
             changes: Vec::new(),
             removed: Vec::new(),
         });
-        while let Some((id, picture)) = inventory.next(KindFilter::All) {
+        while let Some((id, media)) = inventory.next(KindFilter::All) {
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
             let path = tree.abs_path(id);
             let relative = path.strip_prefix(root)?;
-            let outcome = log.processing(relative, || {
-                db.checkpoint(&path, picture, false, |file| {
-                    encoded_any = true;
-                    encoder::encode_file(
-                        &actor,
-                        file,
-                        picture,
-                        cancel,
-                        relative,
-                        log,
-                        |done, total| {
-                            if total == 0 || last.elapsed() >= Duration::from_millis(100) {
+            if media == MediaKind::Audio && !audio_vectors_enabled {
+                let outcome = log.processing(relative, || db.index_audio_metadata_only(&path))?;
+                inventory.record_file(media, outcome, || tree.path_from(top, id))?;
+            } else {
+                let outcome = log.processing(relative, || {
+                    db.checkpoint(&path, media, false, |file| {
+                        encoded_any = true;
+                        encoder::encode_file(&actor, file, media, cancel, relative, log, |d, t| {
+                            if t == 0 || last.elapsed() >= Duration::from_millis(100) {
                                 publish(Progress {
-                                    counts: inventory.processing(
-                                        &query,
-                                        tree.name(id),
-                                        done,
-                                        total,
-                                    ),
+                                    counts: inventory.processing(&query, tree.name(id), d, t),
                                     changes: std::mem::take(&mut changes),
                                     encoding: true,
                                     removed: Vec::new(),
                                 });
                                 last = Instant::now();
                             }
-                        },
-                    )
-                })
-            })?;
-            if let Err(error) = &outcome
-                && error.downcast_ref::<ModelLoadError>().is_some()
-            {
-                return Err(anyhow::anyhow!("{error:#}"));
-            }
-            if let Some(Some(entry)) =
-                inventory.record_file(picture, outcome, || tree.path_from(top, id))?
-                && listening.load(Ordering::Relaxed)
-            {
-                changes.push(entry);
+                        })
+                    })
+                })?;
+                if let Err(error) = &outcome
+                    && error.downcast_ref::<ModelLoadError>().is_some()
+                {
+                    return Err(anyhow::anyhow!("{error:#}"));
+                }
+                if let Some(Some(entry)) =
+                    inventory.record_file(media, outcome, || tree.path_from(top, id))?
+                    && listening.load(Ordering::Relaxed)
+                {
+                    changes.push(entry);
+                }
             }
             if last.elapsed() >= Duration::from_millis(100) {
                 let mut counts = inventory.results(&query);

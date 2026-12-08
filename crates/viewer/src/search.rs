@@ -23,11 +23,11 @@ pub(crate) use index::{StoredIndex, catalog, delete_index, index_path};
 use inventory::Inventory;
 pub use pack::ModelProfile;
 pub(crate) use pack::{
-    ModelStatus, audio_partial_bytes, audio_status, audio_total, discard_audio,
+    ModelStatus, audio_installed, audio_partial_bytes, audio_status, audio_total, discard_audio,
     discard_for as discard, installed_for as installed, partial_bytes_for as partial_bytes,
     resolve_profile, status_for as model_status, total_for as total,
 };
-pub(crate) use results::{Hit, Order, Query, Snippet};
+pub(crate) use results::{Hit, MediaKind, Order, Query, SegmentSpan, Snippet};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -76,6 +76,7 @@ pub(crate) enum DownloadEvent {
 pub(crate) struct Entry {
     hit: Hit,
     vectors: Vec<half::f16>,
+    spans: Vec<SegmentSpan>,
 }
 
 /// Downloads and verifies the pinned semantic model pack for `profile` into

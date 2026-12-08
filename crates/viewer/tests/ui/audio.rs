@@ -298,6 +298,90 @@ fn audio_folder_gallery_renders_cached_waveform_tiles_and_inline_audition(cx: &m
     );
 }
 
+#[gpui_kit::test]
+fn stage_search_audio_pill_metadata_fts_and_inline_audition(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let generic_wav = dir.path().join("SAMPLE_042.wav");
+    let named_wav = dir.path().join("Kick_128bpm_Fm.wav");
+    let note = dir.path().join("tempo_128bpm.md");
+    write_sample_wav(&generic_wav, 48_000, 600, 72.0, Some(128.0), None);
+    write_sample_wav(&named_wav, 48_000, 500, 55.0, Some(128.0), None);
+    std::fs::write(&note, "Notes about 128bpm drum programming.\n").unwrap();
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+
+    // Open Stage Search and query `128bpm`.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.click("stage-search-input", cx);
+        w.input("128bpm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // All modality matches both WAVs (including generic `SAMPLE_042.wav` via RIFF acid BPM) + note.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-status").label(), Some("3 matches"));
+    })
+    .unwrap();
+
+    // Switch Stage Search modality pill to `Audio` (index 2): filters out `tempo_128bpm.md`.
+    cx.update_window(handle, |_, w, cx| {
+        w.within("search-kind")
+            .click(gpui_kit::ElementId::from(2usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-status").label(), Some("2 matches"));
+        let labels = [
+            w.find(("search-hit", 0usize)).label().unwrap().to_owned(),
+            w.find(("search-hit", 1usize)).label().unwrap().to_owned(),
+        ];
+        assert!(labels.contains(&"Kick_128bpm_Fm.wav".to_owned()));
+        assert!(labels.contains(&"SAMPLE_042.wav".to_owned()));
+    })
+    .unwrap();
+
+    // Hover card 0 to reveal inline audition button, click it without leaving Stage Search.
+    cx.update_window(handle, |_, w, cx| {
+        w.hover(("search-hit", 0usize), cx);
+        w.render_frame(cx);
+        assert!(
+            w.try_find(("search-audition", 0usize)).is_some(),
+            "expected inline hover audition button on audio search card"
+        );
+        w.click(("search-audition", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(read(cx, &view, AppState::shows_search));
+
+    // Clicking the audio search card opens the Stage Waveform Player.
+    cx.update_window(handle, |_, w, cx| {
+        w.click(("search-hit", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!read(cx, &view, AppState::shows_search));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("stage-audio").is_some());
+    })
+    .unwrap();
+}
+
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {

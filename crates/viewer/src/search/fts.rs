@@ -14,12 +14,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
-use explorer::{Kind, Tree, compare_names, is_binary_extension, is_image_extension};
+use explorer::{
+    Kind, KindFilter, Tree, compare_names, is_audio_extension, is_binary_extension,
+    is_image_extension,
+};
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
 use super::index::index_path;
 use super::pack::ModelProfile;
-use super::results::{Hit, MatchProvenance, Snippet};
+use super::results::{Hit, MatchProvenance, MediaKind, Snippet};
 use crate::stage::load::{TEXT_LIMIT, open_regular};
 
 /// Maximum characters included in a search result snippet excerpt.
@@ -227,9 +230,11 @@ impl MemoryFts {
                 continue;
             }
             let ext = tree.extension(id);
-            if is_binary_extension(ext)
-                || is_image_extension(ext)
-                || ext.eq_ignore_ascii_case("svg")
+            let is_audio = is_audio_extension(ext);
+            if !is_audio
+                && (is_binary_extension(ext)
+                    || is_image_extension(ext)
+                    || ext.eq_ignore_ascii_case("svg"))
             {
                 continue;
             }
@@ -242,37 +247,19 @@ impl MemoryFts {
             else {
                 continue;
             };
-            let Ok(meta) = fs::symlink_metadata(&abs) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() > TEXT_LIMIT {
-                continue;
-            }
-            let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-            let stamp = file_stamp(&meta);
-            if disk_rows.get(rel_key) == Some(&(size, stamp)) {
-                valid_disk.insert(rel_key.to_owned());
-                continue;
-            }
-            if let Some((actual_size, actual_stamp, text)) = read_text_file(&abs) {
-                delta_docs.push((rel_key.to_owned(), actual_size, actual_stamp, text));
-            }
+            collect_delta_doc(
+                &abs,
+                rel_key,
+                is_audio,
+                &disk_rows,
+                &mut valid_disk,
+                &mut delta_docs,
+            );
         }
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let delta_db = if delta_docs.is_empty() {
-            None
-        } else {
-            let mut conn = Connection::open_in_memory()?;
-            let tx = conn.transaction()?;
-            ensure_schema(&tx)?;
-            for (rel_key, size, stamp, text) in &delta_docs {
-                upsert_text(&tx, rel_key, *size, *stamp, text)?;
-            }
-            tx.commit()?;
-            Some(conn)
-        };
+        let delta_db = build_delta_db(&delta_docs)?;
         let has_stale_disk = valid_disk.len() < disk_rows.len();
         self.scopes.insert(
             key,
@@ -285,6 +272,10 @@ impl MemoryFts {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scoped FTS5 query threads store, profile, root, scope, raw query, kind filter, and limit"
+    )]
     pub(crate) fn query_scope(
         &self,
         store: Option<&Path>,
@@ -292,14 +283,15 @@ impl MemoryFts {
         root: &Path,
         scope: &Path,
         raw_query: &str,
+        kind: KindFilter,
         limit: usize,
     ) -> Result<Vec<FtsHit>> {
-        if limit == 0 {
+        if limit == 0 || kind == KindFilter::Images {
             return Ok(Vec::new());
         }
         let Some(overlay) = self.scopes.get(&(root.to_owned(), scope.to_owned())) else {
             return match store {
-                Some(store) => query_root(store, profile, root, scope, raw_query, limit),
+                Some(store) => query_root(store, profile, root, scope, raw_query, kind, limit),
                 None => Ok(Vec::new()),
             };
         };
@@ -309,12 +301,12 @@ impl MemoryFts {
         {
             let allowed = overlay.has_stale_disk.then_some(&overlay.valid_disk);
             hits.extend(query_root_filtered(
-                store, profile, root, scope, raw_query, limit, allowed,
+                store, profile, root, scope, raw_query, kind, limit, allowed,
             )?);
         }
         if let Some(delta_db) = &overlay.delta_db {
             hits.extend(query_connection(
-                delta_db, root, scope, raw_query, limit, None,
+                delta_db, root, scope, raw_query, kind, limit, None,
             )?);
         }
         if hits.len() > 1 {
@@ -345,6 +337,57 @@ impl MemoryFts {
         }
         Ok(hits)
     }
+}
+
+fn collect_delta_doc(
+    abs: &Path,
+    rel_key: &str,
+    is_audio: bool,
+    disk_rows: &HashMap<String, (i64, i64)>,
+    valid_disk: &mut HashSet<String>,
+    delta_docs: &mut Vec<(String, i64, i64, String)>,
+) {
+    let Ok(meta) = fs::symlink_metadata(abs) else {
+        return;
+    };
+    let limit = if is_audio {
+        crate::audio::AUDIO_FILE_LIMIT
+    } else {
+        TEXT_LIMIT
+    };
+    if !meta.is_file() || meta.len() > limit {
+        return;
+    }
+    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    let stamp = file_stamp(&meta);
+    if disk_rows.get(rel_key) == Some(&(size, stamp)) {
+        valid_disk.insert(rel_key.to_owned());
+        return;
+    }
+    if is_audio {
+        if let Ok(audio_meta) = crate::audio::probe_audio_metadata(abs) {
+            let fts_text = audio_meta.fts_text();
+            if !fts_text.trim().is_empty() {
+                delta_docs.push((rel_key.to_owned(), size, stamp, fts_text));
+            }
+        }
+    } else if let Some((actual_size, actual_stamp, text)) = read_text_file(abs) {
+        delta_docs.push((rel_key.to_owned(), actual_size, actual_stamp, text));
+    }
+}
+
+fn build_delta_db(delta_docs: &[(String, i64, i64, String)]) -> Result<Option<Connection>> {
+    if delta_docs.is_empty() {
+        return Ok(None);
+    }
+    let mut conn = Connection::open_in_memory()?;
+    let tx = conn.transaction()?;
+    ensure_schema(&tx)?;
+    for (rel_key, size, stamp, text) in delta_docs {
+        upsert_text(&tx, rel_key, *size, *stamp, text)?;
+    }
+    tx.commit()?;
+    Ok(Some(conn))
 }
 
 fn disk_inventory(
@@ -418,28 +461,35 @@ fn read_text_file(abs: &Path) -> Option<(i64, i64, String)> {
 
 /// Queries a single root's SQLite FTS5 index within `scope` (which must equal
 /// `root` or be a descendant of `root`). Returns BM25-ranked hits with snippets
-/// and 1-based line / byte-offset locations.
+/// and 1-based line / byte-offset locations (for text documents) or lexical tag
+/// matches (for audio metadata).
 pub(crate) fn query_root(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
     scope: &Path,
     raw_query: &str,
+    kind: KindFilter,
     limit: usize,
 ) -> Result<Vec<FtsHit>> {
-    query_root_filtered(store, profile, root, scope, raw_query, limit, None)
+    query_root_filtered(store, profile, root, scope, raw_query, kind, limit, None)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal FTS5 query helper forwards store, profile, root, scope, query, kind filter, limit, and overlay filter"
+)]
 fn query_root_filtered(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
     scope: &Path,
     raw_query: &str,
+    kind: KindFilter,
     limit: usize,
     allowed: Option<&HashSet<String>>,
 ) -> Result<Vec<FtsHit>> {
-    if limit == 0 {
+    if limit == 0 || kind == KindFilter::Images {
         return Ok(Vec::new());
     }
     let db_path = index_path(store, profile, root);
@@ -450,7 +500,7 @@ fn query_root_filtered(
     if !db.table_exists(None, "text_fts")? || !db.table_exists(None, "text_docs")? {
         return Ok(Vec::new());
     }
-    query_connection(&db, root, scope, raw_query, limit, allowed)
+    query_connection(&db, root, scope, raw_query, kind, limit, allowed)
 }
 
 fn query_connection(
@@ -458,10 +508,11 @@ fn query_connection(
     root: &Path,
     scope: &Path,
     raw_query: &str,
+    kind: KindFilter,
     limit: usize,
     allowed: Option<&HashSet<String>>,
 ) -> Result<Vec<FtsHit>> {
-    if limit == 0 {
+    if limit == 0 || kind == KindFilter::Images {
         return Ok(Vec::new());
     }
     let Some((primary, fallback)) = build_query(raw_query) else {
@@ -472,25 +523,34 @@ fn query_connection(
         .context("Search scope outside index root")?
         .to_str()
         .context("Invalid search scope")?;
-    let mut hits = run_match(db, root, relative, &primary, raw_query, limit, allowed)?;
+    let mut hits = run_match(
+        db, root, relative, &primary, raw_query, kind, limit, allowed,
+    )?;
     if hits.is_empty()
         && let Some(or_query) = fallback
     {
-        hits = run_match(db, root, relative, &or_query, raw_query, limit, allowed)?;
+        hits = run_match(
+            db, root, relative, &or_query, raw_query, kind, limit, allowed,
+        )?;
     }
     Ok(hits)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal SQLite FTS5 match runner forwards query, kind filter, limit, and allowed-key filter"
+)]
 fn run_match(
     db: &Connection,
     root: &Path,
     relative: &str,
     fts_expr: &str,
     raw_query: &str,
+    kind: KindFilter,
     limit: usize,
     allowed: Option<&HashSet<String>>,
 ) -> Result<Vec<FtsHit>> {
-    let limit_i64 = if allowed.is_some() {
+    let limit_i64 = if allowed.is_some() || kind != KindFilter::All {
         i64::MAX
     } else {
         i64::try_from(limit).unwrap_or(i64::MAX)
@@ -539,22 +599,28 @@ fn run_match(
                     .all(|c| matches!(c, std::path::Component::Normal(_))),
             "Invalid cached FTS path"
         );
+        let full_path = root.join(&rel_path);
+        let media_kind = MediaKind::from_path(&full_path);
+        if !media_kind.matches_filter(kind) {
+            continue;
+        }
         let size = u64::try_from(row.get::<_, i64>(1)?)?;
         let modified: i64 = row.get(2)?;
         let content: String = row.get(3)?;
         let bm25: f64 = row.get(4)?;
-        let snippet = locate_match(&content, raw_query);
+        let snippet = (media_kind == MediaKind::Text).then(|| locate_match(&content, raw_query));
         out.push(FtsHit {
             hit: Hit {
-                path: root.join(rel_path),
-                image: false,
+                path: full_path,
+                kind: media_kind,
                 size,
                 modified,
                 provenance: MatchProvenance {
                     lexical: true,
                     ..MatchProvenance::default()
                 },
-                snippet: Some(snippet),
+                snippet,
+                span: None,
             },
             bm25,
         });
@@ -771,7 +837,7 @@ mod tests {
         }
         // Read-only query on pre-migrated DB returns empty cleanly without error.
         assert!(
-            query_root(&store, profile, &root, &root, "hybrid", 10)
+            query_root(&store, profile, &root, &root, "hybrid", KindFilter::All, 10)
                 .unwrap()
                 .is_empty()
         );
@@ -802,17 +868,27 @@ mod tests {
             .upsert_text_for_test(&b_key, 50, 200, "# Guide\nUpdated bm25 ranking notes.\n")
             .unwrap();
 
-        let old_hits = query_root(&store, profile, &root, &root, "prose", 10).unwrap();
+        let old_hits =
+            query_root(&store, profile, &root, &root, "prose", KindFilter::All, 10).unwrap();
         assert!(old_hits.is_empty(), "updated doc must not match stale term");
 
-        let bm25_hits = query_root(&store, profile, &root, &root, "bm25", 10).unwrap();
+        let bm25_hits =
+            query_root(&store, profile, &root, &root, "bm25", KindFilter::All, 10).unwrap();
         assert_eq!(bm25_hits.len(), 1);
         assert_eq!(bm25_hits[0].hit.path, b);
         assert_eq!(bm25_hits[0].hit.snippet.as_ref().unwrap().line, 2);
 
         // Subfolder scope filters cleanly to descendants.
-        let scoped =
-            query_root(&store, profile, &root, &root.join("src"), "reciprocal", 10).unwrap();
+        let scoped = query_root(
+            &store,
+            profile,
+            &root,
+            &root.join("src"),
+            "reciprocal",
+            KindFilter::All,
+            10,
+        )
+        .unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].hit.path, a);
 
@@ -868,38 +944,28 @@ mod tests {
             .sync_scope(Some(&store), profile, &tree, &root, &root, &cancel)
             .unwrap();
 
+        let search = |q: &str| {
+            memory
+                .query_scope(Some(&store), profile, &root, &root, q, KindFilter::All, 10)
+                .unwrap()
+        };
+
         // Unchanged disk row matches cleanly from disk.
-        let kept_hits = memory
-            .query_scope(Some(&store), profile, &root, &root, "harbor", 10)
-            .unwrap();
+        let kept_hits = search("harbor");
         assert_eq!(kept_hits.len(), 1);
         assert_eq!(kept_hits[0].hit.path, kept);
 
         // Deleted file's stale disk row is suppressed.
-        assert!(
-            memory
-                .query_scope(Some(&store), profile, &root, &root, "vanished", 10)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(search("vanished").is_empty());
 
         // Edited file suppresses stale disk text and matches fresh text.
-        assert!(
-            memory
-                .query_scope(Some(&store), profile, &root, &root, "obsolete", 10)
-                .unwrap()
-                .is_empty()
-        );
-        let edited_hits = memory
-            .query_scope(Some(&store), profile, &root, &root, "crimson", 10)
-            .unwrap();
+        assert!(search("obsolete").is_empty());
+        let edited_hits = search("crimson");
         assert_eq!(edited_hits.len(), 1);
         assert_eq!(edited_hits[0].hit.path, edited);
 
         // Newly added file matches via the in-memory delta overlay.
-        let added_hits = memory
-            .query_scope(Some(&store), profile, &root, &root, "velvet", 10)
-            .unwrap();
+        let added_hits = search("velvet");
         assert_eq!(added_hits.len(), 1);
         assert_eq!(added_hits[0].hit.path, added);
     }

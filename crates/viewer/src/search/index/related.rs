@@ -31,7 +31,7 @@ impl Related {
         path: &Path,
         size: i64,
         stamp: i64,
-    ) -> Result<Option<(Vec<u8>, super::VecFormat)>> {
+    ) -> Result<Option<super::StoredVectors>> {
         for parent in path.ancestors().skip(1).filter(|p| *p != self.scope) {
             let known = match self.known.entry(parent.to_owned()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),

@@ -331,6 +331,7 @@ impl AppView {
             cx.subscribe(stage_search, |this, _, event: &StageSearchEvent, cx| {
                 this.explorer.update(cx, |panel, cx| match event {
                     StageSearchEvent::DownloadModel => panel.start_model_download(cx),
+                    StageSearchEvent::DownloadAudio => panel.start_audio_download(cx),
                     StageSearchEvent::CancelDownload => panel.cancel_model_download(cx),
                 });
             }),

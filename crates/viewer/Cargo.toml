@@ -27,6 +27,8 @@ rustfft = "6.4.1"
 # FLAC, MP3, OGG Vorbis/Opus, M4A/AAC, ALAC, MKV/WebM/MP4 audio tracks).
 symphonia = { version = "0.6.1", features = ["all"] }
 symphonia-opus = "0.1.3"
+# Pure-Rust high-quality audio resampling (16 kHz mono for EmbeddingGemma 2).
+rubato = "5.1.0"
 # Cross-platform low-latency audio output for sample library auditioning.
 cpal = "0.18.2"
 anyhow = "1"

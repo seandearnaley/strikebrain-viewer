@@ -11,10 +11,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
-use explorer::{
-    Kind, KindFilter, NodeId, Tree, compare_names, is_audio_extension, is_binary_extension,
-    is_image_extension,
-};
+use explorer::{Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension};
 use half::f16;
 use half::slice::HalfFloatSliceExt as _;
 use serde_json::json;
@@ -26,7 +23,7 @@ use super::fts::{self, FtsHit};
 use super::index;
 use super::library::{Read, ReconcileDelta};
 use super::pack::{self, ModelProfile};
-use super::results::{Hit, LIMIT, MatchProvenance, Query, matches_kind};
+use super::results::{Hit, LIMIT, MatchProvenance, MediaKind, Query};
 use super::{Entry, Results};
 
 /// Standard RRF damping constant.
@@ -147,11 +144,9 @@ pub(crate) fn rank_filenames(
                 continue;
             }
             let ext = tree.extension(id);
-            let image = is_image_extension(ext);
-            let audio = is_audio_extension(ext);
-            if (query.kind == KindFilter::Images && !image)
-                || (query.kind == KindFilter::Audio && !audio)
-                || (query.kind == KindFilter::Text && (image || audio || is_binary_extension(ext)))
+            let media_kind = MediaKind::from_ext(ext);
+            if !media_kind.matches_filter(query.kind)
+                || (query.kind == KindFilter::Text && is_binary_extension(ext))
             {
                 continue;
             }
@@ -165,7 +160,7 @@ pub(crate) fn rank_filenames(
             hits.push(FilenameHit {
                 hit: Hit {
                     path: tree.abs_path(id),
-                    image,
+                    kind: media_kind,
                     size: tree.display_size(id).unwrap_or(0),
                     modified: 0,
                     provenance: MatchProvenance {
@@ -173,6 +168,7 @@ pub(crate) fn rank_filenames(
                         ..MatchProvenance::default()
                     },
                     snippet: None,
+                    span: None,
                 },
                 score: rank_score,
                 exact_basename,
@@ -339,7 +335,8 @@ fn matches_word_boundary(name: &str, lower_token: &str) -> bool {
 }
 
 /// Scores vector entries against `query_vec` and filters out candidates below
-/// [`MIN_SEMANTIC_SCORE`], returning hits ordered by descending cosine score.
+/// [`MIN_SEMANTIC_SCORE`], returning hits ordered by descending cosine score
+/// with the matched segment [`super::SegmentSpan`] when present.
 pub(crate) fn rank_semantic(
     entries: &[Entry],
     query_vec: &[f32],
@@ -349,40 +346,48 @@ pub(crate) fn rank_semantic(
     if query_vec.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let mut top: Vec<(f32, usize)> = Vec::with_capacity(limit.min(entries.len()));
+    let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(entries.len()));
     for (i, entry) in entries.iter().enumerate() {
-        if !matches_kind(kind, entry.hit.image) {
+        if !entry.hit.kind.matches_filter(kind) {
             continue;
         }
-        let score = max_cosine(&entry.vectors, query_vec);
+        let (score, best_vec) = best_cosine(&entry.vectors, query_vec);
         if score < MIN_SEMANTIC_SCORE || !score.is_finite() {
             continue;
         }
-        let pos = top.partition_point(|(other, _)| *other >= score);
+        let pos = top.partition_point(|(other, _, _)| *other >= score);
         if pos < limit {
-            top.insert(pos, (score, i));
+            top.insert(pos, (score, i, best_vec));
             top.truncate(limit);
         }
     }
     top.into_iter()
-        .map(|(_, i)| {
-            let mut hit = entries[i].hit.clone();
+        .map(|(_, i, best_vec)| {
+            let entry = &entries[i];
+            let mut hit = entry.hit.clone();
             hit.provenance = MatchProvenance {
                 semantic: true,
                 ..MatchProvenance::default()
             };
+            hit.span = entry.spans.get(best_vec).copied();
             hit
         })
         .collect()
 }
 
-pub(super) fn max_cosine(vectors: &[f16], query_vec: &[f32]) -> f32 {
+pub(super) fn best_cosine(vectors: &[f16], query_vec: &[f32]) -> (f32, usize) {
     if query_vec.len() != encoder::WIDTH || vectors.is_empty() {
-        return f32::NEG_INFINITY;
+        return (f32::NEG_INFINITY, 0);
     }
     let mut scratch = [0.0_f32; encoder::WIDTH];
     let mut best = f32::NEG_INFINITY;
-    for chunk in vectors.as_chunks::<{ encoder::WIDTH }>().0 {
+    let mut best_idx = 0usize;
+    for (idx, chunk) in vectors
+        .as_chunks::<{ encoder::WIDTH }>()
+        .0
+        .iter()
+        .enumerate()
+    {
         chunk.convert_to_f32_slice(&mut scratch);
         let mut acc = [0.0_f32; 8];
         for (a, b) in scratch
@@ -396,9 +401,17 @@ pub(super) fn max_cosine(vectors: &[f16], query_vec: &[f32]) -> f32 {
             }
         }
         let dot = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-        best = best.max(dot);
+        if dot > best {
+            best = dot;
+            best_idx = idx;
+        }
     }
-    best
+    (best, best_idx)
+}
+
+#[cfg(test)]
+pub(super) fn max_cosine(vectors: &[f16], query_vec: &[f32]) -> f32 {
+    best_cosine(vectors, query_vec).0
 }
 
 struct RrfAcc {
@@ -419,6 +432,9 @@ fn add_rrf_signal(
             apply_provenance(&mut acc.hit.provenance);
             if acc.hit.snippet.is_none() && hit.snippet.is_some() {
                 acc.hit.snippet.clone_from(&hit.snippet);
+            }
+            if acc.hit.span.is_none() && hit.span.is_some() {
+                acc.hit.span = hit.span;
             }
             if acc.hit.size == 0 {
                 acc.hit.size = hit.size;
@@ -531,9 +547,25 @@ pub(crate) fn query_fts_with_memory(
         }
         let mut hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
             mem.sync_scope(store, profile, tree, root, sub_scope, cancel)?;
-            mem.query_scope(store, profile, root, sub_scope, &query.text, limit)?
+            mem.query_scope(
+                store,
+                profile,
+                root,
+                sub_scope,
+                &query.text,
+                query.kind,
+                limit,
+            )?
         } else if let Some(store) = store {
-            fts::query_root(store, profile, root, sub_scope, &query.text, limit)?
+            fts::query_root(
+                store,
+                profile,
+                root,
+                sub_scope,
+                &query.text,
+                query.kind,
+                limit,
+            )?
         } else {
             Vec::new()
         };
@@ -612,20 +644,20 @@ struct MultiRootVectors {
     scopes: Vec<(PathBuf, PathBuf)>,
     entries: Vec<Entry>,
     positions: HashMap<PathBuf, usize>,
-    images: usize,
+    counts: [usize; 4],
 }
 
 impl MultiRootVectors {
     fn load(store: &Path, profile: ModelProfile, scopes: Vec<(PathBuf, PathBuf)>) -> Result<Self> {
         let mut entries = Vec::new();
         let mut positions = HashMap::new();
-        let mut images = 0;
+        let mut counts = [0usize; 4];
         for (root, sub_scope) in &scopes {
             for entry in index::library_entries(store, profile, root, sub_scope)? {
                 if positions.contains_key(&entry.hit.path) {
                     continue;
                 }
-                images += usize::from(entry.hit.image);
+                counts[entry.hit.kind.as_index()] += 1;
                 let idx = entries.len();
                 positions.insert(entry.hit.path.clone(), idx);
                 entries.push(entry);
@@ -635,7 +667,7 @@ impl MultiRootVectors {
             scopes,
             entries,
             positions,
-            images,
+            counts,
         })
     }
 
@@ -651,11 +683,11 @@ impl MultiRootVectors {
                 continue;
             }
             if let Some(&i) = self.positions.get(&entry.hit.path) {
-                self.images = self.images - usize::from(self.entries[i].hit.image)
-                    + usize::from(entry.hit.image);
+                self.counts[self.entries[i].hit.kind.as_index()] -= 1;
+                self.counts[entry.hit.kind.as_index()] += 1;
                 self.entries[i] = entry;
             } else {
-                self.images += usize::from(entry.hit.image);
+                self.counts[entry.hit.kind.as_index()] += 1;
                 let i = self.entries.len();
                 self.positions.insert(entry.hit.path.clone(), i);
                 self.entries.push(entry);
@@ -668,7 +700,7 @@ impl MultiRootVectors {
         for path in removed {
             if let Some(idx) = self.positions.remove(path) {
                 let entry = self.entries.swap_remove(idx);
-                self.images -= usize::from(entry.hit.image);
+                self.counts[entry.hit.kind.as_index()] -= 1;
                 if let Some(swapped) = self.entries.get(idx) {
                     self.positions.insert(swapped.hit.path.clone(), idx);
                 }
@@ -681,9 +713,9 @@ impl MultiRootVectors {
     fn indexed_count(&self, kind: KindFilter) -> usize {
         match kind {
             KindFilter::All => self.entries.len(),
-            KindFilter::Images => self.images,
-            KindFilter::Audio => 0,
-            KindFilter::Text => self.entries.len() - self.images,
+            KindFilter::Images => self.counts[MediaKind::Image.as_index()],
+            KindFilter::Audio => self.counts[MediaKind::Audio.as_index()],
+            KindFilter::Text => self.counts[MediaKind::Text.as_index()],
         }
     }
 }
@@ -984,11 +1016,16 @@ mod tests {
     fn make_hit(path: &str, image: bool) -> Hit {
         Hit {
             path: PathBuf::from(path),
-            image,
+            kind: if image {
+                MediaKind::Image
+            } else {
+                MediaKind::from_path(Path::new(path))
+            },
             size: 100,
             modified: 1,
             provenance: MatchProvenance::default(),
             snippet: None,
+            span: None,
         }
     }
 
@@ -1051,18 +1088,22 @@ mod tests {
             Entry {
                 hit: make_hit("/repo/relevant.png", true),
                 vectors: blend_f16(0, 1, 0.45),
+                spans: Vec::new(),
             },
             Entry {
                 hit: make_hit("/repo/borderline.png", true),
                 vectors: blend_f16(0, 1, 0.22),
+                spans: Vec::new(),
             },
             Entry {
                 hit: make_hit("/repo/noise.png", true),
                 vectors: blend_f16(0, 1, 0.12),
+                spans: Vec::new(),
             },
             Entry {
                 hit: make_hit("/repo/opposite.png", true),
                 vectors: unit_f16(2),
+                spans: Vec::new(),
             },
         ];
 
@@ -1301,18 +1342,21 @@ mod tests {
                 Entry {
                     hit: make_hit(keep.to_str().unwrap(), false),
                     vectors: unit_f16(0),
+                    spans: Vec::new(),
                 },
                 Entry {
                     hit: make_hit(drop_a.to_str().unwrap(), true),
                     vectors: unit_f16(1),
+                    spans: Vec::new(),
                 },
             ],
             positions: HashMap::from([(keep.clone(), 0), (drop_a.clone(), 1)]),
-            images: 1,
+            counts: [1, 1, 0, 0],
         };
         store.include(vec![Entry {
             hit: make_hit(added.to_str().unwrap(), false),
             vectors: unit_f16(2),
+            spans: Vec::new(),
         }]);
         assert_eq!(store.indexed_count(KindFilter::All), 3);
         assert_eq!(store.indexed_count(KindFilter::Images), 1);
@@ -1325,5 +1369,135 @@ mod tests {
         assert!(!store.positions.contains_key(&drop_a));
         assert_eq!(store.entries[store.positions[&added]].hit.path, added);
         assert_eq!(store.entries[store.positions[&keep]].hit.path, keep);
+    }
+
+    #[test]
+    fn windowed_audio_semantic_rank_returns_best_segment_timestamp_and_fuses_via_rrf() {
+        use super::super::results::SegmentSpan;
+
+        let stem = PathBuf::from("/samples/funky_bass_120bpm_stem.wav");
+        let generic = PathBuf::from("/samples/SAMPLE_042.wav");
+        let note = PathBuf::from("/samples/bass_notes.md");
+
+        // 3 overlapping windows on `stem`: window #2 (40s..65s) matches axis 0 strongly.
+        let mut stem_vecs = Vec::with_capacity(3 * WIDTH);
+        stem_vecs.extend(unit_f16(1));
+        stem_vecs.extend(unit_f16(2));
+        stem_vecs.extend(blend_f16(0, 1, 0.92));
+        let stem_spans = vec![
+            SegmentSpan {
+                start_ms: 0,
+                end_ms: 25_000,
+            },
+            SegmentSpan {
+                start_ms: 20_000,
+                end_ms: 45_000,
+            },
+            SegmentSpan {
+                start_ms: 40_000,
+                end_ms: 65_000,
+            },
+        ];
+
+        let entries = vec![
+            Entry {
+                hit: make_hit(stem.to_str().unwrap(), false),
+                vectors: stem_vecs,
+                spans: stem_spans,
+            },
+            Entry {
+                hit: make_hit(generic.to_str().unwrap(), false),
+                vectors: blend_f16(0, 1, 0.78),
+                spans: vec![SegmentSpan {
+                    start_ms: 0,
+                    end_ms: 4_500,
+                }],
+            },
+            Entry {
+                hit: make_hit(note.to_str().unwrap(), false),
+                vectors: blend_f16(0, 1, 0.95),
+                spans: Vec::new(),
+            },
+        ];
+
+        // KindFilter::Audio excludes text notes and returns both audio files,
+        // including the generic-named sample, with exact best-segment spans.
+        let query = unit_vec(0);
+        let semantic = rank_semantic(&entries, &query, KindFilter::Audio, 10);
+        assert_eq!(semantic.len(), 2);
+        assert_eq!(semantic[0].path, stem);
+        assert_eq!(
+            semantic[0].span,
+            Some(SegmentSpan {
+                start_ms: 40_000,
+                end_ms: 65_000
+            })
+        );
+        assert_eq!(semantic[1].path, generic);
+        assert_eq!(
+            semantic[1].span,
+            Some(SegmentSpan {
+                start_ms: 0,
+                end_ms: 4_500
+            })
+        );
+
+        // Hybrid RRF fusing filename + audio metadata FTS5 + semantic preserves
+        // the matched segment timestamp alongside all three provenance flags.
+        let filenames = vec![FilenameHit {
+            hit: make_hit(stem.to_str().unwrap(), false),
+            score: 450,
+            exact_basename: false,
+        }];
+        let fts_hits = vec![FtsHit {
+            hit: make_hit(stem.to_str().unwrap(), false),
+            bm25: -3.5,
+        }];
+        let fused = fuse_rrf(&filenames, &fts_hits, &semantic, 10);
+        assert_eq!(fused[0].path, stem);
+        assert!(fused[0].provenance.filename);
+        assert!(fused[0].provenance.lexical);
+        assert!(fused[0].provenance.semantic);
+        assert_eq!(
+            fused[0].span,
+            Some(SegmentSpan {
+                start_ms: 40_000,
+                end_ms: 65_000
+            })
+        );
+    }
+
+    #[test]
+    fn phase1_audio_metadata_fts_finds_generic_wav_by_embedded_bpm_without_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let wav = root.join("SAMPLE_042.wav");
+        let doc = root.join("session.md");
+        crate::audio::decode::write_test_wav(&wav, 16_000, 1, &[0i16; 1600], Some(120.0), None)
+            .unwrap();
+        std::fs::write(&doc, "Session tempo is 120bpm in notes.\n").unwrap();
+
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap();
+        let query = Query {
+            text: "120bpm".into(),
+            kind: KindFilter::Audio,
+        };
+        let (_, fts_hits, fused) = phase1_lexical(
+            None,
+            ModelProfile::CompactQ8,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &query,
+        )
+        .unwrap();
+
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].hit.path, wav);
+        assert_eq!(fts_hits[0].hit.kind, MediaKind::Audio);
+        assert!(fts_hits[0].hit.snippet.is_none());
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].path, wav);
+        assert!(fused[0].provenance.lexical);
     }
 }

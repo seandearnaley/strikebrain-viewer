@@ -1,9 +1,79 @@
 //! Result types, media-kind predicate, and display sorting for hybrid search.
-use explorer::{KindFilter, compare_names};
+use explorer::{KindFilter, compare_names, is_audio_extension, is_image_extension};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 pub(super) const LIMIT: usize = 100;
+
+/// Modality of an indexed file or search hit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub(crate) enum MediaKind {
+    #[default]
+    Text = 0,
+    Image = 1,
+    Audio = 2,
+    Video = 3,
+}
+
+impl MediaKind {
+    pub(crate) fn from_ext(ext: &str) -> Self {
+        if is_image_extension(ext) {
+            Self::Image
+        } else if is_audio_extension(ext) {
+            Self::Audio
+        } else {
+            Self::Text
+        }
+    }
+
+    pub(crate) fn from_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        Self::from_ext(ext)
+    }
+
+    pub(crate) fn from_db(media_kind: Option<i64>, image: Option<bool>, path: &Path) -> Self {
+        match media_kind {
+            Some(0) => Self::Text,
+            Some(1) => Self::Image,
+            Some(2) => Self::Audio,
+            Some(3) => Self::Video,
+            _ => match image {
+                Some(true) => Self::Image,
+                Some(false) => {
+                    if Self::from_path(path) == Self::Audio {
+                        Self::Audio
+                    } else {
+                        Self::Text
+                    }
+                }
+                None => Self::from_path(path),
+            },
+        }
+    }
+
+    pub(crate) const fn matches_filter(self, filter: KindFilter) -> bool {
+        match filter {
+            KindFilter::All => true,
+            KindFilter::Images => matches!(self, Self::Image),
+            KindFilter::Audio => matches!(self, Self::Audio),
+            KindFilter::Text => matches!(self, Self::Text),
+        }
+    }
+
+    pub(crate) const fn as_index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Matched millisecond range inside a windowed audio or video recording.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SegmentSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Query {
@@ -34,19 +104,21 @@ pub(crate) struct Snippet {
 #[derive(Clone, Debug)]
 pub(crate) struct Hit {
     pub path: PathBuf,
-    pub image: bool,
+    pub kind: MediaKind,
     pub size: u64,
     pub modified: i64,
     pub provenance: MatchProvenance,
     pub snippet: Option<Snippet>,
+    pub span: Option<SegmentSpan>,
 }
 
-pub(super) fn matches_kind(kind: KindFilter, image: bool) -> bool {
-    match kind {
-        KindFilter::All => true,
-        KindFilter::Images => image,
-        KindFilter::Text => !image,
-        KindFilter::Audio => false,
+impl Hit {
+    pub(crate) const fn is_image(&self) -> bool {
+        matches!(self.kind, MediaKind::Image)
+    }
+
+    pub(crate) const fn is_audio(&self) -> bool {
+        matches!(self.kind, MediaKind::Audio)
     }
 }
 
@@ -141,18 +213,19 @@ mod tests {
     }
 
     fn entry(path: String, score: f32, size: u64, modified: i64) -> Entry {
+        let kind = MediaKind::from_path(Path::new(&path));
         Entry {
             hit: Hit {
-                image: Path::new(&path)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png")),
+                kind,
                 path: path.into(),
                 size,
                 modified,
                 provenance: MatchProvenance::default(),
                 snippet: None,
+                span: None,
             },
             vectors: vec![half::f16::from_f32(score); encoder::WIDTH],
+            spans: Vec::new(),
         }
     }
 }

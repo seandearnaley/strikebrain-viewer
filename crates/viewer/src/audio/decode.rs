@@ -73,13 +73,6 @@ impl AudioMetadata {
 
     /// Concatenated lexical metadata string for FTS5 indexing (`ENG-16`).
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into FTS5 audio metadata indexing in ENG-16"
-        )
-    )]
     pub(crate) fn fts_text(&self) -> String {
         let mut parts = Vec::new();
         if let Some(title) = &self.title {
@@ -335,6 +328,199 @@ pub(crate) fn decode_audio(path: &Path, bins: usize) -> Result<DecodedAudio> {
     })
 }
 
+/// Decodes an already-opened audio file directly into mono `f32` PCM samples
+/// plus extracted metadata, stopping after `max_seconds` of audio to bound RAM
+/// and CPU on multi-hour recordings during semantic indexing.
+pub(crate) fn decode_mono_from_file(
+    mut file: File,
+    path: &Path,
+    max_seconds: u64,
+) -> Result<(AudioMetadata, Vec<f32>)> {
+    let len = file.metadata()?.len();
+    anyhow::ensure!(len <= AUDIO_FILE_LIMIT, "audio file exceeds size limit");
+
+    let mut riff_meta = AudioMetadata::default();
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+    {
+        apply_riff_chunks_reader(&mut file, &mut riff_meta);
+        file.seek(SeekFrom::Start(0))
+            .context("rewind audio file after RIFF scan")?;
+    }
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("probe audio: {e}"))?;
+
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| anyhow!("no audio track found"))?;
+    let track_id = track.id;
+    let hinted_frames = track.num_frames;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(symphonia::core::codecs::CodecParameters::audio)
+        .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
+        .clone();
+
+    let mut meta = AudioMetadata {
+        sample_rate: params.sample_rate.unwrap_or(0),
+        channels: params
+            .channels
+            .as_ref()
+            .map_or(0, |c| u16::try_from(c.count()).unwrap_or(u16::MAX)),
+        bits_per_sample: params.bits_per_sample.or(params.bits_per_coded_sample),
+        codec: codec_label(params.codec).to_owned(),
+        bpm: riff_meta.bpm,
+        loop_frames: riff_meta.loop_frames,
+        ..AudioMetadata::default()
+    };
+    if let Some(rev) = format.metadata().current() {
+        apply_metadata_revision(&mut meta, rev);
+    }
+
+    let mut decoder = codec_registry()
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
+        .map_err(|e| anyhow!("create audio decoder: {e}"))?;
+
+    let (mono, total_frames) = decode_track_mono(
+        format.as_mut(),
+        decoder.as_mut(),
+        track_id,
+        hinted_frames,
+        max_seconds,
+        &mut meta,
+    )?;
+
+    if let Some(rev) = format.metadata().current() {
+        apply_metadata_revision(&mut meta, rev);
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        apply_filename_fallbacks(name, &mut meta);
+    }
+    let final_frames = if total_frames > 0 {
+        total_frames
+    } else {
+        hinted_frames.unwrap_or(0)
+    };
+    if meta.sample_rate > 0 {
+        meta.duration_ms = final_frames.saturating_mul(1000) / u64::from(meta.sample_rate);
+    }
+    Ok((meta, mono))
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "channel count is a small integer (<= 32) used for mono downmix averaging"
+)]
+fn decode_track_mono(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    decoder: &mut dyn symphonia::core::codecs::audio::AudioDecoder,
+    track_id: u32,
+    hinted_frames: Option<u64>,
+    max_seconds: u64,
+    meta: &mut AudioMetadata,
+) -> Result<(Vec<f32>, u64)> {
+    let mut mono = Vec::new();
+    let mut scratch = Vec::new();
+    let mut total_frames: u64 = 0;
+
+    if let Some(n_frames) = hinted_frames
+        && meta.sample_rate > 0
+    {
+        let cap = max_seconds.saturating_mul(u64::from(meta.sample_rate));
+        if let Ok(est) = usize::try_from(n_frames.min(cap)) {
+            mono.reserve(est);
+        }
+    }
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => {
+                if total_frames > 0 {
+                    break;
+                }
+                return Err(anyhow!("read audio packet: {err}"));
+            }
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let audio_buf = match decoder.decode(&packet) {
+            Ok(buf) => buf,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(anyhow!("decode audio packet: {err}")),
+        };
+        let frames = audio_buf.frames();
+        if frames == 0 {
+            continue;
+        }
+        let spec = audio_buf.spec();
+        if meta.sample_rate == 0 {
+            meta.sample_rate = spec.rate();
+        }
+        let ch = spec.channels().count().max(1);
+        if meta.channels == 0 {
+            meta.channels = u16::try_from(ch).unwrap_or(u16::MAX);
+        }
+
+        let max_frames =
+            usize::try_from(max_seconds.saturating_mul(u64::from(meta.sample_rate.max(1))))
+                .unwrap_or(usize::MAX);
+        let remaining = max_frames.saturating_sub(mono.len());
+        if remaining == 0 {
+            break;
+        }
+
+        scratch.clear();
+        audio_buf.copy_to_vec_interleaved::<f32>(&mut scratch);
+        let avail_frames = (scratch.len() / ch).min(remaining);
+        let inv_ch = 1.0 / (ch as f32);
+        for frame in scratch[..avail_frames * ch].chunks_exact(ch) {
+            let mut sum = 0.0_f32;
+            for &s in frame {
+                if s.is_finite() {
+                    sum += s;
+                }
+            }
+            mono.push(sum * inv_ch);
+        }
+        total_frames = total_frames.saturating_add(avail_frames as u64);
+        if mono.len() >= max_frames {
+            break;
+        }
+    }
+    Ok((mono, total_frames))
+}
+
 fn decode_track_packets(
     format: &mut dyn symphonia::core::formats::FormatReader,
     decoder: &mut dyn symphonia::core::codecs::audio::AudioDecoder,
@@ -539,15 +725,19 @@ fn parse_bpm_number(raw: &str) -> Option<u32> {
 
 /// Scans RIFF WAV sub-chunks for optional `acid` (BPM) and `smpl` (loop points)
 /// chunks commonly embedded in commercial sample libraries.
+fn apply_riff_chunks(path: &Path, meta: &mut AudioMetadata) {
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    apply_riff_chunks_reader(&mut file, meta);
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "RIFF acid tempo float is checked in 30.0..=300.0 before rounding"
 )]
-fn apply_riff_chunks(path: &Path, meta: &mut AudioMetadata) {
-    let Ok(mut file) = File::open(path) else {
-        return;
-    };
+fn apply_riff_chunks_reader(file: &mut File, meta: &mut AudioMetadata) {
     let mut header = [0u8; 12];
     if file.read_exact(&mut header).is_err()
         || &header[0..4] != b"RIFF"

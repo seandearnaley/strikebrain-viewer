@@ -396,8 +396,8 @@ impl Stage {
             cx.new(|cx| Gallery::new(state, focus, disk_cache, eng, cx))
         };
         let search = {
-            let state = state.clone();
-            cx.new(|cx| StageSearch::new(state, session, disk_cache, window, cx))
+            let (state, eng) = (state.clone(), audio_engine.clone());
+            cx.new(|cx| StageSearch::new(state, session, disk_cache, eng, window, cx))
         };
         let text_views = TextViews::new(window, cx);
         let find = StageFind::new(window, cx);

@@ -1301,6 +1301,28 @@ fn main() {
             &dir,
             &format!("audio-player-{suffix}"),
         ));
+
+        // Stage Search over the audio library filtered to the Audio modality pill (ENG-16).
+        dispatch(&mut cx, handle, viewer::keys::OpenSearch);
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage-search-input", cx);
+            window.input("128bpm", cx);
+            window
+                .within("search-kind")
+                .click(ElementId::from(2usize), cx);
+        })
+        .expect("search audio library");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("pump audio search thumbnails");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("audio-search-{suffix}"),
+        ));
     }
 
     for path in written {

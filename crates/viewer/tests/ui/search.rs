@@ -158,7 +158,7 @@ fn stage_search_modality_sort_and_grid_list_toggle(cx: &mut TestAppContext) {
 
     // Text modality shows both text files, and sort Z–A reverses their order.
     cx.update_window(handle, |_, w, cx| {
-        w.within("search-kind").click(ElementId::from(2usize), cx);
+        w.within("search-kind").click(ElementId::from(3usize), cx);
     })
     .unwrap();
     cx.run_until_parked();

@@ -3,10 +3,12 @@
 
 pub(crate) mod decode;
 pub(crate) mod player;
+pub(crate) mod resample;
 pub(crate) mod thumb;
 
 pub(crate) use decode::{
     AUDIO_FILE_LIMIT, DecodedAudio, WaveformPeaks, decode_audio, format_duration_ms,
+    probe_audio_metadata,
 };
 pub(crate) use player::AudioEngine;
 pub(crate) use thumb::waveform_thumbnail_cached;
