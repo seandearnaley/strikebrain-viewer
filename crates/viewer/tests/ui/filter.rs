@@ -265,11 +265,52 @@ fn a_stale_query_never_lands(cx: &mut TestAppContext) {
     assert_eq!(read(cx, &view, |state| state.query().to_owned()), "ap");
     cx.run_until_parked();
 
-    let only_ap = vec!["src".to_owned(), "app".to_owned()];
+    let only_ap = vec!["src".to_owned(), "app".to_owned(), "view.rs".to_owned()];
     assert_eq!(rows_now(cx, handle), only_ap);
     // "a" alone matches docs and a.md as well; no state ever showed it.
     assert!(!seen.borrow().is_empty());
     assert!(seen.borrow().iter().all(|rows| *rows == only_ap));
+}
+
+#[gpui_kit::test]
+fn filtering_by_folder_name_reveals_its_contents_in_the_tree_and_on_the_stage(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_app(cx, tree(PROJECT));
+    let (src, app, view_rs) = (
+        node(cx, &view, "src"),
+        node(cx, &view, "src/app"),
+        node(cx, &view, "src/app/view.rs"),
+    );
+
+    type_query(cx, handle, "src");
+
+    assert_eq!(
+        rows_now(cx, handle),
+        ["src", "app", "view.rs", "lib.rs", "main.rs"]
+    );
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(window.find(row(src)).expanded(), Some(true));
+        assert_eq!(window.find(row(app)).expanded(), Some(true));
+    })
+    .unwrap();
+    // Clicking the matched folder opens its matching children on the Stage.
+    crate::click(cx, handle, row(src));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(("folder-entry", app.index())).visible());
+    })
+    .unwrap();
+
+    // Multi-term folder + descendant query narrows to the matching subtree file.
+    type_query(cx, handle, " view");
+    assert_eq!(rows_now(cx, handle), ["src", "app", "view.rs"]);
+    crate::click(cx, handle, row(app));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(("folder-entry", view_rs.index())).visible());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
