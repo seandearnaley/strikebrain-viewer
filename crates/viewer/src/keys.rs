@@ -182,6 +182,12 @@ actions!(
         FolderGalleryView,
         /// Browse the current folder in columns.
         FolderListView,
+        /// Zooms in on the image on the stage.
+        ZoomIn,
+        /// Zooms out on the image on the stage.
+        ZoomOut,
+        /// Fits the image on the stage to the viewport.
+        ZoomReset,
         /// Shows what the stage showed before.
         GoBack,
         /// Shows again what Back left.
@@ -449,6 +455,11 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(SIDEBAR, ToggleSidebar, None),
         KeyBinding::new(secondary!("1"), FolderGalleryView, None),
         KeyBinding::new(secondary!("2"), FolderListView, None),
+        KeyBinding::new(secondary!("="), ZoomIn, None),
+        KeyBinding::new(secondary!("+"), ZoomIn, None),
+        KeyBinding::new(secondary!("shift-="), ZoomIn, None),
+        KeyBinding::new(secondary!("-"), ZoomOut, None),
+        KeyBinding::new(secondary!("0"), ZoomReset, None),
         KeyBinding::new(BACK, GoBack, None),
         KeyBinding::new(FORWARD, GoForward, None),
     ];

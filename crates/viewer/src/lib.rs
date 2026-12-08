@@ -24,7 +24,10 @@ pub use persist::{
     APP_ID, Plan, STATE_FILE_VAR, Saved, SavedView, SavedWindow, StateStore, fit, plan_launch,
 };
 pub use stage::{GalleryProbe, StageProbe};
-pub use state::{AppState, FolderLayout, Launch, ScanStatus, StageView, StateOptions};
+pub use state::{
+    AppState, FolderLayout, Launch, ScanStatus, StageView, StateOptions, TILE_SIZE_DEFAULT,
+    TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
+};
 pub use theme::Appearance;
 pub use update::{Owner, UpdateOptions, UpdateSettings};
 

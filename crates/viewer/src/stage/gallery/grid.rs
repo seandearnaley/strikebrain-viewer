@@ -12,9 +12,6 @@ use gpui_kit::{Pixels, Size, px, size};
 /// The space around the grid and between its tiles: 16 px.
 pub(crate) const GAP: Pixels = px(16.);
 
-/// The narrowest a tile gets before a column goes: 180 px.
-const MIN_TILE: Pixels = px(180.);
-
 /// Between a tile and its name: 8 px.
 pub(crate) const NAME_GAP: Pixels = px(8.);
 
@@ -40,11 +37,7 @@ pub(crate) struct Grid {
 
 impl Grid {
     /// The grid for `tiles` tiles in a pane of `pane` size on a display of
-    /// `scale` device pixels to a pixel.
-    pub(crate) fn new(pane: Size<Pixels>, tiles: usize, scale: f32) -> Self {
-        Self::with_minimum(pane, tiles, scale, MIN_TILE)
-    }
-
+    /// `scale` device pixels to a pixel, with at least `minimum` width per tile.
     pub(crate) fn with_minimum(
         pane: Size<Pixels>,
         tiles: usize,
@@ -124,29 +117,34 @@ mod tests {
     use gpui_kit::{px, size};
 
     use super::{GAP, Grid, NAME_GAP, NAME_LINE};
+    use crate::TILE_SIZE_DEFAULT;
+
+    fn default_grid(pane: gpui_kit::Size<gpui_kit::Pixels>, tiles: usize, scale: f32) -> Grid {
+        Grid::with_minimum(pane, tiles, scale, px(TILE_SIZE_DEFAULT))
+    }
 
     #[test]
     fn columns_fill_the_width_with_tiles_at_least_180_px_wide() {
         // 700 - 32 = 668 across: three tiles of 212, two gaps of 16.
-        let grid = Grid::new(size(px(700.), px(600.)), 10, 2.);
+        let grid = default_grid(size(px(700.), px(600.)), 10, 2.);
         assert_eq!(grid.columns, 3);
         assert_eq!(grid.tile, size(px(212.), px(159.)));
         assert_eq!(grid.rows, 4);
         assert_eq!(grid.row_height, GAP + px(159.) + NAME_GAP + NAME_LINE);
         // Exactly room for a fourth: 4 x 180 + 3 x 16 + 32.
-        let grid = Grid::new(size(px(800.), px(600.)), 10, 1.);
+        let grid = default_grid(size(px(800.), px(600.)), 10, 1.);
         assert_eq!((grid.columns, grid.tile.width), (4, px(180.)));
-        let grid = Grid::new(size(px(799.), px(600.)), 10, 1.);
+        let grid = default_grid(size(px(799.), px(600.)), 10, 1.);
         assert_eq!(grid.columns, 3);
     }
 
     #[test]
     fn a_pane_narrower_than_a_tile_still_has_one_column() {
-        let grid = Grid::new(size(px(150.), px(600.)), 3, 1.);
+        let grid = default_grid(size(px(150.), px(600.)), 3, 1.);
         assert_eq!(grid.columns, 1);
         assert_eq!(grid.tile.width, px(118.));
         assert_eq!(grid.rows, 3);
-        let none = Grid::new(size(px(0.), px(0.)), 0, 1.);
+        let none = default_grid(size(px(0.), px(0.)), 0, 1.);
         assert_eq!((none.columns, none.rows), (1, 0));
         assert_eq!(none.page(), 1);
     }
@@ -154,7 +152,7 @@ mod tests {
     #[test]
     fn a_page_is_the_whole_rows_that_fit() {
         // Rows of 16 + 159 + 24 = 199 px: three fit in 600 px.
-        let grid = Grid::new(size(px(700.), px(600.)), 100, 1.);
+        let grid = default_grid(size(px(700.), px(600.)), 100, 1.);
         assert_eq!(grid.page(), 3);
         assert_eq!(grid.row_of(0), 0);
         assert_eq!(grid.row_of(5), 1);
@@ -162,11 +160,11 @@ mod tests {
 
     #[test]
     fn a_thumbnail_box_is_the_tile_at_the_display_scale() {
-        let grid = Grid::new(size(px(700.), px(600.)), 1, 2.);
+        let grid = default_grid(size(px(700.), px(600.)), 1, 2.);
         assert_eq!(grid.thumbnail_box(), (424, 318));
-        let grid = Grid::new(size(px(700.), px(600.)), 1, 1.);
+        let grid = default_grid(size(px(700.), px(600.)), 1, 1.);
         assert_eq!(grid.thumbnail_box(), (212, 159));
-        let grid = Grid::new(size(px(700.), px(600.)), 1, 1.5);
+        let grid = default_grid(size(px(700.), px(600.)), 1, 1.5);
         assert_eq!(grid.thumbnail_box(), (318, 239));
     }
 }

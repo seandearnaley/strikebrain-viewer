@@ -1178,6 +1178,47 @@ fn main() {
             &dir,
             &format!("stage-find-markdown-{suffix}"),
         ));
+
+        // Deeply nested breadcrumbs collapsed to `root > … > parent > file`
+        // plus Fill-cropped gallery view.
+        let (_deep_dir, deep_root) = folder(
+            "workspace",
+            &[
+                ("crates/viewer/src/stage/render.rs", "fn main() {}\n"),
+                ("README.md", "# Workspace\n"),
+            ],
+        );
+        let mut cx = context();
+        let (handle, view) = open_sized(
+            &mut cx,
+            Launch::Folders(vec![deep_root]),
+            size(px(960.), px(580.)),
+        );
+        for ancestor in [
+            "crates",
+            "crates/viewer",
+            "crates/viewer/src",
+            "crates/viewer/src/stage",
+        ] {
+            let dir_node = node(&mut cx, &view, ancestor);
+            cx.update_window(handle, |_, window, cx| {
+                window.click(dir_node, cx);
+                window.press("right", cx);
+            })
+            .expect("expand deep folder");
+            cx.run_until_parked();
+        }
+        let leaf = node(&mut cx, &view, "crates/viewer/src/stage/render.rs");
+        cx.update_window(handle, |_, window, cx| window.click(leaf, cx))
+            .expect("open deep leaf");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("deep-breadcrumbs-{suffix}"),
+        ));
     }
 
     for path in written {

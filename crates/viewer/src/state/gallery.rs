@@ -47,6 +47,36 @@ pub enum FolderLayout {
     List,
 }
 
+/// How gallery and folder tile thumbnails fit inside their 4:3 frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TileCrop {
+    /// Whole thumbnail inset inside the 4:3 frame without cropping.
+    #[default]
+    Fit,
+    /// Thumbnail fills the 4:3 frame edge-to-edge.
+    Fill,
+}
+
+/// Default minimum width of a gallery tile, in pixels.
+pub const TILE_SIZE_DEFAULT: f32 = 180.0;
+
+/// Narrowest allowed minimum tile width, in pixels.
+pub const TILE_SIZE_MIN: f32 = 120.0;
+
+/// Widest allowed minimum tile width, in pixels.
+pub const TILE_SIZE_MAX: f32 = 320.0;
+
+/// Clamps a persisted or slider tile width into the valid range.
+#[must_use]
+pub(crate) fn clamp_tile_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(TILE_SIZE_MIN, TILE_SIZE_MAX)
+    } else {
+        TILE_SIZE_DEFAULT
+    }
+}
+
 /// A keyboard movement over the tiles, in gallery order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TileMotion {
@@ -109,6 +139,34 @@ impl AppState {
             self.folder_layout = layout;
             cx.notify();
         }
+    }
+
+    /// Preferred minimum width of gallery and folder tiles, in pixels.
+    #[must_use]
+    pub fn tile_size(&self) -> f32 {
+        self.tile_size
+    }
+
+    pub(crate) fn set_tile_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = clamp_tile_size(size);
+        if (self.tile_size - clamped).abs() >= 0.5 {
+            self.tile_size = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Preferred thumbnail aspect handling inside gallery and folder tiles.
+    #[must_use]
+    pub fn tile_crop(&self) -> TileCrop {
+        self.tile_crop
+    }
+
+    pub(crate) fn toggle_tile_crop(&mut self, cx: &mut Context<Self>) {
+        self.tile_crop = match self.tile_crop {
+            TileCrop::Fit => TileCrop::Fill,
+            TileCrop::Fill => TileCrop::Fit,
+        };
+        cx.notify();
     }
 
     /// Which view the stage is asked for. While presenting the stage shows

@@ -21,6 +21,7 @@ mod launch;
 mod layout;
 mod menus;
 mod persist;
+mod polish;
 mod presentation;
 mod races;
 mod redraw;

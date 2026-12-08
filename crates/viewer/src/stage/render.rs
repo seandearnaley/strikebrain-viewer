@@ -174,8 +174,9 @@ impl Render for Stage {
         } else {
             self.render_content(window, cx)
         };
-        let bar = (self.asked.position.is_some() || self.asked.back.is_some())
-            .then(|| self.render_bar(cx));
+        let bar = (!self.has_image_hud(window, cx)
+            && (self.asked.position.is_some() || self.asked.back.is_some()))
+        .then(|| self.render_bar(cx));
         let theme = cx.theme();
 
         let find_bar =

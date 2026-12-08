@@ -41,13 +41,14 @@ use crate::keys::{
     CollapseAll, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
     FocusSidebarFilter, FolderGalleryView, FolderListView, GoBack, GoForward, InstallUpdate,
     Minimize, NextPane, OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, StartPresenting,
-    ToggleCheckAutomatically, ToggleFullScreen, ToggleShowIgnored, ToggleSidebar, Zoom,
+    ToggleCheckAutomatically, ToggleFullScreen, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
 use crate::stage::search::StageSearchEvent;
 use crate::stage::{GalleryProbe, Stage, StageProbe};
-use crate::state::{AppState, FolderLayout, Launch, StateEvent, StateOptions};
+use crate::state::{AppState, FolderLayout, Launch, StateEvent, StateOptions, TileCrop};
 use crate::theme::{self, Appearance};
 use crate::title_bar;
 use crate::update::{UpdateEvent, UpdateOptions, UpdateSettings, Updater};
@@ -80,6 +81,10 @@ pub struct Session {
     pub view: Option<SavedView>,
     /// The preferred folder layout, including for newly opened folders.
     pub folder_layout: FolderLayout,
+    /// The preferred minimum tile width for gallery and folder grids.
+    pub tile_size: Option<f32>,
+    /// The preferred thumbnail crop mode for gallery and folder grids.
+    pub tile_crop: TileCrop,
     /// The explorer's saved width, in pixels.
     pub explorer_width: Option<f32>,
     /// The explorer was hidden.
@@ -106,6 +111,8 @@ impl Session {
         StateOptions {
             view: self.view.take(),
             folder_layout: self.folder_layout,
+            tile_size: self.tile_size,
+            tile_crop: self.tile_crop,
             watch: self.watch,
             scan_cache: self.store.as_ref().map(|store| store.scan_cache.clone()),
             quiet: self
@@ -981,6 +988,15 @@ impl Render for AppView {
             .on_action(cx.listener(Self::focus_filter))
             .on_action(cx.listener(Self::focus_sidebar_filter))
             .on_action(cx.listener(Self::find_in_file))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.stage.update(cx, Stage::zoom_in);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.stage.update(cx, Stage::zoom_out);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.stage.update(cx, Stage::zoom_reset);
+            }))
             .on_action(cx.listener(Self::open_search))
             .on_action(cx.listener(Self::open_content_search))
             .on_action(cx.listener(Self::manage_search))

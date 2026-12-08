@@ -1,27 +1,30 @@
 //! One tile: the file's picture, the top of its text, or its kind's icon,
 //! in a 4:3 frame, its name under it.
 //!
-//! A picture is fitted inside the frame, scaled down and never up. Text is
-//! the monospace font at 9 px on 12 px lines, clipped to the frame at the
-//! last whole line, with no highlighting. A tile shows nothing until its
-//! content is read. The tile of the file on the stage has the accent
-//! background; the focused tile has the focus ring, outside the frame,
-//! after a key press.
+//! A picture is fitted inside the frame (`TileCrop::Fit`) or cropped edge-to-edge
+//! (`TileCrop::Fill`). Text is the monospace font at 9 px on 12 px lines, clipped
+//! to the frame at the last whole line, with no highlighting. A tile shows nothing
+//! until its content is read. Quiet top-left quick-select checkboxes mirror the
+//! sidebar's selection language (revealed on hover, selection, or focus ring), and
+//! folder tiles carry subtle item-count badges.
 
 use std::rc::Rc;
 
-use explorer::{Kind, NodeId};
+use explorer::{Check, Kind, NodeId};
+use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
-use gpui_kit::component::{ActiveTheme as _, Icon, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, IntoElement, ObjectFit, ParentElement as _, Pixels,
-    RenderOnce, Role, SharedString, Size, StatefulInteractiveElement, Styled as _,
+    AnyElement, App, ClickEvent, Context, IntoElement, MouseButton, ObjectFit, ParentElement as _,
+    Pixels, RenderOnce, Role, SharedString, Size, StatefulInteractiveElement, Styled as _,
     StyledImage as _, TestSupportExt as _, Window, div, img, prelude::*, px,
 };
 
 use super::grid::{NAME_GAP, NAME_LINE};
 use super::thumbs::Look;
 use crate::row::file_icon;
+use crate::state::TileCrop;
+use crate::theme::TABULAR_FIGURES;
 
 /// The text of a text tile: 9 px on 12 px lines.
 const TEXT_SIZE: Pixels = px(9.);
@@ -34,6 +37,8 @@ const INSET: Pixels = px(8.);
 const RING_OFFSET: Pixels = px(3.);
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+type ToggleHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+type HoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// How the tile shows keyboard focus.
@@ -54,13 +59,20 @@ pub(crate) struct Tile {
     /// The extension, for the kind's icon.
     ext: SharedString,
     folder_entry: Option<Kind>,
+    folder_count: Option<usize>,
     look: Option<Look>,
+    crop: TileCrop,
     size: Size<Pixels>,
     current: bool,
     focus: Focus,
+    check: Check,
+    checkable: bool,
+    reveal_check: bool,
     /// Where it sits in the grid: row, then column.
     at: (usize, usize),
     on_click: Handler,
+    on_toggle_check: Option<ToggleHandler>,
+    on_hover: Option<HoverHandler>,
     context_menu: Option<MenuBuilder>,
 }
 
@@ -78,11 +90,18 @@ impl Tile {
             ext: ext.to_owned().into(),
             look: None,
             folder_entry: None,
+            folder_count: None,
+            crop: TileCrop::Fit,
             size,
             current: false,
             focus: Focus::Elsewhere,
+            check: Check::Off,
+            checkable: false,
+            reveal_check: false,
             at: (0, 0),
             on_click: Rc::new(on_click),
+            on_toggle_check: None,
+            on_hover: None,
             context_menu: None,
         }
     }
@@ -100,9 +119,43 @@ impl Tile {
         self
     }
 
+    pub(crate) fn folder_count(mut self, count: Option<usize>) -> Self {
+        self.folder_count = count;
+        self
+    }
+
     /// What the tile shows: `None` until it is read.
     pub(crate) fn look(mut self, look: Option<Look>) -> Self {
         self.look = look;
+        self
+    }
+
+    /// How a picture thumbnail fits inside the 4:3 frame.
+    pub(crate) fn crop(mut self, crop: TileCrop) -> Self {
+        self.crop = crop;
+        self
+    }
+
+    /// Quiet selection checkbox state and toggle callback.
+    pub(crate) fn selection(
+        mut self,
+        check: Check,
+        checkable: bool,
+        reveal: bool,
+        on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.check = check;
+        self.checkable = checkable;
+        self.reveal_check = reveal;
+        self.on_toggle_check = Some(Rc::new(on_toggle));
+        self
+    }
+
+    pub(crate) fn on_hover(
+        mut self,
+        handler: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_hover = Some(Rc::new(handler));
         self
     }
 
@@ -130,16 +183,22 @@ impl Tile {
     fn content(&self, cx: &App) -> Option<AnyElement> {
         let theme = cx.theme();
         Some(match self.look.clone()? {
-            Look::Picture(image) => div()
-                .id("tile-image")
-                .test_support()
-                .role(Role::Image)
-                .aria_label(self.name.clone())
-                .absolute()
-                .inset(INSET)
-                .flex()
-                .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
-                .into_any_element(),
+            Look::Picture(image) => {
+                let (inset, fit) = match self.crop {
+                    TileCrop::Fit => (INSET, ObjectFit::ScaleDown),
+                    TileCrop::Fill => (px(0.), ObjectFit::Cover),
+                };
+                div()
+                    .id("tile-image")
+                    .test_support()
+                    .role(Role::Image)
+                    .aria_label(self.name.clone())
+                    .absolute()
+                    .inset(inset)
+                    .flex()
+                    .child(img(image).size_full().object_fit(fit))
+                    .into_any_element()
+            }
             Look::Text(head) => div()
                 .id("tile-text")
                 .test_support()
@@ -162,27 +221,133 @@ impl Tile {
                 .text_color(theme.foreground)
                 .child(head)
                 .into_any_element(),
-            Look::Icon => div()
-                .id("tile-icon")
-                .test_support()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    match self.folder_entry {
-                        Some(Kind::Dir | Kind::Unreadable) => {
-                            Icon::new(gpui_kit::assets::IconName::Folder).text_color(theme.info)
+            Look::Icon => {
+                let count_badge = self.folder_count.map(|n| {
+                    let label: SharedString = if n == 1 {
+                        "1 item".into()
+                    } else {
+                        format!("{n} items").into()
+                    };
+                    div()
+                        .id(("folder-count", self.id.index()))
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(label.clone())
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(theme.background.opacity(0.7))
+                        .text_xs()
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(label)
+                });
+                v_flex()
+                    .id("tile-icon")
+                    .test_support()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .child(
+                        match self.folder_entry {
+                            Some(Kind::Dir | Kind::Unreadable) => {
+                                Icon::new(gpui_kit::assets::IconName::Folder).text_color(theme.info)
+                            }
+                            Some(Kind::Symlink) => {
+                                Icon::new(gpui_kit::assets::IconName::FileSymlink)
+                                    .text_color(theme.muted_foreground)
+                            }
+                            _ => Icon::new(file_icon(&self.ext)).text_color(theme.muted_foreground),
                         }
-                        Some(Kind::Symlink) => Icon::new(gpui_kit::assets::IconName::FileSymlink)
-                            .text_color(theme.muted_foreground),
-                        _ => Icon::new(file_icon(&self.ext)).text_color(theme.muted_foreground),
-                    }
-                    .size_8(),
+                        .size_8(),
+                    )
+                    .children(count_badge)
+                    .into_any_element()
+            }
+        })
+    }
+
+    fn quick_checkbox(&self, cx: &App) -> Option<AnyElement> {
+        let on_toggle = self.on_toggle_check.as_ref().map(Rc::clone)?;
+        // In Checked Gallery every tile is already checked, so keep tiles quiet
+        // at rest and reveal the checkbox on hover or focus ring. In Folder
+        // Gallery also keep checked tiles visibly marked.
+        let show = if self.folder_entry.is_some() {
+            self.check != Check::Off || self.reveal_check || self.focus == Focus::Ringed
+        } else {
+            self.reveal_check || self.focus == Focus::Ringed
+        };
+        if !show || !self.checkable {
+            return None;
+        }
+        let theme = cx.theme();
+        let state = match self.check {
+            Check::Off => CheckboxState::Unchecked,
+            Check::Mixed => CheckboxState::Indeterminate,
+            Check::On => CheckboxState::Checked,
+        };
+        let mark = match state {
+            CheckboxState::Checked => Some(IconName::Check),
+            CheckboxState::Indeterminate => Some(IconName::Minus),
+            CheckboxState::Unchecked => None,
+        };
+        let rest_border = if self.check == Check::Off {
+            theme.foreground.opacity(0.45)
+        } else {
+            theme.primary
+        };
+        Some(
+            div()
+                .absolute()
+                .top_2()
+                .right_2()
+                .child(
+                    Checkbox::new(("tile-check", self.id.index()))
+                        .state(state)
+                        .tab_stop(false)
+                        .accessibility_label(format!("Select {}", self.name))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_change(move |_, _, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle(window, cx);
+                        })
+                        .child(
+                            CheckboxIndicator::new()
+                                .state(state)
+                                .size_4()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rest_border)
+                                .bg(theme.background.opacity(0.9))
+                                .shadow_xs()
+                                .styles(|styles| {
+                                    styles
+                                        .checked(|style| {
+                                            style.bg(theme.primary).border_color(theme.primary)
+                                        })
+                                        .indeterminate(|style| {
+                                            style.bg(theme.primary).border_color(theme.primary)
+                                        })
+                                })
+                                .when_some(mark, |indicator, mark| {
+                                    indicator.child(
+                                        Icon::new(mark)
+                                            .size_3()
+                                            .text_color(theme.primary_foreground),
+                                    )
+                                }),
+                        ),
                 )
                 .into_any_element(),
-        })
+        )
     }
 
     /// The 4:3 frame and, after a key press, the focus ring around it.
@@ -211,7 +376,8 @@ impl Tile {
                             frame.bg(muted).hover(|style| style.bg(hover))
                         }
                     })
-                    .children(self.content(cx)),
+                    .children(self.content(cx))
+                    .children(self.quick_checkbox(cx)),
             )
             .when(self.focus == Focus::Ringed, |frame| {
                 frame.child(
@@ -241,6 +407,7 @@ impl RenderOnce for Tile {
         };
         let frame = self.frame(cx);
         let on_click = Rc::clone(&self.on_click);
+        let on_hover = self.on_hover.clone();
         let context_menu = self.context_menu.clone();
 
         let tile = v_flex()
@@ -266,6 +433,9 @@ impl RenderOnce for Tile {
             .w(self.size.width)
             .gap(NAME_GAP)
             .on_click(move |event, window, cx| on_click(event, window, cx))
+            .when_some(on_hover, |tile, on_hover| {
+                tile.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
+            })
             .child(frame)
             .child(
                 div()

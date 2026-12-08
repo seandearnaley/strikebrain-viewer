@@ -36,6 +36,10 @@ impl AppState {
         self.show_ignored = view.show_ignored;
         self.sort = view.sort;
         self.folder_layout = view.folder_layout;
+        if let Some(size) = view.tile_size {
+            self.tile_size = super::clamp_tile_size(size);
+        }
+        self.tile_crop = view.tile_crop;
         self.restore = Some(Pending {
             current: view.current,
             top_row: view.top_row,
@@ -209,6 +213,9 @@ impl AppState {
                 top_row,
                 view,
                 folder_layout: self.folder_layout,
+                tile_size: ((self.tile_size - super::TILE_SIZE_DEFAULT).abs() >= 0.5)
+                    .then_some(self.tile_size),
+                tile_crop: self.tile_crop,
             },
         }
     }

@@ -92,6 +92,34 @@ impl AppState {
         self.toggle_check(id, cx);
     }
 
+    /// Toggles `id`'s check state from a gallery or folder tile checkbox.
+    /// Inside Folder view, keeps the folder grid open so the user can check
+    /// several items in place without leaving the folder.
+    pub(crate) fn toggle_tile_check(
+        &mut self,
+        generation: u64,
+        id: NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.tree_generation {
+            return;
+        }
+        self.selection_anchor = Some(id);
+        if self.view == super::StageView::Folder {
+            let Some(explorer) = self.explorer.as_mut() else {
+                return;
+            };
+            if !explorer.can_check(id) {
+                return;
+            }
+            explorer.toggle_check(id);
+            self.selection_changed();
+            cx.notify();
+            return;
+        }
+        self.toggle_check(id, cx);
+    }
+
     /// Checks the file `id`, if it is not checked, and puts it on the
     /// stage as a check by hand does: a file opened with others. Records no
     /// step: the files opened together are one (see `settle_asked_files`).
