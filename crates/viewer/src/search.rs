@@ -14,6 +14,8 @@ mod index;
 mod inventory;
 pub(crate) mod library;
 mod pack;
+#[cfg(test)]
+mod parity_bench;
 mod results;
 
 pub(crate) use hybrid::{HybridRequest, SearchScope};

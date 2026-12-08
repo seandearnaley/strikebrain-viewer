@@ -89,18 +89,14 @@ pub(crate) fn resolve_runtime_library(store: &Path) -> Result<PathBuf> {
             candidates.push(exe_dir.join(ORT_LIB_NAME));
         }
         // Local cargo dev / test layouts (`target/<profile>/...` -> `target/ort/v1.32.0/`).
-        candidates.push(
-            exe_dir
-                .join("../ort")
-                .join(ORT_VERSION_DIR)
-                .join(ORT_LIB_NAME),
-        );
-        candidates.push(
-            exe_dir
-                .join("../../ort")
-                .join(ORT_VERSION_DIR)
-                .join(ORT_LIB_NAME),
-        );
+        for ancestor in exe_dir.ancestors().skip(1).take(6) {
+            candidates.push(
+                ancestor
+                    .join("ort")
+                    .join(ORT_VERSION_DIR)
+                    .join(ORT_LIB_NAME),
+            );
+        }
     }
 
     candidates.push(

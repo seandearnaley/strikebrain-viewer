@@ -32,6 +32,50 @@ cov:
 bench *args:
     cargo bench -p explorer --bench engine -- {{args}}
 
+# Paired BF16 vs. Compact (Q8) retrieval quality, latency, throughput, and
+# isolated Peak RSS gate (ENG-14). Requires both model packs in `store`.
+[unix]
+bench-models store: fetch-ort
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin="$(cargo test --release -p viewer --lib --no-run --message-format=json \
+        | python3 -c 'import json,sys
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "viewer" and msg.get("profile", {}).get("test"):
+            exe = msg.get("executable")
+            if exe: print(exe)
+    ' | tail -n1)"
+    export STRIKEBRAIN_VIEWER_SEARCH_DIR="{{store}}"
+    "$bin" search::parity_bench::paired_bf16_vs_q8_benchmark_gate --exact --ignored --nocapture
+    measure_rss_mb() {
+        local test_name="$1"
+        if [ "$(uname -s)" = "Darwin" ]; then
+            /usr/bin/time -l "$bin" "search::parity_bench::$test_name" --exact --ignored 2>&1 \
+                | awk '/maximum resident set size/ { printf "%.1f", $1 / (1024*1024) }'
+        else
+            /usr/bin/time -v "$bin" "search::parity_bench::$test_name" --exact --ignored 2>&1 \
+                | awk -F': ' '/Maximum resident set size/ { printf "%.1f", $2 / 1024 }'
+        fi
+    }
+    bf16_rss="$(measure_rss_mb rss_probe_bf16)"
+    q8_rss="$(measure_rss_mb rss_probe_q8)"
+    python3 - "$bf16_rss" "$q8_rss" <<'PY'
+    import sys
+    bf16, q8 = float(sys.argv[1]), float(sys.argv[2])
+    ratio = bf16 / q8 if q8 > 0 else 0.0
+    print(f"Isolated Peak RSS: BF16={bf16:.1f} MB vs Compact (Q8, all 3 towers)={q8:.1f} MB ({ratio:.2f}x reduction)")
+    assert ratio >= 1.5, f"Peak RSS reduction {ratio:.2f}x missed 1.5x gate"
+    PY
+
+[windows]
+[extension(".ps1")]
+bench-models store: fetch-ort
+    #!pwsh
+    $ErrorActionPreference = 'Stop'
+    $env:STRIKEBRAIN_VIEWER_SEARCH_DIR = '{{store}}'
+    cargo test --release -p viewer --lib search::parity_bench::paired_bf16_vs_q8_benchmark_gate -- --exact --ignored --nocapture
+
 # Unused dependencies or source files, then advisories, licenses, bans, sources.
 deps:
     cargo shear --deny-warnings
