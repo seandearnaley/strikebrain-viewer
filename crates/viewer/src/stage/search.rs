@@ -116,6 +116,7 @@ pub(crate) struct StageSearch {
     store: Option<PathBuf>,
     profile: ModelProfile,
     audio_engine: AudioEngine,
+    audition_path: Option<Arc<Path>>,
     audition_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     input: Entity<InputState>,
@@ -221,6 +222,7 @@ impl StageSearch {
             store,
             profile,
             audio_engine,
+            audition_path: None,
             audition_task: None,
             focus_handle: cx.focus_handle(),
             input,
@@ -344,6 +346,11 @@ impl StageSearch {
     pub(crate) fn on_hidden(&mut self) {
         self.stop_thumbs();
         self.audition_task = None;
+        if let Some(path) = self.audition_path.take()
+            && self.audio_engine.is_playing_path(&path)
+        {
+            self.audio_engine.stop();
+        }
     }
 
     pub(super) fn toggle_audition(
@@ -355,11 +362,18 @@ impl StageSearch {
         if self.audio_engine.is_playing_path(&path) {
             self.audio_engine.stop();
             self.audition_task = None;
+            self.audition_path = None;
             cx.notify();
             return;
         }
+        if let Some(prev) = self.audition_path.take()
+            && self.audio_engine.is_playing_path(&prev)
+        {
+            self.audio_engine.stop();
+        }
         let engine = self.audio_engine.clone();
         let decode_path = Arc::clone(&path);
+        self.audition_path = Some(Arc::clone(&path));
         self.audition_task = Some(cx.spawn(async move |this, cx| {
             let decoded = cx
                 .background_spawn(async move { crate::audio::decode_audio(&decode_path, 48).ok() })

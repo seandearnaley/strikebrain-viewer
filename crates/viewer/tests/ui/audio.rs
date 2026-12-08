@@ -367,9 +367,30 @@ fn stage_search_audio_pill_metadata_fts_and_inline_audition(cx: &mut TestAppCont
     .unwrap();
     cx.run_until_parked();
     assert!(read(cx, &view, AppState::shows_search));
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_engine_playing(),
+        "inline search audition must start playback"
+    );
 
-    // Clicking the audio search card opens the Stage Waveform Player.
+    // Leaving Stage Search for a non-audio file must stop the inline audition.
+    let note_id = node(cx, &view, "tempo_128bpm.md");
+    click(cx, handle, row(note_id));
+    assert!(!read(cx, &view, AppState::shows_search));
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_engine_playing(),
+        "hiding Stage Search must stop active inline audition"
+    );
+
+    // Reopen Stage Search and click the audio search card to open Stage Waveform Player.
     cx.update_window(handle, |_, w, cx| {
+        w.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
         w.click(("search-hit", 0usize), cx);
     })
     .unwrap();

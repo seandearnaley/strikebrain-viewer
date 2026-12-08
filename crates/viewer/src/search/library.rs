@@ -82,7 +82,7 @@ pub(crate) fn build(
                         kind: media,
                         audio_vectors_enabled,
                     };
-                    db.checkpoint(&path, media, false, |file| {
+                    db.checkpoint(&path, media, false, audio_vectors_enabled, |file| {
                         encoded_any = true;
                         encoder::encode_file(&actor, file, &target, cancel, log, |d, t| {
                             if t == 0 || last.elapsed() >= Duration::from_millis(100) {

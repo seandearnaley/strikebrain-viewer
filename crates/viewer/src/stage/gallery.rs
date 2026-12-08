@@ -216,6 +216,7 @@ pub(crate) struct Gallery {
     thumbs: Thumbs,
     disk_cache: Option<Arc<disk_cache::DiskCache>>,
     audio_engine: crate::audio::AudioEngine,
+    audition_path: Option<Arc<Path>>,
     audition_task: Option<Task<()>>,
     /// The reads under way, by file.
     loading: HashMap<Arc<Path>, Load>,
@@ -307,6 +308,7 @@ impl Gallery {
             thumbs: Thumbs::with_budget(THUMBNAIL_BYTES),
             disk_cache,
             audio_engine,
+            audition_path: None,
             audition_task: None,
             loading: HashMap::new(),
             pump_queued: false,
@@ -757,14 +759,30 @@ impl Gallery {
         Some(tile)
     }
 
+    pub(crate) fn stop_audition(&mut self) {
+        self.audition_task = None;
+        if let Some(path) = self.audition_path.take()
+            && self.audio_engine.is_playing_path(&path)
+        {
+            self.audio_engine.stop();
+        }
+    }
+
     fn toggle_inline_audition(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
         if self.audio_engine.is_playing_path(&path) {
             self.audio_engine.stop();
             self.audition_task = None;
+            self.audition_path = None;
             cx.notify();
             return;
         }
+        if let Some(prev) = self.audition_path.take()
+            && self.audio_engine.is_playing_path(&prev)
+        {
+            self.audio_engine.stop();
+        }
         let engine = self.audio_engine.clone();
+        self.audition_path = Some(Arc::clone(&path));
         self.audition_task = Some(cx.spawn(async move |this, cx| {
             let decode_path = Arc::clone(&path);
             let decoded = cx
@@ -783,6 +801,9 @@ impl Gallery {
                 if !engine.is_playing_path(&path) {
                     drop(this.update(cx, |g, cx| {
                         g.audition_task = None;
+                        if g.audition_path.as_deref() == Some(path.as_ref()) {
+                            g.audition_path = None;
+                        }
                         cx.notify();
                     }));
                     break;

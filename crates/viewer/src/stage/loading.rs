@@ -40,6 +40,10 @@ impl Stage {
                 window.focus(&self.focus_handle, cx);
             }
         }
+        if (was.gallery || was.folder.is_some()) && !asked.gallery && asked.folder.is_none() {
+            self.gallery
+                .update(cx, |gallery, _| gallery.stop_audition());
+        }
         if asked.search {
             self.load = None;
             self.preload = None;

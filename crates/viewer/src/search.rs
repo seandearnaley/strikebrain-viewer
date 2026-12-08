@@ -155,7 +155,7 @@ pub(crate) fn seed_vectors_for_test(
     let mut db = index::Index::open(store, profile, root)?;
     for (path, vecs, spans) in entries {
         let kind = MediaKind::from_path(path);
-        db.checkpoint(path, kind, false, |_| {
+        db.checkpoint(path, kind, false, false, |_| {
             Ok(encoder::EncodedFile {
                 vectors: vecs.clone(),
                 text: None,

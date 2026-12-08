@@ -204,10 +204,17 @@ struct CachedText {
     text: SharedString,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioPlayback {
+    Idle,
+    EngineOnly,
+    Stage,
+}
+
 /// Audio playback telemetry exposed through [`StageProbe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AudioProbe {
-    playing: bool,
+    playback: AudioPlayback,
     looping: bool,
     muted: bool,
     audition: crate::audio::player::AuditionMode,
@@ -284,7 +291,14 @@ impl StageProbe {
     /// Whether the Stage audio waveform player is currently playing.
     #[must_use]
     pub fn audio_playing(&self) -> bool {
-        self.audio.playing
+        self.audio.playback == AudioPlayback::Stage
+    }
+
+    /// Whether the shared audio engine is actively playing any track (Stage
+    /// player, video soundtrack, or inline gallery/search audition).
+    #[must_use]
+    pub fn audio_engine_playing(&self) -> bool {
+        self.audio.playback != AudioPlayback::Idle
     }
 
     /// Whether loop playback is enabled on the audio engine.
@@ -534,7 +548,13 @@ impl Stage {
             texts: self.texts.len(),
             text_bytes: self.texts.used(),
             audio: AudioProbe {
-                playing: self.audio.read(cx).is_playing(),
+                playback: if self.audio.read(cx).is_playing() {
+                    AudioPlayback::Stage
+                } else if audio_snap.playing {
+                    AudioPlayback::EngineOnly
+                } else {
+                    AudioPlayback::Idle
+                },
                 looping: audio_snap.looping,
                 muted: audio_snap.muted,
                 audition: audio_snap.audition,

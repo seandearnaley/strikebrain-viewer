@@ -319,10 +319,27 @@ impl VideoView {
                 let snap = engine.snapshot();
                 let playing = snap.playing;
                 let pos = snap.position_ms;
+                let audio_dur = snap.duration_ms;
+                let snap_path = snap.path;
                 let updated = this.update(cx, |view, cx| {
-                    view.position_ms = pos;
+                    let same_track = snap_path.as_deref() == view.path.as_deref();
+                    if same_track {
+                        view.position_ms = pos;
+                    }
                     if !playing {
-                        view.playhead_task = None;
+                        let continue_silently = same_track
+                            && pos >= audio_dur
+                            && view
+                                .preview
+                                .as_ref()
+                                .is_some_and(|p| pos < effective_duration_ms(p));
+                        if continue_silently {
+                            view.silent_playing = true;
+                            view.silent_anchor = Some((Instant::now(), pos));
+                            view.start_silent_ticker(cx);
+                        } else {
+                            view.playhead_task = None;
+                        }
                     }
                     cx.notify();
                 });

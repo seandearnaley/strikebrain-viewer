@@ -406,6 +406,68 @@ fn stage_video_player_find_similar_seeds_stage_search(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+async fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("short_audio_long_video.mkv");
+    // 4-second video with a 500 ms embedded audio track.
+    write_sample_mkv(
+        &clip,
+        &[
+            (0, [220, 60, 60]),
+            (1_000, [60, 200, 80]),
+            (2_000, [60, 90, 220]),
+            (3_000, [220, 200, 60]),
+        ],
+        true,
+    );
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let clip_id = node(cx, &view, "short_audio_long_video.mkv");
+    click(cx, handle, row(clip_id));
+
+    // Start playing from 0 ms (audio track ends at 500 ms; video runs to 4,000 ms).
+    click(cx, handle, "video-play-toggle");
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .video_playing()
+    );
+
+    // Wait in real time past the 500 ms audio endpoint; video must keep playing silently.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        cx.run_until_parked();
+        let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+        if probe.video_position_ms() >= 600 {
+            assert!(
+                probe.video_playing(),
+                "video must continue playing silently past shorter audio track end"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "video stalled at {} ms (playing={})",
+            probe.video_position_ms(),
+            probe.video_playing()
+        );
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(60))
+            .await;
+    }
+
+    // Explicit pause still pauses cleanly after the handoff.
+    click(cx, handle, "video-play-toggle");
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .video_playing()
+    );
+}
+
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
