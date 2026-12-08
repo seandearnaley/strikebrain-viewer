@@ -1,6 +1,6 @@
 # Strikebrain Viewer
 
-A native viewer for folders of text and images, for macOS, Linux and Windows: a file tree on the left, holding as many folders as you add, where you filter and check files, and a stage on the right. Check two or more files and the stage shows them as a gallery, a grid of thumbnails and the tops of text files; open one and it fills the stage, where ← and → move through the rest. It is written in Rust on GPUI through GPUI Kit.
+A native viewer for folders of text, images, audio, and video, for macOS, Linux and Windows: a file tree on the left, holding as many folders as you add, where you filter and check files, and a stage on the right. Check two or more files and the stage shows them as a gallery, a grid of thumbnails, waveforms, contact strips, and the tops of text files; open one and it fills the stage, where ← and → move through the rest. It is written in Rust on GPUI through GPUI Kit.
 
 ## Install
 
@@ -38,15 +38,17 @@ Click a folder in the sidebar to preview its contents. Up and Down preview each 
 
 ## Search file contents
 
-Once you install the local search model, adding a top-level folder prepares its images and text for search in the background. Reopening the viewer checks those folders for changes. Browsing into a subfolder or opening an individual file doesn’t start another indexing job.
+Press **⌘K** (Ctrl+K on Windows and Linux) or click **Search** in the title bar to open full-width hybrid search across all added folders. Phase 1 matches filenames, paths, text file bodies (SQLite FTS5), and audio metadata/tags immediately with no model installed. When the local semantic model is installed, Phase 2 adds neural embeddings across images, text, audio, and video, fused via Reciprocal Rank Fusion (RRF). Narrow results by folder scope or modality (**All**, **Images**, **Audio**, **Video**, **Text**), sort by relevance, name, modification time, or size, and toggle between **Grid** and **List** views.
 
-Choose **Contents** above the search field. **File Names** returns to browsing. **Search in** starts at the added folder. Choose a subfolder to narrow the results within that folder's index. Select **All**, **Images**, or **Text**, enter a description and press Return. On first use, **Download Model** asks to install Google’s EmbeddingGemma 2 model (1.52 GB). Once installed, submitting a query searches the selected scope directly, including when folders are indexed on demand. Files and queries stay on your device.
+On first use, **Download Model** installs the default **Compact (Q8)** EmbeddingGemma 2 profile (ONNX Runtime, ~640 MB) with an optional Audio encoder module for semantic audio/soundtrack search; **Full (BF16)** remains available in **Indexes**. Right-click any file (or click **Similar** in the image, audio, or video viewer) for cross-modal **Find Similar** search with optional text refinement. Files and queries stay on your device.
 
-Results appear as a thumbnail gallery. Switch to **List** for filenames, locations and sizes. The match-count menu offers the top 20, 50 or 100 within the selected media type. **Relevance** also offers sorting those matches by name, modification time or size. Click a match to preview it. Down from the search field moves into the results, where the arrow keys browse the previews.
-
-The sidebar shows the active folder and file. Background indexing processes images first. Text is embedded in passages, so one large file can take minutes. The viewer shows its percentage and saves completed passages in the local index. An interrupted pass can reuse them when it resumes. **Indexes** in the sidebar opens folder progress, skipped files, the automatic-indexing switch and the controls for deleting an index. **More → Manage Indexes…** opens the same settings. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
+Adding a top-level folder prepares its media and text in the background; reopening the viewer checks for changes incrementally and saves per-segment checkpoints so interrupted passes resume without redoing finished work. **Indexes** in the sidebar (or **More → Manage Indexes…**) opens the Index Settings overlay for model profiles, folder progress, skipped files, pause/resume, and index cleanup. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
 
 **Show Diagnostic Log** in Index Settings reveals `content-search/diagnostics/search.jsonl` in the app’s local data directory. It records worker starts and exits, file paths and errors, elapsed times, long-document progress, and result-ranking timings. It keeps the current and previous log, up to 4 MiB each. Logging is local. If you share a log for troubleshooting, it contains names and paths from your library.
+
+## Audio & video
+
+Audio files (WAV, AIFF, FLAC, MP3, OGG Vorbis/Opus, M4A/AAC, ALAC) render waveform thumbnails with inline hover audition in folder grids and open in the **Stage Waveform Player** with scrubbing, **Space** play/pause, **L** loop, **M** mute, Auto-Audition, and BPM/key/loop-marker badges. Video files (MP4, MOV, MKV, WebM, M4V) render hover-scrubbing contact strips and open in the **Stage Video Preview Player** with timeline scrubbing and synchronized audio.
 
 ## Keys
 
@@ -60,7 +62,8 @@ The sidebar shows the active folder and file. Background indexing processes imag
 | Esc | Clear the filter | Back to the tree | Return to the folder, checked gallery, or tree | Leave, to the gallery or the file |
 | Home, End | Jump | First or last tile | Jump within text | Jump within text |
 | Page Up, Page Down | Jump | A screen of rows | Jump within text | Jump within text |
-| ⌘F | Filter | Filter | Filter | |
+| ⌘F | Filter | Filter | Find in file | |
+| ⌘K | Stage Search | Stage Search | Stage Search | |
 | ⌘O | Add folders | Add folders | Add folders | |
 | ⌘⌫ | Remove the focused folder or file row | | | |
 | ⌘[ ⌘] | Back, Forward | Back, Forward | Back, Forward | |
