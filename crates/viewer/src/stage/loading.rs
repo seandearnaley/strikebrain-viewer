@@ -43,8 +43,7 @@ impl Stage {
         if asked.search {
             self.load = None;
             self.preload = None;
-            self.audio.update(cx, super::audio::AudioView::clear);
-            self.video.update(cx, super::video::VideoView::clear);
+            self.clear_media_players(cx);
             cx.notify();
             return;
         }
@@ -55,8 +54,7 @@ impl Stage {
         if asked.folder.is_some() {
             self.load = None;
             self.preload = None;
-            self.audio.update(cx, super::audio::AudioView::clear);
-            self.video.update(cx, super::video::VideoView::clear);
+            self.clear_media_players(cx);
             self.focus_from_view(window, cx);
             self.content = Content::Blank;
             self.showing = None;
@@ -66,8 +64,7 @@ impl Stage {
         if asked.gallery {
             self.load = None;
             self.preload = None;
-            self.audio.update(cx, super::audio::AudioView::clear);
-            self.video.update(cx, super::video::VideoView::clear);
+            self.clear_media_players(cx);
             if !was.gallery {
                 self.zoom = super::zoom::Zoom::default();
                 self.focus_from_view(window, cx);
@@ -249,12 +246,6 @@ impl Stage {
         if !matches!(content, Content::Image(..)) {
             self.images.update(cx, |images, _| images.leave_stage());
         }
-        if !matches!(content, Content::Audio(_)) {
-            self.audio.update(cx, super::audio::AudioView::clear);
-        }
-        if !matches!(content, Content::Video(_)) {
-            self.video.update(cx, super::video::VideoView::clear);
-        }
         self.loads += 1;
         self.show(content, Some(showing), window, cx);
         self.reveal_fragment(window, cx);
@@ -330,6 +321,18 @@ impl Stage {
         }
     }
 
+    /// Stops and clears the Stage audio/video players and invalidates their
+    /// held stamp so returning to the same unchanged file reloads its payload
+    /// instead of hitting `Loaded::Unchanged` against an empty player.
+    fn clear_media_players(&mut self, cx: &mut Context<Self>) {
+        self.audio.update(cx, super::audio::AudioView::clear);
+        self.video.update(cx, super::video::VideoView::clear);
+        if matches!(self.content, Content::Audio(_) | Content::Video(_)) {
+            self.content = Content::Blank;
+            self.showing = None;
+        }
+    }
+
     /// Puts `content`, which shows `showing`, on the stage. Keyboard focus
     /// inside a view that is going away moves to the stage itself; it stays
     /// in a view that shows the same file in the same viewer, such as the
@@ -341,6 +344,12 @@ impl Stage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(content, Content::Audio(_)) {
+            self.audio.update(cx, super::audio::AudioView::clear);
+        }
+        if !matches!(content, Content::Video(_)) {
+            self.video.update(cx, super::video::VideoView::clear);
+        }
         let same_view = match (&self.showing, &showing) {
             (Some(was), Some(now)) => was.same_view(now),
             _ => false,

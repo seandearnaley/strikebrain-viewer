@@ -32,8 +32,18 @@ pub(crate) const VIDEO_FILE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 /// Maximum frames held in RAM for the Stage Video Preview Player.
 const MAX_STAGE_FRAMES: usize = 96;
 
+/// Maximum keyframe seek samples across long videos for the Stage Video Preview Player.
+const MAX_STAGE_SEEK_FRAMES: usize = 48;
+
 /// Maximum display dimension (width or height) for decoded Stage preview frames.
 const MAX_STAGE_DIM: u32 = 960;
+
+/// Maximum RGB pixel bytes retained in RAM while collecting decoded preview frames
+/// (96 MB), preventing 4K/high-fps streams from exhausting memory during decoding.
+const MAX_PREVIEW_RGB_BYTES: usize = 96 * 1024 * 1024;
+
+/// Maximum H.264 frames buffered in a single POC-reordering GOP before flushing.
+const MAX_REORDER_GOP: usize = 32;
 
 /// Maximum H.264 packets scanned after a coarse seek to locate the next picture.
 const MAX_PACKETS_PER_SEEK: usize = 90;
@@ -392,6 +402,112 @@ pub(crate) fn decode_video_preview(path: &Path) -> Result<VideoPreview> {
     })
 }
 
+/// Returns true when sequential packet decoding would truncate a long or
+/// high-frame-rate video before its end, so seek-based sampling across the
+/// full container duration should be used instead.
+fn should_use_seek_sampling(meta: &VideoMetadata) -> bool {
+    if meta.duration_ms == 0 {
+        return false;
+    }
+    if meta.duration_ms > 15_000 {
+        return true;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "bounded video duration and fps estimate total packet count"
+    )]
+    let estimated_packets = meta.fps.map_or_else(
+        || usize::try_from(meta.duration_ms / 33).unwrap_or(usize::MAX),
+        |fps| ((meta.duration_ms as f64 / 1000.0) * f64::from(fps)).ceil() as usize,
+    );
+    estimated_packets > MAX_SEQUENTIAL_PACKETS
+}
+
+/// Incrementally retains evenly spaced decoded video frames under both a
+/// frame-count limit and a strict RGB byte budget.
+struct BoundedFrameCollector {
+    frames: Vec<DecodedVideoFrame>,
+    max_frames: usize,
+    max_bytes: usize,
+    retained_bytes: usize,
+}
+
+impl BoundedFrameCollector {
+    fn new(max_frames: usize, max_bytes: usize) -> Self {
+        Self {
+            frames: Vec::new(),
+            max_frames: max_frames.max(1),
+            max_bytes: max_bytes.max(1),
+            retained_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, frame: DecodedVideoFrame) {
+        let frame_bytes = frame.image.as_raw().len().max(1);
+        self.retained_bytes = self.retained_bytes.saturating_add(frame_bytes);
+        self.frames.push(frame);
+        let byte_cap = (self.max_bytes / frame_bytes).max(1);
+        let cap = self.max_frames.min(byte_cap);
+        if self.frames.len() >= cap.saturating_mul(2) || self.retained_bytes > self.max_bytes {
+            let taken = std::mem::take(&mut self.frames);
+            self.frames = pick_evenly(taken, cap);
+            self.retained_bytes = self.frames.iter().map(|f| f.image.as_raw().len()).sum();
+        }
+    }
+
+    fn finish(self) -> Vec<DecodedVideoFrame> {
+        let max_frame_bytes = self
+            .frames
+            .iter()
+            .map(|f| f.image.as_raw().len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let cap = self
+            .max_frames
+            .min((self.max_bytes / max_frame_bytes).max(1));
+        pick_evenly(self.frames, cap)
+    }
+}
+
+fn decode_mjpeg_at_seek(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    time_base: Option<TimeBase>,
+    target_ms: u64,
+    max_dim: u32,
+) -> Option<DecodedVideoFrame> {
+    format
+        .seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: Time::from_millis_u64(target_ms),
+                track_id: Some(track_id),
+            },
+        )
+        .ok()?;
+    for _ in 0..MAX_PACKETS_PER_SEEK {
+        let Ok(Some(packet)) = format.next_packet() else {
+            break;
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let ts_ms = time_base.map_or(target_ms, |tb| {
+            time_to_ms(tb.calc_time_saturating(packet.pts))
+        });
+        if let Ok(img) = image::load_from_memory_with_format(&packet.data, ImageFormat::Jpeg) {
+            return Some(DecodedVideoFrame {
+                timestamp_ms: ts_ms,
+                image: resize_rgb_max(img.into_rgb8(), max_dim),
+            });
+        }
+    }
+    None
+}
+
 fn decode_mjpeg_sampled(
     format: &mut dyn FormatReader,
     track_id: u32,
@@ -400,9 +516,36 @@ fn decode_mjpeg_sampled(
     max_dim: u32,
     meta: &mut VideoMetadata,
 ) -> Vec<DecodedVideoFrame> {
+    if should_use_seek_sampling(meta) {
+        let seek_targets = seek_targets_for_request(meta.duration_ms, max_frames);
+        let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+        let mut last_ts = None;
+        for ts_ms in seek_targets {
+            if let Some(frame) = decode_mjpeg_at_seek(format, track_id, time_base, ts_ms, max_dim) {
+                if last_ts == Some(frame.timestamp_ms) {
+                    continue;
+                }
+                last_ts = Some(frame.timestamp_ms);
+                collector.push(frame);
+            }
+        }
+        let frames = collector.finish();
+        if !frames.is_empty() {
+            return frames;
+        }
+        let _rewound = format.seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: Time::from_millis_u64(0),
+                track_id: Some(track_id),
+            },
+        );
+    }
+
     let mut raw_packets: Vec<(u64, Box<[u8]>)> = Vec::new();
     let mut last_end_ms = 0u64;
     let mut packet_idx = 0u64;
+    let packet_cap = max_frames.max(1).saturating_mul(2);
 
     while let Ok(Some(packet)) = format.next_packet() {
         if packet.track_id != track_id {
@@ -415,7 +558,10 @@ fn decode_mjpeg_sampled(
         last_end_ms = last_end_ms.max(ts_ms.saturating_add(dur_ms));
         packet_idx += 1;
         raw_packets.push((ts_ms, packet.data));
-        if raw_packets.len() >= MAX_SEQUENTIAL_PACKETS * 4 {
+        if raw_packets.len() >= packet_cap {
+            raw_packets = pick_evenly(raw_packets, max_frames.max(1));
+        }
+        if packet_idx >= (MAX_SEQUENTIAL_PACKETS as u64) * 4 {
             break;
         }
     }
@@ -436,17 +582,25 @@ fn decode_mjpeg_sampled(
     }
 
     let chosen = pick_evenly(raw_packets, max_frames);
-    let mut out = Vec::with_capacity(chosen.len());
+    let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
     for (ts_ms, data) in chosen {
         if let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Jpeg) {
             let rgb = resize_rgb_max(img.into_rgb8(), max_dim);
-            out.push(DecodedVideoFrame {
+            collector.push(DecodedVideoFrame {
                 timestamp_ms: ts_ms,
                 image: rgb,
             });
         }
     }
-    out
+    collector.finish()
+}
+
+fn seek_targets_for_request(duration_ms: u64, max_frames: usize) -> Vec<u64> {
+    if max_frames > 24 {
+        stage_target_timestamps(duration_ms, max_frames.min(MAX_STAGE_SEEK_FRAMES))
+    } else {
+        target_timestamps(duration_ms, max_frames)
+    }
 }
 
 fn decode_h264_sampled(
@@ -465,18 +619,25 @@ fn decode_h264_sampled(
         .or_else(|| params.extra_data.first())
         .map(|e| e.data.as_ref());
 
-    // For long videos (>15 s) with a known duration, seek directly to target
-    // timestamps so thumbnails & index frames stay fast even on 2-hour movies.
-    if meta.duration_ms > 15_000 && max_frames <= 24 {
-        let seek_targets = target_timestamps(meta.duration_ms, max_frames);
-        let mut seek_frames = Vec::with_capacity(seek_targets.len());
+    // For long or high-fps videos where sequential decoding would truncate
+    // before the end, seek directly across the full container duration for
+    // thumbnails, indexing, and Stage previews alike.
+    if should_use_seek_sampling(meta) {
+        let seek_targets = seek_targets_for_request(meta.duration_ms, max_frames);
+        let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+        let mut last_ts = None;
         for ts_ms in seek_targets {
             if let Some(frame) =
                 decode_h264_at_seek(format, track_id, avcc_bytes, time_base, ts_ms, max_dim)
             {
-                seek_frames.push(frame);
+                if last_ts == Some(frame.timestamp_ms) {
+                    continue;
+                }
+                last_ts = Some(frame.timestamp_ms);
+                collector.push(frame);
             }
         }
+        let seek_frames = collector.finish();
         if !seek_frames.is_empty() {
             return seek_frames;
         }
@@ -559,7 +720,7 @@ fn decode_h264_at_seek(
             if let Ok(Some(frame)) = decoder.decode_nal(nal) {
                 return Some(DecodedVideoFrame {
                     timestamp_ms: last_ts,
-                    image: resize_rgb_max(yuv_frame_to_rgb(&frame), max_dim),
+                    image: yuv_frame_to_rgb_scaled(&frame, max_dim),
                 });
             }
         }
@@ -568,14 +729,14 @@ fn decode_h264_at_seek(
             if let Some(frame) = decoder.flush() {
                 return Some(DecodedVideoFrame {
                     timestamp_ms: ts_ms,
-                    image: resize_rgb_max(yuv_frame_to_rgb(&frame), max_dim),
+                    image: yuv_frame_to_rgb_scaled(&frame, max_dim),
                 });
             }
         }
     }
     decoder.flush().map(|frame| DecodedVideoFrame {
         timestamp_ms: last_ts,
-        image: resize_rgb_max(yuv_frame_to_rgb(&frame), max_dim),
+        image: yuv_frame_to_rgb_scaled(&frame, max_dim),
     })
 }
 
@@ -589,16 +750,20 @@ fn decode_h264_sequential(
     meta: &mut VideoMetadata,
 ) -> Vec<DecodedVideoFrame> {
     let (mut decoder, length_size) = make_h264_decoder(avcc_bytes);
-    let mut gop: Vec<(i32, u64, H264Frame)> = Vec::new();
-    let mut pictures: Vec<(u64, H264Frame)> = Vec::new();
+    let mut gop: Vec<(i32, u64, RgbImage)> = Vec::new();
+    let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+    let mut decoded_count = 0usize;
     let mut prev_ts = 0u64;
     let mut last_end_ms = 0u64;
     let mut packets_read = 0usize;
 
-    let flush_gop = |gop: &mut Vec<(i32, u64, H264Frame)>, out: &mut Vec<(u64, H264Frame)>| {
+    let flush_gop = |gop: &mut Vec<(i32, u64, RgbImage)>, collector: &mut BoundedFrameCollector| {
         gop.sort_by_key(|(poc, _, _)| *poc);
-        for (_, ts, frame) in gop.drain(..) {
-            out.push((ts, frame));
+        for (_, timestamp_ms, image) in gop.drain(..) {
+            collector.push(DecodedVideoFrame {
+                timestamp_ms,
+                image,
+            });
         }
     };
 
@@ -624,41 +789,100 @@ fn decode_h264_sequential(
         for nal in &nals {
             let is_idr = nal.nal_unit_type == NalUnitType::SliceIdr;
             if let Ok(Some(frame)) = decoder.decode_nal(nal) {
-                gop.push((frame.pic_order_cnt, prev_ts, frame));
+                // Convert and downscale immediately so full-resolution YUV planes
+                // are dropped before retaining the picture.
+                let poc = frame.pic_order_cnt;
+                let scaled = yuv_frame_to_rgb_scaled(&frame, max_dim);
+                drop(frame);
+                gop.push((poc, prev_ts, scaled));
+                decoded_count += 1;
             }
-            if is_idr && !gop.is_empty() {
-                flush_gop(&mut gop, &mut pictures);
+            if !gop.is_empty() && (is_idr || gop.len() >= MAX_REORDER_GOP) {
+                flush_gop(&mut gop, &mut collector);
             }
         }
         prev_ts = ts_ms;
     }
     if let Some(frame) = decoder.flush() {
-        gop.push((frame.pic_order_cnt, prev_ts, frame));
+        let poc = frame.pic_order_cnt;
+        let scaled = yuv_frame_to_rgb_scaled(&frame, max_dim);
+        drop(frame);
+        gop.push((poc, prev_ts, scaled));
+        decoded_count += 1;
     }
-    flush_gop(&mut gop, &mut pictures);
+    flush_gop(&mut gop, &mut collector);
 
     if meta.duration_ms == 0 && last_end_ms > 0 {
         meta.duration_ms = last_end_ms;
     }
-    if meta.fps.is_none() && pictures.len() > 1 && meta.duration_ms > 0 {
+    if meta.fps.is_none() && decoded_count > 1 && meta.duration_ms > 0 {
         #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
             reason = "estimated fps from decoded frame count"
         )]
-        let est = (pictures.len() as f64 / (meta.duration_ms as f64 / 1000.0)) as f32;
+        let est = (decoded_count as f64 / (meta.duration_ms as f64 / 1000.0)) as f32;
         if (1.0..=240.0).contains(&est) {
             meta.fps = Some(est);
         }
     }
 
-    pick_evenly(pictures, max_frames)
-        .into_iter()
-        .map(|(ts_ms, frame)| DecodedVideoFrame {
-            timestamp_ms: ts_ms,
-            image: resize_rgb_max(yuv_frame_to_rgb(&frame), max_dim),
-        })
-        .collect()
+    collector.finish()
+}
+
+/// Converts a decoded `rust_h264` YUV frame directly into a display-sized
+/// `RgbImage` bounded by `max_dim`, avoiding a full-resolution RGB allocation
+/// on 4K/8K frames.
+#[expect(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    reason = "clamped 0..=255 RGB channel values and bounded target dimensions"
+)]
+pub(crate) fn yuv_frame_to_rgb_scaled(frame: &H264Frame, max_dim: u32) -> RgbImage {
+    let src_w = frame.width;
+    let src_h = frame.height;
+    if max_dim == 0 || (src_w <= max_dim && src_h <= max_dim) || src_w == 0 || src_h == 0 {
+        return yuv_frame_to_rgb(frame);
+    }
+    let scale = f64::from(max_dim) / f64::from(src_w.max(src_h));
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+    let src_width = src_w as usize;
+    let src_height = src_h as usize;
+    let dst_width = dst_w as usize;
+    let dst_height = dst_h as usize;
+    let chroma_w = frame.chroma_width() as usize;
+    let shift_y = usize::from(frame.chroma_format == ChromaFormat::Yuv420);
+    let bit_shift = frame.bit_depth.saturating_sub(8);
+    let mut rgb = vec![0u8; dst_width.saturating_mul(dst_height).saturating_mul(3)];
+
+    for dst_row in 0..dst_height {
+        let src_row = (((dst_row * 2 + 1) * src_height) / (dst_height * 2)).min(src_height - 1);
+        let chroma_row = (src_row >> shift_y) * chroma_w;
+        let luma_row = src_row * src_width;
+        for dst_col in 0..dst_width {
+            let src_col = (((dst_col * 2 + 1) * src_width) / (dst_width * 2)).min(src_width - 1);
+            let chroma_col = src_col >> 1;
+            let luma_sample = i32::from(frame.sample(&frame.y, luma_row + src_col) >> bit_shift);
+            let blue_diff = i32::from(frame.sample(&frame.u, chroma_row + chroma_col) >> bit_shift);
+            let red_diff = i32::from(frame.sample(&frame.v, chroma_row + chroma_col) >> bit_shift);
+
+            let luma = (luma_sample - 16).max(0);
+            let chroma_u = blue_diff - 128;
+            let chroma_v = red_diff - 128;
+
+            let red = ((298 * luma + 459 * chroma_v + 128) >> 8).clamp(0, 255) as u8;
+            let green =
+                ((298 * luma - 55 * chroma_u - 136 * chroma_v + 128) >> 8).clamp(0, 255) as u8;
+            let blue = ((298 * luma + 541 * chroma_u + 128) >> 8).clamp(0, 255) as u8;
+
+            let out = (dst_row * dst_width + dst_col) * 3;
+            rgb[out] = red;
+            rgb[out + 1] = green;
+            rgb[out + 2] = blue;
+        }
+    }
+    RgbImage::from_raw(dst_w, dst_h, rgb).unwrap_or_else(|| RgbImage::new(dst_w, dst_h))
 }
 
 /// Converts a decoded `rust_h264` YUV (8-bit or 10-bit, 4:2:0 or 4:2:2) frame
@@ -863,6 +1087,21 @@ fn target_timestamps(duration_ms: u64, count: usize) -> Vec<u64> {
     let span = duration_ms.saturating_sub(start.saturating_mul(2)).max(1);
     (0..count)
         .map(|i| start + span.saturating_mul(i as u64) / ((count - 1) as u64))
+        .collect()
+}
+
+/// Full-range target timestamps for the Stage Video Preview Player (`0%..98%`)
+/// so playback starts at frame 0 and scrubbing reaches the end of long videos.
+fn stage_target_timestamps(duration_ms: u64, count: usize) -> Vec<u64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if duration_ms == 0 || count == 1 {
+        return vec![0];
+    }
+    let end = duration_ms.saturating_mul(98) / 100;
+    (0..count)
+        .map(|i| end.saturating_mul(i as u64) / ((count - 1) as u64))
         .collect()
 }
 
@@ -1287,6 +1526,146 @@ mod tests {
         assert!(
             last[2] > 180 && last[0] < 80,
             "last frame should be blue: {last:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_frame_collector_enforces_frame_and_byte_budgets_incrementally() {
+        // Each 100×100 RGB frame is 30,000 bytes; budget 150,000 bytes caps at 5 frames.
+        let mut collector = BoundedFrameCollector::new(96, 150_000);
+        for i in 0..450u64 {
+            collector.push(DecodedVideoFrame {
+                timestamp_ms: i * 33,
+                image: RgbImage::new(100, 100),
+            });
+            assert!(
+                collector.retained_bytes <= 150_000,
+                "retained bytes exceeded budget mid-stream: {}",
+                collector.retained_bytes
+            );
+        }
+        let frames = collector.finish();
+        assert!(frames.len() <= 5);
+        assert_eq!(frames.first().unwrap().timestamp_ms, 0);
+        assert!(frames.last().unwrap().timestamp_ms >= 10_000);
+    }
+
+    #[test]
+    fn yuv_frame_to_rgb_scaled_downscales_directly_preserving_aspect_and_color() {
+        let frame = H264Frame {
+            width: 320,
+            height: 180,
+            y: vec![235; 320 * 180],
+            u: vec![128; 160 * 90],
+            v: vec![128; 160 * 90],
+            pic_order_cnt: 0,
+            chroma_format: ChromaFormat::Yuv420,
+            bit_depth: 8,
+        };
+        let scaled = yuv_frame_to_rgb_scaled(&frame, 80);
+        assert_eq!(scaled.dimensions(), (80, 45));
+        let p = scaled.get_pixel(40, 22);
+        assert!(p[0] >= 250 && p[1] >= 250 && p[2] >= 250, "got {p:?}");
+    }
+
+    #[test]
+    fn should_use_seek_sampling_covers_long_videos_and_high_fps_clips() {
+        let short_30fps = VideoMetadata {
+            duration_ms: 8_000,
+            fps: Some(30.0),
+            ..VideoMetadata::default()
+        };
+        assert!(!should_use_seek_sampling(&short_30fps));
+
+        let long_60s = VideoMetadata {
+            duration_ms: 60_000,
+            fps: Some(30.0),
+            ..VideoMetadata::default()
+        };
+        assert!(should_use_seek_sampling(&long_60s));
+
+        let high_fps_10s = VideoMetadata {
+            duration_ms: 10_000,
+            fps: Some(60.0),
+            ..VideoMetadata::default()
+        };
+        assert!(should_use_seek_sampling(&high_fps_10s));
+
+        // Stage preview requests (`MAX_STAGE_FRAMES`) span 0%..98% across long videos.
+        let targets = seek_targets_for_request(60_000, MAX_STAGE_FRAMES);
+        assert_eq!(targets.len(), MAX_STAGE_SEEK_FRAMES);
+        assert_eq!(targets[0], 0);
+        assert!(*targets.last().unwrap() >= 58_000);
+    }
+
+    #[test]
+    fn decodes_long_h264_stage_preview_across_full_duration_when_ffmpeg_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("long_h264.mp4");
+        // 20-second 30-fps H.264 clip (600 frames > MAX_SEQUENTIAL_PACKETS):
+        // first 10 s red, final 10 s blue.
+        let generated = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=10:r=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:d=10:r=30",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "30",
+            ])
+            .arg(&mp4)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let Ok(status) = generated else {
+            return;
+        };
+        if !status.success() {
+            return;
+        }
+        let mut format = open_container(&mp4).expect("isomp4 opens long H.264 MP4");
+        let (mut meta, track_id, params, time_base) =
+            read_container_info(format.as_mut()).expect("read long H.264 metadata");
+        assert!(meta.duration_ms >= 19_000);
+        let frames = decode_h264_sampled(
+            format.as_mut(),
+            track_id,
+            &params,
+            time_base,
+            MAX_STAGE_FRAMES,
+            MAX_STAGE_DIM,
+            &mut meta,
+        );
+        let first = frames.first().expect("first frame");
+        let last = frames.last().expect("last frame");
+        assert!(
+            last.timestamp_ms >= 16_000,
+            "expected Stage preview to sample past 16s of 20s video, last ts was {} ms",
+            last.timestamp_ms
+        );
+        let p0 = first.image.get_pixel(32, 32);
+        let p_end = last.image.get_pixel(32, 32);
+        assert!(p0[0] > 180 && p0[2] < 80, "start should be red: {p0:?}");
+        assert!(
+            p_end[2] > 180 && p_end[0] < 80,
+            "end should be blue: {p_end:?}"
         );
     }
 }

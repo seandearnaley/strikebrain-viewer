@@ -385,6 +385,25 @@ fn stage_video_player_find_similar_seeds_stage_search(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+
+    // Esc clears seed chip, second Esc returns to the unchanged video file:
+    // Stage Video Preview Player must reload cleanly instead of showing blank.
+    press(cx, handle, "escape");
+    press(cx, handle, "escape");
+    assert!(!read(cx, &view, AppState::shows_search));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("video-frame").is_some(),
+            "video player must reload after returning from Search"
+        );
+    })
+    .unwrap();
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .video_frames()
+            >= 2
+    );
 }
 
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {

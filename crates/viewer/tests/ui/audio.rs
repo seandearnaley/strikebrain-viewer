@@ -382,6 +382,62 @@ fn stage_search_audio_pill_metadata_fts_and_inline_audition(cx: &mut TestAppCont
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn returning_from_search_and_gallery_reloads_unchanged_audio_player(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kick = dir.path().join("kick.wav");
+    let snare = dir.path().join("snare.wav");
+    write_sample_wav(&kick, 48_000, 600, 58.0, Some(128.0), None);
+    write_sample_wav(&snare, 48_000, 400, 220.0, None, None);
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let kick_id = node(cx, &view, "kick.wav");
+    let snare_id = node(cx, &view, "snare.wav");
+
+    // 1. Open audio file -> enter Search (⌘K) -> Esc back: waveform player reloads cleanly.
+    click(cx, handle, row(kick_id));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("audio-waveform").visible());
+        w.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(read(cx, &view, AppState::shows_search));
+    press(cx, handle, "escape");
+    assert!(!read(cx, &view, AppState::shows_search));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("audio-waveform").is_some(),
+            "audio player must reload after returning from Search"
+        );
+    })
+    .unwrap();
+
+    // 2. Check two files (enters Gallery) -> open kick.wav tile: waveform player reloads cleanly.
+    cx.update_window(handle, |_, w, cx| {
+        w.within(row(kick_id)).click("check", cx);
+        w.within(row(snare_id)).click("check", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(read(cx, &view, AppState::shows_gallery));
+    click(cx, handle, ("tile", kick_id.index()));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("audio-waveform").is_some(),
+            "audio player must reload after returning from Gallery"
+        );
+    })
+    .unwrap();
+}
+
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
