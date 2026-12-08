@@ -232,12 +232,19 @@ fn kinds_pass_images_or_text_by_extension() {
         "g.tar.gz",
         ".env",
         "dir/h.webp",
+        "samples/kick.wav",
+        "samples/pad.FLAC",
     ];
     let (tree, images) = run(&paths, "", KindFilter::Images);
     assert!(images.is_active());
     assert_eq!(
         visible(&tree, &images),
         ["dir", "dir/h.webp", "a.png", "b.PNG", "f.svg"]
+    );
+    let (tree, audio) = run(&paths, "", KindFilter::Audio);
+    assert_eq!(
+        visible(&tree, &audio),
+        ["samples", "samples/kick.wav", "samples/pad.FLAC"]
     );
     let (tree, text) = run(&paths, "", KindFilter::Text);
     assert_eq!(visible(&tree, &text), [".env", "c.rs", "d"]);
@@ -389,7 +396,14 @@ const TERMS: [&str; 34] = [
 fn queries() -> impl Strategy<Value = (String, KindFilter)> {
     (
         prop::collection::vec(prop::sample::select(&TERMS[..]), 0..4),
-        prop::sample::select(&[KindFilter::All, KindFilter::Images, KindFilter::Text][..]),
+        prop::sample::select(
+            &[
+                KindFilter::All,
+                KindFilter::Images,
+                KindFilter::Audio,
+                KindFilter::Text,
+            ][..],
+        ),
     )
         .prop_map(|(terms, kind)| (terms.join(" "), kind))
 }

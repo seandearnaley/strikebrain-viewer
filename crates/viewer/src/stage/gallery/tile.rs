@@ -11,9 +11,10 @@
 use std::rc::Rc;
 
 use explorer::{Check, Kind, NodeId};
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, IntoElement, MouseButton, ObjectFit, ParentElement as _,
     Pixels, RenderOnce, Role, SharedString, Size, StatefulInteractiveElement, Styled as _,
@@ -51,6 +52,11 @@ pub(crate) enum Focus {
     Ringed,
 }
 
+struct TileAudition {
+    playing: bool,
+    on_toggle: ToggleHandler,
+}
+
 /// One tile, built fresh each frame.
 #[derive(IntoElement)]
 pub(crate) struct Tile {
@@ -73,6 +79,7 @@ pub(crate) struct Tile {
     on_click: Handler,
     on_toggle_check: Option<ToggleHandler>,
     on_hover: Option<HoverHandler>,
+    audition: Option<TileAudition>,
     context_menu: Option<MenuBuilder>,
 }
 
@@ -102,8 +109,22 @@ impl Tile {
             on_click: Rc::new(on_click),
             on_toggle_check: None,
             on_hover: None,
+            audition: None,
             context_menu: None,
         }
+    }
+
+    /// Attaches an inline hover audition toggle callback for audio tiles.
+    pub(crate) fn audition(
+        mut self,
+        playing: bool,
+        on_audition: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.audition = Some(TileAudition {
+            playing,
+            on_toggle: Rc::new(on_audition),
+        });
+        self
     }
 
     pub(crate) fn context_menu(
@@ -199,6 +220,12 @@ impl Tile {
                     .child(img(image).size_full().object_fit(fit))
                     .into_any_element()
             }
+            Look::Audio {
+                image,
+                duration_ms,
+                bpm,
+                musical_key,
+            } => self.render_audio_content(image, duration_ms, bpm, musical_key, cx),
             Look::Text(head) => div()
                 .id("tile-text")
                 .test_support()
@@ -350,6 +377,137 @@ impl Tile {
         )
     }
 
+    fn render_audio_content(
+        &self,
+        image: std::sync::Arc<gpui_kit::RenderImage>,
+        duration_ms: u64,
+        bpm: Option<u32>,
+        musical_key: Option<String>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let duration: SharedString =
+            crate::audio::format_duration_ms(duration_ms, duration_ms < 10_000).into();
+        let meta_tag: Option<SharedString> = match (bpm, musical_key) {
+            (Some(b), Some(k)) => Some(format!("{b} · {k}").into()),
+            (Some(b), None) => Some(format!("{b} BPM").into()),
+            (None, Some(k)) => Some(k.into()),
+            (None, None) => None,
+        };
+        div()
+            .id("tile-audio")
+            .test_support()
+            .role(Role::Image)
+            .aria_label(format!("Waveform {}", self.name))
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .absolute()
+                    .inset(INSET)
+                    .flex()
+                    .child(img(image).size_full().object_fit(ObjectFit::ScaleDown)),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .bottom_1p5()
+                    .left_1p5()
+                    .right_1p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(div().min_w_0().when_some(meta_tag, |slot, tag| {
+                        slot.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.background.opacity(0.84))
+                                .text_size(px(10.))
+                                .line_height(px(12.))
+                                .font_features(TABULAR_FIGURES.clone())
+                                .text_color(theme.primary)
+                                .truncate()
+                                .child(tag),
+                        )
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.background.opacity(0.84))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .font_features(TABULAR_FIGURES.clone())
+                            .text_color(theme.foreground)
+                            .child(duration),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn quick_audition(&self, cx: &App) -> Option<AnyElement> {
+        let audition = self.audition.as_ref()?;
+        let playing = audition.playing;
+        let on_audition = Rc::clone(&audition.on_toggle);
+        if !playing && !self.reveal_check && self.focus != Focus::Ringed {
+            return None;
+        }
+        let theme = cx.theme();
+        let icon = if playing {
+            AssetIcon::Pause
+        } else {
+            AssetIcon::Play
+        };
+        let label = if playing {
+            format!("Stop {}", self.name)
+        } else {
+            format!("Play {}", self.name)
+        };
+        Some(
+            div()
+                .id(("tile-audition", self.id.index()))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(label)
+                .absolute()
+                .top_2()
+                .left_2()
+                .size_6()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .shadow_xs()
+                .bg(if playing {
+                    theme.primary
+                } else {
+                    theme.background.opacity(0.92)
+                })
+                .border_1()
+                .border_color(if playing { theme.primary } else { theme.border })
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_audition(window, cx);
+                })
+                .child(Icon::new(icon).size_3().text_color(if playing {
+                    theme.primary_foreground
+                } else {
+                    theme.foreground
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The 4:3 frame and, after a key press, the focus ring around it.
     fn frame(&self, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
@@ -377,6 +535,7 @@ impl Tile {
                         }
                     })
                     .children(self.content(cx))
+                    .children(self.quick_audition(cx))
                     .children(self.quick_checkbox(cx)),
             )
             .when(self.focus == Focus::Ringed, |frame| {

@@ -1224,9 +1224,157 @@ fn main() {
             &dir,
             &format!("deep-breadcrumbs-{suffix}"),
         ));
+
+        // Audio sample library folder grid + Stage Waveform Player (ENG-15).
+        let audio_tmp = tempfile::tempdir().expect("audio shot dir");
+        let samples_dir = audio_tmp.path().join("808-Sample-Pack");
+        std::fs::create_dir(&samples_dir).expect("create audio folder");
+        write_shot_wav(
+            &samples_dir.join("01_Kick_Sub_128bpm_Fm.wav"),
+            48_000,
+            1_400,
+            55.0,
+            true,
+            Some(128.0),
+            Some((2_400, 48_000)),
+        );
+        write_shot_wav(
+            &samples_dir.join("02_Snare_Crisp_128bpm.wav"),
+            48_000,
+            900,
+            240.0,
+            false,
+            None,
+            None,
+        );
+        write_shot_wav(
+            &samples_dir.join("03_Analog_Pad_124bpm_Cmin.wav"),
+            44_100,
+            2_200,
+            196.0,
+            true,
+            Some(124.0),
+            None,
+        );
+        write_shot_wav(
+            &samples_dir.join("04_HiHat_Closed.wav"),
+            48_000,
+            450,
+            880.0,
+            false,
+            None,
+            None,
+        );
+        let mut cx = context();
+        let (handle, view) = open_sized(
+            &mut cx,
+            Launch::Folders(vec![samples_dir]),
+            size(px(960.), px(580.)),
+        );
+        let root_node = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0]
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.click(("row", root_node.index()), cx)
+        })
+        .expect("open audio folder gallery");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("pump audio thumbnails");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("audio-folder-{suffix}"),
+        ));
+
+        let kick_node = node(&mut cx, &view, "01_Kick_Sub_128bpm_Fm.wav");
+        cx.update_window(handle, |_, window, cx| window.click(kick_node, cx))
+            .expect("open audio player");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("audio-player-{suffix}"),
+        ));
     }
 
     for path in written {
         println!("wrote {}", path.display());
     }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "synthetic WAV fixture for offscreen audio screenshots"
+)]
+fn write_shot_wav(
+    path: &Path,
+    sample_rate: u32,
+    duration_ms: u32,
+    freq_hz: f32,
+    sustained: bool,
+    acid_bpm: Option<f32>,
+    smpl_loop: Option<(u32, u32)>,
+) {
+    let frames = (u64::from(sample_rate) * u64::from(duration_ms) / 1000) as usize;
+    let mut seed = 0x51A7_1234_u32;
+    let samples: Vec<i16> = (0..frames)
+        .map(|i| {
+            let t = i as f32 / sample_rate as f32;
+            let norm = i as f32 / frames.max(1) as f32;
+            let env = if sustained {
+                (norm * 6.0).min(1.0)
+                    * ((1.0 - norm) * 4.0).min(1.0)
+                    * (0.55 + 0.45 * (norm * 14.0).sin().abs())
+            } else {
+                (-t * 6.5).exp()
+            };
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((seed >> 8) as f32 / (1_u32 << 24) as f32) * 2.0 - 1.0;
+            let tone = (std::f32::consts::TAU * freq_hz * t).sin() * 0.78 + noise * 0.22;
+            (tone * env * 29_000.0) as i16
+        })
+        .collect();
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WAVEfmt ");
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&sample_rate.to_le_bytes());
+    body.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    body.extend_from_slice(&2u16.to_le_bytes());
+    body.extend_from_slice(&16u16.to_le_bytes());
+    if let Some(bpm) = acid_bpm {
+        body.extend_from_slice(b"acid");
+        body.extend_from_slice(&24u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 20]);
+        body.extend_from_slice(&bpm.to_le_bytes());
+    }
+    if let Some((start, end)) = smpl_loop {
+        body.extend_from_slice(b"smpl");
+        body.extend_from_slice(&60u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 28]);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 12]);
+        body.extend_from_slice(&start.to_le_bytes());
+        body.extend_from_slice(&end.to_le_bytes());
+        body.extend_from_slice(&[0u8; 8]);
+    }
+    body.extend_from_slice(b"data");
+    body.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in samples {
+        body.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    std::fs::write(path, out).expect("write shot wav");
 }

@@ -30,7 +30,12 @@ enum Step {
     AskGallery(usize),
 }
 
-const KINDS: [KindFilter; 3] = [KindFilter::All, KindFilter::Images, KindFilter::Text];
+const KINDS: [KindFilter; 4] = [
+    KindFilter::All,
+    KindFilter::Images,
+    KindFilter::Audio,
+    KindFilter::Text,
+];
 const TEXTS: [&str; 9] = ["", "src", "a", ".md", "-src", "e b", "-x.d", "2", "k"];
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {

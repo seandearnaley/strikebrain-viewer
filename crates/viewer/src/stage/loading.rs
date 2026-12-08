@@ -42,6 +42,7 @@ impl Stage {
         if asked.search {
             self.load = None;
             self.preload = None;
+            self.audio.update(cx, super::audio::AudioView::clear);
             cx.notify();
             return;
         }
@@ -52,6 +53,7 @@ impl Stage {
         if asked.folder.is_some() {
             self.load = None;
             self.preload = None;
+            self.audio.update(cx, super::audio::AudioView::clear);
             self.focus_from_view(window, cx);
             self.content = Content::Blank;
             self.showing = None;
@@ -61,6 +63,7 @@ impl Stage {
         if asked.gallery {
             self.load = None;
             self.preload = None;
+            self.audio.update(cx, super::audio::AudioView::clear);
             if !was.gallery {
                 self.zoom = super::zoom::Zoom::default();
                 self.focus_from_view(window, cx);
@@ -168,8 +171,10 @@ impl Stage {
             Loaded::Unchanged => {
                 // The same file as on the stage, unchanged: its view stays
                 // as it is, scrolled, with its selection and focus.
-                if let Content::Image(shown, _) | Content::Markdown(shown) | Content::Code(shown) =
-                    &mut self.content
+                if let Content::Image(shown, _)
+                | Content::Audio(shown)
+                | Content::Markdown(shown)
+                | Content::Code(shown) = &mut self.content
                 {
                     shown.staged = file.staged;
                 }
@@ -184,6 +189,20 @@ impl Stage {
                 });
                 let showing = Showing::new(&file, Viewer::Image, Some(stamp));
                 (Content::Image(file, stamp.len()), showing)
+            }
+            Loaded::Audio { stamp, decoded } => {
+                self.audio.update(cx, |audio, cx| {
+                    audio.show(
+                        Arc::clone(&file.path),
+                        file.name.clone(),
+                        stamp.len(),
+                        *decoded,
+                        0,
+                        cx,
+                    );
+                });
+                let showing = Showing::new(&file, Viewer::Audio, Some(stamp));
+                (Content::Audio(file), showing)
             }
             Loaded::Text {
                 viewer,
@@ -231,6 +250,9 @@ impl Stage {
         };
         if !matches!(content, Content::Image(..)) {
             self.images.update(cx, |images, _| images.leave_stage());
+        }
+        if !matches!(content, Content::Audio(_)) {
+            self.audio.update(cx, super::audio::AudioView::clear);
         }
         self.loads += 1;
         self.show(content, Some(showing), window, cx);

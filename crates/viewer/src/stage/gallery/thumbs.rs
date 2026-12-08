@@ -36,6 +36,13 @@ const ENTRY_BYTES: usize = 256;
 pub(crate) enum Look {
     /// A picture, scaled down to fit the tile.
     Picture(Arc<RenderImage>),
+    /// A cached waveform thumbnail for an audio file, plus lightweight specs.
+    Audio {
+        image: Arc<RenderImage>,
+        duration_ms: u64,
+        bpm: Option<u32>,
+        musical_key: Option<String>,
+    },
     /// The top of a text file.
     Text(SharedString),
     /// The file's kind: the file view cannot show it.
@@ -46,6 +53,13 @@ impl std::fmt::Debug for Look {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Picture(image) => f.debug_tuple("Picture").field(&image.size(0)).finish(),
+            Self::Audio {
+                image, duration_ms, ..
+            } => f
+                .debug_struct("Audio")
+                .field("size", &image.size(0))
+                .field("duration_ms", duration_ms)
+                .finish_non_exhaustive(),
             Self::Text(head) => f.debug_tuple("Text").field(&head.len()).finish(),
             Self::Icon => f.write_str("Icon"),
         }
@@ -149,12 +163,30 @@ impl Thumbs {
                 image,
                 whole,
             } => (Look::Picture(image), Some(stamp), whole),
+            Read::Audio {
+                stamp,
+                image,
+                duration_ms,
+                bpm,
+                musical_key,
+            } => (
+                Look::Audio {
+                    image,
+                    duration_ms,
+                    bpm,
+                    musical_key,
+                },
+                Some(stamp),
+                true,
+            ),
             Read::Text { stamp, head } => (Look::Text(head), Some(stamp), false),
             Read::Unsupported { stamp } => (Look::Icon, stamp, false),
         };
         let cost = ENTRY_BYTES
             + match &look {
-                Look::Picture(image) => image.as_bytes(0).map_or(0, <[u8]>::len),
+                Look::Picture(image) | Look::Audio { image, .. } => {
+                    image.as_bytes(0).map_or(0, <[u8]>::len)
+                }
                 Look::Text(head) => head.len(),
                 Look::Icon => 0,
             };
@@ -169,7 +201,7 @@ impl Thumbs {
             .insert(path, entry, cost)
             .into_iter()
             .filter_map(|evicted| match evicted.look {
-                Look::Picture(image) => Some(image),
+                Look::Picture(image) | Look::Audio { image, .. } => Some(image),
                 Look::Text(_) | Look::Icon => None,
             })
             .collect()
@@ -180,7 +212,7 @@ impl Thumbs {
         self.cache
             .drain()
             .filter_map(|entry| match entry.look {
-                Look::Picture(image) => Some(image),
+                Look::Picture(image) | Look::Audio { image, .. } => Some(image),
                 Look::Text(_) | Look::Icon => None,
             })
             .collect()
@@ -201,7 +233,7 @@ impl Thumbs {
         self.cache
             .iter()
             .filter_map(|(_, entry)| match &entry.look {
-                Look::Picture(image) => {
+                Look::Picture(image) | Look::Audio { image, .. } => {
                     let size = image.size(0);
                     Some((
                         u32::try_from(size.width.0).unwrap_or_default(),

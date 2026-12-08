@@ -1,0 +1,690 @@
+//! The Stage Waveform Player (`ENG-15`): high-DPI interactive peak/RMS waveform
+//! canvas with click-and-drag scrubbing, low-latency playback, Space play/stop,
+//! `L` loop toggle, Auto-Audition for zero-friction sample library browsing,
+//! volume/mute controls, and technical + musical metadata display.
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use explorer::format_size;
+use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PaintQuad, ParentElement as _, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    canvas, div, point, prelude::*, px, size,
+};
+
+use crate::audio::{AudioEngine, DecodedAudio, WaveformPeaks, format_duration_ms};
+use crate::theme::TABULAR_FIGURES;
+
+/// Horizontal padding inside the waveform canvas so click-to-seek aligns
+/// pixel-for-pixel with the painted waveform bars and playhead.
+const WAVEFORM_PAD_X: f32 = 14.0;
+
+/// Playhead redraw interval while playing (~30 fps; idle = 0 wakeups).
+const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
+
+/// Stage entity that renders the active audio file's waveform player and
+/// synchronizes with the shared [`AudioEngine`].
+pub(crate) struct AudioView {
+    engine: AudioEngine,
+    path: Option<Arc<Path>>,
+    name: SharedString,
+    file_size: u64,
+    decoded: Option<DecodedAudio>,
+    waveform_bounds: Rc<Cell<Bounds<Pixels>>>,
+    volume: Entity<SliderState>,
+    _volume_sub: Subscription,
+    playhead_task: Option<Task<()>>,
+}
+
+impl AudioView {
+    pub(crate) fn new(engine: AudioEngine, cx: &mut Context<Self>) -> Self {
+        let initial_vol = engine.snapshot().volume;
+        let volume = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.05)
+                .default_value(initial_vol)
+        });
+        let volume_sub = cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(val) = *event {
+                this.engine.set_volume(val.end());
+                cx.notify();
+            }
+        });
+        Self {
+            engine,
+            path: None,
+            name: SharedString::default(),
+            file_size: 0,
+            decoded: None,
+            waveform_bounds: Rc::new(Cell::new(Bounds::default())),
+            volume,
+            _volume_sub: volume_sub,
+            playhead_task: None,
+        }
+    }
+
+    /// Loads a decoded audio file into the Stage player, starting playback
+    /// immediately at `start_ms` when `Auto-Audition` is enabled.
+    pub(crate) fn show(
+        &mut self,
+        path: Arc<Path>,
+        name: SharedString,
+        file_size: u64,
+        decoded: DecodedAudio,
+        start_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let should_play = self.engine.auto_audition();
+        self.engine
+            .load(Arc::clone(&path), &decoded, start_ms, should_play);
+        self.path = Some(path);
+        self.name = name;
+        self.file_size = file_size;
+        self.decoded = Some(decoded);
+        if should_play {
+            self.start_playhead_ticker(cx);
+        } else {
+            self.playhead_task = None;
+        }
+        cx.notify();
+    }
+
+    /// Clears the Stage player and stops playback if this view's file was
+    /// playing.
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = &self.path
+            && self.engine.is_playing_path(path)
+        {
+            self.engine.stop();
+        }
+        self.path = None;
+        self.decoded = None;
+        self.playhead_task = None;
+        cx.notify();
+    }
+
+    /// Toggles play/pause (Space shortcut and Play button).
+    pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let snap = self.engine.snapshot();
+        if snap.path.as_deref() == Some(path.as_ref()) {
+            self.engine.toggle_play();
+            if self.engine.is_playing() {
+                self.start_playhead_ticker(cx);
+            } else {
+                self.playhead_task = None;
+            }
+        } else if let Some(decoded) = &self.decoded {
+            self.engine.load(Arc::clone(path), decoded, 0, true);
+            self.start_playhead_ticker(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        self.engine.stop();
+        self.playhead_task = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        let _ = self.engine.toggle_loop();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        let _ = self.engine.toggle_mute();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_audition(&mut self, cx: &mut Context<Self>) {
+        let _ = self.engine.toggle_auto_audition();
+        cx.notify();
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_some_and(|p| self.engine.is_playing_path(p))
+    }
+
+    fn start_playhead_ticker(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        self.playhead_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PLAYHEAD_TICK).await;
+                let playing = engine.is_playing();
+                let updated = this.update(cx, |view, cx| {
+                    if !playing {
+                        view.playhead_task = None;
+                    }
+                    cx.notify();
+                });
+                if !playing || updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn seek_at_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let bounds = self.waveform_bounds.get();
+        let width: f32 = bounds.size.width.into();
+        let draw_w = (width - WAVEFORM_PAD_X * 2.0).max(1.0);
+        if width <= 1.0 {
+            return;
+        }
+        let origin: f32 = bounds.origin.x.into();
+        let pos: f32 = x.into();
+        let fraction = ((pos - (origin + WAVEFORM_PAD_X)) / draw_w).clamp(0.0, 1.0);
+        // Ensure this track is active in the engine before seeking.
+        if let Some(path) = self.path.as_ref()
+            && self.engine.snapshot().path.as_deref() != Some(path.as_ref())
+            && let Some(decoded) = &self.decoded
+        {
+            self.engine.load(Arc::clone(path), decoded, 0, false);
+        }
+        self.engine.seek_fraction(fraction);
+        cx.notify();
+    }
+}
+
+impl Render for AudioView {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "structured single-screen audio player layout: header, waveform canvas, transport"
+    )]
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let Some(decoded) = self.decoded.as_ref() else {
+            return div().size_full().into_any_element();
+        };
+        let meta = &decoded.metadata;
+        let snap = self.engine.snapshot();
+        let is_active_track = self
+            .path
+            .as_deref()
+            .is_some_and(|p| snap.path.as_deref() == Some(p));
+        let playing = is_active_track && snap.playing;
+        let position_ms = if is_active_track { snap.position_ms } else { 0 };
+        let duration_ms = meta.duration_ms;
+        let progress = if is_active_track {
+            snap.progress()
+        } else {
+            0.0
+        };
+
+        let precise = duration_ms < 60_000;
+        let elapsed_label: SharedString = format_duration_ms(position_ms, precise).into();
+        let total_label: SharedString = format_duration_ms(duration_ms, precise).into();
+
+        // Embedded title / artist subtitle only when real tags exist.
+        let tag_subtitle: Option<SharedString> = match (&meta.title, &meta.artist, &meta.album) {
+            (Some(t), Some(a), _) => Some(format!("{t} · {a}").into()),
+            (Some(t), None, Some(al)) => Some(format!("{t} · {al}").into()),
+            (Some(t), None, None) => Some(t.clone().into()),
+            (None, Some(a), Some(al)) => Some(format!("{a} · {al}").into()),
+            (None, Some(a), None) => Some(a.clone().into()),
+            (None, None, Some(al)) => Some(al.clone().into()),
+            (None, None, None) => None,
+        };
+
+        // Technical & musical spec chips.
+        let mut tech_specs: Vec<SharedString> = Vec::new();
+        if duration_ms > 0 {
+            tech_specs.push(format_duration_ms(duration_ms, precise).into());
+        }
+        let sr = meta.sample_rate_label();
+        if !sr.is_empty() {
+            tech_specs.push(sr.into());
+        }
+        if let Some(bits) = meta.bits_per_sample {
+            tech_specs.push(format!("{bits}-bit").into());
+        }
+        if meta.channels > 0 {
+            tech_specs.push(meta.channel_label().into());
+        }
+        if !meta.codec.is_empty() {
+            tech_specs.push(meta.codec.clone().into());
+        }
+        if self.file_size > 0 {
+            tech_specs.push(format_size(self.file_size).into());
+        }
+
+        let mut musical_badges: Vec<(&'static str, SharedString)> = Vec::new();
+        if let Some(bpm) = meta.bpm {
+            musical_badges.push(("audio-bpm", format!("{bpm} BPM").into()));
+        }
+        if let Some(key) = &meta.musical_key {
+            musical_badges.push(("audio-key", key.clone().into()));
+        }
+        if meta.loop_frames.is_some() {
+            musical_badges.push(("audio-smpl-loop", "Loop Markers".into()));
+        }
+
+        let peaks = decoded.peaks.clone();
+        let bounds_cell = Rc::clone(&self.waveform_bounds);
+        let loop_range_norm = meta.loop_frames.and_then(|(s, e)| {
+            if decoded.total_frames > 0 && e > s {
+                #[expect(clippy::cast_precision_loss, reason = "normalized loop overlay")]
+                let total = decoded.total_frames as f32;
+                #[expect(clippy::cast_precision_loss, reason = "normalized loop overlay")]
+                Some((
+                    (s as f32 / total).clamp(0.0, 1.0),
+                    (e as f32 / total).clamp(0.0, 1.0),
+                ))
+            } else {
+                None
+            }
+        });
+        let primary = theme.primary;
+        let muted_fg = theme.muted_foreground;
+        let fg = theme.foreground;
+        let border = theme.border;
+
+        let waveform_canvas = canvas(
+            move |bounds, _, _| {
+                bounds_cell.set(bounds);
+                bounds
+            },
+            move |bounds, _, window, _| {
+                paint_waveform(
+                    window,
+                    bounds,
+                    &peaks,
+                    progress,
+                    loop_range_norm,
+                    primary,
+                    muted_fg,
+                    fg,
+                );
+            },
+        )
+        .size_full();
+
+        let waveform_box = div()
+            .id("audio-waveform")
+            .test_support()
+            .role(Role::Slider)
+            .aria_label(format!("Waveform {}", self.name))
+            .aria_value(elapsed_label.clone())
+            .relative()
+            .w_full()
+            .h(px(164.))
+            .rounded(theme.radius_lg)
+            .bg(theme
+                .secondary
+                .opacity(if theme.is_dark() { 0.45 } else { 0.55 }))
+            .border_1()
+            .border_color(border.opacity(0.65))
+            .cursor_pointer()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.seek_at_x(ev.position.x, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    this.seek_at_x(ev.position.x, cx);
+                }
+            }))
+            .child(waveform_canvas);
+
+        let play_icon = if playing {
+            AssetIcon::Pause
+        } else {
+            AssetIcon::Play
+        };
+        let play_label = if playing {
+            "Pause (Space)"
+        } else {
+            "Play (Space)"
+        };
+
+        let play_btn = Button::new("audio-play-toggle")
+            .icon(Icon::new(play_icon))
+            .primary()
+            .tooltip(play_label)
+            .accessibility_label(if playing { "Pause" } else { "Play" })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)));
+
+        let stop_btn = Button::new("audio-stop")
+            .icon(Icon::new(AssetIcon::Square))
+            .ghost()
+            .compact()
+            .tooltip("Stop")
+            .accessibility_label("Stop")
+            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
+
+        let loop_btn = {
+            let btn = Button::new("audio-loop-toggle")
+                .icon(Icon::new(AssetIcon::Repeat))
+                .compact()
+                .tooltip("Loop (L)")
+                .accessibility_label("Loop")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_loop(cx)));
+            if snap.looping {
+                btn.primary()
+            } else {
+                btn.ghost()
+            }
+        };
+
+        let auto_btn = {
+            let btn = Button::new("audio-auto-audition")
+                .icon(Icon::new(AssetIcon::Headphones))
+                .label("Auto")
+                .small()
+                .tooltip("Auto-Audition")
+                .accessibility_label("Auto-Audition")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_audition(cx)));
+            if snap.audition.is_auto() {
+                btn.primary()
+            } else {
+                btn.ghost()
+            }
+        };
+
+        let mute_icon = if snap.muted || snap.volume <= 0.001 {
+            AssetIcon::VolumeX
+        } else {
+            AssetIcon::Volume2
+        };
+        let mute_btn = Button::new("audio-mute-toggle")
+            .icon(Icon::new(mute_icon).text_color(if snap.muted {
+                theme.muted_foreground
+            } else {
+                theme.foreground
+            }))
+            .ghost()
+            .compact()
+            .tooltip(if snap.muted { "Unmute (M)" } else { "Mute (M)" })
+            .accessibility_label(if snap.muted { "Unmute" } else { "Mute" })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
+
+        let transport = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(play_btn)
+                    .child(stop_btn)
+                    .child(loop_btn)
+                    .child(auto_btn),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(mute_btn)
+                    .child(div().w(px(96.)).child(Slider::new(&self.volume))),
+            );
+
+        let specs_row = h_flex()
+            .id("audio-specs")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(
+                tech_specs
+                    .iter()
+                    .map(SharedString::as_ref)
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .children(musical_badges.into_iter().map(|(id, text)| {
+                div()
+                    .id(id)
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(text.clone())
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme.primary.opacity(0.14))
+                    .text_xs()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.primary)
+                    .child(text)
+            }))
+            .children(tech_specs.into_iter().map(|spec| {
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme.secondary.opacity(0.75))
+                    .text_xs()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(spec)
+            }));
+
+        v_flex()
+            .id("stage-audio")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(self.name.clone())
+            .size_full()
+            .items_center()
+            .justify_center()
+            .px_8()
+            .py_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(760.))
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(AssetIcon::AudioWaveform)
+                                            .size_5()
+                                            .text_color(theme.primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("audio-title")
+                                            .test_support()
+                                            .role(Role::Label)
+                                            .aria_label(self.name.clone())
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_base()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(self.name.clone()),
+                                    ),
+                            )
+                            .when_some(tag_subtitle, |col, sub| {
+                                col.child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(sub),
+                                )
+                            })
+                            .child(specs_row),
+                    )
+                    .child(
+                        v_flex().gap_1p5().child(waveform_box).child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .font_family(theme.mono_font_family.clone())
+                                .font_features(TABULAR_FIGURES.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    div()
+                                        .id("audio-elapsed")
+                                        .test_support()
+                                        .role(Role::Label)
+                                        .aria_label(elapsed_label.clone())
+                                        .child(elapsed_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("audio-duration")
+                                        .test_support()
+                                        .role(Role::Label)
+                                        .aria_label(total_label.clone())
+                                        .child(total_label),
+                                ),
+                        ),
+                    )
+                    .child(transport),
+            )
+            .into_any_element()
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    reason = "canvas paint helper receives palette colors and layout bounds directly"
+)]
+fn paint_waveform(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    peaks: &WaveformPeaks,
+    progress: f32,
+    loop_range: Option<(f32, f32)>,
+    primary: gpui_kit::Hsla,
+    muted: gpui_kit::Hsla,
+    foreground: gpui_kit::Hsla,
+) {
+    let w: f32 = bounds.size.width.into();
+    let h: f32 = bounds.size.height.into();
+    if w <= 4.0 || h <= 4.0 {
+        return;
+    }
+    let ox: f32 = bounds.origin.x.into();
+    let oy: f32 = bounds.origin.y.into();
+
+    let pad_x = WAVEFORM_PAD_X;
+    let pad_y = 14.0_f32;
+    let draw_w = (w - pad_x * 2.0).max(1.0);
+    let draw_h = (h - pad_y * 2.0).max(2.0);
+    let mid_y = oy + h * 0.5;
+    let half_h = draw_h * 0.5;
+
+    // Optional RIFF `smpl` loop range tint.
+    if let Some((ls, le)) = loop_range {
+        let lx = ox + pad_x + ls * draw_w;
+        let lw = ((le - ls) * draw_w).max(2.0);
+        window.paint_quad(gpui_kit::fill(
+            Bounds::new(point(px(lx), px(oy)), size(px(lw), px(h))),
+            primary.opacity(0.08),
+        ));
+    }
+
+    // Center baseline.
+    window.paint_quad(gpui_kit::fill(
+        Bounds::new(
+            point(px(ox + pad_x), px(mid_y - 0.5)),
+            size(px(draw_w), px(1.0)),
+        ),
+        muted.opacity(0.22),
+    ));
+
+    if peaks.buckets.is_empty() {
+        return;
+    }
+
+    let max_peak = peaks
+        .buckets
+        .iter()
+        .map(|(p, _)| *p)
+        .fold(0.0_f32, f32::max);
+    let norm = if max_peak > 0.02 && max_peak < 0.88 {
+        0.88 / max_peak
+    } else {
+        1.0
+    };
+
+    let n = peaks.buckets.len();
+    let stride = draw_w / n as f32;
+    let bar_w = (stride * 0.65).clamp(1.5, 5.0);
+    let playhead_x = ox + pad_x + progress.clamp(0.0, 1.0) * draw_w;
+
+    for (i, &(peak, rms)) in peaks.buckets.iter().enumerate() {
+        let x = ox + pad_x + i as f32 * stride;
+        let played = x + bar_w * 0.5 <= playhead_x && progress > 0.0;
+
+        let p_norm = (peak * norm).clamp(0.0, 1.0);
+        let r_norm = (rms * norm).clamp(0.0, p_norm);
+        let p_half = (p_norm.powf(0.85) * half_h).max(1.5);
+        let r_half = (r_norm.powf(0.85) * half_h).max(1.0);
+
+        let (peak_color, rms_color) = if played {
+            (primary.opacity(0.42), primary.opacity(0.95))
+        } else {
+            (muted.opacity(0.32), muted.opacity(0.72))
+        };
+
+        let radius = Corners::all(px((bar_w * 0.4).min(2.0)));
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(
+                point(px(x), px(mid_y - p_half)),
+                size(px(bar_w), px(p_half * 2.0)),
+            ),
+            corner_radii: radius,
+            background: peak_color.into(),
+            border_widths: (0.).into(),
+            border_color: gpui_kit::transparent_black(),
+            border_style: gpui_kit::BorderStyle::default(),
+        });
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(
+                point(px(x), px(mid_y - r_half)),
+                size(px(bar_w), px(r_half * 2.0)),
+            ),
+            corner_radii: radius,
+            background: rms_color.into(),
+            border_widths: (0.).into(),
+            border_color: gpui_kit::transparent_black(),
+            border_style: gpui_kit::BorderStyle::default(),
+        });
+    }
+
+    // Crisp vertical playhead cursor.
+    window.paint_quad(gpui_kit::fill(
+        Bounds::new(
+            point(px(playhead_x - 1.0), px(oy + 6.0)),
+            size(px(2.0), px((h - 12.0).max(2.0))),
+        ),
+        if progress > 0.0 {
+            foreground
+        } else {
+            primary.opacity(0.75)
+        },
+    ));
+}

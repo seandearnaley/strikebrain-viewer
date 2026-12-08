@@ -2,6 +2,7 @@
 
 mod app;
 mod assets;
+pub(crate) mod audio;
 mod columns;
 mod context_menu;
 mod explorer_panel;

@@ -40,6 +40,7 @@
 //! it declares the [`PRESENTATION`] key context, where Space moves on and
 //! Esc leaves, shows no position, and gives an image the whole window.
 
+mod audio;
 mod cache;
 mod find;
 mod folder;
@@ -62,9 +63,14 @@ use gpui_kit::{
     Subscription, Task, Window, px,
 };
 
-use crate::keys::{LeavePresentation, NextFile, Present, PreviousFile};
+use crate::audio::AudioEngine;
+use crate::keys::{
+    LeavePresentation, NextFile, Present, PreviousFile, ToggleAudioLoop, ToggleAudioMute,
+    ToggleAudioPlay, ToggleAutoAudition,
+};
 use crate::state::{AppState, StateEvent};
 
+use audio::AudioView;
 use cache::Lru;
 use find::StageFind;
 use gallery::Gallery;
@@ -151,6 +157,8 @@ enum Content {
     Blank,
     /// An image file and its size in bytes.
     Image(File, u64),
+    /// An audio file played in the Stage Waveform Player.
+    Audio(File),
     Markdown(File),
     Code(File),
     Unsupported {
@@ -192,6 +200,17 @@ struct CachedText {
     text: SharedString,
 }
 
+/// Audio playback telemetry exposed through [`StageProbe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioProbe {
+    playing: bool,
+    looping: bool,
+    muted: bool,
+    audition: crate::audio::player::AuditionMode,
+    position_ms: u64,
+    duration_ms: u64,
+}
+
 /// What the stage holds, for tests and probes: its caches, how often it
 /// has rendered and how many reads it has shown.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -204,6 +223,7 @@ pub struct StageProbe {
     text_bytes: usize,
     scroll: f32,
     wraps: bool,
+    audio: AudioProbe,
 }
 
 impl StageProbe {
@@ -255,6 +275,42 @@ impl StageProbe {
     pub fn scroll(&self) -> f32 {
         self.scroll
     }
+
+    /// Whether the Stage audio waveform player is currently playing.
+    #[must_use]
+    pub fn audio_playing(&self) -> bool {
+        self.audio.playing
+    }
+
+    /// Whether loop playback is enabled on the audio engine.
+    #[must_use]
+    pub fn audio_looping(&self) -> bool {
+        self.audio.looping
+    }
+
+    /// Whether the audio engine is muted.
+    #[must_use]
+    pub fn audio_muted(&self) -> bool {
+        self.audio.muted
+    }
+
+    /// Whether Auto-Audition is enabled on the audio engine.
+    #[must_use]
+    pub fn audio_auto_audition(&self) -> bool {
+        self.audio.audition.is_auto()
+    }
+
+    /// Active audio playhead position in milliseconds.
+    #[must_use]
+    pub fn audio_position_ms(&self) -> u64 {
+        self.audio.position_ms
+    }
+
+    /// Active audio duration in milliseconds.
+    #[must_use]
+    pub fn audio_duration_ms(&self) -> u64 {
+        self.audio.duration_ms
+    }
 }
 
 /// The stage pane. See the module docs.
@@ -270,6 +326,8 @@ pub(crate) struct Stage {
     /// Stamps the gallery neighbours to decode ahead. Replaced likewise.
     preload: Option<Task<Result<()>>>,
     images: Entity<StageImages>,
+    audio_engine: AudioEngine,
+    audio: Entity<AudioView>,
     zoom: zoom::Zoom,
     texts: Lru<Arc<Path>, CachedText>,
     text_views: TextViews,
@@ -323,10 +381,19 @@ impl Stage {
             .thumbnail_cache_dir
             .clone()
             .map(|dir| Arc::new(gallery::disk_cache::DiskCache::new(dir)));
+        let audio_engine = AudioEngine::new();
+        let audio = {
+            let eng = audio_engine.clone();
+            cx.new(|cx| AudioView::new(eng, cx))
+        };
         let gallery = {
-            let (state, focus, disk_cache) =
-                (state.clone(), focus_handle.clone(), disk_cache.clone());
-            cx.new(|cx| Gallery::new(state, focus, disk_cache, cx))
+            let (state, focus, disk_cache, eng) = (
+                state.clone(),
+                focus_handle.clone(),
+                disk_cache.clone(),
+                audio_engine.clone(),
+            );
+            cx.new(|cx| Gallery::new(state, focus, disk_cache, eng, cx))
         };
         let search = {
             let state = state.clone();
@@ -349,6 +416,8 @@ impl Stage {
             load: None,
             preload: None,
             images: cx.new(StageImages::new),
+            audio_engine,
+            audio,
             zoom: zoom::Zoom::default(),
             texts: Lru::new(TEXT_CACHE_BYTES),
             text_views,
@@ -397,8 +466,12 @@ impl Stage {
         let scroll = match self.content {
             Content::Code(_) => self.text_views.code_scroll(cx),
             Content::Markdown(_) => self.text_views.markdown_scroll(cx),
-            Content::Blank | Content::Image(..) | Content::Unsupported { .. } => px(0.),
+            Content::Blank
+            | Content::Image(..)
+            | Content::Audio(_)
+            | Content::Unsupported { .. } => px(0.),
         };
+        let audio_snap = self.audio_engine.snapshot();
         StageProbe {
             scroll: scroll.as_f32(),
             wraps: self.text_views.code_wraps(),
@@ -408,6 +481,14 @@ impl Stage {
             image_bytes: self.images.read(cx).bytes(),
             texts: self.texts.len(),
             text_bytes: self.texts.used(),
+            audio: AudioProbe {
+                playing: self.audio.read(cx).is_playing(),
+                looping: audio_snap.looping,
+                muted: audio_snap.muted,
+                audition: audio_snap.audition,
+                position_ms: audio_snap.position_ms,
+                duration_ms: audio_snap.duration_ms,
+            },
         }
     }
 
@@ -422,7 +503,44 @@ impl Stage {
     }
 
     fn present(&mut self, _: &Present, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.asked.presenting
+            && !self.asked.gallery
+            && self.asked.folder.is_none()
+            && matches!(self.content, Content::Audio(_))
+        {
+            self.audio.update(cx, AudioView::toggle_play);
+            return;
+        }
         self.state.update(cx, AppState::start_presenting);
+    }
+
+    fn toggle_audio_play(&mut self, _: &ToggleAudioPlay, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.content, Content::Audio(_)) {
+            self.audio.update(cx, AudioView::toggle_play);
+        }
+    }
+
+    fn toggle_audio_loop(&mut self, _: &ToggleAudioLoop, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.content, Content::Audio(_)) {
+            self.audio.update(cx, AudioView::toggle_loop);
+        }
+    }
+
+    fn toggle_audio_mute(&mut self, _: &ToggleAudioMute, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.content, Content::Audio(_)) {
+            self.audio.update(cx, AudioView::toggle_mute);
+        }
+    }
+
+    fn toggle_auto_audition(
+        &mut self,
+        _: &ToggleAutoAudition,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.content, Content::Audio(_)) {
+            self.audio.update(cx, AudioView::toggle_auto_audition);
+        }
     }
 
     /// Esc in the file view, and its grid button: back to the gallery with
@@ -466,22 +584,32 @@ impl Stage {
     fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         if state.stage_view() == crate::StageView::FolderFile
-            && state
-                .explorer()
-                .zip(state.current())
-                .is_some_and(|(e, id)| explorer::is_image_extension(e.tree().extension(id)))
+            && let Some((e, id)) = state.explorer().zip(state.current())
         {
-            if matches!(scroll, Scroll::Up | Scroll::Down) {
-                self.state.update(cx, |state, cx| {
-                    state.step_folder_image(matches!(scroll, Scroll::Down), cx);
-                });
+            let ext = e.tree().extension(id);
+            let step_kind = if explorer::is_image_extension(ext) {
+                Some(explorer::KindFilter::Images)
+            } else if explorer::is_audio_extension(ext) {
+                Some(explorer::KindFilter::Audio)
+            } else {
+                None
+            };
+            if let Some(kind) = step_kind {
+                if matches!(scroll, Scroll::Up | Scroll::Down) {
+                    self.state.update(cx, |state, cx| {
+                        state.step_folder_of_kind(kind, matches!(scroll, Scroll::Down), cx);
+                    });
+                }
+                return;
             }
-            return;
         }
         match self.content {
             Content::Code(_) => self.text_views.scroll_code(scroll, cx),
             Content::Markdown(_) => self.text_views.scroll_markdown(scroll, cx),
-            Content::Blank | Content::Image(..) | Content::Unsupported { .. } => {}
+            Content::Blank
+            | Content::Image(..)
+            | Content::Audio(_)
+            | Content::Unsupported { .. } => {}
         }
     }
 }

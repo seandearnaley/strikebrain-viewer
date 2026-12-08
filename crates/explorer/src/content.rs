@@ -9,6 +9,8 @@ use crate::tree::extension_of;
 pub enum Viewer {
     /// Decoded and drawn as a picture.
     Image,
+    /// Decoded and played in the waveform audio player.
+    Audio,
     /// Rendered as Markdown.
     Markdown,
     /// Shown as text in the read-only editor.
@@ -23,8 +25,14 @@ pub const IMAGE_EXTENSIONS: [&str; 12] = [
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg",
 ];
 
-/// Extensions of formats that are not text and not shown as images, in
-/// alphabetical order: images the stage does not decode, audio, video, office
+/// Extensions decoded as audio and passed by the Audio kind. Lowercase,
+/// without the dot.
+pub const AUDIO_EXTENSIONS: [&str; 9] = [
+    "wav", "aif", "aiff", "flac", "mp3", "ogg", "m4a", "opus", "aac",
+];
+
+/// Extensions of formats that are not text and not shown as images or audio,
+/// in alphabetical order: images the stage does not decode, video, office
 /// documents, archives and disk images, executables and object code, fonts,
 /// databases and opaque data. The Text kind leaves them out, and the stage
 /// never shows them as text. Lowercase, without the dot. Brainstrike's list,
@@ -32,12 +40,11 @@ pub const IMAGE_EXTENSIONS: [&str; 12] = [
 /// Extensions that are often text, such as `obj` (Wavefront meshes) and
 /// `dat`, are left to the NUL test in [`viewer_for`].
 pub const BINARY_EXTENSIONS: &[&str] = &[
-    "7z", "a", "aac", "aiff", "arw", "avi", "avif", "bin", "br", "bz2", "class", "cr2", "db",
-    "dll", "dmg", "dng", "doc", "docx", "dylib", "eot", "exe", "flac", "flv", "gz", "heic", "heif",
-    "iso", "jar", "lz4", "lzma", "m4a", "m4v", "mkv", "mov", "mp3", "mp4", "nef", "o", "odp",
-    "ods", "odt", "ogg", "otf", "pdf", "ppt", "pptx", "psd", "pyc", "rar", "raw", "so", "sqlite",
-    "sqlite3", "tar", "tgz", "ttf", "war", "wasm", "wav", "webm", "wma", "wmv", "woff", "woff2",
-    "xcf", "xls", "xlsx", "xz", "zip", "zst",
+    "7z", "a", "arw", "avi", "avif", "bin", "br", "bz2", "class", "cr2", "db", "dll", "dmg", "dng",
+    "doc", "docx", "dylib", "eot", "exe", "flv", "gz", "heic", "heif", "iso", "jar", "lz4", "lzma",
+    "m4v", "mkv", "mov", "mp4", "nef", "o", "odp", "ods", "odt", "otf", "pdf", "ppt", "pptx",
+    "psd", "pyc", "rar", "raw", "so", "sqlite", "sqlite3", "tar", "tgz", "ttf", "war", "wasm",
+    "webm", "wma", "wmv", "woff", "woff2", "xcf", "xls", "xlsx", "xz", "zip", "zst",
 ];
 
 /// How many bytes of a file's start [`viewer_for`] expects.
@@ -50,6 +57,13 @@ pub fn is_image_extension(ext: &str) -> bool {
     IMAGE_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext))
 }
 
+/// Whether `ext`, without the dot and in any case, is an audio format the
+/// stage decodes and plays.
+#[must_use]
+pub fn is_audio_extension(ext: &str) -> bool {
+    AUDIO_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext))
+}
+
 /// Whether `ext`, without the dot and in any case, is a known binary format.
 #[must_use]
 pub fn is_binary_extension(ext: &str) -> bool {
@@ -59,8 +73,9 @@ pub fn is_binary_extension(ext: &str) -> bool {
 }
 
 /// How the stage shows the file called `name` whose first bytes are `head`
-/// (up to [`HEAD_LEN`]; fewer for a shorter file). An image extension wins;
-/// an extensionless raster image is recognized by its signature. Otherwise a NUL byte in `head` or a known binary extension means
+/// (up to [`HEAD_LEN`]; fewer for a shorter file). An image or audio extension
+/// wins; an extensionless raster image or audio container is recognized by its
+/// signature. Otherwise a NUL byte in `head` or a known binary extension means
 /// [`Viewer::Unsupported`], `md` and `markdown` are [`Viewer::Markdown`], and
 /// any other text is [`Viewer::Code`]. Extensions match in any case. The
 /// stage's own limits, such as the largest text file it opens, are applied
@@ -72,6 +87,8 @@ pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     let ext = extension_of(name);
     if is_image_extension(ext) || (ext.is_empty() && raster_signature(head)) {
         Viewer::Image
+    } else if is_audio_extension(ext) || (ext.is_empty() && audio_signature(head)) {
+        Viewer::Audio
     } else if head.contains(&0) || is_binary_extension(ext) {
         Viewer::Unsupported
     } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
@@ -79,6 +96,13 @@ pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     } else {
         Viewer::Code
     }
+}
+
+fn audio_signature(head: &[u8]) -> bool {
+    (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE"))
+        || (head.starts_with(b"FORM") && matches!(head.get(8..12), Some(b"AIFF" | b"AIFC")))
+        || head.starts_with(b"fLaC")
+        || head.starts_with(b"OggS")
 }
 
 fn raster_signature(head: &[u8]) -> bool {
@@ -126,8 +150,8 @@ pub fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BINARY_EXTENSIONS, IMAGE_EXTENSIONS, Viewer, format_size, is_binary_extension,
-        is_image_extension, viewer_for,
+        AUDIO_EXTENSIONS, BINARY_EXTENSIONS, IMAGE_EXTENSIONS, Viewer, format_size,
+        is_audio_extension, is_binary_extension, is_image_extension, viewer_for,
     };
     use crate::KindFilter;
 
@@ -154,10 +178,26 @@ mod tests {
     }
 
     #[test]
+    fn an_audio_extension_or_signature_is_audio_even_with_nul_bytes() {
+        assert_eq!(viewer_for("kick.wav", b"RIFF\0\0\0\0WAVE"), Viewer::Audio);
+        assert_eq!(viewer_for("Pad.FLAC", b"fLaC\0\0"), Viewer::Audio);
+        assert_eq!(viewer_for("untitled", b"RIFF\0\0\0\0WAVE"), Viewer::Audio);
+        assert_eq!(viewer_for("untitled", b"FORM\0\0\0\0AIFF"), Viewer::Audio);
+        assert_eq!(viewer_for("untitled", b"fLaC\0\0\0\0"), Viewer::Audio);
+        assert_eq!(viewer_for("untitled", b"OggS\0\0\0\0"), Viewer::Audio);
+        for ext in AUDIO_EXTENSIONS {
+            assert_eq!(viewer_for(&format!("x.{ext}"), b""), Viewer::Audio, "{ext}");
+            assert!(KindFilter::Audio.passes(ext), "{ext}");
+            assert!(!KindFilter::Text.passes(ext), "{ext}");
+            assert!(!KindFilter::Images.passes(ext), "{ext}");
+        }
+    }
+
+    #[test]
     fn a_known_binary_extension_is_unsupported_without_a_nul() {
         assert_eq!(viewer_for("paper.pdf", b"%PDF-1.7"), Viewer::Unsupported);
         assert_eq!(viewer_for("archive.tar.GZ", TEXT), Viewer::Unsupported);
-        assert_eq!(viewer_for("song.mp3", b""), Viewer::Unsupported);
+        assert_eq!(viewer_for("clip.mp4", b""), Viewer::Unsupported);
     }
 
     #[test]
@@ -194,12 +234,21 @@ mod tests {
         assert!(is_image_extension("tif"));
         assert!(!is_image_extension("heic"));
         assert!(!is_image_extension(""));
+        assert!(is_audio_extension("WAV"));
+        assert!(is_audio_extension("opus"));
+        assert!(!is_audio_extension("png"));
+        assert!(!is_audio_extension(""));
         assert!(is_binary_extension("Zip"));
         assert!(!is_binary_extension("rs"));
         assert!(!is_binary_extension(""));
         for &ext in BINARY_EXTENSIONS {
             assert!(!is_image_extension(ext), "{ext}");
+            assert!(!is_audio_extension(ext), "{ext}");
             assert_eq!(ext, ext.to_lowercase(), "{ext}");
+        }
+        for ext in AUDIO_EXTENSIONS {
+            assert!(!is_image_extension(ext), "{ext}");
+            assert!(!is_binary_extension(ext), "{ext}");
         }
     }
 

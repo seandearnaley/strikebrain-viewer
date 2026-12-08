@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use explorer::{
-    Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension, is_image_extension,
+    Kind, KindFilter, NodeId, Tree, compare_names, is_audio_extension, is_binary_extension,
+    is_image_extension,
 };
 use half::f16;
 use half::slice::HalfFloatSliceExt as _;
@@ -147,8 +148,10 @@ pub(crate) fn rank_filenames(
             }
             let ext = tree.extension(id);
             let image = is_image_extension(ext);
+            let audio = is_audio_extension(ext);
             if (query.kind == KindFilter::Images && !image)
-                || (query.kind == KindFilter::Text && (image || is_binary_extension(ext)))
+                || (query.kind == KindFilter::Audio && !audio)
+                || (query.kind == KindFilter::Text && (image || audio || is_binary_extension(ext)))
             {
                 continue;
             }
@@ -679,6 +682,7 @@ impl MultiRootVectors {
         match kind {
             KindFilter::All => self.entries.len(),
             KindFilter::Images => self.images,
+            KindFilter::Audio => 0,
             KindFilter::Text => self.entries.len() - self.images,
         }
     }

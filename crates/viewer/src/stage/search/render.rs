@@ -1038,7 +1038,7 @@ fn render_card_caption(
 fn render_list_thumb(look: Option<Look>, ext: &str, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let inner = match look {
-        Some(Look::Picture(image)) => div()
+        Some(Look::Picture(image) | Look::Audio { image, .. }) => div()
             .size_full()
             .p_0p5()
             .flex()
@@ -1162,6 +1162,38 @@ fn render_card_preview(
             .inset(CARD_INSET)
             .flex()
             .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
+            .into_any_element(),
+        Look::Audio {
+            image, duration_ms, ..
+        } => div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .absolute()
+                    .inset(CARD_INSET)
+                    .flex()
+                    .child(img(image).size_full().object_fit(ObjectFit::ScaleDown)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_1p5()
+                    .right_1p5()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(theme.background.opacity(0.84))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(px(10.))
+                    .line_height(px(12.))
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.foreground)
+                    .child(crate::audio::format_duration_ms(
+                        duration_ms,
+                        duration_ms < 10_000,
+                    )),
+            )
             .into_any_element(),
         Look::Text(head) => div()
             .absolute()

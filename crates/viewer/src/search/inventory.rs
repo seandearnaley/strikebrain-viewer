@@ -1,7 +1,9 @@
 //! Each file is visited at most once per session. A narrow search leaves the
 //! other queue untouched until the user asks for that kind.
 use anyhow::Context as _;
-use explorer::{Kind, KindFilter, NodeId, Tree, is_binary_extension, is_image_extension};
+use explorer::{
+    Kind, KindFilter, NodeId, Tree, is_audio_extension, is_binary_extension, is_image_extension,
+};
 use std::collections::VecDeque;
 use std::io::Read as _;
 use std::path::Path;
@@ -71,7 +73,10 @@ impl Inventory {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or_default();
-            if !is_binary_extension(ext) && !ext.eq_ignore_ascii_case("svg") {
+            if !is_binary_extension(ext)
+                && !is_audio_extension(ext)
+                && !ext.eq_ignore_ascii_case("svg")
+            {
                 let picture = if ext.is_empty() {
                     let path = tree.abs_path(id);
                     match inspect(&path)? {
@@ -128,6 +133,7 @@ impl Inventory {
 
     pub(super) fn next(&mut self, kind: KindFilter) -> Option<(NodeId, bool)> {
         let image = match kind {
+            KindFilter::Audio => return None,
             KindFilter::Text => false,
             KindFilter::Images => true,
             KindFilter::All => !self.images.pending.is_empty(),

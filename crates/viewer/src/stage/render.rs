@@ -28,6 +28,7 @@ impl Stage {
         Some(match &self.content {
             Content::Blank => return None,
             Content::Image(file, len) => self.render_image(file, *len, window, cx),
+            Content::Audio(_) => self.audio.clone().into_any_element(),
             Content::Markdown(file) => self
                 .text_views
                 .render_markdown(file.name.clone(), cx.weak_entity())
@@ -153,49 +154,16 @@ pub(super) fn unsupported(name: SharedString, size: Option<u64>, muted: Hsla) ->
         .into_any_element()
 }
 
-impl Render for Stage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.renders += 1;
-        if self.asked.search {
-            let theme = cx.theme();
-            return div().relative().size_full().child(
-                v_flex()
-                    .id("stage")
-                    .test_support()
-                    .size_full()
-                    .bg(theme.background)
-                    .text_color(theme.foreground)
-                    .child(self.search.clone()),
-            );
-        }
-        let gallery = self.asked.gallery || self.asked.folder.is_some();
-        let content = if gallery {
-            Some(self.gallery.clone().into_any_element())
-        } else {
-            self.render_content(window, cx)
-        };
-        let bar = (!self.has_image_hud(window, cx)
-            && (self.asked.position.is_some() || self.asked.back.is_some()))
-        .then(|| self.render_bar(cx));
-        let theme = cx.theme();
-
-        let find_bar =
-            (self.find.is_open() && self.can_find_in_file()).then(|| self.render_find_bar(cx));
-        let stage = v_flex()
-            .id("stage")
-            .test_support()
-            .track_focus(&self.focus_handle)
-            .key_context(if self.asked.presenting {
-                PRESENTATION
-            } else if gallery {
-                GALLERY
-            } else {
-                STAGE
-            })
-            .on_action(cx.listener(Self::next_file))
+impl Stage {
+    fn bind_stage_actions<E: InteractiveElement>(el: E, cx: &Context<Self>) -> E {
+        el.on_action(cx.listener(Self::next_file))
             .on_action(cx.listener(Self::previous_file))
             .on_action(cx.listener(Self::present))
             .on_action(cx.listener(Self::leave_presentation))
+            .on_action(cx.listener(Self::toggle_audio_play))
+            .on_action(cx.listener(Self::toggle_audio_loop))
+            .on_action(cx.listener(Self::toggle_audio_mute))
+            .on_action(cx.listener(Self::toggle_auto_audition))
             .on_action(cx.listener(|this, _: &ScrollUp, _, cx| this.scroll(Scroll::Up, cx)))
             .on_action(cx.listener(|this, _: &ScrollDown, _, cx| this.scroll(Scroll::Down, cx)))
             .on_action(cx.listener(|this, _: &ScrollPageUp, _, cx| {
@@ -230,7 +198,6 @@ impl Render for Stage {
                 this.gallery_key(TileMotion::Last, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusTilePageUp, _, cx| {
-                // The gallery knows how many rows a page holds.
                 this.gallery_key(TileMotion::PageUp(1), cx);
             }))
             .on_action(cx.listener(|this, _: &FocusTilePageDown, _, cx| {
@@ -239,24 +206,69 @@ impl Render for Stage {
             .on_action(cx.listener(|this, _: &OpenTile, _, cx| {
                 this.gallery.update(cx, Gallery::open_focused);
             }))
-            .size_full()
-            // A presented picture sits on black in either mode, as in a
-            // photo viewer; everything else on the stage's surface.
-            .bg(if self.presents_image() {
-                gpui_kit::black()
-            } else {
-                theme.background
-            })
-            .text_color(theme.foreground)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .children(content),
-            )
-            .children(bar);
+    }
+}
+
+impl Render for Stage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        if self.asked.search {
+            let theme = cx.theme();
+            return div().relative().size_full().child(
+                v_flex()
+                    .id("stage")
+                    .test_support()
+                    .size_full()
+                    .bg(theme.background)
+                    .text_color(theme.foreground)
+                    .child(self.search.clone()),
+            );
+        }
+        let gallery = self.asked.gallery || self.asked.folder.is_some();
+        let content = if gallery {
+            Some(self.gallery.clone().into_any_element())
+        } else {
+            self.render_content(window, cx)
+        };
+        let bar = (!self.has_image_hud(window, cx)
+            && (self.asked.position.is_some() || self.asked.back.is_some()))
+        .then(|| self.render_bar(cx));
+        let theme = cx.theme();
+
+        let find_bar =
+            (self.find.is_open() && self.can_find_in_file()).then(|| self.render_find_bar(cx));
+        let stage = Self::bind_stage_actions(
+            v_flex()
+                .id("stage")
+                .test_support()
+                .track_focus(&self.focus_handle)
+                .key_context(if self.asked.presenting {
+                    PRESENTATION
+                } else if gallery {
+                    GALLERY
+                } else {
+                    STAGE
+                }),
+            cx,
+        )
+        .size_full()
+        // A presented picture sits on black in either mode, as in a
+        // photo viewer; everything else on the stage's surface.
+        .bg(if self.presents_image() {
+            gpui_kit::black()
+        } else {
+            theme.background
+        })
+        .text_color(theme.foreground)
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .children(content),
+        )
+        .children(bar);
         div().relative().size_full().child(stage).children(find_bar)
     }
 }

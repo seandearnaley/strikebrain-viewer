@@ -239,6 +239,14 @@ actions!(
         FindPrevious,
         /// Closes the active in-file Find bar and returns focus to the Stage.
         CloseFind,
+        /// Toggles play/pause in the Stage audio waveform player.
+        ToggleAudioPlay,
+        /// Toggles loop mode in the Stage audio waveform player.
+        ToggleAudioLoop,
+        /// Toggles mute in the Stage audio waveform player.
+        ToggleAudioMute,
+        /// Toggles Auto-Audition mode for sample library navigation.
+        ToggleAutoAudition,
     ]
 );
 
@@ -364,6 +372,10 @@ fn stage_bindings() -> Vec<KeyBinding> {
             KeyBinding::new("shift-tab", PreviousPane, stage),
         ]);
     }
+    bindings.extend([
+        KeyBinding::new("l", ToggleAudioLoop, Some(STAGE)),
+        KeyBinding::new("m", ToggleAudioMute, Some(STAGE)),
+    ]);
     for find in [Some(STAGE_FIND), Some(STAGE_FIND_INPUT)] {
         bindings.extend([
             KeyBinding::new("enter", FindNext, find),

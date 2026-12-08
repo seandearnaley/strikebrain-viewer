@@ -213,6 +213,8 @@ pub(crate) struct Gallery {
     drawn: Range<usize>,
     thumbs: Thumbs,
     disk_cache: Option<Arc<disk_cache::DiskCache>>,
+    audio_engine: crate::audio::AudioEngine,
+    audition_task: Option<Task<()>>,
     /// The reads under way, by file.
     loading: HashMap<Arc<Path>, Load>,
     /// A look at what to read is waiting for the frame to end.
@@ -237,6 +239,7 @@ impl Gallery {
         state: Entity<AppState>,
         focus: FocusHandle,
         disk_cache: Option<Arc<disk_cache::DiskCache>>,
+        audio_engine: crate::audio::AudioEngine,
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_tile_size = state.read(cx).tile_size();
@@ -300,6 +303,8 @@ impl Gallery {
             drawn: 0..0,
             thumbs: Thumbs::with_budget(THUMBNAIL_BYTES),
             disk_cache,
+            audio_engine,
+            audition_task: None,
             loading: HashMap::new(),
             pump_queued: false,
             svg: cx.svg_renderer(),
@@ -672,42 +677,90 @@ impl Gallery {
         };
         let menu_state = state_entity.clone();
         let check_state = state_entity;
-        Some(
-            Tile::new(
-                id,
-                tree.name(id),
-                tree.extension(id),
-                grid.tile,
-                cx.listener(move |this, event, window, cx| {
-                    this.open(entry, event, window, cx);
-                }),
-            )
-            .folder_entry(kind)
-            .folder_count(folder_count)
-            .look(look)
-            .crop(state.tile_crop())
-            .selection(
-                explorer.check(id),
-                explorer.can_check(id),
-                reveal_check,
-                move |_, cx| {
-                    check_state.update(cx, |s, cx| s.toggle_tile_check(generation, id, cx));
-                },
-            )
-            .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
-                this.hover(id, *entered, cx);
-            }))
-            .current(state.current() == Some(id) || (folder.is_some() && focus == Some(id)))
-            .focus(match (focus == Some(id), ring) {
-                (false, _) => Focus::Elsewhere,
-                (true, false) => Focus::Here,
-                (true, true) => Focus::Ringed,
-            })
-            .at(at.0, at.1)
-            .context_menu(move |menu, _, cx| {
-                crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
+        let is_audio = path.is_absolute()
+            && kind.is_none_or(|k| k == Kind::File)
+            && explorer::is_audio_extension(tree.extension(id));
+        let playing_this = is_audio && self.audio_engine.is_playing_path(&path);
+        let tile = Tile::new(
+            id,
+            tree.name(id),
+            tree.extension(id),
+            grid.tile,
+            cx.listener(move |this, event, window, cx| {
+                this.open(entry, event, window, cx);
             }),
         )
+        .folder_entry(kind)
+        .folder_count(folder_count)
+        .look(look)
+        .crop(state.tile_crop())
+        .selection(
+            explorer.check(id),
+            explorer.can_check(id),
+            reveal_check,
+            move |_, cx| {
+                check_state.update(cx, |s, cx| s.toggle_tile_check(generation, id, cx));
+            },
+        )
+        .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
+            this.hover(id, *entered, cx);
+        }))
+        .current(state.current() == Some(id) || (folder.is_some() && focus == Some(id)))
+        .focus(match (focus == Some(id), ring) {
+            (false, _) => Focus::Elsewhere,
+            (true, false) => Focus::Here,
+            (true, true) => Focus::Ringed,
+        })
+        .at(at.0, at.1)
+        .context_menu(move |menu, _, cx| {
+            crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
+        });
+        let tile = if is_audio {
+            let aud_path = Arc::clone(&path);
+            let gallery_weak = cx.weak_entity();
+            tile.audition(playing_this, move |_, cx| {
+                drop(gallery_weak.update(cx, |this, cx| {
+                    this.toggle_inline_audition(Arc::clone(&aud_path), cx);
+                }));
+            })
+        } else {
+            tile
+        };
+        Some(tile)
+    }
+
+    fn toggle_inline_audition(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
+        if self.audio_engine.is_playing_path(&path) {
+            self.audio_engine.stop();
+            self.audition_task = None;
+            cx.notify();
+            return;
+        }
+        let engine = self.audio_engine.clone();
+        self.audition_task = Some(cx.spawn(async move |this, cx| {
+            let decode_path = Arc::clone(&path);
+            let decoded = cx
+                .background_spawn(async move { crate::audio::decode_audio(&decode_path, 1) })
+                .await;
+            let Ok(decoded) = decoded else {
+                return;
+            };
+            engine.load(Arc::clone(&path), &decoded, 0, true);
+            drop(this.update(cx, |_, cx| cx.notify()));
+            // Refresh the tile button once playback completes.
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
+                if !engine.is_playing_path(&path) {
+                    drop(this.update(cx, |g, cx| {
+                        g.audition_task = None;
+                        cx.notify();
+                    }));
+                    break;
+                }
+            }
+        }));
     }
 
     fn render_tile_rows(

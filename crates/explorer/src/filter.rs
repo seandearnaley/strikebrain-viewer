@@ -17,7 +17,7 @@ use memchr::memmem::Finder;
 
 use crate::bits::Ranks;
 use crate::tree::push_lowercase;
-use crate::{NodeId, Tree, bits, is_binary_extension, is_image_extension};
+use crate::{NodeId, Tree, bits, is_audio_extension, is_binary_extension, is_image_extension};
 
 /// A parsed filter query: lowercase terms a name must contain (`include`)
 /// or must not contain (`exclude`).
@@ -77,7 +77,9 @@ pub enum KindFilter {
     All,
     /// Files with an image extension ([`crate::IMAGE_EXTENSIONS`]).
     Images,
-    /// Files that are neither images nor a known binary format
+    /// Files with an audio extension ([`crate::AUDIO_EXTENSIONS`]).
+    Audio,
+    /// Files that are neither images, audio, nor a known binary format
     /// ([`crate::BINARY_EXTENSIONS`]). Files without an extension pass.
     Text,
 }
@@ -89,7 +91,10 @@ impl KindFilter {
         match self {
             Self::All => true,
             Self::Images => is_image_extension(ext),
-            Self::Text => !is_image_extension(ext) && !is_binary_extension(ext),
+            Self::Audio => is_audio_extension(ext),
+            Self::Text => {
+                !is_image_extension(ext) && !is_audio_extension(ext) && !is_binary_extension(ext)
+            }
         }
     }
 }

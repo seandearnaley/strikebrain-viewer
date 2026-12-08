@@ -4,6 +4,7 @@
 //!
 //! One module per area of the interface; the helpers they share are here.
 
+mod audio;
 mod bar;
 mod checks;
 mod commands;

@@ -21,9 +21,10 @@ use crate::keys::{CancelFilter, FILTER};
 use crate::theme::TABULAR_FIGURES;
 
 /// The kinds in the order the segments show them, with their labels.
-const KINDS: [(KindFilter, &str); 3] = [
+const KINDS: [(KindFilter, &str); 4] = [
     (KindFilter::All, "All"),
     (KindFilter::Images, "Images"),
+    (KindFilter::Audio, "Audio"),
     (KindFilter::Text, "Text"),
 ];
 

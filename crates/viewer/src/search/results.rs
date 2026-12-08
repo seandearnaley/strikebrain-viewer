@@ -42,7 +42,12 @@ pub(crate) struct Hit {
 }
 
 pub(super) fn matches_kind(kind: KindFilter, image: bool) -> bool {
-    kind == KindFilter::All || (kind == KindFilter::Images) == image
+    match kind {
+        KindFilter::All => true,
+        KindFilter::Images => image,
+        KindFilter::Text => !image,
+        KindFilter::Audio => false,
+    }
 }
 
 fn name(path: &Path) -> &str {

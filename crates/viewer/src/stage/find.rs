@@ -146,7 +146,10 @@ impl Stage {
                 self.find.markdown_synced = None;
                 self.apply_markdown_find(&query, case_insensitive, scroll, cx);
             }
-            Content::Blank | Content::Image(..) | Content::Unsupported { .. } => {}
+            Content::Blank
+            | Content::Image(..)
+            | Content::Audio(_)
+            | Content::Unsupported { .. } => {}
         }
         cx.notify();
     }
@@ -252,7 +255,10 @@ impl Stage {
                 };
                 self.paint_markdown_matches(true, cx);
             }
-            Content::Blank | Content::Image(..) | Content::Unsupported { .. } => {}
+            Content::Blank
+            | Content::Image(..)
+            | Content::Audio(_)
+            | Content::Unsupported { .. } => {}
         }
         cx.notify();
     }
@@ -274,7 +280,10 @@ impl Stage {
                 };
                 (current, total)
             }
-            Content::Blank | Content::Image(..) | Content::Unsupported { .. } => (0, 0),
+            Content::Blank
+            | Content::Image(..)
+            | Content::Audio(_)
+            | Content::Unsupported { .. } => (0, 0),
         }
     }
 

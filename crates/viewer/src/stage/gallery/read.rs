@@ -59,6 +59,14 @@ pub(crate) enum Read {
         image: Arc<RenderImage>,
         whole: bool,
     },
+    /// A cached waveform thumbnail for an audio file, plus lightweight specs.
+    Audio {
+        stamp: Stamp,
+        image: Arc<RenderImage>,
+        duration_ms: u64,
+        bpm: Option<u32>,
+        musical_key: Option<String>,
+    },
     /// The top of a text, code or Markdown file.
     Text { stamp: Stamp, head: SharedString },
     /// Anything the file view cannot show: its kind's icon.
@@ -75,6 +83,13 @@ impl std::fmt::Debug for Read {
                 .debug_struct("Image")
                 .field("size", &image.size(0))
                 .field("whole", whole)
+                .finish_non_exhaustive(),
+            Self::Audio {
+                image, duration_ms, ..
+            } => f
+                .debug_struct("Audio")
+                .field("size", &image.size(0))
+                .field("duration_ms", duration_ms)
                 .finish_non_exhaustive(),
             Self::Text { head, .. } => f.debug_struct("Text").field("head", head).finish(),
             Self::Unsupported { .. } => f.write_str("Unsupported"),
@@ -119,10 +134,12 @@ fn try_read(
     if held == Some(meta_stamp) {
         return Ok(Read::Unchanged);
     }
-    let has_image_ext = Path::new(name)
+    let ext = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(explorer::is_image_extension);
+        .unwrap_or_default();
+    let has_image_ext = explorer::is_image_extension(ext);
+    let has_audio_ext = explorer::is_audio_extension(ext);
     if has_image_ext
         && meta_stamp.len() <= IMAGE_LIMIT
         && !stopped()
@@ -133,6 +150,20 @@ fn try_read(
             stamp: meta_stamp,
             image,
             whole,
+        });
+    }
+    if has_audio_ext
+        && meta_stamp.len() <= crate::audio::AUDIO_FILE_LIMIT
+        && !stopped()
+        && let Some((image, meta)) =
+            crate::audio::waveform_thumbnail_cached(path, meta_stamp, fit, cache)
+    {
+        return Ok(Read::Audio {
+            stamp: meta_stamp,
+            image,
+            duration_ms: meta.duration_ms,
+            bpm: meta.bpm,
+            musical_key: meta.musical_key,
         });
     }
     let Some((mut file, metadata)) = open_regular(path)? else {
@@ -174,6 +205,18 @@ fn try_read(
                 None => unsupported,
             }
         }
+        Viewer::Audio if stamp.len() > crate::audio::AUDIO_FILE_LIMIT => unsupported,
+        Viewer::Audio if stopped() => Read::Stopped,
+        Viewer::Audio => match crate::audio::waveform_thumbnail_cached(path, stamp, fit, cache) {
+            Some((image, meta)) => Read::Audio {
+                stamp,
+                image,
+                duration_ms: meta.duration_ms,
+                bpm: meta.bpm,
+                musical_key: meta.musical_key,
+            },
+            None => unsupported,
+        },
         _ if stamp.len() > TEXT_LIMIT => unsupported,
         _ => Read::Text {
             stamp,
