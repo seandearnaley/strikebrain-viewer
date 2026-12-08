@@ -771,8 +771,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_explorer(window, cx);
-        self.explorer.update(cx, ExplorerPanel::manage_content);
+        self.explorer
+            .update(cx, |panel, cx| panel.manage_content(window, cx));
     }
 
     fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {

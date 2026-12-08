@@ -45,7 +45,7 @@ impl ExplorerPanel {
             .pb_2()
             .text_sm()
             .child(text)
-            .child(self.automatic_control(cx))
+            .child(self.automatic_control(&cx.entity()))
             .child(format!(
                 "{} MB download",
                 search::total().div_ceil(1_000_000)
@@ -82,31 +82,6 @@ impl ExplorerPanel {
 
     pub(in crate::explorer_panel) fn search_controls(&self, cx: &Context<Self>) -> AnyElement {
         let content = &self.content;
-        if let Some(settings) = &content.settings {
-            return match settings {
-                storage::Settings::Storage(s) => self.storage_controls(s, cx),
-                storage::Settings::Confirm(action, title) => {
-                    Self::remove_controls(action, title, cx)
-                }
-                storage::Settings::Reading => div()
-                    .p_2()
-                    .child("Reading index settings…")
-                    .into_any_element(),
-                storage::Settings::Error(s) => v_flex()
-                    .p_2()
-                    .child(s.clone())
-                    .child(
-                        Button::new("close-settings")
-                            .small()
-                            .label("Done")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.content.settings = None;
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-            };
-        }
         let mut panel = v_flex()
             .id("search-progress")
             .test_support()
@@ -150,11 +125,11 @@ impl ExplorerPanel {
                     .child(Self::primary("search-resume", "Resume", cx));
                 if !content.installed && content.saved_bytes > 0 {
                     panel = panel.child(Self::confirm_remove(
+                        &cx.entity(),
                         storage::Remove::Partial,
                         "Discard Download",
                         content.saved_bytes,
                         "discard-download",
-                        cx,
                     ));
                 }
             }

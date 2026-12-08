@@ -234,7 +234,19 @@ fn labels(window: &Window) -> Vec<String> {
 }
 
 fn choose_popup_item(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
-    search_support::click_label(cx, handle, "popup-menu", label);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let mut controls = window.within("popup-menu");
+        let id = controls
+            .find_by_label(label)
+            .path()
+            .last()
+            .cloned()
+            .expect("a labelled menu item has an ID");
+        controls.click(id, cx);
+    })
+    .expect("choose the popup menu item");
+    cx.run_until_parked();
 }
 
 /// The labels of the rows on screen after a fresh frame.

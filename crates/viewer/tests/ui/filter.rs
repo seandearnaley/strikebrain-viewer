@@ -432,6 +432,13 @@ fn indexes_can_be_managed_directly_while_browsing(cx: &mut TestAppContext) {
         },
     );
     crate::click(cx, window, "index-settings");
+    // The tree stays mounted behind the native Index Settings dialog.
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("tree").visible());
+        assert!(w.find("search-storage").visible());
+    })
+    .unwrap();
     crate::click(cx, window, "search-done");
     assert!(rows_now(cx, window).iter().any(|row| row == "album"));
     assert!(store.path().read_dir().unwrap().next().is_none());
@@ -500,4 +507,108 @@ fn adding_folders_and_files_never_starts_a_model_download_and_the_setting_is_sav
     cx.run_until_parked();
     assert!(!store.load().unwrap().indexing_paused);
     assert!(storage.path().read_dir().unwrap().next().is_none());
+}
+
+#[gpui_kit::test]
+fn filter_header_has_no_mode_switcher_and_shows_active_match_count(cx: &mut TestAppContext) {
+    let (handle, _) = open_app(cx, tree(PROJECT));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("search-mode").is_none());
+        assert!(
+            window
+                .within("sidebar-footer")
+                .find("index-settings")
+                .visible()
+        );
+        assert!(window.try_find("filter-count").is_none());
+    })
+    .unwrap();
+
+    type_query(cx, handle, "src");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("filter-count").label(), Some("3"));
+    })
+    .unwrap();
+
+    press(cx, handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("filter-count").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn damaged_model_surfaces_repair_and_destructive_removals_confirm_in_alert_dialog(
+    cx: &mut TestAppContext,
+) {
+    let root = crate::folder(&[("album/photo.txt", "waves")]);
+    let storage = tempfile::tempdir().unwrap();
+    let revision = storage
+        .path()
+        .join("f9972ac22e696a105c482202646979e33e4b5a1e");
+    let partial = storage
+        .path()
+        .join("f9972ac22e696a105c482202646979e33e4b5a1e.partial");
+    std::fs::create_dir(&revision).unwrap();
+    std::fs::write(revision.join("config.json"), b"short").unwrap();
+    std::fs::create_dir(&partial).unwrap();
+    std::fs::write(partial.join("config.part"), b"0123456789").unwrap();
+
+    let (window, _) = crate::open_app_with_session(
+        cx,
+        viewer::Launch::Folders(vec![root.path().to_owned()]),
+        viewer::Session {
+            search_dir: Some(storage.path().to_owned()),
+            ..Default::default()
+        },
+    );
+
+    crate::click(cx, window, "index-settings");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("tree").visible());
+        assert!(w.find("search-storage").visible());
+        assert!(w.find("repair-model").visible());
+        assert!(w.find("remove-model").visible());
+    })
+    .unwrap();
+
+    // Opening destructive removal shows a native AlertDialog; Cancel keeps the files.
+    crate::click(cx, window, "remove-model");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("ok").label(), Some("Remove"));
+        assert_eq!(w.find("cancel").label(), Some("Cancel"));
+    })
+    .unwrap();
+    crate::click(cx, window, "cancel");
+    assert!(revision.exists());
+
+    // Confirming removal deletes the damaged revision and refreshes the dialog in place.
+    crate::click(cx, window, "remove-model");
+    crate::click(cx, window, "ok");
+    assert!(!revision.exists());
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("repair-model").is_none());
+        assert!(w.find("search-start").visible());
+        assert!(w.find("discard-part").visible());
+    })
+    .unwrap();
+
+    // Discarding the partial download also confirms through AlertDialog.
+    crate::click(cx, window, "discard-part");
+    crate::click(cx, window, "ok");
+    assert!(!partial.exists());
+
+    crate::click(cx, window, "search-done");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("search-storage").is_none());
+        assert!(w.find("tree").visible());
+    })
+    .unwrap();
 }

@@ -70,28 +70,12 @@ pub(crate) fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl I
 }
 
 pub(crate) fn search_scope(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
-    click_label(cx, handle, "search-mode", label);
-}
-
-pub(crate) fn click_label(
-    cx: &mut TestAppContext,
-    handle: AnyWindowHandle,
-    group: &'static str,
-    label: &str,
-) {
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let mut controls = window.within(group);
-        let id = controls
-            .find_by_label(label)
-            .path()
-            .last()
-            .cloned()
-            .expect("a labelled control has an ID");
-        controls.click(id, cx);
-    })
-    .expect("choose the labelled control");
-    cx.run_until_parked();
+    if label == "Contents" {
+        dispatch(cx, handle, viewer::keys::OpenContentSearch);
+    } else {
+        assert_eq!(label, "File Names", "unknown search scope: {label}");
+        click(cx, handle, "exit-content-search");
+    }
 }
 
 /// Dispatches `action` from the focused element, as a key, a menu item or

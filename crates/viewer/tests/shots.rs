@@ -1049,6 +1049,28 @@ fn main() {
             &dir,
             &format!("unwatched-{suffix}"),
         ));
+
+        // Index Settings opened as a native dialog over the file tree.
+        let search_store = tempfile::tempdir().expect("temp search dir");
+        let mut cx = context();
+        let (handle, _) = open_with(
+            &mut cx,
+            fixture(),
+            size(px(900.), px(560.)),
+            Session {
+                search_dir: Some(search_store.path().to_owned()),
+                ..Session::default()
+            },
+        );
+        cx.update_window(handle, |_, window, cx| window.click("index-settings", cx))
+            .expect("open index settings dialog");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("index-settings-{suffix}"),
+        ));
     }
 
     for path in written {

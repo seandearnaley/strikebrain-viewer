@@ -193,7 +193,7 @@ fn a_folder_with_no_match_hides_and_its_rows_sit_a_level_down(cx: &mut TestAppCo
         ]
     );
     assert!(read(cx, &view, |state| state.explorer().unwrap().row_of(guide)).is_some());
-    type_query(cx, handle, " b");
+    type_query(cx, handle, " b.md");
     assert_eq!(rows_now(cx, handle), under(two.path(), &["b.md"]));
 }
 

@@ -14,13 +14,14 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use explorer::{Explorer, NodeId};
+use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
     ParentElement as _, Render, Role, ScrollStrategy, SharedString,
@@ -624,6 +625,59 @@ impl ExplorerPanel {
             )
             .into_any_element()
     }
+    /// Quiet status and settings footer at the bottom of the sidebar: live
+    /// indexing/folder activity on the left and a muted Indexes pill on the
+    /// right that opens the native Index Settings dialog.
+    fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let status = self
+            .library_activity(cx)
+            .or_else(|| self.background_search(cx))
+            .or_else(|| {
+                self.state.read(cx).folder_activity().map(|label| {
+                    crate::title_bar::activity_label("folder-activity", label, cx)
+                        .into_any_element()
+                })
+            });
+        h_flex()
+            .id("sidebar-footer")
+            .test_support()
+            .flex_shrink_0()
+            .h_7()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .justify_between()
+            .border_t_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .children(status),
+            )
+            .child(
+                Button::new("index-settings")
+                    .xsmall()
+                    .ghost()
+                    .icon(
+                        Icon::new(Icons::Database)
+                            .size_3()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Indexes"),
+                    )
+                    .tooltip("Index Settings…")
+                    .accessibility_label("Indexes")
+                    .on_click(cx.listener(|this, _, window, cx| this.manage_content(window, cx))),
+            )
+    }
 }
 
 /// The row at the top of a list of `rows` rows scrolled by `scroll`, from
@@ -681,18 +735,19 @@ impl Render for ExplorerPanel {
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.pointer_down(cx)));
 
         let state = self.state.read(cx);
-        if self.managing_storage() || (state.is_empty() && self.content.enabled) {
-            return panel.child(self.search_controls(cx));
-        }
         if state.is_empty() {
-            return panel.child(self.render_without_tree(Some(Self::render_empty(cx))));
+            return if self.content.enabled {
+                panel.child(self.search_controls(cx))
+            } else {
+                panel.child(self.render_without_tree(Some(Self::render_empty(cx))))
+            };
         }
         if self.content.enabled {
             return panel
                 .child(self.render_filter_bar(cx))
                 .child(self.search_controls(cx))
-                .children(self.library_activity(cx))
-                .children(self.search_hits(cx));
+                .children(self.search_hits(cx))
+                .child(self.render_footer(cx));
         }
         // The header labels rows, so it shows only with a tree.
         let (header, body) = match state.explorer() {
@@ -709,14 +764,8 @@ impl Render for ExplorerPanel {
 
         panel
             .child(self.render_filter_bar(cx))
-            .children(self.background_search(cx))
-            .children(self.library_activity(cx))
             .children(header)
             .child(body)
-            .when_some(state.folder_activity(), |panel, label| {
-                panel.child(div().flex_shrink_0().px_3().py_1().child(
-                    crate::title_bar::activity_label("folder-activity", label, cx),
-                ))
-            })
+            .child(self.render_footer(cx))
     }
 }
