@@ -124,7 +124,7 @@ impl VideoView {
         let clamped_ms = start_ms.min(duration_ms);
         if let Some(audio) = &preview.audio {
             self.engine
-                .load(Arc::clone(&path), audio, clamped_ms, false);
+                .load_one_shot(Arc::clone(&path), audio, clamped_ms, false);
         }
         self.path = Some(path);
         self.name = name;
@@ -191,7 +191,8 @@ impl VideoView {
             && start < audio.metadata.duration_ms
             && let Some(path) = self.path.as_ref()
         {
-            self.engine.load(Arc::clone(path), audio, start, true);
+            self.engine
+                .load_one_shot(Arc::clone(path), audio, start, true);
             self.start_audio_ticker(cx);
         } else {
             self.silent_playing = true;
@@ -248,7 +249,7 @@ impl VideoView {
                     }
                 } else {
                     self.engine
-                        .load(Arc::clone(path), audio, clamped, was_playing);
+                        .load_one_shot(Arc::clone(path), audio, clamped, was_playing);
                 }
                 if was_playing {
                     self.start_audio_ticker(cx);

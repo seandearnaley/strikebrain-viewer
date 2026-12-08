@@ -410,7 +410,26 @@ fn stage_video_player_find_similar_seeds_stage_search(cx: &mut TestAppContext) {
 async fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("loop_sample.wav");
     let clip = dir.path().join("short_audio_long_video.mkv");
+    // Write a short WAV so we can enable the shared audio Loop toggle first.
+    let pcm_bytes: Vec<u8> = vec![0u8; 3200];
+    let mut wav_bytes = Vec::new();
+    wav_bytes.extend_from_slice(b"RIFF");
+    wav_bytes.extend_from_slice(&(36u32 + 3200u32).to_le_bytes());
+    wav_bytes.extend_from_slice(b"WAVEfmt ");
+    wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+    wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&16_000u32.to_le_bytes());
+    wav_bytes.extend_from_slice(&32_000u32.to_le_bytes());
+    wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+    wav_bytes.extend_from_slice(b"data");
+    wav_bytes.extend_from_slice(&3200u32.to_le_bytes());
+    wav_bytes.extend_from_slice(&pcm_bytes);
+    std::fs::write(&wav, wav_bytes).unwrap();
+
     // 4-second video with a 500 ms embedded audio track.
     write_sample_mkv(
         &clip,
@@ -427,6 +446,17 @@ async fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut
         Launch::Folders(vec![dir.path().to_path_buf()]),
         Session::default(),
     );
+
+    // Enable Loop in the audio player first; video playback must NOT inherit it,
+    // while the audio player's Loop preference remains preserved.
+    let wav_id = node(cx, &view, "loop_sample.wav");
+    click(cx, handle, row(wav_id));
+    click(cx, handle, "audio-loop-toggle");
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_looping()
+    );
+
     let clip_id = node(cx, &view, "short_audio_long_video.mkv");
     click(cx, handle, row(clip_id));
 
@@ -437,7 +467,8 @@ async fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut
             .video_playing()
     );
 
-    // Wait in real time past the 500 ms audio endpoint; video must keep playing silently.
+    // Wait in real time past the 500 ms audio endpoint; video must NOT loop audio
+    // and must keep playing silently past 600 ms.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         cx.run_until_parked();
@@ -447,11 +478,15 @@ async fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut
                 probe.video_playing(),
                 "video must continue playing silently past shorter audio track end"
             );
+            assert!(
+                probe.audio_looping(),
+                "audio player's Loop preference must remain preserved"
+            );
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "video stalled at {} ms (playing={})",
+            "video stalled or looped at {} ms (playing={})",
             probe.video_position_ms(),
             probe.video_playing()
         );

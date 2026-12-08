@@ -68,12 +68,16 @@ struct TrackSlot {
     /// Brief 2 ms linear fade-in ramp on voice start / seek to eliminate clicks.
     fade_in_remaining: u32,
     fade_in_total: u32,
+    /// Whether this loaded track obeys the shared `looping` toggle (`false` for
+    /// video soundtracks so audio Loop never wraps video playback).
+    allow_loop: bool,
 }
 
 struct SharedState {
     slot: Mutex<Option<TrackSlot>>,
     playing: AtomicBool,
     looping: AtomicBool,
+    slot_allows_loop: AtomicBool,
     muted: AtomicBool,
     auto_audition: AtomicBool,
     volume_bits: AtomicU32,
@@ -93,6 +97,7 @@ impl SharedState {
             slot: Mutex::new(None),
             playing: AtomicBool::new(false),
             looping: AtomicBool::new(false),
+            slot_allows_loop: AtomicBool::new(true),
             muted: AtomicBool::new(false),
             auto_audition: AtomicBool::new(true),
             volume_bits: AtomicU32::new(0.85_f32.to_bits()),
@@ -161,8 +166,33 @@ impl AudioEngine {
     }
 
     /// Loads `decoded` for `path`, cleanly cutting off any previous voice, and
-    /// optionally starts playback immediately at `start_ms`.
+    /// optionally starts playback immediately at `start_ms`. Honors the shared
+    /// audio Loop toggle.
     pub(crate) fn load(&self, path: Arc<Path>, decoded: &DecodedAudio, start_ms: u64, play: bool) {
+        self.load_track(path, decoded, start_ms, play, true);
+    }
+
+    /// Loads `decoded` for `path` as a one-shot soundtrack (used by the video
+    /// preview player) that never wraps on the shared audio Loop toggle while
+    /// leaving the user's audio Loop preference intact.
+    pub(crate) fn load_one_shot(
+        &self,
+        path: Arc<Path>,
+        decoded: &DecodedAudio,
+        start_ms: u64,
+        play: bool,
+    ) {
+        self.load_track(path, decoded, start_ms, play, false);
+    }
+
+    fn load_track(
+        &self,
+        path: Arc<Path>,
+        decoded: &DecodedAudio,
+        start_ms: u64,
+        play: bool,
+        allow_loop: bool,
+    ) {
         let ch = usize::from(decoded.metadata.channels).max(1);
         let playable_frames = (decoded.samples.len() / ch) as u64;
         let sample_rate = decoded.metadata.sample_rate.max(1);
@@ -193,11 +223,15 @@ impl AudioEngine {
             cursor_frames,
             fade_in_remaining: fade_samples,
             fade_in_total: fade_samples,
+            allow_loop,
         };
 
         if let Ok(mut guard) = self.state.slot.lock() {
             *guard = Some(slot);
         }
+        self.state
+            .slot_allows_loop
+            .store(allow_loop, Ordering::Relaxed);
         self.state.duration_ms.store(duration_ms, Ordering::Relaxed);
         self.state
             .position_ms
@@ -399,7 +433,9 @@ impl AudioEngine {
             self.state.playing.store(false, Ordering::Release);
             *ts = None;
         } else if next >= dur {
-            if self.state.looping.load(Ordering::Relaxed) {
+            if self.state.slot_allows_loop.load(Ordering::Relaxed)
+                && self.state.looping.load(Ordering::Relaxed)
+            {
                 let wrapped = next % dur;
                 self.state.position_ms.store(wrapped, Ordering::Relaxed);
                 *ts = Some((Instant::now(), wrapped));
@@ -537,7 +573,7 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
     }
 
     let gain = state.effective_gain();
-    let looping = state.looping.load(Ordering::Relaxed);
+    let looping = slot.allow_loop && state.looping.load(Ordering::Relaxed);
     let step = f64::from(slot.sample_rate) / f64::from(out_rate);
     let (loop_start, loop_end) = slot.loop_range.unwrap_or((0, slot.total_frames));
     let out_frames = out.len() / out_channels;
@@ -674,5 +710,23 @@ mod tests {
         let mut buf = vec![0.0_f32; 4800 * 2]; // 100 ms stereo at 48 kHz
         fill_buffer_f32(&engine.state, &mut buf, 48_000, 2);
         assert!(buf.iter().any(|&s| s.abs() > 0.05));
+    }
+
+    #[test]
+    fn one_shot_track_ignores_audio_loop_toggle_while_preserving_preference() {
+        let engine = AudioEngine::null();
+        assert!(engine.toggle_loop());
+        let d = sample_decoded(100); // 100 ms at 16 kHz
+        engine.load_one_shot(Path::new("/clip.mp4").into(), &d, 0, true);
+        let mut buf = vec![0.0_f32; 9600 * 2]; // 200 ms stereo at 48 kHz (> 100 ms track)
+        fill_buffer_f32(&engine.state, &mut buf, 48_000, 2);
+        assert!(
+            !engine.state.playing.load(Ordering::Acquire),
+            "one-shot video track must stop at EOF even with audio Loop enabled"
+        );
+        assert!(
+            engine.snapshot().looping,
+            "audio player's Loop preference must remain preserved"
+        );
     }
 }
