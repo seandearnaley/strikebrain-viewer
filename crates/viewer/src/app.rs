@@ -222,14 +222,42 @@ impl AppView {
     /// unless there is nothing to open: the empty state is in the explorer.
     pub fn with_session(
         launch: Launch,
+        session: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(launch, None, session, window, cx)
+    }
+
+    /// Like [`AppView::with_session`], starting deferred launch path resolution
+    /// inside [`AppState`] before computing initial sidebar visibility so a
+    /// session saved with the explorer hidden stays hidden on relaunch.
+    pub(crate) fn with_deferred_launch(
+        folders: Vec<PathBuf>,
+        saved: Option<crate::persist::Saved>,
+        session: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(Launch::Empty, Some((folders, saved)), session, window, cx)
+    }
+
+    fn build(
+        launch: Launch,
+        deferred: Option<(Vec<PathBuf>, Option<crate::persist::Saved>)>,
         mut session: Session,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let appearance = session.appearance;
         theme::apply(appearance, Some(window), cx);
-        let app_state =
-            cx.new(|cx| AppState::with_options(launch, session.take_state_options(), cx));
+        let app_state = cx.new(|cx| {
+            let mut state = AppState::with_options(launch, session.take_state_options(), cx);
+            if let Some((folders, saved)) = deferred {
+                state.start_deferred_launch(folders, saved, cx);
+            }
+            state
+        });
         let explorer_hidden = session.explorer_hidden && !app_state.read(cx).is_empty();
         let stage = cx.new(|cx| Stage::new(app_state.clone(), &session, window, cx));
         let stage_focus = stage.focus_handle(cx);
@@ -305,6 +333,9 @@ impl AppView {
                 });
             }),
             cx.observe_in(app_state, window, |this, _, window, cx| {
+                if this.explorer_hidden && this.state.read(cx).is_empty() {
+                    this.show_explorer(window, cx);
+                }
                 let shows_search = this.state.read(cx).shows_search();
                 this.explorer
                     .update(cx, |panel, _| panel.set_search_listening(shows_search));

@@ -340,23 +340,7 @@ impl AppState {
             return None;
         }
         if error.is_none() {
-            // Entries this scan lists leave: folders, with what was asked
-            // inside them, and files opened on their own. The join takes in
-            // those on screen, with their checks and open folders.
-            let lists =
-                |other: &super::Folder| other.key != key && tree.find_abs(&other.path).is_some();
-            let taken: Vec<u64> = self
-                .folders
-                .iter()
-                .filter(|other| lists(other))
-                .map(|other| other.key)
-                .collect();
-            for each in taken {
-                let asked = self.take_folder(each, cx);
-                if let Some(folder) = self.folder_mut(key) {
-                    folder.asked_inside.extend(asked);
-                }
-            }
+            self.absorb_listed_folders(key, first, &tree, cx);
         }
         let before = self.before();
         let joined = self.install_folder(key, &old, &tree, error.is_some());
@@ -482,6 +466,42 @@ impl AppState {
 
     /// Takes the folder `key` out of the list, stopping its scan and its
     /// watcher, and gives back what was asked for inside it meanwhile.
+    /// Absorbs open folders and standalone files now listed by `tree`.
+    /// Placeholders whose background path resolution is still running are left
+    /// alone so their batch slot and reveal/file intent settle once resolution
+    /// finishes.
+    fn absorb_listed_folders(
+        &mut self,
+        key: u64,
+        first: bool,
+        tree: &Tree,
+        cx: &mut Context<Self>,
+    ) {
+        let taken: Vec<u64> = self
+            .folders
+            .iter()
+            .filter(|other| {
+                other.key != key
+                    && other.pending_resolve.is_none()
+                    && tree.find_abs(&other.path).is_some()
+            })
+            .map(|other| other.key)
+            .collect();
+        for each in taken {
+            let preserve = self
+                .folder(each)
+                .filter(|other| first && other.key > key && !other.file)
+                .map(|other| (other.path.clone(), other.waiting.clone()));
+            let asked = self.take_folder(each, cx);
+            if let Some(folder) = self.folder_mut(key) {
+                if let Some(entry) = preserve {
+                    folder.asked_inside.push(entry);
+                }
+                folder.asked_inside.extend(asked);
+            }
+        }
+    }
+
     fn take_folder(
         &mut self,
         key: u64,
@@ -491,6 +511,9 @@ impl AppState {
             return Vec::new();
         };
         let mut removed = self.folders.remove(at);
+        if let Some(pending) = removed.pending_resolve.take() {
+            self.record_batch_resolution(pending.batch, None, None, cx);
+        }
         if removed.shown && !removed.file {
             cx.emit(super::LibraryChange::Removed(removed.path.clone()));
         }

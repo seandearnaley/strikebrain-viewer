@@ -84,7 +84,7 @@ pub fn open_main_window(
         },
         updates: updates.then(update_options),
     };
-    let opened = gpui_kit::open_window(
+    gpui_kit::open_window(
         WindowOptions {
             window_bounds,
             display_id,
@@ -106,15 +106,11 @@ pub fn open_main_window(
                 cx.quit();
                 false
             });
-            cx.new(|cx| AppView::with_session(crate::Launch::Empty, session, window, cx))
+            // Resolve CLI and saved paths off the UI thread so slow mounts never block
+            // window creation, while initializing deferred state before sidebar visibility.
+            cx.new(|cx| AppView::with_deferred_launch(folders, saved_opt, session, window, cx))
         },
-    )?;
-    // Resolve CLI and saved paths off the UI thread so slow mounts never block window creation.
-    let state = opened.1.read(cx).state().clone();
-    state.update(cx, |state, cx| {
-        state.start_deferred_launch(folders, saved_opt, cx);
-    });
-    Ok(opened)
+    )
 }
 
 /// The updater's options for this installation: the feed, the running

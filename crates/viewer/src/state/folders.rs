@@ -394,8 +394,11 @@ impl AppState {
 
         for (index, raw_path) in paths.into_iter().enumerate() {
             // Fast path with zero fs I/O: exact match against an already-open folder.
+            // Unreadable rows (`error.is_some()`) bypass this fast path so a file that
+            // was missing on its first open is re-checked and re-read when asked again.
             if let Some(existing) = self.folders.iter().find(|folder| {
                 !folder.file
+                    && folder.error.is_none()
                     && (folder.path == raw_path
                         || folder
                             .pending_resolve
@@ -444,7 +447,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn record_batch_resolution(
+    pub(super) fn record_batch_resolution(
         &mut self,
         batch: Option<(u64, usize)>,
         file_path: Option<PathBuf>,
@@ -525,6 +528,9 @@ impl AppState {
             {
                 self.folders.remove(pos);
                 self.scans = self.scans.saturating_sub(1);
+                if let Some(existing) = self.folder_mut(existing_key) {
+                    existing.file = true;
+                }
                 self.refresh_folder(existing_key, cx);
                 self.finish_removed_resolve(cx);
                 return None;
@@ -918,7 +924,20 @@ impl AppState {
         {
             cx.emit(super::LibraryChange::Removed(path.clone()));
         }
-        self.folders.retain(|folder| folder.path != path);
+        let mut removed_batches = Vec::new();
+        self.folders.retain_mut(|folder| {
+            if folder.path == path {
+                if let Some(pending) = folder.pending_resolve.take() {
+                    removed_batches.push(pending.batch);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for batch in removed_batches {
+            self.record_batch_resolution(batch, None, None, cx);
+        }
         if self
             .pending_link
             .as_ref()
@@ -1054,6 +1073,90 @@ mod tests {
             assert_eq!(state.scans(), 1);
             assert!(state.folders[0].error.is_some());
             assert_eq!(state.current(), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_settles_files_even_when_outer_folder_scan_finishes_before_inner_file_resolves(
+        cx: &mut TestAppContext,
+    ) {
+        let outer = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let inner_file = outer.path().join("inner.txt");
+        let other_file = other_dir.path().join("other.txt");
+        std::fs::write(&inner_file, "inner").unwrap();
+        std::fs::write(&other_file, "other").unwrap();
+        let outer_canon = explorer::canonical(outer.path()).unwrap();
+        let inner_canon = explorer::canonical(&inner_file).unwrap();
+        let other_canon = explorer::canonical(&other_file).unwrap();
+
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        state.update(cx, |state, cx| {
+            state.open_paths(
+                vec![
+                    outer_canon.clone(),
+                    inner_canon.clone(),
+                    other_canon.clone(),
+                ],
+                Vec::new(),
+                cx,
+            );
+            // Force the outer folder's scan to finish BEFORE the inner file's
+            // background resolve completes (exact race on canonical-path platforms).
+            let gen0 = state.folders[0].generation;
+            state.folders[0].scan_task = None;
+            let pending0 = state.folders[0].pending_resolve.take().unwrap();
+            state.record_batch_resolution(pending0.batch, None, None, cx);
+            let scanned = explorer::scan(
+                &outer_canon,
+                explorer::ScanOptions::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+            state.finish_scan(0, gen0, Ok(std::sync::Arc::new(scanned)), cx);
+        });
+        cx.run_until_parked();
+
+        state.read_with(cx, |state, _| {
+            assert!(
+                state.pending_opens.batches.is_empty(),
+                "batch must settle cleanly without wedging"
+            );
+            assert_eq!(
+                state.selected_count(),
+                2,
+                "both inner.txt and other.txt from the batch must be checked"
+            );
+            let other_id = state.listed(&other_canon).expect("other.txt listed");
+            assert_eq!(state.current(), Some(other_id));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn canonical_unreadable_file_row_re_reads_when_asked_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = explorer::canonical(dir.path()).unwrap().join("c.txt");
+        std::fs::write(&file, "c").unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        state.update(cx, |state, cx| {
+            state.open_paths(vec![file.clone()], Vec::new(), cx);
+        });
+        std::fs::remove_file(&file).unwrap();
+        cx.run_until_parked();
+        let scans = state.read_with(cx, |state, _| state.scans());
+
+        std::fs::write(&file, "c").unwrap();
+        state.update(cx, |state, cx| {
+            state.open_paths(vec![file.clone()], Vec::new(), cx);
+        });
+        cx.run_until_parked();
+
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.scans(), scans + 1);
+            assert!(state.folders[0].file);
+            assert!(state.folders[0].error.is_none());
+            let id = state.listed(&file).expect("c.txt listed");
+            assert_eq!(state.current(), Some(id));
         });
     }
 }
