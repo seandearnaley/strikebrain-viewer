@@ -150,6 +150,14 @@ fn audio_file_opens_stage_waveform_player_with_specs_metadata_and_transport_cont
             .audio_muted()
     );
 
+    // Pause before clicking the waveform so the midpoint seek check has no
+    // wall-clock playback drift on loaded CI runners.
+    press(cx, handle, "space");
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_playing()
+    );
+
     // Clicking the waveform seeks smoothly.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -162,11 +170,16 @@ fn audio_file_opens_stage_waveform_player_with_specs_metadata_and_transport_cont
         .read_entity(&view, viewer::AppView::stage_probe)
         .audio_position_ms();
     assert!(
-        (300..=500).contains(&pos),
+        (350..=450).contains(&pos),
         "expected seek near 400 ms midpoint, got {pos} ms"
     );
 
-    // Clicking Stop resets playhead to 0 and pauses.
+    // Resume, then click Stop to verify it pauses playback and resets playhead to 0.
+    press(cx, handle, "space");
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_playing()
+    );
     click(cx, handle, "audio-stop");
     let stopped = cx.read_entity(&view, viewer::AppView::stage_probe);
     assert!(!stopped.audio_playing());
