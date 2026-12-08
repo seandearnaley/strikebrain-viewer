@@ -181,6 +181,14 @@ pub(crate) fn rank_filenames(
             .then_with(|| a.hit.path.cmp(&b.hit.path))
     });
     hits.truncate(limit);
+    for item in &mut hits {
+        if let Ok(meta) = std::fs::symlink_metadata(&item.hit.path) {
+            if item.hit.size == 0 {
+                item.hit.size = meta.len();
+            }
+            item.hit.modified = fts::file_stamp(&meta);
+        }
+    }
     hits
 }
 
@@ -1115,5 +1123,44 @@ mod tests {
             "50k filename search took {} ms",
             elapsed.as_millis()
         );
+    }
+
+    #[test]
+    fn filename_only_results_carry_modification_times_for_newest_sort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let older = root.join("photo-alpha.png");
+        let newer = root.join("photo-zeta.png");
+        std::fs::write(&older, b"a").unwrap();
+        std::fs::write(&newer, b"b").unwrap();
+
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(3600))
+            .unwrap();
+
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap();
+        let query = Query {
+            text: "photo".into(),
+            kind: KindFilter::Images,
+        };
+        let hits: Vec<Hit> = rank_filenames(&tree, &SearchScope::AllFolders, &query, LIMIT)
+            .into_iter()
+            .map(|h| h.hit)
+            .collect();
+        let sorted = super::super::results::Order::Newest.sorted(&hits);
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0].path, newer);
+        assert_eq!(sorted[1].path, older);
+        assert!(sorted[0].modified > sorted[1].modified);
     }
 }

@@ -173,6 +173,8 @@ impl Stage {
                 {
                     shown.staged = file.staged;
                 }
+                self.reveal_fragment(window, cx);
+                self.reveal_match(window, cx);
                 return self.preload_neighbours(window, cx);
             }
             Loaded::Image(stamp) => {

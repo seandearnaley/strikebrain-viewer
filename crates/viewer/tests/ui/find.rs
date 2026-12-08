@@ -192,3 +192,39 @@ fn shortcut_routing_keeps_sidebar_filter_and_in_file_find_distinct(cx: &mut Test
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn stage_search_jump_selects_match_when_reopening_already_displayed_file(cx: &mut TestAppContext) {
+    let mut source = String::from("fn header() {}\n");
+    for i in 0..80 {
+        writeln!(source, "let filler_{i} = {i};").unwrap();
+    }
+    source.push_str("fn starlight_anchor() {}\n");
+
+    let dir = folder(&[("lib.rs", &source)]);
+    let store = tempfile::tempdir().unwrap();
+    let (handle, view) = crate::open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        viewer::Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+    let lib = node(cx, &view, "lib.rs");
+
+    // Open lib.rs first so Stage already holds its unchanged view at scroll 0.
+    click(cx, handle, row(lib));
+    assert_eq!(cx.update(|cx| view.read(cx).stage_probe(cx).scroll()), 0.0);
+
+    // Search for a token far down in that same file and click the hit to jump to it.
+    press(cx, handle, "secondary-k");
+    crate::type_stage_search(cx, handle, "starlight_anchor");
+    click(cx, handle, ("search-hit", 0usize));
+
+    let jumped = cx.update(|cx| view.read(cx).stage_probe(cx).scroll());
+    assert!(
+        jumped > 0.0,
+        "reopening an already-displayed file from Stage Search must scroll to the matched line"
+    );
+}

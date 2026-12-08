@@ -379,7 +379,7 @@ fn disk_inventory(store: &Path, root: &Path, scope: &Path) -> Result<HashMap<Str
     Ok(out)
 }
 
-fn file_stamp(meta: &Metadata) -> i64 {
+pub(super) fn file_stamp(meta: &Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|m| match m.duration_since(UNIX_EPOCH) {

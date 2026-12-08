@@ -266,10 +266,15 @@ impl StageSearch {
                 }
             }
             IndexEvent::Reconciled => {
+                self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 if let Some(job) = &self.job {
                     let _alive = job.commands.send(search::library::Read::Reconciled);
-                } else if self.state.read(cx).shows_search() && !self.query_text(cx).is_empty() {
-                    self.run_search(cx);
+                } else if self.state.read(cx).shows_search() {
+                    if !self.query_text(cx).is_empty() {
+                        self.run_search(cx);
+                    }
+                } else {
+                    self.workspace_dirty = true;
                 }
             }
             IndexEvent::StopSearch(barrier) => {
@@ -277,6 +282,7 @@ impl StageSearch {
                 self.phase1_task = None;
                 self.search_generation += 1;
                 self.stop_job();
+                self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 for done in &self.stopping_workers {
                     barrier.register(Arc::clone(done));
                 }
