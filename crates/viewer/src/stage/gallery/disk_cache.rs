@@ -215,7 +215,10 @@ impl DiskCache {
             let _removed = fs::remove_file(&tmp);
             return;
         }
-        let writes = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
+        // Check the budget on the very first write of every session (`writes == 0`)
+        // as well as every `EVICT_CADENCE` writes so short sessions never let the
+        // persistent cache grow unbounded across restarts.
+        let writes = self.writes.fetch_add(1, Ordering::Relaxed);
         let small_budget = self.max_bytes <= 4 * 1024 * 1024;
         if small_budget || writes.is_multiple_of(EVICT_CADENCE) {
             self.evict_if_needed();
@@ -707,5 +710,50 @@ mod tests {
         assert!(cache.get(&files[1].0, files[1].1, (64, 64)).is_none());
         assert!(cache.get(&files[2].0, files[2].1, (64, 64)).is_some());
         assert!(cache.get(&files[3].0, files[3].1, (64, 64)).is_some());
+    }
+
+    #[test]
+    fn first_write_in_new_session_enforces_persistent_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("thumbs");
+        let shard = cache_dir.join("00");
+        fs::create_dir_all(&shard).unwrap();
+        // Seed 6 MB of older cached entries under a 5 MB (> 4 MB) normal budget so
+        // `small_budget` is false and eviction depends on the session write counter.
+        let budget = 5 * 1024 * 1024;
+        let chunk = vec![0u8; 1024 * 1024];
+        for i in 0..6u64 {
+            let old = shard.join(format!("old_{i}.sbt"));
+            fs::write(&old, &chunk).unwrap();
+            File::options()
+                .write(true)
+                .open(&old)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i * 100))
+                .unwrap();
+        }
+        assert!(disk_usage(&cache_dir) > budget);
+
+        let cache = DiskCache::with_budget(cache_dir.clone(), budget);
+        let p = tmp.path().join("fresh.png");
+        fs::write(&p, b"fresh").unwrap();
+        let stamp = Stamp::of(&fs::metadata(&p).unwrap());
+        let bgra = vec![5u8; 16 * 16 * 4];
+        cache.put(
+            &p,
+            stamp,
+            (64, 64),
+            CachedFrame {
+                width: 16,
+                height: 16,
+                whole: true,
+                bgra: &bgra,
+            },
+        );
+        assert!(
+            disk_usage(&cache_dir) <= budget,
+            "first write in a new session must enforce the persistent byte budget"
+        );
+        assert!(cache.get(&p, stamp, (64, 64)).is_some());
     }
 }
