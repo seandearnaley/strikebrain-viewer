@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Rust inference from local Google model files.
-lattice-model-embeddinggemma2 = "0.18.0"
+lattice-model-embeddinggemma2 = "0.20.2"
 anyhow = "1"
 hex = "0.4.3"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -75,7 +75,7 @@ libc = "0.2.191"
 embed-resource = "3.0.12"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-lattice-model-embeddinggemma2 = { version = "0.18.0", features = ["metal-gpu"] }
+lattice-model-embeddinggemma2 = { version = "0.20.2", features = ["metal-gpu"] }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

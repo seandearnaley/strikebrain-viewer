@@ -1,6 +1,7 @@
 //! Maintain the local index from the explorer's authoritative listing. A reader
 //! starts with a SQLite snapshot and receives newly committed entries as it runs.
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -10,8 +11,9 @@ use anyhow::{Result, ensure};
 use explorer::{KindFilter, Tree};
 use serde_json::json;
 
+use super::actor::{self, ModelLoadError};
 use super::hybrid::{self, HybridRequest};
-use super::{Entry, Inventory, Query, Results, encoder::Encoder, index, pack};
+use super::{Entry, Inventory, Query, Results, encoder, index, pack};
 
 pub(crate) struct Progress {
     pub encoding: bool,
@@ -23,7 +25,7 @@ pub(crate) fn build(
     store: &Path,
     tree: &Tree,
     root: &Path,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     listening: &AtomicBool,
     mut publish: impl FnMut(Progress),
 ) -> Result<()> {
@@ -34,7 +36,8 @@ pub(crate) fn build(
         let _lease = pack::lease(store)?;
         ensure!(pack::installed(store), "Search model has been removed");
         let mut db = index::Index::open(store, root)?;
-        let mut encoder = None;
+        let actor = actor::for_store(store);
+        let mut encoded_any = false;
         let mut inventory = Inventory::for_source(tree, top, store, log, cancel)?;
         let mut changes = Vec::new();
         let mut last = Instant::now();
@@ -52,35 +55,36 @@ pub(crate) fn build(
             let relative = path.strip_prefix(root)?;
             let outcome = log.processing(relative, || {
                 db.checkpoint(&path, picture, false, |file| {
-                    let model =
-                        encoder.get_or_insert_with(|| Encoder::load(&store.join(pack::REVISION)));
-                    match model {
-                        Ok(model) => {
-                            model.file(file, picture, cancel, relative, log, |done, total| {
-                                if total == 0 || last.elapsed() >= Duration::from_millis(100) {
-                                    publish(Progress {
-                                        counts: inventory.processing(
-                                            &query,
-                                            tree.name(id),
-                                            done,
-                                            total,
-                                        ),
-                                        changes: std::mem::take(&mut changes),
-                                        encoding: true,
-                                    });
-                                    last = Instant::now();
-                                }
-                            })
-                        }
-                        Err(error) => Err(anyhow::anyhow!("{error:#}")),
-                    }
+                    encoded_any = true;
+                    encoder::encode_file(
+                        &actor,
+                        file,
+                        picture,
+                        cancel,
+                        relative,
+                        log,
+                        |done, total| {
+                            if total == 0 || last.elapsed() >= Duration::from_millis(100) {
+                                publish(Progress {
+                                    counts: inventory.processing(
+                                        &query,
+                                        tree.name(id),
+                                        done,
+                                        total,
+                                    ),
+                                    changes: std::mem::take(&mut changes),
+                                    encoding: true,
+                                });
+                                last = Instant::now();
+                            }
+                        },
+                    )
                 })
             })?;
-            if encoder.as_ref().is_some_and(Result::is_err) {
-                return Err(encoder
-                    .take()
-                    .and_then(Result::err)
-                    .expect("model load failed"));
+            if let Err(error) = &outcome
+                && error.downcast_ref::<ModelLoadError>().is_some()
+            {
+                return Err(anyhow::anyhow!("{error:#}"));
             }
             if let Some(Some(entry)) =
                 inventory.record_file(picture, outcome, || tree.path_from(top, id))?
@@ -92,7 +96,7 @@ pub(crate) fn build(
                 let mut counts = inventory.results(&query);
                 counts.complete = false;
                 publish(Progress {
-                    encoding: encoder.is_some(),
+                    encoding: encoded_any,
                     counts,
                     changes: std::mem::take(&mut changes),
                 });
@@ -107,7 +111,7 @@ pub(crate) fn build(
         let counts = inventory.results(&query);
         log.event("index_summary",json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}))?;
         publish(Progress {
-            encoding: encoder.is_some(),
+            encoding: encoded_any,
             counts,
             changes,
         });
@@ -143,7 +147,7 @@ mod tests {
         let root = explorer::canonical(Path::new(&std::env::var_os("EXPLORER_SCAN_ROOT").unwrap()))
             .unwrap();
         let store = PathBuf::from(std::env::var_os("STRIKEBRAIN_VIEWER_SEARCH_DIR").unwrap());
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
         let mut final_counts = None;
         let mut intra_file_updates = 0;
@@ -180,7 +184,7 @@ mod tests {
         }
         drop(db);
         std::fs::remove_file(&gone).unwrap();
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
         // A second directory walk would try to encode this file with the empty test model.
         std::fs::write(root.join("after-listing.md"), "new").unwrap();
@@ -223,7 +227,7 @@ mod tests {
             .unwrap();
         std::fs::remove_file(&stale).unwrap();
         std::fs::write(root.join("new.txt"), "new").unwrap();
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
         let paused = build(&store, &tree, &root, &cancel, &cancel, |_| {
             cancel.store(true, Ordering::Relaxed);

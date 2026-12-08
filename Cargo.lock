@@ -4098,9 +4098,9 @@ dependencies = [
 
 [[package]]
 name = "lattice-arch"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d47c9a9c3b6b9bb46babf9a3438ba6a01e90f6810fc168cc5f76b58693cb22d"
+checksum = "6ed874b2cd7ead3548cd3175e674ce383ff526e814fef90903a20b8fff0f3772"
 dependencies = [
  "lattice-grammar",
  "lattice-inference-core",
@@ -4111,9 +4111,9 @@ dependencies = [
 
 [[package]]
 name = "lattice-compute"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bc2360b4e18787e5af3051bd13fab0e0cefac1afdfe9f780ec5262f17f0c013"
+checksum = "51934a6eb73400172c67b86526cd6d2ba3e1d8027358e7c751b2f7a95742be89"
 dependencies = [
  "half",
  "indexmap",
@@ -4128,9 +4128,9 @@ dependencies = [
 
 [[package]]
 name = "lattice-grammar"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c241eacef490d85ee2c9bf41a0662c64bbd834aa7a64604f50df76c4e267ccd"
+checksum = "684586c87310e4af08963aad8f4cdfd5a4591246ca81714b2aeccb198eb21df7"
 dependencies = [
  "lattice-inference-core",
  "serde_json",
@@ -4139,21 +4139,21 @@ dependencies = [
 
 [[package]]
 name = "lattice-inference-core"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fed54093b2891e425776ba7f15a9f36580b59937bf6b56a8b167c878d9d3533e"
+checksum = "5e97ae57674a7f84cc7a12b528ecec1915f682398b635e95fa1c57d66c64ebba"
 
 [[package]]
 name = "lattice-lora"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f31e390402a4eafed39c2b4e2b2135a624bacece4652beb772c8d2a0a0b90533"
+checksum = "251160f5967300373324948b3401f8d632f818b6e76bab712d980251dd7575b0"
 
 [[package]]
 name = "lattice-metal-runtime"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc55cc43d87c3dd43c64e44ab578326b98ad6669b992996458e9084385945ec9"
+checksum = "8632df8070c5f195aeb64b75c0f40df7d2b384e17c54904aacebe36de8ab93d6"
 dependencies = [
  "bytemuck",
  "lattice-inference-core",
@@ -4166,9 +4166,9 @@ dependencies = [
 
 [[package]]
 name = "lattice-model-embeddinggemma2"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb54ecf36ec6db56cc58781ee6db7830e2827299e406bac54b8b256af8dd5408"
+checksum = "974eaede587682c74640a890f218c08b0b1a9fa9e86dd99d8cbd5f326329ea53"
 dependencies = [
  "bytemuck",
  "lattice-arch",
@@ -4186,9 +4186,9 @@ dependencies = [
 
 [[package]]
 name = "lattice-model-io"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10af74fa6b4fc10c89fdc857e6555b110beb6eda9daf3b2116161c1ba6402a74"
+checksum = "20afe05c345d728d8bc1818859ad3e2e4a5342d5444e35df2f6d36216204ac66"
 dependencies = [
  "lattice-inference-core",
  "sha2 0.10.9",
@@ -4197,14 +4197,15 @@ dependencies = [
 
 [[package]]
 name = "lattice-tokenizer"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fd523b1a2fdf9d232e2b4266566608439f3d28052385c0bb99f9d82dc81de5e"
+checksum = "a2f2da8abaf2e23b1edc477a0c8e314a11323c6e39d126d72a837d5acc6b0ba7"
 dependencies = [
  "base64 0.22.1",
  "lattice-inference-core",
  "rayon",
  "regex",
+ "regex-syntax",
  "sha2 0.10.9",
  "tracing",
  "unicode-normalization-alignments",
@@ -4214,9 +4215,9 @@ dependencies = [
 
 [[package]]
 name = "lattice-weights"
-version = "0.18.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ad7112a63e17e8e8e592dfa851002c93b95c21b154e939a6238778217c7959d"
+checksum = "ed5fb934ec8326967ffb1c4aeb2058e9ecfc667406a18faf2d8450ff88ae36e7"
 dependencies = [
  "lattice-inference-core",
  "libc",

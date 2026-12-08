@@ -16,8 +16,9 @@ use explorer::{
 };
 use serde_json::json;
 
+use super::actor;
 use super::diagnostics::Journal;
-use super::encoder::{self, Encoder};
+use super::encoder;
 use super::fts::{self, FtsHit};
 use super::index;
 use super::library::Read;
@@ -645,7 +646,6 @@ struct HybridSession {
     scopes: Vec<(PathBuf, PathBuf)>,
     tree: Option<Arc<Tree>>,
     model_ready: bool,
-    encoder: Option<Encoder>,
     vectors: Option<MultiRootVectors>,
     memory_fts: fts::MemoryFts,
     last_query_text: Option<String>,
@@ -664,7 +664,6 @@ impl HybridSession {
             scopes,
             tree: request.tree.clone(),
             model_ready,
-            encoder: None,
             vectors: None,
             memory_fts: fts::MemoryFts::new(),
             last_query_text: None,
@@ -745,12 +744,9 @@ impl HybridSession {
         let semantic_hits = if vec_store.entries.is_empty() {
             Vec::new()
         } else {
-            if self.encoder.is_none() {
-                self.encoder = Some(Encoder::load(&store.join(pack::REVISION))?);
-            }
             if self.last_query_text.as_deref() != Some(query.text.as_str()) {
-                let enc = self.encoder.as_mut().expect("encoder loaded");
-                self.last_query_vec = enc.query(&query.text)?;
+                let shared = actor::for_store(&store);
+                self.last_query_vec = shared.encode_query(&query.text)?;
                 self.last_query_text = Some(query.text.clone());
             }
             rank_semantic(

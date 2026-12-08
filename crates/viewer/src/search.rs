@@ -1,5 +1,6 @@
 //! Local hybrid search (filename + SQLite FTS5 + semantic embeddings).
 //! Workers own inference and storage; GPUI receives bounded result lists.
+mod actor;
 mod diagnostics;
 use diagnostics::Journal;
 pub(crate) use diagnostics::path as diagnostics_path;
@@ -17,8 +18,14 @@ pub(crate) use results::{Hit, Order, Query, Snippet};
 mod pack;
 pub(crate) use index::{StoredIndex, catalog, delete_index, index_path};
 pub(crate) use pack::{
-    ModelStatus, discard, installed, partial_bytes, remove_model, status as model_status, total,
+    ModelStatus, discard, installed, partial_bytes, status as model_status, total,
 };
+
+/// Unloads any resident shared encoder for `store` and removes the local model.
+pub(crate) fn remove_model(store: &Path) -> Result<()> {
+    actor::unload_store(store);
+    pack::remove_model(store)
+}
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -57,6 +64,7 @@ pub(crate) fn install_model(
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
+    actor::unload_store(store);
     Journal::run(store, "model_install", None, cancel, |log| {
         log.event("model_setup", json!({"download": true}))?;
         pack::install(store, cancel, |p| {

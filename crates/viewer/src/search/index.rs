@@ -323,29 +323,42 @@ pub(super) struct SourceFile<'db> {
 }
 
 impl SourceFile<'_> {
-    /// Each passage is encoded independently with the same document prompt. Reusing
-    /// its digest is valid even after an edit, and a partial file never enters results.
-    pub(super) fn passage(
-        &self,
-        text: &str,
-        encode: impl FnOnce() -> Result<Vec<f32>>,
-    ) -> Result<(Vec<f32>, bool)> {
+    /// Looks up a previously encoded passage vector by content digest.
+    pub(super) fn cached_passage(&self, text: &str) -> Result<Option<Vec<f32>>> {
         let digest = Sha256::digest(text.as_bytes());
         let bytes: Option<Vec<u8>> = self
             .db
             .prepare_cached("SELECT vector FROM partial_text WHERE path=? AND digest=?")?
             .query_row(params![self.key, &digest[..]], |r| r.get(0))
             .optional()?;
-        if let Some(bytes) = bytes {
-            return Ok((decode(&bytes)?, true));
-        }
-        let vector = encode()?;
+        bytes.map(|b| decode(&b)).transpose()
+    }
+
+    /// Persists one encoded passage vector for resumable long-document indexing.
+    pub(super) fn store_passage(&self, text: &str, vector: &[f32]) -> Result<()> {
+        let digest = Sha256::digest(text.as_bytes());
         let bytes: Vec<_> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.db
             .prepare_cached(
                 "INSERT OR REPLACE INTO partial_text(path,digest,vector) VALUES(?,?,?)",
             )?
             .execute(params![self.key, &digest[..], bytes])?;
+        Ok(())
+    }
+
+    /// Each passage is encoded independently with the same document prompt. Reusing
+    /// its digest is valid even after an edit, and a partial file never enters results.
+    #[cfg(test)]
+    pub(super) fn passage(
+        &self,
+        text: &str,
+        encode: impl FnOnce() -> Result<Vec<f32>>,
+    ) -> Result<(Vec<f32>, bool)> {
+        if let Some(vector) = self.cached_passage(text)? {
+            return Ok((vector, true));
+        }
+        let vector = encode()?;
+        self.store_passage(text, &vector)?;
         Ok((vector, false))
     }
 }
