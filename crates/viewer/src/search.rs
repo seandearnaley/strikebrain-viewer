@@ -5,10 +5,13 @@ use diagnostics::Journal;
 pub(crate) use diagnostics::path as diagnostics_path;
 use serde_json::json;
 mod encoder;
+pub(crate) mod fts;
+pub(crate) mod hybrid;
 mod index;
 mod inventory;
 pub(crate) mod library;
 mod results;
+pub(crate) use hybrid::{HybridRequest, SearchScope};
 use inventory::Inventory;
 use results::Ranking;
 pub(crate) use results::{Hit, Order, Query};
@@ -37,6 +40,7 @@ pub(crate) struct Results {
     pub failed: usize,
     pub details: Vec<String>,
     pub complete: bool,
+    pub semantic_pending: bool,
     pub query: Query,
     pub unavailable: Option<String>,
 }

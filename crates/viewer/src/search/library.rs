@@ -1,7 +1,6 @@
 //! Maintain the local index from the explorer's authoritative listing. A reader
 //! starts with a SQLite snapshot and receives newly committed entries as it runs.
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -11,7 +10,8 @@ use anyhow::{Result, ensure};
 use explorer::{KindFilter, Tree};
 use serde_json::json;
 
-use super::{Entry, Inventory, Query, Ranking, Results, encoder::Encoder, index, pack};
+use super::hybrid::{self, HybridRequest};
+use super::{Entry, Inventory, Query, Results, encoder::Encoder, index, pack};
 
 pub(crate) struct Progress {
     pub encoding: bool,
@@ -121,118 +121,19 @@ pub(crate) enum Read {
     Reconciled,
 }
 
-struct Matches {
-    entries: Vec<Entry>,
-    positions: HashMap<PathBuf, usize>,
-    images: usize,
-}
-
-impl Matches {
-    fn from_disk(store: &Path, root: &Path, scope: &Path) -> Result<Self> {
-        let entries = index::library_entries(store, root, scope)?;
-        let positions = entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.hit.path.clone(), i))
-            .collect();
-        let images = entries.iter().filter(|e| e.hit.image).count();
-        Ok(Self {
-            entries,
-            positions,
-            images,
-        })
-    }
-
-    fn include(&mut self, scope: &Path, delta: Vec<Entry>, ranking: &mut Ranking) -> bool {
-        let mut replaced = false;
-        for entry in delta
-            .into_iter()
-            .filter(|entry| entry.hit.path.starts_with(scope))
-        {
-            if let Some(&i) = self.positions.get(&entry.hit.path) {
-                self.images = self.images - usize::from(self.entries[i].hit.image)
-                    + usize::from(entry.hit.image);
-                self.entries[i] = entry;
-                replaced = true;
-            } else {
-                self.images += usize::from(entry.hit.image);
-                let i = self.entries.len();
-                self.positions.insert(entry.hit.path.clone(), i);
-                ranking.add(i, &entry);
-                self.entries.push(entry);
-            }
-        }
-        replaced
-    }
-}
-
 pub(crate) fn search(
-    store: &Path,
-    root: &Path,
-    scope: &Path,
-    query: Query,
+    request: HybridRequest,
     cancel: &AtomicBool,
     commands: &Receiver<Read>,
-    mut publish: impl FnMut(Results),
+    publish: impl FnMut(Results),
 ) -> Result<()> {
-    Journal::run(store, "search_index", Some(root), cancel, |log| {
-        log.event("reading_index", json!({"scope":scope.to_string_lossy()}))?;
-        let _lease = pack::lease(store)?;
-        let mut encoder = Encoder::load(&store.join(pack::REVISION))?;
-        let start = Instant::now();
-        let mut ranking = Ranking::new(query, &mut encoder)?;
-        let mut matches = Matches::from_disk(store, root, scope)?;
-        ranking.rebuild(&matches.entries);
-        log.event("ranked", json!({"entries":matches.entries.len(),"kind":format!("{:?}",ranking.query.kind),"ms":start.elapsed().as_millis()}))?;
-        loop {
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            let indexed = match ranking.query.kind {
-                KindFilter::All => matches.entries.len(),
-                KindFilter::Images => matches.images,
-                KindFilter::Text => matches.entries.len() - matches.images,
-            };
-            publish(Results {
-                query: ranking.query.clone(),
-                hits: ranking.hits(&matches.entries),
-                total: indexed,
-                indexed,
-                complete: true,
-                ..Results::default()
-            });
-            let Ok(first) = commands.recv() else {
-                return Ok(());
-            };
-            let mut rebuild = false;
-            let mut reload = false;
-            let mut query = None;
-            for command in std::iter::once(first).chain(commands.try_iter()) {
-                match command {
-                    Read::Query(next) => query = Some(next),
-                    Read::Committed(delta) => {
-                        rebuild |= matches.include(scope, delta, &mut ranking);
-                    }
-                    Read::Reconciled => reload = true,
-                }
-            }
-            if reload {
-                matches = Matches::from_disk(store, root, scope)?;
-                rebuild = true;
-            }
-            if let Some(next) = query
-                && next != ranking.query
-            {
-                let start = Instant::now();
-                ranking.update(next, &mut encoder, &matches.entries)?;
-                log.event("ranked",json!({"entries":matches.entries.len(),"kind":format!("{:?}",ranking.query.kind),"ms":start.elapsed().as_millis()}))?;
-            } else if rebuild {
-                ranking.rebuild(&matches.entries);
-            }
-        }
-    })
+    hybrid::run_hybrid(request, cancel, commands, publish)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::search::encoder::WIDTH;
 

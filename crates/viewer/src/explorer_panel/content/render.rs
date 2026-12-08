@@ -167,6 +167,8 @@ impl ExplorerPanel {
         let status = if r.unavailable.is_some() || self.offline_reader() {
             let files = if r.indexed == 1 { "file" } else { "files" };
             format!("{folder} unavailable · {} cached {files}", r.indexed)
+        } else if r.semantic_pending {
+            "Refining matches…".into()
         } else if r.complete {
             format!("{} indexed", r.indexed)
         } else {
@@ -330,20 +332,24 @@ impl ExplorerPanel {
             .and_then(|e| e.to_str())
             .unwrap_or_default();
         let directory = relative.parent().filter(|p| !p.as_os_str().is_empty());
-        let location = directory.map_or_else(
-            || {
-                if ext.is_empty() {
-                    if hit.image {
-                        "Image".into()
+        let location = if let Some(snippet) = &hit.snippet {
+            format!("L{} · {}", snippet.line, snippet.text)
+        } else {
+            directory.map_or_else(
+                || {
+                    if ext.is_empty() {
+                        if hit.image {
+                            "Image".into()
+                        } else {
+                            "Text".into()
+                        }
                     } else {
-                        "Text".into()
+                        ext.to_ascii_uppercase()
                     }
-                } else {
-                    ext.to_ascii_uppercase()
-                }
-            },
-            |p| p.display().to_string(),
-        );
+                },
+                |p| p.display().to_string(),
+            )
+        };
         let file = path.to_owned();
         let button = ListItem::new(("search-hit", i))
             .w_full()

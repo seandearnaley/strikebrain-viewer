@@ -1,0 +1,510 @@
+//! SQLite FTS5 full-text index stored inside each root's per-folder index DB.
+//!
+//! Uses an external-content FTS5 virtual table backed by `text_docs` so full
+//! document text is stored once and kept synchronized via explicit triggers.
+//! Readers open the DB read-only and degrade cleanly when opening a pre-FTS5
+//! index that has not yet been migrated by a writer.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, ensure};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
+
+use super::index::index_path;
+use super::results::{Hit, MatchProvenance, Snippet};
+
+/// Maximum characters included in a search result snippet excerpt.
+const SNIPPET_CHARS: usize = 120;
+
+/// One BM25-ranked FTS5 match from a root's index DB.
+#[derive(Clone, Debug)]
+pub(crate) struct FtsHit {
+    pub hit: Hit,
+    /// SQLite `bm25()` score (more negative = better match).
+    pub bm25: f64,
+}
+
+/// Migrates a per-root index DB in-place to include `text_docs`, `text_fts`,
+/// and synchronization triggers. Safe to call on existing pre-FTS5 databases.
+pub(super) fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS text_docs(
+             id INTEGER PRIMARY KEY,
+             path TEXT NOT NULL UNIQUE,
+             size INTEGER NOT NULL,
+             mtime INTEGER NOT NULL,
+             content TEXT NOT NULL
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(
+             content,
+             content='text_docs',
+             content_rowid='id',
+             tokenize='unicode61'
+         );
+         CREATE TRIGGER IF NOT EXISTS text_docs_ai AFTER INSERT ON text_docs BEGIN
+             INSERT INTO text_fts(rowid, content) VALUES (new.id, new.content);
+         END;
+         CREATE TRIGGER IF NOT EXISTS text_docs_ad AFTER DELETE ON text_docs BEGIN
+             INSERT INTO text_fts(text_fts, rowid, content) VALUES ('delete', old.id, old.content);
+         END;
+         CREATE TRIGGER IF NOT EXISTS text_docs_au AFTER UPDATE ON text_docs BEGIN
+             INSERT INTO text_fts(text_fts, rowid, content) VALUES ('delete', old.id, old.content);
+             INSERT INTO text_fts(rowid, content) VALUES (new.id, new.content);
+         END;",
+    )?;
+    Ok(())
+}
+
+/// Inserts or updates a text document's FTS5 row. Uses `ON CONFLICT DO UPDATE`
+/// so `text_docs_au` fires reliably regardless of `PRAGMA recursive_triggers`.
+pub(super) fn upsert_text(
+    db: &Connection,
+    key: &str,
+    size: i64,
+    stamp: i64,
+    content: &str,
+) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO text_docs(path, size, mtime, content) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(path) DO UPDATE SET
+             size = excluded.size,
+             mtime = excluded.mtime,
+             content = excluded.content",
+    )?
+    .execute(params![key, size, stamp, content])?;
+    Ok(())
+}
+
+/// Returns whether `text_docs` already holds `key` at the exact `(size, stamp)`.
+pub(super) fn has_current_text(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<bool> {
+    let found: i64 = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM text_docs WHERE path=?1 AND size=?2 AND mtime=?3)",
+        )?
+        .query_row(params![key, size, stamp], |row| row.get(0))?;
+    Ok(found != 0)
+}
+
+/// Removes one document from `text_docs` (and via trigger, from `text_fts`).
+pub(super) fn delete_text(db: &Connection, key: &str) -> Result<()> {
+    db.prepare_cached("DELETE FROM text_docs WHERE path = ?1")?
+        .execute([key])?;
+    Ok(())
+}
+
+/// Deletes `text_docs` rows inside `prefix` that were not seen in this pass.
+pub(super) fn reconcile_text(db: &Connection, prefix: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM text_docs WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
+        [prefix],
+    )?;
+    Ok(())
+}
+
+/// Splits `raw` into alphanumeric tokens matching SQLite's `unicode61` tokenizer.
+pub(crate) fn query_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Builds a safe FTS5 `MATCH` expression from arbitrary user input, returning
+/// `(primary_and_query, optional_fallback_or_query)`.
+///
+/// Every token is double-quoted so FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`)
+/// and punctuation never trigger syntax errors. The final token carries `*` for
+/// incremental prefix matching while typing.
+pub(crate) fn build_query(raw: &str) -> Option<(String, Option<String>)> {
+    let tokens = query_tokens(raw);
+    if tokens.is_empty() {
+        return None;
+    }
+    let last = tokens.len() - 1;
+    let terms: Vec<String> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, tok)| {
+            let escaped = tok.replace('"', "\"\"");
+            if i == last {
+                format!("\"{escaped}\"*")
+            } else {
+                format!("\"{escaped}\"")
+            }
+        })
+        .collect();
+    let and_query = terms.join(" ");
+    let or_query = (terms.len() > 1).then(|| terms.join(" OR "));
+    Some((and_query, or_query))
+}
+
+/// Queries a single root's SQLite FTS5 index within `scope` (which must equal
+/// `root` or be a descendant of `root`). Returns BM25-ranked hits with snippets
+/// and 1-based line / byte-offset locations.
+pub(crate) fn query_root(
+    store: &Path,
+    root: &Path,
+    scope: &Path,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<FtsHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some((primary, fallback)) = build_query(raw_query) else {
+        return Ok(Vec::new());
+    };
+    let db_path = index_path(store, root);
+    if !db_path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !db.table_exists(None, "text_fts")? || !db.table_exists(None, "text_docs")? {
+        return Ok(Vec::new());
+    }
+    let relative = scope
+        .strip_prefix(root)
+        .context("Search scope outside index root")?
+        .to_str()
+        .context("Invalid search scope")?;
+    let mut hits = run_match(&db, root, relative, &primary, raw_query, limit)?;
+    if hits.is_empty()
+        && let Some(or_query) = fallback
+    {
+        hits = run_match(&db, root, relative, &or_query, raw_query, limit)?;
+    }
+    Ok(hits)
+}
+
+fn run_match(
+    db: &Connection,
+    root: &Path,
+    relative: &str,
+    fts_expr: &str,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<FtsHit>> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt;
+    let mut rows = if relative.is_empty() {
+        stmt = db.prepare(
+            "SELECT d.path, d.size, d.mtime, d.content, bm25(text_fts) AS rank
+             FROM text_fts
+             JOIN text_docs d ON d.id = text_fts.rowid
+             WHERE text_fts MATCH ?1
+             ORDER BY rank, d.path
+             LIMIT ?2",
+        )?;
+        stmt.query(params![fts_expr, limit_i64])?
+    } else {
+        let separator = std::path::MAIN_SEPARATOR;
+        let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
+        let low = format!("{relative}{separator}");
+        let high = format!("{relative}{after}");
+        stmt = db.prepare(
+            "SELECT d.path, d.size, d.mtime, d.content, bm25(text_fts) AS rank
+             FROM text_fts
+             JOIN text_docs d ON d.id = text_fts.rowid
+             WHERE text_fts MATCH ?1
+               AND d.path >= ?2 AND d.path < ?3
+             ORDER BY rank, d.path
+             LIMIT ?4",
+        )?;
+        stmt.query(params![fts_expr, low, high, limit_i64])?
+    };
+
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rel_path = PathBuf::from(row.get::<_, String>(0)?);
+        ensure!(
+            !rel_path.as_os_str().is_empty()
+                && rel_path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "Invalid cached FTS path"
+        );
+        let size = u64::try_from(row.get::<_, i64>(1)?)?;
+        let modified: i64 = row.get(2)?;
+        let content: String = row.get(3)?;
+        let bm25: f64 = row.get(4)?;
+        let snippet = locate_match(&content, raw_query);
+        out.push(FtsHit {
+            hit: Hit {
+                path: root.join(rel_path),
+                image: false,
+                size,
+                modified,
+                provenance: MatchProvenance {
+                    lexical: true,
+                    ..MatchProvenance::default()
+                },
+                snippet: Some(snippet),
+            },
+            bm25,
+        });
+    }
+    Ok(out)
+}
+
+/// Locates the best match for `raw_query` inside `content` and returns its
+/// 1-based line number, UTF-8 byte offset, matched byte length, and a compact
+/// single-line excerpt around the match.
+pub(crate) fn locate_match(content: &str, raw_query: &str) -> Snippet {
+    let trimmed = raw_query.trim();
+    let (byte_offset, match_len) = find_best_span(content, trimmed).unwrap_or((0, 0));
+    let line = content
+        .get(..byte_offset)
+        .map_or(0, |prefix| prefix.bytes().filter(|&b| b == b'\n').count())
+        + 1;
+    let text = excerpt_around(content, byte_offset, match_len);
+    Snippet {
+        text,
+        line,
+        byte_offset,
+        match_len,
+    }
+}
+
+/// Finds the earliest case-insensitive byte span matching either the whole
+/// trimmed query (preferred) or any individual query token.
+fn find_best_span(content: &str, trimmed: &str) -> Option<(usize, usize)> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(span) = find_ascii_or_unicode_ci(content, trimmed) {
+        return Some(span);
+    }
+    let tokens = query_tokens(trimmed);
+    tokens
+        .iter()
+        .filter_map(|tok| find_ascii_or_unicode_ci(content, tok))
+        .min_by_key(|&(start, _)| start)
+}
+
+/// Case-insensitive substring search returning a valid UTF-8 `(start, len)` in
+/// `haystack`. Fast ASCII path avoids allocating when both strings are ASCII.
+fn find_ascii_or_unicode_ci(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        return h
+            .windows(n.len())
+            .position(|w| w.eq_ignore_ascii_case(n))
+            .map(|pos| (pos, n.len()));
+    }
+    let needle_lower = needle.to_lowercase();
+    for (idx, _) in haystack.char_indices() {
+        let Some(tail) = haystack.get(idx..) else {
+            continue;
+        };
+        let mut h_chars = tail.chars();
+        let mut n_chars = needle_lower.chars();
+        let mut matched_bytes = 0;
+        let mut matched = true;
+        for nc in &mut n_chars {
+            let Some(hc) = h_chars.next() else {
+                matched = false;
+                break;
+            };
+            let mut lower = hc.to_lowercase();
+            if lower.next() != Some(nc) || lower.next().is_some() {
+                matched = false;
+                break;
+            }
+            matched_bytes += hc.len_utf8();
+        }
+        if matched {
+            return Some((idx, matched_bytes));
+        }
+    }
+    None
+}
+
+/// Builds a compact single-line excerpt around `byte_offset..byte_offset+match_len`.
+fn excerpt_around(content: &str, byte_offset: usize, match_len: usize) -> String {
+    let clamped = content.floor_char_boundary(byte_offset.min(content.len()));
+    let line_start = content
+        .get(..clamped)
+        .and_then(|before| before.rfind('\n'))
+        .map_or(0, |i| i + 1);
+    let line_end = content
+        .get(clamped..)
+        .and_then(|after| after.find('\n'))
+        .map_or(content.len(), |i| clamped + i);
+    let line_raw = content.get(line_start..line_end).unwrap_or_default();
+    let line = line_raw.trim();
+    if line.chars().count() <= SNIPPET_CHARS {
+        return collapse_whitespace(line);
+    }
+
+    // Center window around the match inside the line.
+    let rel_offset = clamped.saturating_sub(line_start);
+    let start_clamped = line_raw.floor_char_boundary(rel_offset.min(line_raw.len()));
+    let end_clamped = line_raw.ceil_char_boundary((rel_offset + match_len).min(line_raw.len()));
+    let match_char = line_raw
+        .get(..start_clamped)
+        .map_or(0, |s| s.chars().count());
+    let match_chars = line_raw
+        .get(start_clamped..end_clamped)
+        .map_or(0, |s| s.chars().count());
+    let total_chars = line_raw.chars().count();
+    let lead = SNIPPET_CHARS.saturating_sub(match_chars) / 3;
+    let start_char = match_char.saturating_sub(lead);
+    let end_char = (start_char + SNIPPET_CHARS).min(total_chars);
+    let start_byte = char_to_byte(line_raw, start_char);
+    let end_byte = char_to_byte(line_raw, end_char);
+
+    let mut snippet = String::new();
+    if start_char > 0 {
+        snippet.push('…');
+    }
+    if let Some(slice) = line_raw.get(start_byte..end_byte) {
+        snippet.push_str(&collapse_whitespace(slice.trim()));
+    }
+    if end_char < total_chars {
+        snippet.push('…');
+    }
+    snippet
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::index::Index;
+
+    #[test]
+    fn build_query_escapes_punctuation_and_operators_safely() {
+        assert_eq!(build_query("   ::: --- "), None);
+        assert_eq!(
+            build_query("search_scope"),
+            Some((
+                "\"search\" \"scope\"*".to_owned(),
+                Some("\"search\" OR \"scope\"*".to_owned())
+            ))
+        );
+        assert_eq!(
+            build_query("NOT OR \"unclosed"),
+            Some((
+                "\"NOT\" \"OR\" \"unclosed\"*".to_owned(),
+                Some("\"NOT\" OR \"OR\" OR \"unclosed\"*".to_owned())
+            ))
+        );
+        assert_eq!(build_query("fn"), Some(("\"fn\"*".to_owned(), None)));
+    }
+
+    #[test]
+    fn locate_match_computes_exact_line_offset_and_snippet() {
+        let doc = "line one\nfn calculate_rrf_score(rank: usize) -> f32 {\n    1.0 / (60.0 + rank as f32)\n}\n";
+        let snippet = locate_match(doc, "calculate_rrf_score");
+        assert_eq!(snippet.line, 2);
+        assert_eq!(snippet.byte_offset, 12);
+        assert_eq!(snippet.match_len, "calculate_rrf_score".len());
+        assert!(snippet.text.contains("calculate_rrf_score"));
+    }
+
+    #[test]
+    fn fts_schema_migrates_updates_reconciles_and_passes_integrity_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+
+        // Simulate a legacy pre-FTS5 index database with only `files` and `source`.
+        let db_path = index_path(&store, &root);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let legacy = Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, vectors BLOB NOT NULL) WITHOUT ROWID;
+                     CREATE TABLE source(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                     INSERT INTO source VALUES(1, 'repo');",
+                )
+                .unwrap();
+        }
+        // Read-only query on pre-migrated DB returns empty cleanly without error.
+        assert!(
+            query_root(&store, &root, &root, "hybrid", 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Opening via Index migrates seamlessly and adds FTS5 triggers.
+        let mut index = Index::open(&store, &root).unwrap();
+        let a = root.join("src").join("engine.rs");
+        let b = root.join("docs").join("guide.md");
+        std::fs::write(&a, "pub fn reciprocal_rank_fusion() {}\n").unwrap();
+        std::fs::write(&b, "# Guide\nHow reciprocal rank works in prose.\n").unwrap();
+        let a_key = a.strip_prefix(&root).unwrap().to_str().unwrap().to_owned();
+        let b_key = b.strip_prefix(&root).unwrap().to_str().unwrap().to_owned();
+
+        index
+            .upsert_text_for_test(&a_key, 35, 100, "pub fn reciprocal_rank_fusion() {}\n")
+            .unwrap();
+        index
+            .upsert_text_for_test(
+                &b_key,
+                45,
+                100,
+                "# Guide\nHow reciprocal rank works in prose.\n",
+            )
+            .unwrap();
+
+        // Update an existing doc: old term must disappear, new term must match.
+        index
+            .upsert_text_for_test(&b_key, 50, 200, "# Guide\nUpdated bm25 ranking notes.\n")
+            .unwrap();
+
+        let old_hits = query_root(&store, &root, &root, "prose", 10).unwrap();
+        assert!(old_hits.is_empty(), "updated doc must not match stale term");
+
+        let bm25_hits = query_root(&store, &root, &root, "bm25", 10).unwrap();
+        assert_eq!(bm25_hits.len(), 1);
+        assert_eq!(bm25_hits[0].hit.path, b);
+        assert_eq!(bm25_hits[0].hit.snippet.as_ref().unwrap().line, 2);
+
+        // Subfolder scope filters cleanly to descendants.
+        let scoped = query_root(&store, &root, &root.join("src"), "reciprocal", 10).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].hit.path, a);
+
+        // Verify SQLite FTS5 internal index integrity after insert + update.
+        index.check_fts_integrity_for_test().unwrap();
+    }
+}

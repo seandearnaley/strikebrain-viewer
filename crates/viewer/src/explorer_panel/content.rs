@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 
 use super::ExplorerPanel;
-use crate::search::{self, Event, Order, Query, Request, Results};
-use explorer::KindFilter;
+use crate::search::{self, Event, HybridRequest, Order, Query, Request, Results, SearchScope};
+use explorer::{KindFilter, Tree};
 use futures::StreamExt as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, AppContext as _, Context, Entity, Window};
@@ -62,6 +62,7 @@ impl Job {
     fn launch(
         mut request: Request,
         root: Option<&Path>,
+        tree: Option<Arc<Tree>>,
         events: futures::channel::mpsc::UnboundedSender<Result<Option<Event>, String>>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -79,18 +80,17 @@ impl Job {
         {
             let (sender, rx) = mpsc::channel();
             let commands = Commands::Library(root.to_owned(), sender);
-            let root = root.to_owned();
-            let scope = scope.clone();
+            let hybrid = HybridRequest {
+                store: Some(request.store),
+                roots: vec![root.to_owned()],
+                scope: SearchScope::Folder(scope.clone()),
+                tree,
+                query: request.query,
+            };
             thread.spawn(move || {
-                done(search::library::search(
-                    &request.store,
-                    &root,
-                    &scope,
-                    request.query,
-                    &cancel,
-                    &rx,
-                    |r| publish(Event::Results(r)),
-                ));
+                done(search::library::search(hybrid, &cancel, &rx, |r| {
+                    publish(Event::Results(r));
+                }));
             })?;
             commands
         } else {
@@ -381,7 +381,8 @@ impl ExplorerPanel {
         if let Some(root) = &root {
             self.listen_to_library(root);
         }
-        match Job::launch(request, root.as_deref(), tx) {
+        let tree = self.state.read(cx).explorer().map(|e| Arc::clone(e.tree()));
+        match Job::launch(request, root.as_deref(), tree, tx) {
             Ok(job) => self.content.job = Some(job),
             Err(error) => {
                 self.content.phase = Phase::Error(error.to_string());

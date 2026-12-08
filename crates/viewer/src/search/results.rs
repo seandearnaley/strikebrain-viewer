@@ -14,12 +14,34 @@ pub(crate) struct Query {
     pub kind: KindFilter,
 }
 
+/// Which retrieval signals contributed to a hybrid search hit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MatchProvenance {
+    pub filename: bool,
+    pub lexical: bool,
+    pub semantic: bool,
+}
+
+/// Matched text passage and exact location for snippet display and jump-to-match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Snippet {
+    pub text: String,
+    /// 1-based line number of the first match in the document.
+    pub line: usize,
+    /// UTF-8 byte offset of the first match in the document.
+    pub byte_offset: usize,
+    /// Byte length of the matched span.
+    pub match_len: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Hit {
     pub path: PathBuf,
     pub image: bool,
     pub size: u64,
     pub modified: i64,
+    pub provenance: MatchProvenance,
+    pub snippet: Option<Snippet>,
 }
 
 pub(super) fn matches_kind(kind: KindFilter, image: bool) -> bool {
@@ -119,18 +141,10 @@ impl Ranking {
         if !matches_kind(self.query.kind, entry.hit.image) {
             return;
         }
-        let score = entry
-            .vectors
-            .as_chunks::<{ encoder::WIDTH }>()
-            .0
-            .iter()
-            .map(|vec| {
-                vec.iter()
-                    .zip(&self.vector)
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>()
-            })
-            .fold(f32::NEG_INFINITY, f32::max);
+        let score = super::hybrid::max_cosine(&entry.vectors, &self.vector);
+        if score < super::hybrid::MIN_SEMANTIC_SCORE || !score.is_finite() {
+            return;
+        }
         let pos = self.top.partition_point(|(other, _)| *other >= score);
         if pos < LIMIT {
             self.top.insert(pos, (score, i));
@@ -140,7 +154,11 @@ impl Ranking {
     pub(super) fn hits(&self, entries: &[Entry]) -> Vec<Hit> {
         self.top
             .iter()
-            .map(|(_, i)| entries[*i].hit.clone())
+            .map(|(_, i)| {
+                let mut hit = entries[*i].hit.clone();
+                hit.provenance.semantic = true;
+                hit
+            })
             .collect()
     }
 }
@@ -196,6 +214,8 @@ mod tests {
                 path: path.into(),
                 size,
                 modified,
+                provenance: MatchProvenance::default(),
+                snippet: None,
             },
             vectors: vec![score; encoder::WIDTH],
         }
