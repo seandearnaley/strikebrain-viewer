@@ -90,10 +90,20 @@ impl Stamp {
 }
 
 /// What the stage needs to show a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Loaded {
     /// An image. GPUI's image loader reads and decodes it.
     Image(Stamp),
+    /// A decoded audio file ready for the Stage Waveform Player.
+    Audio {
+        stamp: Stamp,
+        decoded: Box<crate::audio::DecodedAudio>,
+    },
+    /// A decoded video preview ready for the Stage Video Preview Player.
+    Video {
+        stamp: Stamp,
+        preview: Box<crate::video::VideoPreview>,
+    },
     /// Text for the Markdown or the code view. `text` is `None` when the
     /// copy the caller holds, stamped as `cached`, is still the file's.
     Text {
@@ -167,6 +177,24 @@ fn try_load(path: &Path, name: &str, held: Held) -> io::Result<Loaded> {
     Ok(match viewer {
         Viewer::Image if stamp.len > image_limit(name, &bytes) => unsupported,
         Viewer::Image => Loaded::Image(stamp),
+        Viewer::Audio if stamp.len > crate::audio::AUDIO_FILE_LIMIT => unsupported,
+        Viewer::Audio => {
+            match crate::audio::decode_audio(path, crate::audio::decode::STAGE_WAVEFORM_BINS) {
+                Ok(decoded) => Loaded::Audio {
+                    stamp,
+                    decoded: Box::new(decoded),
+                },
+                Err(_) => unsupported,
+            }
+        }
+        Viewer::Video if stamp.len > crate::video::VIDEO_FILE_LIMIT => unsupported,
+        Viewer::Video => match crate::video::decode_video_preview(path) {
+            Ok(preview) => Loaded::Video {
+                stamp,
+                preview: Box::new(preview),
+            },
+            Err(_) => unsupported,
+        },
         Viewer::Unsupported => unsupported,
         _ if stamp.len > TEXT_LIMIT => unsupported,
         _ if cached == Some(stamp) => Loaded::Text {
@@ -439,7 +467,7 @@ mod tests {
             shown: Some(stamp),
             ..Held::default()
         };
-        assert_eq!(load(&path, "a.md", shown), Loaded::Unchanged);
+        assert!(matches!(load(&path, "a.md", shown), Loaded::Unchanged));
         fs::write(&path, b"# two, longer").unwrap();
         assert_eq!(text(&load(&path, "a.md", shown)), Some("# two, longer"));
     }

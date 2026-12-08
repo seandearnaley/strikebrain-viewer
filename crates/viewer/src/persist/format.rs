@@ -112,6 +112,8 @@ enum KindFile {
     #[default]
     All,
     Images,
+    Audio,
+    Video,
     Text,
 }
 
@@ -217,6 +219,8 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         kind: match view.kind {
             KindFilter::All => KindFile::All,
             KindFilter::Images => KindFile::Images,
+            KindFilter::Audio => KindFile::Audio,
+            KindFilter::Video => KindFile::Video,
             KindFilter::Text => KindFile::Text,
         },
         sort: SortFile {
@@ -310,6 +314,8 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         kind: match file.kind {
             KindFile::All => KindFilter::All,
             KindFile::Images => KindFilter::Images,
+            KindFile::Audio => KindFilter::Audio,
+            KindFile::Video => KindFilter::Video,
             KindFile::Text => KindFilter::Text,
         },
         sort: Sort {

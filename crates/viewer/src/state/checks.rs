@@ -272,12 +272,17 @@ impl AppState {
         self.move_to_neighbour(self.neighbour(forward), cx);
     }
 
-    pub(crate) fn step_folder_image(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(crate) fn step_folder_of_kind(
+        &mut self,
+        kind: KindFilter,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) {
         let to = self
             .explorer
             .as_ref()
             .zip(self.current)
-            .and_then(|(e, id)| e.sibling_file_of_kind(id, forward, KindFilter::Images));
+            .and_then(|(e, id)| e.sibling_file_of_kind(id, forward, kind));
         self.move_to_neighbour(to, cx);
     }
 

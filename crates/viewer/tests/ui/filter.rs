@@ -154,7 +154,7 @@ fn the_kind_control_shows_only_images_or_only_text(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         assert_eq!(window.find_by_label("Images").selected(), Some(true));
-        window.within("kind").click(segment(2), cx);
+        window.within("kind").click(segment(4), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -178,7 +178,7 @@ fn a_click_on_a_kind_keeps_keyboard_focus_in_the_tree(cx: &mut TestAppContext) {
     let notes = node(cx, &view, "photos/notes.md");
 
     cx.update_window(handle, |_, window, cx| {
-        window.within("kind").click(ElementId::from(2usize), cx);
+        window.within("kind").click(ElementId::from(4usize), cx);
     })
     .unwrap();
     cx.run_until_parked();

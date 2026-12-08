@@ -330,6 +330,16 @@ impl ExplorerPanel {
         false
     }
 
+    pub(super) fn requeue_library_for_audio(&mut self) {
+        let library = &mut self.content.library;
+        for source in &mut library.sources {
+            if source.queue != QueueState::Excluded {
+                source.queue = QueueState::Pending;
+                source.error = None;
+            }
+        }
+    }
+
     pub(super) fn reset_library_for_profile_switch(&mut self) {
         let library = &mut self.content.library;
         library.stop();
@@ -370,7 +380,10 @@ impl ExplorerPanel {
                     }
                 }
             }
-            Remove::Audio | Remove::AudioPartial | Remove::Partial | Remove::Thumbnails => {}
+            Remove::Audio => {
+                self.content.audio_installed = false;
+            }
+            Remove::AudioPartial | Remove::Partial | Remove::Thumbnails => {}
         }
     }
 

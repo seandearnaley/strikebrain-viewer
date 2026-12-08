@@ -1,0 +1,847 @@
+//! The Stage Video Preview Player (`ENG-17`): cinema-framed preview surface
+//! with interactive scrubbable timeline, Space play/pause, synchronized audio
+//! track playback via [`AudioEngine`] (or silent wall-clock frame playback),
+//! mute/volume controls, and technical metadata pills.
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use explorer::format_size;
+use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, PaintQuad, ParentElement as _, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
+    TestSupportExt as _, Window, canvas, div, img, point, prelude::*, px, size,
+};
+
+use crate::audio::{AudioEngine, format_duration_ms};
+use crate::state::AppState;
+use crate::theme::TABULAR_FIGURES;
+use crate::video::VideoPreview;
+
+/// Horizontal padding inside the timeline canvas so clicks map pixel-for-pixel
+/// to the painted track and playhead.
+const TIMELINE_PAD_X: f32 = 10.0;
+
+/// Playhead redraw interval while playing (~30 fps; idle = 0 wakeups).
+const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
+
+/// Video preview playback telemetry exposed through [`super::StageProbe`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VideoProbe {
+    pub(super) playing: bool,
+    pub(super) position_ms: u64,
+    pub(super) duration_ms: u64,
+    pub(super) frames: usize,
+}
+
+/// Stage entity that renders the active video preview player.
+pub(crate) struct VideoView {
+    state: Entity<AppState>,
+    engine: AudioEngine,
+    path: Option<Arc<Path>>,
+    name: SharedString,
+    file_size: u64,
+    preview: Option<VideoPreview>,
+    /// Current playhead position in milliseconds (for silent videos, or
+    /// mirrored from `AudioEngine` when an audio track is loaded).
+    position_ms: u64,
+    /// Active playback flag for silent videos (when `preview.audio` is `None`).
+    silent_playing: bool,
+    /// Anchor `(wall_time, start_position_ms)` while playing a silent video.
+    silent_anchor: Option<(Instant, u64)>,
+    timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    volume: Entity<SliderState>,
+    _volume_sub: Subscription,
+    playhead_task: Option<Task<()>>,
+}
+
+impl VideoView {
+    pub(crate) fn new(
+        state: Entity<AppState>,
+        engine: AudioEngine,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_vol = engine.snapshot().volume;
+        let volume = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.05)
+                .default_value(initial_vol)
+        });
+        let volume_sub = cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(val) = *event {
+                this.engine.set_volume(val.end());
+                cx.notify();
+            }
+        });
+        cx.on_release(|this, cx| {
+            if let Some(preview) = this.preview.take() {
+                for frame in preview.frames {
+                    cx.drop_image(frame.image, None);
+                }
+            }
+        })
+        .detach();
+        Self {
+            state,
+            engine,
+            path: None,
+            name: SharedString::default(),
+            file_size: 0,
+            preview: None,
+            position_ms: 0,
+            silent_playing: false,
+            silent_anchor: None,
+            timeline_bounds: Rc::new(Cell::new(Bounds::default())),
+            volume,
+            _volume_sub: volume_sub,
+            playhead_task: None,
+        }
+    }
+
+    /// Loads a decoded [`VideoPreview`] into the Stage player, positioning the
+    /// playhead directly at `start_ms` (e.g. from a timestamped search hit).
+    pub(crate) fn show(
+        &mut self,
+        path: Arc<Path>,
+        name: SharedString,
+        file_size: u64,
+        preview: VideoPreview,
+        start_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = &self.path
+            && self.engine.is_playing_path(prev)
+        {
+            self.engine.stop();
+        }
+        self.release_frames(cx);
+        let duration_ms = effective_duration_ms(&preview);
+        let clamped_ms = start_ms.min(duration_ms);
+        if let Some(audio) = &preview.audio {
+            self.engine
+                .load_one_shot(Arc::clone(&path), audio, clamped_ms, false);
+        }
+        self.path = Some(path);
+        self.name = name;
+        self.file_size = file_size;
+        self.preview = Some(preview);
+        self.position_ms = clamped_ms;
+        self.silent_playing = false;
+        self.silent_anchor = None;
+        self.playhead_task = None;
+        cx.notify();
+    }
+
+    /// Clears the video player, stopping playback and releasing decoded frame
+    /// GPU textures.
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = &self.path
+            && self.engine.is_playing_path(path)
+        {
+            self.engine.stop();
+        }
+        self.release_frames(cx);
+        self.path = None;
+        self.position_ms = 0;
+        self.silent_playing = false;
+        self.silent_anchor = None;
+        self.playhead_task = None;
+        cx.notify();
+    }
+
+    fn release_frames(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.preview.take() {
+            for frame in old.frames {
+                cx.drop_image(frame.image, None);
+            }
+        }
+    }
+
+    /// Toggles playback (Space shortcut and Play button).
+    pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        let duration_ms = effective_duration_ms(preview);
+        if self.is_playing() {
+            self.position_ms = self.current_position_ms();
+            if let Some(path) = &self.path
+                && self.engine.is_playing_path(path)
+            {
+                self.engine.pause();
+            }
+            self.silent_playing = false;
+            self.silent_anchor = None;
+            self.playhead_task = None;
+            cx.notify();
+            return;
+        }
+        let start = if duration_ms > 0 && self.position_ms >= duration_ms {
+            0
+        } else {
+            self.position_ms
+        };
+        self.position_ms = start;
+        if let Some(audio) = &preview.audio
+            && start < audio.metadata.duration_ms
+            && let Some(path) = self.path.as_ref()
+        {
+            self.engine
+                .load_one_shot(Arc::clone(path), audio, start, true);
+            self.start_audio_ticker(cx);
+        } else {
+            self.silent_playing = true;
+            self.silent_anchor = Some((Instant::now(), start));
+            self.start_silent_ticker(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = &self.path
+            && self.engine.snapshot().path.as_deref() == Some(path.as_ref())
+        {
+            self.engine.stop();
+        }
+        self.position_ms = 0;
+        self.silent_playing = false;
+        self.silent_anchor = None;
+        self.playhead_task = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.audio.is_some() || p.metadata.has_audio)
+        {
+            let _ = self.engine.toggle_mute();
+            cx.notify();
+        }
+    }
+
+    /// Seeks the video preview player directly to `ms` (updating both the active
+    /// frame and any synchronized audio track).
+    pub(crate) fn seek_ms(&mut self, ms: u64, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        let duration_ms = effective_duration_ms(preview);
+        let clamped = ms.min(duration_ms);
+        let was_playing = self.is_playing();
+        self.position_ms = clamped;
+        if let Some(audio) = &preview.audio
+            && let Some(path) = self.path.as_ref()
+        {
+            if clamped < audio.metadata.duration_ms {
+                self.silent_playing = false;
+                self.silent_anchor = None;
+                if self.engine.snapshot().path.as_deref() == Some(path.as_ref()) {
+                    self.engine.seek_ms(clamped);
+                    if was_playing && !self.engine.is_playing() {
+                        self.engine.play();
+                    }
+                } else {
+                    self.engine
+                        .load_one_shot(Arc::clone(path), audio, clamped, was_playing);
+                }
+                if was_playing {
+                    self.start_audio_ticker(cx);
+                }
+            } else {
+                if self.engine.is_playing_path(path) {
+                    self.engine.pause();
+                }
+                if was_playing {
+                    self.silent_playing = true;
+                    self.silent_anchor = Some((Instant::now(), clamped));
+                    self.start_silent_ticker(cx);
+                }
+            }
+        } else if self.silent_playing {
+            self.silent_anchor = Some((Instant::now(), clamped));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn probe(&self) -> VideoProbe {
+        let Some(preview) = self.preview.as_ref() else {
+            return VideoProbe::default();
+        };
+        VideoProbe {
+            playing: self.is_playing(),
+            position_ms: self.current_position_ms(),
+            duration_ms: effective_duration_ms(preview),
+            frames: preview.frames.len(),
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        self.silent_playing
+            || self
+                .path
+                .as_deref()
+                .is_some_and(|p| self.engine.is_playing_path(p))
+    }
+
+    fn current_position_ms(&self) -> u64 {
+        let Some(preview) = self.preview.as_ref() else {
+            return 0;
+        };
+        let duration_ms = effective_duration_ms(preview);
+        if preview.audio.is_some()
+            && let Some(path) = self.path.as_deref()
+        {
+            let snap = self.engine.snapshot();
+            if snap.playing && snap.path.as_deref() == Some(path) {
+                return snap.position_ms.min(duration_ms.max(snap.duration_ms));
+            }
+        }
+        if self.silent_playing
+            && let Some((started, base)) = self.silent_anchor
+        {
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return base.saturating_add(elapsed).min(duration_ms);
+        }
+        self.position_ms.min(duration_ms)
+    }
+
+    fn start_audio_ticker(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        self.playhead_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PLAYHEAD_TICK).await;
+                let snap = engine.snapshot();
+                let playing = snap.playing;
+                let pos = snap.position_ms;
+                let audio_dur = snap.duration_ms;
+                let snap_path = snap.path;
+                let updated = this.update(cx, |view, cx| {
+                    let same_track = snap_path.as_deref() == view.path.as_deref();
+                    if same_track {
+                        view.position_ms = pos;
+                    }
+                    if !playing {
+                        let continue_silently = same_track
+                            && pos >= audio_dur
+                            && view
+                                .preview
+                                .as_ref()
+                                .is_some_and(|p| pos < effective_duration_ms(p));
+                        if continue_silently {
+                            view.silent_playing = true;
+                            view.silent_anchor = Some((Instant::now(), pos));
+                            view.start_silent_ticker(cx);
+                        } else {
+                            view.playhead_task = None;
+                        }
+                    }
+                    cx.notify();
+                });
+                if !playing || updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn start_silent_ticker(&mut self, cx: &mut Context<Self>) {
+        self.playhead_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PLAYHEAD_TICK).await;
+                let keep_going = this.update(cx, |view, cx| {
+                    let Some(preview) = view.preview.as_ref() else {
+                        view.silent_playing = false;
+                        view.playhead_task = None;
+                        return false;
+                    };
+                    let duration_ms = effective_duration_ms(preview);
+                    let pos = view.current_position_ms();
+                    view.position_ms = pos;
+                    if duration_ms == 0 || pos >= duration_ms {
+                        view.silent_playing = false;
+                        view.silent_anchor = None;
+                        view.playhead_task = None;
+                        cx.notify();
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn seek_at_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        let duration_ms = effective_duration_ms(preview);
+        let bounds = self.timeline_bounds.get();
+        let width: f32 = bounds.size.width.into();
+        let draw_w = (width - TIMELINE_PAD_X * 2.0).max(1.0);
+        if width <= 1.0 {
+            return;
+        }
+        let origin: f32 = bounds.origin.x.into();
+        let pos: f32 = x.into();
+        let fraction = ((pos - (origin + TIMELINE_PAD_X)) / draw_w).clamp(0.0, 1.0);
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped 0..=1 fraction maps cleanly onto duration_ms"
+        )]
+        let target_ms = (fraction * duration_ms as f32).round() as u64;
+        self.seek_ms(target_ms, cx);
+    }
+}
+
+fn effective_duration_ms(preview: &VideoPreview) -> u64 {
+    preview
+        .metadata
+        .duration_ms
+        .max(preview.audio.as_ref().map_or(0, |a| a.metadata.duration_ms))
+        .max(preview.frames.last().map_or(0, |f| f.timestamp_ms))
+}
+
+fn frame_index_for_time(preview: &VideoPreview, position_ms: u64) -> usize {
+    if preview.frames.len() <= 1 {
+        return 0;
+    }
+    let idx = preview
+        .frames
+        .partition_point(|frame| frame.timestamp_ms <= position_ms);
+    idx.saturating_sub(1).min(preview.frames.len() - 1)
+}
+
+impl Render for VideoView {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "structured single-screen cinema video player layout: header, frame surface, timeline, transport"
+    )]
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let Some(preview) = self.preview.as_ref() else {
+            return div().size_full().into_any_element();
+        };
+        let meta = &preview.metadata;
+        let duration_ms = effective_duration_ms(preview);
+        let position_ms = self.current_position_ms();
+        let playing = self.is_playing();
+        #[expect(clippy::cast_precision_loss, reason = "normalized timeline progress")]
+        let progress = if duration_ms > 0 {
+            (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let active_frame = preview
+            .frames
+            .get(frame_index_for_time(preview, position_ms))
+            .map(|f| Arc::clone(&f.image));
+
+        let precise = duration_ms < 60_000;
+        let elapsed_label: SharedString = format_duration_ms(position_ms, precise).into();
+        let total_label: SharedString = format_duration_ms(duration_ms, precise).into();
+
+        // Technical specs chips.
+        let mut specs: Vec<SharedString> = Vec::new();
+        let res = meta.resolution_label();
+        if !res.is_empty() {
+            specs.push(res.into());
+        }
+        if let Some(fps) = meta.fps_label() {
+            specs.push(fps.into());
+        }
+        if !meta.codec.is_empty() {
+            specs.push(meta.codec.clone().into());
+        }
+        if duration_ms > 0 {
+            specs.push(format_duration_ms(duration_ms, precise).into());
+        }
+        if self.file_size > 0 {
+            specs.push(format_size(self.file_size).into());
+        }
+
+        // Normalized tick positions for decoded preview frames on the scrub bar.
+        let tick_positions: Vec<f32> = if duration_ms > 0 && preview.frames.len() > 1 {
+            #[expect(clippy::cast_precision_loss, reason = "normalized keyframe markers")]
+            preview
+                .frames
+                .iter()
+                .map(|f| (f.timestamp_ms as f32 / duration_ms as f32).clamp(0.0, 1.0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let bounds_cell = Rc::clone(&self.timeline_bounds);
+        let primary = theme.primary;
+        let muted = theme.muted_foreground;
+        let fg = theme.foreground;
+
+        let timeline_canvas = canvas(
+            move |bounds, _, _| {
+                bounds_cell.set(bounds);
+                bounds
+            },
+            move |bounds, _, window, _| {
+                paint_timeline(
+                    window,
+                    bounds,
+                    progress,
+                    &tick_positions,
+                    primary,
+                    muted,
+                    fg,
+                );
+            },
+        )
+        .size_full();
+
+        let timeline_box = div()
+            .id("video-timeline")
+            .test_support()
+            .role(Role::Slider)
+            .aria_label(format!("Timeline {}", self.name))
+            .aria_value(elapsed_label.clone())
+            .relative()
+            .w_full()
+            .h(px(28.))
+            .rounded(theme.radius)
+            .bg(theme
+                .secondary
+                .opacity(if theme.is_dark() { 0.45 } else { 0.55 }))
+            .border_1()
+            .border_color(theme.border.opacity(0.6))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.seek_at_x(ev.position.x, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    this.seek_at_x(ev.position.x, cx);
+                }
+            }))
+            .child(timeline_canvas);
+
+        let play_icon = if playing {
+            AssetIcon::Pause
+        } else {
+            AssetIcon::Play
+        };
+        let play_btn = Button::new("video-play-toggle")
+            .icon(Icon::new(play_icon))
+            .primary()
+            .tooltip(if playing {
+                "Pause (Space)"
+            } else {
+                "Play (Space)"
+            })
+            .accessibility_label(if playing { "Pause" } else { "Play" })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)));
+
+        let stop_btn = Button::new("video-stop")
+            .icon(Icon::new(AssetIcon::Square))
+            .ghost()
+            .compact()
+            .tooltip("Stop")
+            .accessibility_label("Stop")
+            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
+
+        let has_audio = preview.audio.is_some();
+        let snap = self.engine.snapshot();
+        let audio_controls = has_audio.then(|| {
+            let mute_icon = if snap.muted || snap.volume <= 0.001 {
+                AssetIcon::VolumeX
+            } else {
+                AssetIcon::Volume2
+            };
+            let mute_btn = Button::new("video-mute-toggle")
+                .icon(Icon::new(mute_icon).text_color(if snap.muted {
+                    theme.muted_foreground
+                } else {
+                    theme.foreground
+                }))
+                .ghost()
+                .compact()
+                .tooltip(if snap.muted { "Unmute (M)" } else { "Mute (M)" })
+                .accessibility_label(if snap.muted { "Unmute" } else { "Mute" })
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(mute_btn)
+                .child(div().w(px(96.)).child(Slider::new(&self.volume)))
+        });
+
+        let specs_row = h_flex()
+            .id("video-specs")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(
+                specs
+                    .iter()
+                    .map(SharedString::as_ref)
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .children(specs.into_iter().map(|spec| {
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme.secondary.opacity(0.75))
+                    .text_xs()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(spec)
+            }))
+            .when(meta.has_audio, |row| {
+                row.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(theme.primary.opacity(0.14))
+                        .text_xs()
+                        .text_color(theme.primary)
+                        .child("Audio"),
+                )
+            });
+
+        let cinema_frame = div()
+            .id("video-frame")
+            .test_support()
+            .role(Role::Image)
+            .aria_label(self.name.clone())
+            .flex_1()
+            .min_h(px(220.))
+            .w_full()
+            .rounded(theme.radius_lg)
+            .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.85 } else { 0.92 }))
+            .border_1()
+            .border_color(theme.border.opacity(0.6))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_some(active_frame, |box_el, frame| {
+                box_el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+            });
+
+        v_flex()
+            .id("stage-video")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(self.name.clone())
+            .size_full()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .py_5()
+            .child(
+                v_flex()
+                    .size_full()
+                    .max_w(px(920.))
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(AssetIcon::Film)
+                                            .size_5()
+                                            .text_color(theme.primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("video-title")
+                                            .test_support()
+                                            .role(Role::Label)
+                                            .aria_label(self.name.clone())
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_base()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(self.name.clone()),
+                                    )
+                                    .when_some(
+                                        self.path.as_ref().filter(|p| p.is_absolute()).cloned(),
+                                        |row, path| {
+                                            row.child(
+                                                Button::new("stage-find-similar")
+                                                    .icon(Icon::new(AssetIcon::Sparkles))
+                                                    .label("Similar")
+                                                    .small()
+                                                    .ghost()
+                                                    .tooltip("Find Similar")
+                                                    .accessibility_label("Find Similar")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.state.update(cx, |s, cx| {
+                                                                s.find_similar(
+                                                                    path.to_path_buf(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(specs_row),
+                    )
+                    .child(cinema_frame)
+                    .child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(timeline_box)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .font_features(TABULAR_FIGURES.clone())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        div()
+                                            .id("video-elapsed")
+                                            .test_support()
+                                            .role(Role::Label)
+                                            .aria_label(elapsed_label.clone())
+                                            .child(elapsed_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("video-duration")
+                                            .test_support()
+                                            .role(Role::Label)
+                                            .aria_label(total_label.clone())
+                                            .child(total_label),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(play_btn)
+                                    .child(stop_btn),
+                            )
+                            .children(audio_controls),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn paint_timeline(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    progress: f32,
+    ticks: &[f32],
+    primary: gpui_kit::Hsla,
+    muted: gpui_kit::Hsla,
+    foreground: gpui_kit::Hsla,
+) {
+    let w: f32 = bounds.size.width.into();
+    let h: f32 = bounds.size.height.into();
+    if w <= 4.0 || h <= 4.0 {
+        return;
+    }
+    let ox: f32 = bounds.origin.x.into();
+    let oy: f32 = bounds.origin.y.into();
+    let draw_w = (w - TIMELINE_PAD_X * 2.0).max(1.0);
+    let track_h = 4.0_f32;
+    let track_y = oy + (h - track_h) * 0.5;
+    let track_x = ox + TIMELINE_PAD_X;
+
+    // Background rail.
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(
+            point(px(track_x), px(track_y)),
+            size(px(draw_w), px(track_h)),
+        ),
+        corner_radii: Corners::all(px(2.0)),
+        background: muted.opacity(0.28).into(),
+        border_widths: (0.).into(),
+        border_color: gpui_kit::transparent_black(),
+        border_style: gpui_kit::BorderStyle::default(),
+    });
+
+    // Subtle keyframe ticks along the rail.
+    for &t in ticks {
+        let tx = track_x + t * draw_w;
+        window.paint_quad(gpui_kit::fill(
+            Bounds::new(point(px(tx), px(track_y + 1.0)), size(px(1.0), px(2.0))),
+            muted.opacity(0.42),
+        ));
+    }
+
+    // Active progress fill.
+    let fill_w = (progress.clamp(0.0, 1.0) * draw_w).max(0.0);
+    if fill_w > 0.5 {
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(
+                point(px(track_x), px(track_y)),
+                size(px(fill_w), px(track_h)),
+            ),
+            corner_radii: Corners::all(px(2.0)),
+            background: primary.into(),
+            border_widths: (0.).into(),
+            border_color: gpui_kit::transparent_black(),
+            border_style: gpui_kit::BorderStyle::default(),
+        });
+    }
+
+    // Crisp playhead thumb.
+    let head_x = track_x + fill_w;
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(
+            point(px(head_x - 3.0), px(oy + (h - 14.0) * 0.5)),
+            size(px(6.0), px(14.0)),
+        ),
+        corner_radii: Corners::all(px(3.0)),
+        background: if progress > 0.0 { foreground } else { primary }.into(),
+        border_widths: (0.).into(),
+        border_color: gpui_kit::transparent_black(),
+        border_style: gpui_kit::BorderStyle::default(),
+    });
+}

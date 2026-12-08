@@ -5,6 +5,7 @@
 //! or with none moves focus to the tree.
 
 use explorer::KindFilter;
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -12,7 +13,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, v_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, container_query,
+    div, px,
 };
 
 use super::ExplorerPanel;
@@ -20,12 +22,18 @@ use super::selection_bar::grouped;
 use crate::keys::{CancelFilter, FILTER};
 use crate::theme::TABULAR_FIGURES;
 
-/// The kinds in the order the segments show them, with their labels.
-const KINDS: [(KindFilter, &str); 3] = [
-    (KindFilter::All, "All"),
-    (KindFilter::Images, "Images"),
-    (KindFilter::Text, "Text"),
+/// The kinds in the order the segments show them, with their labels and narrow icons.
+const KINDS: [(KindFilter, &str, AssetIcon); 5] = [
+    (KindFilter::All, "All", AssetIcon::LayoutGrid),
+    (KindFilter::Images, "Images", AssetIcon::FileImage),
+    (KindFilter::Audio, "Audio", AssetIcon::FileMusic),
+    (KindFilter::Video, "Video", AssetIcon::FilePlay),
+    (KindFilter::Text, "Text", AssetIcon::FileText),
 ];
+
+/// Inner width below which the 5-segment kind bar switches to compact icon tabs
+/// so all five modalities remain crisp without horizontal clipping.
+const COMPACT_KIND_WIDTH: f32 = 244.0;
 
 impl ExplorerPanel {
     pub(super) fn render_filter_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -34,7 +42,7 @@ impl ExplorerPanel {
         let match_count = self.filter_match_count(cx);
         let selected = KINDS
             .iter()
-            .position(|(each, _)| *each == kind)
+            .position(|(each, _, _)| *each == kind)
             .unwrap_or_default();
 
         let input = div()
@@ -58,23 +66,35 @@ impl ExplorerPanel {
 
         // A segment takes no keyboard focus on a click: focus stays in the
         // tree or the filter, as with the title bar's buttons.
-        let kinds = div()
-            .id("kind")
-            .test_support()
-            .capture_any_mouse_down(|_, window, _| window.prevent_default())
-            .child(
-                TabBar::new("kinds")
-                    .segmented()
-                    .small()
-                    .w_full()
-                    .selected_index(selected)
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        if let Some((kind, _)) = KINDS.get(*ix) {
-                            this.state.update(cx, |state, cx| state.set_kind(*kind, cx));
-                        }
-                    }))
-                    .children(KINDS.map(|(_, label)| Tab::new().flex_1().label(label))),
-            );
+        let state = self.state.clone();
+        let kinds =
+            div()
+                .id("kind")
+                .test_support()
+                .w_full()
+                .h(px(24.))
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .child(container_query(move |size, _, _| {
+                    let compact = size.width < px(COMPACT_KIND_WIDTH);
+                    let state = state.clone();
+                    let bar = TabBar::new("kinds")
+                        .segmented()
+                        .w_full()
+                        .selected_index(selected)
+                        .on_click(move |ix: &usize, _, cx| {
+                            if let Some((kind, _, _)) = KINDS.get(*ix) {
+                                state.update(cx, |state, cx| state.set_kind(*kind, cx));
+                            }
+                        });
+                    if compact {
+                        bar.small().children(KINDS.map(|(_, label, icon)| {
+                            Tab::new().flex_1().icon(icon).aria_label(label)
+                        }))
+                    } else {
+                        bar.xsmall()
+                            .children(KINDS.map(|(_, label, _)| Tab::new().flex_1().label(label)))
+                    }
+                }));
 
         v_flex()
             .flex_shrink_0()

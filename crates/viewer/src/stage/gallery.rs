@@ -207,12 +207,17 @@ pub(crate) struct Gallery {
     ring: bool,
     /// Tile currently under the pointer, for quiet hover checkboxes.
     hovered: Option<NodeId>,
+    /// Active hover-scrubbing `(tile_id, frame_index)` for video contact strips.
+    scrub: Option<(NodeId, usize)>,
     /// Tile density slider state, synced with `AppState::tile_size`.
     density: Entity<SliderState>,
     /// The rows of tiles the last frame built.
     drawn: Range<usize>,
     thumbs: Thumbs,
     disk_cache: Option<Arc<disk_cache::DiskCache>>,
+    audio_engine: crate::audio::AudioEngine,
+    audition_path: Option<Arc<Path>>,
+    audition_task: Option<Task<()>>,
     /// The reads under way, by file.
     loading: HashMap<Arc<Path>, Load>,
     /// A look at what to read is waiting for the frame to end.
@@ -237,6 +242,7 @@ impl Gallery {
         state: Entity<AppState>,
         focus: FocusHandle,
         disk_cache: Option<Arc<disk_cache::DiskCache>>,
+        audio_engine: crate::audio::AudioEngine,
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_tile_size = state.read(cx).tile_size();
@@ -296,10 +302,14 @@ impl Gallery {
             reveal: true,
             ring: false,
             hovered: None,
+            scrub: None,
             density,
             drawn: 0..0,
             thumbs: Thumbs::with_budget(THUMBNAIL_BYTES),
             disk_cache,
+            audio_engine,
+            audition_path: None,
+            audition_task: None,
             loading: HashMap::new(),
             pump_queued: false,
             svg: cx.svg_renderer(),
@@ -315,8 +325,21 @@ impl Gallery {
             (false, Some(was)) if was == id => None,
             (false, other) => other,
         };
-        if now != self.hovered {
+        let scrub_cleared = if !hovered && self.scrub.is_some_and(|(n, _)| n == id) {
+            self.scrub = None;
+            true
+        } else {
+            false
+        };
+        if now != self.hovered || scrub_cleared {
             self.hovered = now;
+            cx.notify();
+        }
+    }
+
+    fn scrub_video(&mut self, id: NodeId, frame_idx: usize, cx: &mut Context<Self>) {
+        if self.scrub != Some((id, frame_idx)) {
+            self.scrub = Some((id, frame_idx));
             cx.notify();
         }
     }
@@ -672,42 +695,121 @@ impl Gallery {
         };
         let menu_state = state_entity.clone();
         let check_state = state_entity;
-        Some(
-            Tile::new(
-                id,
-                tree.name(id),
-                tree.extension(id),
-                grid.tile,
-                cx.listener(move |this, event, window, cx| {
-                    this.open(entry, event, window, cx);
-                }),
-            )
-            .folder_entry(kind)
-            .folder_count(folder_count)
-            .look(look)
-            .crop(state.tile_crop())
-            .selection(
-                explorer.check(id),
-                explorer.can_check(id),
-                reveal_check,
-                move |_, cx| {
-                    check_state.update(cx, |s, cx| s.toggle_tile_check(generation, id, cx));
-                },
-            )
-            .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
-                this.hover(id, *entered, cx);
-            }))
-            .current(state.current() == Some(id) || (folder.is_some() && focus == Some(id)))
-            .focus(match (focus == Some(id), ring) {
-                (false, _) => Focus::Elsewhere,
-                (true, false) => Focus::Here,
-                (true, true) => Focus::Ringed,
-            })
-            .at(at.0, at.1)
-            .context_menu(move |menu, _, cx| {
-                crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
+        let is_audio = path.is_absolute()
+            && kind.is_none_or(|k| k == Kind::File)
+            && explorer::is_audio_extension(tree.extension(id));
+        let is_video = matches!(look, Some(thumbs::Look::Video { .. }));
+        let playing_this = is_audio && self.audio_engine.is_playing_path(&path);
+        let tile = Tile::new(
+            id,
+            tree.name(id),
+            tree.extension(id),
+            grid.tile,
+            cx.listener(move |this, event, window, cx| {
+                this.open(entry, event, window, cx);
             }),
         )
+        .folder_entry(kind)
+        .folder_count(folder_count)
+        .look(look)
+        .crop(state.tile_crop())
+        .selection(
+            explorer.check(id),
+            explorer.can_check(id),
+            reveal_check,
+            move |_, cx| {
+                check_state.update(cx, |s, cx| s.toggle_tile_check(generation, id, cx));
+            },
+        )
+        .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
+            this.hover(id, *entered, cx);
+        }))
+        .current(state.current() == Some(id) || (folder.is_some() && focus == Some(id)))
+        .focus(match (focus == Some(id), ring) {
+            (false, _) => Focus::Elsewhere,
+            (true, false) => Focus::Here,
+            (true, true) => Focus::Ringed,
+        })
+        .at(at.0, at.1)
+        .context_menu(move |menu, _, cx| {
+            crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
+        });
+        let tile = if is_audio {
+            let aud_path = Arc::clone(&path);
+            let gallery_weak = cx.weak_entity();
+            tile.audition(playing_this, move |_, cx| {
+                drop(gallery_weak.update(cx, |this, cx| {
+                    this.toggle_inline_audition(Arc::clone(&aud_path), cx);
+                }));
+            })
+        } else {
+            tile
+        };
+        let tile = if is_video {
+            let scrub_idx = self.scrub.and_then(|(n, ix)| (n == id).then_some(ix));
+            let gallery_weak = cx.weak_entity();
+            tile.scrub(scrub_idx, move |frame_idx, _, cx| {
+                drop(gallery_weak.update(cx, |this, cx| {
+                    this.scrub_video(id, frame_idx, cx);
+                }));
+            })
+        } else {
+            tile
+        };
+        Some(tile)
+    }
+
+    pub(crate) fn stop_audition(&mut self) {
+        self.audition_task = None;
+        if let Some(path) = self.audition_path.take()
+            && self.audio_engine.is_playing_path(&path)
+        {
+            self.audio_engine.stop();
+        }
+    }
+
+    fn toggle_inline_audition(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
+        if self.audio_engine.is_playing_path(&path) {
+            self.audio_engine.stop();
+            self.audition_task = None;
+            self.audition_path = None;
+            cx.notify();
+            return;
+        }
+        if let Some(prev) = self.audition_path.take()
+            && self.audio_engine.is_playing_path(&prev)
+        {
+            self.audio_engine.stop();
+        }
+        let engine = self.audio_engine.clone();
+        self.audition_path = Some(Arc::clone(&path));
+        self.audition_task = Some(cx.spawn(async move |this, cx| {
+            let decode_path = Arc::clone(&path);
+            let decoded = cx
+                .background_spawn(async move { crate::audio::decode_audio(&decode_path, 1) })
+                .await;
+            let Ok(decoded) = decoded else {
+                return;
+            };
+            engine.load(Arc::clone(&path), &decoded, 0, true);
+            drop(this.update(cx, |_, cx| cx.notify()));
+            // Refresh the tile button once playback completes.
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
+                if !engine.is_playing_path(&path) {
+                    drop(this.update(cx, |g, cx| {
+                        g.audition_task = None;
+                        if g.audition_path.as_deref() == Some(path.as_ref()) {
+                            g.audition_path = None;
+                        }
+                        cx.notify();
+                    }));
+                    break;
+                }
+            }
+        }));
     }
 
     fn render_tile_rows(

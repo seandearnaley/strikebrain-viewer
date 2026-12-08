@@ -203,6 +203,7 @@ impl ExplorerPanel {
                 this.content.settings = Some(match storage {
                     Ok(storage) => {
                         this.content.installed = storage.model == ModelStatus::Installed;
+                        this.content.audio_installed = storage.audio == ModelStatus::Installed;
                         this.emit_model_state(cx);
                         Settings::Storage(storage)
                     }
@@ -282,6 +283,7 @@ impl ExplorerPanel {
                 this.content.settings = Some(match storage {
                     Ok(storage) => {
                         this.content.installed = storage.model == ModelStatus::Installed;
+                        this.content.audio_installed = storage.audio == ModelStatus::Installed;
                         this.emit_model_state(cx);
                         Settings::Storage(storage)
                     }

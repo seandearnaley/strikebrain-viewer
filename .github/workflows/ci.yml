@@ -59,7 +59,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfontconfig-dev \
-            libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan1
+            libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan1 \
+            libasound2-dev
       # Kept when a test fails, so the next push does not rebuild GPUI.
       - uses: Swatinem/rust-cache@v2
         with:

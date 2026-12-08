@@ -170,7 +170,19 @@ impl DiskCache {
         stamp: Stamp,
         fit: (u32, u32),
     ) -> Option<(Arc<RenderImage>, bool)> {
-        let entry_path = self.entry_path(path, stamp, fit)?;
+        self.get_slot(path, stamp, fit, 0)
+    }
+
+    /// Looks up a cached thumbnail slot (`0` = primary, `1..=N` = video contact
+    /// strip frames) for `(path, stamp, fit)`.
+    pub(crate) fn get_slot(
+        &self,
+        path: &Path,
+        stamp: Stamp,
+        fit: (u32, u32),
+        slot: u8,
+    ) -> Option<(Arc<RenderImage>, bool)> {
+        let entry_path = self.entry_path(path, stamp, fit, slot)?;
         let bytes = fs::read(&entry_path).ok()?;
         let Some((width, height, whole, pixels)) = decode_entry(&bytes) else {
             let _removed = fs::remove_file(&entry_path);
@@ -183,10 +195,23 @@ impl DiskCache {
     /// Persists one rendered BGRA8 thumbnail atomically and triggers bounded
     /// LRU eviction when the cache approaches or exceeds `max_bytes`.
     pub(crate) fn put(&self, path: &Path, stamp: Stamp, fit: (u32, u32), frame: CachedFrame<'_>) {
+        self.put_slot(path, stamp, fit, 0, frame);
+    }
+
+    /// Persists one rendered BGRA8 thumbnail for a specific slot (`0` = primary,
+    /// `1..=N` = video contact strip frames).
+    pub(crate) fn put_slot(
+        &self,
+        path: &Path,
+        stamp: Stamp,
+        fit: (u32, u32),
+        slot: u8,
+        frame: CachedFrame<'_>,
+    ) {
         if self.max_bytes == 0 || frame.width == 0 || frame.height == 0 {
             return;
         }
-        let Some(entry_path) = self.entry_path(path, stamp, fit) else {
+        let Some(entry_path) = self.entry_path(path, stamp, fit, slot) else {
             return;
         };
         let expected_len = (frame.width as usize)
@@ -258,7 +283,7 @@ impl DiskCache {
         }
     }
 
-    fn entry_path(&self, path: &Path, stamp: Stamp, fit: (u32, u32)) -> Option<PathBuf> {
+    fn entry_path(&self, path: &Path, stamp: Stamp, fit: (u32, u32), slot: u8) -> Option<PathBuf> {
         let modified_nanos = stamp.modified_nanos()?;
         let canonical = explorer::canonical(path).unwrap_or_else(|_| path.to_owned());
         let mut hasher = Sha256::new();
@@ -267,6 +292,9 @@ impl DiskCache {
         hasher.update(stamp.len().to_le_bytes());
         hasher.update(modified_nanos.to_le_bytes());
         hasher.update(bucket_px(fit).to_le_bytes());
+        if slot > 0 {
+            hasher.update([0xFF, slot]);
+        }
         let digest = hex::encode(hasher.finalize());
         let shard = digest.get(..2)?;
         Some(self.dir.join(shard).join(format!("{digest}.sbt")))
@@ -607,7 +635,9 @@ mod tests {
                 bgra: &opaque_bgra,
             },
         );
-        let opaque_entry = cache.entry_path(&opaque, opaque_stamp, (256, 192)).unwrap();
+        let opaque_entry = cache
+            .entry_path(&opaque, opaque_stamp, (256, 192), 0)
+            .unwrap();
         let compressed_size = fs::metadata(&opaque_entry).unwrap().len();
         assert!(
             compressed_size < 25_000,
@@ -658,7 +688,7 @@ mod tests {
                 bgra: &bgra,
             },
         );
-        let path = cache.entry_path(&source, stamp, (64, 64)).unwrap();
+        let path = cache.entry_path(&source, stamp, (64, 64), 0).unwrap();
         assert!(path.exists());
 
         // Corrupt a payload byte so checksum fails.
@@ -692,7 +722,7 @@ mod tests {
                     bgra: &bgra,
                 },
             );
-            let entry = cache.entry_path(&p, stamp, (64, 64)).unwrap();
+            let entry = cache.entry_path(&p, stamp, (64, 64), 0).unwrap();
             // Assign deterministic ascending mtimes so img_0 and img_1 are oldest.
             if entry.exists() {
                 File::options()

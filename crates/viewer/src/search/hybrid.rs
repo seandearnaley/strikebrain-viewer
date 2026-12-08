@@ -11,9 +11,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
-use explorer::{
-    Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension, is_image_extension,
-};
+use explorer::{Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension};
 use half::f16;
 use half::slice::HalfFloatSliceExt as _;
 use serde_json::json;
@@ -25,7 +23,7 @@ use super::fts::{self, FtsHit};
 use super::index;
 use super::library::{Read, ReconcileDelta};
 use super::pack::{self, ModelProfile};
-use super::results::{Hit, LIMIT, MatchProvenance, Query, matches_kind};
+use super::results::{Hit, LIMIT, MatchProvenance, MediaKind, Query};
 use super::{Entry, Results};
 
 /// Standard RRF damping constant.
@@ -36,9 +34,13 @@ pub(crate) const RRF_K: f32 = 60.0;
 /// preserving cross-modal visual recall.
 pub(crate) const MIN_SEMANTIC_SCORE: f32 = 0.20;
 
+/// Minimum cosine similarity for cross-modal "Find Similar" queries (`ENG-18`).
+pub(crate) const MIN_SIMILAR_SCORE: f32 = 0.15;
+
 const W_FILENAME: f32 = 1.2;
 const W_FTS: f32 = 1.1;
 const W_SEMANTIC: f32 = 1.0;
+const W_SIMILAR: f32 = 1.35;
 const EXACT_BASENAME_BONUS: f32 = 0.015;
 
 /// Candidate depth fetched per signal before RRF fusion.
@@ -146,9 +148,9 @@ pub(crate) fn rank_filenames(
                 continue;
             }
             let ext = tree.extension(id);
-            let image = is_image_extension(ext);
-            if (query.kind == KindFilter::Images && !image)
-                || (query.kind == KindFilter::Text && (image || is_binary_extension(ext)))
+            let media_kind = MediaKind::from_ext(ext);
+            if !media_kind.matches_filter(query.kind)
+                || (query.kind == KindFilter::Text && is_binary_extension(ext))
             {
                 continue;
             }
@@ -162,7 +164,7 @@ pub(crate) fn rank_filenames(
             hits.push(FilenameHit {
                 hit: Hit {
                     path: tree.abs_path(id),
-                    image,
+                    kind: media_kind,
                     size: tree.display_size(id).unwrap_or(0),
                     modified: 0,
                     provenance: MatchProvenance {
@@ -170,6 +172,7 @@ pub(crate) fn rank_filenames(
                         ..MatchProvenance::default()
                     },
                     snippet: None,
+                    span: None,
                 },
                 score: rank_score,
                 exact_basename,
@@ -335,8 +338,82 @@ fn matches_word_boundary(name: &str, lower_token: &str) -> bool {
     false
 }
 
+/// Ranks indexed `entries` by cosine similarity to `seed_vectors` (one or more
+/// `WIDTH`-dim unit embeddings), excluding `exclude` (the seed file itself) and
+/// honoring `kind` for both same-modal and cross-modal similarity pivots.
+pub(crate) fn rank_similar(
+    entries: &[Entry],
+    seed_vectors: &[f32],
+    exclude: &Path,
+    kind: KindFilter,
+    limit: usize,
+) -> Vec<Hit> {
+    let seed_count = seed_vectors.len() / encoder::WIDTH;
+    if seed_count == 0 || limit == 0 {
+        return Vec::new();
+    }
+    let centroid = (seed_count > 12).then(|| centroid_unit(seed_vectors));
+    let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(entries.len()));
+
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.hit.path == exclude || !entry.hit.kind.matches_filter(kind) {
+            continue;
+        }
+        let (score, best_vec) = if let Some(ref mean) = centroid {
+            best_cosine(&entry.vectors, mean)
+        } else {
+            let mut best = (f32::NEG_INFINITY, 0usize);
+            for seed_slice in seed_vectors.as_chunks::<{ encoder::WIDTH }>().0 {
+                let cand = best_cosine(&entry.vectors, seed_slice);
+                if cand.0 > best.0 {
+                    best = cand;
+                }
+            }
+            best
+        };
+        if score < MIN_SIMILAR_SCORE || !score.is_finite() {
+            continue;
+        }
+        let pos = top.partition_point(|(other, _, _)| *other >= score);
+        if pos < limit {
+            top.insert(pos, (score, i, best_vec));
+            top.truncate(limit);
+        }
+    }
+
+    top.into_iter()
+        .map(|(_, i, best_vec)| {
+            let entry = &entries[i];
+            let mut hit = entry.hit.clone();
+            hit.provenance = MatchProvenance {
+                semantic: true,
+                ..MatchProvenance::default()
+            };
+            hit.span = entry.spans.get(best_vec).copied();
+            hit
+        })
+        .collect()
+}
+
+fn centroid_unit(vectors: &[f32]) -> Vec<f32> {
+    let mut sum = vec![0.0_f32; encoder::WIDTH];
+    for chunk in vectors.as_chunks::<{ encoder::WIDTH }>().0 {
+        for (acc, &val) in sum.iter_mut().zip(chunk) {
+            *acc += val;
+        }
+    }
+    let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        for val in &mut sum {
+            *val /= norm;
+        }
+    }
+    sum
+}
+
 /// Scores vector entries against `query_vec` and filters out candidates below
-/// [`MIN_SEMANTIC_SCORE`], returning hits ordered by descending cosine score.
+/// [`MIN_SEMANTIC_SCORE`], returning hits ordered by descending cosine score
+/// with the matched segment [`super::SegmentSpan`] when present.
 pub(crate) fn rank_semantic(
     entries: &[Entry],
     query_vec: &[f32],
@@ -346,40 +423,48 @@ pub(crate) fn rank_semantic(
     if query_vec.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let mut top: Vec<(f32, usize)> = Vec::with_capacity(limit.min(entries.len()));
+    let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(entries.len()));
     for (i, entry) in entries.iter().enumerate() {
-        if !matches_kind(kind, entry.hit.image) {
+        if !entry.hit.kind.matches_filter(kind) {
             continue;
         }
-        let score = max_cosine(&entry.vectors, query_vec);
+        let (score, best_vec) = best_cosine(&entry.vectors, query_vec);
         if score < MIN_SEMANTIC_SCORE || !score.is_finite() {
             continue;
         }
-        let pos = top.partition_point(|(other, _)| *other >= score);
+        let pos = top.partition_point(|(other, _, _)| *other >= score);
         if pos < limit {
-            top.insert(pos, (score, i));
+            top.insert(pos, (score, i, best_vec));
             top.truncate(limit);
         }
     }
     top.into_iter()
-        .map(|(_, i)| {
-            let mut hit = entries[i].hit.clone();
+        .map(|(_, i, best_vec)| {
+            let entry = &entries[i];
+            let mut hit = entry.hit.clone();
             hit.provenance = MatchProvenance {
                 semantic: true,
                 ..MatchProvenance::default()
             };
+            hit.span = entry.spans.get(best_vec).copied();
             hit
         })
         .collect()
 }
 
-pub(super) fn max_cosine(vectors: &[f16], query_vec: &[f32]) -> f32 {
+pub(super) fn best_cosine(vectors: &[f16], query_vec: &[f32]) -> (f32, usize) {
     if query_vec.len() != encoder::WIDTH || vectors.is_empty() {
-        return f32::NEG_INFINITY;
+        return (f32::NEG_INFINITY, 0);
     }
     let mut scratch = [0.0_f32; encoder::WIDTH];
     let mut best = f32::NEG_INFINITY;
-    for chunk in vectors.as_chunks::<{ encoder::WIDTH }>().0 {
+    let mut best_idx = 0usize;
+    for (idx, chunk) in vectors
+        .as_chunks::<{ encoder::WIDTH }>()
+        .0
+        .iter()
+        .enumerate()
+    {
         chunk.convert_to_f32_slice(&mut scratch);
         let mut acc = [0.0_f32; 8];
         for (a, b) in scratch
@@ -393,9 +478,17 @@ pub(super) fn max_cosine(vectors: &[f16], query_vec: &[f32]) -> f32 {
             }
         }
         let dot = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-        best = best.max(dot);
+        if dot > best {
+            best = dot;
+            best_idx = idx;
+        }
     }
-    best
+    (best, best_idx)
+}
+
+#[cfg(test)]
+pub(super) fn max_cosine(vectors: &[f16], query_vec: &[f32]) -> f32 {
+    best_cosine(vectors, query_vec).0
 }
 
 struct RrfAcc {
@@ -416,6 +509,9 @@ fn add_rrf_signal(
             apply_provenance(&mut acc.hit.provenance);
             if acc.hit.snippet.is_none() && hit.snippet.is_some() {
                 acc.hit.snippet.clone_from(&hit.snippet);
+            }
+            if acc.hit.span.is_none() && hit.span.is_some() {
+                acc.hit.span = hit.span;
             }
             if acc.hit.size == 0 {
                 acc.hit.size = hit.size;
@@ -440,6 +536,18 @@ pub(crate) fn fuse_rrf(
     filenames: &[FilenameHit],
     fts_hits: &[FtsHit],
     semantic: &[Hit],
+    limit: usize,
+) -> Vec<Hit> {
+    fuse_rrf_with_similar(filenames, fts_hits, semantic, &[], limit)
+}
+
+/// Fuses ranked filename, FTS5 lexical, text-semantic, and example-similarity
+/// lists using Reciprocal Rank Fusion (`ENG-18`).
+pub(crate) fn fuse_rrf_with_similar(
+    filenames: &[FilenameHit],
+    fts_hits: &[FtsHit],
+    semantic: &[Hit],
+    similar: &[Hit],
     limit: usize,
 ) -> Vec<Hit> {
     if limit == 0 {
@@ -488,6 +596,17 @@ pub(crate) fn fuse_rrf(
         });
     }
 
+    for (idx, item) in similar.iter().enumerate() {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ranked candidate indices are bounded by SIGNAL_LIMIT (200)"
+        )]
+        let rank = (idx + 1) as f32;
+        add_rrf_signal(&mut merged, item, W_SIMILAR / (RRF_K + rank), |p| {
+            p.semantic = true;
+        });
+    }
+
     let mut ranked: Vec<RrfAcc> = merged.into_values().collect();
     ranked.sort_by(|a, b| {
         b.score
@@ -528,9 +647,25 @@ pub(crate) fn query_fts_with_memory(
         }
         let mut hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
             mem.sync_scope(store, profile, tree, root, sub_scope, cancel)?;
-            mem.query_scope(store, profile, root, sub_scope, &query.text, limit)?
+            mem.query_scope(
+                store,
+                profile,
+                root,
+                sub_scope,
+                &query.text,
+                query.kind,
+                limit,
+            )?
         } else if let Some(store) = store {
-            fts::query_root(store, profile, root, sub_scope, &query.text, limit)?
+            fts::query_root(
+                store,
+                profile,
+                root,
+                sub_scope,
+                &query.text,
+                query.kind,
+                limit,
+            )?
         } else {
             Vec::new()
         };
@@ -604,25 +739,103 @@ pub(crate) fn phase1_lexical_live(
     Ok((filenames, fts_hits, fused))
 }
 
+/// Executes a zero-re-encode "Find Similar" query directly against cached SQLite
+/// vectors (plus optional lexical refinement) without invoking any ML model.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "offline similarity search threads store, profile, roots, scope, tree, query, FTS cache, and cancellation"
+)]
+pub(crate) fn find_similar_cached(
+    store: Option<&Path>,
+    profile: ModelProfile,
+    roots: &[PathBuf],
+    scope: &SearchScope,
+    tree: Option<&Tree>,
+    query: &Query,
+    memory_fts: &mut fts::MemoryFts,
+    cancel: &AtomicBool,
+) -> Result<Results> {
+    let Some(seed_path) = query.seed.as_deref() else {
+        let (_, _, hits) = phase1_lexical_live(
+            store, profile, roots, scope, tree, query, memory_fts, cancel,
+        )?;
+        return Ok(Results {
+            query: query.clone(),
+            hits,
+            complete: true,
+            semantic_pending: false,
+            ..Results::default()
+        });
+    };
+    let scopes = resolve_scopes(roots, scope);
+    let mut filenames = tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT));
+    filenames.retain(|item| item.hit.path != seed_path);
+    let mut fts_hits = query_fts_with_memory(
+        store,
+        profile,
+        &scopes,
+        tree,
+        query,
+        SIGNAL_LIMIT,
+        Some(memory_fts),
+        cancel,
+    )?;
+    fts_hits.retain(|item| item.hit.path != seed_path);
+
+    let (similar, indexed) = if let Some(store) = store {
+        let vec_store = MultiRootVectors::load(store, profile, scopes)?;
+        let indexed = vec_store.indexed_count(query.kind);
+        let seed_vecs = vec_store.vectors_for(seed_path).or_else(|| {
+            roots.iter().find_map(|root| {
+                index::read_file_vectors(store, profile, root, seed_path)
+                    .ok()
+                    .flatten()
+            })
+        });
+        let hits = seed_vecs.map_or_else(Vec::new, |vecs| {
+            rank_similar(
+                &vec_store.entries,
+                &vecs,
+                seed_path,
+                query.kind,
+                SIGNAL_LIMIT,
+            )
+        });
+        (hits, indexed)
+    } else {
+        (Vec::new(), 0)
+    };
+    let fused = fuse_rrf_with_similar(&filenames, &fts_hits, &[], &similar, LIMIT);
+    Ok(Results {
+        query: query.clone(),
+        hits: fused,
+        indexed,
+        total: indexed,
+        complete: true,
+        semantic_pending: false,
+        ..Results::default()
+    })
+}
+
 /// Multi-root vector cache backing Phase 2 semantic scoring.
 struct MultiRootVectors {
     scopes: Vec<(PathBuf, PathBuf)>,
     entries: Vec<Entry>,
     positions: HashMap<PathBuf, usize>,
-    images: usize,
+    counts: [usize; 4],
 }
 
 impl MultiRootVectors {
     fn load(store: &Path, profile: ModelProfile, scopes: Vec<(PathBuf, PathBuf)>) -> Result<Self> {
         let mut entries = Vec::new();
         let mut positions = HashMap::new();
-        let mut images = 0;
+        let mut counts = [0usize; 4];
         for (root, sub_scope) in &scopes {
             for entry in index::library_entries(store, profile, root, sub_scope)? {
                 if positions.contains_key(&entry.hit.path) {
                     continue;
                 }
-                images += usize::from(entry.hit.image);
+                counts[entry.hit.kind.as_index()] += 1;
                 let idx = entries.len();
                 positions.insert(entry.hit.path.clone(), idx);
                 entries.push(entry);
@@ -632,7 +845,7 @@ impl MultiRootVectors {
             scopes,
             entries,
             positions,
-            images,
+            counts,
         })
     }
 
@@ -648,11 +861,11 @@ impl MultiRootVectors {
                 continue;
             }
             if let Some(&i) = self.positions.get(&entry.hit.path) {
-                self.images = self.images - usize::from(self.entries[i].hit.image)
-                    + usize::from(entry.hit.image);
+                self.counts[self.entries[i].hit.kind.as_index()] -= 1;
+                self.counts[entry.hit.kind.as_index()] += 1;
                 self.entries[i] = entry;
             } else {
-                self.images += usize::from(entry.hit.image);
+                self.counts[entry.hit.kind.as_index()] += 1;
                 let i = self.entries.len();
                 self.positions.insert(entry.hit.path.clone(), i);
                 self.entries.push(entry);
@@ -665,7 +878,7 @@ impl MultiRootVectors {
         for path in removed {
             if let Some(idx) = self.positions.remove(path) {
                 let entry = self.entries.swap_remove(idx);
-                self.images -= usize::from(entry.hit.image);
+                self.counts[entry.hit.kind.as_index()] -= 1;
                 if let Some(swapped) = self.entries.get(idx) {
                     self.positions.insert(swapped.hit.path.clone(), idx);
                 }
@@ -675,11 +888,24 @@ impl MultiRootVectors {
         any
     }
 
+    fn vectors_for(&self, path: &Path) -> Option<Vec<f32>> {
+        let &idx = self.positions.get(path)?;
+        let raw = &self.entries.get(idx)?.vectors;
+        if raw.is_empty() {
+            return None;
+        }
+        let mut out = vec![0.0_f32; raw.len()];
+        raw.convert_to_f32_slice(&mut out);
+        Some(out)
+    }
+
     fn indexed_count(&self, kind: KindFilter) -> usize {
         match kind {
             KindFilter::All => self.entries.len(),
-            KindFilter::Images => self.images,
-            KindFilter::Text => self.entries.len() - self.images,
+            KindFilter::Images => self.counts[MediaKind::Image.as_index()],
+            KindFilter::Audio => self.counts[MediaKind::Audio.as_index()],
+            KindFilter::Video => self.counts[MediaKind::Video.as_index()],
+            KindFilter::Text => self.counts[MediaKind::Text.as_index()],
         }
     }
 }
@@ -706,6 +932,8 @@ struct HybridSession {
     memory_fts: fts::MemoryFts,
     last_query_text: Option<String>,
     last_query_vec: Vec<f32>,
+    last_seed_path: Option<PathBuf>,
+    last_seed_vecs: Vec<f32>,
     lease: Option<std::fs::File>,
 }
 
@@ -728,18 +956,159 @@ impl HybridSession {
             memory_fts: fts::MemoryFts::new(),
             last_query_text: None,
             last_query_vec: Vec::new(),
+            last_seed_path: None,
+            last_seed_vecs: Vec::new(),
             lease: None,
         }
+    }
+
+    fn ensure_vectors_loaded(&mut self) -> Result<()> {
+        if self.vectors.is_none()
+            && let Some(store) = self.store.as_deref()
+        {
+            self.vectors = Some(MultiRootVectors::load(
+                store,
+                self.profile,
+                self.scopes.clone(),
+            )?);
+        }
+        Ok(())
+    }
+
+    fn resolve_seed_vectors(
+        &mut self,
+        seed_path: &Path,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<Vec<f32>>> {
+        if self.last_seed_path.as_deref() == Some(seed_path) && !self.last_seed_vecs.is_empty() {
+            return Ok(Some(self.last_seed_vecs.clone()));
+        }
+        self.ensure_vectors_loaded()?;
+        // 1. Instant RAM vector cache hit (<0.1 ms, zero SQLite/model work).
+        if let Some(vecs) = self.vectors.as_ref().and_then(|v| v.vectors_for(seed_path)) {
+            self.last_seed_path = Some(seed_path.to_owned());
+            self.last_seed_vecs.clone_from(&vecs);
+            return Ok(Some(vecs));
+        }
+        // 2. Direct per-root SQLite lookup (covers seed outside narrowed scope).
+        if let Some(store) = self.store.as_deref() {
+            for root in &self.roots {
+                if let Some(vecs) = index::read_file_vectors(store, self.profile, root, seed_path)?
+                {
+                    self.last_seed_path = Some(seed_path.to_owned());
+                    self.last_seed_vecs.clone_from(&vecs);
+                    return Ok(Some(vecs));
+                }
+            }
+        }
+        // 3. On-demand single-file encoding fallback when the model is installed.
+        if self.model_ready
+            && let Some(store) = self.store.clone()
+        {
+            if self.lease.is_none() {
+                self.lease = Some(pack::lease(&store)?);
+            }
+            let actor = actor::for_store(&store, self.profile);
+            let audio_enabled = self.profile.supports_audio() && pack::audio_installed(&store);
+            let vecs = encoder::encode_seed_vectors(&actor, seed_path, audio_enabled, cancel)?;
+            self.last_seed_path = Some(seed_path.to_owned());
+            self.last_seed_vecs.clone_from(&vecs);
+            return Ok(Some(vecs));
+        }
+        Ok(None)
+    }
+
+    fn run_similar_query(
+        &mut self,
+        query: &Query,
+        seed_path: &Path,
+        cancel: &Arc<AtomicBool>,
+        log: Option<&Journal>,
+        publish: &mut impl FnMut(Results),
+    ) -> Result<()> {
+        let started = Instant::now();
+        let (mut filenames, mut fts_hits, _) = phase1_lexical_live(
+            self.store.as_deref(),
+            self.profile,
+            &self.roots,
+            &self.scope,
+            self.tree.as_deref(),
+            query,
+            &mut self.memory_fts,
+            cancel,
+        )?;
+        filenames.retain(|item| item.hit.path != seed_path);
+        fts_hits.retain(|item| item.hit.path != seed_path);
+
+        self.ensure_vectors_loaded()?;
+        let seed_vecs = self.resolve_seed_vectors(seed_path, cancel)?;
+        let vec_store = self.vectors.as_ref();
+        let indexed = vec_store.map_or(0, |v| v.indexed_count(query.kind));
+        let similar_hits = match (vec_store, seed_vecs.as_deref()) {
+            (Some(store), Some(vecs)) if !store.entries.is_empty() => {
+                rank_similar(&store.entries, vecs, seed_path, query.kind, SIGNAL_LIMIT)
+            }
+            _ => Vec::new(),
+        };
+
+        let mut text_semantic = Vec::new();
+        if self.model_ready
+            && !query.text.trim().is_empty()
+            && let (Some(store), Some(vec_store)) = (self.store.clone(), self.vectors.as_ref())
+            && !vec_store.entries.is_empty()
+        {
+            if self.lease.is_none() {
+                self.lease = Some(pack::lease(&store)?);
+            }
+            if self.last_query_text.as_deref() != Some(query.text.as_str()) {
+                let shared = actor::for_store(&store, self.profile);
+                self.last_query_vec = shared.encode_query(&query.text)?;
+                self.last_query_text = Some(query.text.clone());
+            }
+            text_semantic = rank_semantic(
+                &vec_store.entries,
+                &self.last_query_vec,
+                query.kind,
+                SIGNAL_LIMIT,
+            );
+            text_semantic.retain(|hit| hit.path != seed_path);
+        }
+
+        let fused =
+            fuse_rrf_with_similar(&filenames, &fts_hits, &text_semantic, &similar_hits, LIMIT);
+        publish(Results {
+            query: query.clone(),
+            hits: fused,
+            indexed,
+            total: indexed,
+            complete: true,
+            semantic_pending: false,
+            ..Results::default()
+        });
+        if let Some(log) = log {
+            log.event(
+                "hybrid_similar",
+                json!({
+                    "similar": similar_hits.len(),
+                    "text_semantic": text_semantic.len(),
+                    "ms": started.elapsed().as_millis(),
+                }),
+            )?;
+        }
+        Ok(())
     }
 
     fn run_query(
         &mut self,
         query: &Query,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         log: Option<&Journal>,
         publish: &mut impl FnMut(Results),
     ) -> Result<()> {
         ensure!(!cancel.load(AtomicOrdering::Relaxed), "Paused");
+        if let Some(seed_path) = query.seed.clone() {
+            return self.run_similar_query(query, &seed_path, cancel, log, publish);
+        }
         let phase1_start = Instant::now();
         let (filenames, fts_hits, lexical_fused) = phase1_lexical_live(
             self.store.as_deref(),
@@ -858,6 +1227,12 @@ impl HybridSession {
             match command {
                 Read::Query(q) => next_query = Some(q),
                 Read::Committed(delta) => {
+                    if let Some(seed) = self.last_seed_path.as_deref()
+                        && delta.iter().any(|entry| entry.hit.path == seed)
+                    {
+                        self.last_seed_path = None;
+                        self.last_seed_vecs.clear();
+                    }
                     if let Some(vec_store) = self.vectors.as_mut() {
                         vec_store.include(delta);
                     }
@@ -865,6 +1240,12 @@ impl HybridSession {
                     changed = true;
                 }
                 Read::Reconciled(ReconcileDelta::Pruned(paths)) => {
+                    if let Some(seed) = self.last_seed_path.as_deref()
+                        && paths.iter().any(|p| p == seed)
+                    {
+                        self.last_seed_path = None;
+                        self.last_seed_vecs.clear();
+                    }
                     self.memory_fts.clear();
                     if let Some(vec_store) = self.vectors.as_mut() {
                         if vec_store.remove_paths(&paths) {
@@ -875,6 +1256,8 @@ impl HybridSession {
                     }
                 }
                 Read::Reconciled(ReconcileDelta::ReloadAll) => {
+                    self.last_seed_path = None;
+                    self.last_seed_vecs.clear();
                     self.memory_fts.clear();
                     reload = true;
                     changed = true;
@@ -908,7 +1291,7 @@ impl HybridSession {
 ///    and publishes the full 3-signal RRF fusion.
 pub(crate) fn run_hybrid(
     request: HybridRequest,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     commands: &Receiver<Read>,
     mut publish: impl FnMut(Results),
 ) -> Result<()> {
@@ -980,11 +1363,16 @@ mod tests {
     fn make_hit(path: &str, image: bool) -> Hit {
         Hit {
             path: PathBuf::from(path),
-            image,
+            kind: if image {
+                MediaKind::Image
+            } else {
+                MediaKind::from_path(Path::new(path))
+            },
             size: 100,
             modified: 1,
             provenance: MatchProvenance::default(),
             snippet: None,
+            span: None,
         }
     }
 
@@ -1047,18 +1435,22 @@ mod tests {
             Entry {
                 hit: make_hit("/repo/relevant.png", true),
                 vectors: blend_f16(0, 1, 0.45),
+                spans: Vec::new(),
             },
             Entry {
                 hit: make_hit("/repo/borderline.png", true),
                 vectors: blend_f16(0, 1, 0.22),
+                spans: Vec::new(),
             },
             Entry {
                 hit: make_hit("/repo/noise.png", true),
                 vectors: blend_f16(0, 1, 0.12),
+                spans: Vec::new(),
             },
             Entry {
                 hit: make_hit("/repo/opposite.png", true),
                 vectors: unit_f16(2),
+                spans: Vec::new(),
             },
         ];
 
@@ -1128,6 +1520,7 @@ mod tests {
         let query = Query {
             text: "reciprocal".into(),
             kind: KindFilter::All,
+            seed: None,
         };
         let (_, _, all_hits) = phase1_lexical(
             Some(&store),
@@ -1168,7 +1561,7 @@ mod tests {
                 tree: Some(joined),
                 query,
             },
-            &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
             &rx,
             |res| published.push(res),
         )
@@ -1194,6 +1587,7 @@ mod tests {
         let query = Query {
             text: "drums kick 128bpm".into(),
             kind: KindFilter::All,
+            seed: None,
         };
         let started = Instant::now();
         let hits = rank_filenames(&tree, &SearchScope::AllFolders, &query, LIMIT);
@@ -1239,6 +1633,7 @@ mod tests {
         let query = Query {
             text: "photo".into(),
             kind: KindFilter::Images,
+            seed: None,
         };
         let hits: Vec<Hit> = rank_filenames(&tree, &SearchScope::AllFolders, &query, LIMIT)
             .into_iter()
@@ -1297,18 +1692,21 @@ mod tests {
                 Entry {
                     hit: make_hit(keep.to_str().unwrap(), false),
                     vectors: unit_f16(0),
+                    spans: Vec::new(),
                 },
                 Entry {
                     hit: make_hit(drop_a.to_str().unwrap(), true),
                     vectors: unit_f16(1),
+                    spans: Vec::new(),
                 },
             ],
             positions: HashMap::from([(keep.clone(), 0), (drop_a.clone(), 1)]),
-            images: 1,
+            counts: [1, 1, 0, 0],
         };
         store.include(vec![Entry {
             hit: make_hit(added.to_str().unwrap(), false),
             vectors: unit_f16(2),
+            spans: Vec::new(),
         }]);
         assert_eq!(store.indexed_count(KindFilter::All), 3);
         assert_eq!(store.indexed_count(KindFilter::Images), 1);
@@ -1321,5 +1719,524 @@ mod tests {
         assert!(!store.positions.contains_key(&drop_a));
         assert_eq!(store.entries[store.positions[&added]].hit.path, added);
         assert_eq!(store.entries[store.positions[&keep]].hit.path, keep);
+    }
+
+    #[test]
+    fn windowed_audio_semantic_rank_returns_best_segment_timestamp_and_fuses_via_rrf() {
+        use super::super::results::SegmentSpan;
+
+        let stem = PathBuf::from("/samples/funky_bass_120bpm_stem.wav");
+        let generic = PathBuf::from("/samples/SAMPLE_042.wav");
+        let note = PathBuf::from("/samples/bass_notes.md");
+
+        // 3 overlapping windows on `stem`: window #2 (40s..65s) matches axis 0 strongly.
+        let mut stem_vecs = Vec::with_capacity(3 * WIDTH);
+        stem_vecs.extend(unit_f16(1));
+        stem_vecs.extend(unit_f16(2));
+        stem_vecs.extend(blend_f16(0, 1, 0.92));
+        let stem_spans = vec![
+            SegmentSpan {
+                start_ms: 0,
+                end_ms: 25_000,
+            },
+            SegmentSpan {
+                start_ms: 20_000,
+                end_ms: 45_000,
+            },
+            SegmentSpan {
+                start_ms: 40_000,
+                end_ms: 65_000,
+            },
+        ];
+
+        let entries = vec![
+            Entry {
+                hit: make_hit(stem.to_str().unwrap(), false),
+                vectors: stem_vecs,
+                spans: stem_spans,
+            },
+            Entry {
+                hit: make_hit(generic.to_str().unwrap(), false),
+                vectors: blend_f16(0, 1, 0.78),
+                spans: vec![SegmentSpan {
+                    start_ms: 0,
+                    end_ms: 4_500,
+                }],
+            },
+            Entry {
+                hit: make_hit(note.to_str().unwrap(), false),
+                vectors: blend_f16(0, 1, 0.95),
+                spans: Vec::new(),
+            },
+        ];
+
+        // KindFilter::Audio excludes text notes and returns both audio files,
+        // including the generic-named sample, with exact best-segment spans.
+        let query = unit_vec(0);
+        let semantic = rank_semantic(&entries, &query, KindFilter::Audio, 10);
+        assert_eq!(semantic.len(), 2);
+        assert_eq!(semantic[0].path, stem);
+        assert_eq!(
+            semantic[0].span,
+            Some(SegmentSpan {
+                start_ms: 40_000,
+                end_ms: 65_000
+            })
+        );
+        assert_eq!(semantic[1].path, generic);
+        assert_eq!(
+            semantic[1].span,
+            Some(SegmentSpan {
+                start_ms: 0,
+                end_ms: 4_500
+            })
+        );
+
+        // Hybrid RRF fusing filename + audio metadata FTS5 + semantic preserves
+        // the matched segment timestamp alongside all three provenance flags.
+        let filenames = vec![FilenameHit {
+            hit: make_hit(stem.to_str().unwrap(), false),
+            score: 450,
+            exact_basename: false,
+        }];
+        let fts_hits = vec![FtsHit {
+            hit: make_hit(stem.to_str().unwrap(), false),
+            bm25: -3.5,
+        }];
+        let fused = fuse_rrf(&filenames, &fts_hits, &semantic, 10);
+        assert_eq!(fused[0].path, stem);
+        assert!(fused[0].provenance.filename);
+        assert!(fused[0].provenance.lexical);
+        assert!(fused[0].provenance.semantic);
+        assert_eq!(
+            fused[0].span,
+            Some(SegmentSpan {
+                start_ms: 40_000,
+                end_ms: 65_000
+            })
+        );
+    }
+
+    #[test]
+    fn phase1_audio_metadata_fts_finds_generic_wav_by_embedded_bpm_without_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let wav = root.join("SAMPLE_042.wav");
+        let doc = root.join("session.md");
+        crate::audio::decode::write_test_wav(&wav, 16_000, 1, &[0i16; 1600], Some(120.0), None)
+            .unwrap();
+        std::fs::write(&doc, "Session tempo is 120bpm in notes.\n").unwrap();
+
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap();
+        let query = Query {
+            text: "120bpm".into(),
+            kind: KindFilter::Audio,
+            seed: None,
+        };
+        let (_, fts_hits, fused) = phase1_lexical(
+            None,
+            ModelProfile::CompactQ8,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &query,
+        )
+        .unwrap();
+
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].hit.path, wav);
+        assert_eq!(fts_hits[0].hit.kind, MediaKind::Audio);
+        assert!(fts_hits[0].hit.snippet.is_none());
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].path, wav);
+        assert!(fused[0].provenance.lexical);
+    }
+
+    #[test]
+    fn video_semantic_ranking_filters_by_kind_and_returns_matched_frame_timestamp() {
+        use super::super::results::SegmentSpan;
+
+        let clip = PathBuf::from("/workspace/broll/city_reel.mp4");
+        let photo = PathBuf::from("/workspace/broll/city_still.png");
+        let mut clip_vecs = Vec::new();
+        // Frame 0 @ 0 ms orthogonal, Frame 1 @ 8_500 ms matches query strongly, Frame 2 @ 18_000 ms weak.
+        clip_vecs.extend(blend_f16(0, 1, 0.05));
+        clip_vecs.extend(blend_f16(0, 1, 0.94));
+        clip_vecs.extend(blend_f16(0, 1, 0.25));
+        let clip_spans = vec![
+            SegmentSpan {
+                start_ms: 0,
+                end_ms: 8_500,
+            },
+            SegmentSpan {
+                start_ms: 8_500,
+                end_ms: 18_000,
+            },
+            SegmentSpan {
+                start_ms: 18_000,
+                end_ms: 25_000,
+            },
+        ];
+
+        let entries = vec![
+            Entry {
+                hit: make_hit(clip.to_str().unwrap(), false),
+                vectors: clip_vecs,
+                spans: clip_spans,
+            },
+            Entry {
+                hit: make_hit(photo.to_str().unwrap(), true),
+                vectors: blend_f16(0, 1, 0.96),
+                spans: Vec::new(),
+            },
+        ];
+
+        let query = unit_vec(0);
+        let video_only = rank_semantic(&entries, &query, KindFilter::Video, 10);
+        assert_eq!(video_only.len(), 1);
+        assert_eq!(video_only[0].path, clip);
+        assert_eq!(video_only[0].kind, MediaKind::Video);
+        assert_eq!(
+            video_only[0].span,
+            Some(SegmentSpan {
+                start_ms: 8_500,
+                end_ms: 18_000
+            })
+        );
+    }
+
+    fn seed_cross_modal_similar_fixture() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        PathBuf,
+        [PathBuf; 6],
+        Tree,
+    ) {
+        use super::super::results::SegmentSpan;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let seed_wav = root.join("kick_808.wav");
+        let close_wav = root.join("kick_909.wav");
+        let close_img = root.join("drum_machine.png");
+        let close_vid = root.join("studio_clip.mp4");
+        let note_txt = root.join("kick_notes.md");
+        let far_txt = root.join("unrelated.txt");
+
+        std::fs::write(&seed_wav, b"wav-seed").unwrap();
+        std::fs::write(&close_wav, b"wav-close").unwrap();
+        std::fs::write(&close_img, b"png-close").unwrap();
+        std::fs::write(&close_vid, b"mp4-close").unwrap();
+        std::fs::write(&note_txt, "Analog 808 kick synthesis patch notes.\n").unwrap();
+        std::fs::write(&far_txt, "Grocery list for Tuesday.\n").unwrap();
+
+        let blend_f32 = |a: usize, b: usize, w: f32| -> Vec<f32> {
+            let mut v = vec![0.0_f32; WIDTH];
+            v[a] = w;
+            v[b] = (1.0 - w * w).sqrt();
+            v
+        };
+        let mut close_vid_vecs = Vec::with_capacity(2 * WIDTH);
+        close_vid_vecs.extend(blend_f32(3, 4, 0.99));
+        close_vid_vecs.extend(blend_f32(0, 1, 0.91));
+
+        super::super::seed_vectors_for_test(
+            store_dir.path(),
+            &root,
+            &[
+                (
+                    &seed_wav,
+                    unit_vec(0),
+                    vec![SegmentSpan {
+                        start_ms: 0,
+                        end_ms: 2_000,
+                    }],
+                ),
+                (
+                    &close_wav,
+                    blend_f32(0, 1, 0.96),
+                    vec![SegmentSpan {
+                        start_ms: 20_000,
+                        end_ms: 45_000,
+                    }],
+                ),
+                (&close_img, blend_f32(0, 1, 0.88), Vec::new()),
+                (
+                    &close_vid,
+                    close_vid_vecs,
+                    vec![
+                        SegmentSpan {
+                            start_ms: 0,
+                            end_ms: 8_000,
+                        },
+                        SegmentSpan {
+                            start_ms: 8_000,
+                            end_ms: 16_000,
+                        },
+                    ],
+                ),
+                (&note_txt, blend_f32(0, 1, 0.72), Vec::new()),
+                (&far_txt, unit_vec(5), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap();
+        (
+            tmp,
+            store_dir,
+            root,
+            [seed_wav, close_wav, close_img, close_vid, note_txt, far_txt],
+            tree,
+        )
+    }
+
+    #[test]
+    fn find_similar_cached_ranks_cross_modal_neighbors_and_supports_refinement() {
+        use super::super::results::SegmentSpan;
+
+        let (
+            _tmp,
+            store_dir,
+            root,
+            [seed_wav, close_wav, close_img, close_vid, note_txt, far_txt],
+            tree,
+        ) = seed_cross_modal_similar_fixture();
+        let store = store_dir.path();
+        let profile = super::super::resolve_profile(Some(store), None);
+        let mut memory_fts = fts::MemoryFts::new();
+        let cancel = AtomicBool::new(false);
+
+        let started = Instant::now();
+        let all = find_similar_cached(
+            Some(store),
+            profile,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &Query {
+                text: String::new(),
+                kind: KindFilter::All,
+                seed: Some(seed_wav.clone()),
+            },
+            &mut memory_fts,
+            &cancel,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_millis() < 200,
+            "SQLite cached similarity lookup took {} ms",
+            elapsed.as_millis()
+        );
+        let paths: Vec<_> = all.hits.iter().map(|h| h.path.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                close_wav.clone(),
+                close_vid.clone(),
+                close_img.clone(),
+                note_txt.clone()
+            ]
+        );
+        assert!(
+            !paths.contains(&seed_wav),
+            "seed file itself must be excluded"
+        );
+        assert!(
+            !paths.contains(&far_txt),
+            "unrelated vector must stay below threshold"
+        );
+        assert_eq!(
+            all.hits[0].span,
+            Some(SegmentSpan {
+                start_ms: 20_000,
+                end_ms: 45_000
+            })
+        );
+        assert_eq!(
+            all.hits[1].span,
+            Some(SegmentSpan {
+                start_ms: 8_000,
+                end_ms: 16_000
+            })
+        );
+    }
+
+    #[test]
+    fn find_similar_cached_filters_modalities_and_fuses_text_refinement() {
+        let (
+            _tmp,
+            store_dir,
+            root,
+            [
+                seed_wav,
+                close_wav,
+                close_img,
+                _close_vid,
+                note_txt,
+                _far_txt,
+            ],
+            tree,
+        ) = seed_cross_modal_similar_fixture();
+        let store = store_dir.path();
+        let profile = super::super::resolve_profile(Some(store), None);
+        let mut memory_fts = fts::MemoryFts::new();
+        let cancel = AtomicBool::new(false);
+
+        let audio_only = find_similar_cached(
+            Some(store),
+            profile,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &Query {
+                text: String::new(),
+                kind: KindFilter::Audio,
+                seed: Some(seed_wav.clone()),
+            },
+            &mut memory_fts,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(audio_only.hits.len(), 1);
+        assert_eq!(audio_only.hits[0].path, close_wav);
+
+        let image_only = find_similar_cached(
+            Some(store),
+            profile,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &Query {
+                text: String::new(),
+                kind: KindFilter::Images,
+                seed: Some(seed_wav.clone()),
+            },
+            &mut memory_fts,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(image_only.hits.len(), 1);
+        assert_eq!(image_only.hits[0].path, close_img);
+
+        let refined = find_similar_cached(
+            Some(store),
+            profile,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &Query {
+                text: "synthesis patch notes".into(),
+                kind: KindFilter::All,
+                seed: Some(seed_wav),
+            },
+            &mut memory_fts,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(refined.hits[0].path, note_txt);
+        assert!(refined.hits[0].provenance.semantic);
+        assert!(refined.hits[0].provenance.lexical);
+    }
+
+    #[test]
+    fn read_file_vectors_roundtrips_and_invalidates_when_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = store_dir.path();
+        let profile = super::super::resolve_profile(Some(store), None);
+
+        let sample = root.join("synth.wav");
+        std::fs::write(&sample, b"initial-bytes").unwrap();
+        super::super::seed_vectors_for_test(store, &root, &[(&sample, unit_vec(3), Vec::new())])
+            .unwrap();
+
+        let loaded = index::read_file_vectors(store, profile, &root, &sample)
+            .unwrap()
+            .expect("indexed seed vectors read cleanly");
+        assert_eq!(loaded.len(), WIDTH);
+        assert!((loaded[3] - 1.0).abs() < 0.01);
+
+        // Modifying file length invalidates the cached SQLite vector row.
+        std::fs::write(&sample, b"updated-longer-bytes").unwrap();
+        assert!(
+            index::read_file_vectors(store, profile, &root, &sample)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn run_hybrid_similar_caches_seed_and_switches_modalities_over_channel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = store_dir.path().to_owned();
+        let profile = super::super::resolve_profile(Some(&store), None);
+
+        let seed = root.join("seed.png");
+        let audio = root.join("matching_loop.wav");
+        let img = root.join("matching_frame.png");
+        std::fs::write(&seed, b"a").unwrap();
+        std::fs::write(&audio, b"b").unwrap();
+        std::fs::write(&img, b"c").unwrap();
+
+        let mut near = vec![0.0_f32; WIDTH];
+        near[0] = 0.9;
+        near[1] = (1.0 - 0.81_f32).sqrt();
+        super::super::seed_vectors_for_test(
+            &store,
+            &root,
+            &[
+                (&seed, unit_vec(0), Vec::new()),
+                (&audio, near.clone(), Vec::new()),
+                (&img, near, Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        let tree = Arc::new(
+            explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Read::Query(Query {
+            text: String::new(),
+            kind: KindFilter::Audio,
+            seed: Some(seed.clone()),
+        }))
+        .unwrap();
+        drop(tx);
+
+        let mut published = Vec::new();
+        run_hybrid(
+            HybridRequest {
+                store: Some(store),
+                profile,
+                roots: vec![root],
+                scope: SearchScope::AllFolders,
+                tree: Some(tree),
+                query: Query {
+                    text: String::new(),
+                    kind: KindFilter::All,
+                    seed: Some(seed),
+                },
+            },
+            &Arc::new(AtomicBool::new(false)),
+            &rx,
+            |res| published.push(res),
+        )
+        .unwrap();
+
+        assert_eq!(published.len(), 2);
+        assert_eq!(
+            published[0].hits.len(),
+            2,
+            "All modality returns audio + image"
+        );
+        assert_eq!(published[1].hits.len(), 1, "Audio modality narrows cleanly");
+        assert_eq!(published[1].hits[0].path, audio);
     }
 }

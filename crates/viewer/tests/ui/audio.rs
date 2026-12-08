@@ -1,0 +1,476 @@
+//! UI integration tests for Audio decoding, the Stage Waveform Player,
+//! zero-friction sample library auditioning, and cached waveform tiles (`ENG-15`).
+
+use std::f32::consts::PI;
+use std::path::Path;
+
+use explorer::KindFilter;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, TestAppContext};
+use viewer::keys::{FocusNext, ToggleAudioLoop, ToggleAudioMute};
+use viewer::{AppState, Launch, Session};
+
+use crate::{click, dispatch, node, open_app_with_session, press, read, row};
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "synthetic test WAV generation"
+)]
+fn write_sample_wav(
+    path: &Path,
+    sample_rate: u32,
+    duration_ms: u32,
+    freq_hz: f32,
+    acid_bpm: Option<f32>,
+    smpl_loop: Option<(u32, u32)>,
+) {
+    let frames = (u64::from(sample_rate) * u64::from(duration_ms) / 1000) as usize;
+    let samples: Vec<i16> = (0..frames)
+        .map(|i| {
+            let t = i as f32 / sample_rate as f32;
+            let env = (-t * 4.5).exp();
+            ((2.0 * PI * freq_hz * t).sin() * env * 28_000.0) as i16
+        })
+        .collect();
+    let data_bytes = (samples.len() * 2) as u32;
+    let byte_rate = sample_rate * 2;
+
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WAVE");
+    body.extend_from_slice(b"fmt ");
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&sample_rate.to_le_bytes());
+    body.extend_from_slice(&byte_rate.to_le_bytes());
+    body.extend_from_slice(&2u16.to_le_bytes());
+    body.extend_from_slice(&16u16.to_le_bytes());
+
+    if let Some(bpm) = acid_bpm {
+        body.extend_from_slice(b"acid");
+        body.extend_from_slice(&24u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 20]);
+        body.extend_from_slice(&bpm.to_le_bytes());
+    }
+    if let Some((start, end)) = smpl_loop {
+        body.extend_from_slice(b"smpl");
+        body.extend_from_slice(&60u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 28]);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&start.to_le_bytes());
+        body.extend_from_slice(&end.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    body.extend_from_slice(b"data");
+    body.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in samples {
+        body.extend_from_slice(&s.to_le_bytes());
+    }
+
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    std::fs::write(path, out).expect("write wav fixture");
+}
+
+#[gpui_kit::test]
+fn audio_file_opens_stage_waveform_player_with_specs_metadata_and_transport_controls(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let kick = dir.path().join("808_Kick_Fm.wav");
+    let snare = dir.path().join("Snare_124bpm_Dm.wav");
+    let notes = dir.path().join("z_notes.txt");
+    write_sample_wav(&kick, 48_000, 800, 62.0, Some(128.0), Some((2000, 32_000)));
+    write_sample_wav(&snare, 44_100, 400, 220.0, None, None);
+    std::fs::write(&notes, "session notes\n").unwrap();
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+
+    // Open the WAV file from the sidebar tree.
+    let kick_id = node(cx, &view, "808_Kick_Fm.wav");
+    click(cx, handle, row(kick_id));
+    cx.run_until_parked();
+
+    // Stage renders waveform player, specs, BPM, Key, and RIFF smpl Loop badge.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-audio").is_some());
+        assert!(window.try_find("audio-waveform").is_some());
+        assert_eq!(window.find("audio-bpm").label(), Some("128 BPM"));
+        assert_eq!(window.find("audio-key").label(), Some("Fm"));
+        assert!(window.try_find("audio-smpl-loop").is_some());
+        let specs_el = window.find("audio-specs");
+        let specs = specs_el.label().unwrap_or_default();
+        assert!(specs.contains("48 kHz"), "expected sample rate in {specs}");
+        assert!(specs.contains("16-bit"), "expected bit depth in {specs}");
+        assert!(specs.contains("Mono"), "expected channels in {specs}");
+    })
+    .unwrap();
+
+    // Auto-audition starts playing immediately upon opening.
+    let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+    assert!(probe.audio_auto_audition());
+    assert!(probe.audio_playing());
+    assert_eq!(probe.audio_duration_ms(), 800);
+
+    // Space in Stage pauses, Space again resumes.
+    click(cx, handle, "stage");
+    press(cx, handle, "space");
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_playing()
+    );
+    press(cx, handle, "space");
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_playing()
+    );
+
+    // Loop (L) and Mute (M) toggle cleanly.
+    dispatch(cx, handle, ToggleAudioLoop);
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_looping()
+    );
+    dispatch(cx, handle, ToggleAudioMute);
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_muted()
+    );
+
+    // Clicking the waveform seeks smoothly.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window.find("audio-waveform").bounds();
+        let mid = gpui_kit::point(bounds.size.width * 0.5, bounds.size.height * 0.5);
+        window.click_at("audio-waveform", mid, cx);
+    })
+    .unwrap();
+    let pos = cx
+        .read_entity(&view, viewer::AppView::stage_probe)
+        .audio_position_ms();
+    assert!(
+        (300..=500).contains(&pos),
+        "expected seek near 400 ms midpoint, got {pos} ms"
+    );
+
+    // Clicking Stop resets playhead to 0 and pauses.
+    click(cx, handle, "audio-stop");
+    let stopped = cx.read_entity(&view, viewer::AppView::stage_probe);
+    assert!(!stopped.audio_playing());
+    assert_eq!(stopped.audio_position_ms(), 0);
+}
+
+#[gpui_kit::test]
+fn stepping_through_samples_auto_auditions_and_audio_kind_filter_narrows_tree(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let kick = dir.path().join("808_Kick_Fm.wav");
+    let snare = dir.path().join("Snare_124bpm_Dm.wav");
+    let notes = dir.path().join("z_notes.txt");
+    write_sample_wav(&kick, 48_000, 800, 62.0, Some(128.0), None);
+    write_sample_wav(&snare, 44_100, 400, 220.0, None, None);
+    std::fs::write(&notes, "session notes\n").unwrap();
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+
+    // Stepping to the next sample auditions immediately with Auto-Audition on.
+    let kick_id = node(cx, &view, "808_Kick_Fm.wav");
+    click(cx, handle, row(kick_id));
+    dispatch(cx, handle, FocusNext);
+    cx.run_until_parked();
+    let next_probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+    assert!(next_probe.audio_playing());
+    assert_eq!(next_probe.audio_duration_ms(), 400);
+
+    // Turning Auto-Audition off stops auto-playing on subsequent navigation.
+    click(cx, handle, "audio-auto-audition");
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_auto_audition()
+    );
+    click(cx, handle, row(kick_id));
+    cx.run_until_parked();
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_playing()
+    );
+
+    // Sidebar KindFilter::Audio hides non-audio files.
+    cx.update_window(handle, |_, _, cx| {
+        let state = view.read(cx).state().clone();
+        state.update(cx, |s, cx| s.set_kind(KindFilter::Audio, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(read(cx, &view, AppState::kind), KindFilter::Audio);
+    let visible_names: Vec<String> = cx.read_entity(&view, |v, cx| {
+        let state = v.state().read(cx);
+        let explorer = state.explorer().unwrap();
+        explorer
+            .rows()
+            .iter()
+            .filter(|&&id| explorer.tree().is_file(id))
+            .map(|&id| explorer.tree().name(id).to_owned())
+            .collect()
+    });
+    assert_eq!(visible_names, ["808_Kick_Fm.wav", "Snare_124bpm_Dm.wav"]);
+}
+
+#[gpui_kit::test]
+fn audio_folder_gallery_renders_cached_waveform_tiles_and_inline_audition(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let kick = dir.path().join("Kick_128bpm_Fm.wav");
+    write_sample_wav(&kick, 48_000, 600, 58.0, None, None);
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session {
+            thumbnail_cache_dir: Some(cache_dir.path().to_path_buf()),
+            ..Session::default()
+        },
+    );
+
+    // Select the root folder to open Folder Gallery view.
+    let root_id = read(cx, &view, |s| s.explorer().unwrap().rows()[0]);
+    click(cx, handle, row(root_id));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    let kick_id = node(cx, &view, "Kick_128bpm_Fm.wav");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("tile-audio").is_some(),
+            "expected waveform tile in folder gallery"
+        );
+    })
+    .unwrap();
+
+    // Persistent disk cache stored the rendered waveform PNG.
+    let cached_entries = walk_files(cache_dir.path());
+    assert!(
+        !cached_entries.is_empty(),
+        "expected cached waveform entry in disk thumbnail cache"
+    );
+
+    // Focusing the tile via keyboard reveals the inline audition button; clicking
+    // it starts playback without leaving Folder Gallery view.
+    click(cx, handle, "stage");
+    press(cx, handle, "right");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let audition_id: gpui_kit::ElementId = ("tile-audition", kick_id.index()).into();
+    cx.update_window(handle, |_, window, cx| {
+        assert!(
+            window.try_find(audition_id.clone()).is_some(),
+            "expected inline audition button on focused audio tile"
+        );
+        window.click(audition_id, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // Still in Folder Gallery view while auditioning inline.
+    assert_eq!(
+        read(cx, &view, AppState::stage_view),
+        viewer::StageView::Folder
+    );
+}
+
+#[gpui_kit::test]
+fn stage_search_audio_pill_metadata_fts_and_inline_audition(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let generic_wav = dir.path().join("SAMPLE_042.wav");
+    let named_wav = dir.path().join("Kick_128bpm_Fm.wav");
+    let note = dir.path().join("tempo_128bpm.md");
+    write_sample_wav(&generic_wav, 48_000, 600, 72.0, Some(128.0), None);
+    write_sample_wav(&named_wav, 48_000, 500, 55.0, Some(128.0), None);
+    std::fs::write(&note, "Notes about 128bpm drum programming.\n").unwrap();
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+
+    // Open Stage Search and query `128bpm`.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.click("stage-search-input", cx);
+        w.input("128bpm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // All modality matches both WAVs (including generic `SAMPLE_042.wav` via RIFF acid BPM) + note.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-status").label(), Some("3 matches"));
+    })
+    .unwrap();
+
+    // Switch Stage Search modality pill to `Audio` (index 2): filters out `tempo_128bpm.md`.
+    cx.update_window(handle, |_, w, cx| {
+        w.within("search-kind")
+            .click(gpui_kit::ElementId::from(2usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-status").label(), Some("2 matches"));
+        let labels = [
+            w.find(("search-hit", 0usize)).label().unwrap().to_owned(),
+            w.find(("search-hit", 1usize)).label().unwrap().to_owned(),
+        ];
+        assert!(labels.contains(&"Kick_128bpm_Fm.wav".to_owned()));
+        assert!(labels.contains(&"SAMPLE_042.wav".to_owned()));
+    })
+    .unwrap();
+
+    // Hover card 0 to reveal inline audition button, click it without leaving Stage Search.
+    cx.update_window(handle, |_, w, cx| {
+        w.hover(("search-hit", 0usize), cx);
+        w.render_frame(cx);
+        assert!(
+            w.try_find(("search-audition", 0usize)).is_some(),
+            "expected inline hover audition button on audio search card"
+        );
+        w.click(("search-audition", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(read(cx, &view, AppState::shows_search));
+    assert!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_engine_playing(),
+        "inline search audition must start playback"
+    );
+
+    // Leaving Stage Search for a non-audio file must stop the inline audition.
+    let note_id = node(cx, &view, "tempo_128bpm.md");
+    click(cx, handle, row(note_id));
+    assert!(!read(cx, &view, AppState::shows_search));
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_engine_playing(),
+        "hiding Stage Search must stop active inline audition"
+    );
+
+    // Reopen Stage Search and click the audio search card to open Stage Waveform Player.
+    cx.update_window(handle, |_, w, cx| {
+        w.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("search-hit", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!read(cx, &view, AppState::shows_search));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("stage-audio").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn returning_from_search_and_gallery_reloads_unchanged_audio_player(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kick = dir.path().join("kick.wav");
+    let snare = dir.path().join("snare.wav");
+    write_sample_wav(&kick, 48_000, 600, 58.0, Some(128.0), None);
+    write_sample_wav(&snare, 48_000, 400, 220.0, None, None);
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let kick_id = node(cx, &view, "kick.wav");
+    let snare_id = node(cx, &view, "snare.wav");
+
+    // 1. Open audio file -> enter Search (⌘K) -> Esc back: waveform player reloads cleanly.
+    click(cx, handle, row(kick_id));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("audio-waveform").visible());
+        w.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(read(cx, &view, AppState::shows_search));
+    press(cx, handle, "escape");
+    assert!(!read(cx, &view, AppState::shows_search));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("audio-waveform").is_some(),
+            "audio player must reload after returning from Search"
+        );
+    })
+    .unwrap();
+
+    // 2. Check two files (enters Gallery) -> open kick.wav tile: waveform player reloads cleanly.
+    cx.update_window(handle, |_, w, cx| {
+        w.within(row(kick_id)).click("check", cx);
+        w.within(row(snare_id)).click("check", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(read(cx, &view, AppState::shows_gallery));
+    click(cx, handle, ("tile", kick_id.index()));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.try_find("audio-waveform").is_some(),
+            "audio player must reload after returning from Gallery"
+        );
+    })
+    .unwrap();
+}
+
+fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}

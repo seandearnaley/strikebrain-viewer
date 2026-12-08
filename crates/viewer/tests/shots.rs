@@ -1224,9 +1224,410 @@ fn main() {
             &dir,
             &format!("deep-breadcrumbs-{suffix}"),
         ));
+
+        // Audio sample library folder grid + Stage Waveform Player (ENG-15).
+        let audio_tmp = tempfile::tempdir().expect("audio shot dir");
+        let samples_dir = audio_tmp.path().join("808-Sample-Pack");
+        std::fs::create_dir(&samples_dir).expect("create audio folder");
+        write_shot_wav(
+            &samples_dir.join("01_Kick_Sub_128bpm_Fm.wav"),
+            48_000,
+            1_400,
+            55.0,
+            true,
+            Some(128.0),
+            Some((2_400, 48_000)),
+        );
+        write_shot_wav(
+            &samples_dir.join("02_Snare_Crisp_128bpm.wav"),
+            48_000,
+            900,
+            240.0,
+            false,
+            None,
+            None,
+        );
+        write_shot_wav(
+            &samples_dir.join("03_Analog_Pad_124bpm_Cmin.wav"),
+            44_100,
+            2_200,
+            196.0,
+            true,
+            Some(124.0),
+            None,
+        );
+        write_shot_wav(
+            &samples_dir.join("04_HiHat_Closed.wav"),
+            48_000,
+            450,
+            880.0,
+            false,
+            None,
+            None,
+        );
+        let mut cx = context();
+        let (handle, view) = open_sized(
+            &mut cx,
+            Launch::Folders(vec![samples_dir]),
+            size(px(960.), px(580.)),
+        );
+        let root_node = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0]
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.click(("row", root_node.index()), cx)
+        })
+        .expect("open audio folder gallery");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("pump audio thumbnails");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("audio-folder-{suffix}"),
+        ));
+
+        let kick_node = node(&mut cx, &view, "01_Kick_Sub_128bpm_Fm.wav");
+        cx.update_window(handle, |_, window, cx| window.click(kick_node, cx))
+            .expect("open audio player");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("audio-player-{suffix}"),
+        ));
+
+        // Cross-modal Find Similar invoked from Stage Audio Player (ENG-18).
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage-find-similar", cx);
+        })
+        .expect("invoke find similar from audio player");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage-search-input", cx);
+            window.input("128bpm", cx);
+        })
+        .expect("refine find similar search");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("pump find similar thumbnails");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("find-similar-{suffix}"),
+        ));
+        cx.update_window(handle, |_, window, cx| {
+            window.click("search-seed-clear", cx);
+        })
+        .expect("clear find similar seed before audio search shot");
+        cx.run_until_parked();
+
+        // Stage Search over the audio library filtered to the Audio modality pill (ENG-16).
+        dispatch(&mut cx, handle, viewer::keys::OpenSearch);
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage-search-input", cx);
+            window.input("128bpm", cx);
+            window
+                .within("search-kind")
+                .click(ElementId::from(2usize), cx);
+        })
+        .expect("search audio library");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("pump audio search thumbnails");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("audio-search-{suffix}"),
+        ));
+
+        // Video folder gallery contact strips + Stage Video Preview Player (ENG-17).
+        let video_tmp = tempfile::tempdir().expect("video shot dir");
+        let clips_dir = video_tmp.path().join("Studio-B-Roll");
+        std::fs::create_dir(&clips_dir).expect("create video folder");
+        write_shot_mkv(
+            &clips_dir.join("01_Sunset_Timelapse.mkv"),
+            &[
+                (0, [235, 110, 65], [55, 35, 90]),
+                (1_500, [245, 165, 80], [45, 55, 120]),
+                (3_000, [160, 75, 130], [20, 28, 64]),
+                (4_500, [65, 50, 110], [14, 18, 42]),
+            ],
+            true,
+        );
+        write_shot_mkv(
+            &clips_dir.join("02_Coastal_Drone.mkv"),
+            &[
+                (0, [45, 155, 200], [22, 70, 96]),
+                (2_000, [60, 180, 210], [28, 86, 114]),
+                (4_000, [80, 195, 220], [34, 98, 128]),
+            ],
+            false,
+        );
+        write_shot_mkv(
+            &clips_dir.join("03_Neon_City_Night.mkv"),
+            &[
+                (0, [195, 50, 160], [18, 22, 48]),
+                (1_500, [65, 210, 225], [22, 26, 56]),
+                (3_000, [240, 140, 60], [24, 18, 44]),
+            ],
+            true,
+        );
+        let mut cx = context();
+        let (handle, view) = open_sized(
+            &mut cx,
+            Launch::Folders(vec![clips_dir]),
+            size(px(960.), px(580.)),
+        );
+        let root_node = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0]
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.click(("row", root_node.index()), cx);
+            window.click("stage", cx);
+        })
+        .expect("open video folder gallery");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("pump video thumbnails");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("video-folder-{suffix}"),
+        ));
+
+        let clip_node = node(&mut cx, &view, "01_Sunset_Timelapse.mkv");
+        cx.update_window(handle, |_, window, cx| window.click(clip_node, cx))
+            .expect("open video player");
+        cx.run_until_parked();
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("video-player-{suffix}"),
+        ));
     }
 
     for path in written {
         println!("wrote {}", path.display());
     }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "synthetic WAV fixture for offscreen audio screenshots"
+)]
+fn write_shot_wav(
+    path: &Path,
+    sample_rate: u32,
+    duration_ms: u32,
+    freq_hz: f32,
+    sustained: bool,
+    acid_bpm: Option<f32>,
+    smpl_loop: Option<(u32, u32)>,
+) {
+    let frames = (u64::from(sample_rate) * u64::from(duration_ms) / 1000) as usize;
+    let mut seed = 0x51A7_1234_u32;
+    let samples: Vec<i16> = (0..frames)
+        .map(|i| {
+            let t = i as f32 / sample_rate as f32;
+            let norm = i as f32 / frames.max(1) as f32;
+            let env = if sustained {
+                (norm * 6.0).min(1.0)
+                    * ((1.0 - norm) * 4.0).min(1.0)
+                    * (0.55 + 0.45 * (norm * 14.0).sin().abs())
+            } else {
+                (-t * 6.5).exp()
+            };
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((seed >> 8) as f32 / (1_u32 << 24) as f32) * 2.0 - 1.0;
+            let tone = (std::f32::consts::TAU * freq_hz * t).sin() * 0.78 + noise * 0.22;
+            (tone * env * 29_000.0) as i16
+        })
+        .collect();
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WAVEfmt ");
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&sample_rate.to_le_bytes());
+    body.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    body.extend_from_slice(&2u16.to_le_bytes());
+    body.extend_from_slice(&16u16.to_le_bytes());
+    if let Some(bpm) = acid_bpm {
+        body.extend_from_slice(b"acid");
+        body.extend_from_slice(&24u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 20]);
+        body.extend_from_slice(&bpm.to_le_bytes());
+    }
+    if let Some((start, end)) = smpl_loop {
+        body.extend_from_slice(b"smpl");
+        body.extend_from_slice(&60u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 28]);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 12]);
+        body.extend_from_slice(&start.to_le_bytes());
+        body.extend_from_slice(&end.to_le_bytes());
+        body.extend_from_slice(&[0u8; 8]);
+    }
+    body.extend_from_slice(b"data");
+    body.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in samples {
+        body.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    std::fs::write(path, out).expect("write shot wav");
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "synthetic gradient Matroska fixture for offscreen video screenshots"
+)]
+fn write_shot_mkv(path: &Path, frames: &[(u64, [u8; 3], [u8; 3])], with_audio: bool) {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let (w, h) = (320u32, 180u32);
+    let step_ms = if frames.len() > 1 {
+        frames[1].0.saturating_sub(frames[0].0).max(500)
+    } else {
+        1_000
+    };
+    let duration_ms = frames.last().map_or(0, |(ts, ..)| *ts) + step_ms;
+
+    let jpegs: Vec<(u64, Vec<u8>)> = frames
+        .iter()
+        .map(|&(ts, top, bot)| {
+            let img = RgbImage::from_fn(w, h, |x, y| {
+                let fy = y as f32 / (h - 1) as f32;
+                let fx = x as f32 / (w - 1) as f32;
+                // Subtle sunlit horizon band so the video frame looks rich and photographic.
+                let glow = (1.0 - ((fy - 0.42).abs() * 4.5).min(1.0)) * (1.0 - (fx - 0.5).abs());
+                let lerp = |a: u8, b: u8| -> u8 {
+                    let base = f32::from(a) * (1.0 - fy) + f32::from(b) * fy;
+                    (base + glow * 45.0).clamp(0.0, 255.0) as u8
+                };
+                Rgb([
+                    lerp(top[0], bot[0]),
+                    lerp(top[1], bot[1]),
+                    lerp(top[2], bot[2]),
+                ])
+            });
+            let mut buf = Cursor::new(Vec::new());
+            JpegEncoder::new_with_quality(&mut buf, 85)
+                .encode_image(&img)
+                .expect("encode shot frame");
+            (ts, buf.into_inner())
+        })
+        .collect();
+
+    let vint = |out: &mut Vec<u8>, len: usize| {
+        let val = len as u64;
+        if val < 0x7F {
+            out.push(0x80 | val as u8);
+        } else if val < 0x3FFF {
+            out.extend_from_slice(&(0x4000 | val as u16).to_be_bytes());
+        } else {
+            let b = (0x0020_0000 | val as u32).to_be_bytes();
+            out.extend_from_slice(&b[1..4]);
+        }
+    };
+    let elem = |out: &mut Vec<u8>, id: &[u8], payload: &[u8]| {
+        out.extend_from_slice(id);
+        vint(out, payload.len());
+        out.extend_from_slice(payload);
+    };
+    let uint = |out: &mut Vec<u8>, id: &[u8], val: u64| {
+        let raw = val.to_be_bytes();
+        let nz = raw.iter().position(|&b| b != 0).unwrap_or(7);
+        elem(out, id, &raw[nz..]);
+    };
+
+    let mut ebml = Vec::new();
+    uint(&mut ebml, &[0x42, 0x86], 1);
+    uint(&mut ebml, &[0x42, 0xF7], 1);
+    uint(&mut ebml, &[0x42, 0xF2], 4);
+    uint(&mut ebml, &[0x42, 0xF3], 8);
+    elem(&mut ebml, &[0x42, 0x82], b"matroska");
+    uint(&mut ebml, &[0x42, 0x87], 4);
+    uint(&mut ebml, &[0x42, 0x85], 2);
+
+    let mut info = Vec::new();
+    uint(&mut info, &[0x2A, 0xD7, 0xB1], 1_000_000);
+    elem(
+        &mut info,
+        &[0x44, 0x89],
+        &(duration_ms as f64).to_be_bytes(),
+    );
+    elem(&mut info, &[0x4D, 0x80], b"strikebrain");
+    elem(&mut info, &[0x57, 0x41], b"strikebrain");
+
+    let mut vs = Vec::new();
+    uint(&mut vs, &[0xB0], u64::from(w));
+    uint(&mut vs, &[0xBA], u64::from(h));
+    let mut vt = Vec::new();
+    uint(&mut vt, &[0xD7], 1);
+    uint(&mut vt, &[0x73, 0xC5], 1);
+    uint(&mut vt, &[0x83], 1);
+    elem(&mut vt, &[0x86], b"V_MJPEG");
+    elem(&mut vt, &[0xE0], &vs);
+    let mut tracks = Vec::new();
+    elem(&mut tracks, &[0xAE], &vt);
+
+    if with_audio {
+        let mut as_ = Vec::new();
+        elem(&mut as_, &[0xB5], &16_000.0_f64.to_be_bytes());
+        uint(&mut as_, &[0x9F], 1);
+        uint(&mut as_, &[0x62, 0x64], 16);
+        let mut at = Vec::new();
+        uint(&mut at, &[0xD7], 2);
+        uint(&mut at, &[0x73, 0xC5], 2);
+        uint(&mut at, &[0x83], 2);
+        elem(&mut at, &[0x86], b"A_PCM/INT/LIT");
+        elem(&mut at, &[0xE1], &as_);
+        elem(&mut tracks, &[0xAE], &at);
+    }
+
+    let mut cluster = Vec::new();
+    uint(&mut cluster, &[0xE7], 0);
+    for (ts, jpeg) in &jpegs {
+        let mut block = Vec::with_capacity(4 + jpeg.len());
+        block.push(0x81);
+        block.extend_from_slice(&(*ts as i16).to_be_bytes());
+        block.push(0x80);
+        block.extend_from_slice(jpeg);
+        elem(&mut cluster, &[0xA3], &block);
+    }
+    let mut seg = Vec::new();
+    elem(&mut seg, &[0x15, 0x49, 0xA9, 0x66], &info);
+    elem(&mut seg, &[0x16, 0x54, 0xAE, 0x6B], &tracks);
+    elem(&mut seg, &[0x1F, 0x43, 0xB6, 0x75], &cluster);
+
+    let mut out = Vec::new();
+    elem(&mut out, &[0x1A, 0x45, 0xDF, 0xA3], &ebml);
+    elem(&mut out, &[0x18, 0x53, 0x80, 0x67], &seg);
+    std::fs::write(path, out).expect("write shot mkv");
 }

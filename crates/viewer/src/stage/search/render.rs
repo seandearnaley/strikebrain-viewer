@@ -1,8 +1,10 @@
 //! Rendering for the full-width Stage Search view: control bar, non-blocking
 //! model banner, and virtualized Grid and List result surfaces.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use explorer::{Check, KindFilter, NodeId, format_size};
@@ -21,24 +23,26 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, FontWeight, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, TestSupportExt as _, Window, container_query, div, img,
-    prelude::*, px, uniform_list,
+    Anchor, AnyElement, App, Bounds, Context, FontWeight, IntoElement, MouseButton, MouseMoveEvent,
+    ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
+    canvas, container_query, div, img, prelude::*, px, uniform_list,
 };
 
-use super::{SearchLayout, StageSearch, StageSearchEvent};
+use super::{ActiveDownload, BannerState, SearchLayout, StageSearch, StageSearchEvent};
 use crate::explorer_panel::ModelDownloadState;
 use crate::keys::{SEARCH_INPUT, SEARCH_RESULTS};
 use crate::row::file_icon;
-use crate::search::{self, Hit, Order, SearchScope};
+use crate::search::{self, Hit, MediaKind, Order, SearchScope};
 use crate::stage::gallery::grid::{GAP, Grid};
 use crate::stage::gallery::thumbs::Look;
 use crate::theme::TABULAR_FIGURES;
 
-const KINDS: [(KindFilter, &str); 3] = [
+const KINDS: [(KindFilter, &str); 5] = [
     (KindFilter::All, "All"),
     (KindFilter::Images, "Images"),
+    (KindFilter::Audio, "Audio"),
+    (KindFilter::Video, "Video"),
     (KindFilter::Text, "Text"),
 ];
 
@@ -73,8 +77,89 @@ impl Render for StageSearch {
 
 impl StageSearch {
     fn should_show_model_banner(&self) -> bool {
-        self.banner.download.is_some()
-            || (!self.banner.installed && !self.banner.dismissed && self.store.is_some())
+        if self.banner.download.is_some() {
+            return true;
+        }
+        if self.store.is_none() {
+            return false;
+        }
+        if self.banner.core == BannerState::Missing {
+            return true;
+        }
+        let audio_seed = self
+            .seed
+            .as_deref()
+            .is_some_and(|p| MediaKind::from_path(p) == MediaKind::Audio);
+        self.banner.core == BannerState::Installed
+            && self.profile.supports_audio()
+            && self.banner.audio == BannerState::Missing
+            && (self.kind == KindFilter::Audio || audio_seed)
+    }
+
+    fn render_seed_chip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let seed = self.seed.as_ref()?;
+        let theme = cx.theme();
+        let name = file_name(seed);
+        let aria: SharedString = format!("Similar to: {name}").into();
+        Some(
+            h_flex()
+                .w_full()
+                .items_center()
+                .child(
+                    h_flex()
+                        .id("search-seed-chip")
+                        .test_support()
+                        .role(Role::Group)
+                        .aria_label(aria)
+                        .max_w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .pl_2p5()
+                        .pr_1()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(theme
+                            .primary
+                            .opacity(if theme.is_dark() { 0.16 } else { 0.12 }))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.35))
+                        .child(
+                            Icon::new(Icons::Sparkles)
+                                .size_3p5()
+                                .text_color(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Similar to:"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(360.))
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(name),
+                        )
+                        .child(
+                            Button::new("search-seed-clear")
+                                .xsmall()
+                                .compact()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Clear similar file")
+                                .accessibility_label("Clear similar file")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_seed(cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -125,6 +210,7 @@ impl StageSearch {
             .border_b_1()
             .border_color(theme.border)
             .child(input_row)
+            .children(self.render_seed_chip(cx))
             .child(filter_row)
     }
 
@@ -231,7 +317,7 @@ impl StageSearch {
                     .into_any_element(),
             );
         }
-        if self.query_text(cx).is_empty() {
+        if !self.has_active_query(cx) {
             return None;
         }
         let count = self.visible.len();
@@ -327,11 +413,22 @@ impl StageSearch {
             .muted
             .opacity(if theme.is_dark() { 0.45 } else { 0.55 });
         let (left, right) = match &self.banner.download {
-            Some(ModelDownloadState::Progress { bytes, status }) => {
-                Self::render_download_progress(self.profile, *bytes, status.as_deref(), cx)
-            }
-            Some(ModelDownloadState::Error(error)) => {
-                Self::render_download_error(error.clone(), cx)
+            Some(ActiveDownload {
+                for_audio,
+                state: ModelDownloadState::Progress { bytes, status },
+            }) => Self::render_download_progress(
+                self.profile,
+                *for_audio,
+                *bytes,
+                status.as_deref(),
+                cx,
+            ),
+            Some(ActiveDownload {
+                for_audio,
+                state: ModelDownloadState::Error(error),
+            }) => Self::render_download_error(*for_audio, error.clone(), cx),
+            None if self.banner.core == BannerState::Installed => {
+                Self::render_audio_download_offer(cx)
             }
             None => Self::render_download_offer(self.profile, cx),
         };
@@ -354,16 +451,23 @@ impl StageSearch {
 
     fn render_download_progress(
         profile: crate::ModelProfile,
+        for_audio: bool,
         bytes: u64,
         status: Option<&str>,
         cx: &Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let total = search::total(profile).max(1);
+        let total = if for_audio {
+            search::audio_total()
+        } else {
+            search::total(profile)
+        }
+        .max(1);
+        let noun = if for_audio { "audio encoder" } else { "model" };
         let label = status.map_or_else(
             || {
                 format!(
-                    "Downloading model · {} of {} MB",
+                    "Downloading {noun} · {} of {} MB",
                     bytes / 1_000_000,
                     total.div_ceil(1_000_000)
                 )
@@ -406,7 +510,11 @@ impl StageSearch {
         (left, right)
     }
 
-    fn render_download_error(error: String, cx: &Context<Self>) -> (AnyElement, AnyElement) {
+    fn render_download_error(
+        for_audio: bool,
+        error: String,
+        cx: &Context<Self>,
+    ) -> (AnyElement, AnyElement) {
         let left = div()
             .flex_1()
             .min_w_0()
@@ -423,8 +531,12 @@ impl StageSearch {
                     .xsmall()
                     .primary()
                     .label("Retry")
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(StageSearchEvent::DownloadModel);
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(if for_audio {
+                            StageSearchEvent::DownloadAudio
+                        } else {
+                            StageSearchEvent::DownloadModel
+                        });
                     })),
             )
             .child(
@@ -434,9 +546,13 @@ impl StageSearch {
                     .icon(IconName::Close)
                     .tooltip("Dismiss")
                     .accessibility_label("Dismiss")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.banner.download = None;
-                        this.banner.dismissed = true;
+                        if for_audio {
+                            this.banner.audio = BannerState::Dismissed;
+                        } else {
+                            this.banner.core = BannerState::Dismissed;
+                        }
                         cx.notify();
                     })),
             )
@@ -487,7 +603,55 @@ impl StageSearch {
                     .tooltip("Dismiss")
                     .accessibility_label("Dismiss")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.banner.dismissed = true;
+                        this.banner.core = BannerState::Dismissed;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+        (left, right)
+    }
+
+    fn render_audio_download_offer(cx: &Context<Self>) -> (AnyElement, AnyElement) {
+        let theme = cx.theme();
+        let mb = search::audio_total().div_ceil(1_000_000);
+        let left = h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(
+                Icon::new(Icons::AudioWaveform)
+                    .size_3p5()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Audio encoder · {mb} MB")),
+            )
+            .into_any_element();
+        let right = h_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("search-download-audio")
+                    .xsmall()
+                    .primary()
+                    .label("Download Audio")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(StageSearchEvent::DownloadAudio);
+                    })),
+            )
+            .child(
+                Button::new("search-dismiss-banner")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Dismiss")
+                    .accessibility_label("Dismiss")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.banner.audio = BannerState::Dismissed;
                         cx.notify();
                     })),
             )
@@ -496,7 +660,7 @@ impl StageSearch {
     }
 
     fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let query_empty = self.query_text(cx).is_empty();
+        let query_empty = !self.has_active_query(cx);
         let has_hits = !self.visible.is_empty();
         let container = div()
             .id("search-results")
@@ -684,9 +848,22 @@ impl StageSearch {
                         };
                         let node_info = self.node_check_info(&hit.path, cx);
                         let focus = HitFocus::of(self.selected == Some(ix), ring);
-                        let reveal_check = self.hovered == Some(ix)
+                        let hovered = self.hovered == Some(ix);
+                        let reveal_check = hovered
                             || any_selected
                             || node_info.is_some_and(|(_, c)| c != Check::Off);
+                        let audition_state = hit.is_audio().then(|| {
+                            if self.audio_engine.is_playing_path(&path) {
+                                CardAudition::Playing
+                            } else if hovered {
+                                CardAudition::Hovered
+                            } else {
+                                CardAudition::Hidden
+                            }
+                        });
+                        let scrub_index = self
+                            .scrub
+                            .and_then(|(s_ix, f_ix)| (s_ix == ix).then_some(f_ix));
                         Self::render_grid_card(
                             CardCtx {
                                 index: ix,
@@ -695,6 +872,8 @@ impl StageSearch {
                                 size: grid.tile,
                                 focus,
                                 reveal_check,
+                                audition: audition_state,
+                                scrub_index,
                                 generation,
                                 node_info,
                                 roots: &roots,
@@ -738,17 +917,28 @@ impl StageSearch {
         range
             .filter_map(|ix| {
                 let hit = self.visible.get(ix)?.clone();
-                let look = if hit.image && hit.path.is_absolute() {
-                    let path: Arc<Path> = hit.path.as_path().into();
+                let path: Arc<Path> = hit.path.as_path().into();
+                let look = if (hit.is_image() || hit.is_audio() || hit.is_video())
+                    && hit.path.is_absolute()
+                {
                     self.thumbs.get(&path)
                 } else {
                     None
                 };
                 let node_info = self.node_check_info(&hit.path, cx);
                 let focus = HitFocus::of(self.selected == Some(ix), ring);
-                let reveal_check = self.hovered == Some(ix)
-                    || any_selected
-                    || node_info.is_some_and(|(_, c)| c != Check::Off);
+                let hovered = self.hovered == Some(ix);
+                let reveal_check =
+                    hovered || any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
+                let audition_state = hit.is_audio().then(|| {
+                    if self.audio_engine.is_playing_path(&path) {
+                        CardAudition::Playing
+                    } else if hovered {
+                        CardAudition::Hovered
+                    } else {
+                        CardAudition::Hidden
+                    }
+                });
                 Some(Self::render_list_row(
                     RowCtx {
                         index: ix,
@@ -756,6 +946,7 @@ impl StageSearch {
                         look,
                         focus,
                         reveal_check,
+                        audition: audition_state,
                         generation,
                         node_info,
                         roots: &roots,
@@ -805,7 +996,7 @@ impl StageSearch {
                 Some((id, gen_id)) => {
                     crate::context_menu::build_node_menu(menu, &menu_state, gen_id, id, None, cx)
                 }
-                None => crate::context_menu::build_path_menu(menu, menu_path.clone()),
+                None => crate::context_menu::build_path_menu(menu, &menu_state, menu_path.clone()),
             })
             .child(frame)
             .child(caption)
@@ -832,6 +1023,17 @@ impl StageSearch {
             )
         });
         let thumb = render_list_thumb(ctx.look, &ext, cx);
+        let timestamp_badge = matched_timestamp_label(&ctx.hit);
+        let audition_btn = ctx.audition.and_then(|state| {
+            let show = !matches!(state, CardAudition::Hidden);
+            if !show {
+                return None;
+            }
+            let playing = matches!(state, CardAudition::Playing);
+            let play_path: Arc<Path> = ctx.hit.path.as_path().into();
+            let start_ms = ctx.hit.span.map_or(0, |s| s.start_ms);
+            Some(render_audition_button(ix, playing, play_path, start_ms, cx))
+        });
         let snippet_line = ctx
             .hit
             .snippet
@@ -874,11 +1076,20 @@ impl StageSearch {
                 Some((id, gen_id)) => {
                     crate::context_menu::build_node_menu(menu, &menu_state, gen_id, id, None, cx)
                 }
-                None => crate::context_menu::build_path_menu(menu, menu_path.clone()),
+                None => crate::context_menu::build_path_menu(menu, &menu_state, menu_path.clone()),
             })
             .child(div().w_4().flex_shrink_0().children(check))
             .child(thumb)
-            .child(render_list_meta(ix, name, parent, badge, snippet_line, cx))
+            .child(render_list_meta(
+                ix,
+                name,
+                parent,
+                timestamp_badge,
+                badge,
+                snippet_line,
+                cx,
+            ))
+            .children(audition_btn)
             .child(
                 div()
                     .flex_shrink_0()
@@ -913,6 +1124,13 @@ impl HitFocus {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardAudition {
+    Hidden,
+    Hovered,
+    Playing,
+}
+
 struct CardCtx<'a> {
     index: usize,
     hit: Hit,
@@ -920,6 +1138,8 @@ struct CardCtx<'a> {
     size: gpui_kit::Size<Pixels>,
     focus: HitFocus,
     reveal_check: bool,
+    audition: Option<CardAudition>,
+    scrub_index: Option<usize>,
     generation: u64,
     node_info: Option<(NodeId, Check)>,
     roots: &'a [PathBuf],
@@ -932,13 +1152,14 @@ struct RowCtx<'a> {
     look: Option<Look>,
     focus: HitFocus,
     reveal_check: bool,
+    audition: Option<CardAudition>,
     generation: u64,
     node_info: Option<(NodeId, Check)>,
     roots: &'a [PathBuf],
     state_entity: &'a gpui_kit::Entity<crate::state::AppState>,
 }
 
-fn render_card_frame(ctx: &CardCtx<'_>, cx: &App) -> impl IntoElement + use<> {
+fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let ext = file_ext(&ctx.hit.path);
     let check_overlay = ctx.node_info.map(|(id, check)| {
@@ -952,7 +1173,26 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &App) -> impl IntoElement + use<> {
             cx,
         )
     });
-    let preview = render_card_preview(&ctx.hit, &ext, ctx.look.clone(), ctx.size, cx);
+    let audition_overlay = ctx.audition.and_then(|state| {
+        if matches!(state, CardAudition::Hidden) {
+            return None;
+        }
+        let playing = matches!(state, CardAudition::Playing);
+        let play_path: Arc<Path> = ctx.hit.path.as_path().into();
+        let start_ms = ctx.hit.span.map_or(0, |s| s.start_ms);
+        Some(render_audition_button(
+            ctx.index, playing, play_path, start_ms, cx,
+        ))
+    });
+    let preview = render_card_preview(
+        ctx.index,
+        &ctx.hit,
+        &ext,
+        ctx.look.clone(),
+        ctx.scrub_index,
+        ctx.size,
+        cx,
+    );
     div()
         .relative()
         .w_full()
@@ -976,6 +1216,9 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &App) -> impl IntoElement + use<> {
                 .children(preview)
                 .when_some(check_overlay, |frame, check| {
                     frame.child(div().absolute().top_2().left_2().child(check))
+                })
+                .when_some(audition_overlay, |frame, btn| {
+                    frame.child(div().absolute().top_2().right_2().child(btn))
                 }),
         )
         .when(ctx.focus == HitFocus::Ringed, |frame| {
@@ -1038,13 +1281,25 @@ fn render_card_caption(
 fn render_list_thumb(look: Option<Look>, ext: &str, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let inner = match look {
-        Some(Look::Picture(image)) => div()
+        Some(Look::Picture(image) | Look::Audio { image, .. }) => div()
             .size_full()
             .p_0p5()
             .flex()
             .items_center()
             .justify_center()
             .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
+            .into_any_element(),
+        Some(Look::Video { frames, .. }) if !frames.is_empty() => div()
+            .size_full()
+            .bg(gpui_kit::black().opacity(0.8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(Arc::clone(&frames[0]))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
             .into_any_element(),
         _ => div()
             .size_full()
@@ -1072,6 +1327,7 @@ fn render_list_meta(
     ix: usize,
     name: SharedString,
     parent: SharedString,
+    timestamp_badge: Option<SharedString>,
     badge: Option<SharedString>,
     snippet_line: Option<String>,
     cx: &App,
@@ -1103,6 +1359,9 @@ fn render_list_meta(
                         .text_color(theme.muted_foreground)
                         .child(parent),
                 )
+                .when_some(timestamp_badge, |row, ts| {
+                    row.child(timestamp_pill(ix, ts, cx))
+                })
                 .when_some(badge, |row, text| row.child(provenance_pill(text, cx))),
         )
         .when_some(snippet_line, |col, snip| {
@@ -1120,49 +1379,166 @@ fn render_list_meta(
         })
 }
 
+fn render_audition_button(
+    ix: usize,
+    playing: bool,
+    path: Arc<Path>,
+    start_ms: u64,
+    cx: &Context<StageSearch>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let icon = if playing { Icons::Pause } else { Icons::Play };
+    let label = if playing {
+        "Stop audition"
+    } else {
+        "Audition clip"
+    };
+    div()
+        .id(("search-audition", ix))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_shrink_0()
+        .size_6()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if playing {
+            theme.primary
+        } else {
+            theme.background.opacity(0.9)
+        })
+        .border_1()
+        .border_color(if playing { theme.primary } else { theme.border })
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_audition(Arc::clone(&path), start_ms, cx);
+        }))
+        .child(Icon::new(icon).size_3().text_color(if playing {
+            theme.primary_foreground
+        } else {
+            theme.foreground
+        }))
+}
+
+fn matched_timestamp_label(hit: &Hit) -> Option<SharedString> {
+    let span = hit.span?;
+    if span.start_ms == 0 {
+        return None;
+    }
+    Some(
+        format!(
+            "@ {}",
+            crate::audio::format_duration_ms(span.start_ms, false)
+        )
+        .into(),
+    )
+}
+
+fn timestamp_pill(ix: usize, text: SharedString, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    div()
+        .id(("search-timestamp", ix))
+        .test_support()
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(theme.primary.opacity(0.18))
+        .border_1()
+        .border_color(theme.primary.opacity(0.35))
+        .font_family(theme.mono_font_family.clone())
+        .font_features(TABULAR_FIGURES.clone())
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .text_color(theme.primary)
+        .child(text)
+}
+
+fn render_snippet_card(snip: &search::Snippet, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .absolute()
+        .inset(CARD_INSET)
+        .justify_between()
+        .overflow_hidden()
+        .child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(10.))
+                .line_height(px(14.))
+                .text_color(theme.foreground)
+                .child(snip.text.clone()),
+        )
+        .child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .font_features(TABULAR_FIGURES.clone())
+                .text_size(px(9.))
+                .text_color(theme.muted_foreground)
+                .child(format!("Line {}", snip.line)),
+        )
+        .into_any_element()
+}
+
 fn render_card_preview(
+    ix: usize,
     hit: &Hit,
     ext: &str,
     look: Option<Look>,
+    scrub_index: Option<usize>,
     size: gpui_kit::Size<Pixels>,
-    cx: &App,
+    cx: &Context<StageSearch>,
 ) -> Option<AnyElement> {
     let theme = cx.theme();
     if let Some(snip) = &hit.snippet
-        && !hit.image
+        && !hit.is_image()
+        && !hit.is_audio()
+        && !hit.is_video()
     {
-        return Some(
-            v_flex()
-                .absolute()
-                .inset(CARD_INSET)
-                .justify_between()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_size(px(10.))
-                        .line_height(px(14.))
-                        .text_color(theme.foreground)
-                        .child(snip.text.clone()),
-                )
-                .child(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .font_features(TABULAR_FIGURES.clone())
-                        .text_size(px(9.))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("Line {}", snip.line)),
-                )
-                .into_any_element(),
-        );
+        return Some(render_snippet_card(snip, cx));
     }
-    Some(match look? {
+    let ts_badge = matched_timestamp_label(hit);
+    let Some(look) = look else {
+        return ts_badge.map(|ts| {
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_1p5()
+                        .right_1p5()
+                        .child(timestamp_pill(ix, ts, cx)),
+                )
+                .into_any_element()
+        });
+    };
+    Some(match look {
         Look::Picture(image) => div()
             .absolute()
             .inset(CARD_INSET)
             .flex()
             .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
             .into_any_element(),
+        Look::Audio {
+            image,
+            duration_ms,
+            bpm,
+            musical_key,
+        } => render_audio_card_preview(ix, image, duration_ms, bpm, musical_key, ts_badge, cx),
+        Look::Video {
+            frames,
+            duration_ms,
+        } => render_video_card_preview(ix, &frames, duration_ms, scrub_index, ts_badge, cx),
         Look::Text(head) => div()
             .absolute()
             .top(CARD_INSET)
@@ -1191,8 +1567,198 @@ fn render_card_preview(
                     .size_8()
                     .text_color(theme.muted_foreground),
             )
+            .when_some(ts_badge, |card, ts| {
+                card.child(
+                    div()
+                        .absolute()
+                        .bottom_1p5()
+                        .right_1p5()
+                        .child(timestamp_pill(ix, ts, cx)),
+                )
+            })
             .into_any_element(),
     })
+}
+
+fn render_audio_card_preview(
+    ix: usize,
+    image: Arc<RenderImage>,
+    duration_ms: u64,
+    bpm: Option<u32>,
+    musical_key: Option<String>,
+    ts_badge: Option<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let mut left_chips: Vec<SharedString> = Vec::new();
+    if let Some(bpm) = bpm {
+        left_chips.push(format!("{bpm} BPM").into());
+    }
+    if let Some(key) = musical_key {
+        left_chips.push(key.into());
+    }
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .absolute()
+                .inset(CARD_INSET)
+                .flex()
+                .child(img(image).size_full().object_fit(ObjectFit::ScaleDown)),
+        )
+        .when(!left_chips.is_empty(), |card| {
+            card.child(
+                h_flex()
+                    .absolute()
+                    .bottom_1p5()
+                    .left_1p5()
+                    .gap_1()
+                    .children(left_chips.into_iter().map(|chip| {
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.background.opacity(0.84))
+                            .font_family(theme.mono_font_family.clone())
+                            .font_features(TABULAR_FIGURES.clone())
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .text_color(theme.primary)
+                            .child(chip)
+                    })),
+            )
+        })
+        .child(
+            h_flex()
+                .absolute()
+                .bottom_1p5()
+                .right_1p5()
+                .gap_1()
+                .when_some(ts_badge, |row, ts| row.child(timestamp_pill(ix, ts, cx)))
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme.background.opacity(0.84))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_color(theme.foreground)
+                        .child(crate::audio::format_duration_ms(
+                            duration_ms,
+                            duration_ms < 10_000,
+                        )),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_video_card_preview(
+    ix: usize,
+    frames: &[Arc<RenderImage>],
+    duration_ms: u64,
+    scrub_index: Option<usize>,
+    ts_badge: Option<SharedString>,
+    cx: &Context<StageSearch>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let count = frames.len().max(1);
+    let active_idx = scrub_index.unwrap_or(0).min(count - 1);
+    let image = frames.get(active_idx).cloned();
+    let bounds_cell = Rc::new(Cell::new(Bounds::default()));
+    let bounds_paint = Rc::clone(&bounds_cell);
+    let scrub_bar = scrub_index.filter(|_| count > 1).map(|idx| {
+        #[expect(clippy::cast_precision_loss, reason = "scrub bar progress ratio")]
+        let pct = ((idx + 1) as f32 / count as f32).clamp(0.0, 1.0);
+        div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(2.5))
+            .bg(theme.background.opacity(0.45))
+            .child(div().h_full().w(gpui_kit::relative(pct)).bg(theme.primary))
+    });
+
+    div()
+        .absolute()
+        .inset_0()
+        .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.72 } else { 0.82 }))
+        .when_some(image, |card, frame| {
+            card.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .child(img(frame).size_full().object_fit(ObjectFit::Contain)),
+            )
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| bounds_paint.set(bounds),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            if count <= 1 {
+                return;
+            }
+            let bounds = bounds_cell.get();
+            let w: f32 = bounds.size.width.into();
+            if w <= 1.0 {
+                return;
+            }
+            let ox: f32 = bounds.origin.x.into();
+            let mx: f32 = ev.position.x.into();
+            let frac = ((mx - ox) / w).clamp(0.0, 0.9999);
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped fraction maps into 0..count frame index"
+            )]
+            let frame_idx = (frac * count as f32).floor() as usize;
+            this.scrub_video(ix, frame_idx.min(count - 1), cx);
+        }))
+        .child(
+            div()
+                .absolute()
+                .bottom_1p5()
+                .left_1p5()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme.background.opacity(0.84))
+                .child(Icon::new(Icons::Film).size_3().text_color(theme.foreground)),
+        )
+        .child(
+            h_flex()
+                .absolute()
+                .bottom_1p5()
+                .right_1p5()
+                .gap_1()
+                .when_some(ts_badge, |row, ts| row.child(timestamp_pill(ix, ts, cx)))
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme.background.opacity(0.84))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_color(theme.foreground)
+                        .child(crate::audio::format_duration_ms(duration_ms, false)),
+                ),
+        )
+        .children(scrub_bar)
+        .into_any_element()
 }
 
 fn render_hit_checkbox(
@@ -1266,10 +1832,15 @@ fn provenance_label(hit: &Hit) -> Option<SharedString> {
         parts.push("Name");
     }
     if hit.provenance.lexical {
-        parts.push("Text");
+        parts.push(if hit.is_audio() { "Tags" } else { "Text" });
     }
     if hit.provenance.semantic {
-        parts.push(if hit.image { "Visual" } else { "Semantic" });
+        parts.push(match hit.kind {
+            MediaKind::Image => "Visual",
+            MediaKind::Audio => "Audio",
+            MediaKind::Video => "Video",
+            MediaKind::Text => "Semantic",
+        });
     }
     (!parts.is_empty()).then(|| parts.join(" · ").into())
 }

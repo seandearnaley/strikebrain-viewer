@@ -11,8 +11,19 @@ icon_assets!(
     ExtraIcons,
     [
         FileImage,
+        FileMusic,
+        FilePlay,
+        Film,
         FileCode,
         FileSymlink,
+        AudioWaveform,
+        Headphones,
+        Play,
+        Pause,
+        Square,
+        Repeat,
+        Volume2,
+        VolumeX,
         ChevronsDownUp,
         ListChecks,
         ListX,
@@ -21,7 +32,8 @@ icon_assets!(
         List,
         ListFilter,
         ArrowUpDown,
-        Database
+        Database,
+        Sparkles
     ]
 );
 
@@ -54,9 +66,20 @@ mod tests {
         let symlink = IconName::FileSymlink.path();
         for icon in [
             IconName::FileImage,
+            IconName::FileMusic,
+            IconName::FilePlay,
+            IconName::Film,
             IconName::FileCode,
             IconName::FileText,
             IconName::FileSymlink,
+            IconName::AudioWaveform,
+            IconName::Headphones,
+            IconName::Play,
+            IconName::Pause,
+            IconName::Square,
+            IconName::Repeat,
+            IconName::Volume2,
+            IconName::VolumeX,
             IconName::ChevronsDownUp,
             IconName::ListChecks,
             IconName::ListX,
@@ -66,6 +89,7 @@ mod tests {
             IconName::ListFilter,
             IconName::ArrowUpDown,
             IconName::Database,
+            IconName::Sparkles,
         ] {
             assert!(AppAssets.load(&icon.path()).unwrap().is_some());
         }

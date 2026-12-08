@@ -8,16 +8,20 @@
 //! sidebar's selection language (revealed on hover, selection, or focus ring), and
 //! folder tiles carry subtle item-count badges.
 
+use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use explorer::{Check, Kind, NodeId};
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, IntoElement, MouseButton, ObjectFit, ParentElement as _,
-    Pixels, RenderOnce, Role, SharedString, Size, StatefulInteractiveElement, Styled as _,
-    StyledImage as _, TestSupportExt as _, Window, div, img, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, IntoElement, MouseButton, MouseMoveEvent,
+    ObjectFit, ParentElement as _, Pixels, RenderImage, RenderOnce, Role, SharedString, Size,
+    StatefulInteractiveElement, Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas,
+    div, img, prelude::*, px,
 };
 
 use super::grid::{NAME_GAP, NAME_LINE};
@@ -39,6 +43,7 @@ const RING_OFFSET: Pixels = px(3.);
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type ToggleHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 type HoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+type ScrubHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// How the tile shows keyboard focus.
@@ -49,6 +54,11 @@ pub(crate) enum Focus {
     Here,
     /// The focused tile with its ring.
     Ringed,
+}
+
+struct TileAudition {
+    playing: bool,
+    on_toggle: ToggleHandler,
 }
 
 /// One tile, built fresh each frame.
@@ -73,6 +83,9 @@ pub(crate) struct Tile {
     on_click: Handler,
     on_toggle_check: Option<ToggleHandler>,
     on_hover: Option<HoverHandler>,
+    audition: Option<TileAudition>,
+    scrub_index: Option<usize>,
+    on_scrub: Option<ScrubHandler>,
     context_menu: Option<MenuBuilder>,
 }
 
@@ -102,8 +115,35 @@ impl Tile {
             on_click: Rc::new(on_click),
             on_toggle_check: None,
             on_hover: None,
+            audition: None,
+            scrub_index: None,
+            on_scrub: None,
             context_menu: None,
         }
+    }
+
+    /// Attaches horizontal hover-scrubbing state for video contact-strip tiles.
+    pub(crate) fn scrub(
+        mut self,
+        index: Option<usize>,
+        on_scrub: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.scrub_index = index;
+        self.on_scrub = Some(Rc::new(on_scrub));
+        self
+    }
+
+    /// Attaches an inline hover audition toggle callback for audio tiles.
+    pub(crate) fn audition(
+        mut self,
+        playing: bool,
+        on_audition: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.audition = Some(TileAudition {
+            playing,
+            on_toggle: Rc::new(on_audition),
+        });
+        self
     }
 
     pub(crate) fn context_menu(
@@ -199,6 +239,16 @@ impl Tile {
                     .child(img(image).size_full().object_fit(fit))
                     .into_any_element()
             }
+            Look::Audio {
+                image,
+                duration_ms,
+                bpm,
+                musical_key,
+            } => self.render_audio_content(image, duration_ms, bpm, musical_key, cx),
+            Look::Video {
+                frames,
+                duration_ms,
+            } => self.render_video_content(&frames, duration_ms, cx),
             Look::Text(head) => div()
                 .id("tile-text")
                 .test_support()
@@ -350,6 +400,195 @@ impl Tile {
         )
     }
 
+    fn render_audio_content(
+        &self,
+        image: Arc<RenderImage>,
+        duration_ms: u64,
+        bpm: Option<u32>,
+        musical_key: Option<String>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let duration: SharedString =
+            crate::audio::format_duration_ms(duration_ms, duration_ms < 10_000).into();
+        let meta_tag: Option<SharedString> = match (bpm, musical_key) {
+            (Some(b), Some(k)) => Some(format!("{b} · {k}").into()),
+            (Some(b), None) => Some(format!("{b} BPM").into()),
+            (None, Some(k)) => Some(k.into()),
+            (None, None) => None,
+        };
+        div()
+            .id("tile-audio")
+            .test_support()
+            .role(Role::Image)
+            .aria_label(format!("Waveform {}", self.name))
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .absolute()
+                    .inset(INSET)
+                    .flex()
+                    .child(img(image).size_full().object_fit(ObjectFit::ScaleDown)),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .bottom_1p5()
+                    .left_1p5()
+                    .right_1p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(div().min_w_0().when_some(meta_tag, |slot, tag| {
+                        slot.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.background.opacity(0.84))
+                                .text_size(px(10.))
+                                .line_height(px(12.))
+                                .font_features(TABULAR_FIGURES.clone())
+                                .text_color(theme.primary)
+                                .truncate()
+                                .child(tag),
+                        )
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.background.opacity(0.84))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .font_features(TABULAR_FIGURES.clone())
+                            .text_color(theme.foreground)
+                            .child(duration),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_video_content(
+        &self,
+        frames: &[Arc<RenderImage>],
+        duration_ms: u64,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let count = frames.len().max(1);
+        let active_idx = self.scrub_index.unwrap_or(0).min(count - 1);
+        let image = frames.get(active_idx).cloned();
+        let (inset, fit) = match self.crop {
+            TileCrop::Fit => (px(0.), ObjectFit::Contain),
+            TileCrop::Fill => (px(0.), ObjectFit::Cover),
+        };
+        let bounds_cell = Rc::new(Cell::new(Bounds::default()));
+        let bounds_paint = Rc::clone(&bounds_cell);
+        let on_scrub = self.on_scrub.clone();
+        let current_scrub = self.scrub_index;
+
+        div()
+            .id("tile-video")
+            .test_support()
+            .role(Role::Image)
+            .aria_label(format!("Video {}", self.name))
+            .absolute()
+            .inset_0()
+            .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.72 } else { 0.82 }))
+            .when_some(image, |slot, frame| {
+                slot.child(
+                    div()
+                        .absolute()
+                        .inset(inset)
+                        .flex()
+                        .child(img(frame).size_full().object_fit(fit)),
+                )
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds_paint.set(bounds),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .when_some(on_scrub, |el, handler| {
+                el.on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
+                    if let Some(idx) = scrub_frame_index(bounds_cell.get(), ev.position.x, count)
+                        && current_scrub != Some(idx)
+                    {
+                        handler(idx, window, cx);
+                    }
+                })
+            })
+            .child(render_video_badges(duration_ms, cx))
+            .children(render_video_scrub_bar(self.scrub_index, count, cx))
+            .into_any_element()
+    }
+
+    fn quick_audition(&self, cx: &App) -> Option<AnyElement> {
+        let audition = self.audition.as_ref()?;
+        let playing = audition.playing;
+        let on_audition = Rc::clone(&audition.on_toggle);
+        if !playing && !self.reveal_check && self.focus != Focus::Ringed {
+            return None;
+        }
+        let theme = cx.theme();
+        let icon = if playing {
+            AssetIcon::Pause
+        } else {
+            AssetIcon::Play
+        };
+        let label = if playing {
+            format!("Stop {}", self.name)
+        } else {
+            format!("Play {}", self.name)
+        };
+        Some(
+            div()
+                .id(("tile-audition", self.id.index()))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(label)
+                .absolute()
+                .top_2()
+                .left_2()
+                .size_6()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .shadow_xs()
+                .bg(if playing {
+                    theme.primary
+                } else {
+                    theme.background.opacity(0.92)
+                })
+                .border_1()
+                .border_color(if playing { theme.primary } else { theme.border })
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_audition(window, cx);
+                })
+                .child(Icon::new(icon).size_3().text_color(if playing {
+                    theme.primary_foreground
+                } else {
+                    theme.foreground
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The 4:3 frame and, after a key press, the focus ring around it.
     fn frame(&self, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
@@ -377,6 +616,7 @@ impl Tile {
                         }
                     })
                     .children(self.content(cx))
+                    .children(self.quick_audition(cx))
                     .children(self.quick_checkbox(cx)),
             )
             .when(self.focus == Focus::Ringed, |frame| {
@@ -455,4 +695,88 @@ impl RenderOnce for Tile {
             tile.into_any_element()
         }
     }
+}
+
+fn scrub_frame_index(bounds: Bounds<Pixels>, x: Pixels, count: usize) -> Option<usize> {
+    if count <= 1 {
+        return None;
+    }
+    let width: f32 = bounds.size.width.into();
+    if width <= 1.0 {
+        return None;
+    }
+    let ox: f32 = bounds.origin.x.into();
+    let mx: f32 = x.into();
+    let frac = ((mx - ox) / width).clamp(0.0, 0.9999);
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped fraction maps into 0..count frame index"
+    )]
+    let idx = (frac * count as f32).floor() as usize;
+    Some(idx.min(count - 1))
+}
+
+fn render_video_badges(duration_ms: u64, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let duration: SharedString = crate::audio::format_duration_ms(duration_ms, false).into();
+    h_flex()
+        .absolute()
+        .bottom_1p5()
+        .left_1p5()
+        .right_1p5()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme.background.opacity(0.84))
+                .child(
+                    Icon::new(AssetIcon::Film)
+                        .size_3()
+                        .text_color(theme.foreground),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme.background.opacity(0.84))
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(10.))
+                .line_height(px(12.))
+                .font_features(TABULAR_FIGURES.clone())
+                .text_color(theme.foreground)
+                .child(duration),
+        )
+}
+
+fn render_video_scrub_bar(
+    scrub_index: Option<usize>,
+    count: usize,
+    cx: &App,
+) -> Option<impl IntoElement + use<>> {
+    let idx = scrub_index.filter(|_| count > 1)?;
+    let theme = cx.theme();
+    #[expect(clippy::cast_precision_loss, reason = "scrub bar progress ratio")]
+    let pct = ((idx + 1) as f32 / count as f32).clamp(0.0, 1.0);
+    Some(
+        div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(2.5))
+            .bg(theme.background.opacity(0.45))
+            .child(div().h_full().w(gpui_kit::relative(pct)).bg(theme.primary)),
+    )
 }

@@ -4,6 +4,7 @@
 //!
 //! One module per area of the interface; the helpers they share are here.
 
+mod audio;
 mod bar;
 mod checks;
 mod commands;
@@ -40,6 +41,7 @@ mod sidebar;
 mod stage;
 mod timing;
 mod updates;
+mod video;
 mod watch;
 
 use std::path::{Path, PathBuf};

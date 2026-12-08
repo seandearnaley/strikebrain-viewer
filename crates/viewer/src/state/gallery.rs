@@ -201,6 +201,37 @@ impl AppState {
         cx.notify();
     }
 
+    /// Opens Stage Search seeded with `path` for cross-modal "Find Similar"
+    /// retrieval, recording a navigation history step so Back returns cleanly.
+    pub fn find_similar(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self.presenting {
+            self.presenting = false;
+        }
+        self.search_seed = Some(path.clone());
+        self.pending_similar = Some(path);
+        self.view = StageView::Search;
+        self.record(Record::Add);
+        cx.emit(StateEvent::FindSimilarRequested);
+        cx.notify();
+    }
+
+    pub(crate) fn take_pending_similar(&mut self) -> Option<std::path::PathBuf> {
+        self.pending_similar.take()
+    }
+
+    pub(crate) fn search_seed(&self) -> Option<&std::path::Path> {
+        self.search_seed.as_deref()
+    }
+
+    pub(crate) fn clear_search_seed(&mut self, cx: &mut Context<Self>) {
+        if self.search_seed.take().is_some() {
+            if self.view == StageView::Search {
+                self.record(Record::Replace);
+            }
+            cx.notify();
+        }
+    }
+
     /// Leaves Stage Search via history if possible, otherwise returns to the
     /// file view.
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
@@ -220,30 +251,35 @@ impl AppState {
 
     /// Opens a hit chosen from Stage Search on the stage, pushing it onto
     /// navigation history after `Step::Search` and optionally carrying a
-    /// matched snippet location for jump-to-match.
+    /// matched text snippet or audio/video timestamp for jump-to-match.
     pub(crate) fn open_search_hit(
         &mut self,
         path: &std::path::Path,
         snippet: Option<crate::search::Snippet>,
+        timestamp_ms: Option<u64>,
         present: bool,
         cx: &mut Context<Self>,
     ) {
+        let pending_match = snippet.map(|snippet| super::PendingMatch {
+            path: path.to_owned(),
+            snippet,
+        });
+        let pending_seek = timestamp_ms.map(|timestamp_ms| super::PendingSeek {
+            path: path.to_owned(),
+            timestamp_ms,
+        });
         if let Some(id) = self.explorer.as_ref().and_then(|e| e.tree().find_abs(path)) {
             self.show(id, cx);
-            self.pending_match = snippet.map(|snippet| super::PendingMatch {
-                path: path.to_owned(),
-                snippet,
-            });
+            self.pending_match = pending_match;
+            self.pending_seek = pending_seek;
             if present {
                 self.start_presenting(cx);
-            } else if self.pending_match.is_some() {
+            } else if self.pending_match.is_some() || self.pending_seek.is_some() {
                 cx.notify();
             }
         } else {
-            self.pending_match = snippet.map(|snippet| super::PendingMatch {
-                path: path.to_owned(),
-                snippet,
-            });
+            self.pending_match = pending_match;
+            self.pending_seek = pending_seek;
             self.open_paths(vec![path.to_owned()], Vec::new(), cx);
         }
     }
@@ -254,6 +290,14 @@ impl AppState {
 
     pub(crate) fn take_pending_match(&mut self) -> Option<super::PendingMatch> {
         self.pending_match.take()
+    }
+
+    pub(crate) fn pending_seek(&self) -> Option<&super::PendingSeek> {
+        self.pending_seek.as_ref()
+    }
+
+    pub(crate) fn take_pending_seek(&mut self) -> Option<super::PendingSeek> {
+        self.pending_seek.take()
     }
 
     /// Canonical paths of all open top-level root folders in the workspace.
@@ -337,6 +381,7 @@ impl AppState {
         self.fragment = None;
         self.pending_link = None;
         self.pending_match = None;
+        self.pending_seek = None;
         self.current = Some(id);
         self.set_tile(Some(id));
         self.view = StageView::File;

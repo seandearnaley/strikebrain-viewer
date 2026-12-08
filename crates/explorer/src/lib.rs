@@ -15,8 +15,9 @@ mod sort;
 mod tree;
 
 pub use content::{
-    BINARY_EXTENSIONS, HEAD_LEN, IMAGE_EXTENSIONS, Viewer, format_size, is_binary_extension,
-    is_image_extension, viewer_for,
+    AUDIO_EXTENSIONS, BINARY_EXTENSIONS, HEAD_LEN, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, Viewer,
+    format_size, is_audio_extension, is_binary_extension, is_image_extension, is_video_extension,
+    viewer_for,
 };
 pub use explorer::{
     Explorer, FilterJob, FilterResult, Gallery, RowView, SavedFolder, SavedSelection, ViewSnapshot,

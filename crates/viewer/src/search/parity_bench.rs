@@ -675,13 +675,19 @@ fn rank_semantic_keys(
         .map(|(rel, vec)| Entry {
             hit: Hit {
                 path: PathBuf::from(rel),
-                image: rel.starts_with("media/"),
+                kind: if rel.starts_with("media/") {
+                    super::results::MediaKind::Image
+                } else {
+                    super::results::MediaKind::Text
+                },
                 size: 100,
                 modified: 1,
                 provenance: MatchProvenance::default(),
                 snippet: None,
+                span: None,
             },
             vectors: index::f32_to_f16(vec),
+            spans: Vec::new(),
         })
         .collect();
     hybrid::rank_semantic(&entries, query_vec, kind, 20)
@@ -827,6 +833,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
             let query_obj = Query {
                 text: q.text.to_owned(),
                 kind,
+                seed: None,
             };
             let (filenames, fts_hits, _) = hybrid::phase1_lexical(
                 Some(idx_store.path()),
@@ -841,7 +848,11 @@ fn paired_bf16_vs_q8_benchmark_gate() {
                 .iter()
                 .map(|rel| Hit {
                     path: root.join(rel),
-                    image: rel.starts_with("media/"),
+                    kind: if rel.starts_with("media/") {
+                        super::results::MediaKind::Image
+                    } else {
+                        super::results::MediaKind::Text
+                    },
                     size: 100,
                     modified: 1,
                     provenance: MatchProvenance {
@@ -849,6 +860,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
                         ..MatchProvenance::default()
                     },
                     snippet: None,
+                    span: None,
                 })
                 .collect();
             let fused: Vec<String> = hybrid::fuse_rrf(&filenames, &fts_hits, &sem_hits, 10)

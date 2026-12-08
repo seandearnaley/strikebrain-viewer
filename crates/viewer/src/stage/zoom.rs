@@ -97,6 +97,7 @@ impl Zoom {
 
 #[derive(Clone)]
 struct HudContext {
+    path: Arc<Path>,
     position: Option<(usize, usize)>,
     back: Option<crate::StageView>,
     meta: SharedString,
@@ -204,6 +205,7 @@ impl Stage {
         let controls = !self.asked.presenting;
         let label = file.name.clone();
         let hud_context = HudContext {
+            path: Arc::clone(&file.path),
             position: self.asked.position,
             back: self.asked.back,
             meta: format_image_meta(dimensions, &file.name, len),
@@ -437,6 +439,21 @@ fn image_hud(
             .child(text)
     });
 
+    let similar_path = Arc::clone(&info.path);
+    let find_similar = info.path.is_absolute().then(|| {
+        Button::new("stage-find-similar")
+            .icon(Icon::new(AssetIcon::Sparkles).text_color(theme.muted_foreground))
+            .ghost()
+            .compact()
+            .small()
+            .tooltip("Find Similar")
+            .accessibility_label("Find Similar")
+            .on_click(window.listener_for(stage, move |this, _, _, cx| {
+                this.state
+                    .update(cx, |s, cx| s.find_similar(similar_path.to_path_buf(), cx));
+            }))
+    });
+
     let pill = h_flex()
         .id("image-hud")
         .test_support()
@@ -456,6 +473,7 @@ fn image_hud(
         .children(position)
         .when(has_nav, |row| row.child(divider()))
         .children(hud_zoom_buttons(stage, frame, scale, is_fitted, window))
+        .when_some(find_similar, |row, btn| row.child(divider()).child(btn))
         .when(show_meta, |row| {
             row.child(divider()).child(
                 div()

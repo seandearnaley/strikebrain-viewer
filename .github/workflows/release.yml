@@ -188,7 +188,8 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfontconfig-dev \
-            libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan1
+            libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan1 \
+            libasound2-dev
       - uses: Swatinem/rust-cache@v2
         with:
           key: release

@@ -334,10 +334,6 @@ impl<B: ActorBackend> Actor<B> {
     }
 
     /// Encodes one 16 kHz mono audio window at [`Priority::Background`].
-    #[expect(
-        dead_code,
-        reason = "wired for Milestone 5 audio and video indexing (ENG-16/ENG-17)"
-    )]
     pub(super) fn encode_audio(
         &self,
         pcm_16k_mono: Vec<f32>,

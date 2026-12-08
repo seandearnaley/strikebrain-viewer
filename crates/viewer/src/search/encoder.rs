@@ -10,10 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
 use image::{DynamicImage, ImageDecoder as _, ImageReader, RgbImage};
+use sha2::{Digest as _, Sha256};
 
 use super::actor::{Actor, LiveBackend};
 pub(super) use super::backend::WIDTH;
 use super::pack::ModelProfile;
+use super::results::{MediaKind, SegmentSpan};
+use crate::audio::resample::{decode_mono_16k_from_file, window_pcm_16k};
 use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT};
 
 /// Target window size per text passage (~750–900 tokens, cleanly inside
@@ -55,11 +58,13 @@ fn passage_batch_size(profile: ModelProfile) -> usize {
     }
 }
 
-/// Output of encoding one local file: normalized vectors plus the extracted
-/// UTF-8 document text (for text files) so FTS5 indexes it in the same pass.
+/// Output of encoding one local file: normalized vectors, optional extracted
+/// lexical text (UTF-8 document body or audio metadata tags) for FTS5, and
+/// optional per-vector millisecond segment spans for windowed audio/video.
 pub(super) struct EncodedFile {
     pub vectors: Vec<f32>,
     pub text: Option<String>,
+    pub spans: Vec<SegmentSpan>,
 }
 
 impl EncodedFile {
@@ -67,6 +72,7 @@ impl EncodedFile {
         Self {
             vectors,
             text: None,
+            spans: Vec::new(),
         }
     }
 }
@@ -167,28 +173,146 @@ fn read_utf8_document(file: &mut std::fs::File) -> Result<String> {
     String::from_utf8(bytes).context("Unsupported text encoding (expected UTF-8)")
 }
 
+/// Maximum representative keyframes encoded per video file for semantic search.
+const MAX_VIDEO_INDEX_FRAMES: usize = 12;
+
+/// Maximum frames / passages / windows encoded on demand for an unindexed seed
+/// file during interactive "Find Similar" queries.
+const MAX_SEED_VIDEO_FRAMES: usize = 6;
+const MAX_SEED_AUDIO_WINDOWS: usize = 6;
+const MAX_SEED_TEXT_PASSAGES: usize = 8;
+
+/// Encodes an unindexed seed file on demand through the shared [`Actor`] for
+/// interactive cross-modal "Find Similar" queries without mutating SQLite.
+pub(super) fn encode_seed_vectors(
+    actor: &Actor<LiveBackend>,
+    path: &Path,
+    audio_vectors_enabled: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<f32>> {
+    use explorer::{HEAD_LEN, Viewer, viewer_for};
+
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let Some((mut file, _)) = crate::stage::load::open_regular(path)? else {
+        anyhow::bail!("Seed file is not a regular file");
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let mut head = Vec::with_capacity(HEAD_LEN);
+    file.by_ref().take(HEAD_LEN as u64).read_to_end(&mut head)?;
+    let viewer = viewer_for(name, &head);
+
+    match viewer {
+        Viewer::Image => {
+            let (fresh, _) = crate::stage::load::open_regular(path)?
+                .context("Seed image is no longer readable")?;
+            let rgb = decode_oriented_rgb(fresh)?;
+            actor.encode_image(rgb, cancel)
+        }
+        Viewer::Audio => {
+            ensure!(
+                audio_vectors_enabled,
+                "Audio encoder module is not installed"
+            );
+            let (fresh, _) = crate::stage::load::open_regular(path)?
+                .context("Seed audio is no longer readable")?;
+            let (_, pcm_16k) = decode_mono_16k_from_file(fresh, path)?;
+            let windows = window_pcm_16k(&pcm_16k);
+            ensure!(!windows.is_empty(), "Empty audio seed file");
+            let mut vectors = Vec::with_capacity(windows.len().min(MAX_SEED_AUDIO_WINDOWS) * WIDTH);
+            for window in windows.into_iter().take(MAX_SEED_AUDIO_WINDOWS) {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                vectors.extend(actor.encode_audio(window.samples, cancel)?);
+            }
+            Ok(vectors)
+        }
+        Viewer::Video => {
+            let (meta, frames) = crate::video::extract_index_frames(path, MAX_SEED_VIDEO_FRAMES)?;
+            ensure!(!frames.is_empty(), "No decodable frames in video seed");
+            let mut vectors = Vec::with_capacity(frames.len() * WIDTH);
+            for frame in frames {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                vectors.extend(actor.encode_image(frame.image, cancel)?);
+            }
+            if meta.has_audio
+                && audio_vectors_enabled
+                && let Ok(Some((fresh, _))) = crate::stage::load::open_regular(path)
+                && let Ok((_, pcm)) = decode_mono_16k_from_file(fresh, path)
+            {
+                for window in window_pcm_16k(&pcm).into_iter().take(3) {
+                    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                    vectors.extend(actor.encode_audio(window.samples, cancel)?);
+                }
+            }
+            Ok(vectors)
+        }
+        Viewer::Markdown | Viewer::Code => {
+            let (mut fresh, _) = crate::stage::load::open_regular(path)?
+                .context("Seed text file is no longer readable")?;
+            let text = read_utf8_document(&mut fresh)?;
+            let passages: Vec<String> = split_passages(&text)
+                .into_iter()
+                .take(MAX_SEED_TEXT_PASSAGES)
+                .map(|(p, _)| format_passage(Path::new(name), p))
+                .collect();
+            ensure!(!passages.is_empty(), "Empty text seed file");
+            let encoded = actor.encode_passages(passages, cancel)?;
+            Ok(encoded.into_iter().flatten().collect())
+        }
+        Viewer::Unsupported => anyhow::bail!("Unsupported seed file format"),
+    }
+}
+
+/// Target metadata describing a local file being encoded into semantic vectors.
+pub(super) struct EncodeTarget<'a> {
+    pub abs_path: &'a Path,
+    pub relative_path: &'a Path,
+    pub kind: MediaKind,
+    pub audio_vectors_enabled: bool,
+}
+
 /// Reads and encodes a local file through the shared [`Actor`], submitting
-/// uncached text passages in small preemption-friendly batches so interactive
-/// queries never wait on a full document.
+/// uncached text passages in small preemption-friendly batches and checkpointing
+/// long text documents, multi-window audio recordings, and video frames per segment.
 pub(super) fn encode_file(
     actor: &Actor<LiveBackend>,
-    mut source: super::index::SourceFile,
-    picture: bool,
+    source: super::index::SourceFile,
+    target: &EncodeTarget<'_>,
     cancel: &Arc<AtomicBool>,
-    relative_path: &Path,
     log: &super::Journal,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<EncodedFile> {
     log.event(
         "encoding",
-        serde_json::json!({"path":relative_path.to_string_lossy(),"image":picture}),
+        serde_json::json!({"path":target.relative_path.to_string_lossy(),"kind":target.kind as u8}),
     )?;
     progress(0, 0);
-    if picture {
-        let rgb = decode_oriented_rgb(source.file)?;
-        let vectors = actor.encode_image(rgb, cancel)?;
-        return Ok(EncodedFile::vectors_only(vectors));
+    match target.kind {
+        MediaKind::Image => {
+            let rgb = decode_oriented_rgb(source.file)?;
+            let vectors = actor.encode_image(rgb, cancel)?;
+            Ok(EncodedFile::vectors_only(vectors))
+        }
+        MediaKind::Audio => {
+            encode_audio_file(actor, source, cancel, target.relative_path, log, progress)
+        }
+        MediaKind::Video => encode_video_file(actor, source, target, cancel, log, progress),
+        MediaKind::Text => {
+            encode_text_file(actor, source, cancel, target.relative_path, log, progress)
+        }
     }
+}
+
+fn encode_text_file(
+    actor: &Actor<LiveBackend>,
+    mut source: super::index::SourceFile,
+    cancel: &Arc<AtomicBool>,
+    relative_path: &Path,
+    log: &super::Journal,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<EncodedFile> {
     let text = read_utf8_document(&mut source.file)?;
     let minified = is_minified_text(&text);
     let passages = split_passages(&text);
@@ -278,6 +402,196 @@ pub(super) fn encode_file(
     Ok(EncodedFile {
         vectors,
         text: Some(text),
+        spans: Vec::new(),
+    })
+}
+
+fn video_frame_digest(timestamp_ms: u64, rgb: &RgbImage) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"video-frame:v1:");
+    hasher.update(timestamp_ms.to_le_bytes());
+    hasher.update(rgb.width().to_le_bytes());
+    hasher.update(rgb.height().to_le_bytes());
+    hasher.update(rgb.as_raw());
+    hasher.finalize().into()
+}
+
+fn encode_video_file(
+    actor: &Actor<LiveBackend>,
+    source: super::index::SourceFile,
+    target: &EncodeTarget<'_>,
+    cancel: &Arc<AtomicBool>,
+    log: &super::Journal,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<EncodedFile> {
+    let (file, cache) = source.into_parts();
+    let (meta, frames) =
+        crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES)?;
+    ensure!(!frames.is_empty(), "No decodable frames in video");
+
+    let audio_windows = if meta.has_audio && target.audio_vectors_enabled {
+        decode_mono_16k_from_file(file, target.relative_path)
+            .map_or_default(|(_, pcm)| window_pcm_16k(&pcm))
+    } else {
+        Vec::new()
+    };
+
+    let total_segments = frames.len() + audio_windows.len();
+    let cache_segments = total_segments > 1;
+    let mut vectors = Vec::with_capacity(total_segments * WIDTH);
+    let mut spans = Vec::with_capacity(total_segments);
+    let mut reused = 0usize;
+    let mut done = 0usize;
+
+    for idx in 0..frames.len() {
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        let start_ms = frames[idx].timestamp_ms;
+        let end_ms = frames
+            .get(idx + 1)
+            .map_or(meta.duration_ms.max(start_ms), |next| next.timestamp_ms)
+            .max(start_ms);
+        let span = SegmentSpan { start_ms, end_ms };
+        let digest = cache_segments.then(|| video_frame_digest(start_ms, &frames[idx].image));
+        let vec = if let Some(digest) = digest
+            && let Some(cached) = cache.cached_digest(&digest)?
+        {
+            reused += 1;
+            cached
+        } else {
+            let encoded = actor.encode_image(frames[idx].image.clone(), cancel)?;
+            if let Some(digest) = digest {
+                cache.store_digest(&digest, &encoded)?;
+            }
+            encoded
+        };
+        vectors.extend(vec);
+        spans.push(span);
+        done += 1;
+        if total_segments > 1 {
+            progress(done, total_segments);
+        }
+    }
+
+    for window in audio_windows {
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        let span = SegmentSpan {
+            start_ms: window.start_ms,
+            end_ms: window.end_ms,
+        };
+        let digest = cache_segments
+            .then(|| audio_window_digest(span.start_ms, span.end_ms, &window.samples));
+        let vec = if let Some(digest) = digest
+            && let Some(cached) = cache.cached_digest(&digest)?
+        {
+            reused += 1;
+            cached
+        } else {
+            let encoded = actor.encode_audio(window.samples, cancel)?;
+            if let Some(digest) = digest {
+                cache.store_digest(&digest, &encoded)?;
+            }
+            encoded
+        };
+        vectors.extend(vec);
+        spans.push(span);
+        done += 1;
+        if total_segments > 1 {
+            progress(done, total_segments);
+        }
+    }
+
+    if cache_segments {
+        log.event(
+            "video_encoded",
+            serde_json::json!({
+                "path": target.relative_path.to_string_lossy(),
+                "frames": frames.len(),
+                "segments": total_segments,
+                "reused": reused,
+            }),
+        )?;
+    }
+
+    let fts_text = meta.fts_text();
+    Ok(EncodedFile {
+        vectors,
+        text: (!fts_text.trim().is_empty()).then_some(fts_text),
+        spans,
+    })
+}
+
+fn audio_window_digest(start_ms: u64, end_ms: u64, samples: &[f32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"audio:v1:");
+    hasher.update(start_ms.to_le_bytes());
+    hasher.update(end_ms.to_le_bytes());
+    for &s in samples {
+        hasher.update(s.to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn encode_audio_file(
+    actor: &Actor<LiveBackend>,
+    source: super::index::SourceFile,
+    cancel: &Arc<AtomicBool>,
+    relative_path: &Path,
+    log: &super::Journal,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<EncodedFile> {
+    let (file, cache) = source.into_parts();
+    let (meta, pcm_16k) = decode_mono_16k_from_file(file, relative_path)?;
+    let windows = window_pcm_16k(&pcm_16k);
+    ensure!(!windows.is_empty(), "Empty audio file");
+
+    let cache_windows = windows.len() > 1;
+    let total_windows = windows.len();
+    let mut vectors = Vec::with_capacity(total_windows * WIDTH);
+    let mut spans = Vec::with_capacity(total_windows);
+    let mut reused = 0usize;
+
+    for (idx, window) in windows.into_iter().enumerate() {
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        let span = SegmentSpan {
+            start_ms: window.start_ms,
+            end_ms: window.end_ms,
+        };
+        let digest =
+            cache_windows.then(|| audio_window_digest(span.start_ms, span.end_ms, &window.samples));
+        let vec = if let Some(digest) = digest
+            && let Some(cached) = cache.cached_digest(&digest)?
+        {
+            reused += 1;
+            cached
+        } else {
+            let encoded = actor.encode_audio(window.samples, cancel)?;
+            if let Some(digest) = digest {
+                cache.store_digest(&digest, &encoded)?;
+            }
+            encoded
+        };
+        vectors.extend(vec);
+        spans.push(span);
+        if total_windows > 1 {
+            progress(idx + 1, total_windows);
+        }
+    }
+
+    if cache_windows {
+        log.event(
+            "audio_encoded",
+            serde_json::json!({
+                "path": relative_path.to_string_lossy(),
+                "windows": total_windows,
+                "reused": reused,
+            }),
+        )?;
+    }
+    let fts_text = meta.fts_text();
+    Ok(EncodedFile {
+        vectors,
+        text: (!fts_text.trim().is_empty()).then_some(fts_text),
+        spans,
     })
 }
 

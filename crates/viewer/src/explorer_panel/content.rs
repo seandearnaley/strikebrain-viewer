@@ -130,6 +130,8 @@ pub(crate) enum IndexEvent {
     ModelState {
         profile: ModelProfile,
         installed: bool,
+        audio_installed: bool,
+        downloading_audio: bool,
         downloading: Option<ModelDownloadState>,
     },
 }
@@ -154,6 +156,7 @@ pub(super) struct Content {
     profile: ModelProfile,
     configured_profile: Option<ModelProfile>,
     installed: bool,
+    audio_installed: bool,
     download: Option<DownloadJob>,
     download_generation: u64,
     download_state: Option<ModelDownloadState>,
@@ -167,6 +170,7 @@ impl Content {
         let installed = store
             .as_deref()
             .is_some_and(|dir| search::installed(dir, profile));
+        let audio_installed = store.as_deref().is_some_and(search::audio_installed);
         Self {
             library: library::Library::new(
                 session.indexing_paused,
@@ -181,6 +185,7 @@ impl Content {
             profile,
             configured_profile: session.model_profile,
             installed,
+            audio_installed,
             download: None,
             download_generation: 0,
             download_state: None,
@@ -237,7 +242,7 @@ impl ExplorerPanel {
 
     /// Starts downloading (or repairing) the optional Compact (Q8) audio encoder
     /// module on a worker thread.
-    pub(super) fn start_audio_download(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_audio_download(&mut self, cx: &mut Context<Self>) {
         self.start_download(DownloadKind::Audio, cx);
     }
 
@@ -346,10 +351,15 @@ impl ExplorerPanel {
             Ok(None) => {
                 let finished_kind = self.content.download.take().map(|job| job.kind);
                 self.content.download_state = None;
-                if let Some(DownloadKind::Core(profile)) = finished_kind
-                    && profile == self.content.profile
-                {
-                    self.content.installed = true;
+                match finished_kind {
+                    Some(DownloadKind::Core(profile)) if profile == self.content.profile => {
+                        self.content.installed = true;
+                    }
+                    Some(DownloadKind::Audio) => {
+                        self.content.audio_installed = true;
+                        self.requeue_library_for_audio();
+                    }
+                    _ => {}
                 }
                 self.schedule_library(cx);
             }
@@ -363,9 +373,16 @@ impl ExplorerPanel {
     }
 
     pub(super) fn emit_model_state(&self, cx: &mut Context<Self>) {
+        let downloading_audio = self
+            .content
+            .download
+            .as_ref()
+            .is_some_and(|job| job.kind == DownloadKind::Audio);
         cx.emit(IndexEvent::ModelState {
             profile: self.content.profile,
             installed: self.content.installed,
+            audio_installed: self.content.audio_installed,
+            downloading_audio,
             downloading: self.content.download_state.clone(),
         });
     }

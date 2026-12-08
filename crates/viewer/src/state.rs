@@ -168,6 +168,10 @@ pub(crate) enum StateEvent {
     FolderAdded,
     /// Global Stage Search was opened or re-invoked (`⌘K`): focus the search input.
     SearchOpened,
+    /// Cross-modal "Find Similar" was invoked on a file: seed Stage Search with it.
+    FindSimilarRequested,
+    /// Back/Forward navigation restored a different Stage Search similarity seed.
+    SearchSeedSynced,
     /// Deferred launch restore updated the sidebar filter query out-of-band.
     FilterSynced,
 }
@@ -187,6 +191,14 @@ pub(crate) struct Before {
 pub(crate) struct PendingMatch {
     pub(crate) path: PathBuf,
     pub(crate) snippet: crate::search::Snippet,
+}
+
+/// Matched millisecond timestamp carried from Stage Search to seek directly
+/// into an audio or video file when it opens on the Stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingSeek {
+    pub(crate) path: PathBuf,
+    pub(crate) timestamp_ms: u64,
 }
 
 /// The application state. See the module docs.
@@ -212,6 +224,11 @@ pub struct AppState {
     fragment: Option<String>,
     pending_link: Option<folders::PendingLink>,
     pending_match: Option<PendingMatch>,
+    pending_seek: Option<PendingSeek>,
+    /// Active example file seeded into Stage Search ("Find Similar"), mirrored for history.
+    search_seed: Option<PathBuf>,
+    /// Example file queued by `find_similar` for `StageSearch` to pick up.
+    pending_similar: Option<PathBuf>,
     /// The tile with keyboard focus in the gallery, by node.
     tile: Option<NodeId>,
     /// Where `tile` was last seen in the gallery: where its focus goes if
@@ -327,6 +344,9 @@ impl AppState {
             fragment: None,
             pending_link: None,
             pending_match: None,
+            pending_seek: None,
+            search_seed: None,
+            pending_similar: None,
             tile: None,
             tile_at: 0,
             gallery_changes: 0,

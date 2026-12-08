@@ -24,6 +24,7 @@ use gpui_kit::{
     Result, ScrollStrategy, Subscription, SvgRenderer, Task, UniformListScrollHandle, Window,
 };
 
+use crate::audio::AudioEngine;
 use crate::explorer_panel::{IndexEvent, ModelDownloadState, WorkerDone};
 use crate::keys::{
     CancelFilter, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
@@ -50,6 +51,7 @@ pub(crate) enum SearchLayout {
 /// Actions emitted by [`StageSearch`] up to [`crate::AppView`].
 pub(crate) enum StageSearchEvent {
     DownloadModel,
+    DownloadAudio,
     CancelDownload,
 }
 
@@ -89,10 +91,23 @@ impl Drop for DoneGuard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BannerState {
+    Installed,
+    Missing,
+    Dismissed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveDownload {
+    for_audio: bool,
+    state: ModelDownloadState,
+}
+
 struct ModelBanner {
-    installed: bool,
-    download: Option<ModelDownloadState>,
-    dismissed: bool,
+    core: BannerState,
+    audio: BannerState,
+    download: Option<ActiveDownload>,
 }
 
 /// Full-width Stage Search entity owned by [`crate::stage::Stage`].
@@ -100,8 +115,13 @@ pub(crate) struct StageSearch {
     state: Entity<AppState>,
     store: Option<PathBuf>,
     profile: ModelProfile,
+    audio_engine: AudioEngine,
+    audition_path: Option<Arc<Path>>,
+    audition_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     input: Entity<InputState>,
+    /// Active example file for cross-modal "Find Similar" retrieval (`ENG-18`).
+    seed: Option<PathBuf>,
     scope: SearchScope,
     /// Most recently browsed subfolder before entering Search, offered as a
     /// quick scope option alongside `All Folders` and each open root.
@@ -123,6 +143,8 @@ pub(crate) struct StageSearch {
     selected: Option<usize>,
     ring: bool,
     hovered: Option<usize>,
+    /// Active hover-scrubbing `(card_index, frame_index)` for video search cards.
+    scrub: Option<(usize, usize)>,
     error: Option<String>,
     job: Option<SearchJob>,
     stopping_workers: Vec<Arc<WorkerDone>>,
@@ -160,6 +182,7 @@ impl StageSearch {
         state: Entity<AppState>,
         session: &crate::Session,
         disk_cache: Option<Arc<DiskCache>>,
+        audio_engine: AudioEngine,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -168,6 +191,7 @@ impl StageSearch {
         let model_installed = store
             .as_deref()
             .is_some_and(|dir| search::installed(dir, profile));
+        let audio_installed = store.as_deref().is_some_and(search::audio_installed);
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files and contents"));
         let subscriptions =
@@ -197,8 +221,12 @@ impl StageSearch {
             state,
             store,
             profile,
+            audio_engine,
+            audition_path: None,
+            audition_task: None,
             focus_handle: cx.focus_handle(),
             input,
+            seed: None,
             scope: SearchScope::AllFolders,
             browsed_folder: None,
             kind: KindFilter::All,
@@ -213,15 +241,24 @@ impl StageSearch {
             pump_queued: false,
             svg: cx.svg_renderer(),
             banner: ModelBanner {
-                installed: model_installed,
+                core: if model_installed {
+                    BannerState::Installed
+                } else {
+                    BannerState::Missing
+                },
+                audio: if audio_installed {
+                    BannerState::Installed
+                } else {
+                    BannerState::Missing
+                },
                 download: None,
-                dismissed: false,
             },
             results: Results::default(),
             visible: Vec::new(),
             selected: None,
             ring: false,
             hovered: None,
+            scrub: None,
             error: None,
             job: None,
             stopping_workers: Vec::new(),
@@ -250,18 +287,103 @@ impl StageSearch {
             input.select_all(window, cx);
         });
         let stale = std::mem::take(&mut self.workspace_dirty);
-        if stale
-            || (!self.query_text(cx).is_empty() && self.job.is_none() && self.phase1_task.is_none())
+        if stale || (self.has_active_query(cx) && self.job.is_none() && self.phase1_task.is_none())
         {
             self.run_search(cx);
         }
         cx.notify();
     }
 
-    /// Stops background thumbnail reads when leaving Stage Search while keeping
-    /// the query, results, and scroll state warm for Back navigation.
+    /// Starts a cross-modal "Find Similar" query seeded by `path`, resetting
+    /// the query box and modality tabs to `All` while keeping scope intact so
+    /// the user can refine with optional text or modality pills.
+    pub(crate) fn start_find_similar(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_browsed_folder(cx);
+        self.seed = Some(path);
+        self.kind = KindFilter::All;
+        self.order = Order::Relevance;
+        self.scroll = UniformListScrollHandle::new();
+        self.input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        self.run_search(cx);
+        cx.notify();
+    }
+
+    /// Synchronizes the active similarity seed when Back/Forward history jumps
+    /// between different `Step::Search` entries.
+    pub(crate) fn sync_seed_from_history(&mut self, seed: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.seed != seed {
+            self.seed = seed;
+            self.scroll = UniformListScrollHandle::new();
+            self.run_search(cx);
+            cx.notify();
+        }
+    }
+
+    /// Dismisses the active "Find Similar" seed chip and refreshes results.
+    pub(super) fn clear_seed(&mut self, cx: &mut Context<Self>) {
+        if self.seed.take().is_some() {
+            self.state.update(cx, AppState::clear_search_seed);
+            self.scroll = UniformListScrollHandle::new();
+            self.run_search(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn has_active_query(&self, cx: &App) -> bool {
+        !self.query_text(cx).is_empty() || self.seed.is_some()
+    }
+
+    /// Stops background thumbnail reads and any inline hover audition when
+    /// leaving Stage Search while keeping the query, results, and scroll warm.
     pub(crate) fn on_hidden(&mut self) {
         self.stop_thumbs();
+        self.audition_task = None;
+        if let Some(path) = self.audition_path.take()
+            && self.audio_engine.is_playing_path(&path)
+        {
+            self.audio_engine.stop();
+        }
+    }
+
+    pub(super) fn toggle_audition(
+        &mut self,
+        path: Arc<Path>,
+        start_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.audio_engine.is_playing_path(&path) {
+            self.audio_engine.stop();
+            self.audition_task = None;
+            self.audition_path = None;
+            cx.notify();
+            return;
+        }
+        if let Some(prev) = self.audition_path.take()
+            && self.audio_engine.is_playing_path(&prev)
+        {
+            self.audio_engine.stop();
+        }
+        let engine = self.audio_engine.clone();
+        let decode_path = Arc::clone(&path);
+        self.audition_path = Some(Arc::clone(&path));
+        self.audition_task = Some(cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_spawn(async move { crate::audio::decode_audio(&decode_path, 48).ok() })
+                .await;
+            if let Some(decoded) = decoded {
+                engine.load(path, &decoded, start_ms, true);
+                let _alive = this.update(cx, |_, cx| cx.notify());
+            }
+        }));
+        cx.notify();
     }
 
     /// Handles indexing and model lifecycle events forwarded from [`crate::explorer_panel::ExplorerPanel`].
@@ -281,7 +403,7 @@ impl StageSearch {
                         .commands
                         .send(search::library::Read::Reconciled(delta.clone()));
                 } else if self.state.read(cx).shows_search() {
-                    if !self.query_text(cx).is_empty() {
+                    if self.has_active_query(cx) {
                         self.run_search(cx);
                     }
                 } else {
@@ -303,21 +425,41 @@ impl StageSearch {
             IndexEvent::ModelState {
                 profile,
                 installed,
+                audio_installed,
+                downloading_audio,
                 downloading,
             } => {
                 let profile_changed = self.profile != *profile;
-                let became_installed = !self.banner.installed && *installed;
-                let removed = self.banner.installed && !*installed;
+                let was_installed = self.banner.core == BannerState::Installed;
+                let was_audio = self.banner.audio == BannerState::Installed;
+                let became_installed = !was_installed && *installed;
+                let removed = was_installed && !*installed;
+                let audio_changed = was_audio != *audio_installed;
                 self.profile = *profile;
-                self.banner.installed = *installed;
-                self.banner.download.clone_from(downloading);
+                self.banner.core = if *installed {
+                    BannerState::Installed
+                } else if profile_changed || was_installed {
+                    BannerState::Missing
+                } else {
+                    self.banner.core
+                };
+                self.banner.audio = if *audio_installed {
+                    BannerState::Installed
+                } else if profile_changed || was_audio {
+                    BannerState::Missing
+                } else {
+                    self.banner.audio
+                };
+                self.banner.download = downloading.as_ref().map(|state| ActiveDownload {
+                    for_audio: *downloading_audio,
+                    state: state.clone(),
+                });
                 if profile_changed {
-                    self.banner.dismissed = false;
                     self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 }
-                if profile_changed || became_installed || removed {
+                if profile_changed || became_installed || removed || audio_changed {
                     self.stop_job();
-                    if self.state.read(cx).shows_search() && !self.query_text(cx).is_empty() {
+                    if self.state.read(cx).shows_search() && self.has_active_query(cx) {
                         self.run_search(cx);
                     } else {
                         self.workspace_dirty = true;
@@ -366,13 +508,13 @@ impl StageSearch {
             return;
         }
         if workspace_changed || std::mem::take(&mut self.workspace_dirty) {
-            if self.query_text(cx).is_empty() {
+            if self.has_active_query(cx) {
+                self.run_search(cx);
+            } else {
                 self.results = Results::default();
                 self.visible.clear();
                 self.selected = None;
                 cx.notify();
-            } else {
-                self.run_search(cx);
             }
         } else {
             // Selection state (checkboxes) may have changed; redraw cards/rows.
@@ -423,8 +565,14 @@ impl StageSearch {
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let text = self.query_text(cx);
+        let seed = self.seed.clone();
         self.error = None;
-        if text.is_empty() {
+        let query = Query {
+            text,
+            kind: self.kind,
+            seed,
+        };
+        if query.is_empty() {
             self.search_generation += 1;
             self.stop_job();
             self.phase1_task = None;
@@ -432,6 +580,7 @@ impl StageSearch {
             self.visible.clear();
             self.selected = None;
             self.hovered = None;
+            self.scrub = None;
             self.stop_thumbs();
             cx.notify();
             return;
@@ -446,12 +595,8 @@ impl StageSearch {
             )
         };
         self.reconcile_scope(&roots);
-        let query = Query {
-            text,
-            kind: self.kind,
-        };
 
-        if !self.banner.installed {
+        if self.banner.core != BannerState::Installed {
             self.run_phase1_only(roots, tree, query, cx);
             return;
         }
@@ -498,24 +643,38 @@ impl StageSearch {
             let outcome = cx
                 .background_spawn(async move {
                     let mut guard = memory_fts.lock().unwrap_or_else(PoisonError::into_inner);
-                    search::hybrid::phase1_lexical_live(
-                        store.as_deref(),
-                        profile,
-                        &roots,
-                        &scope,
-                        tree.as_deref(),
-                        &query,
-                        &mut guard,
-                        &cancel,
-                    )
-                    .map(|(_, _, hits)| Results {
-                        query,
-                        hits,
-                        complete: true,
-                        semantic_pending: false,
-                        ..Results::default()
-                    })
-                    .map_err(|e| format!("{e:#}"))
+                    if query.seed.is_some() {
+                        search::hybrid::find_similar_cached(
+                            store.as_deref(),
+                            profile,
+                            &roots,
+                            &scope,
+                            tree.as_deref(),
+                            &query,
+                            &mut guard,
+                            &cancel,
+                        )
+                        .map_err(|e| format!("{e:#}"))
+                    } else {
+                        search::hybrid::phase1_lexical_live(
+                            store.as_deref(),
+                            profile,
+                            &roots,
+                            &scope,
+                            tree.as_deref(),
+                            &query,
+                            &mut guard,
+                            &cancel,
+                        )
+                        .map(|(_, _, hits)| Results {
+                            query,
+                            hits,
+                            complete: true,
+                            semantic_pending: false,
+                            ..Results::default()
+                        })
+                        .map_err(|e| format!("{e:#}"))
+                    }
                 })
                 .await;
             let _alive = this.update(cx, |this, cx| {
@@ -688,18 +847,22 @@ impl StageSearch {
         };
         let path = hit.path.clone();
         let snippet = hit.snippet.clone();
+        let timestamp_ms = hit.span.map(|s| s.start_ms);
         self.selected = Some(index);
         self.state.update(cx, |state, cx| {
-            state.open_search_hit(&path, snippet, present, cx);
+            state.open_search_hit(&path, snippet, timestamp_ms, present, cx);
         });
     }
 
     fn submit_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query_text(cx);
-        if query.is_empty() {
+        if query.is_empty() && self.seed.is_none() {
             return;
         }
-        if self.results.query.text == query && !self.visible.is_empty() {
+        if self.results.query.text == query
+            && self.results.query.seed == self.seed
+            && !self.visible.is_empty()
+        {
             let ix = self.selected.unwrap_or(0).min(self.visible.len() - 1);
             self.open_hit(ix, false, cx);
         } else {
@@ -741,12 +904,14 @@ impl StageSearch {
     }
 
     fn cancel_input(&mut self, _: &CancelFilter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input.read(cx).value().is_empty() {
-            self.state.update(cx, AppState::close_search);
-        } else {
+        if !self.input.read(cx).value().is_empty() {
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.run_search(cx);
+        } else if self.seed.is_some() {
+            self.clear_seed(cx);
+        } else {
+            self.state.update(cx, AppState::close_search);
         }
     }
 
@@ -826,8 +991,21 @@ impl StageSearch {
             (false, Some(was)) if was == index => None,
             (false, was) => was,
         };
-        if next != self.hovered {
+        let scrub_cleared = if !hovered && self.scrub.is_some_and(|(ix, _)| ix == index) {
+            self.scrub = None;
+            true
+        } else {
+            false
+        };
+        if next != self.hovered || scrub_cleared {
             self.hovered = next;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn scrub_video(&mut self, index: usize, frame_idx: usize, cx: &mut Context<Self>) {
+        if self.scrub != Some((index, frame_idx)) {
+            self.scrub = Some((index, frame_idx));
             cx.notify();
         }
     }
@@ -897,7 +1075,11 @@ impl StageSearch {
             let start = rows.start * grid.columns;
             let end = (rows.end * grid.columns).min(self.visible.len());
             for hit in self.visible.get(start..end).into_iter().flatten() {
-                if self.layout == SearchLayout::List && !hit.image {
+                if self.layout == SearchLayout::List
+                    && !hit.is_image()
+                    && !hit.is_audio()
+                    && !hit.is_video()
+                {
                     continue;
                 }
                 if !hit.path.is_absolute() {
@@ -972,5 +1154,238 @@ impl StageSearch {
             cx.drop_image(image, Some(window));
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext, px, size};
+
+    use crate::{AppView, Launch, Session, StageView};
+
+    fn open_seeded_similar_workspace(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        AnyWindowHandle,
+        Entity<AppView>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let seed_wav = root.join("kick_808.wav");
+        let close_wav = root.join("kick_909.wav");
+        let close_img = root.join("drum_machine.png");
+        let far_txt = root.join("unrelated.txt");
+
+        crate::audio::decode::write_test_wav(
+            &seed_wav,
+            16_000,
+            1,
+            &[1200i16; 1600],
+            Some(128.0),
+            None,
+        )
+        .unwrap();
+        crate::audio::decode::write_test_wav(
+            &close_wav,
+            16_000,
+            1,
+            &[900i16; 1600],
+            Some(128.0),
+            None,
+        )
+        .unwrap();
+        image::RgbImage::from_pixel(24, 24, image::Rgb([220, 80, 40]))
+            .save(&close_img)
+            .unwrap();
+        std::fs::write(&far_txt, "Completely unrelated shopping note.\n").unwrap();
+
+        let make_vec = |a: usize, b: usize, w: f32| -> Vec<f32> {
+            let mut v = vec![0.0_f32; crate::search::backend::WIDTH];
+            v[a] = w;
+            v[b] = (1.0 - w * w).sqrt();
+            v
+        };
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&seed_wav, make_vec(0, 1, 1.0), Vec::new()),
+                (&close_wav, make_vec(0, 1, 0.96), Vec::new()),
+                (&close_img, make_vec(0, 1, 0.89), Vec::new()),
+                (&far_txt, make_vec(4, 5, 1.0), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let session = Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Session::default()
+        };
+        let window_handle = cx.add_window(|window, cx| {
+            window.resize(size(px(1100.), px(720.)));
+            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
+        });
+        cx.run_until_parked();
+        let view = window_handle.root(cx).unwrap();
+        (dir, store, *window_handle, view)
+    }
+
+    fn trigger_find_similar_from_audio_stage(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<AppView>,
+    ) {
+        let kick_row = cx.read_entity(view, |v, cx| {
+            let state = v.state().read(cx);
+            let e = state.explorer().unwrap();
+            e.rows()
+                .iter()
+                .copied()
+                .find(|&id| e.tree().name(id) == "kick_808.wav")
+                .unwrap()
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("row", kick_row.index()), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("stage-audio").visible());
+            w.click("stage-find-similar", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn find_similar_end_to_end_cross_modal_and_modality_filtering(cx: &mut TestAppContext) {
+        let (_dir, _store, handle, view) = open_seeded_similar_workspace(cx);
+        trigger_find_similar_from_audio_stage(cx, handle, &view);
+
+        // Stage Search opens with removable seed chip and cross-modal hits.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("search-seed-chip").label(),
+                Some("Similar to: kick_808.wav")
+            );
+            assert_eq!(w.find(("search-hit", 0usize)).label(), Some("kick_909.wav"));
+            assert_eq!(
+                w.find(("search-hit", 1usize)).label(),
+                Some("drum_machine.png")
+            );
+            assert!(w.try_find(("search-hit", 2usize)).is_none());
+            // Modality pill filtering: Images (index 1) keeps only `drum_machine.png`.
+            w.within("search-kind").click(ElementId::from(1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(("search-hit", 0usize)).label(),
+                Some("drum_machine.png")
+            );
+            assert!(w.try_find(("search-hit", 1usize)).is_none());
+            // Dismissing the chip via `×` clears the similarity search.
+            w.click("search-seed-clear", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("search-seed-chip").is_none());
+            assert!(w.find("search-idle").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn find_similar_history_preserves_seed_across_open_and_chained_similar(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, _store, handle, view) = open_seeded_similar_workspace(cx);
+        trigger_find_similar_from_audio_stage(cx, handle, &view);
+
+        // Open `kick_909.wav`, then Go Back: restores Stage Search with seed intact.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("search-hit", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, cx| v.state().read(cx).stage_view()),
+            StageView::FolderFile
+        );
+        cx.update_window(handle, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::keys::GoBack), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("search-seed-chip").label(),
+                Some("Similar to: kick_808.wav")
+            );
+            w.right_click(("search-hit", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Chaining Find Similar from a hit pushes a second seed onto Back/Forward history.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let mut controls = w.within("popup-menu");
+            let id = controls
+                .find_by_label("Find Similar")
+                .path()
+                .last()
+                .cloned()
+                .expect("menu item id");
+            controls.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("search-seed-chip").label(),
+                Some("Similar to: drum_machine.png")
+            );
+            w.dispatch_action(Box::new(crate::keys::GoBack), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("search-seed-chip").label(),
+                Some("Similar to: kick_808.wav")
+            );
+            w.dispatch_action(Box::new(crate::keys::GoForward), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("search-seed-chip").label(),
+                Some("Similar to: drum_machine.png")
+            );
+        })
+        .unwrap();
     }
 }

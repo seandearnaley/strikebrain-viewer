@@ -139,8 +139,11 @@ impl ExplorerPanel {
                         });
                     }
                     // The gallery's, search's, and the window's own.
-                    StateEvent::RevealTile | StateEvent::FolderAdded | StateEvent::SearchOpened => {
-                    }
+                    StateEvent::RevealTile
+                    | StateEvent::FolderAdded
+                    | StateEvent::SearchOpened
+                    | StateEvent::FindSimilarRequested
+                    | StateEvent::SearchSeedSynced => {}
                 },
             ),
             cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
