@@ -17,6 +17,16 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTag};
 use symphonia_opus::OpusDecoder;
 
+fn open_audio(path: &Path) -> Result<File> {
+    let (file, meta) = crate::stage::load::open_regular(path)?
+        .with_context(|| format!("Not a regular audio file: {}", path.display()))?;
+    anyhow::ensure!(
+        meta.len() <= AUDIO_FILE_LIMIT,
+        "audio file exceeds size limit"
+    );
+    Ok(file)
+}
+
 /// Maximum audio file size opened by the Stage waveform player: 256 MB.
 pub(crate) const AUDIO_FILE_LIMIT: u64 = 256 * 1024 * 1024;
 
@@ -174,7 +184,7 @@ fn codec_label(id: AudioCodecId) -> &'static str {
 /// Fast header-only probe that reads container specs & tags without decoding
 /// audio packets.
 pub(crate) fn probe_audio_metadata(path: &Path) -> Result<AudioMetadata> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file = open_audio(path)?;
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
@@ -237,9 +247,7 @@ pub(crate) fn probe_audio_metadata(path: &Path) -> Result<AudioMetadata> {
 /// Decodes an audio file into interleaved `f32` PCM samples, technical +
 /// musical metadata, and `bins` waveform peak/RMS buckets.
 pub(crate) fn decode_audio(path: &Path, bins: usize) -> Result<DecodedAudio> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let len = file.metadata()?.len();
-    anyhow::ensure!(len <= AUDIO_FILE_LIMIT, "audio file exceeds size limit");
+    let file = open_audio(path)?;
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -726,7 +734,7 @@ fn parse_bpm_number(raw: &str) -> Option<u32> {
 /// Scans RIFF WAV sub-chunks for optional `acid` (BPM) and `smpl` (loop points)
 /// chunks commonly embedded in commercial sample libraries.
 fn apply_riff_chunks(path: &Path, meta: &mut AudioMetadata) {
-    let Ok(mut file) = File::open(path) else {
+    let Ok(mut file) = open_audio(path) else {
         return;
     };
     apply_riff_chunks_reader(&mut file, meta);

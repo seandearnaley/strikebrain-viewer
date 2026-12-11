@@ -2,7 +2,6 @@
 //! vectors and identifying metadata commit together, including on pause.
 mod related;
 use std::fs::{self, File, Metadata};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -18,7 +17,7 @@ use super::fts;
 use super::pack::ModelProfile;
 use super::results::{MatchProvenance, MediaKind, SegmentSpan};
 use super::{Entry, Hit};
-use crate::stage::load::{TEXT_LIMIT, open_regular};
+use crate::stage::load::open_regular;
 
 const SCHEMA_VERSION: &str = "2";
 
@@ -101,7 +100,6 @@ pub(super) struct Index {
     root: PathBuf,
     _lock: File,
     related: related::Related,
-    reconciled: Option<KindFilter>,
 }
 
 fn index_dir(base: &Path, profile: ModelProfile) -> PathBuf {
@@ -170,7 +168,7 @@ impl Index {
             "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, vectors BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS partial_text(path TEXT NOT NULL, digest BLOB NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(path,digest)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-             CREATE TEMP TABLE seen(path TEXT PRIMARY KEY) WITHOUT ROWID;",
+             CREATE TEMP TABLE seen(path TEXT PRIMARY KEY, keep_vectors INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;",
         )?;
         verify_or_seed_meta(&tx, profile)?;
         tx.execute_batch(
@@ -229,7 +227,6 @@ impl Index {
             root: root.to_owned(),
             _lock: lock,
             related: related::Related::new(base, profile, root),
-            reconciled: None,
         })
     }
 
@@ -259,14 +256,14 @@ impl Index {
         } else {
             format!("{relative}{}", std::path::MAIN_SEPARATOR)
         };
-        if self.reconciled == Some(kind) {
-            return Ok(Vec::new());
-        }
         let tx = self.db.transaction()?;
         let removed_keys = if kind == KindFilter::All {
             let stale = {
                 let mut stmt = tx.prepare(
-                    "SELECT path FROM files WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
+                    "DELETE FROM files
+                     WHERE NOT EXISTS (SELECT 1 FROM seen WHERE seen.path=files.path AND keep_vectors)
+                       AND (?1 = '' OR substr(path,1,length(?1)) = ?1)
+                     RETURNING path",
                 )?;
                 let mut rows = stmt.query([&prefix])?;
                 let mut stale = Vec::new();
@@ -276,10 +273,6 @@ impl Index {
                 stale
             };
             tx.execute(
-                "DELETE FROM files WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
-                [&prefix],
-            )?;
-            tx.execute(
                 "DELETE FROM partial_text WHERE (?1 = '' OR substr(path,1,length(?1)) = ?1)",
                 [&prefix],
             )?;
@@ -288,7 +281,9 @@ impl Index {
         } else {
             let stale = {
                 let mut stmt = tx.prepare(
-                    "SELECT path, image, media_kind FROM files WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
+                    "SELECT path, image, media_kind FROM files
+                     WHERE NOT EXISTS (SELECT 1 FROM seen WHERE seen.path=files.path AND keep_vectors)
+                       AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
                 )?;
                 let mut rows = stmt.query([&prefix])?;
                 let mut stale = Vec::new();
@@ -308,12 +303,13 @@ impl Index {
             for key in &stale {
                 tx.prepare_cached("DELETE FROM files WHERE path = ?")?
                     .execute([key])?;
-                fts::delete_text(&tx, key)?;
+                tx.prepare_cached(
+                    "DELETE FROM text_docs WHERE path=?1 AND NOT EXISTS (SELECT 1 FROM seen WHERE path=?1)",
+                )?.execute([key])?;
             }
             stale
         };
         tx.commit()?;
-        self.reconciled = Some(kind);
         Ok(removed_keys
             .into_iter()
             .map(|key| self.root.join(key))
@@ -366,10 +362,15 @@ impl Index {
         ensure!(meta.is_file(), "File is no longer a regular file");
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
-        backfill_audio_metadata(&self.db, path, key, size, stamp)?;
+        backfill_lexical(&self.db, MediaKind::Audio, path, key, size, stamp)?;
+        // The metadata is current, but a previous installation of the audio
+        // encoder may have left vectors for a different recording at this path.
         self.db
-            .prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
-            .execute([key])?;
+            .prepare_cached(
+                "INSERT OR IGNORE INTO seen(path, keep_vectors)
+                 VALUES(?1, EXISTS(SELECT 1 FROM files WHERE path=?1 AND size=?2 AND mtime=?3))",
+            )?
+            .execute(params![key, size, stamp])?;
         Ok(())
     }
 
@@ -404,9 +405,9 @@ impl Index {
             span: None,
         };
         let fast_hit_sql = if require_audio_vec {
-            "INSERT OR IGNORE INTO seen SELECT path FROM files WHERE path=? AND size=? AND mtime=? AND COALESCE(audio_vec, 0) = 1"
+            "INSERT OR IGNORE INTO seen(path) SELECT path FROM files WHERE path=? AND size=? AND mtime=? AND COALESCE(audio_vec, 0) = 1"
         } else {
-            "INSERT OR IGNORE INTO seen SELECT path FROM files WHERE path=? AND size=? AND mtime=?"
+            "INSERT OR IGNORE INTO seen(path) SELECT path FROM files WHERE path=? AND size=? AND mtime=?"
         };
         if !read_cached
             && self
@@ -472,7 +473,7 @@ impl Index {
                 .execute([key])?;
         }
         self.db
-            .prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
+            .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
             .execute([key])?;
         Ok(Some(Entry {
             hit,
@@ -532,7 +533,9 @@ impl Index {
             audio_vec,
         )?;
         if let Some(text) = encoded.text {
-            if !text.trim().is_empty() {
+            if text.trim().is_empty() {
+                fts::delete_text(&self.db, key)?;
+            } else {
                 fts::upsert_text(&self.db, key, size, stamp, &text)?;
             }
         } else {
@@ -961,61 +964,15 @@ fn backfill_lexical(
     size: i64,
     stamp: i64,
 ) -> Result<()> {
-    match kind {
-        MediaKind::Text => backfill_text(db, path, key, size, stamp),
-        MediaKind::Audio => backfill_audio_metadata(db, path, key, size, stamp),
-        MediaKind::Image | MediaKind::Video => Ok(()),
-    }
-}
-
-/// Populates FTS5 with header audio metadata (tags, BPM, key, codec) without
-/// decoding PCM packets or invoking neural inference.
-fn backfill_audio_metadata(
-    db: &Connection,
-    path: &Path,
-    key: &str,
-    size: i64,
-    stamp: i64,
-) -> Result<()> {
-    if fts::has_current_text(db, key, size, stamp)? {
+    if kind == MediaKind::Image || fts::has_current_text(db, key, size, stamp)? {
         return Ok(());
     }
-    let Ok(meta) = crate::audio::probe_audio_metadata(path) else {
-        return Ok(());
-    };
-    let text = meta.fts_text();
-    if !text.trim().is_empty() {
-        fts::upsert_text(db, key, size, stamp, &text)?;
+    if let Some(text) = fts::read_document(path, kind, size, stamp) {
+        fts::upsert_text(db, key, size, stamp, &text)
+    } else {
+        // The same key can have old content even if the new file has no tags.
+        fts::delete_text(db, key)
     }
-    Ok(())
-}
-
-/// Populates FTS5 for an already-vectorized text file when upgrading from a
-/// pre-FTS5 index or reusing vectors from a related index, without invoking
-/// neural inference.
-fn backfill_text(db: &Connection, path: &Path, key: &str, size: i64, stamp: i64) -> Result<()> {
-    if fts::has_current_text(db, key, size, stamp)? {
-        return Ok(());
-    }
-    if u64::try_from(size).is_err_and(|_| true)
-        || u64::try_from(size).unwrap_or(u64::MAX) > TEXT_LIMIT
-    {
-        return Ok(());
-    }
-    let Ok(Some((file, _))) = open_regular(path) else {
-        return Ok(());
-    };
-    let mut bytes = Vec::new();
-    if file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes).is_err() {
-        return Ok(());
-    }
-    if bytes.len() as u64 > TEXT_LIMIT || bytes.contains(&0) {
-        return Ok(());
-    }
-    if let Ok(text) = std::str::from_utf8(&bytes) {
-        fts::upsert_text(db, key, size, stamp, text)?;
-    }
-    Ok(())
 }
 
 fn decode_vectors(bytes: &[u8], fmt: VecFormat) -> Result<Vec<f16>> {
@@ -1316,6 +1273,32 @@ mod library_tests {
     }
 
     #[test]
+    fn consecutive_scopes_of_the_same_kind_prune_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let store = tmp.path().join("store");
+        let profile = ModelProfile::CompactQ8;
+        let folders = [root.join("album"), root.join("album-2")];
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        for folder in &folders {
+            fs::create_dir_all(folder).unwrap();
+            let file = folder.join("old.txt");
+            fs::write(&file, "obsolete").unwrap();
+            db.vectors(&file, |_| Ok(vec![0.5; WIDTH])).unwrap();
+            fs::remove_file(&file).unwrap();
+        }
+        drop(db);
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        for folder in &folders {
+            assert_eq!(
+                db.reconcile_scope(folder, KindFilter::All).unwrap(),
+                [folder.join("old.txt")]
+            );
+        }
+        assert!(db.cached().unwrap().is_empty());
+    }
+
+    #[test]
     fn scoped_maintenance_keeps_siblings_and_reopens_an_image_with_no_extension() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
@@ -1545,6 +1528,121 @@ mod library_tests {
         assert_eq!(reloaded[0].hit.kind, MediaKind::Audio);
         assert_eq!(reloaded[0].spans, spans);
         assert_eq!(reloaded[0].vectors.len(), 3 * WIDTH);
+    }
+
+    #[test]
+    fn metadata_only_pass_retires_vectors_for_changed_audio_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("audio");
+        fs::create_dir(&root).unwrap();
+        let store = tmp.path().join("store");
+        let changed = root.join("changed.wav");
+        let kept = root.join("kept.wav");
+        let profile = ModelProfile::CompactQ8;
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        for path in [&changed, &kept] {
+            crate::audio::decode::write_test_wav(path, 16_000, 1, &[0; 800], Some(120.0), None)
+                .unwrap();
+            db.vectors(path, |_| Ok(vec![0.5; WIDTH])).unwrap();
+        }
+        drop(db);
+        crate::audio::decode::write_test_wav(&changed, 16_000, 1, &[10; 1600], Some(129.0), None)
+            .unwrap();
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        for path in [&changed, &kept] {
+            db.index_audio_metadata_only(path).unwrap();
+        }
+        assert_eq!(
+            db.reconcile(KindFilter::All).unwrap(),
+            std::slice::from_ref(&changed)
+        );
+        let entries = db.cached().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].hit.path, kept);
+        drop(db);
+        let hits = fts::query_root(
+            &store,
+            profile,
+            &root,
+            &root,
+            "129bpm",
+            KindFilter::Audio,
+            5,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hit.path, changed);
+    }
+
+    #[test]
+    fn cached_video_backfills_metadata_without_reencoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("videos");
+        fs::create_dir(&root).unwrap();
+        let store = tmp.path().join("store");
+        let path = root.join("scene.mkv");
+        crate::video::decode::write_test_mkv(&path, &[(0, image::RgbImage::new(160, 90))], None)
+            .unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        db.vectors(&path, |_| Ok(vec![0.5; WIDTH])).unwrap();
+        fts::delete_text(&db.db, "scene.mkv").unwrap();
+        drop(db);
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        db.checkpoint(&path, MediaKind::Video, false, false, |_| {
+            panic!("cache miss")
+        })
+        .unwrap();
+        drop(db);
+        let hits = fts::query_root(
+            &store,
+            profile,
+            &root,
+            &root,
+            "160x90",
+            KindFilter::Video,
+            5,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hit.path, path);
+    }
+
+    #[test]
+    fn empty_replacement_removes_previous_search_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("docs");
+        fs::create_dir(&root).unwrap();
+        let store = tmp.path().join("store");
+        let path = root.join("doc.txt");
+        let profile = ModelProfile::CompactQ8;
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        fs::write(&path, "obsolete").unwrap();
+        db.vectors(&path, |_| Ok(vec![0.5; WIDTH])).unwrap();
+        fs::write(&path, " ").unwrap();
+        db.checkpoint(&path, MediaKind::Text, true, false, |_| {
+            Ok(EncodedFile {
+                vectors: vec![0.2; WIDTH],
+                text: Some(" ".into()),
+                spans: Vec::new(),
+            })
+        })
+        .unwrap();
+        db.check_fts_integrity_for_test().unwrap();
+        drop(db);
+        assert!(
+            fts::query_root(
+                &store,
+                profile,
+                &root,
+                &root,
+                "obsolete",
+                KindFilter::All,
+                5
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]

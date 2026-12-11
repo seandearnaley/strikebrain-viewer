@@ -8,7 +8,7 @@ The [releases page](https://github.com/seandearnaley/strikebrain-viewer/releases
 
 - **macOS, Apple silicon:** `Strikebrain-Viewer-<version>-macos-arm64.dmg`. Open it and drag the app to Applications.
 - **Debian and Ubuntu:** `strikebrain-viewer_<version>_amd64.deb`. Install it with `sudo apt install ./strikebrain-viewer_<version>_amd64.deb`.
-- **Other Linux, x86-64:** `strikebrain-viewer-<version>-linux-x86_64.tar.gz`, laid out as `bin/` and `share/`. Unpack it into `~/.local` with `tar -xzf <file> -C ~/.local --strip-components=1`. It needs the xcb, xkbcommon and Wayland client libraries and a Vulkan driver, which a desktop already has.
+- **Other Linux, x86-64:** `strikebrain-viewer-<version>-linux-x86_64.tar.gz`, laid out as `bin/`, `lib/` and `share/`. Unpack it into `~/.local` with `tar -xzf <file> -C ~/.local --strip-components=1`. It needs the xcb, xkbcommon, ALSA and Wayland client libraries and a Vulkan driver.
 - **Windows, x64:** `Strikebrain-Viewer-<version>-windows-x64-setup.exe` installs it for you alone, with a Start menu entry and no administrator prompt. `strikebrain-viewer-<version>-windows-x64.zip` holds the same program to unpack and run anywhere.
 
 The macOS image is signed with a Developer ID and notarized by Apple; the Windows installer and program are signed through Azure Artifact Signing. `SHA256SUMS` lists each file's checksum, and `gh attestation verify <file> -R seandearnaley/strikebrain-viewer` checks that GitHub built it from this repository.
@@ -26,6 +26,8 @@ The app checks GitHub's latest release about 5 seconds after launch and then onc
 
 Needs the toolchain in `rust-toolchain.toml` (rustup installs it). It is developed on macOS on Apple silicon; CI builds and tests it on Linux and Windows. On Linux, install the libraries `.github/workflows/ci.yml` lists.
 
+For Compact semantic search in a source build, run `just fetch-ort` from the repository root before launching. It downloads the pinned ONNX Runtime for Apple silicon macOS or x64 Linux or Windows. You can also point `ORT_DYLIB_PATH` at an existing runtime library. Packaged builds include the library. Filename and full-text search work without it.
+
 ```sh
 cargo run -p viewer -- ~/some/folder ~/another   # open these folders
 cargo run -p viewer -- ~/Downloads/photo.jpg     # reopen the last folders, and show this file
@@ -40,15 +42,17 @@ Click a folder in the sidebar to preview its contents. Up and Down preview each 
 
 Press **⌘K** (Ctrl+K on Windows and Linux) or click **Search** in the title bar to open full-width hybrid search across all added folders. Phase 1 matches filenames, paths, text file bodies (SQLite FTS5), and audio metadata/tags immediately with no model installed. When the local semantic model is installed, Phase 2 adds neural embeddings across images, text, audio, and video, fused via Reciprocal Rank Fusion (RRF). Narrow results by folder scope or modality (**All**, **Images**, **Audio**, **Video**, **Text**), sort by relevance, name, modification time, or size, and toggle between **Grid** and **List** views.
 
-On first use, **Download Model** installs the default **Compact (Q8)** EmbeddingGemma 2 profile (ONNX Runtime, ~640 MB) with an optional Audio encoder module for semantic audio/soundtrack search; **Full (BF16)** remains available in **Indexes**. Right-click any file (or click **Similar** in the image, audio, or video viewer) for cross-modal **Find Similar** search with optional text refinement. Files and queries stay on your device.
+On first use, **Download Model** installs the default **Compact (Q8)** EmbeddingGemma 2 profile (ONNX Runtime, about 542 MB) with an optional 340 MB audio encoder for semantic audio and soundtrack search. **Full (BF16)** remains available in **Indexes**. Right-click any file (or click **Similar** in the image, audio, or video viewer) for cross-modal **Find Similar** search with optional text refinement. Files and queries stay on your device.
 
-Adding a top-level folder prepares its media and text in the background; reopening the viewer checks for changes incrementally and saves per-segment checkpoints so interrupted passes resume without redoing finished work. **Indexes** in the sidebar (or **More → Manage Indexes…**) opens the Index Settings overlay for model profiles, folder progress, skipped files, pause/resume, and index cleanup. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
+With a model installed and automatic indexing enabled, adding a top-level folder prepares its media and text in the background. Reopening the viewer checks for changes incrementally and saves per-segment checkpoints so interrupted passes resume without redoing finished work. **Indexes** in the sidebar (or **More → Manage Indexes…**) opens the Index Settings overlay for model profiles, folder progress, skipped files, pause/resume, and index cleanup. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
 
 **Show Diagnostic Log** in Index Settings reveals `content-search/diagnostics/search.jsonl` in the app’s local data directory. It records worker starts and exits, file paths and errors, elapsed times, long-document progress, and result-ranking timings. It keeps the current and previous log, up to 4 MiB each. Logging is local. If you share a log for troubleshooting, it contains names and paths from your library.
 
 ## Audio & video
 
-Audio files (WAV, AIFF, FLAC, MP3, OGG Vorbis/Opus, M4A/AAC, ALAC) render waveform thumbnails with inline hover audition in folder grids and open in the **Stage Waveform Player** with scrubbing, **Space** play/pause, **L** loop, **M** mute, Auto-Audition, and BPM/key/loop-marker badges. Video files (MP4, MOV, MKV, WebM, M4V) render hover-scrubbing contact strips and open in the **Stage Video Preview Player** with timeline scrubbing and synchronized audio.
+Audio files (WAV, AIFF, FLAC, MP3, OGG Vorbis/Opus, M4A/AAC, ALAC) render waveform thumbnails with inline hover audition in folder grids and open in the **Stage Waveform Player** with scrubbing, **Space** play/pause, **L** loop, **M** mute, Auto-Audition, and BPM/key/loop-marker badges. Video files (MP4, MOV, MKV, WebM, M4V) show a strip of frames you can scrub by hovering. The stage plays a sampled preview with synchronized audio when available. H.264 and MJPEG decoding are built in. For other codecs such as HEVC, VP9 and AV1, the viewer can use `ffmpeg` and `ffprobe` on its `PATH`.
+
+The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks use the same 256 MiB file limit as standalone audio, so larger videos preview silently.
 
 ## Keys
 
@@ -57,13 +61,13 @@ Audio files (WAV, AIFF, FLAC, MP3, OGG Vorbis/Opus, M4A/AAC, ALAC) render wavefo
 | ↑ ↓ | Preview the previous or next row | Move focus up or down a row | Previous or next folder image, or scroll text | Browse folder images or scroll text |
 | → | Open folder, then first child | Next tile | Next file | Next file |
 | ← | Close folder, then parent | Previous tile | Previous file | Previous file |
-| Space | Check or uncheck | Present from the focused tile | Present | Next file |
-| Enter | Open the file or folder | Open the focused tile | Present | |
+| Space | Check or uncheck | Present from the focused tile | Play or pause audio or video, otherwise present | Next file |
+| Enter | Open the file or folder | Open the focused tile | Play or pause audio or video, otherwise present | |
 | Esc | Clear the filter | Back to the tree | Return to the folder, checked gallery, or tree | Leave, to the gallery or the file |
 | Home, End | Jump | First or last tile | Jump within text | Jump within text |
 | Page Up, Page Down | Jump | A screen of rows | Jump within text | Jump within text |
-| ⌘F | Filter | Filter | Find in file | |
-| ⌘K | Stage Search | Stage Search | Stage Search | |
+| ⌘F | Filter | Filter | Find in text or Markdown, otherwise filter | |
+| ⌘K or ⇧⌘F | Stage Search | Stage Search | Stage Search | |
 | ⌘O | Add folders | Add folders | Add folders | |
 | ⌘⌫ | Remove the focused folder or file row | | | |
 | ⌘[ ⌘] | Back, Forward | Back, Forward | Back, Forward | |
@@ -106,7 +110,7 @@ crates/viewer     the app: GPUI views, state, saved state, live refresh, menus, 
 docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md   the design
 ```
 
-The design spec is the source of truth for behaviour; read it before changing any.
+Read the [design spec](docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md) before changing behaviour.
 
 ## License
 

@@ -6,8 +6,8 @@
 //! stage's size limits, so a tile shows what the file view would and a
 //! file the file view cannot show is its kind's icon.
 //!
-//! A picture is decoded as GPUI's own loader decodes it, by the `image`
-//! crate, then scaled down to fit the box with its proportions kept, never
+//! JPEGs use a scaled decode when possible. Other raster images and
+//! fallback JPEGs use the `image` crate. Pictures are scaled down to fit the box with its proportions kept, never
 //! up, and turned as its EXIF orientation says (after scaling, so a turned
 //! photo is never copied at full size). An animation keeps its first
 //! frame. Anything the `image` crate does not know is tried as an SVG, as
@@ -149,15 +149,26 @@ fn try_read(
     if held == Some(meta_stamp) {
         return Ok(Read::Unchanged);
     }
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
-    let has_image_ext = explorer::is_image_extension(ext);
-    if !stopped()
-        && let Some(fast) = try_read_fast_path(path, ext, meta_stamp, fit, cache)
-    {
-        return Ok(fast);
+    if stopped() {
+        return Ok(Read::Stopped);
+    }
+    // Known media extensions decide the viewer even when decoding fails.
+    // A failed decode must not fall through to a second attempt after sniffing.
+    let by_name = viewer_for(name, &[]);
+    match by_name {
+        kind @ (Viewer::Audio | Viewer::Video) => {
+            return Ok(read_media(path, kind, meta_stamp, fit, cache));
+        }
+        Viewer::Image if meta_stamp.len() <= IMAGE_LIMIT => {
+            if let Some((image, whole)) = cache.and_then(|c| c.get(path, meta_stamp, fit)) {
+                return Ok(Read::Image {
+                    stamp: meta_stamp,
+                    image,
+                    whole,
+                });
+            }
+        }
+        _ => {}
     }
     let Some((mut file, metadata)) = open_regular(path)? else {
         return Ok(Read::Unsupported { stamp: None });
@@ -171,9 +182,9 @@ fn try_read(
     Ok(match viewer_for(name, &bytes) {
         Viewer::Unsupported => unsupported,
         Viewer::Image if stamp.len() > image_limit(name, &bytes) => unsupported,
-        Viewer::Image if stopped() => Read::Stopped,
+        Viewer::Image | Viewer::Audio | Viewer::Video if stopped() => Read::Stopped,
         Viewer::Image => {
-            if !has_image_ext
+            if (by_name != Viewer::Image || stamp != meta_stamp)
                 && let Some(cache) = cache
                 && let Some((image, whole)) = cache.get(path, stamp, fit)
             {
@@ -198,28 +209,7 @@ fn try_read(
                 None => unsupported,
             }
         }
-        Viewer::Audio if stamp.len() > crate::audio::AUDIO_FILE_LIMIT => unsupported,
-        Viewer::Audio if stopped() => Read::Stopped,
-        Viewer::Audio => match crate::audio::waveform_thumbnail_cached(path, stamp, fit, cache) {
-            Some((image, meta)) => Read::Audio {
-                stamp,
-                image,
-                duration_ms: meta.duration_ms,
-                bpm: meta.bpm,
-                musical_key: meta.musical_key,
-            },
-            None => unsupported,
-        },
-        Viewer::Video if stamp.len() > crate::video::VIDEO_FILE_LIMIT => unsupported,
-        Viewer::Video if stopped() => Read::Stopped,
-        Viewer::Video => match crate::video::video_contact_strip_cached(path, stamp, fit, cache) {
-            Some(strip) => Read::Video {
-                stamp,
-                frames: strip.frames,
-                duration_ms: strip.duration_ms,
-            },
-            None => unsupported,
-        },
+        kind @ (Viewer::Audio | Viewer::Video) => read_media(path, kind, stamp, fit, cache),
         _ if stamp.len() > TEXT_LIMIT => unsupported,
         _ => Read::Text {
             stamp,
@@ -228,50 +218,37 @@ fn try_read(
     })
 }
 
-/// Attempts to satisfy a tile read directly from extension + disk cache before
-/// opening the file to sniff headers.
-fn try_read_fast_path(
+fn read_media(
     path: &Path,
-    ext: &str,
+    kind: Viewer,
     stamp: Stamp,
     fit: (u32, u32),
     cache: Option<&DiskCache>,
-) -> Option<Read> {
-    if explorer::is_image_extension(ext)
-        && stamp.len() <= IMAGE_LIMIT
-        && let Some(cache) = cache
-        && let Some((image, whole)) = cache.get(path, stamp, fit)
-    {
-        return Some(Read::Image {
-            stamp,
-            image,
-            whole,
-        });
-    }
-    if explorer::is_audio_extension(ext)
-        && stamp.len() <= crate::audio::AUDIO_FILE_LIMIT
-        && let Some((image, meta)) =
-            crate::audio::waveform_thumbnail_cached(path, stamp, fit, cache)
-    {
-        return Some(Read::Audio {
-            stamp,
-            image,
-            duration_ms: meta.duration_ms,
-            bpm: meta.bpm,
-            musical_key: meta.musical_key,
-        });
-    }
-    if explorer::is_video_extension(ext)
-        && stamp.len() <= crate::video::VIDEO_FILE_LIMIT
-        && let Some(strip) = crate::video::video_contact_strip_cached(path, stamp, fit, cache)
-    {
-        return Some(Read::Video {
-            stamp,
-            frames: strip.frames,
-            duration_ms: strip.duration_ms,
-        });
-    }
-    None
+) -> Read {
+    let thumbnail = match kind {
+        Viewer::Audio if stamp.len() <= crate::audio::AUDIO_FILE_LIMIT => {
+            crate::audio::waveform_thumbnail_cached(path, stamp, fit, cache).map(|(image, meta)| {
+                Read::Audio {
+                    stamp,
+                    image,
+                    duration_ms: meta.duration_ms,
+                    bpm: meta.bpm,
+                    musical_key: meta.musical_key,
+                }
+            })
+        }
+        Viewer::Video if stamp.len() <= crate::video::VIDEO_FILE_LIMIT => {
+            crate::video::video_contact_strip_cached(path, stamp, fit, cache).map(|strip| {
+                Read::Video {
+                    stamp,
+                    frames: strip.frames,
+                    duration_ms: strip.duration_ms,
+                }
+            })
+        }
+        _ => None,
+    };
+    thumbnail.unwrap_or(Read::Unsupported { stamp: Some(stamp) })
 }
 
 /// Reads the rest of a picture of `len` bytes after `bytes`, its head, into

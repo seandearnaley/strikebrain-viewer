@@ -293,7 +293,8 @@ impl DiskCache {
         hasher.update(modified_nanos.to_le_bytes());
         hasher.update(bucket_px(fit).to_le_bytes());
         if slot > 0 {
-            hasher.update([0xFF, slot]);
+            // Older video slots were fitted to the first tile in the bucket.
+            hasher.update([0xFF, 2, slot]);
         }
         let digest = hex::encode(hasher.finalize());
         let shard = digest.get(..2)?;

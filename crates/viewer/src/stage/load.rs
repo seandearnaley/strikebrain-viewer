@@ -516,6 +516,9 @@ mod tests {
         let (sender, opened) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let regular = open_regular(&fifo).map(|file| file.is_some());
+            crate::audio::probe_audio_metadata(&fifo).unwrap_err();
+            crate::audio::decode_audio(&fifo, 64).unwrap_err();
+            crate::video::probe_video_metadata(&fifo).unwrap_err();
             sender.send(regular).unwrap();
         });
         let regular = opened

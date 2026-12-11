@@ -2,7 +2,7 @@
 Type=Application
 Name=Strikebrain Viewer
 GenericName=File Viewer
-Comment=A viewer for folders of text and images
+Comment=A viewer for folders of text, images, audio and video
 Exec=strikebrain-viewer %F
 Icon=ai.brainstrike.viewer
 Terminal=false

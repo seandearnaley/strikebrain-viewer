@@ -1,5 +1,5 @@
 //! The filter block: a text input with a search icon and a clear button,
-//! 32 px, and the kind control below it, three equal segments.
+//! 32 px, and the kind control below it, five segments.
 //!
 //! The input sits in the [`FILTER`] key context: Esc there clears a query,
 //! or with none moves focus to the tree.

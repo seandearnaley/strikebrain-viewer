@@ -94,21 +94,23 @@ pub(crate) struct FilenameHit {
 ///
 /// Uses a single DFS stack pass over `explorer::Tree` so non-matching nodes
 /// perform zero heap allocations, resolving 50k-file workspaces well under 20 ms.
-pub(crate) fn rank_filenames(
+fn rank_filenames(
     tree: &Tree,
     scope: &SearchScope,
     query: &Query,
     limit: usize,
+    store: Option<&Path>,
+    cancel: &AtomicBool,
 ) -> Vec<FilenameHit> {
     let trimmed = query.text.trim();
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let needle = trimmed.to_lowercase();
-    let tokens: Vec<String> = trimmed
+    // Match Tree::lower_name's per-character lowercase mapping.
+    let needle: String = trimmed.chars().flat_map(char::to_lowercase).collect();
+    let tokens: Vec<&str> = needle
         .split(|c: char| c.is_whitespace() || c == '/' || c == '\\')
         .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
         .take(64)
         .collect();
     if tokens.is_empty() {
@@ -120,6 +122,7 @@ pub(crate) fn rank_filenames(
         (1_u64 << tokens.len()) - 1
     };
 
+    let excluded = store.and_then(|dir| explorer::canonical(dir).ok());
     let ranges = scope_ranges(tree, scope);
     let mut hits = Vec::new();
     let mut ancestor_stack: Vec<(usize, u64)> = Vec::with_capacity(32);
@@ -127,6 +130,9 @@ pub(crate) fn rank_filenames(
     for range in ranges {
         ancestor_stack.clear();
         for id in tree.ids().skip(range.start).take(range.len()) {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return Vec::new();
+            }
             let raw_idx = id.index();
             if id == NodeId::ROOT {
                 continue;
@@ -140,7 +146,7 @@ pub(crate) fn rank_filenames(
             let parent_mask = ancestor_stack.last().map_or(0, |&(_, mask)| mask);
             let kind = tree.kind(id);
             if kind.is_folder() {
-                let dir_mask = token_mask(tree.name(id), &tokens);
+                let dir_mask = token_mask(tree.lower_name(id), &tokens);
                 ancestor_stack.push((tree.subtree(id).end, parent_mask | dir_mask));
                 continue;
             }
@@ -154,16 +160,27 @@ pub(crate) fn rank_filenames(
             {
                 continue;
             }
-            let name = tree.name(id);
-            let name_mask = token_mask(name, &tokens);
+            let lower = tree.lower_name(id);
+            let name_mask = token_mask(lower, &tokens);
             if (parent_mask | name_mask) != all_mask {
                 continue;
             }
-            let (rank_score, exact_basename) =
-                score_filename(name, ext, &needle, &tokens, name_mask, all_mask);
+            let path = tree.abs_path(id);
+            if excluded.as_ref().is_some_and(|dir| path.starts_with(dir)) {
+                continue;
+            }
+            let (rank_score, exact_basename) = score_filename(
+                tree.name(id),
+                lower,
+                ext,
+                &needle,
+                &tokens,
+                name_mask,
+                all_mask,
+            );
             hits.push(FilenameHit {
                 hit: Hit {
-                    path: tree.abs_path(id),
+                    path,
                     kind: media_kind,
                     size: tree.display_size(id).unwrap_or(0),
                     modified: 0,
@@ -177,17 +194,39 @@ pub(crate) fn rank_filenames(
                 score: rank_score,
                 exact_basename,
             });
+            // A folder match can include an entire library. Keep at most two
+            // batches of candidates and only sort the final shortlist.
+            if hits.len() == limit.saturating_mul(2) {
+                trim_candidates(&mut hits, limit);
+            }
         }
     }
 
-    hits.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| compare_names(file_name(&a.hit.path), file_name(&b.hit.path)))
-            .then_with(|| a.hit.path.cmp(&b.hit.path))
-    });
-    hits.truncate(limit);
-    for item in &mut hits {
+    trim_candidates(&mut hits, limit);
+    hits.sort_unstable_by(filename_order);
+    fill_metadata(&mut hits, cancel);
+    hits
+}
+
+fn filename_order(a: &FilenameHit, b: &FilenameHit) -> Ordering {
+    b.score
+        .cmp(&a.score)
+        .then_with(|| compare_names(file_name(&a.hit.path), file_name(&b.hit.path)))
+        .then_with(|| a.hit.path.cmp(&b.hit.path))
+}
+
+fn trim_candidates(hits: &mut Vec<FilenameHit>, limit: usize) {
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, filename_order);
+        hits.truncate(limit);
+    }
+}
+
+fn fill_metadata(hits: &mut [FilenameHit], cancel: &AtomicBool) {
+    for item in hits {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return;
+        }
         if let Ok(meta) = std::fs::symlink_metadata(&item.hit.path) {
             if item.hit.size == 0 {
                 item.hit.size = meta.len();
@@ -195,7 +234,6 @@ pub(crate) fn rank_filenames(
             item.hit.modified = fts::file_stamp(&meta);
         }
     }
-    hits
 }
 
 fn scope_ranges(tree: &Tree, scope: &SearchScope) -> Vec<std::ops::Range<usize>> {
@@ -216,21 +254,11 @@ fn scope_ranges(tree: &Tree, scope: &SearchScope) -> Vec<std::ops::Range<usize>>
     }
 }
 
-fn token_mask(haystack: &str, tokens: &[String]) -> u64 {
-    let mut mask = 0_u64;
-    if haystack.is_ascii() {
-        let bytes = haystack.as_bytes();
-        for (i, tok) in tokens.iter().enumerate() {
-            if tok.is_ascii() && contains_ascii_ci(bytes, tok.as_bytes()) {
-                mask |= 1_u64 << i;
-            }
-        }
-    } else {
-        let lower = haystack.to_lowercase();
-        for (i, tok) in tokens.iter().enumerate() {
-            if lower.contains(tok.as_str()) {
-                mask |= 1_u64 << i;
-            }
+fn token_mask(lower: &str, tokens: &[&str]) -> u64 {
+    let mut mask = 0;
+    for (i, &tok) in tokens.iter().enumerate() {
+        if lower.contains(tok) {
+            mask |= 1_u64 << i;
         }
     }
     mask
@@ -238,25 +266,23 @@ fn token_mask(haystack: &str, tokens: &[String]) -> u64 {
 
 fn score_filename(
     name: &str,
+    lower: &str,
     ext: &str,
     needle: &str,
-    tokens: &[String],
+    tokens: &[&str],
     name_mask: u64,
     all_mask: u64,
 ) -> (u32, bool) {
-    let stem = if ext.is_empty() {
-        name
-    } else {
-        name.strip_suffix(ext)
-            .and_then(|s| s.strip_suffix('.'))
-            .unwrap_or(name)
-    };
-    let exact = equals_ci(name, needle) || equals_ci(stem, needle);
+    let exact = lower == needle
+        || (!ext.is_empty()
+            && lower
+                .rsplit_once('.')
+                .is_some_and(|(stem, _)| stem == needle));
     let mut score: u32 = if exact {
         1_000
-    } else if starts_with_ci(name, needle) {
+    } else if lower.starts_with(needle) {
         650
-    } else if contains_ci(name, needle) {
+    } else if lower.contains(needle) {
         450 + if matches_word_boundary(name, needle) {
             100
         } else {
@@ -277,42 +303,6 @@ fn score_filename(
     let len_bonus = 64_u32.saturating_sub(u32::try_from(name.len()).unwrap_or(64));
     score += len_bonus;
     (score, exact)
-}
-
-fn equals_ci(a: &str, lower_b: &str) -> bool {
-    if a.is_ascii() && lower_b.is_ascii() {
-        a.eq_ignore_ascii_case(lower_b)
-    } else {
-        a.to_lowercase() == lower_b
-    }
-}
-
-fn starts_with_ci(haystack: &str, lower_needle: &str) -> bool {
-    if haystack.is_ascii() && lower_needle.is_ascii() {
-        haystack
-            .as_bytes()
-            .get(..lower_needle.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(lower_needle.as_bytes()))
-    } else {
-        haystack.to_lowercase().starts_with(lower_needle)
-    }
-}
-
-fn contains_ci(haystack: &str, lower_needle: &str) -> bool {
-    if haystack.is_ascii() && lower_needle.is_ascii() {
-        contains_ascii_ci(haystack.as_bytes(), lower_needle.as_bytes())
-    } else {
-        haystack.to_lowercase().contains(lower_needle)
-    }
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn matches_word_boundary(name: &str, lower_token: &str) -> bool {
@@ -647,6 +637,9 @@ pub(crate) fn query_fts_with_memory(
         }
         let mut hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
             mem.sync_scope(store, profile, tree, root, sub_scope, cancel)?;
+            if cancel.load(AtomicOrdering::Relaxed) {
+                break;
+            }
             mem.query_scope(
                 store,
                 profile,
@@ -724,7 +717,8 @@ pub(crate) fn phase1_lexical_live(
     cancel: &AtomicBool,
 ) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
     let scopes = resolve_scopes(roots, scope);
-    let filenames = tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT));
+    let filenames =
+        tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT, store, cancel));
     let fts_hits = query_fts_with_memory(
         store,
         profile,
@@ -768,7 +762,8 @@ pub(crate) fn find_similar_cached(
         });
     };
     let scopes = resolve_scopes(roots, scope);
-    let mut filenames = tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT));
+    let mut filenames =
+        tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT, store, cancel));
     filenames.retain(|item| item.hit.path != seed_path);
     let mut fts_hits = query_fts_with_memory(
         store,
@@ -1272,11 +1267,10 @@ impl HybridSession {
             )?);
         }
         if let Some(next) = next_query {
-            if next != *current_query {
-                *current_query = next;
-                return Ok(true);
-            }
-            return Ok(changed);
+            // The UI suppresses duplicate requests. It can still send A, B, A
+            // before we drain the queue, so the final A needs a completion.
+            *current_query = next;
+            return Ok(true);
         }
         Ok(changed)
     }
@@ -1466,6 +1460,44 @@ mod tests {
     }
 
     #[test]
+    fn search_skips_its_store_even_when_opened_inside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let store = root.join("store");
+        let logs = store.join("logs");
+        let sibling = root.join("store-backup");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let wanted = sibling.join("needle.txt");
+        std::fs::write(&wanted, "needle").unwrap();
+        std::fs::write(logs.join("needle.jsonl"), "needle").unwrap();
+        let query = Query {
+            text: "needle".into(),
+            ..Query::default()
+        };
+        for folder in [&root, &logs] {
+            let tree =
+                explorer::scan(folder, explorer::ScanOptions::default(), &false.into()).unwrap();
+            let (names, bodies, hits) = phase1_lexical(
+                Some(&store),
+                ModelProfile::CompactQ8,
+                std::slice::from_ref(folder),
+                &SearchScope::AllFolders,
+                Some(&tree),
+                &query,
+            )
+            .unwrap();
+            let expected = usize::from(folder == &root);
+            assert_eq!(names.len(), expected);
+            assert_eq!(bodies.len(), expected);
+            assert_eq!(hits.len(), expected);
+            if expected > 0 {
+                assert_eq!(hits[0].path, wanted);
+            }
+        }
+    }
+
+    #[test]
     fn phase1_lexical_spans_multiple_roots_and_works_without_a_model() {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("store");
@@ -1573,6 +1605,37 @@ mod tests {
     }
 
     #[test]
+    fn bounded_ranking_preserves_exact_mixed_case_stems_and_ties() {
+        let paths: Vec<_> = (0..100)
+            .map(|n| format!("folder{n}/KICK_{n}.wav"))
+            .collect();
+        let mut refs: Vec<_> = paths.iter().map(String::as_str).collect();
+        refs.extend(["z/Kick.WAV", "x/kick.Wav", "Y/kick.wav", "Café.MP3"]);
+        let tree = Tree::from_paths(&refs).unwrap();
+        let rank = |text: &str, limit| {
+            rank_filenames(
+                &tree,
+                &SearchScope::AllFolders,
+                &Query {
+                    text: text.into(),
+                    ..Query::default()
+                },
+                limit,
+                None,
+                &false.into(),
+            )
+        };
+        let all = rank("kick", refs.len());
+        let best = rank("kick", 7);
+        assert_eq!(best.len(), 7);
+        for (actual, expected) in best.iter().zip(&all) {
+            assert_eq!(actual.hit.path, expected.hit.path);
+        }
+        assert!(best.iter().take(3).all(|item| item.exact_basename));
+        assert!(rank("CAFÉ", 1)[0].exact_basename);
+    }
+
+    #[test]
     fn phase1_filename_rank_stays_fast_on_fifty_thousand_files() {
         let mut paths = Vec::with_capacity(50_000);
         for dir in 0..250 {
@@ -1590,7 +1653,14 @@ mod tests {
             seed: None,
         };
         let started = Instant::now();
-        let hits = rank_filenames(&tree, &SearchScope::AllFolders, &query, LIMIT);
+        let hits = rank_filenames(
+            &tree,
+            &SearchScope::AllFolders,
+            &query,
+            LIMIT,
+            None,
+            &false.into(),
+        );
         let elapsed = started.elapsed();
 
         assert_eq!(hits.len(), 1);
@@ -1635,10 +1705,17 @@ mod tests {
             kind: KindFilter::Images,
             seed: None,
         };
-        let hits: Vec<Hit> = rank_filenames(&tree, &SearchScope::AllFolders, &query, LIMIT)
-            .into_iter()
-            .map(|h| h.hit)
-            .collect();
+        let hits: Vec<Hit> = rank_filenames(
+            &tree,
+            &SearchScope::AllFolders,
+            &query,
+            LIMIT,
+            None,
+            &false.into(),
+        )
+        .into_iter()
+        .map(|h| h.hit)
+        .collect();
         let sorted = super::super::results::Order::Newest.sorted(&hits);
         assert_eq!(sorted.len(), 2);
         assert_eq!(sorted[0].path, newer);
@@ -2167,6 +2244,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn coalesced_edit_back_to_the_original_query_still_finishes() {
+        let original = Query {
+            text: "kick".into(),
+            ..Query::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Read::Query(Query {
+            text: "kicks".into(),
+            ..Query::default()
+        }))
+        .unwrap();
+        tx.send(Read::Query(original.clone())).unwrap();
+        drop(tx);
+        let mut replies = Vec::new();
+        run_hybrid(
+            HybridRequest {
+                store: None,
+                profile: ModelProfile::CompactQ8,
+                roots: Vec::new(),
+                scope: SearchScope::AllFolders,
+                tree: None,
+                query: original.clone(),
+            },
+            &Arc::new(AtomicBool::new(false)),
+            &rx,
+            |results| replies.push(results),
+        )
+        .unwrap();
+        assert_eq!(replies.len(), 2);
+        assert!(replies[1].complete);
+        assert_eq!(replies[1].query, original);
     }
 
     #[test]

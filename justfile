@@ -246,7 +246,7 @@ dmg: bundle
     fi
     echo "$dmg"
 
-# The .tar.gz is laid out as a prefix (bin/, share/), to unpack into
+# The .tar.gz is laid out as a prefix (bin/, lib/, share/), to unpack into
 # ~/.local or /usr/local; the .deb's dependencies are read from the binary.
 # The icons are the brand pack's hicolor set. Needs dpkg-dev.
 # Build the Linux packages, a .tar.gz and a .deb, in target/release/bundle.
@@ -289,7 +289,7 @@ linux-packages: fetch-ort
     Depends: $depends, libwayland-client0, libvulkan1
     Maintainer: Sean Dearnaley <seandearnaley@users.noreply.github.com>
     Homepage: https://github.com/seandearnaley/strikebrain-viewer
-    Description: A viewer for folders of text and images
+    Description: A viewer for folders of text, images, audio and video
      A file tree on the left, where you filter and check files, and a stage
      on the right that shows them one at a time or as a gallery.
     CONTROL
@@ -301,7 +301,7 @@ linux-packages: fetch-ort
     echo "$out/$name.tar.gz"
     echo "$deb"
 
-# The .zip holds the executable and the licenses; the installer, made with
+# The .zip holds the executable, ONNX Runtime and the licenses; the installer, made with
 # Inno Setup 6 from crates/viewer/bundle/windows.iss, puts them in the
 # user's Programs folder with a Start menu entry. Unsigned unless SIGNTOOL
 # holds a whole signing command, to which the file is added; the release

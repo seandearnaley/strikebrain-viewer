@@ -9,10 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::RenderImage;
-use image::{Frame, RgbaImage};
 
 use super::decode::{AudioMetadata, WaveformPeaks, decode_audio, probe_audio_metadata};
-use crate::stage::gallery::disk_cache::{CachedFrame, DiskCache, bucket_px};
+use crate::stage::gallery::disk_cache::{CachedFrame, DiskCache, bucket_px, fit_bgra_to_image};
 use crate::stage::load::Stamp;
 
 /// Number of vertical bars rendered in a gallery waveform thumbnail.
@@ -54,8 +53,7 @@ pub(crate) fn waveform_thumbnail_cached(
         );
     }
 
-    let rgba = RgbaImage::from_raw(width, height, bgra)?;
-    let image = Arc::new(RenderImage::new(vec![Frame::new(rgba)]));
+    let (image, _) = fit_bgra_to_image(width, height, true, bgra, fit)?;
     Some((image, decoded.metadata))
 }
 
@@ -167,7 +165,7 @@ mod tests {
         let stamp = crate::stage::load::stamp(&wav).unwrap();
 
         let (img1, meta1) =
-            waveform_thumbnail_cached(&wav, stamp, (256, 192), Some(&cache)).unwrap();
+            waveform_thumbnail_cached(&wav, stamp, (170, 120), Some(&cache)).unwrap();
         assert_eq!(meta1.duration_ms, 1000);
         assert_eq!(meta1.bpm, Some(124));
         assert_eq!(meta1.musical_key.as_deref(), Some("Dm"));
@@ -175,7 +173,7 @@ mod tests {
 
         // Second call hits the persistent disk cache cleanly.
         let (img2, meta2) =
-            waveform_thumbnail_cached(&wav, stamp, (256, 192), Some(&cache)).unwrap();
+            waveform_thumbnail_cached(&wav, stamp, (170, 120), Some(&cache)).unwrap();
         assert_eq!(meta2.duration_ms, 1000);
         assert_eq!(img2.size(0), img1.size(0));
     }

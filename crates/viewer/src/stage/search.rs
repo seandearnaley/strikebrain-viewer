@@ -72,9 +72,29 @@ struct SearchJob {
     stop: Arc<AtomicBool>,
     done: Arc<WorkerDone>,
     commands: mpsc::Sender<search::library::Read>,
+    query: Query,
     roots: Vec<PathBuf>,
     scope: SearchScope,
     tree_generation: u64,
+}
+
+impl SearchJob {
+    /// A worker handles multiple queries. Only the most recent one owns the UI.
+    fn accepts(&self, results: &Results) -> bool {
+        self.query == results.query
+    }
+
+    fn request(&mut self, query: &Query) -> bool {
+        if self
+            .commands
+            .send(search::library::Read::Query(query.clone()))
+            .is_err()
+        {
+            return false;
+        }
+        self.query.clone_from(query);
+        true
+    }
 }
 
 impl Drop for SearchJob {
@@ -411,9 +431,6 @@ impl StageSearch {
                 }
             }
             IndexEvent::StopSearch(barrier) => {
-                self.phase1_cancel.store(true, Ordering::Relaxed);
-                self.phase1_task = None;
-                self.search_generation += 1;
                 self.stop_job();
                 self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 for done in &self.stopping_workers {
@@ -473,6 +490,9 @@ impl StageSearch {
     /// Cancels and drops any active hybrid search worker, keeping its completion
     /// handle until the OS thread exits so destructive removal waits for it.
     fn stop_job(&mut self) {
+        self.phase1_cancel.store(true, Ordering::Relaxed);
+        self.phase1_task = None;
+        self.search_generation += 1;
         self.stopping_workers.retain(|done| !done.is_done());
         if let Some(job) = self.job.take() {
             let done = Arc::clone(&job.done);
@@ -493,8 +513,6 @@ impl StageSearch {
         self.last_roots = roots;
 
         if workspace_changed {
-            self.phase1_cancel.store(true, Ordering::Relaxed);
-            self.phase1_task = None;
             self.stop_job();
             self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
             self.reconcile_scope(&self.last_roots.clone());
@@ -573,9 +591,7 @@ impl StageSearch {
             seed,
         };
         if query.is_empty() {
-            self.search_generation += 1;
             self.stop_job();
-            self.phase1_task = None;
             self.results = Results::default();
             self.visible.clear();
             self.selected = None;
@@ -601,19 +617,19 @@ impl StageSearch {
             return;
         }
 
-        self.phase1_task = None;
-        if let Some(job) = &self.job
+        if let Some(job) = &mut self.job
             && job.roots == roots
             && job.scope == self.scope
             && job.tree_generation == tree_generation
-            && job
-                .commands
-                .send(search::library::Read::Query(query.clone()))
-                .is_ok()
         {
-            self.results.semantic_pending = true;
-            cx.notify();
-            return;
+            if job.query == query {
+                return;
+            }
+            if job.request(&query) {
+                self.results.semantic_pending = true;
+                cx.notify();
+                return;
+            }
         }
 
         self.spawn_hybrid_worker(roots, tree, tree_generation, query, cx);
@@ -630,10 +646,8 @@ impl StageSearch {
         cx: &mut Context<Self>,
     ) {
         self.stop_job();
-        self.phase1_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.phase1_cancel = Arc::clone(&cancel);
-        self.search_generation += 1;
         let generation = self.search_generation;
         let store = self.store.clone();
         let profile = self.profile;
@@ -698,7 +712,6 @@ impl StageSearch {
         cx: &mut Context<Self>,
     ) {
         self.stop_job();
-        self.search_generation += 1;
         let generation = self.search_generation;
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
@@ -713,7 +726,7 @@ impl StageSearch {
             roots: roots.clone(),
             scope: self.scope.clone(),
             tree,
-            query,
+            query: query.clone(),
         };
         let spawned = std::thread::Builder::new()
             .name("hybrid-search".into())
@@ -733,6 +746,7 @@ impl StageSearch {
             stop,
             done,
             commands: cmd_tx,
+            query,
             roots,
             scope: self.scope.clone(),
             tree_generation,
@@ -752,7 +766,11 @@ impl StageSearch {
                         return;
                     }
                     match msg {
-                        Ok(Some(results)) => this.apply_outcome(Ok(results), cx),
+                        Ok(Some(results)) => {
+                            if this.job.as_ref().is_some_and(|job| job.accepts(&results)) {
+                                this.apply_outcome(Ok(results), cx);
+                            }
+                        }
                         Ok(None) => this.job = None,
                         Err(err) => {
                             this.job = None;
@@ -1163,6 +1181,40 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext, px, size};
 
     use crate::{AppView, Launch, Session, StageView};
+
+    #[test]
+    fn reused_worker_ignores_late_replies_for_previous_query_and_modality() {
+        use super::{KindFilter, Query, Results, SearchJob};
+
+        let (commands, _rx) = std::sync::mpsc::channel();
+        let mut job = SearchJob {
+            commands,
+            stop: super::Arc::default(),
+            done: super::Arc::default(),
+            query: Query {
+                text: "drums".into(),
+                ..Query::default()
+            },
+            roots: Vec::new(),
+            scope: super::SearchScope::AllFolders,
+            tree_generation: 0,
+        };
+        let mut reply = Results {
+            query: job.query.clone(),
+            ..Results::default()
+        };
+        assert!(job.accepts(&reply));
+        let mut next = job.query.clone();
+        next.text = "drums 128".into();
+        assert!(job.request(&next));
+        assert!(!job.accepts(&reply));
+        reply.query.clone_from(&next);
+        next.kind = KindFilter::Audio;
+        assert!(job.request(&next));
+        assert!(!job.accepts(&reply));
+        reply.query = next;
+        assert!(job.accepts(&reply));
+    }
 
     fn open_seeded_similar_workspace(
         cx: &mut TestAppContext,
