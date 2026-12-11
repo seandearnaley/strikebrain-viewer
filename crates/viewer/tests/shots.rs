@@ -1330,19 +1330,19 @@ fn main() {
         .expect("clear find similar seed before audio search shot");
         cx.run_until_parked();
 
-        // Stage Search over the audio library filtered to the Audio modality pill (ENG-16).
-        dispatch(&mut cx, handle, viewer::keys::OpenSearch);
+        // Clearing the seed keeps the 128bpm query. Filter it to the two audio samples.
         cx.update_window(handle, |_, window, cx| {
-            window.click("stage-search-input", cx);
-            window.input("128bpm", cx);
             window
                 .within("search-kind")
                 .click(ElementId::from(2usize), cx);
         })
         .expect("search audio library");
         cx.run_until_parked();
-        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
-            .expect("pump audio search thumbnails");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("search-status").label(), Some("2 matches"));
+        })
+        .expect("pump audio search thumbnails");
         cx.run_until_parked();
         written.push(save(
             &mut cx,
