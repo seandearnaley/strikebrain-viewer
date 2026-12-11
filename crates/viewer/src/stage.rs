@@ -57,6 +57,7 @@ mod zoom;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use explorer::{NodeId, Viewer};
 use gpui_kit::{
@@ -81,6 +82,18 @@ use load::Stamp;
 use search::StageSearch;
 use text::{Scroll, TextViews};
 use video::{VideoProbe, VideoView};
+
+/// Dropping a GPUI task alone cannot interrupt a blocking media tool.
+struct Load {
+    _task: Task<Result<()>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 /// How much loaded text the stage keeps: 32 MB.
 const TEXT_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -365,7 +378,7 @@ pub(crate) struct Stage {
     /// What `content` shows, when it shows a file read from disk.
     showing: Option<Showing>,
     /// The read of the file asked for. Replacing it cancels the one before.
-    load: Option<Task<Result<()>>>,
+    load: Option<Load>,
     /// Stamps the gallery neighbours to decode ahead. Replaced likewise.
     preload: Option<Task<Result<()>>>,
     images: Entity<StageImages>,

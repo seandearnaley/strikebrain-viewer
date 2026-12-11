@@ -229,7 +229,8 @@ pub(super) fn encode_seed_vectors(
             Ok(vectors)
         }
         Viewer::Video => {
-            let (meta, frames) = crate::video::extract_index_frames(path, MAX_SEED_VIDEO_FRAMES)?;
+            let (meta, frames) =
+                crate::video::extract_index_frames(path, MAX_SEED_VIDEO_FRAMES, cancel)?;
             ensure!(!frames.is_empty(), "No decodable frames in video seed");
             let mut vectors = Vec::with_capacity(frames.len() * WIDTH);
             for frame in frames {
@@ -426,7 +427,7 @@ fn encode_video_file(
 ) -> Result<EncodedFile> {
     let (file, cache) = source.into_parts();
     let (meta, frames) =
-        crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES)?;
+        crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)?;
     ensure!(!frames.is_empty(), "No decodable frames in video");
 
     let audio_windows = if meta.has_audio && target.audio_vectors_enabled {

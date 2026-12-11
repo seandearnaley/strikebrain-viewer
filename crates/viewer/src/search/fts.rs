@@ -266,7 +266,7 @@ impl MemoryFts {
             let stamp = file_stamp(&meta);
             if disk_rows.get(rel_key) == Some(&(size, stamp)) {
                 valid_disk.insert(rel_key.to_owned());
-            } else if let Some(text) = read_document(&abs, media, size, stamp) {
+            } else if let Some(text) = read_document(&abs, media, size, stamp, cancel) {
                 if !populated {
                     ensure_schema(&tx)?;
                     populated = true;
@@ -368,13 +368,21 @@ fn document_limit(media: MediaKind) -> u64 {
 }
 
 /// Read the same document for the live overlay and for cached vector rows.
-pub(super) fn read_document(path: &Path, kind: MediaKind, size: i64, stamp: i64) -> Option<String> {
+pub(super) fn read_document(
+    path: &Path,
+    kind: MediaKind,
+    size: i64,
+    stamp: i64,
+    cancel: &AtomicBool,
+) -> Option<String> {
     if u64::try_from(size).ok()? > document_limit(kind) {
         return None;
     }
     let text = match kind {
         MediaKind::Audio => crate::audio::probe_audio_metadata(path).ok()?.fts_text(),
-        MediaKind::Video => crate::video::probe_video_metadata(path).ok()?.fts_text(),
+        MediaKind::Video => crate::video::probe_video_metadata(path, cancel)
+            .ok()?
+            .fts_text(),
         MediaKind::Text => {
             let (actual_size, actual_stamp, text) = read_text_file(path)?;
             if (size, stamp) != (actual_size, actual_stamp) {

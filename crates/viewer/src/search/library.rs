@@ -51,7 +51,7 @@ pub(crate) fn build(
             pack::installed_for(store, profile),
             "Search model has been removed"
         );
-        let mut db = index::Index::open(store, profile, root)?;
+        let mut db = index::Index::open(store, profile, root)?.with_cancel(Arc::clone(cancel));
         let actor = actor::for_store(store, profile);
         let audio_vectors_enabled = profile.supports_audio() && pack::audio_installed(store);
         let mut encoded_any = false;

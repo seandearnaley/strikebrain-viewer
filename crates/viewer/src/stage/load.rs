@@ -18,6 +18,7 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read as _};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use explorer::{HEAD_LEN, Viewer, viewer_for};
@@ -131,8 +132,8 @@ pub(crate) struct Held {
 
 /// Reads what the stage needs to show the file at `path`, named `name`,
 /// given what the caller already `held`.
-pub(crate) fn load(path: &Path, name: &str, held: Held) -> Loaded {
-    try_load(path, name, held).unwrap_or(Loaded::Unsupported { len: None })
+pub(crate) fn load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> Loaded {
+    try_load(path, name, held, stop).unwrap_or(Loaded::Unsupported { len: None })
 }
 
 /// The stamp of a regular file, for preloading an image: `None` for
@@ -144,7 +145,7 @@ pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
         .map(|metadata| Stamp::of(&metadata))
 }
 
-fn try_load(path: &Path, name: &str, held: Held) -> io::Result<Loaded> {
+fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Result<Loaded> {
     // Follows a symlink, so a link to a FIFO is caught before it is opened.
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() {
@@ -188,7 +189,7 @@ fn try_load(path: &Path, name: &str, held: Held) -> io::Result<Loaded> {
             }
         }
         Viewer::Video if stamp.len > crate::video::VIDEO_FILE_LIMIT => unsupported,
-        Viewer::Video => match crate::video::decode_video_preview(path) {
+        Viewer::Video => match crate::video::decode_video_preview(path, stop) {
             Ok(preview) => Loaded::Video {
                 stamp,
                 preview: Box::new(preview),
@@ -282,6 +283,10 @@ pub(crate) fn decode(bytes: Vec<u8>) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load(path: &Path, name: &str, held: Held) -> Loaded {
+        super::load(path, name, held, &AtomicBool::new(false))
+    }
 
     fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let path = dir.join(name);
@@ -518,7 +523,7 @@ mod tests {
             let regular = open_regular(&fifo).map(|file| file.is_some());
             crate::audio::probe_audio_metadata(&fifo).unwrap_err();
             crate::audio::decode_audio(&fifo, 64).unwrap_err();
-            crate::video::probe_video_metadata(&fifo).unwrap_err();
+            crate::video::probe_video_metadata(&fifo, &AtomicBool::new(false)).unwrap_err();
             sender.send(regular).unwrap();
         });
         let regular = opened

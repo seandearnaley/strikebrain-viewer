@@ -3,6 +3,8 @@
 mod related;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
@@ -100,6 +102,7 @@ pub(super) struct Index {
     root: PathBuf,
     _lock: File,
     related: related::Related,
+    cancel: Arc<AtomicBool>,
 }
 
 fn index_dir(base: &Path, profile: ModelProfile) -> PathBuf {
@@ -227,7 +230,13 @@ impl Index {
             root: root.to_owned(),
             _lock: lock,
             related: related::Related::new(base, profile, root),
+            cancel: Arc::default(),
         })
+    }
+
+    pub(super) fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     #[cfg(test)]
@@ -362,7 +371,15 @@ impl Index {
         ensure!(meta.is_file(), "File is no longer a regular file");
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
-        backfill_lexical(&self.db, MediaKind::Audio, path, key, size, stamp)?;
+        backfill_lexical(
+            &self.db,
+            &self.cancel,
+            MediaKind::Audio,
+            path,
+            key,
+            size,
+            stamp,
+        )?;
         // The metadata is current, but a previous installation of the audio
         // encoder may have left vectors for a different recording at this path.
         self.db
@@ -416,7 +433,7 @@ impl Index {
                 .execute(params![key, size, stamp])?
                 != 0
         {
-            backfill_lexical(&self.db, kind, path, key, size, stamp)?;
+            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             return Ok(None);
         }
         let own = if read_cached {
@@ -426,7 +443,7 @@ impl Index {
             None
         };
         let (vectors, spans) = if let Some(stored) = own {
-            backfill_lexical(&self.db, kind, path, key, size, stamp)?;
+            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
             let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
             (vectors, spans)
@@ -451,7 +468,7 @@ impl Index {
                 stored.spans.as_deref(),
                 stored.audio_vec,
             )?;
-            backfill_lexical(&self.db, kind, path, key, size, stamp)?;
+            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             (vectors, spans)
         } else {
             self.encode_and_store(
@@ -539,7 +556,7 @@ impl Index {
                 fts::upsert_text(&self.db, key, size, stamp, &text)?;
             }
         } else {
-            backfill_lexical(&self.db, kind, path, key, size, stamp)?;
+            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
         }
         Ok((vectors, encoded.spans))
     }
@@ -958,6 +975,7 @@ fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<St
 
 fn backfill_lexical(
     db: &Connection,
+    cancel: &AtomicBool,
     kind: MediaKind,
     path: &Path,
     key: &str,
@@ -967,7 +985,9 @@ fn backfill_lexical(
     if kind == MediaKind::Image || fts::has_current_text(db, key, size, stamp)? {
         return Ok(());
     }
-    if let Some(text) = fts::read_document(path, kind, size, stamp) {
+    let text = fts::read_document(path, kind, size, stamp, cancel);
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    if let Some(text) = text {
         fts::upsert_text(db, key, size, stamp, &text)
     } else {
         // The same key can have old content even if the new file has no tags.
