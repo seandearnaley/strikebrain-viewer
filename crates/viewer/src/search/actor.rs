@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
@@ -160,27 +161,27 @@ impl Work {
         }
     }
 
-    fn run<B: ActorBackend>(self, backend: &mut B) {
+    fn run<B: ActorBackend>(&self, backend: &mut B) {
         match self {
             Self::Query { text, reply } => {
-                let _sent = reply.send(backend.encode_query(&text));
+                let _sent = reply.send(backend.encode_query(text));
             }
             Self::Passages {
                 formatted,
                 cancel,
                 reply,
             } => {
-                let _sent = reply.send(backend.encode_passages(&formatted, &cancel));
+                let _sent = reply.send(backend.encode_passages(formatted, cancel));
             }
             Self::Image { rgb, cancel, reply } => {
-                let _sent = reply.send(backend.encode_image(&rgb, &cancel));
+                let _sent = reply.send(backend.encode_image(rgb, cancel));
             }
             Self::Audio {
                 pcm_16k_mono,
                 cancel,
                 reply,
             } => {
-                let _sent = reply.send(backend.encode_audio(&pcm_16k_mono, &cancel));
+                let _sent = reply.send(backend.encode_audio(pcm_16k_mono, cancel));
             }
         }
     }
@@ -463,7 +464,9 @@ fn worker_loop<B: ActorBackend>(
         }
 
         if backend.is_none() {
-            match B::load(store, profile) {
+            let loaded = catch_unwind(|| B::load(store, profile))
+                .unwrap_or_else(|_| Err(anyhow!("Search encoder panicked while loading")));
+            match loaded {
                 Ok(loaded) => {
                     backend = Some(loaded);
                     let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -478,7 +481,13 @@ fn worker_loop<B: ActorBackend>(
         }
 
         if let Some(active) = backend.as_mut() {
-            work.run(active);
+            // A backend unwind must not strand queued clients or an unload
+            // waiter. Never reuse a backend with partially updated state.
+            if catch_unwind(AssertUnwindSafe(|| work.run(active))).is_err() {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                drop_backend(&mut backend, &mut state, true);
+                work.fail(anyhow!("Search encoder panicked during inference"));
+            }
             last_activity = Instant::now();
         }
     }
@@ -558,6 +567,7 @@ mod tests {
         }
 
         fn encode_query(&mut self, text: &str) -> Result<Vec<f32>> {
+            assert_ne!(text, "panic", "simulated backend failure");
             self.order
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -605,6 +615,32 @@ mod tests {
     }
 
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    #[test]
+    fn encoder_panic_releases_the_caller_and_next_request_loads_afresh() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        *FAKE_HOOK.lock().unwrap() = Some(FakeHooks {
+            order: Arc::default(),
+            block_first_bg: None,
+            unload_tx: None,
+        });
+        let actor = Actor::<FakeBackend>::new(
+            PathBuf::from("test-store"),
+            ModelProfile::CompactQ8,
+            Duration::from_secs(60),
+        );
+        let error = actor.encode_query("panic").unwrap_err();
+        assert!(error.to_string().contains("panicked"));
+        assert_eq!(actor.metrics(), (false, 1, 1));
+        assert_eq!(
+            actor.encode_query("retry").unwrap().len(),
+            super::super::encoder::WIDTH
+        );
+        actor.unload_and_wait();
+        assert_eq!(actor.metrics(), (false, 2, 2));
+        actor.shutdown();
+        *FAKE_HOOK.lock().unwrap() = None;
+    }
 
     #[test]
     fn shared_actor_reuses_single_instance_and_preempts_background_for_queries() {

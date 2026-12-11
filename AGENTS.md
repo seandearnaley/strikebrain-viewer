@@ -1,6 +1,6 @@
 # Strikebrain Viewer
 
-A native viewer for text and images, built on GPUI through GPUI Kit.
+A native viewer for text, images, audio and video, built on GPUI through GPUI Kit.
 Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
 
 ## Rules
@@ -172,4 +172,4 @@ Neither was added. Rebuild and restart instead.
   - macOS: the code requirement names the Team ID in the certificate's subject, not the Developer ID certificates' own fields (Gatekeeper's assessment stands in). A bundle the person cannot write, such as another user's, updates through the disk image. `hdiutil attach -mountpoint` and `detach` warn that they are deprecated on macOS 27, and stay while macOS 11 is supported. GPUI's restart only logs a relaunch script that fails to start. An app kept in Desktop, Documents or Downloads may make macOS ask for that folder.
   - Windows: the publisher is the certificate's subject alone, so an identity validated again under another subject breaks every installed copy's updates. Every silent install relaunches the app. A PowerShell that fails sends the update to the release page. An install made with Run as administrator is updated per user.
   - Everywhere: the tools the updater runs have no timeouts; proxies come from environment variables only; an unused offer's staged copy and cache files stay until the next update; an update not used is downloaded, and on macOS staged, again at every launch; GitHub allows 60 unauthenticated requests an hour per address; a download that always fails is tried again at each launch; while an update is ready no check runs; off macOS the update commands are out of reach while the explorer is hidden; only macOS checks the version inside the update.
-- The gallery decodes each tile's picture whole, then scales it down: about 200 ms for a 24-megapixel JPEG. At most four reads run at once, each keeping its slot until it ends; four grainy 24-megapixel JPEGs at once peak near half a gigabyte. The `image` crate has no reduced-size decode. See the spec's Risks.
+- The gallery uses scaled JPEG decoding and a disk cache. Other raster formats and fallback decodes may still load the whole image. Up to four reads run at once. The full-resolution measurements in the spec's Risks predate the scaled JPEG path.

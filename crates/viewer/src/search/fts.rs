@@ -214,12 +214,20 @@ impl MemoryFts {
             .transpose()?
             .unwrap_or_default();
         let excluded = store.and_then(|dir| explorer::canonical(dir).ok());
-        let skip = excluded
-            .as_deref()
-            .and_then(|dir| tree.find_abs(dir).map(|id| tree.subtree(id)));
+        let skip = excluded.as_deref().and_then(|dir| {
+            if tree.abs_path(top).starts_with(dir) {
+                Some(tree.subtree(top))
+            } else {
+                tree.find_abs(dir).map(|id| tree.subtree(id))
+            }
+        });
 
         let mut valid_disk = HashSet::new();
-        let mut delta_docs = Vec::new();
+        // Stream bodies into one transaction. Keeping all the Strings until
+        // commit would duplicate the entire corpus alongside SQLite.
+        let mut delta = Connection::open_in_memory()?;
+        let tx = delta.transaction()?;
+        let mut populated = false;
         let range = tree.subtree(top);
         for id in tree.ids().skip(range.start).take(range.len()) {
             if cancel.load(Ordering::Relaxed) {
@@ -234,10 +242,7 @@ impl MemoryFts {
                 MediaKind::Audio
             } else if is_video_extension(ext) {
                 MediaKind::Video
-            } else if is_binary_extension(ext)
-                || is_image_extension(ext)
-                || ext.eq_ignore_ascii_case("svg")
-            {
+            } else if is_binary_extension(ext) || is_image_extension(ext) {
                 continue;
             } else {
                 MediaKind::Text
@@ -251,19 +256,29 @@ impl MemoryFts {
             else {
                 continue;
             };
-            collect_delta_doc(
-                &abs,
-                rel_key,
-                media,
-                &disk_rows,
-                &mut valid_disk,
-                &mut delta_docs,
-            );
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > document_limit(media) {
+                continue;
+            }
+            let size = i64::try_from(meta.len())?;
+            let stamp = file_stamp(&meta);
+            if disk_rows.get(rel_key) == Some(&(size, stamp)) {
+                valid_disk.insert(rel_key.to_owned());
+            } else if let Some(text) = read_document(&abs, media, size, stamp) {
+                if !populated {
+                    ensure_schema(&tx)?;
+                    populated = true;
+                }
+                upsert_text(&tx, rel_key, size, stamp, &text)?;
+            }
         }
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let delta_db = build_delta_db(&delta_docs)?;
+        tx.commit()?;
+        let delta_db = populated.then_some(delta);
         let has_stale_disk = valid_disk.len() < disk_rows.len();
         self.scopes.insert(
             key,
@@ -343,68 +358,33 @@ impl MemoryFts {
     }
 }
 
-fn collect_delta_doc(
-    abs: &Path,
-    rel_key: &str,
-    media: MediaKind,
-    disk_rows: &HashMap<String, (i64, i64)>,
-    valid_disk: &mut HashSet<String>,
-    delta_docs: &mut Vec<(String, i64, i64, String)>,
-) {
-    let Ok(meta) = fs::symlink_metadata(abs) else {
-        return;
-    };
-    let limit = match media {
+fn document_limit(media: MediaKind) -> u64 {
+    match media {
         MediaKind::Audio => crate::audio::AUDIO_FILE_LIMIT,
         MediaKind::Video => crate::video::VIDEO_FILE_LIMIT,
-        MediaKind::Text | MediaKind::Image => TEXT_LIMIT,
-    };
-    if !meta.is_file() || meta.len() > limit {
-        return;
-    }
-    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-    let stamp = file_stamp(&meta);
-    if disk_rows.get(rel_key) == Some(&(size, stamp)) {
-        valid_disk.insert(rel_key.to_owned());
-        return;
-    }
-    match media {
-        MediaKind::Audio => {
-            if let Ok(audio_meta) = crate::audio::probe_audio_metadata(abs) {
-                let fts_text = audio_meta.fts_text();
-                if !fts_text.trim().is_empty() {
-                    delta_docs.push((rel_key.to_owned(), size, stamp, fts_text));
-                }
-            }
-        }
-        MediaKind::Video => {
-            if let Ok(video_meta) = crate::video::probe_video_metadata(abs) {
-                let fts_text = video_meta.fts_text();
-                if !fts_text.trim().is_empty() {
-                    delta_docs.push((rel_key.to_owned(), size, stamp, fts_text));
-                }
-            }
-        }
-        MediaKind::Text | MediaKind::Image => {
-            if let Some((actual_size, actual_stamp, text)) = read_text_file(abs) {
-                delta_docs.push((rel_key.to_owned(), actual_size, actual_stamp, text));
-            }
-        }
+        MediaKind::Text => TEXT_LIMIT,
+        MediaKind::Image => 0,
     }
 }
 
-fn build_delta_db(delta_docs: &[(String, i64, i64, String)]) -> Result<Option<Connection>> {
-    if delta_docs.is_empty() {
-        return Ok(None);
+/// Read the same document for the live overlay and for cached vector rows.
+pub(super) fn read_document(path: &Path, kind: MediaKind, size: i64, stamp: i64) -> Option<String> {
+    if u64::try_from(size).ok()? > document_limit(kind) {
+        return None;
     }
-    let mut conn = Connection::open_in_memory()?;
-    let tx = conn.transaction()?;
-    ensure_schema(&tx)?;
-    for (rel_key, size, stamp, text) in delta_docs {
-        upsert_text(&tx, rel_key, *size, *stamp, text)?;
-    }
-    tx.commit()?;
-    Ok(Some(conn))
+    let text = match kind {
+        MediaKind::Audio => crate::audio::probe_audio_metadata(path).ok()?.fts_text(),
+        MediaKind::Video => crate::video::probe_video_metadata(path).ok()?.fts_text(),
+        MediaKind::Text => {
+            let (actual_size, actual_stamp, text) = read_text_file(path)?;
+            if (size, stamp) != (actual_size, actual_stamp) {
+                return None;
+            }
+            text
+        }
+        MediaKind::Image => return None,
+    };
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn disk_inventory(

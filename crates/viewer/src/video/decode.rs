@@ -176,10 +176,18 @@ fn time_to_ms(t: Time) -> u64 {
     u64::try_from(t.as_millis()).unwrap_or(0)
 }
 
-fn open_container(path: &Path) -> Result<Box<dyn FormatReader>> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let len = file.metadata()?.len();
-    ensure!(len <= VIDEO_FILE_LIMIT, "video file exceeds size limit");
+// A format probe may fall back to external tools. File eligibility never does.
+fn open_video(path: &Path) -> Result<File> {
+    let (file, meta) = crate::stage::load::open_regular(path)?
+        .with_context(|| format!("Not a regular video file: {}", path.display()))?;
+    ensure!(
+        meta.len() <= VIDEO_FILE_LIMIT,
+        "video file exceeds size limit"
+    );
+    Ok(file)
+}
+
+fn open_container(path: &Path, file: File) -> Result<Box<dyn FormatReader>> {
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
@@ -275,7 +283,7 @@ fn read_container_info(
 
 /// Fast header-only probe reading video container metadata without decoding frames.
 pub(crate) fn probe_video_metadata(path: &Path) -> Result<VideoMetadata> {
-    if let Ok(mut format) = open_container(path)
+    if let Ok(mut format) = open_container(path, open_video(path)?)
         && let Ok((meta, _, _, _)) = read_container_info(format.as_mut())
     {
         return Ok(meta);
@@ -291,7 +299,7 @@ pub(crate) fn extract_sampled_frames(
     max_dim: u32,
 ) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
     let target = max_frames.max(1);
-    let mut format = match open_container(path) {
+    let mut format = match open_container(path, open_video(path)?) {
         Ok(fmt) => fmt,
         Err(err) => {
             if let Ok(meta) = probe_with_ffprobe(path) {
@@ -1387,6 +1395,18 @@ mod tests {
     }
 
     #[test]
+    fn oversized_video_is_rejected_before_external_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.mkv");
+        File::create(&path)
+            .unwrap()
+            .set_len(VIDEO_FILE_LIMIT + 1)
+            .unwrap();
+        let err = probe_video_metadata(&path).unwrap_err();
+        assert!(err.to_string().contains("size limit"), "{err}");
+    }
+
+    #[test]
     fn probes_and_decodes_mjpeg_mkv_frames_and_embedded_audio_track() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scene_reel.mkv");
@@ -1412,7 +1432,7 @@ mod tests {
         write_test_mkv(&path, &frames, Some(&pcm)).unwrap();
 
         // Must demux cleanly through pure-Rust symphonia without external ffprobe/ffmpeg.
-        open_container(&path).unwrap();
+        open_container(&path, open_video(&path).unwrap()).unwrap();
 
         let meta = probe_video_metadata(&path).unwrap();
         assert_eq!((meta.width, meta.height), (160, 90));
@@ -1497,7 +1517,8 @@ mod tests {
         }
         // Directly exercise the pure-Rust symphonia isomp4 + rust_h264 decoder
         // (never invoking extract_frames_ffmpeg).
-        let mut format = open_container(&mp4).expect("isomp4 opens real H.264 MP4");
+        let mut format =
+            open_container(&mp4, open_video(&mp4).unwrap()).expect("isomp4 opens real H.264 MP4");
         let (mut meta, track_id, params, time_base) =
             read_container_info(format.as_mut()).expect("read H.264 metadata");
         assert_eq!((meta.width, meta.height), (128, 96));
@@ -1640,7 +1661,8 @@ mod tests {
         if !status.success() {
             return;
         }
-        let mut format = open_container(&mp4).expect("isomp4 opens long H.264 MP4");
+        let mut format =
+            open_container(&mp4, open_video(&mp4).unwrap()).expect("isomp4 opens long H.264 MP4");
         let (mut meta, track_id, params, time_base) =
             read_container_info(format.as_mut()).expect("read long H.264 metadata");
         assert!(meta.duration_ms >= 19_000);

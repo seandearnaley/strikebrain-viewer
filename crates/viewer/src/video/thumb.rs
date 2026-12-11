@@ -7,10 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::RenderImage;
-use image::{Frame, RgbaImage};
 
-use super::decode::{extract_sampled_frames, probe_video_metadata, resize_rgb_max};
-use crate::stage::gallery::disk_cache::{CachedFrame, DiskCache, fit_dimensions};
+use super::decode::{extract_sampled_frames, probe_video_metadata};
+use crate::stage::gallery::disk_cache::{CachedFrame, DiskCache, bucket_px, fit_bgra_to_image};
 use crate::stage::load::Stamp;
 
 /// Number of keyframes cached in each video's hover-scrubbing contact strip.
@@ -31,8 +30,6 @@ pub(crate) fn video_contact_strip_cached(
     fit: (u32, u32),
     disk_cache: Option<&DiskCache>,
 ) -> Option<VideoStrip> {
-    let meta = probe_video_metadata(path).ok();
-
     // Fast path: check slot 1..=CONTACT_FRAMES in the persistent disk cache.
     if let Some(cache) = disk_cache
         && let Some((poster, _)) = cache.get_slot(path, stamp, fit, 1)
@@ -48,11 +45,12 @@ pub(crate) fn video_contact_strip_cached(
         }
         return Some(VideoStrip {
             frames,
-            duration_ms: meta.map_or(0, |m| m.duration_ms),
+            duration_ms: probe_video_metadata(path).map_or(0, |m| m.duration_ms),
         });
     }
 
-    let max_dim = fit.0.max(fit.1).max(160);
+    // Store frames at bucket resolution so a later, larger tile can reuse them.
+    let max_dim = bucket_px(fit).max(160);
     let (decoded_meta, sampled) = extract_sampled_frames(path, CONTACT_FRAMES, max_dim).ok()?;
     if sampled.is_empty() {
         return None;
@@ -60,12 +58,9 @@ pub(crate) fn video_contact_strip_cached(
 
     let mut frames = Vec::with_capacity(sampled.len());
     for (idx, frame) in sampled.into_iter().enumerate() {
-        let (src_w, src_h) = frame.image.dimensions();
-        let (dst_w, dst_h) = fit_dimensions(src_w, src_h, fit);
-        let fitted = resize_rgb_max(frame.image, dst_w.max(dst_h));
-        let (w, h) = fitted.dimensions();
+        let (w, h) = frame.image.dimensions();
         let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for p in fitted.pixels() {
+        for p in frame.image.pixels() {
             bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
         }
         if let Some(cache) = disk_cache
@@ -84,8 +79,8 @@ pub(crate) fn video_contact_strip_cached(
                 },
             );
         }
-        let rgba = RgbaImage::from_raw(w, h, bgra)?;
-        frames.push(Arc::new(RenderImage::new(vec![Frame::new(rgba)])));
+        let (image, _) = fit_bgra_to_image(w, h, false, bgra, fit)?;
+        frames.push(image);
     }
 
     Some(VideoStrip {
@@ -100,6 +95,23 @@ mod tests {
     use crate::stage::load;
     use crate::video::decode::write_test_mkv;
     use image::{Rgb, RgbImage};
+
+    #[test]
+    fn resized_strip_uses_the_full_cache_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().join("thumbs"));
+        let path = dir.path().join("wide.mkv");
+        write_test_mkv(&path, &[(0, RgbImage::new(400, 200))], None).unwrap();
+        let stamp = load::stamp(&path).unwrap();
+        for width in [195, 250, 195] {
+            let strip =
+                video_contact_strip_cached(&path, stamp, (width, 160), Some(&cache)).unwrap();
+            assert_eq!(
+                strip.frames[0].size(0).width.0,
+                i32::try_from(width).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn caches_and_reloads_video_contact_strip_frames_from_disk() {

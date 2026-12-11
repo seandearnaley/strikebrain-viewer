@@ -51,7 +51,7 @@ jobs:
       - uses: actions/checkout@v7
       # The libraries the app links on Linux, and the Vulkan loader, which
       # is opened at run time. GPUI Kit's installation guide lists more (WebKitGTK,
-      # ALSA, OpenSSL, zstd) for features this app does not build, and the
+      # OpenSSL, zstd) for features this app does not build, and the
       # runner image has the compilers. Few packages matter: the Ubuntu
       # mirror is sometimes slow enough to take half an hour over the full
       # list.

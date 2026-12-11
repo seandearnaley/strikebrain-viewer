@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "A native viewer for folders of text and images."
+description = "A native viewer for folders of text, images, audio and video."
 publish.workspace = true
 
 [[bin]]
@@ -38,7 +38,6 @@ half = "2.7.1"
 hex = "0.4.3"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 fs2 = "0.4.3"
-# The platform's config folder for the saved state.
 # Decodes the image in a Markdown `data:` URL, as the Kit does until the
 # Markdown view sets its own image source. The Kit already builds this crate.
 data-url = "0.3.2"
@@ -46,6 +45,7 @@ data-url = "0.3.2"
 url = "2.5.9"
 markdown = "1.0.0"
 percent-encoding = "2.3.2"
+# The platform's config folder for the saved state.
 directories = "6.0.0"
 explorer = { path = "../explorer" }
 # The channel that carries the file watcher's events from its thread into a

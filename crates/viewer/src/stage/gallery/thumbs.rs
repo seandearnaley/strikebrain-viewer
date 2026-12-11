@@ -106,9 +106,12 @@ impl Entry {
     /// file may have changed, read whatever it is when its picture is too
     /// small.
     fn reading(&self, tree: u64, fit: (u32, u32)) -> Option<Reading> {
-        let small = matches!(self.look, Look::Picture(_))
-            && !self.whole
-            && (fit.0 > self.fit.0 || fit.1 > self.fit.1);
+        let scalable = match self.look {
+            Look::Picture(_) => !self.whole,
+            Look::Audio { .. } | Look::Video { .. } => true,
+            Look::Text(_) | Look::Icon => false,
+        };
+        let small = scalable && (fit.0 > self.fit.0 || fit.1 > self.fit.1);
         if small {
             Some(Reading { held: None })
         } else if self.tree == tree {
@@ -346,6 +349,30 @@ mod tests {
         assert_eq!(thumbs.largest(), Some((32, 32)));
         assert_eq!(thumbs.drain().len(), 2);
         assert_eq!((thumbs.len(), thumbs.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn larger_tiles_reload_audio_and_video() {
+        let mut cache = Thumbs::with_budget(1024 * 1024);
+        for read in [
+            Read::Audio {
+                stamp: some_stamp(),
+                image: picture(64),
+                duration_ms: 500,
+                bpm: None,
+                musical_key: None,
+            },
+            Read::Video {
+                stamp: some_stamp(),
+                frames: vec![picture(64)],
+                duration_ms: 500,
+            },
+        ] {
+            let file = path("media");
+            cache.insert(file.clone(), read, (64, 48), 1);
+            assert!(cache.wants(&file, 1, (64, 48)).is_none());
+            assert_eq!(cache.wants(&file, 1, (128, 96)).unwrap().held, None);
+        }
     }
 
     #[test]
