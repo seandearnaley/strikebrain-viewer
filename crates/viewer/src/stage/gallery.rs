@@ -42,7 +42,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
-    ParentElement as _, Render, Result, Role, ScrollStrategy, SharedString,
+    ParentElement as _, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SvgRenderer, Task,
     TestSupportExt as _, UniformListScrollHandle, Window, container_query, div, point, prelude::*,
     px, uniform_list,
@@ -50,6 +50,7 @@ use gpui_kit::{
 
 use crate::state::{AppState, StateEvent, TileMotion};
 
+use super::Load;
 use super::load::Stamp;
 use grid::{GAP, Grid};
 use read::Read;
@@ -60,13 +61,6 @@ use tile::{Focus, Tile};
 /// the pictures decoding whole at the same time stay a few hundred
 /// megabytes.
 const LOADS: usize = 4;
-
-/// A read under way: its task, and the flag that tells it to stop. It
-/// keeps its slot until the read ends, stopped or not.
-struct Load {
-    _task: Task<Result<()>>,
-    stop: Arc<AtomicBool>,
-}
 
 /// What the gallery draws from the state: it redraws when this changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -884,9 +878,9 @@ impl Gallery {
         let wanted = self.wanted(cx);
         let keep: HashSet<&Path> = wanted.iter().map(|want| want.path.as_ref()).collect();
         for (path, load) in &self.loading {
-            // One wanted again goes on, unless it has stopped already.
-            load.stop
-                .store(!keep.contains(path.as_ref()), Ordering::Relaxed);
+            if !keep.contains(path.as_ref()) {
+                load.stop.store(true, Ordering::Relaxed);
+            }
         }
         for want in wanted {
             if self.loading.len() >= LOADS {

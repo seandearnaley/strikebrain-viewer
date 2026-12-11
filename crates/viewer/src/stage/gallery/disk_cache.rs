@@ -2,7 +2,8 @@
 //! Checked Gallery, and Stage Search grids.
 //!
 //! Entries are keyed by `SHA-256(canonical_path, file_size, mtime_nanos,
-//! bucket_px)` and stored inside a compact `SBT1` envelope with a payload
+//! bucket_px, kind)` and stored as a single thumbnail or a complete video
+//! strip. Each frame uses a compact `SBT1` envelope with a payload
 //! checksum:
 //! - Tiny thumbnails (`<= 64×64` px) stay as raw BGRA8 (zero decode latency,
 //!   lossless).
@@ -77,6 +78,12 @@ pub(crate) struct CachedFrame<'a> {
     pub(crate) height: u32,
     pub(crate) whole: bool,
     pub(crate) bgra: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EntryKind {
+    Thumbnail,
+    VideoStrip,
 }
 
 struct EvictGuard<'a>(&'a AtomicBool);
@@ -170,57 +177,50 @@ impl DiskCache {
         stamp: Stamp,
         fit: (u32, u32),
     ) -> Option<(Arc<RenderImage>, bool)> {
-        self.get_slot(path, stamp, fit, 0)
+        self.read_entry(path, stamp, fit, EntryKind::Thumbnail, |bytes| {
+            decode_fitted(bytes, fit)
+        })
     }
 
-    /// Looks up a cached thumbnail slot (`0` = primary, `1..=N` = video contact
-    /// strip frames) for `(path, stamp, fit)`.
-    pub(crate) fn get_slot(
+    /// A cache hit is valid only when the entire entry decodes.
+    pub(crate) fn read_entry<T>(
         &self,
         path: &Path,
         stamp: Stamp,
         fit: (u32, u32),
-        slot: u8,
-    ) -> Option<(Arc<RenderImage>, bool)> {
-        let entry_path = self.entry_path(path, stamp, fit, slot)?;
+        kind: EntryKind,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        let entry_path = self.entry_path(path, stamp, fit, kind)?;
         let bytes = fs::read(&entry_path).ok()?;
-        let Some((width, height, whole, pixels)) = decode_entry(&bytes) else {
+        let Some(value) = decode(&bytes) else {
             let _removed = fs::remove_file(&entry_path);
             return None;
         };
         touch_lru(&entry_path);
-        fit_bgra_to_image(width, height, whole, pixels, fit)
+        Some(value)
     }
 
-    /// Persists one rendered BGRA8 thumbnail atomically and triggers bounded
-    /// LRU eviction when the cache approaches or exceeds `max_bytes`.
     pub(crate) fn put(&self, path: &Path, stamp: Stamp, fit: (u32, u32), frame: CachedFrame<'_>) {
-        self.put_slot(path, stamp, fit, 0, frame);
+        if self.max_bytes != 0
+            && let Some(payload) = frame.encode()
+        {
+            self.store_entry(path, stamp, fit, EntryKind::Thumbnail, &payload);
+        }
     }
 
-    /// Persists one rendered BGRA8 thumbnail for a specific slot (`0` = primary,
-    /// `1..=N` = video contact strip frames).
-    pub(crate) fn put_slot(
+    /// Publish a complete thumbnail or strip in a single atomic rename.
+    pub(crate) fn store_entry(
         &self,
         path: &Path,
         stamp: Stamp,
         fit: (u32, u32),
-        slot: u8,
-        frame: CachedFrame<'_>,
+        kind: EntryKind,
+        payload: &[u8],
     ) {
-        if self.max_bytes == 0 || frame.width == 0 || frame.height == 0 {
-            return;
-        }
-        let Some(entry_path) = self.entry_path(path, stamp, fit, slot) else {
+        let Some(entry_path) = self.entry_path(path, stamp, fit, kind) else {
             return;
         };
-        let expected_len = (frame.width as usize)
-            .checked_mul(frame.height as usize)
-            .and_then(|n| n.checked_mul(4));
-        if expected_len != Some(frame.bgra.len()) {
-            return;
-        }
-        let payload = encode_entry(frame.width, frame.height, frame.whole, frame.bgra);
         if payload.len() as u64 > self.max_bytes {
             return;
         }
@@ -231,11 +231,15 @@ impl DiskCache {
             return;
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".tmp-{}-{seq}", std::process::id()));
-        let written = File::create(&tmp).and_then(|mut file| {
-            file.write_all(&payload)?;
-            file.flush()
-        });
+        let Some(digest) = entry_path.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let tmp = parent.join(format!(".tmp-{digest}-{}-{seq}", std::process::id()));
+        let Ok(mut file) = File::create_new(&tmp) else {
+            return;
+        };
+        let written = file.write_all(payload).and_then(|()| file.flush());
+        drop(file);
         if written.is_err() || fs::rename(&tmp, &entry_path).is_err() {
             let _removed = fs::remove_file(&tmp);
             return;
@@ -262,7 +266,9 @@ impl DiskCache {
         }
         let _guard = EvictGuard(&self.evicting);
 
-        let mut entries = collect_entries(&self.dir, true);
+        let Ok(mut entries) = collect_entries(&self.dir, true) else {
+            return;
+        };
         let mut total: u64 = entries.iter().map(|e| e.bytes).sum();
         if total <= self.max_bytes {
             return;
@@ -283,7 +289,13 @@ impl DiskCache {
         }
     }
 
-    fn entry_path(&self, path: &Path, stamp: Stamp, fit: (u32, u32), slot: u8) -> Option<PathBuf> {
+    fn entry_path(
+        &self,
+        path: &Path,
+        stamp: Stamp,
+        fit: (u32, u32),
+        kind: EntryKind,
+    ) -> Option<PathBuf> {
         let modified_nanos = stamp.modified_nanos()?;
         let canonical = explorer::canonical(path).unwrap_or_else(|_| path.to_owned());
         let mut hasher = Sha256::new();
@@ -292,13 +304,18 @@ impl DiskCache {
         hasher.update(stamp.len().to_le_bytes());
         hasher.update(modified_nanos.to_le_bytes());
         hasher.update(bucket_px(fit).to_le_bytes());
-        if slot > 0 {
-            // Older video slots were fitted to the first tile in the bucket.
-            hasher.update([0xFF, 2, slot]);
+        if matches!(kind, EntryKind::VideoStrip) {
+            // Never mistake a legacy poster slot for a complete strip.
+            hasher.update(b"video-strip-v1");
         }
         let digest = hex::encode(hasher.finalize());
         let shard = digest.get(..2)?;
-        Some(self.dir.join(shard).join(format!("{digest}.sbt")))
+        let parent = self.dir.join(shard);
+        let entry = parent.join(format!("{digest}.sbt"));
+        (plain_or_missing(&self.dir, true).ok()?
+            && plain_or_missing(&parent, true).ok()?
+            && plain_or_missing(&entry, false).ok()?)
+        .then_some(entry)
     }
 }
 
@@ -331,74 +348,138 @@ struct DiskEntry {
     modified: SystemTime,
 }
 
-fn collect_entries(dir: &Path, prune_stale_tmp: bool) -> Vec<DiskEntry> {
-    let Ok(read_root) = fs::read_dir(dir) else {
-        return Vec::new();
+// A Windows directory junction is a reparse point, even when it is not
+// reported as a symbolic link. Always inspect the link itself.
+fn plain(meta: &fs::Metadata, directory: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    }
+}
+
+fn plain_or_missing(path: &Path, directory: bool) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(plain(&meta, directory)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+fn lower_hex(name: &str, len: usize) -> bool {
+    name.len() == len && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A shard contains only its own SHA-256 keys. New temporary names include
+/// the same key so a stale writer can be distinguished from unrelated files.
+fn owned_name(name: &str, shard: &str) -> Option<bool> {
+    let (digest, temporary) = if let Some(digest) = name.strip_suffix(".sbt") {
+        (digest, false)
+    } else {
+        let (digest, rest) = name.strip_prefix(".tmp-")?.split_once('-')?;
+        let (pid, seq) = rest.split_once('-')?;
+        pid.parse::<u32>().ok()?;
+        seq.parse::<u64>().ok()?;
+        (digest, true)
     };
-    let now = SystemTime::now();
+    (digest.starts_with(shard) && lower_hex(digest, 64)).then_some(temporary)
+}
+
+fn collect_entries(dir: &Path, prune_stale_tmp: bool) -> io::Result<Vec<DiskEntry>> {
     let mut entries = Vec::new();
-    for item in read_root.flatten() {
-        let path = item.path();
-        if path.is_dir() {
-            let Ok(shard) = fs::read_dir(&path) else {
+    if !plain_or_missing(dir, true)? || !dir.try_exists()? {
+        return Ok(entries);
+    }
+    let now = SystemTime::now();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let Ok(shard) = item.file_name().into_string() else {
+            continue;
+        };
+        if !lower_hex(&shard, 2) || !plain(&item.metadata()?, true) {
+            continue;
+        }
+        for file in fs::read_dir(item.path())? {
+            let file = file?;
+            let Some(temporary) = file
+                .file_name()
+                .to_str()
+                .and_then(|s| owned_name(s, &shard))
+            else {
                 continue;
             };
-            for file in shard.flatten() {
-                let file_path = file.path();
-                if file_path.extension().and_then(|e| e.to_str()) == Some("sbt") {
-                    if let Ok(meta) = file.metadata()
-                        && meta.is_file()
-                    {
-                        entries.push(DiskEntry {
-                            path: file_path,
-                            bytes: meta.len(),
-                            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                        });
-                    }
-                } else if prune_stale_tmp
-                    && file_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(".tmp-"))
-                    && let Ok(meta) = file.metadata()
-                    && meta
-                        .modified()
-                        .ok()
-                        .and_then(|m| now.duration_since(m).ok())
-                        .is_some_and(|age| age >= STALE_TMP_AGE)
+            let meta = match file.metadata() {
+                Ok(meta) if plain(&meta, false) => meta,
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let modified = meta.modified().unwrap_or(now);
+            if temporary {
+                if prune_stale_tmp
+                    && now
+                        .duration_since(modified)
+                        .is_ok_and(|age| age >= STALE_TMP_AGE)
                 {
-                    let _removed = fs::remove_file(&file_path);
+                    let _removed = fs::remove_file(file.path());
                 }
+            } else {
+                entries.push(DiskEntry {
+                    path: file.path(),
+                    bytes: meta.len(),
+                    modified,
+                });
             }
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// Returns total bytes currently used by cached thumbnails under `dir`.
 pub(crate) fn disk_usage(dir: &Path) -> u64 {
-    collect_entries(dir, false).iter().map(|e| e.bytes).sum()
+    collect_entries(dir, false)
+        .unwrap_or_default()
+        .iter()
+        .map(|e| e.bytes)
+        .sum()
 }
 
-/// Removes all cached thumbnail files and shard directories under `dir`.
+/// Remove only viewer entries. Leave the root, shard directories, unrelated
+/// content and temporary files belonging to active writers in place.
 pub(crate) fn clear(dir: &Path) -> io::Result<()> {
-    if !dir.try_exists()? {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let res = if path.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
-        if let Err(err) = res
+    for entry in collect_entries(dir, true)? {
+        if let Err(err) = fs::remove_file(entry.path)
             && err.kind() != io::ErrorKind::NotFound
         {
             return Err(err);
         }
     }
     Ok(())
+}
+
+impl CachedFrame<'_> {
+    pub(crate) fn encode(self) -> Option<Vec<u8>> {
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)?;
+        if expected == 0 || expected != self.bgra.len() {
+            return None;
+        }
+        Some(encode_entry(self.width, self.height, self.whole, self.bgra))
+    }
+}
+
+pub(crate) fn decode_fitted(bytes: &[u8], fit: (u32, u32)) -> Option<(Arc<RenderImage>, bool)> {
+    let (width, height, whole, pixels) = decode_entry(bytes)?;
+    fit_bgra_to_image(width, height, whole, pixels, fit)
 }
 
 fn encode_entry(width: u32, height: u32, whole: bool, bgra: &[u8]) -> Vec<u8> {
@@ -522,7 +603,7 @@ fn decode_png_to_bgra(payload: &[u8], expected_w: u32, expected_h: u32) -> Optio
     Some(rgba)
 }
 
-fn fnv1a_32(bytes: &[u8]) -> u32 {
+pub(crate) fn fnv1a_32(bytes: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for &byte in bytes {
         hash ^= u32::from(byte);
@@ -637,7 +718,7 @@ mod tests {
             },
         );
         let opaque_entry = cache
-            .entry_path(&opaque, opaque_stamp, (256, 192), 0)
+            .entry_path(&opaque, opaque_stamp, (256, 192), EntryKind::Thumbnail)
             .unwrap();
         let compressed_size = fs::metadata(&opaque_entry).unwrap().len();
         assert!(
@@ -689,7 +770,9 @@ mod tests {
                 bgra: &bgra,
             },
         );
-        let path = cache.entry_path(&source, stamp, (64, 64), 0).unwrap();
+        let path = cache
+            .entry_path(&source, stamp, (64, 64), EntryKind::Thumbnail)
+            .unwrap();
         assert!(path.exists());
 
         // Corrupt a payload byte so checksum fails.
@@ -723,7 +806,9 @@ mod tests {
                     bgra: &bgra,
                 },
             );
-            let entry = cache.entry_path(&p, stamp, (64, 64), 0).unwrap();
+            let entry = cache
+                .entry_path(&p, stamp, (64, 64), EntryKind::Thumbnail)
+                .unwrap();
             // Assign deterministic ascending mtimes so img_0 and img_1 are oldest.
             if entry.exists() {
                 File::options()
@@ -744,6 +829,108 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_only_removes_owned_entries_in_the_right_shard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("thumbs");
+        let shard = root.join("ab");
+        fs::create_dir_all(&shard).unwrap();
+        let other = root.join("unrelated");
+        fs::create_dir(&other).unwrap();
+        let name = format!("ab{:062x}.sbt", 1);
+        let unrelated = [
+            root.join("notes"),
+            other.join(&name),
+            shard.join("other.sbt"),
+            shard.join(format!("cd{:062x}.sbt", 1)),
+            shard.join(".tmp-mine"),
+            shard.join("extra"),
+        ];
+        for path in &unrelated {
+            fs::write(path, b"keep me").unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH)
+                .unwrap();
+        }
+        let entry = shard.join(&name);
+        fs::write(&entry, b"owned").unwrap();
+        assert_eq!(disk_usage(&root), 5);
+        DiskCache::with_budget(root.clone(), 0).evict_if_needed();
+        assert!(!entry.exists());
+        fs::write(&entry, b"again").unwrap();
+        clear(&root).unwrap();
+        assert!(!entry.exists());
+        for path in unrelated {
+            assert_eq!(fs::read(path).unwrap(), b"keep me");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn maintenance_skips_linked_roots_shards_and_files() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let other = tmp.path().join("other");
+        fs::create_dir_all(other.join("ab")).unwrap();
+        let target = other.join("ab").join(format!("ab{:062x}.sbt", 1));
+        fs::write(&target, b"keep me").unwrap();
+        if let Err(err) = link_dir(&other, &root) {
+            // Windows may require the create-symbolic-links privilege.
+            if cfg!(windows) && err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("link directory: {err}");
+        }
+        let check = || {
+            assert_eq!(disk_usage(&root), 0);
+            DiskCache::with_budget(root.clone(), 0).evict_if_needed();
+            clear(&root).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"keep me");
+        };
+        check();
+        #[cfg(unix)]
+        fs::remove_file(&root).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&root).unwrap();
+        fs::create_dir_all(root.join("cd")).unwrap();
+        link_dir(other.join("ab"), root.join("ab")).unwrap();
+        let linked_file = root.join("cd").join(format!("cd{:062x}.sbt", 2));
+        link_file(&target, &linked_file).unwrap();
+        check();
+        assert!(root.join("ab").is_symlink());
+        assert!(linked_file.is_symlink());
+    }
+
+    #[test]
+    fn maintenance_prunes_only_stale_temporary_files_for_our_shard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shard = tmp.path().join("00");
+        fs::create_dir(&shard).unwrap();
+        let stale = shard.join(format!(".tmp-{:064x}-42-1", 1));
+        let active = shard.join(format!(".tmp-{:064x}-42-2", 2));
+        let unknown = shard.join(".tmp-42-1");
+        for path in [&stale, &unknown] {
+            File::create(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH)
+                .unwrap();
+        }
+        fs::write(&active, b"writing").unwrap();
+        DiskCache::new(tmp.path().to_owned()).evict_if_needed();
+        clear(tmp.path()).unwrap();
+        assert!(!stale.exists());
+        assert!(unknown.exists());
+        assert!(active.exists());
+    }
+
+    #[test]
     fn first_write_in_new_session_enforces_persistent_budget() {
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().join("thumbs");
@@ -754,7 +941,7 @@ mod tests {
         let budget = 5 * 1024 * 1024;
         let chunk = vec![0u8; 1024 * 1024];
         for i in 0..6u64 {
-            let old = shard.join(format!("old_{i}.sbt"));
+            let old = shard.join(format!("{i:064x}.sbt"));
             fs::write(&old, &chunk).unwrap();
             File::options()
                 .write(true)

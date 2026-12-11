@@ -4,12 +4,13 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use explorer::{Viewer, is_image_extension};
 use gpui_kit::{App, AppContext as _, Context, Resource, Window};
 
 use super::load::{self, Held, Loaded, Stamp};
-use super::{Asked, CachedText, Content, File, Showing, Stage};
+use super::{Asked, CachedText, Content, File, Load, Showing, Stage};
 
 impl Stage {
     /// Follows the state: starts reading a new file, and redraws when the
@@ -150,14 +151,17 @@ impl Stage {
             text: self.texts.peek(&file.path).map(|text| text.stamp),
         };
         let (path, name) = (Arc::clone(&file.path), file.name.clone());
-        self.load = Some(cx.spawn_in(window, async move |this, cx| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let read_stop = Arc::clone(&stop);
+        let task = cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
-                .background_spawn(async move { load::load(&path, &name, held) })
+                .background_spawn(async move { load::load(&path, &name, held, &read_stop) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.finish_load(file, loaded, window, cx);
             })
-        }));
+        });
+        self.load = Some(Load { _task: task, stop });
     }
 
     /// Shows a read, if it is for the file still asked for.

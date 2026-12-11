@@ -1055,7 +1055,8 @@ fn main() {
         let thumb_store = tempfile::tempdir().expect("temp thumb dir");
         let shard = thumb_store.path().join("ab");
         std::fs::create_dir_all(&shard).expect("thumb shard");
-        std::fs::write(shard.join("sample.sbt"), vec![0u8; 48_000]).expect("sample thumb");
+        std::fs::write(shard.join(format!("ab{:062x}.sbt", 1)), vec![0u8; 48_000])
+            .expect("sample thumb");
         let mut cx = context();
         let (handle, _) = open_with(
             &mut cx,

@@ -21,9 +21,10 @@ use futures::StreamExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    Result, ScrollStrategy, Subscription, SvgRenderer, Task, UniformListScrollHandle, Window,
+    ScrollStrategy, Subscription, SvgRenderer, Task, UniformListScrollHandle, Window,
 };
 
+use super::Load;
 use crate::audio::AudioEngine;
 use crate::explorer_panel::{IndexEvent, ModelDownloadState, WorkerDone};
 use crate::keys::{
@@ -53,11 +54,6 @@ pub(crate) enum StageSearchEvent {
     DownloadModel,
     DownloadAudio,
     CancelDownload,
-}
-
-struct ThumbLoad {
-    _task: Task<Result<()>>,
-    stop: Arc<AtomicBool>,
 }
 
 struct ThumbWant {
@@ -154,7 +150,7 @@ pub(crate) struct StageSearch {
     drawn: Range<usize>,
     thumbs: Thumbs,
     disk_cache: Option<Arc<DiskCache>>,
-    loading: HashMap<Arc<Path>, ThumbLoad>,
+    loading: HashMap<Arc<Path>, Load>,
     pump_queued: bool,
     svg: SvgRenderer,
     banner: ModelBanner,
@@ -786,11 +782,7 @@ impl StageSearch {
         .detach();
     }
 
-    fn apply_outcome(
-        &mut self,
-        outcome: std::result::Result<Results, String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_outcome(&mut self, outcome: Result<Results, String>, cx: &mut Context<Self>) {
         match outcome {
             Ok(results) => {
                 let previously_selected = self
@@ -1050,8 +1042,9 @@ impl StageSearch {
         let wanted = self.wanted(window, cx);
         let keep: HashSet<&Path> = wanted.iter().map(|w| w.path.as_ref()).collect();
         for (path, load) in &self.loading {
-            load.stop
-                .store(!keep.contains(path.as_ref()), Ordering::Relaxed);
+            if !keep.contains(path.as_ref()) {
+                load.stop.store(true, Ordering::Relaxed);
+            }
         }
         for want in wanted {
             if self.loading.len() >= LOADS {
@@ -1155,7 +1148,7 @@ impl StageSearch {
                 this.thumb_landed(path, read, fit, tree, window, cx);
             })
         });
-        self.loading.insert(key, ThumbLoad { _task: task, stop });
+        self.loading.insert(key, Load { _task: task, stop });
     }
 
     fn thumb_landed(

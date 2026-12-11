@@ -157,7 +157,7 @@ fn try_read(
     let by_name = viewer_for(name, &[]);
     match by_name {
         kind @ (Viewer::Audio | Viewer::Video) => {
-            return Ok(read_media(path, kind, meta_stamp, fit, cache));
+            return Ok(read_media(path, kind, meta_stamp, fit, cache, stop));
         }
         Viewer::Image if meta_stamp.len() <= IMAGE_LIMIT => {
             if let Some((image, whole)) = cache.and_then(|c| c.get(path, meta_stamp, fit)) {
@@ -209,7 +209,7 @@ fn try_read(
                 None => unsupported,
             }
         }
-        kind @ (Viewer::Audio | Viewer::Video) => read_media(path, kind, stamp, fit, cache),
+        kind @ (Viewer::Audio | Viewer::Video) => read_media(path, kind, stamp, fit, cache, stop),
         _ if stamp.len() > TEXT_LIMIT => unsupported,
         _ => Read::Text {
             stamp,
@@ -224,6 +224,7 @@ fn read_media(
     stamp: Stamp,
     fit: (u32, u32),
     cache: Option<&DiskCache>,
+    stop: &AtomicBool,
 ) -> Read {
     let thumbnail = match kind {
         Viewer::Audio if stamp.len() <= crate::audio::AUDIO_FILE_LIMIT => {
@@ -238,7 +239,7 @@ fn read_media(
             })
         }
         Viewer::Video if stamp.len() <= crate::video::VIDEO_FILE_LIMIT => {
-            crate::video::video_contact_strip_cached(path, stamp, fit, cache).map(|strip| {
+            crate::video::video_contact_strip_cached(path, stamp, fit, cache, stop).map(|strip| {
                 Read::Video {
                     stamp,
                     frames: strip.frames,
@@ -248,7 +249,11 @@ fn read_media(
         }
         _ => None,
     };
-    thumbnail.unwrap_or(Read::Unsupported { stamp: Some(stamp) })
+    if stop.load(Ordering::Relaxed) {
+        Read::Stopped
+    } else {
+        thumbnail.unwrap_or(Read::Unsupported { stamp: Some(stamp) })
+    }
 }
 
 /// Reads the rest of a picture of `len` bytes after `bytes`, its head, into

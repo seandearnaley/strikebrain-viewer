@@ -1,0 +1,449 @@
+//! Optional local media tools. Each request shares one deadline across
+//! metadata probing and all sampled frames, including separate long seeks.
+
+use std::io::{self, Read as _};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+use image::RgbImage;
+
+use super::{
+    DecodedVideoFrame, MAX_STAGE_DIM, VideoMetadata, stage_target_timestamps, target_timestamps,
+};
+
+const PROBE_TIME: Duration = Duration::from_secs(2);
+const PROBE_BYTES: usize = 256 * 1024;
+const CHECK_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_BATCH_MS: u64 = 15_000;
+const FRAME_HEADER_BYTES: usize = 32;
+
+pub(super) struct Request<'a> {
+    cancel: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl<'a> Request<'a> {
+    pub(super) fn new(cancel: &'a AtomicBool, frames: usize) -> Self {
+        let seconds = if frames <= crate::video::thumb::CONTACT_FRAMES {
+            4
+        } else {
+            12
+        };
+        Self {
+            cancel,
+            deadline: Instant::now() + Duration::from_secs(seconds),
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration> {
+        ensure!(
+            !self.cancel.load(Ordering::Relaxed),
+            "Media request cancelled"
+        );
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .context("Media tool timed out")
+    }
+
+    pub(super) fn run(&self, command: &mut Command, limit: usize) -> Result<Vec<u8>> {
+        self.remaining()?;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        self.finish(&mut child, limit)
+    }
+
+    fn finish(&self, child: &mut Child, limit: usize) -> Result<Vec<u8>> {
+        let result = self.collect(child, limit);
+        if result.is_err() {
+            // Even if the tool just exited, wait to release the process handle.
+            let _killed = child.kill();
+            let _waited = child.wait();
+        }
+        result
+    }
+
+    fn collect(&self, child: &mut Child, limit: usize) -> Result<Vec<u8>> {
+        let stdout = child.stdout.take().context("Missing media pipe")?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        // Drain concurrently so a full pipe cannot stall the tool. Read one
+        // extra byte to distinguish an exact fit from an overrun.
+        let _reader = std::thread::Builder::new()
+            .name("media output".into())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let result = stdout
+                    .take(limit as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes);
+                let _sent = tx.send(result);
+            })?;
+        let bytes = loop {
+            match rx.recv_timeout(self.remaining()?.min(CHECK_INTERVAL)) {
+                Ok(result) => break result?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Media pipe closed"),
+            }
+        };
+        ensure!(bytes.len() <= limit, "Media output exceeds limit");
+        // The tool may close stdout long before exiting.
+        loop {
+            let remaining = self.remaining()?;
+            if let Some(status) = child.try_wait()? {
+                ensure!(status.success(), "Media tool exited with {status}");
+                return Ok(bytes);
+            }
+            std::thread::park_timeout(remaining.min(CHECK_INTERVAL));
+        }
+    }
+
+    pub(super) fn probe(&self, path: &Path) -> Result<VideoMetadata> {
+        let mut command = Command::new("ffprobe");
+        command.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,width,height,codec_name,avg_frame_rate:format=duration",
+            "-of",
+            "json",
+        ]);
+        local_input(&mut command, path)?;
+        let probe = Self {
+            cancel: self.cancel,
+            deadline: self.deadline.min(Instant::now() + PROBE_TIME),
+        };
+        let bytes = probe
+            .run(&mut command, PROBE_BYTES)
+            .context("run ffprobe fallback")?;
+        parse_metadata(&bytes)
+    }
+
+    pub(super) fn frames(
+        &self,
+        path: &Path,
+        duration_ms: u64,
+        count: usize,
+        max_dim: u32,
+    ) -> Result<Vec<DecodedVideoFrame>> {
+        // Bound the entire RGB batch, including the output buffer, to under
+        // 96 MiB at the largest 960 × 960 preview resolution.
+        let targets = if count > 24 {
+            stage_target_timestamps(duration_ms, 16)
+        } else {
+            target_timestamps(duration_ms, count.min(16))
+        };
+        let max_dim = max_dim.clamp(1, MAX_STAGE_DIM);
+        // Decode short clips in one pass. For long recordings seek directly
+        // to each target to avoid walking every packet to the end of the file.
+        let batch = if duration_ms <= MAX_BATCH_MS {
+            targets.len()
+        } else {
+            1
+        };
+        let mut frames = Vec::new();
+        for times in targets.chunks(batch.max(1)) {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+            let mut filter = String::new();
+            let start = times[0];
+            if times.len() == 1 {
+                cmd.args(["-ss", &format!("{}.{:03}", start / 1000, start % 1000)]);
+            } else {
+                let span = times[times.len() - 1] - start;
+                filter = format!(
+                    "select='gte(t,({start}+selected_n*{span}/{})/1000)',",
+                    times.len() - 1
+                );
+            }
+            local_input(&mut cmd, path)?;
+            let scale = format!(
+                "{filter}scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+            );
+            cmd.args([
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                &times.len().to_string(),
+                "-vf",
+                &scale,
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "ppm",
+                "pipe:1",
+            ]);
+            let frame_bytes = (max_dim as usize).pow(2) * 3 + FRAME_HEADER_BYTES;
+            let output = self.run(&mut cmd, frame_bytes * times.len())?;
+            append_frames(&output, times, max_dim, &mut frames)?;
+        }
+        ensure!(!frames.is_empty(), "No decodable video frames");
+        Ok(frames)
+    }
+}
+
+fn local_input(cmd: &mut Command, path: &Path) -> io::Result<()> {
+    cmd.args(["-protocol_whitelist", "file", "-i"])
+        .arg(std::path::absolute(path)?);
+    Ok(())
+}
+
+// FFmpeg's PPM encoder writes P6, dimensions, 255 and tightly packed RGB.
+// Validate the small header before allocating and reject partial batches.
+fn append_frames(
+    mut bytes: &[u8],
+    times: &[u64],
+    max_dim: u32,
+    frames: &mut Vec<DecodedVideoFrame>,
+) -> Result<()> {
+    for &timestamp_ms in times {
+        if bytes.is_empty() {
+            break;
+        }
+        let header = bytes.strip_prefix(b"P6\n").context("Invalid media frame")?;
+        let end = header
+            .iter()
+            .take(FRAME_HEADER_BYTES - 8)
+            .position(|&b| b == b'\n')
+            .context("Missing frame dimensions")?;
+        let (width, height) = std::str::from_utf8(&header[..end])?
+            .split_once(' ')
+            .context("Invalid dimensions")?;
+        let (width, height) = (width.parse::<u32>()?, height.parse::<u32>()?);
+        ensure!(
+            (1..=max_dim).contains(&width) && (1..=max_dim).contains(&height),
+            "Oversize media frame"
+        );
+        let pixels = header[end..]
+            .strip_prefix(b"\n255\n")
+            .context("Invalid RGB depth")?;
+        let (rgb, rest) = pixels
+            .split_at_checked(width as usize * height as usize * 3)
+            .context("Truncated frame")?;
+        let image = RgbImage::from_raw(width, height, rgb.to_vec()).context("Invalid RGB frame")?;
+        frames.push(DecodedVideoFrame {
+            timestamp_ms,
+            image,
+        });
+        bytes = rest;
+    }
+    ensure!(bytes.is_empty(), "Excess media frames");
+    Ok(())
+}
+
+fn parse_metadata(bytes: &[u8]) -> Result<VideoMetadata> {
+    let json: serde_json::Value = serde_json::from_slice(bytes)?;
+    let streams = json
+        .get("streams")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("ffprobe returned no streams"))?;
+    let stream = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(serde_json::Value::as_str) == Some("video"))
+        .ok_or_else(|| anyhow!("ffprobe returned no video stream"))?;
+    let has_audio = streams
+        .iter()
+        .any(|s| s.get("codec_type").and_then(serde_json::Value::as_str) == Some("audio"));
+    let width = u32::try_from(
+        stream
+            .get("width")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let height = u32::try_from(
+        stream
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let codec = stream
+        .get("codec_name")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| "Video".to_owned(), str::to_uppercase);
+    let fps = stream
+        .get("avg_frame_rate")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_fraction);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "duration seconds clamped non-negative before ms conversion"
+    )]
+    let duration_ms = json
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .map_or(0, |secs| (secs * 1000.0).round() as u64);
+
+    Ok(VideoMetadata {
+        width,
+        height,
+        duration_ms,
+        fps,
+        codec,
+        has_audio,
+        title: None,
+    })
+}
+
+fn parse_fraction(raw: &str) -> Option<f32> {
+    let (num, den) = raw.split_once('/')?;
+    let n: f64 = num.parse().ok()?;
+    let d: f64 = den.parse().ok()?;
+    if d <= 0.0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "frame rate fraction converts to f32 for metadata"
+    )]
+    let rate = (n / d) as f32;
+    (1.0..=240.0).contains(&rate).then_some(rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    // Spawn this test binary directly so process lifetime tests run on all
+    // three platforms without a shell or an installed FFmpeg.
+    #[test]
+    fn tool_fixture() {
+        match std::env::var("VIEWER_TEST_MEDIA_TOOL").as_deref() {
+            Ok("stall") => loop {
+                std::thread::park();
+            },
+            Ok("overflow") => io::stdout().write_all(&vec![0; 128 * 1024]).unwrap(),
+            Ok("broken") => {
+                io::stdout().write_all(b"P6\n1 1\n255\nabc").unwrap();
+                std::process::exit(7);
+            }
+            _ => {}
+        }
+    }
+
+    fn helper(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "video::decode::external::tests::tool_fixture",
+                "--nocapture",
+            ])
+            .env("VIEWER_TEST_MEDIA_TOOL", mode)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
+
+    #[test]
+    fn timeout_and_cancellation_reap_a_stalled_tool_and_release_the_worker() {
+        for cancelled in [false, true] {
+            let mut child = helper("stall").spawn().unwrap();
+            let stop = AtomicBool::new(cancelled);
+            let request = Request {
+                cancel: &stop,
+                deadline: Instant::now() + Duration::from_millis(200),
+            };
+            let err = request.finish(&mut child, 4096).unwrap_err();
+            let expected = if cancelled { "cancelled" } else { "timed out" };
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!child.try_wait().unwrap().unwrap().success());
+        }
+        let stop = AtomicBool::new(false);
+        Request::new(&stop, 6).run(&mut helper("ok"), 4096).unwrap();
+    }
+
+    #[test]
+    fn oversized_and_failed_tool_output_is_discarded() {
+        let stop = AtomicBool::new(false);
+        for (mode, expected) in [("overflow", "exceeds limit"), ("broken", "exited")] {
+            let mut child = helper(mode).spawn().unwrap();
+            let err = Request::new(&stop, 6).finish(&mut child, 4096).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn a_frame_cannot_overrun_its_batch_or_pixel_budget() {
+        let frame = b"P6\n1 1\n255\nabc";
+        let mut frames = Vec::new();
+        append_frames(&frame.repeat(2), &[10, 100], 1, &mut frames).unwrap();
+        assert_eq!(frames[1].timestamp_ms, 100);
+        assert_eq!(frames[1].image.as_raw(), b"abc");
+        append_frames(b"P6\n2 2\n255\nabc", &[1], 1, &mut Vec::new()).unwrap_err();
+        append_frames(
+            &[frame.as_slice(), b"P6\n1 1\n255\na"].concat(),
+            &[1, 2],
+            1,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        append_frames(&frame.repeat(2), &[1], 1, &mut Vec::new()).unwrap_err();
+    }
+
+    #[test]
+    fn local_tools_sample_short_and_long_clips_when_installed() {
+        let stop = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local sample.mp4");
+        for program in ["ffmpeg", "ffprobe"] {
+            if Request::new(&stop, 6)
+                .run(Command::new(program).arg("-version"), PROBE_BYTES)
+                .is_err()
+            {
+                return;
+            }
+        }
+        for seconds in [6, 20] {
+            let mut generate = Command::new("ffmpeg");
+            generate
+                .args([
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size=96x64:rate=10:duration={seconds}"),
+                    "-c:v",
+                    "mpeg4",
+                ])
+                .arg(&path);
+            Request::new(&stop, 6).run(&mut generate, 0).unwrap();
+            let tools = Request::new(&stop, 6);
+            let metadata = tools.probe(&path).unwrap();
+            assert_eq!(metadata.duration_ms, seconds * 1000);
+            let frames = tools.frames(&path, metadata.duration_ms, 6, 64).unwrap();
+            assert_eq!(frames.len(), 6);
+            assert!(frames[5].timestamp_ms >= seconds * 900);
+            assert_ne!(frames[0].image, frames[5].image);
+            assert!(
+                frames
+                    .iter()
+                    .all(|f| f.image.width() <= 64 && f.image.height() <= 64)
+            );
+        }
+    }
+
+    #[test]
+    fn media_input_is_always_an_absolute_file_with_local_protocols_only() {
+        let mut command = Command::new("ffmpeg");
+        local_input(&mut command, Path::new("-file.mp4")).unwrap();
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(&args[..3], ["-protocol_whitelist", "file", "-i"]);
+        assert!(Path::new(args[3]).is_absolute());
+    }
+}
