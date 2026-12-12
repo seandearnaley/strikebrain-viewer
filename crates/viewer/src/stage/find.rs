@@ -550,6 +550,14 @@ mod tests {
             vec![0..3, 4..7, 8..11]
         );
         assert_eq!(find_ranges("Foo foo FOO", "foo", false), vec![4..7]);
+        // In-file Find is literal even when case-insensitive. FTS uses unicode61.
+        assert_eq!(
+            find_ranges("Café", "cafe", true),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        let expanded = find_ranges("İçecek", "i\u{307}çecek", true);
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0], 0.."İçecek".len());
         let unicode = "Café café CAFÉ";
         let ranges = find_ranges(unicode, "café", true);
         assert_eq!(ranges.len(), 3);
@@ -690,6 +698,21 @@ mod tests {
         assert!(
             scroll > 200.0,
             "markdown jump-to-match should scroll past paragraph 1, got {scroll}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn folded_search_opens_the_actual_unicode_line(cx: &mut gpui_kit::TestAppContext) {
+        let body = format!(
+            "scafeteria\n\n{}İstanbul café\n\n",
+            "ordinary paragraph\n\n".repeat(100)
+        );
+        let (_dir, _store, window, view) = open_seeded_fts_window(cx, &[("coffee.md", &body)]);
+        search_and_open_first_hit(cx, window, "istanbul cafe");
+        let scroll = cx.update(|cx| view.read(cx).stage_probe(cx).scroll());
+        assert!(
+            scroll > 200.0,
+            "expected the matched paragraph, got {scroll}"
         );
     }
 

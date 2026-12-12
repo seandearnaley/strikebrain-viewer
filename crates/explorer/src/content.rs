@@ -86,9 +86,9 @@ pub fn is_binary_extension(ext: &str) -> bool {
 }
 
 /// How the stage shows the file called `name` whose first bytes are `head`
-/// (up to [`HEAD_LEN`]; fewer for a shorter file). An image or audio extension
-/// wins; an extensionless raster image or audio container is recognized by its
-/// signature. Otherwise a NUL byte in `head` or a known binary extension means
+/// (up to [`HEAD_LEN`]; fewer for a shorter file). Recognized media signatures
+/// take precedence over extensions. Otherwise a media extension selects a
+/// decoder. A NUL byte in `head` or a known binary extension then means
 /// [`Viewer::Unsupported`], `md` and `markdown` are [`Viewer::Markdown`], and
 /// any other text is [`Viewer::Code`]. Extensions match in any case. The
 /// stage's own limits, such as the largest text file it opens, are applied
@@ -98,11 +98,23 @@ pub fn is_binary_extension(ext: &str) -> bool {
 #[must_use]
 pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     let ext = extension_of(name);
-    if is_image_extension(ext) || (ext.is_empty() && raster_signature(head)) {
+    if raster_signature(head) {
+        return Viewer::Image;
+    }
+    if audio_signature(head) {
+        return Viewer::Audio;
+    }
+    // Some M4A files share a generic ISO base media brand with MP4 video.
+    if video_signature(head)
+        && !(ext.eq_ignore_ascii_case("m4a") && head.get(4..8) == Some(b"ftyp"))
+    {
+        return Viewer::Video;
+    }
+    if is_image_extension(ext) {
         Viewer::Image
-    } else if is_audio_extension(ext) || (ext.is_empty() && audio_signature(head)) {
+    } else if is_audio_extension(ext) {
         Viewer::Audio
-    } else if is_video_extension(ext) || (ext.is_empty() && video_signature(head)) {
+    } else if is_video_extension(ext) {
         Viewer::Video
     } else if head.contains(&0) || is_binary_extension(ext) {
         Viewer::Unsupported
@@ -199,6 +211,14 @@ mod tests {
         for ext in IMAGE_EXTENSIONS {
             assert_eq!(viewer_for(&format!("x.{ext}"), b""), Viewer::Image, "{ext}");
         }
+    }
+
+    #[test]
+    fn recognized_signatures_correct_misleading_extensions() {
+        assert_eq!(viewer_for("photo.mp4", BINARY), Viewer::Image);
+        assert_eq!(viewer_for("beat.png", b"RIFF\0\0\0\0WAVE"), Viewer::Audio);
+        assert_eq!(viewer_for("movie.txt", b"\x1aE\xdf\xa3"), Viewer::Video);
+        assert_eq!(viewer_for("song.m4a", b"\0\0\0\x18ftypisom"), Viewer::Audio);
     }
 
     #[test]

@@ -1,10 +1,7 @@
 //! Each file is visited at most once per session. A narrow search leaves the
 //! other queues untouched until the user asks for that kind.
 use anyhow::Context as _;
-use explorer::{
-    Kind, KindFilter, NodeId, Tree, Viewer, is_audio_extension, is_binary_extension,
-    is_image_extension, is_video_extension,
-};
+use explorer::{Kind, KindFilter, NodeId, Tree, Viewer, is_binary_extension};
 use std::collections::VecDeque;
 use std::io::Read as _;
 use std::path::Path;
@@ -73,31 +70,27 @@ impl Inventory {
                 inventory.unreadable |= kind == Kind::Unreadable;
                 continue;
             }
-            let ext = Path::new(tree.name(id))
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default();
-            if is_audio_extension(ext) {
-                inventory.audio.pending.push_back(id);
-            } else if is_video_extension(ext) {
-                inventory.videos.pending.push_back(id);
-            } else if !is_binary_extension(ext) && !ext.eq_ignore_ascii_case("svg") {
-                let media = if ext.is_empty() {
-                    let path = tree.abs_path(id);
-                    match inspect(&path)? {
-                        Ok(media) => media,
-                        Err(error) => {
-                            inventory.record_file::<()>(MediaKind::Text, Err(error), || {
-                                tree.path_from(top, id)
-                            })?;
-                            continue;
-                        }
+            let ext = tree.extension(id);
+            if ext.eq_ignore_ascii_case("svg") {
+                continue;
+            }
+            let path = tree.abs_path(id);
+            let media = if path.is_absolute() {
+                match inspect(&path)? {
+                    Ok(media) => media,
+                    Err(error) => {
+                        inventory.record_file::<()>(
+                            MediaKind::from_ext(ext),
+                            Err(error),
+                            || tree.path_from(top, id),
+                        )?;
+                        continue;
                     }
-                } else if is_image_extension(ext) {
-                    MediaKind::Image
-                } else {
-                    MediaKind::Text
-                };
+                }
+            } else {
+                MediaKind::from_ext(ext)
+            };
+            if media != MediaKind::Text || !is_binary_extension(ext) {
                 inventory.group(media).pending.push_back(id);
             }
         }
@@ -218,12 +211,16 @@ impl Inventory {
     }
 }
 
-fn sniff(path: &Path) -> anyhow::Result<MediaKind> {
+pub(super) fn sniff(path: &Path) -> anyhow::Result<MediaKind> {
     let (file, _) =
         crate::stage::load::open_regular(path)?.context("File is no longer readable")?;
     let mut head = Vec::with_capacity(12);
     file.take(12).read_to_end(&mut head)?;
-    Ok(match explorer::viewer_for("", &head) {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    Ok(match explorer::viewer_for(name, &head) {
         Viewer::Image => MediaKind::Image,
         Viewer::Audio => MediaKind::Audio,
         Viewer::Video => MediaKind::Video,
@@ -244,6 +241,8 @@ mod tests {
         std::fs::write(tmp.path().join("clip"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
         std::fs::write(tmp.path().join("kick.wav"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
         std::fs::write(tmp.path().join("README"), b"words").unwrap();
+        std::fs::write(tmp.path().join("clip.jpg"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
+        std::fs::write(tmp.path().join("scene.wav"), b"\x1aE\xdf\xa3").unwrap();
         let tree =
             explorer::scan(tmp.path(), explorer::ScanOptions::default(), &false.into()).unwrap();
         let mut inventory =
@@ -261,7 +260,10 @@ mod tests {
             audio_names.push(tree.name(aid).to_owned());
         }
         audio_names.sort();
-        assert_eq!(audio_names, ["clip", "kick.wav"]);
+        assert_eq!(audio_names, ["clip", "clip.jpg", "kick.wav"]);
+        let (id, video) = inventory.next(KindFilter::Video).unwrap();
+        assert_eq!(tree.name(id), "scene.wav");
+        assert_eq!(video, MediaKind::Video);
 
         let (tid, tkind) = inventory.next(KindFilter::Text).unwrap();
         assert_eq!(tree.name(tid), "README");

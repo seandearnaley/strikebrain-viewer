@@ -16,7 +16,7 @@ use super::actor::{Actor, LiveBackend};
 pub(super) use super::backend::WIDTH;
 use super::pack::ModelProfile;
 use super::results::{MediaKind, SegmentSpan};
-use crate::audio::resample::{decode_mono_16k_from_file, window_pcm_16k};
+use crate::audio::resample::{AudioWindow, decode_mono_16k_from_file, window_pcm_16k};
 use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT};
 
 /// Target window size per text passage (~750–900 tokens, cleanly inside
@@ -58,6 +58,27 @@ fn passage_batch_size(profile: ModelProfile) -> usize {
     }
 }
 
+/// Persistent values in `files.audio_vec`. Old value 1 only meant that the
+/// module was enabled, so verify those rows once on the next audio pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Soundtrack {
+    Pending = 0,
+    Indexed = 2,
+    Silent = 3,
+    OverLimit = 4,
+}
+
+impl Soundtrack {
+    pub(super) fn from_db(value: Option<i64>) -> Self {
+        match value {
+            Some(2) => Self::Indexed,
+            Some(3) => Self::Silent,
+            Some(4) => Self::OverLimit,
+            _ => Self::Pending,
+        }
+    }
+}
+
 /// Output of encoding one local file: normalized vectors, optional extracted
 /// lexical text (UTF-8 document body or audio metadata tags) for FTS5, and
 /// optional per-vector millisecond segment spans for windowed audio/video.
@@ -65,6 +86,7 @@ pub(super) struct EncodedFile {
     pub vectors: Vec<f32>,
     pub text: Option<String>,
     pub spans: Vec<SegmentSpan>,
+    pub soundtrack: Soundtrack,
 }
 
 impl EncodedFile {
@@ -73,6 +95,7 @@ impl EncodedFile {
             vectors,
             text: None,
             spans: Vec::new(),
+            soundtrack: Soundtrack::Pending,
         }
     }
 }
@@ -404,6 +427,7 @@ fn encode_text_file(
         vectors,
         text: Some(text),
         spans: Vec::new(),
+        soundtrack: Soundtrack::Pending,
     })
 }
 
@@ -415,6 +439,33 @@ fn video_frame_digest(timestamp_ms: u64, rgb: &RgbImage) -> [u8; 32] {
     hasher.update(rgb.height().to_le_bytes());
     hasher.update(rgb.as_raw());
     hasher.finalize().into()
+}
+
+/// Keep the visual vectors even when an optional soundtrack cannot be
+/// decoded. Only an actual audio window or a known permanent skip satisfies
+/// a later audio-enabled pass for this file stamp.
+fn video_audio_windows(
+    file: std::fs::File,
+    path: &Path,
+    has_audio: bool,
+    enabled: bool,
+) -> (Soundtrack, Vec<AudioWindow>) {
+    if !has_audio {
+        return (Soundtrack::Silent, Vec::new());
+    }
+    if file
+        .metadata()
+        .is_ok_and(|meta| meta.len() > crate::audio::AUDIO_FILE_LIMIT)
+    {
+        return (Soundtrack::OverLimit, Vec::new());
+    }
+    if enabled && let Ok((_, pcm)) = decode_mono_16k_from_file(file, path) {
+        let windows = window_pcm_16k(&pcm);
+        if !windows.is_empty() {
+            return (Soundtrack::Indexed, windows);
+        }
+    }
+    (Soundtrack::Pending, Vec::new())
 }
 
 fn encode_video_file(
@@ -430,13 +481,12 @@ fn encode_video_file(
         crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)?;
     ensure!(!frames.is_empty(), "No decodable frames in video");
 
-    let audio_windows = if meta.has_audio && target.audio_vectors_enabled {
-        decode_mono_16k_from_file(file, target.relative_path)
-            .map_or_default(|(_, pcm)| window_pcm_16k(&pcm))
-    } else {
-        Vec::new()
-    };
-
+    let (soundtrack, audio_windows) = video_audio_windows(
+        file,
+        target.relative_path,
+        meta.has_audio,
+        target.audio_vectors_enabled,
+    );
     let total_segments = frames.len() + audio_windows.len();
     let cache_segments = total_segments > 1;
     let mut vectors = Vec::with_capacity(total_segments * WIDTH);
@@ -518,6 +568,7 @@ fn encode_video_file(
         vectors,
         text: (!fts_text.trim().is_empty()).then_some(fts_text),
         spans,
+        soundtrack,
     })
 }
 
@@ -593,6 +644,7 @@ fn encode_audio_file(
         vectors,
         text: (!fts_text.trim().is_empty()).then_some(fts_text),
         spans,
+        soundtrack: Soundtrack::Pending,
     })
 }
 
@@ -680,6 +732,42 @@ fn report_text_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soundtrack_windows_distinguish_disabled_silent_failed_and_oversized_audio() {
+        use std::fs::File;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("soundtrack.mkv");
+        let probe = |has_audio, enabled| {
+            video_audio_windows(File::open(&path).unwrap(), &path, has_audio, enabled)
+        };
+        crate::video::decode::write_test_mkv(
+            &path,
+            &[(0, RgbImage::new(16, 16))],
+            Some(&[0; 1600]),
+        )
+        .unwrap();
+        assert_eq!(probe(true, false).0, Soundtrack::Pending);
+        let (status, windows) = probe(true, true);
+        assert_eq!(status, Soundtrack::Indexed);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].end_ms, 100);
+        std::fs::write(&path, b"unsupported codec").unwrap();
+        assert_eq!(probe(false, true).0, Soundtrack::Silent);
+        assert_eq!(probe(true, true).0, Soundtrack::Pending);
+        let file = File::create(&path).unwrap();
+        file.set_len(crate::audio::AUDIO_FILE_LIMIT).unwrap();
+        assert_eq!(probe(true, false).0, Soundtrack::Pending);
+        file.set_len(crate::audio::AUDIO_FILE_LIMIT + 1).unwrap();
+        assert_eq!(probe(true, true).0, Soundtrack::OverLimit);
+        assert!(
+            crate::audio::decode_audio(&path, 8)
+                .unwrap_err()
+                .to_string()
+                .contains("size limit")
+        );
+        assert_eq!(Soundtrack::from_db(Some(1)), Soundtrack::Pending);
+    }
 
     #[test]
     fn split_passages_prefers_natural_paragraph_and_line_boundaries() {

@@ -197,7 +197,7 @@ Several folders (milestone 6): `add_folder` joins a scan as a top-level folder, 
 `content.rs` holds pure functions with no I/O of their own:
 
 - `viewer_for(name, head) -> Viewer` returns `Image`, `Audio`, `Video`, `Markdown`, `Code` or `Unsupported`. `head` is the first 8 KB of the file.
-- Media extensions take precedence. For extensionless files, the engine also checks for known image, audio and video signatures. Otherwise a NUL byte or known binary extension means `Unsupported`.
+- Recognized image, audio and video signatures take precedence over filename extensions in previews and search. An M4A filename still identifies audio when the container shares a generic ISO media brand with video. Other files use their media extension when one is known. Otherwise a NUL byte or known binary extension means `Unsupported`.
 - `md` and `markdown` are `Markdown`. Other text is `Code`.
 
 ## App: crate `viewer`
@@ -304,9 +304,9 @@ The stage's title is in the bar above it (see Milestone 8, One bar): the file's 
 
 - Images open fitted, with zoom and pan.
 - Audio opens a waveform player with seeking, looping and mute. The input limit is 256 MiB.
-- Video opens a sampled preview with a timeline. The input limit is 4 GiB. A supported audio track can play when the container also meets the audio file limit. The preview keeps frames across the timeline, dropping the picture that leaves the smallest gap when the frame or memory budget fills. If seeking misses large parts of an H.264 clip, the stage tries a fresh sequential read within the packet limit.
+- Video opens a sampled preview with a timeline. The input limit is 4 GiB. The preview plays a supported soundtrack from containers up to 256 MiB. It buffers up to 32 × 1024 × 1024 interleaved samples, then continues silently on the video timeline. Seeking back into the buffer restores sound. The technical details distinguish silent clips, unavailable or oversized soundtracks and the end time of a limited audio buffer. Video indexing keeps visual matches when soundtrack decoding fails and retries on the next audio-enabled pass. Silent and oversized clips reuse their visual index until the file changes. The preview keeps frames across the timeline, dropping the picture that leaves the smallest gap when the frame or memory budget fills. If seeking misses large parts of an H.264 clip, the stage tries a fresh sequential read within the packet limit.
 - Optional FFmpeg tools accept local file inputs. Metadata probes have a 2 s deadline and a 256 KiB output limit. A thumbnail request shares 4 s across its tools, larger requests up to 12 s. Short clips use one extraction process and longer clips use bounded seeks. Cancelling a request stops its active tool.
-- Search opens across all folders with ⌘K or ⇧⌘F. Filename and full-text matches work without a model. An installed model adds semantic ranking. Find Similar accepts an example file and optional text refinement. See [Search file contents](../../../README.md#search-file-contents).
+- Search opens across all folders with ⌘K or ⇧⌘F. Filename and full-text matches work without a model. File types are cached for the current tree and stored with indexed metadata. Full-text search uses SQLite unicode61 matching, including its treatment of case and diacritics. Excerpts and jumps use the matched token in the original UTF-8 text. In-file Find stays literal with optional case matching and preserves accents. An installed model adds semantic ranking. Find Similar accepts an example file and optional text refinement. See [Search file contents](../../../README.md#search-file-contents).
 - `Markdown`: the Kit's `TextView`, scrollable, in a centred column 720 px wide at most.
 - `Code`: the Kit's editor, read-only, with line numbers and `syntect` highlighting chosen by extension. Plain prose (`.txt`, `.text`, `.log`, and names with no extension such as `LICENSE`, but not `Makefile`, `Dockerfile` and the other build files highlighted by name, nor `CMakeLists.txt`) is soft-wrapped with no line numbers.
 - `Unsupported`: the file's name and size, centred and muted.

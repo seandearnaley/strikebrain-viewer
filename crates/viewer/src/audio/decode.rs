@@ -127,6 +127,17 @@ pub(crate) struct DecodedAudio {
     pub(crate) truncated: bool,
 }
 
+impl DecodedAudio {
+    /// The media timeline can be longer than the interleaved PCM we retained.
+    pub(crate) fn playable_ms(&self) -> u64 {
+        let frames = self.samples.len() / usize::from(self.metadata.channels).max(1);
+        (frames as u64)
+            .saturating_mul(1000)
+            .checked_div(u64::from(self.metadata.sample_rate))
+            .unwrap_or(0)
+    }
+}
+
 /// Formats milliseconds as `M:SS` (or `H:MM:SS` for >= 1 hour, `0:00.X` for
 /// short <10 s samples when `precise` is set).
 #[must_use]
@@ -184,7 +195,8 @@ fn codec_label(id: AudioCodecId) -> &'static str {
 /// Fast header-only probe that reads container specs & tags without decoding
 /// audio packets.
 pub(crate) fn probe_audio_metadata(path: &Path) -> Result<AudioMetadata> {
-    let file = open_audio(path)?;
+    let mut file = open_audio(path)?;
+    let riff_meta = inspect_riff(&mut file)?;
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
@@ -231,13 +243,8 @@ pub(crate) fn probe_audio_metadata(path: &Path) -> Result<AudioMetadata> {
     if let Some(rev) = format.metadata().current() {
         apply_metadata_revision(&mut meta, rev);
     }
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-    {
-        apply_riff_chunks(path, &mut meta);
-    }
+    meta.bpm = meta.bpm.or(riff_meta.bpm);
+    meta.loop_frames = riff_meta.loop_frames;
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         apply_filename_fallbacks(name, &mut meta);
     }
@@ -247,7 +254,12 @@ pub(crate) fn probe_audio_metadata(path: &Path) -> Result<AudioMetadata> {
 /// Decodes an audio file into interleaved `f32` PCM samples, technical +
 /// musical metadata, and `bins` waveform peak/RMS buckets.
 pub(crate) fn decode_audio(path: &Path, bins: usize) -> Result<DecodedAudio> {
-    let file = open_audio(path)?;
+    decode_bounded(path, bins, MAX_PLAYBACK_SAMPLES)
+}
+
+fn decode_bounded(path: &Path, bins: usize, sample_limit: usize) -> Result<DecodedAudio> {
+    let mut file = open_audio(path)?;
+    let riff_meta = inspect_riff(&mut file)?;
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -299,18 +311,14 @@ pub(crate) fn decode_audio(path: &Path, bins: usize) -> Result<DecodedAudio> {
         track_id,
         hinted_frames,
         &mut meta,
+        sample_limit,
     )?;
 
     if let Some(rev) = format.metadata().current() {
         apply_metadata_revision(&mut meta, rev);
     }
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-    {
-        apply_riff_chunks(path, &mut meta);
-    }
+    meta.bpm = meta.bpm.or(riff_meta.bpm);
+    meta.loop_frames = riff_meta.loop_frames;
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         apply_filename_fallbacks(name, &mut meta);
     }
@@ -347,16 +355,7 @@ pub(crate) fn decode_mono_from_file(
     let len = file.metadata()?.len();
     anyhow::ensure!(len <= AUDIO_FILE_LIMIT, "audio file exceeds size limit");
 
-    let mut riff_meta = AudioMetadata::default();
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-    {
-        apply_riff_chunks_reader(&mut file, &mut riff_meta);
-        file.seek(SeekFrom::Start(0))
-            .context("rewind audio file after RIFF scan")?;
-    }
+    let riff_meta = inspect_riff(&mut file)?;
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -535,6 +534,7 @@ fn decode_track_packets(
     track_id: u32,
     hinted_frames: Option<u64>,
     meta: &mut AudioMetadata,
+    sample_limit: usize,
 ) -> Result<(Vec<f32>, u64, bool)> {
     let mut samples = Vec::new();
     let mut scratch = Vec::new();
@@ -546,7 +546,7 @@ fn decode_track_packets(
         && channels > 0
         && let Ok(est) = usize::try_from(n_frames.saturating_mul(channels as u64))
     {
-        samples.reserve(est.min(MAX_PLAYBACK_SAMPLES));
+        samples.reserve(est.min(sample_limit));
     }
 
     loop {
@@ -595,12 +595,11 @@ fn decode_track_packets(
             meta.channels = u16::try_from(ch).unwrap_or(u16::MAX);
         }
 
-        scratch.clear();
-        audio_buf.copy_to_vec_interleaved::<f32>(&mut scratch);
         total_frames = total_frames.saturating_add(frames as u64);
-
         if !truncated {
-            let remaining = MAX_PLAYBACK_SAMPLES.saturating_sub(samples.len());
+            scratch.clear();
+            audio_buf.copy_to_vec_interleaved::<f32>(&mut scratch);
+            let remaining = sample_limit.saturating_sub(samples.len());
             if scratch.len() <= remaining {
                 samples.extend_from_slice(&scratch);
             } else {
@@ -733,11 +732,11 @@ fn parse_bpm_number(raw: &str) -> Option<u32> {
 
 /// Scans RIFF WAV sub-chunks for optional `acid` (BPM) and `smpl` (loop points)
 /// chunks commonly embedded in commercial sample libraries.
-fn apply_riff_chunks(path: &Path, meta: &mut AudioMetadata) {
-    let Ok(mut file) = open_audio(path) else {
-        return;
-    };
-    apply_riff_chunks_reader(&mut file, meta);
+fn inspect_riff(file: &mut File) -> Result<AudioMetadata> {
+    let mut meta = AudioMetadata::default();
+    apply_riff_chunks_reader(file, &mut meta);
+    file.rewind().context("rewind audio file after RIFF scan")?;
+    Ok(meta)
 }
 
 #[expect(
@@ -992,6 +991,23 @@ pub(crate) fn write_test_wav(
 mod tests {
     use super::*;
     use std::f32::consts::PI;
+
+    #[test]
+    fn buffered_audio_keeps_whole_frames_and_reports_the_full_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stereo.wav");
+        write_test_wav(&path, 16_000, 2, &[0; 3200], None, None).unwrap();
+        for (limit, duration, truncated) in
+            [(1601, 50, true), (3200, 100, false), (3201, 100, false)]
+        {
+            let decoded = decode_bounded(&path, 8, limit).unwrap();
+            assert_eq!(decoded.metadata.duration_ms, 100);
+            assert_eq!(decoded.playable_ms(), duration);
+            assert_eq!(decoded.truncated, truncated);
+            assert!(decoded.samples.len() <= limit);
+            assert!(decoded.samples.len().is_multiple_of(2));
+        }
+    }
 
     #[test]
     fn decodes_wav_with_acid_bpm_smpl_loop_and_filename_key() {

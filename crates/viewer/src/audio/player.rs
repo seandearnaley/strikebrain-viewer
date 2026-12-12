@@ -196,7 +196,13 @@ impl AudioEngine {
         let ch = usize::from(decoded.metadata.channels).max(1);
         let playable_frames = (decoded.samples.len() / ch) as u64;
         let sample_rate = decoded.metadata.sample_rate.max(1);
-        let duration_ms = decoded.metadata.duration_ms;
+        // A video hands off to the silent clock at the end of its actual
+        // samples, even if the track metadata describes a longer recording.
+        let duration_ms = if allow_loop {
+            decoded.metadata.duration_ms
+        } else {
+            decoded.playable_ms()
+        };
         let start_frame = start_ms
             .saturating_mul(u64::from(sample_rate))
             .checked_div(1000)
@@ -776,6 +782,21 @@ mod tests {
             total_frames: frames as u64,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn video_soundtrack_stops_at_the_last_buffered_frame() {
+        let mut audio = sample_decoded(500);
+        audio.metadata.duration_ms = 4_000;
+        audio.total_frames = 64_000;
+        audio.truncated = true;
+        let engine = AudioEngine::null();
+        engine.load_one_shot(Path::new("partial.mkv").into(), &audio, 0, false);
+        assert_eq!(engine.snapshot().duration_ms, 500);
+        engine.seek_ms(3_000);
+        assert_eq!(engine.snapshot().position_ms, 500);
+        engine.seek_ms(100);
+        assert_eq!(engine.snapshot().position_ms, 100);
     }
 
     #[test]

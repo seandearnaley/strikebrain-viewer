@@ -100,6 +100,7 @@ fn rank_filenames(
     query: &Query,
     limit: usize,
     store: Option<&Path>,
+    memory: &mut fts::MemoryFts,
     cancel: &AtomicBool,
 ) -> Vec<FilenameHit> {
     let trimmed = query.text.trim();
@@ -154,12 +155,6 @@ fn rank_filenames(
                 continue;
             }
             let ext = tree.extension(id);
-            let media_kind = MediaKind::from_ext(ext);
-            if !media_kind.matches_filter(query.kind)
-                || (query.kind == KindFilter::Text && is_binary_extension(ext))
-            {
-                continue;
-            }
             let lower = tree.lower_name(id);
             let name_mask = token_mask(lower, &tokens);
             if (parent_mask | name_mask) != all_mask {
@@ -167,6 +162,12 @@ fn rank_filenames(
             }
             let path = tree.abs_path(id);
             if excluded.as_ref().is_some_and(|dir| path.starts_with(dir)) {
+                continue;
+            }
+            let media_kind = memory.classify(id, &path);
+            if !media_kind.matches_filter(query.kind)
+                || (query.kind == KindFilter::Text && is_binary_extension(ext))
+            {
                 continue;
             }
             let (rank_score, exact_basename) = score_filename(
@@ -717,8 +718,9 @@ pub(crate) fn phase1_lexical_live(
     cancel: &AtomicBool,
 ) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
     let scopes = resolve_scopes(roots, scope);
-    let filenames =
-        tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT, store, cancel));
+    let filenames = tree.map_or_default(|t| {
+        rank_filenames(t, scope, query, SIGNAL_LIMIT, store, memory_fts, cancel)
+    });
     let fts_hits = query_fts_with_memory(
         store,
         profile,
@@ -762,8 +764,9 @@ pub(crate) fn find_similar_cached(
         });
     };
     let scopes = resolve_scopes(roots, scope);
-    let mut filenames =
-        tree.map_or_default(|t| rank_filenames(t, scope, query, SIGNAL_LIMIT, store, cancel));
+    let mut filenames = tree.map_or_default(|t| {
+        rank_filenames(t, scope, query, SIGNAL_LIMIT, store, memory_fts, cancel)
+    });
     filenames.retain(|item| item.hit.path != seed_path);
     let mut fts_hits = query_fts_with_memory(
         store,
@@ -1622,6 +1625,7 @@ mod tests {
                 },
                 limit,
                 None,
+                &mut fts::MemoryFts::new(),
                 &false.into(),
             )
         };
@@ -1659,6 +1663,7 @@ mod tests {
             &query,
             LIMIT,
             None,
+            &mut fts::MemoryFts::new(),
             &false.into(),
         );
         let elapsed = started.elapsed();
@@ -1711,6 +1716,7 @@ mod tests {
             &query,
             LIMIT,
             None,
+            &mut fts::MemoryFts::new(),
             &false.into(),
         )
         .into_iter()
@@ -1892,6 +1898,117 @@ mod tests {
                 end_ms: 65_000
             })
         );
+    }
+
+    fn write_media(path: &Path, kind: MediaKind) {
+        let rgb = image::RgbImage::new(16, 16);
+        match kind {
+            MediaKind::Audio => {
+                crate::audio::decode::write_test_wav(
+                    path,
+                    16_000,
+                    1,
+                    &[0; 1600],
+                    Some(120.0),
+                    None,
+                )
+                .unwrap();
+            }
+            MediaKind::Video => {
+                crate::video::decode::write_test_mkv(path, &[(0, rgb)], None).unwrap();
+            }
+            MediaKind::Image => rgb.save_with_format(path, image::ImageFormat::Png).unwrap(),
+            MediaKind::Text => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn signatures_agree_in_previews_filtered_search_and_indexed_hits() {
+        use crate::stage::load::{self, Held, Loaded};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let profile = ModelProfile::CompactQ8;
+        let cancel = AtomicBool::new(false);
+        let cases = [
+            ("sound", MediaKind::Audio, KindFilter::Audio, "120bpm"),
+            ("sound.jpg", MediaKind::Audio, KindFilter::Audio, "120bpm"),
+            ("film", MediaKind::Video, KindFilter::Video, "mjpeg"),
+            ("film.wav", MediaKind::Video, KindFilter::Video, "mjpeg"),
+            ("still", MediaKind::Image, KindFilter::Images, ""),
+            ("still.mp4", MediaKind::Image, KindFilter::Images, ""),
+        ];
+        for (name, kind, _, _) in cases {
+            let path = root.join(name);
+            write_media(&path, kind);
+        }
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
+        for indexed in [false, true] {
+            let mut memory = fts::MemoryFts::new();
+            let mut vectors = Vec::new();
+            if indexed {
+                let mut db = Index::open(store.path(), profile, &root).unwrap();
+                for (name, kind, _, _) in cases {
+                    vectors.push(
+                        db.checkpoint(&root.join(name), kind, true, false, |_| {
+                            Ok(encoder::EncodedFile::vectors_only(unit_vec(0)))
+                        })
+                        .unwrap()
+                        .unwrap()
+                        .hit,
+                    );
+                }
+            }
+            for (name, kind, filter, token) in cases {
+                let path = root.join(name);
+                let mut query = |text: &str, kind| {
+                    phase1_lexical_live(
+                        Some(store.path()),
+                        profile,
+                        std::slice::from_ref(&root),
+                        &SearchScope::AllFolders,
+                        Some(&tree),
+                        &Query {
+                            text: text.into(),
+                            kind,
+                            seed: None,
+                        },
+                        &mut memory,
+                        &cancel,
+                    )
+                    .unwrap()
+                };
+                let (names, _, _) = query(name, filter);
+                assert!(
+                    names
+                        .iter()
+                        .any(|n| n.hit.path == path && n.hit.kind == kind),
+                    "{name}"
+                );
+                assert!(query(name, KindFilter::Text).2.is_empty());
+                let unfiltered = query(name, KindFilter::All).0;
+                let fused = fuse_rrf(&unfiltered, &[], &vectors, LIMIT);
+                let hit = fused.iter().find(|h| h.path == path).unwrap();
+                assert_eq!(hit.kind, kind);
+                assert_eq!(hit.provenance.semantic, indexed);
+                if !token.is_empty() {
+                    let hits = query(token, filter).1;
+                    assert!(
+                        hits.iter().any(|h| h.hit.path == path
+                            && h.hit.kind == kind
+                            && h.hit.snippet.is_none()),
+                        "{name} {token} indexed={indexed}"
+                    );
+                }
+                let actual = match load::load(&path, name, Held::default(), &cancel) {
+                    Loaded::Image(_) => MediaKind::Image,
+                    Loaded::Audio { .. } => MediaKind::Audio,
+                    Loaded::Video { .. } => MediaKind::Video,
+                    _ => panic!("failed preview of {name}"),
+                };
+                assert_eq!(actual, kind);
+            }
+        }
     }
 
     #[test]
