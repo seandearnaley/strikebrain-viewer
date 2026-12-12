@@ -127,7 +127,9 @@ impl VideoView {
         self.release_frames(cx);
         let duration_ms = effective_duration_ms(&preview);
         let clamped_ms = start_ms.min(duration_ms);
-        if let Some(audio) = &preview.audio {
+        if let Some(audio) = &preview.audio
+            && clamped_ms < audio.playable_ms()
+        {
             self.engine
                 .load_one_shot(Arc::clone(&path), audio, clamped_ms, false);
         }
@@ -193,7 +195,7 @@ impl VideoView {
         };
         self.position_ms = start;
         if let Some(audio) = &preview.audio
-            && start < audio.metadata.duration_ms
+            && start < audio.playable_ms()
             && let Some(path) = self.path.as_ref()
         {
             self.engine
@@ -221,11 +223,7 @@ impl VideoView {
     }
 
     pub(crate) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|p| p.audio.is_some() || p.metadata.has_audio)
-        {
+        if self.preview.as_ref().is_some_and(|p| p.audio.is_some()) {
             let _ = self.engine.toggle_mute();
             cx.notify();
         }
@@ -244,7 +242,7 @@ impl VideoView {
         if let Some(audio) = &preview.audio
             && let Some(path) = self.path.as_ref()
         {
-            if clamped < audio.metadata.duration_ms {
+            if clamped < audio.playable_ms() {
                 self.silent_playing = false;
                 self.silent_anchor = None;
                 if self.engine.snapshot().path.as_deref() == Some(path.as_ref()) {
@@ -411,6 +409,21 @@ impl VideoView {
     }
 }
 
+/// A soundtrack may exist in the container but be absent or limited in
+/// the preview. Only decoded soundtracks have working volume controls.
+fn soundtrack_spec(preview: &VideoPreview, file_size: u64) -> Option<String> {
+    match &preview.audio {
+        Some(track) if track.truncated => Some(format!(
+            "Audio to {}",
+            format_duration_ms(track.playable_ms(), true)
+        )),
+        Some(_) => None,
+        None if !preview.metadata.has_audio => Some("Silent".into()),
+        None if file_size > crate::audio::AUDIO_FILE_LIMIT => Some("Audio over size limit".into()),
+        None => Some("Audio unavailable".into()),
+    }
+}
+
 fn effective_duration_ms(preview: &VideoPreview) -> u64 {
     preview
         .metadata
@@ -472,6 +485,11 @@ impl Render for VideoView {
         }
         if duration_ms > 0 {
             specs.push(format_duration_ms(duration_ms, precise).into());
+        }
+        let audio_status = soundtrack_spec(preview, self.file_size);
+        let full_audio = audio_status.is_none();
+        if let Some(spec) = audio_status {
+            specs.push(spec.into());
         }
         if self.file_size > 0 {
             specs.push(format_size(self.file_size).into());
@@ -617,7 +635,7 @@ impl Render for VideoView {
                     .text_color(theme.muted_foreground)
                     .child(spec)
             }))
-            .when(meta.has_audio, |row| {
+            .when(full_audio, |row| {
                 row.child(
                     div()
                         .px_2()
@@ -844,4 +862,43 @@ fn paint_timeline(
         border_color: gpui_kit::transparent_black(),
         border_style: gpui_kit::BorderStyle::default(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soundtrack_availability_keeps_the_video_timeline_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.mkv");
+        let frames = [
+            (0, image::RgbImage::new(16, 16)),
+            (2000, image::RgbImage::new(16, 16)),
+        ];
+        crate::video::decode::write_test_mkv(&path, &frames, Some(&[0; 1600])).unwrap();
+        let mut preview = crate::video::decode_video_preview(&path, &false.into()).unwrap();
+        assert_eq!(soundtrack_spec(&preview, 100), None);
+        let track = preview.audio.as_mut().unwrap();
+        track.truncated = true;
+        track.metadata.duration_ms = 4000;
+        assert_eq!(
+            soundtrack_spec(&preview, 100).as_deref(),
+            Some("Audio to 0:00.1")
+        );
+        assert_eq!(effective_duration_ms(&preview), 4000);
+        assert_eq!(frame_index_for_time(&preview, 3500), 1);
+        preview.audio = None;
+        assert_eq!(
+            soundtrack_spec(&preview, 100).as_deref(),
+            Some("Audio unavailable")
+        );
+        assert_eq!(
+            soundtrack_spec(&preview, crate::audio::AUDIO_FILE_LIMIT + 1).as_deref(),
+            Some("Audio over size limit")
+        );
+        preview.metadata.has_audio = false;
+        assert_eq!(soundtrack_spec(&preview, 100).as_deref(), Some("Silent"));
+        assert_eq!(effective_duration_ms(&preview), 4000);
+    }
 }

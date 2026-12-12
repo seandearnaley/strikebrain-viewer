@@ -14,10 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
-use explorer::{
-    Kind, KindFilter, Tree, compare_names, is_audio_extension, is_binary_extension,
-    is_image_extension, is_video_extension,
-};
+use explorer::{Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension};
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
 use super::index::index_path;
@@ -45,7 +42,8 @@ pub(super) fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
              path TEXT NOT NULL UNIQUE,
              size INTEGER NOT NULL,
              mtime INTEGER NOT NULL,
-             content TEXT NOT NULL
+             content TEXT NOT NULL,
+             media_kind INTEGER
          );
          CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(
              content,
@@ -64,7 +62,17 @@ pub(super) fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
              INSERT INTO text_fts(rowid, content) VALUES (new.id, new.content);
          END;",
     )?;
+    if !has_media_kind(tx)? {
+        tx.execute_batch("ALTER TABLE text_docs ADD COLUMN media_kind INTEGER")?;
+    }
     Ok(())
+}
+
+fn has_media_kind(db: &Connection) -> Result<bool> {
+    Ok(db
+        .prepare("SELECT * FROM text_docs LIMIT 0")?
+        .column_index("media_kind")
+        .is_ok())
 }
 
 /// Inserts or updates a text document's FTS5 row. Uses `ON CONFLICT DO UPDATE`
@@ -74,26 +82,34 @@ pub(super) fn upsert_text(
     key: &str,
     size: i64,
     stamp: i64,
+    kind: MediaKind,
     content: &str,
 ) -> Result<()> {
     db.prepare_cached(
-        "INSERT INTO text_docs(path, size, mtime, content) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO text_docs(path, size, mtime, content, media_kind) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(path) DO UPDATE SET
              size = excluded.size,
              mtime = excluded.mtime,
+             media_kind = excluded.media_kind,
              content = excluded.content",
     )?
-    .execute(params![key, size, stamp, content])?;
+    .execute(params![key, size, stamp, content, kind as i64])?;
     Ok(())
 }
 
 /// Returns whether `text_docs` already holds `key` at the exact `(size, stamp)`.
-pub(super) fn has_current_text(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<bool> {
+pub(super) fn has_current_text(
+    db: &Connection,
+    key: &str,
+    size: i64,
+    stamp: i64,
+    kind: MediaKind,
+) -> Result<bool> {
     let found: i64 = db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM text_docs WHERE path=?1 AND size=?2 AND mtime=?3)",
+            "SELECT EXISTS(SELECT 1 FROM text_docs WHERE path=?1 AND size=?2 AND mtime=?3 AND media_kind=?4)",
         )?
-        .query_row(params![key, size, stamp], |row| row.get(0))?;
+        .query_row(params![key, size, stamp, kind as i64], |row| row.get(0))?;
     Ok(found != 0)
 }
 
@@ -118,7 +134,12 @@ pub(crate) fn query_tokens(raw: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in raw.chars() {
-        if ch.is_alphanumeric() {
+        // Keep a combining accent with the preceding letter, including
+        // inside a word. These are unicode61's standalone diacritics.
+        let accent = matches!(ch,
+            '\u{300}'..='\u{304}' | '\u{306}'..='\u{30c}' | '\u{30f}' | '\u{311}' |
+            '\u{31b}' | '\u{323}'..='\u{328}' | '\u{32d}'..='\u{32e}' | '\u{330}'..='\u{331}');
+        if ch.is_alphanumeric() || (accent && !current.is_empty()) {
             current.push(ch);
         } else if !current.is_empty() {
             tokens.push(std::mem::take(&mut current));
@@ -175,13 +196,28 @@ struct ScopeOverlay {
 /// files in an in-memory SQLite FTS5 table with zero disk writes.
 pub(crate) struct MemoryFts {
     scopes: HashMap<(PathBuf, PathBuf), ScopeOverlay>,
+    // Node IDs are stable for this reader's tree generation, even across
+    // overlapping scopes or vector commits that invalidate the FTS overlay.
+    kinds: HashMap<NodeId, MediaKind>,
 }
 
 impl MemoryFts {
     pub(crate) fn new() -> Self {
         Self {
             scopes: HashMap::new(),
+            kinds: HashMap::new(),
         }
+    }
+
+    pub(super) fn classify(&mut self, id: NodeId, path: &Path) -> MediaKind {
+        *self.kinds.entry(id).or_insert_with(|| {
+            if path.is_absolute()
+                && let Ok(kind) = super::inventory::sniff(path)
+            {
+                return kind;
+            }
+            MediaKind::from_path(path)
+        })
     }
 
     pub(crate) fn clear(&mut self) {
@@ -237,16 +273,6 @@ impl MemoryFts {
             {
                 continue;
             }
-            let ext = tree.extension(id);
-            let media = if is_audio_extension(ext) {
-                MediaKind::Audio
-            } else if is_video_extension(ext) {
-                MediaKind::Video
-            } else if is_binary_extension(ext) || is_image_extension(ext) {
-                continue;
-            } else {
-                MediaKind::Text
-            };
             let abs = tree.abs_path(id);
             let Some(rel_key) = abs
                 .strip_prefix(root)
@@ -259,19 +285,31 @@ impl MemoryFts {
             let Ok(meta) = fs::symlink_metadata(&abs) else {
                 continue;
             };
-            if !meta.is_file() || meta.len() > document_limit(media) {
+            if !meta.is_file() {
                 continue;
             }
             let size = i64::try_from(meta.len())?;
             let stamp = file_stamp(&meta);
-            if disk_rows.get(rel_key) == Some(&(size, stamp)) {
+            if let Some(&(old_size, old_stamp, Some(kind))) = disk_rows.get(rel_key)
+                && (size, stamp) == (old_size, old_stamp)
+                && meta.len() <= document_limit(kind)
+            {
+                self.kinds.insert(id, kind);
                 valid_disk.insert(rel_key.to_owned());
-            } else if let Some(text) = read_document(&abs, media, size, stamp, cancel) {
+                continue;
+            }
+            let media = self.classify(id, &abs);
+            if media == MediaKind::Image
+                || (media == MediaKind::Text && is_binary_extension(tree.extension(id)))
+            {
+                continue;
+            }
+            if let Some(text) = read_document(&abs, media, size, stamp, cancel) {
                 if !populated {
                     ensure_schema(&tx)?;
                     populated = true;
                 }
-                upsert_text(&tx, rel_key, size, stamp, &text)?;
+                upsert_text(&tx, rel_key, size, stamp, media, &text)?;
             }
         }
         if cancel.load(Ordering::Relaxed) {
@@ -395,18 +433,23 @@ pub(super) fn read_document(
     (!text.trim().is_empty()).then_some(text)
 }
 
+type DiskInventory = HashMap<String, (i64, i64, Option<MediaKind>)>;
+
 fn disk_inventory(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
     scope: &Path,
-) -> Result<HashMap<String, (i64, i64)>> {
+) -> Result<DiskInventory> {
     let db_path = index_path(store, profile, root);
     if !db_path.try_exists()? {
         return Ok(HashMap::new());
     }
     let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if !db.table_exists(None, "text_docs")? || !db.table_exists(None, "text_fts")? {
+    if !db.table_exists(None, "text_docs")?
+        || !db.table_exists(None, "text_fts")?
+        || !has_media_kind(&db)?
+    {
         return Ok(HashMap::new());
     }
     let relative = scope
@@ -416,13 +459,14 @@ fn disk_inventory(
         .context("Invalid search scope")?;
     let mut stmt;
     let mut rows = if relative.is_empty() {
-        stmt = db.prepare("SELECT path, size, mtime FROM text_docs")?;
+        stmt = db.prepare("SELECT path, size, mtime, media_kind FROM text_docs")?;
         stmt.query([])?
     } else {
         let separator = std::path::MAIN_SEPARATOR;
         let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
-        stmt =
-            db.prepare("SELECT path, size, mtime FROM text_docs WHERE path >= ?1 AND path < ?2")?;
+        stmt = db.prepare(
+            "SELECT path, size, mtime, media_kind FROM text_docs WHERE path >= ?1 AND path < ?2",
+        )?;
         stmt.query(params![
             format!("{relative}{separator}"),
             format!("{relative}{after}")
@@ -430,7 +474,11 @@ fn disk_inventory(
     };
     let mut out = HashMap::new();
     while let Some(row) = rows.next()? {
-        out.insert(row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?));
+        let key: String = row.get(0)?;
+        let kind = row
+            .get::<_, Option<i64>>(3)?
+            .map(|k| MediaKind::from_db(Some(k), None, Path::new(&key)));
+        out.insert(key, (row.get(1)?, row.get(2)?, kind));
     }
     Ok(out)
 }
@@ -560,31 +608,36 @@ fn run_match(
     } else {
         i64::try_from(limit).unwrap_or(i64::MAX)
     };
+    let media = if has_media_kind(db)? {
+        "d.media_kind"
+    } else {
+        "NULL"
+    };
     let mut stmt;
     let mut rows = if relative.is_empty() {
-        stmt = db.prepare(
-            "SELECT d.path, d.size, d.mtime, d.content, bm25(text_fts) AS rank
+        stmt = db.prepare(&format!(
+            "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, {media}
              FROM text_fts
              JOIN text_docs d ON d.id = text_fts.rowid
              WHERE text_fts MATCH ?1
              ORDER BY rank, d.path
-             LIMIT ?2",
-        )?;
+             LIMIT ?2"
+        ))?;
         stmt.query(params![fts_expr, limit_i64])?
     } else {
         let separator = std::path::MAIN_SEPARATOR;
         let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
         let low = format!("{relative}{separator}");
         let high = format!("{relative}{after}");
-        stmt = db.prepare(
-            "SELECT d.path, d.size, d.mtime, d.content, bm25(text_fts) AS rank
+        stmt = db.prepare(&format!(
+            "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, {media}
              FROM text_fts
              JOIN text_docs d ON d.id = text_fts.rowid
              WHERE text_fts MATCH ?1
                AND d.path >= ?2 AND d.path < ?3
              ORDER BY rank, d.path
-             LIMIT ?4",
-        )?;
+             LIMIT ?4"
+        ))?;
         stmt.query(params![fts_expr, low, high, limit_i64])?
     };
 
@@ -605,15 +658,18 @@ fn run_match(
             "Invalid cached FTS path"
         );
         let full_path = root.join(&rel_path);
-        let media_kind = MediaKind::from_path(&full_path);
+        let media_kind = MediaKind::from_db(row.get(5)?, None, &full_path);
         if !media_kind.matches_filter(kind) {
             continue;
         }
         let size = u64::try_from(row.get::<_, i64>(1)?)?;
         let modified: i64 = row.get(2)?;
-        let content: String = row.get(3)?;
         let bm25: f64 = row.get(4)?;
-        let snippet = (media_kind == MediaKind::Text).then(|| locate_match(&content, raw_query));
+        let snippet = if media_kind == MediaKind::Text {
+            Some(locate_match(db, row.get(3)?, fts_expr, raw_query)?)
+        } else {
+            None
+        };
         out.push(FtsHit {
             hit: Hit {
                 path: full_path,
@@ -636,81 +692,51 @@ fn run_match(
     Ok(out)
 }
 
-/// Locates the best match for `raw_query` inside `content` and returns its
-/// 1-based line number, UTF-8 byte offset, matched byte length, and a compact
-/// single-line excerpt around the match.
-pub(crate) fn locate_match(content: &str, raw_query: &str) -> Snippet {
-    let trimmed = raw_query.trim();
-    let (byte_offset, match_len) = find_best_span(content, trimmed).unwrap_or((0, 0));
-    let line = content
-        .get(..byte_offset)
-        .map_or(0, |prefix| prefix.bytes().filter(|&b| b == b'\n').count())
-        + 1;
-    let text = excerpt_around(content, byte_offset, match_len);
-    Snippet {
-        text,
-        line,
-        byte_offset,
-        match_len,
-    }
-}
-
-/// Finds the earliest case-insensitive byte span matching either the whole
-/// trimmed query (preferred) or any individual query token.
-fn find_best_span(content: &str, trimmed: &str) -> Option<(usize, usize)> {
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(span) = find_ascii_or_unicode_ci(content, trimmed) {
-        return Some(span);
-    }
-    let tokens = query_tokens(trimmed);
-    tokens
-        .iter()
-        .filter_map(|tok| find_ascii_or_unicode_ci(content, tok))
-        .min_by_key(|&(start, _)| start)
-}
-
-/// Case-insensitive substring search returning a valid UTF-8 `(start, len)` in
-/// `haystack`. Fast ASCII path avoids allocating when both strings are ASCII.
-fn find_ascii_or_unicode_ci(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-    if needle.is_empty() {
-        return None;
-    }
-    if haystack.is_ascii() && needle.is_ascii() {
-        let h = haystack.as_bytes();
-        let n = needle.as_bytes();
-        return h
-            .windows(n.len())
-            .position(|w| w.eq_ignore_ascii_case(n))
-            .map(|pos| (pos, n.len()));
-    }
-    let needle_lower = needle.to_lowercase();
-    for (idx, _) in haystack.char_indices() {
-        let Some(tail) = haystack.get(idx..) else {
+/// Ask the same tokenizer that selected the row to mark its matches. Only
+/// accepted text hits need the original body and the highlighted copy.
+fn locate_match(db: &Connection, id: i64, expr: &str, raw: &str) -> Result<Snippet> {
+    let mut stmt = db.prepare_cached(
+        "SELECT content, highlight(text_fts, 0, ?3, ?3)
+         FROM text_fts WHERE rowid = ?1 AND text_fts MATCH ?2",
+    )?;
+    let mut marker = String::from("\u{1e}\u{1f}");
+    loop {
+        let (content, highlighted): (String, String) = stmt
+            .query_row(params![id, expr, marker], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        // Keep delimiters short even when a file contains control sequences.
+        // Use a fresh marker only if the first one collides with the source.
+        if content.contains(&marker) {
+            use std::hash::BuildHasher as _;
+            let key = std::collections::hash_map::RandomState::new().hash_one(&marker);
+            marker = format!("\u{1e}{key:x}\u{1f}");
             continue;
+        }
+        let (prefix, rest) = highlighted
+            .split_once(&marker)
+            .context("Missing FTS match")?;
+        let (token, _) = rest.split_once(&marker).context("Incomplete FTS match")?;
+        let byte_offset = prefix.len();
+        // Select a whole literal identifier such as calculate_rrf_score
+        // when its first token matched. A prefix still selects the full token.
+        let literal = raw.trim();
+        let match_len = if literal.len() > token.len()
+            && content
+                .get(byte_offset..byte_offset + literal.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(literal))
+        {
+            literal.len()
+        } else {
+            token.len()
         };
-        let mut h_chars = tail.chars();
-        let mut n_chars = needle_lower.chars();
-        let mut matched_bytes = 0;
-        let mut matched = true;
-        for nc in &mut n_chars {
-            let Some(hc) = h_chars.next() else {
-                matched = false;
-                break;
-            };
-            let mut lower = hc.to_lowercase();
-            if lower.next() != Some(nc) || lower.next().is_some() {
-                matched = false;
-                break;
-            }
-            matched_bytes += hc.len_utf8();
-        }
-        if matched {
-            return Some((idx, matched_bytes));
-        }
+        return Ok(Snippet {
+            line: prefix.bytes().filter(|&b| b == b'\n').count() + 1,
+            byte_offset,
+            match_len,
+            text: excerpt_around(&content, byte_offset, match_len),
+        });
     }
-    None
 }
 
 /// Builds a compact single-line excerpt around `byte_offset..byte_offset+match_len`.
@@ -811,11 +837,76 @@ mod tests {
     #[test]
     fn locate_match_computes_exact_line_offset_and_snippet() {
         let doc = "line one\nfn calculate_rrf_score(rank: usize) -> f32 {\n    1.0 / (60.0 + rank as f32)\n}\n";
-        let snippet = locate_match(doc, "calculate_rrf_score");
+        let mut db = Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        ensure_schema(&tx).unwrap();
+        upsert_text(&tx, "code.rs", 1, 2, MediaKind::Text, doc).unwrap();
+        let raw = "calculate_rrf_score";
+        let snippet = locate_match(&tx, 1, &build_query(raw).unwrap().0, raw).unwrap();
         assert_eq!(snippet.line, 2);
         assert_eq!(snippet.byte_offset, 12);
         assert_eq!(snippet.match_len, "calculate_rrf_score".len());
         assert!(snippet.text.contains("calculate_rrf_score"));
+    }
+
+    #[test]
+    fn sqlite_matches_point_to_the_original_utf8_token() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        ensure_schema(&tx).unwrap();
+        let root = Path::new("root");
+        for (query, word, rest) in [
+            ("cafe", "Café", ""),
+            ("café", "cafe\u{301}", ""),
+            ("cafe\u{301}teria", "Caféteria", ""),
+            ("istanbul", "İstanbul", ""),
+            ("cafe horizon", "CAFÉ", "\nnear the horizon"),
+            ("missing cafe", "café", ""),
+            ("cafe", "caféine", ""),
+        ] {
+            // Neither an embedded substring nor a delimiter in the document is a match.
+            let prefix = "preface\u{1e}\u{1f}\nscafeteria\n🦀 more text\n";
+            let body = format!("{prefix}{word}{rest}");
+            upsert_text(&tx, "note.md", 1, 2, MediaKind::Text, &body).unwrap();
+            let hits =
+                query_connection(&tx, root, root, query, KindFilter::Text, 10, None).unwrap();
+            assert_eq!(hits.len(), 1, "{query}");
+            let hit = hits[0].hit.snippet.as_ref().unwrap();
+            assert_eq!(hit.line, 4, "{query} in {body}");
+            assert_eq!(hit.byte_offset, prefix.len());
+            assert_eq!(
+                body.get(hit.byte_offset..hit.byte_offset + hit.match_len),
+                Some(word)
+            );
+            assert!(hit.text.contains(word));
+        }
+    }
+
+    #[test]
+    fn existing_full_text_rows_survive_the_kind_migration_and_backfill() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            "CREATE TABLE text_docs(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+             size INTEGER NOT NULL, mtime INTEGER NOT NULL, content TEXT NOT NULL);",
+        )
+        .unwrap();
+        ensure_schema(&tx).unwrap();
+        tx.execute(
+            "INSERT INTO text_docs(path,size,mtime,content) VALUES('sound',1,2,'tempo')",
+            [],
+        )
+        .unwrap();
+        ensure_schema(&tx).unwrap();
+        assert!(!has_current_text(&tx, "sound", 1, 2, MediaKind::Audio).unwrap());
+        upsert_text(&tx, "sound", 1, 2, MediaKind::Audio, "tempo").unwrap();
+        assert!(has_current_text(&tx, "sound", 1, 2, MediaKind::Audio).unwrap());
+        assert!(!has_current_text(&tx, "sound", 1, 2, MediaKind::Text).unwrap());
+        let root = Path::new("root");
+        let hits = query_connection(&tx, root, root, "tempo", KindFilter::Audio, 1, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hit.kind, MediaKind::Audio);
+        assert!(hits[0].hit.snippet.is_none());
     }
 
     #[test]

@@ -414,7 +414,9 @@ pub(crate) fn decode_video_preview(path: &Path, cancel: &AtomicBool) -> Result<V
         })
         .collect();
     let audio = if meta.has_audio {
-        decode_audio(path, 64).ok()
+        decode_audio(path, 64)
+            .ok()
+            .filter(|track| track.playable_ms() > 0)
     } else {
         None
     };

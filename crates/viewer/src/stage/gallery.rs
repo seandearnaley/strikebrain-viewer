@@ -691,7 +691,7 @@ impl Gallery {
         let check_state = state_entity;
         let is_audio = path.is_absolute()
             && kind.is_none_or(|k| k == Kind::File)
-            && explorer::is_audio_extension(tree.extension(id));
+            && matches!(look, Some(thumbs::Look::Audio { .. }));
         let is_video = matches!(look, Some(thumbs::Look::Video { .. }));
         let playing_this = is_audio && self.audio_engine.is_playing_path(&path);
         let tile = Tile::new(

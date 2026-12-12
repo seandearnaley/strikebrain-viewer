@@ -152,23 +152,18 @@ fn try_read(
     if stopped() {
         return Ok(Read::Stopped);
     }
-    // Known media extensions decide the viewer even when decoding fails.
-    // A failed decode must not fall through to a second attempt after sniffing.
+    // A cached picture was already decoded successfully. On a miss always
+    // inspect the header before choosing a decoder, even for a media extension.
     let by_name = viewer_for(name, &[]);
-    match by_name {
-        kind @ (Viewer::Audio | Viewer::Video) => {
-            return Ok(read_media(path, kind, meta_stamp, fit, cache, stop));
-        }
-        Viewer::Image if meta_stamp.len() <= IMAGE_LIMIT => {
-            if let Some((image, whole)) = cache.and_then(|c| c.get(path, meta_stamp, fit)) {
-                return Ok(Read::Image {
-                    stamp: meta_stamp,
-                    image,
-                    whole,
-                });
-            }
-        }
-        _ => {}
+    if by_name == Viewer::Image
+        && meta_stamp.len() <= IMAGE_LIMIT
+        && let Some((image, whole)) = cache.and_then(|c| c.get(path, meta_stamp, fit))
+    {
+        return Ok(Read::Image {
+            stamp: meta_stamp,
+            image,
+            whole,
+        });
     }
     let Some((mut file, metadata)) = open_regular(path)? else {
         return Ok(Read::Unsupported { stamp: None });
@@ -723,6 +718,24 @@ mod tests {
             }
             other => panic!("a picture, not {other:?}"),
         }
+    }
+
+    #[gpui_kit::test]
+    fn misleading_audio_and_video_names_use_the_decoded_tile_kind(cx: &mut TestAppContext) {
+        let svg = svg(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let still = write(dir.path(), "still.wav", &png(80, 40));
+        assert_eq!(
+            picture(&read(&still, "still.wav", None, (100, 100), &svg)),
+            ((80, 40), true)
+        );
+        let sound = dir.path().join("sound.mp4");
+        crate::audio::decode::write_test_wav(&sound, 16_000, 1, &[0; 1600], Some(120.0), None)
+            .unwrap();
+        assert!(matches!(
+            read(&sound, "sound.mp4", None, (100, 100), &svg),
+            Read::Audio { bpm: Some(120), .. }
+        ));
     }
 
     #[gpui_kit::test]

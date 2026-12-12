@@ -42,6 +42,8 @@ Click a folder in the sidebar to preview its contents. Up and Down preview each 
 
 Press **⌘K** (Ctrl+K on Windows and Linux) or click **Search** in the title bar to open full-width hybrid search across all added folders. Phase 1 matches filenames, paths, text file bodies (SQLite FTS5), and audio metadata/tags immediately with no model installed. When the local semantic model is installed, Phase 2 adds neural embeddings across images, text, audio, and video, fused via Reciprocal Rank Fusion (RRF). Narrow results by folder scope or modality (**All**, **Images**, **Audio**, **Video**, **Text**), sort by relevance, name, modification time, or size, and toggle between **Grid** and **List** views.
 
+Search and previews recognize supported media from file signatures even when a name has no extension or has the wrong one. Full-text search follows SQLite’s Unicode matching rules. For example, searching for **cafe** can open the line containing **café**. In-file Find keeps accents distinct.
+
 On first use, **Download Model** installs the default **Compact (Q8)** EmbeddingGemma 2 profile (ONNX Runtime, about 542 MB) with an optional 340 MB audio encoder for semantic audio and soundtrack search. **Full (BF16)** remains available in **Indexes**. Right-click any file (or click **Similar** in the image, audio, or video viewer) for cross-modal **Find Similar** search with optional text refinement. Files and queries stay on your device.
 
 With a model installed and automatic indexing enabled, adding a top-level folder prepares its media and text in the background. Reopening the viewer checks for changes incrementally and saves per-segment checkpoints so interrupted passes resume without redoing finished work. **Indexes** in the sidebar (or **More → Manage Indexes…**) opens the Index Settings overlay for model profiles, folder progress, skipped files, pause/resume, and index cleanup. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
@@ -52,7 +54,7 @@ With a model installed and automatic indexing enabled, adding a top-level folder
 
 Audio files (WAV, AIFF, FLAC, MP3, OGG Vorbis/Opus, M4A/AAC, ALAC) render waveform thumbnails with inline hover audition in folder grids and open in the **Stage Waveform Player** with scrubbing, **Space** play/pause, **L** loop, **M** mute, Auto-Audition, and BPM/key/loop-marker badges. Video files (MP4, MOV, MKV, WebM, M4V) show a strip of frames you can scrub by hovering. The stage plays a sampled preview with synchronized audio when available. H.264 and MJPEG decoding are built in. For other codecs such as HEVC, VP9 and AV1, the viewer can use `ffmpeg` and `ffprobe` on its `PATH`.
 
-The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks use the same 256 MiB file limit as standalone audio, so larger videos preview silently.
+The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks use the same 256 MiB file limit as standalone audio, so larger videos preview silently. For long tracks the preview buffers up to 33,554,432 interleaved samples, about 5 minutes 50 seconds of stereo audio at 48 kHz. The player shows where a limited buffer ends and continues silently beyond it. Seeking back into the buffered section restores sound.
 
 ## Keys
 

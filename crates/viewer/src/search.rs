@@ -160,6 +160,7 @@ pub(crate) fn seed_vectors_for_test(
                 vectors: vecs.clone(),
                 text: None,
                 spans: spans.clone(),
+                soundtrack: encoder::Soundtrack::Pending,
             })
         })?;
     }
