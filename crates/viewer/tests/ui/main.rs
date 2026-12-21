@@ -39,6 +39,7 @@ use search_support::{
 mod search_bench;
 mod sidebar;
 mod stage;
+mod storage;
 mod timing;
 mod updates;
 mod video;

@@ -98,6 +98,8 @@ pub(crate) struct TreeRow {
     checkable: bool,
     disclosure: Disclosure,
     size: Option<u64>,
+    /// Share of parent size (or largest top-level folder), in basis points (`0..=10_000`).
+    size_bps: Option<u16>,
     current: bool,
     /// Whether the checkbox indicator is revealed by hover or an active
     /// multi-selection (checked/mixed/ringed rows always reveal it).
@@ -134,6 +136,7 @@ impl TreeRow {
             checkable: row.checkable,
             disclosure,
             size: row.size,
+            size_bps: row.size_bps,
             current: false,
             check_reveal: CheckReveal::Hidden,
             focus: Focus::Elsewhere,
@@ -284,6 +287,7 @@ impl RenderOnce for TreeRow {
                                 .relative()
                                 .size_full()
                                 .rounded(radius)
+                                .overflow_hidden()
                                 .map(|pill| {
                                     if current {
                                         pill.bg(accent)
@@ -291,6 +295,14 @@ impl RenderOnce for TreeRow {
                                         pill.hover(|style| style.bg(hover))
                                     }
                                 })
+                                .when_some(
+                                    columns
+                                        .size
+                                        .then_some(self.size_bps)
+                                        .flatten()
+                                        .filter(|&bps| bps >= 50 && !current),
+                                    |pill, bps| pill.child(size_bar(self.kind, bps, cx)),
+                                )
                                 .child(self.body(columns, shifts, cx)),
                         )
                     })),
@@ -319,6 +331,26 @@ fn row_click_action(event: &gpui_kit::ClickEvent, cx: &App) -> RowAction {
     } else {
         RowAction::Show
     }
+}
+
+fn size_bar(kind: Kind, bps: u16, cx: &App) -> impl IntoElement + use<> {
+    let dark = cx.theme().is_dark();
+    let bar_color = if kind.is_folder() {
+        cx.theme().info.opacity(if dark { 0.13 } else { 0.09 })
+    } else {
+        cx.theme()
+            .muted_foreground
+            .opacity(if dark { 0.08 } else { 0.06 })
+    };
+    div()
+        .id("size-bar")
+        .test_support()
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(gpui_kit::relative(f32::from(bps) / 10_000.0))
+        .bg(bar_color)
 }
 
 fn focus_ring(ring: gpui_kit::Hsla, radius: Pixels) -> impl IntoElement {

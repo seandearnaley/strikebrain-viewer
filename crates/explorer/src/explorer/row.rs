@@ -28,6 +28,10 @@ pub struct RowView<'a> {
     /// Bytes; a folder's is the sum of its files. `None` until the tree's
     /// sizes are read.
     pub size: Option<u64>,
+    /// This node's share of its parent's size (or of the largest top-level
+    /// folder in a multi-folder workspace), in basis points (`0..=10_000`).
+    /// `None` when sizes are unavailable or the denominator is zero.
+    pub size_bps: Option<u16>,
     /// The lowercase extension without its dot; `""` for folders and for
     /// names without one.
     pub ext: &'a str,
@@ -40,6 +44,8 @@ impl Explorer {
     pub fn row(&self, index: usize) -> Option<RowView<'_>> {
         let id = *self.rows.get(index)?;
         let tree = &*self.tree;
+        let size = tree.display_size(id);
+        let size_bps = size.and_then(|bytes| size_share_bps(tree, id, bytes));
         Some(RowView {
             id,
             depth: tree.depth(id),
@@ -49,8 +55,28 @@ impl Explorer {
             checkable: self.can_check(id),
             open: self.is_open(id),
             can_open: self.can_open(id),
-            size: tree.display_size(id),
+            size,
+            size_bps,
             ext: tree.extension(id),
         })
     }
+}
+
+/// Computes `bytes / denominator` clamped to `0..=10_000` basis points.
+fn size_share_bps(tree: &crate::Tree, id: NodeId, bytes: u64) -> Option<u16> {
+    let parent = tree.parent(id)?;
+    let denom = if tree.is_joined() && parent == NodeId::ROOT {
+        let folders = tree.folders();
+        if folders.len() < 2 {
+            return None;
+        }
+        folders.filter_map(|top| tree.display_size(top)).max()?
+    } else {
+        tree.display_size(parent)?
+    };
+    if denom == 0 {
+        return None;
+    }
+    let bps = (u128::from(bytes) * 10_000) / u128::from(denom);
+    u16::try_from(bps.min(10_000)).ok()
 }

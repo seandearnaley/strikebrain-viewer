@@ -15,7 +15,8 @@ use gpui_kit::{
 use crate::keys::{
     FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION, STAGE,
-    ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp, ShowGallery,
+    STORAGE, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp,
+    ShowGallery,
 };
 use crate::state::TileMotion;
 use crate::theme::TABULAR_FIGURES;
@@ -225,8 +226,12 @@ impl Render for Stage {
                     .child(self.search.clone()),
             );
         }
-        let gallery = self.asked.gallery || self.asked.folder.is_some();
-        let content = if gallery {
+        let storage =
+            self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Storage;
+        let gallery = self.asked.gallery || (self.asked.folder.is_some() && !storage);
+        let content = if storage {
+            Some(self.storage.clone().into_any_element())
+        } else if gallery {
             Some(self.gallery.clone().into_any_element())
         } else {
             self.render_content(window, cx)
@@ -245,6 +250,8 @@ impl Render for Stage {
                 .track_focus(&self.focus_handle)
                 .key_context(if self.asked.presenting {
                     PRESENTATION
+                } else if storage {
+                    STORAGE
                 } else if gallery {
                     GALLERY
                 } else {

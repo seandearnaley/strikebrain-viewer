@@ -115,8 +115,9 @@ pub(super) struct Toolbar {
     pub(super) sort: Sort,
     pub(super) crop: TileCrop,
     pub(super) count: usize,
+    pub(super) count_override: Option<String>,
     pub(super) folder: Option<FolderToolbar>,
-    pub(super) density: Entity<SliderState>,
+    pub(super) density: Option<Entity<SliderState>>,
     pub(super) state: Entity<AppState>,
 }
 
@@ -157,15 +158,21 @@ fn layout_switch(layout: FolderLayout, labels: bool) -> impl IntoElement + use<>
                 Icons::List,
                 FolderLayout::List,
             ),
+            (
+                "folder-storage-view",
+                "Storage view",
+                Icons::ChartPie,
+                FolderLayout::Storage,
+            ),
         ]
         .map(|(id, label, icon, mode)| {
             Button::new(id)
                 .icon(icon)
                 .when(labels, |button| {
-                    button.label(if mode == FolderLayout::Gallery {
-                        "Gallery"
-                    } else {
-                        "List"
+                    button.label(match mode {
+                        FolderLayout::Gallery => "Gallery",
+                        FolderLayout::List => "List",
+                        FolderLayout::Storage => "Storage",
                     })
                 })
                 .accessibility_label(label)
@@ -177,6 +184,9 @@ fn layout_switch(layout: FolderLayout, labels: bool) -> impl IntoElement + use<>
                     }
                     FolderLayout::List => {
                         window.dispatch_action(Box::new(crate::keys::FolderListView), cx);
+                    }
+                    FolderLayout::Storage => {
+                        window.dispatch_action(Box::new(crate::keys::FolderStorageView), cx);
                     }
                 })
         }),
@@ -220,14 +230,16 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
         sort,
         crop,
         count,
+        count_override,
         folder,
         density,
         state,
     } = bar;
     let is_list = folder.is_some_and(|f| f.layout == FolderLayout::List);
-    let labels = width >= px(440.);
+    let is_storage = folder.is_some_and(|f| f.layout == FolderLayout::Storage);
+    let labels = width >= px(520.);
     let show_sort_label = if folder.is_some() {
-        width >= px(500.)
+        width >= px(560.)
     } else {
         width >= px(360.)
     };
@@ -254,40 +266,50 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
                 .text_xs()
                 .font_features(TABULAR_FIGURES.clone())
                 .text_color(cx.theme().muted_foreground)
-                .child(toolbar_count(count, folder)),
+                .child(count_override.unwrap_or_else(|| toolbar_count(count, folder))),
         )
-        .when_some((!is_list).then_some(slider_width).flatten(), |row, w| {
-            row.child(
-                div()
-                    .id("tile-density")
-                    .test_support()
-                    .w(w)
-                    .px_1()
-                    .flex_shrink_0()
-                    .child(
-                        Slider::new(&density)
-                            .horizontal()
-                            .tab_stop(false)
-                            .accessibility_label("Tile size"),
-                    ),
-            )
+        .when_some(
+            (!is_list && !is_storage)
+                .then_some(slider_width)
+                .flatten()
+                .zip(density),
+            |row, (w, density)| {
+                row.child(
+                    div()
+                        .id("tile-density")
+                        .test_support()
+                        .w(w)
+                        .px_1()
+                        .flex_shrink_0()
+                        .child(
+                            Slider::new(&density)
+                                .horizontal()
+                                .tab_stop(false)
+                                .accessibility_label("Tile size"),
+                        ),
+                )
+            },
+        )
+        .when(!is_list && !is_storage, |row| {
+            row.child(crop_button(crop, state.clone()))
         })
-        .when(!is_list, |row| row.child(crop_button(crop, state.clone())))
-        .when_some(folder, |row, folder| {
-            row.child(
-                Button::new("folder-filter")
-                    .ghost()
-                    .small()
-                    .icon(Icons::ListFilter)
-                    .tooltip("Filter files")
-                    .accessibility_label("Filter files")
-                    .selected(folder.filtered)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(crate::keys::FocusFilter), cx);
-                    }),
-            )
+        .when(!is_storage, |row| {
+            row.when_some(folder, |row, folder| {
+                row.child(
+                    Button::new("folder-filter")
+                        .ghost()
+                        .small()
+                        .icon(Icons::ListFilter)
+                        .tooltip("Filter files")
+                        .accessibility_label("Filter files")
+                        .selected(folder.filtered)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::keys::FocusFilter), cx);
+                        }),
+                )
+            })
+            .child(sort_button(sort, show_sort_label, state))
         })
-        .child(sort_button(sort, show_sort_label, state))
         .children(folder.map(|f| layout_switch(f.layout, labels)))
 }
 

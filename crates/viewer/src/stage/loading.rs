@@ -10,7 +10,7 @@ use explorer::{Viewer, is_image_extension};
 use gpui_kit::{App, AppContext as _, Context, Resource, Window};
 
 use super::load::{self, Held, Loaded, Stamp};
-use super::{Asked, CachedText, Content, File, Load, Showing, Stage};
+use super::{Asked, CachedText, Content, File, Load, Showing, Stage, StorageView};
 
 impl Stage {
     /// Follows the state: starts reading a new file, and redraws when the
@@ -53,8 +53,12 @@ impl Stage {
             return;
         }
         if asked.folder.is_some() || was.folder.is_some() {
-            self.gallery
-                .update(cx, |gallery, cx| gallery.sync_folder(was.staged, cx));
+            if asked.folder_layout == crate::FolderLayout::Storage {
+                self.storage.update(cx, StorageView::sync);
+            } else {
+                self.gallery
+                    .update(cx, |gallery, cx| gallery.sync_folder(was.staged, cx));
+            }
         }
         if asked.folder.is_some() {
             self.load = None;
@@ -92,6 +96,7 @@ impl Stage {
                 asked.position,
                 asked.presenting,
                 asked.gallery,
+                asked.folder_layout,
                 asked.search,
                 asked.back,
             )

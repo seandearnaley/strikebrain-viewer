@@ -39,10 +39,10 @@ use crate::explorer_panel::{ExplorerFocus, ExplorerPanel, IndexEvent};
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CloseWindow,
     CollapseAll, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
-    FocusSidebarFilter, FolderGalleryView, FolderListView, GoBack, GoForward, InstallUpdate,
-    Minimize, NextPane, OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, StartPresenting,
-    ToggleCheckAutomatically, ToggleFullScreen, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn,
-    ZoomOut, ZoomReset,
+    FocusSidebarFilter, FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward,
+    InstallUpdate, Minimize, NextPane, OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles,
+    StartPresenting, ToggleCheckAutomatically, ToggleFullScreen, ToggleShowIgnored, ToggleSidebar,
+    Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -941,6 +941,10 @@ impl AppView {
         .on_action(cx.listener(|this, _: &FolderListView, _, cx| {
             this.state
                 .update(cx, |s, cx| s.set_folder_layout(FolderLayout::List, cx));
+        }))
+        .on_action(cx.listener(|this, _: &FolderStorageView, _, cx| {
+            this.state
+                .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Storage, cx));
         }))
     }
 

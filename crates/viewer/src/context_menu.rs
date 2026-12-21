@@ -217,3 +217,45 @@ pub(crate) fn build_path_menu(
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }))
 }
+
+/// Builds the context menu for an entry in the Storage view (treemap tile,
+/// breakdown row, top-file row, or breadcrumb folder).
+pub(crate) fn build_storage_menu(
+    mut menu: PopupMenu,
+    kind: explorer::StorageKind,
+    path: PathBuf,
+    on_open: Option<ReindexHandler>,
+) -> PopupMenu {
+    let on_disk = path.is_absolute();
+    if let Some(open) = on_open {
+        let label = if kind == explorer::StorageKind::Dir {
+            "Open Folder"
+        } else {
+            "Open in Viewer"
+        };
+        menu = menu
+            .item(PopupMenuItem::new(label).on_click(move |_, _, cx| open(cx)))
+            .separator();
+    }
+    if matches!(
+        kind,
+        explorer::StorageKind::Dir | explorer::StorageKind::File
+    ) {
+        let open_path = path.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Open in Default App")
+                .disabled(!on_disk)
+                .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
+        );
+    }
+    let reveal_path = path.clone();
+    menu.item(
+        PopupMenuItem::new(REVEAL)
+            .disabled(!on_disk)
+            .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
+    )
+    .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
+        let text = path.to_string_lossy().into_owned();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }))
+}

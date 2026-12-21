@@ -391,7 +391,7 @@ impl Gallery {
             self.ring = false;
         }
         if !same
-            || state.folder_layout() == FolderLayout::List
+            || state.folder_layout() != FolderLayout::Gallery
             || self
                 .folder
                 .as_ref()
@@ -900,7 +900,7 @@ impl Gallery {
             return Vec::new();
         };
         if !self.is_showing(state)
-            || self.folder.is_some() && state.folder_layout() == FolderLayout::List
+            || self.folder.is_some() && state.folder_layout() != FolderLayout::Gallery
         {
             return Vec::new();
         }
@@ -1121,8 +1121,9 @@ impl Render for Gallery {
                 sort: snap.sort,
                 crop: snap.tile_crop,
                 count: snap.tiles,
+                count_override: None,
                 folder: snap.folder_bar,
-                density: self.density.clone(),
+                density: Some(self.density.clone()),
                 state: self.state.clone(),
             },
             cx,
