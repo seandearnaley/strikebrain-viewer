@@ -712,7 +712,7 @@ fn install_target_files(
     let staging = stage_for(base, target);
     fs::create_dir_all(&staging)?;
     let remaining = total_bytes.saturating_sub(partial_bytes_target(base, target)?);
-    let free = fs2::available_space(base)?;
+    let free = fs4::available_space(base)?;
     ensure!(
         free >= remaining,
         "Free another {} MB to download the model",
@@ -783,7 +783,7 @@ fn fetch(
         "Saved download exceeds the model size. Discard Download to restart."
     );
     let remaining = asset.size - size;
-    let available = fs2::available_space(&partial)?;
+    let available = fs4::available_space(&partial)?;
     ensure!(
         available >= remaining,
         "Free another {} MB to resume",

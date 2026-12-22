@@ -1,0 +1,6 @@
+# Cargo configuration: https://doc.rust-lang.org/cargo/reference/config.html
+[registry]
+# Supply-chain cooldown (stabilized in Rust 1.100): ignore crates published
+# within the last 7 days when resolving new or updated dependencies, while
+# keeping versions already recorded in Cargo.lock.
+global-min-publish-age = "7 days"
