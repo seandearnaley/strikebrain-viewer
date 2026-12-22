@@ -153,8 +153,18 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          set -euo pipefail
           dmg=$(ls target/release/bundle/*.dmg)
-          volume=$(hdiutil attach -nobrowse -readonly "$dmg" | tail -1 | cut -f3)
+          attach_plist=$(hdiutil attach -nobrowse -readonly -plist "$dmg")
+          volume=$(printf '%s' "$attach_plist" | python3 -c '
+          import plistlib, sys
+          data = plistlib.loads(sys.stdin.buffer.read())
+          mounts = [e["mount-point"] for e in data.get("system-entities", []) if "mount-point" in e]
+          if not mounts:
+              raise SystemExit("hdiutil attach returned no mount-point")
+          print(mounts[0])
+          ')
+          trap 'hdiutil detach "$volume" -quiet || true' EXIT
           app="$volume/Strikebrain Viewer.app"
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv --verbose=2 "$app" 2>&1 | grep -E "Authority|Signature|flags|Timestamp"
@@ -167,7 +177,6 @@ jobs:
             spctl --assess --type execute --verbose=2 "$app"
             spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
           fi
-          hdiutil detach "$volume" -quiet
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos
