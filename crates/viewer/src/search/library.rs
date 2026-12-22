@@ -535,6 +535,10 @@ pub(crate) fn build(
         } else {
             db.reconcile(KindFilter::All)?
         };
+        drop(db);
+        if (ctx.encoded_any || !removed.is_empty()) && !cancel.load(Ordering::Relaxed) {
+            let _refreshed = super::graph::refresh_root_neighbors(store, settings.profile, root);
+        }
         let counts = inventory.results(&query);
         log.event(
             "index_summary",

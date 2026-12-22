@@ -356,6 +356,18 @@ pub(super) fn score_segments_to_heatmap(
     })
 }
 
+/// Lightweight dense centroid view of one live file in [`VectorSlab`], used
+/// by kNN graph construction, perceptual duplicate detection, topic clustering,
+/// and Phase 3 Atlas projection (`STR-66`).
+#[derive(Clone, Debug)]
+pub(crate) struct CentroidItem {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub size: u64,
+    pub modified: i64,
+    pub centroid: [f32; WIDTH],
+}
+
 #[derive(Clone, Debug)]
 struct FileRecord {
     hit: Hit,
@@ -856,6 +868,29 @@ impl VectorSlab {
                 hit
             })
             .collect()
+    }
+
+    /// Exports every live file's L2-normalized centroid sorted deterministically
+    /// by path for kNN graph construction, duplicate clustering, topic grouping,
+    /// and 2D Atlas projection.
+    pub(crate) fn centroid_items(&self) -> Vec<CentroidItem> {
+        let mut items = Vec::with_capacity(self.positions.len());
+        let mut scratch = [0.0_f32; WIDTH];
+        for (idx, record) in self.files.iter().enumerate() {
+            let c_start = idx * WIDTH;
+            let c_slice = &self.centroids[c_start..c_start + WIDTH];
+            c_slice.convert_to_f32_slice(&mut scratch);
+            normalize_in_place(&mut scratch);
+            items.push(CentroidItem {
+                path: record.hit.path.clone(),
+                kind: record.hit.kind,
+                size: record.hit.size,
+                modified: record.hit.modified,
+                centroid: scratch,
+            });
+        }
+        items.sort_by(|a, b| a.path.cmp(&b.path));
+        items
     }
 
     #[cfg(test)]

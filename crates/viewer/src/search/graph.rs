@@ -1,0 +1,1048 @@
+//! Pure-Rust semantic graph, perceptual near-duplicate detection, and
+//! deterministic unsupervised topic clustering over cached `VectorSlab`
+//! centroids (`STR-66`).
+//!
+//! Zero `unsafe` code, zero UI dependencies, and 100% deterministic across
+//! runs and platforms. Powers:
+//! - Warm SQLite `neighbors` top-k lookup for the Stage Related rail (`STR-65`)
+//! - Perceptual Near-Duplicates cleanup in Storage view (`STR-67`)
+//! - Similarity stacks, topic grouping, and By Topic Storage treemap (`STR-68`)
+//! - Phase 3 2D Semantic Atlas kNN adjacency & cluster coordinates (`STR-69`)
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use super::encoder::WIDTH;
+use super::index;
+use super::pack::ModelProfile;
+use super::results::MediaKind;
+use super::slab::{BINARY_FUNNEL_THRESHOLD, BinaryCode, CentroidItem, VectorSlab};
+
+/// Default top-k neighbors persisted per indexed file in SQLite `neighbors`.
+pub(crate) const DEFAULT_KNN_K: usize = 16;
+
+/// Minimum cosine similarity required for an edge to enter the kNN graph.
+pub(crate) const DEFAULT_KNN_MIN_SCORE: f32 = 0.35;
+
+/// Shortlist width when using 256-bit binary Hamming prefilter for large graphs.
+const GRAPH_SHORTLIST: usize = 256;
+
+/// Sensitivity presets for perceptual near-duplicate clustering (`STR-67`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by STR-67 Duplicates tab UI")
+)]
+pub(crate) enum DuplicateSensitivity {
+    /// Strict perceptual match (`>= 0.97` cosine): nearly identical frames/renders.
+    Strict,
+    /// Balanced perceptual match (`>= 0.94` cosine): bursts, crops, format re-encodes.
+    #[default]
+    Balanced,
+    /// Broad perceptual match (`>= 0.90` cosine): closely related takes/variants.
+    Broad,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by STR-67 Duplicates tab UI")
+)]
+impl DuplicateSensitivity {
+    pub(crate) const ALL: [Self; 3] = [Self::Strict, Self::Balanced, Self::Broad];
+
+    pub(crate) const fn threshold(self) -> f32 {
+        match self {
+            Self::Strict => 0.97,
+            Self::Balanced => 0.94,
+            Self::Broad => 0.90,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict 97%",
+            Self::Balanced => "Balanced 94%",
+            Self::Broad => "Broad 90%",
+        }
+    }
+}
+
+/// One directed weighted neighbor edge in the semantic kNN graph.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NeighborEdge {
+    pub dst: PathBuf,
+    pub score: f32,
+}
+
+/// Complete sparse kNN adjacency list keyed by canonical source file path.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NeighborGraph {
+    pub edges: HashMap<PathBuf, Vec<NeighborEdge>>,
+}
+
+/// One file inside a detected perceptual near-duplicate group.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by STR-67 Duplicates tab and STR-68 stacks"
+    )
+)]
+pub(crate) struct DuplicateMember {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub size: u64,
+    pub modified: i64,
+    pub similarity_to_keeper: f32,
+    pub is_keeper: bool,
+}
+
+/// One perceptual near-duplicate cluster with an automatically recommended
+/// keeper and exact reclaimable byte count.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by STR-67 Duplicates tab and STR-68 stacks"
+    )
+)]
+pub(crate) struct DuplicateGroup {
+    pub id: usize,
+    pub kind: MediaKind,
+    pub keeper: DuplicateMember,
+    pub members: Vec<DuplicateMember>,
+    pub avg_similarity: f32,
+    pub reclaimable_bytes: u64,
+}
+
+/// One file assigned to a semantic topic cluster.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by STR-68 By Topic treemap and Gallery grouping"
+    )
+)]
+pub(crate) struct TopicFile {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub size: u64,
+    pub modified: i64,
+    pub similarity: f32,
+}
+
+/// One deterministic unsupervised semantic topic cluster with zero-LLM label.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by STR-68 By Topic treemap and Gallery grouping"
+    )
+)]
+pub(crate) struct TopicCluster {
+    pub id: usize,
+    pub label: String,
+    pub dominant_kind: MediaKind,
+    pub total_bytes: u64,
+    pub files: Vec<TopicFile>,
+    pub centroid: [f32; WIDTH],
+}
+
+/// Loads all indexed centroids under `scope` across matching open `roots` into
+/// a sorted list of [`CentroidItem`]s.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by STR-67 Duplicates and STR-68 Topics")
+)]
+pub(crate) fn load_scope_centroids(
+    store: &Path,
+    profile: ModelProfile,
+    roots: &[PathBuf],
+    scope: &Path,
+) -> Result<Vec<CentroidItem>> {
+    let mut entries = Vec::new();
+    for root in roots {
+        if scope.starts_with(root) {
+            entries.extend(index::library_entries(store, profile, root, scope)?);
+        } else if root.starts_with(scope) {
+            entries.extend(index::library_entries(store, profile, root, root)?);
+        }
+    }
+    let slab = VectorSlab::from_entries(entries);
+    Ok(slab.centroid_items())
+}
+
+/// Rebuilds and persists the top-`DEFAULT_KNN_K` kNN neighbor graph for `root`
+/// into its SQLite `neighbors` table, returning how many source nodes were
+/// written.
+pub(crate) fn refresh_root_neighbors(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+) -> Result<usize> {
+    let entries = index::library_entries(store, profile, root, root)?;
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let slab = VectorSlab::from_entries(entries);
+    let items = slab.centroid_items();
+    let graph = build_knn_graph(&items, DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE);
+    let rows: Vec<(PathBuf, Vec<(PathBuf, f32)>)> = graph
+        .edges
+        .into_iter()
+        .map(|(src, edges)| {
+            let pairs = edges.into_iter().map(|e| (e.dst, e.score)).collect();
+            (src, pairs)
+        })
+        .collect();
+    let count = rows.len();
+    index::write_neighbors(store, profile, root, &rows)?;
+    Ok(count)
+}
+
+/// Builds a deterministic top-`k` semantic kNN graph over `items` (excluding
+/// self-loops and edges below `min_score`). Uses a 256-bit binary Hamming
+/// shortlist when `items.len() >= BINARY_FUNNEL_THRESHOLD`.
+pub(crate) fn build_knn_graph(items: &[CentroidItem], k: usize, min_score: f32) -> NeighborGraph {
+    let n = items.len();
+    if n < 2 || k == 0 {
+        return NeighborGraph::default();
+    }
+    let use_funnel = n >= BINARY_FUNNEL_THRESHOLD;
+    let codes: Vec<BinaryCode> = if use_funnel {
+        items
+            .iter()
+            .map(|item| BinaryCode::from_f32(&item.centroid))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shortlist_k = GRAPH_SHORTLIST.max(k * 8).min(n.saturating_sub(1));
+    let mut edges = HashMap::with_capacity(n);
+
+    for (i, src) in items.iter().enumerate() {
+        let mut scored: Vec<(f32, usize)> = if use_funnel {
+            let q_code = codes[i];
+            let mut hamming: Vec<(u32, usize)> = codes
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(j, c)| (q_code.hamming_distance(*c), j))
+                .collect();
+            if hamming.len() > shortlist_k {
+                hamming.select_nth_unstable_by_key(shortlist_k, |&(d, j)| (d, j));
+                hamming.truncate(shortlist_k);
+            }
+            hamming
+                .into_iter()
+                .filter_map(|(_, j)| {
+                    let s = dot_f32(&src.centroid, &items[j].centroid);
+                    (s >= min_score).then_some((s, j))
+                })
+                .collect()
+        } else {
+            items
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .filter_map(|(j, dst)| {
+                    let s = dot_f32(&src.centroid, &dst.centroid);
+                    (s >= min_score).then_some((s, j))
+                })
+                .collect()
+        };
+
+        scored.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| items[a.1].path.cmp(&items[b.1].path))
+        });
+        scored.truncate(k);
+        let list: Vec<NeighborEdge> = scored
+            .into_iter()
+            .map(|(score, j)| NeighborEdge {
+                dst: items[j].path.clone(),
+                score,
+            })
+            .collect();
+        edges.insert(src.path.clone(), list);
+    }
+    NeighborGraph { edges }
+}
+
+/// Detects perceptual near-duplicate groups among same-modality files whose
+/// centroid cosine similarity meets or exceeds `min_similarity`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by STR-67 Duplicates tab and STR-68 stacks"
+    )
+)]
+pub(crate) fn detect_near_duplicates(
+    items: &[CentroidItem],
+    min_similarity: f32,
+) -> Vec<DuplicateGroup> {
+    let n = items.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let threshold = min_similarity.clamp(0.5, 1.0);
+    let mut by_kind: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (idx, item) in items.iter().enumerate() {
+        by_kind[item.kind.as_index()].push(idx);
+    }
+
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+    for indices in by_kind {
+        if indices.len() < 2 {
+            continue;
+        }
+        collect_kind_duplicates(items, &indices, threshold, &mut groups);
+    }
+
+    groups.sort_by(|a, b| {
+        b.reclaimable_bytes
+            .cmp(&a.reclaimable_bytes)
+            .then_with(|| b.members.len().cmp(&a.members.len()))
+            .then_with(|| a.keeper.path.cmp(&b.keeper.path))
+    });
+    for (id, group) in groups.iter_mut().enumerate() {
+        group.id = id;
+    }
+    groups
+}
+
+fn collect_kind_duplicates(
+    items: &[CentroidItem],
+    indices: &[usize],
+    threshold: f32,
+    out: &mut Vec<DuplicateGroup>,
+) {
+    let m = indices.len();
+    let mut uf = UnionFind::new(m);
+    let use_funnel = m >= BINARY_FUNNEL_THRESHOLD;
+    let codes: Vec<BinaryCode> = if use_funnel {
+        indices
+            .iter()
+            .map(|&idx| BinaryCode::from_f32(&items[idx].centroid))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // High cosine (>= 0.90) corresponds to very small Hamming distance (expected
+    // ~20-35 out of 256 bits); allow a generous 72-bit margin so recall stays ~100%.
+    let max_hamming = 72_u32;
+
+    for a in 0..m {
+        let va = &items[indices[a]].centroid;
+        for b in (a + 1)..m {
+            if use_funnel && codes[a].hamming_distance(codes[b]) > max_hamming {
+                continue;
+            }
+            if dot_f32(va, &items[indices[b]].centroid) >= threshold {
+                uf.union(a, b);
+            }
+        }
+    }
+
+    let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (local, &item_idx) in indices.iter().enumerate() {
+        buckets.entry(uf.find(local)).or_default().push(item_idx);
+    }
+
+    for comp in buckets.into_values() {
+        if comp.len() < 2 {
+            continue;
+        }
+        let keeper_idx = *comp
+            .iter()
+            .max_by(|&&a, &&b| compare_keeper_quality(&items[a], &items[b]))
+            .expect("non-empty duplicate component");
+        let keeper_item = &items[keeper_idx];
+        let mut members: Vec<DuplicateMember> = comp
+            .iter()
+            .map(|&idx| {
+                let item = &items[idx];
+                let is_keeper = idx == keeper_idx;
+                let sim = if is_keeper {
+                    1.0
+                } else {
+                    dot_f32(&keeper_item.centroid, &item.centroid).clamp(0.0, 1.0)
+                };
+                DuplicateMember {
+                    path: item.path.clone(),
+                    kind: item.kind,
+                    size: item.size,
+                    modified: item.modified,
+                    similarity_to_keeper: sim,
+                    is_keeper,
+                }
+            })
+            .collect();
+        members.sort_by(|a, b| {
+            b.is_keeper
+                .cmp(&a.is_keeper)
+                .then_with(|| b.similarity_to_keeper.total_cmp(&a.similarity_to_keeper))
+                .then_with(|| b.size.cmp(&a.size))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        let mut reclaimable = 0_u64;
+        let mut sim_sum = 0.0_f32;
+        let mut non_keepers = 0_usize;
+        for m in &members {
+            if !m.is_keeper {
+                reclaimable = reclaimable.saturating_add(m.size);
+                sim_sum += m.similarity_to_keeper;
+                non_keepers += 1;
+            }
+        }
+        #[expect(clippy::cast_precision_loss, reason = "group member count fits f32")]
+        let avg_similarity = if non_keepers > 0 {
+            sim_sum / non_keepers as f32
+        } else {
+            1.0
+        };
+        let keeper = members[0].clone();
+        out.push(DuplicateGroup {
+            id: 0,
+            kind: keeper.kind,
+            keeper,
+            members,
+            avg_similarity,
+            reclaimable_bytes: reclaimable,
+        });
+    }
+}
+
+/// Deterministic keeper preference: higher-fidelity format tier > larger size >
+/// newer modification timestamp > shorter/lexicographically earlier path.
+fn compare_keeper_quality(a: &CentroidItem, b: &CentroidItem) -> Ordering {
+    format_quality_tier(&a.path, a.kind)
+        .cmp(&format_quality_tier(&b.path, b.kind))
+        .then_with(|| a.size.cmp(&b.size))
+        .then_with(|| a.modified.cmp(&b.modified))
+        .then_with(|| b.path.as_os_str().len().cmp(&a.path.as_os_str().len()))
+        .then_with(|| b.path.cmp(&a.path))
+}
+
+fn format_quality_tier(path: &Path, kind: MediaKind) -> u8 {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_lowercase);
+    let ext = ext.as_deref().unwrap_or("");
+    match kind {
+        MediaKind::Image => match ext {
+            "dng" | "raw" | "cr2" | "nef" | "arw" | "tif" | "tiff" | "exr" => 3,
+            "png" | "svg" | "bmp" => 2,
+            "webp" | "heic" | "avif" => 1,
+            _ => 0,
+        },
+        MediaKind::Audio => match ext {
+            "wav" | "aif" | "aiff" | "flac" | "alac" => 2,
+            "m4a" | "aac" | "opus" => 1,
+            _ => 0,
+        },
+        MediaKind::Video => match ext {
+            "mov" | "mkv" | "prores" => 2,
+            "mp4" | "webm" => 1,
+            _ => 0,
+        },
+        MediaKind::Text => 0,
+    }
+}
+
+/// Partitions `items` into deterministic unsupervised semantic topic clusters
+/// via spherical k-means++ and synthesizes zero-LLM human-readable topic labels.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by STR-68 By Topic treemap and Gallery grouping"
+    )
+)]
+pub(crate) fn cluster_topics(
+    items: &[CentroidItem],
+    max_clusters: Option<usize>,
+) -> Vec<TopicCluster> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = max_clusters
+        .unwrap_or_else(|| default_cluster_count(n))
+        .clamp(1, n);
+    if k == 1 {
+        let centroid = mean_centroid(items.iter().map(|i| &i.centroid));
+        return vec![finalize_cluster(
+            0,
+            items,
+            &(0..n).collect::<Vec<_>>(),
+            &centroid,
+        )];
+    }
+
+    // Deterministic farthest-point spherical k-means++ initialization.
+    let mut centroids: Vec<[f32; WIDTH]> = Vec::with_capacity(k);
+    centroids.push(items[0].centroid);
+    let mut max_sim = vec![-1.0_f32; n];
+    for _ in 1..k {
+        let last = centroids.last().expect("at least one centroid");
+        let mut farthest_idx = 0usize;
+        let mut lowest_sim = f32::INFINITY;
+        for (i, item) in items.iter().enumerate() {
+            let s = dot_f32(&item.centroid, last);
+            if s > max_sim[i] {
+                max_sim[i] = s;
+            }
+            if max_sim[i] < lowest_sim {
+                lowest_sim = max_sim[i];
+                farthest_idx = i;
+            }
+        }
+        centroids.push(items[farthest_idx].centroid);
+    }
+
+    let mut assignments = vec![0usize; n];
+    for _iter in 0..20 {
+        let mut changed = false;
+        for (i, item) in items.iter().enumerate() {
+            let mut best_c = 0usize;
+            let mut best_s = f32::NEG_INFINITY;
+            for (c_idx, c_vec) in centroids.iter().enumerate() {
+                let s = dot_f32(&item.centroid, c_vec);
+                if s > best_s {
+                    best_s = s;
+                    best_c = c_idx;
+                }
+            }
+            if assignments[i] != best_c {
+                assignments[i] = best_c;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); k];
+        for (i, &c) in assignments.iter().enumerate() {
+            grouped[c].push(i);
+        }
+        for (c_idx, members) in grouped.iter().enumerate() {
+            if !members.is_empty() {
+                centroids[c_idx] = mean_centroid(members.iter().map(|&idx| &items[idx].centroid));
+            }
+        }
+    }
+
+    let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); k];
+    for (i, &c) in assignments.iter().enumerate() {
+        grouped[c].push(i);
+    }
+    let mut clusters: Vec<TopicCluster> = grouped
+        .into_iter()
+        .enumerate()
+        .filter(|(_, members)| !members.is_empty())
+        .map(|(c_idx, members)| finalize_cluster(c_idx, items, &members, &centroids[c_idx]))
+        .collect();
+
+    disambiguate_labels(&mut clusters);
+    clusters.sort_by(|a, b| {
+        b.total_bytes
+            .cmp(&a.total_bytes)
+            .then_with(|| b.files.len().cmp(&a.files.len()))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    for (id, cluster) in clusters.iter_mut().enumerate() {
+        cluster.id = id;
+    }
+    clusters
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "sqrt heuristic maps file count cleanly to 2..=12 clusters"
+)]
+fn default_cluster_count(n: usize) -> usize {
+    if n <= 3 {
+        return 1;
+    }
+    ((n as f32).sqrt().round() as usize).clamp(2, 12).min(n)
+}
+
+fn finalize_cluster(
+    id: usize,
+    items: &[CentroidItem],
+    member_indices: &[usize],
+    centroid: &[f32; WIDTH],
+) -> TopicCluster {
+    let mut kind_counts = [0usize; 4];
+    let mut total_bytes = 0_u64;
+    let mut files = Vec::with_capacity(member_indices.len());
+    let mut paths = Vec::with_capacity(member_indices.len());
+    for &idx in member_indices {
+        let item = &items[idx];
+        kind_counts[item.kind.as_index()] += 1;
+        total_bytes = total_bytes.saturating_add(item.size);
+        paths.push(item.path.as_path());
+        files.push(TopicFile {
+            path: item.path.clone(),
+            kind: item.kind,
+            size: item.size,
+            modified: item.modified,
+            similarity: dot_f32(&item.centroid, centroid).clamp(0.0, 1.0),
+        });
+    }
+    files.sort_by(|a, b| {
+        b.similarity
+            .total_cmp(&a.similarity)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let dominant_idx = kind_counts
+        .iter()
+        .enumerate()
+        .max_by_key(|&(ix, &cnt)| (cnt, std::cmp::Reverse(ix)))
+        .map_or(0, |(ix, _)| ix);
+    let dominant_kind = match dominant_idx {
+        1 => MediaKind::Image,
+        2 => MediaKind::Audio,
+        3 => MediaKind::Video,
+        _ => MediaKind::Text,
+    };
+    let label = synthesize_topic_label(&paths, dominant_kind);
+    TopicCluster {
+        id,
+        label,
+        dominant_kind,
+        total_bytes,
+        files,
+        centroid: *centroid,
+    }
+}
+
+/// Synthesizes a concise 1–2 word topic label from path folder names and file
+/// stems without calling any LLM.
+pub(crate) fn synthesize_topic_label(paths: &[&Path], dominant_kind: MediaKind) -> String {
+    const STOP: &[&str] = &[
+        "img",
+        "dsc",
+        "pic",
+        "vid",
+        "mov",
+        "rec",
+        "aud",
+        "snd",
+        "doc",
+        "file",
+        "copy",
+        "final",
+        "new",
+        "old",
+        "tmp",
+        "temp",
+        "untitled",
+        "screenshot",
+        "screen",
+        "shot",
+        "capture",
+        "export",
+        "output",
+        "assets",
+        "files",
+        "data",
+        "src",
+        "dist",
+        "build",
+        "var",
+        "users",
+        "home",
+        "documents",
+        "downloads",
+        "desktop",
+        "library",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+    ];
+    let mut weights: HashMap<String, usize> = HashMap::new();
+    for path in paths {
+        let mut seen_in_file: HashSet<String> = HashSet::new();
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            for tok in split_tokens(stem) {
+                if !STOP.contains(&tok.as_str()) && seen_in_file.insert(tok.clone()) {
+                    *weights.entry(tok).or_insert(0) += 2;
+                }
+            }
+        }
+        if let Some(parent) = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+        {
+            for tok in split_tokens(parent) {
+                if !STOP.contains(&tok.as_str()) && seen_in_file.insert(tok.clone()) {
+                    *weights.entry(tok).or_insert(0) += 3;
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(String, usize)> = weights.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if ranked.is_empty() {
+        return fallback_kind_label(dominant_kind).to_owned();
+    }
+    let top_weight = ranked[0].1;
+    let mut words = vec![title_case(&ranked[0].0)];
+    if let Some((second, w)) = ranked.get(1)
+        && *w * 2 >= top_weight
+    {
+        words.push(title_case(second));
+    }
+    words.join(" ")
+}
+
+fn disambiguate_labels(clusters: &mut [TopicCluster]) {
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    for c in clusters.iter() {
+        *totals.entry(c.label.clone()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for c in clusters.iter_mut() {
+        if totals.get(&c.label).copied().unwrap_or(0) > 1 {
+            let count = seen.entry(c.label.clone()).or_insert(0);
+            *count += 1;
+            c.label = format!("{} {}", c.label, *count);
+        }
+    }
+}
+
+fn split_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                push_token(&mut out, &mut cur);
+            }
+            cur.push(ch.to_ascii_lowercase());
+            prev_lower = ch.is_ascii_lowercase();
+        } else {
+            push_token(&mut out, &mut cur);
+            prev_lower = false;
+        }
+    }
+    push_token(&mut out, &mut cur);
+    out
+}
+
+fn push_token(out: &mut Vec<String>, cur: &mut String) {
+    if cur.len() >= 3 && !cur.chars().all(|c| c.is_ascii_digit()) {
+        out.push(std::mem::take(cur));
+    } else {
+        cur.clear();
+    }
+}
+
+fn title_case(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len());
+    out.extend(first.to_uppercase());
+    out.push_str(chars.as_str());
+    out
+}
+
+const fn fallback_kind_label(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "Images",
+        MediaKind::Audio => "Audio",
+        MediaKind::Video => "Videos",
+        MediaKind::Text => "Documents",
+    }
+}
+
+fn dot_f32(a: &[f32; WIDTH], b: &[f32; WIDTH]) -> f32 {
+    let mut acc = [0.0_f32; 8];
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for i in 0..8 {
+            acc[i] = ca[i].mul_add(cb[i], acc[i]);
+        }
+    }
+    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7])
+}
+
+fn mean_centroid<'a>(vecs: impl Iterator<Item = &'a [f32; WIDTH]>) -> [f32; WIDTH] {
+    let mut sum = [0.0_f32; WIDTH];
+    for v in vecs {
+        for (acc, &x) in sum.iter_mut().zip(v) {
+            *acc += x;
+        }
+    }
+    let norm = sum.iter().map(|&x| x * x).sum::<f32>().sqrt();
+    if norm.is_finite() && norm > f32::EPSILON {
+        for x in &mut sum {
+            *x /= norm;
+        }
+    }
+    sum
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let next = self.parent[x];
+            self.parent[x] = self.parent[next];
+            x = next;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        match self.rank[ra].cmp(&self.rank[rb]) {
+            Ordering::Less => self.parent[ra] = rb,
+            Ordering::Greater => self.parent[rb] = ra,
+            Ordering::Equal => {
+                self.parent[rb] = ra;
+                self.rank[ra] = self.rank[ra].saturating_add(1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_axis(axis: usize, jitter_axis: usize, jitter: f32) -> [f32; WIDTH] {
+        let mut v = [0.0_f32; WIDTH];
+        v[axis % WIDTH] = 1.0;
+        v[jitter_axis % WIDTH] += jitter;
+        let norm = v.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+        v
+    }
+
+    fn make_item(path: &str, kind: MediaKind, size: u64, centroid: &[f32; WIDTH]) -> CentroidItem {
+        CentroidItem {
+            path: PathBuf::from(path),
+            kind,
+            size,
+            modified: 1_000,
+            centroid: *centroid,
+        }
+    }
+
+    #[test]
+    fn knn_graph_and_sqlite_neighbors_roundtrip_and_prune_stale_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = store_dir.path();
+        let profile = super::super::resolve_profile(Some(store), None);
+
+        let a = root.join("kick_a.wav");
+        let b = root.join("kick_b.wav");
+        let c = root.join("synth_pad.wav");
+        for f in [&a, &b, &c] {
+            std::fs::write(f, b"audio-bytes").unwrap();
+        }
+        super::super::seed_vectors_for_test(
+            store,
+            &root,
+            &[
+                (&a, unit_axis(0, 1, 0.0).to_vec(), Vec::new()),
+                (&b, unit_axis(0, 1, 0.1).to_vec(), Vec::new()),
+                (&c, unit_axis(4, 5, 0.0).to_vec(), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        let written = refresh_root_neighbors(store, profile, &root).unwrap();
+        assert_eq!(written, 3);
+
+        let neighbors = index::read_neighbors(store, profile, &root, &a, 8).unwrap();
+        assert_eq!(neighbors.len(), 1);
+        assert_eq!(neighbors[0].0, b);
+        assert!(neighbors[0].1 > 0.98);
+
+        // Related lookup hits warm SQLite neighbors cleanly.
+        let related = super::super::hybrid::find_related_cached(
+            store,
+            profile,
+            std::slice::from_ref(&root),
+            &a,
+            8,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0].path, b);
+
+        // Atlas coords roundtrip cleanly for Phase 3 readiness.
+        let coords = vec![index::AtlasCoord {
+            path: a.clone(),
+            cluster_id: Some(2),
+            x: Some(0.25),
+            y: Some(-0.75),
+        }];
+        index::write_atlas_coords(store, profile, &root, &coords).unwrap();
+        let loaded = index::read_atlas_coords(store, profile, &root).unwrap();
+        assert_eq!(loaded, coords);
+
+        // Scope centroid loader reads indexed items deterministically.
+        let scoped =
+            load_scope_centroids(store, profile, std::slice::from_ref(&root), &root).unwrap();
+        assert_eq!(scoped.len(), 3);
+
+        // Reconciling after removing `b` prunes `b` from `neighbors` too.
+        let mut db = index::Index::open(store, profile, &root).unwrap();
+        db.reconcile_scope(&root, explorer::KindFilter::All)
+            .unwrap();
+        assert_eq!(
+            index::read_neighbors(store, profile, &root, &a, 8).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            index::read_atlas_coords(store, profile, &root).unwrap(),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn near_duplicate_detector_prefers_lossless_keeper_and_computes_reclaimable_bytes() {
+        assert_eq!(DuplicateSensitivity::ALL.len(), 3);
+        assert_eq!(DuplicateSensitivity::Strict.label(), "Strict 97%");
+        assert_eq!(DuplicateSensitivity::Broad.label(), "Broad 90%");
+        let items = vec![
+            make_item(
+                "/lib/shot_01.jpg",
+                MediaKind::Image,
+                1_200_000,
+                &unit_axis(0, 1, 0.05),
+            ),
+            make_item(
+                "/lib/shot_01.png",
+                MediaKind::Image,
+                4_500_000,
+                &unit_axis(0, 1, 0.0),
+            ),
+            make_item(
+                "/lib/shot_01_small.jpg",
+                MediaKind::Image,
+                300_000,
+                &unit_axis(0, 1, 0.08),
+            ),
+            // Different modality with identical vector must NOT merge into image group.
+            make_item(
+                "/lib/shot_01.wav",
+                MediaKind::Audio,
+                9_000_000,
+                &unit_axis(0, 1, 0.0),
+            ),
+            // Unrelated image stays singleton.
+            make_item(
+                "/lib/other.png",
+                MediaKind::Image,
+                2_000_000,
+                &unit_axis(9, 10, 0.0),
+            ),
+        ];
+
+        let groups = detect_near_duplicates(&items, DuplicateSensitivity::Balanced.threshold());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].keeper.path, PathBuf::from("/lib/shot_01.png"));
+        assert_eq!(groups[0].members.len(), 3);
+        assert_eq!(groups[0].reclaimable_bytes, 1_500_000);
+        assert!(groups[0].avg_similarity > 0.94);
+    }
+
+    #[test]
+    fn topic_clustering_partitions_distinct_clusters_deterministically_with_clean_labels() {
+        let items = vec![
+            make_item(
+                "/drums/kick_808.wav",
+                MediaKind::Audio,
+                500,
+                &unit_axis(0, 1, 0.0),
+            ),
+            make_item(
+                "/drums/kick_909.wav",
+                MediaKind::Audio,
+                600,
+                &unit_axis(0, 1, 0.08),
+            ),
+            make_item(
+                "/drums/snare_loop.wav",
+                MediaKind::Audio,
+                700,
+                &unit_axis(0, 2, 0.05),
+            ),
+            make_item(
+                "/sunset/beach_golden.png",
+                MediaKind::Image,
+                4_000,
+                &unit_axis(8, 9, 0.0),
+            ),
+            make_item(
+                "/sunset/beach_waves.png",
+                MediaKind::Image,
+                5_000,
+                &unit_axis(8, 9, 0.1),
+            ),
+            make_item(
+                "/sunset/ocean_horizon.png",
+                MediaKind::Image,
+                3_000,
+                &unit_axis(8, 10, 0.05),
+            ),
+        ];
+
+        let clusters = cluster_topics(&items, Some(2));
+        assert_eq!(clusters.len(), 2);
+        // Sorted by total_bytes descending: Sunset images (12,000 B) first, Drums audio (1,800 B) second.
+        assert_eq!(clusters[0].total_bytes, 12_000);
+        assert_eq!(clusters[0].dominant_kind, MediaKind::Image);
+        assert!(clusters[0].label.contains("Sunset"));
+        assert_eq!(clusters[1].total_bytes, 1_800);
+        assert_eq!(clusters[1].dominant_kind, MediaKind::Audio);
+        assert!(clusters[1].label.contains("Drums"));
+
+        // Second call produces byte-for-byte identical deterministic results.
+        let again = cluster_topics(&items, Some(2));
+        assert_eq!(clusters, again);
+    }
+}

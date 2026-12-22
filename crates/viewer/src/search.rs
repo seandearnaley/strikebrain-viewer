@@ -8,6 +8,7 @@ pub(crate) use diagnostics::path as diagnostics_path;
 use serde_json::json;
 mod encoder;
 pub(crate) mod fts;
+pub(crate) mod graph;
 pub(crate) mod hybrid;
 mod index;
 mod inventory;
