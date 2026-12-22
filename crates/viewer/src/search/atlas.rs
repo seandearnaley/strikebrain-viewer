@@ -12,13 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 
+use super::actor;
 use super::backend::WIDTH;
 use super::graph::{
     DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE, build_knn_graph, cluster_topics, load_atlas_seed_data,
     save_atlas_coords,
 };
 use super::index::AtlasCoord;
-use super::pack::ModelProfile;
+use super::pack::{self, ModelProfile, SearchSettings};
 use super::results::MediaKind;
 use super::slab::CentroidItem;
 
@@ -80,6 +81,8 @@ pub(crate) struct CrossModalBridge {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AtlasLayout {
     pub nodes: Vec<AtlasNode>,
+    /// Per-node L2-normalized 256d centroids parallel to `nodes` (for instant Concept Compass).
+    pub centroids: Vec<[f32; WIDTH]>,
     pub clusters: Vec<ClusterHull>,
     /// Per-node top semantic neighbors as `(neighbor_node_index, cosine_score)`.
     pub neighbors: Vec<Vec<(usize, f32)>>,
@@ -940,12 +943,14 @@ pub(crate) fn assemble_atlas_layout(
         })
         .collect();
 
+    let centroids: Vec<[f32; WIDTH]> = items.iter().map(|item| item.centroid).collect();
     let clusters = build_cluster_hulls(&clusters_raw, &path_to_idx, &positions);
     let bridges = collect_cross_modal_bridges(items, &neighbors);
     let quadtree = QuadTree::build(&positions);
 
     AtlasLayout {
         nodes,
+        centroids,
         clusters,
         neighbors,
         bridges,
@@ -1117,7 +1122,7 @@ fn cross(o: Point2D, a: Point2D, b: Point2D) -> f32 {
     not(test),
     expect(
         dead_code,
-        reason = "called by STR-72 2D Concept Compass custom semantic axes"
+        reason = "convenience wrapper over project_compass_centroids used by unit tests"
     )
 )]
 pub(crate) fn project_concept_compass(
@@ -1127,17 +1132,30 @@ pub(crate) fn project_concept_compass(
     y_neg: &[f32; WIDTH],
     y_pos: &[f32; WIDTH],
 ) -> Vec<Point2D> {
-    if items.is_empty() {
+    let centroids: Vec<[f32; WIDTH]> = items.iter().map(|item| item.centroid).collect();
+    project_compass_centroids(&centroids, x_neg, x_pos, y_neg, y_pos)
+}
+
+/// Projects raw 256d `centroids` linearly onto two opposing semantic pole axes
+/// (`x_axis = norm(x_pos - x_neg)` and `y_axis = norm(y_pos - y_neg)`).
+pub(crate) fn project_compass_centroids(
+    centroids: &[[f32; WIDTH]],
+    x_neg: &[f32; WIDTH],
+    x_pos: &[f32; WIDTH],
+    y_neg: &[f32; WIDTH],
+    y_pos: &[f32; WIDTH],
+) -> Vec<Point2D> {
+    if centroids.is_empty() {
         return Vec::new();
     }
     let ax = difference_axis(x_pos, x_neg);
     let ay = difference_axis(y_pos, y_neg);
 
-    let mut raw: Vec<Point2D> = items
+    let mut raw: Vec<Point2D> = centroids
         .iter()
-        .map(|item| {
-            let x = dot_f32(&item.centroid, &ax);
-            let y = dot_f32(&item.centroid, &ay);
+        .map(|centroid| {
+            let x = dot_f32(centroid, &ax);
+            let y = dot_f32(centroid, &ay);
             Point2D::new(x, y)
         })
         .collect();
@@ -1161,13 +1179,71 @@ pub(crate) fn project_concept_compass(
     raw
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by project_concept_compass in STR-72 Concept Compass"
-    )
-)]
+/// Resolves a Concept Compass text pole into an L2-normalized `WIDTH`-dim vector.
+///
+/// Uses the shared resident `llama.cpp` inference actor when the local model
+/// pack is installed; otherwise falls back to averaging centroids of indexed
+/// nodes whose filenames match tokens from `phrase`.
+pub(crate) fn resolve_concept_pole(
+    store: &Path,
+    settings: SearchSettings,
+    phrase: &str,
+    nodes: &[AtlasNode],
+    centroids: &[[f32; WIDTH]],
+) -> Result<[f32; WIDTH]> {
+    let trimmed = phrase.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "Concept axis pole cannot be empty");
+
+    if pack::installed_for(store, settings.profile) {
+        let shared = actor::for_store(store, settings);
+        if let Ok(encoded) = shared.encode_query(trimmed)
+            && encoded.len() >= WIDTH
+        {
+            let mut out = [0.0_f32; WIDTH];
+            out.copy_from_slice(&encoded[..WIDTH]);
+            if normalize_vec(&mut out) > 1e-6 {
+                return Ok(out);
+            }
+        }
+    }
+
+    if let Some(matched) = lexical_centroid_pole(trimmed, nodes, centroids) {
+        return Ok(matched);
+    }
+
+    anyhow::bail!("Install search model or pin a file for \"{trimmed}\"")
+}
+
+fn lexical_centroid_pole(
+    phrase: &str,
+    nodes: &[AtlasNode],
+    centroids: &[[f32; WIDTH]],
+) -> Option<[f32; WIDTH]> {
+    let tokens: Vec<String> = phrase
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut sum = [0.0_f32; WIDTH];
+    let mut hits = 0usize;
+    for (node, centroid) in nodes.iter().zip(centroids) {
+        let hay = node.path.to_string_lossy().to_ascii_lowercase();
+        if tokens.iter().any(|tok| hay.contains(tok)) {
+            for (slot, &v) in sum.iter_mut().zip(centroid) {
+                *slot += v;
+            }
+            hits += 1;
+        }
+    }
+    if hits == 0 || normalize_vec(&mut sum) <= 1e-6 {
+        return None;
+    }
+    Some(sum)
+}
+
 fn difference_axis(pos: &[f32; WIDTH], neg: &[f32; WIDTH]) -> [f32; WIDTH] {
     let mut diff = [0.0_f32; WIDTH];
     for d in 0..WIDTH {

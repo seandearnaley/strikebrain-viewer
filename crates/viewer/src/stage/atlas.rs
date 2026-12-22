@@ -10,6 +10,7 @@
 //! - Live side inspector with nearest-neighbor camera jump and viewer actions
 
 mod canvas;
+mod compass;
 mod inspector;
 
 use std::cell::Cell;
@@ -39,16 +40,16 @@ use gpui_kit::{
 
 use crate::audio::AudioEngine;
 use crate::explorer_panel::IndexEvent;
-use crate::search::atlas::{
-    AtlasFrame, AtlasLayout, AtlasNode, Point2D, QuadTree, build_or_load_atlas,
-};
-use crate::search::{MediaKind, ModelProfile};
+use crate::search::atlas::{AtlasFrame, AtlasLayout, AtlasNode, Point2D, build_or_load_atlas};
+use crate::search::{MediaKind, ModelProfile, SearchSettings};
 use crate::stage::Load;
 use crate::stage::folder;
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
 use crate::stage::gallery::thumbs::{Reading, Thumbs};
 use crate::state::{AppState, FolderLayout, LibraryChange};
+
+use self::compass::{AtlasMode, CompassState};
 
 /// Minimum camera zoom factor.
 pub(super) const MIN_ZOOM: f32 = 0.5;
@@ -188,8 +189,8 @@ enum AtlasMessage {
 /// Interactive GPU-native 2D Semantic Atlas view for the active folder.
 pub(crate) struct AtlasView {
     pub(super) state: Entity<AppState>,
-    search_store: Option<PathBuf>,
-    search_profile: ModelProfile,
+    pub(super) search_store: Option<PathBuf>,
+    pub(super) search_settings: SearchSettings,
     pub(super) audio_engine: AudioEngine,
     pub(super) thumbs: Thumbs,
     disk_cache: Option<Arc<DiskCache>>,
@@ -203,6 +204,7 @@ pub(crate) struct AtlasView {
     pub(super) progress: Option<(usize, usize)>,
     pub(super) layout: AtlasLayout,
     pub(super) camera: AtlasCamera,
+    compass: CompassState,
     pub(super) last_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) hovered: Option<usize>,
     pub(super) selected: Option<usize>,
@@ -239,10 +241,10 @@ impl Drop for AtlasView {
 impl AtlasView {
     pub(crate) fn new(
         state: Entity<AppState>,
-        search_store: Option<PathBuf>,
-        search_profile: ModelProfile,
+        session: &crate::Session,
         disk_cache: Option<Arc<DiskCache>>,
         audio_engine: AudioEngine,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&state, |this, _, cx| this.sync(cx));
@@ -257,11 +259,21 @@ impl AtlasView {
             }
         })
         .detach();
+        let search_store = session.search_dir.clone();
+        let profile =
+            crate::search::resolve_profile(search_store.as_deref(), session.model_profile);
+        let search_settings = SearchSettings {
+            profile,
+            compute: session.compute_mode,
+            media_enabled: session.media_indexing.is_enabled(),
+            vision_detail: session.vision_detail,
+        };
+        let compass = CompassState::new(window, cx);
         let svg = cx.svg_renderer();
         let mut this = Self {
             state,
             search_store,
-            search_profile,
+            search_settings,
             audio_engine,
             thumbs: Thumbs::with_budget(ATLAS_THUMB_BYTES),
             disk_cache,
@@ -275,6 +287,7 @@ impl AtlasView {
             progress: None,
             layout: AtlasLayout::default(),
             camera: AtlasCamera::default(),
+            compass,
             last_bounds: Rc::new(Cell::new(Bounds::default())),
             hovered: None,
             selected: None,
@@ -290,6 +303,11 @@ impl AtlasView {
         };
         this.sync(cx);
         this
+    }
+
+    /// Whether any Concept Compass text input inside the Atlas currently holds focus.
+    pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.compass.contains_focused(window, cx)
     }
 
     /// Synchronizes scope and triggers progressive Atlas layout when active.
@@ -320,6 +338,7 @@ impl AtlasView {
             self.selected = None;
             self.drag = None;
             self.camera.reset();
+            self.compass.clear_for_new_scope();
             self.stop_audition();
         }
         self.roots = roots;
@@ -331,6 +350,7 @@ impl AtlasView {
     pub(crate) fn on_hidden(&mut self, cx: &mut Context<Self>) {
         self.stop_audition();
         self.stop_thumbs();
+        self.compass.cancel_task();
         self.cancel.store(true, Ordering::Relaxed);
         self.load_task = None;
         self.stream_task = None;
@@ -347,9 +367,13 @@ impl AtlasView {
     pub(crate) fn handle_index_event(&mut self, event: &IndexEvent, cx: &mut Context<Self>) {
         match event {
             IndexEvent::ModelState { settings, .. } => {
-                if self.search_profile != settings.profile {
-                    self.search_profile = settings.profile;
-                    self.invalidate_index(cx);
+                if self.search_settings != *settings {
+                    let profile_changed = self.search_settings.profile != settings.profile;
+                    self.search_settings = *settings;
+                    if profile_changed {
+                        self.compass.invalidate_phrase_cache();
+                        self.invalidate_index(cx);
+                    }
                 }
             }
             IndexEvent::Committed(entries) if !entries.is_empty() => {
@@ -560,7 +584,7 @@ impl AtlasView {
         let key = AtlasKey {
             scope: scope.clone(),
             roots: self.roots.clone(),
-            profile: self.search_profile,
+            profile: self.search_settings.profile,
             index_rev: self.index_rev,
         };
         if self.loaded_key.as_ref() == Some(&key) {
@@ -576,7 +600,7 @@ impl AtlasView {
         self.loading = true;
         self.progress = None;
 
-        let profile = self.search_profile;
+        let profile = self.search_settings.profile;
         let roots = self.roots.clone();
         let (tx, mut rx) = mpsc::unbounded::<AtlasMessage>();
 
@@ -601,20 +625,20 @@ impl AtlasView {
                     match msg {
                         AtlasMessage::Progress(frame) => {
                             view.progress = Some((frame.step, frame.total_steps));
-                            if view.layout.nodes.len() == frame.positions.len()
+                            if view.compass.mode == AtlasMode::Atlas
+                                && view.layout.nodes.len() == frame.positions.len()
                                 && !frame.positions.is_empty()
                             {
-                                for (node, pos) in
-                                    view.layout.nodes.iter_mut().zip(&frame.positions)
-                                {
-                                    node.pos = *pos;
-                                }
-                                view.layout.quadtree = QuadTree::build(&frame.positions);
+                                view.install_positions(&frame.positions);
                             }
                             cx.notify();
                             true
                         }
                         AtlasMessage::Ready(layout) => {
+                            let atlas_pos: Vec<Point2D> =
+                                layout.nodes.iter().map(|n| n.pos).collect();
+                            view.compass.atlas_positions = atlas_pos;
+                            view.compass.compass_positions.clear();
                             view.layout = *layout;
                             view.loading = false;
                             view.progress = None;
@@ -623,6 +647,9 @@ impl AtlasView {
                             }
                             if view.hovered.is_some_and(|i| i >= view.layout.nodes.len()) {
                                 view.hovered = None;
+                            }
+                            if view.compass.mode == AtlasMode::Compass {
+                                view.apply_compass_projection(cx);
                             }
                             cx.notify();
                             false
@@ -800,12 +827,19 @@ impl Render for AtlasView {
             let inspector = self
                 .active_inspector_index()
                 .map(|idx| self.render_inspector(idx, cx));
-            h_flex()
+            v_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(canvas)
-                .children(inspector)
+                .child(self.render_subbar(cx))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(canvas)
+                        .children(inspector),
+                )
                 .into_any_element()
         };
 
@@ -1081,6 +1115,111 @@ mod tests {
         assert_eq!(
             cx.read_entity(&view, |v, cx| v.state().read(cx).stage_view()),
             StageView::FolderFile
+        );
+    }
+
+    #[gpui_kit::test]
+    fn atlas_concept_compass_custom_axes_file_pins_and_mode_toggle(cx: &mut TestAppContext) {
+        let (_dir, _store, view, handle) = setup_seeded_atlas_window(cx, FolderLayout::Atlas);
+        let root_row = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0].index()
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("row", root_row), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Capture initial PaCMAP positions before switching to Concept Compass.
+        let pacmap_positions: Vec<Point2D> = cx.read_entity(&view, |v, cx| {
+            v.stage()
+                .read(cx)
+                .atlas()
+                .read(cx)
+                .layout
+                .nodes
+                .iter()
+                .map(|n| n.pos)
+                .collect()
+        });
+        assert_eq!(pacmap_positions.len(), 4);
+
+        // Switch to Compass mode and enter custom opposing poles matching our seeded files.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("atlas-mode-compass", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("compass-controls").visible());
+            assert!(w.find("compass-pole-x-neg").visible());
+            assert!(w.find("compass-pole-x-pos").visible());
+            assert!(w.find("compass-pole-y-neg").visible());
+            assert!(w.find("compass-pole-y-pos").visible());
+            let atlas = view.read(cx).stage().read(cx).atlas().clone();
+            let inputs = atlas.read(cx).compass.inputs.clone();
+            for (input, text) in inputs.iter().zip(["ocean", "synth", "dawn", "lead"]) {
+                input.update(cx, |state, cx| state.set_value(text, w, cx));
+            }
+            w.click("compass-apply", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Verify projected coordinates separate ocean (X-) from synth (X+) and dawn (Y-) from lead (Y+).
+        cx.read_entity(&view, |v, cx| {
+            let atlas = v.stage().read(cx).atlas().read(cx);
+            let pos_of = |suffix: &str| {
+                atlas
+                    .layout
+                    .nodes
+                    .iter()
+                    .find(|n| n.path.to_string_lossy().ends_with(suffix))
+                    .unwrap()
+                    .pos
+            };
+            assert!(
+                pos_of("ocean_dawn.txt").x < -0.5,
+                "ocean lands on negative X"
+            );
+            assert!(
+                pos_of("synth_lead.txt").x > 0.5,
+                "synth lands on positive X"
+            );
+            assert!(
+                pos_of("ocean_dawn.txt").y < pos_of("synth_lead.txt").y,
+                "dawn sits below lead along Y axis"
+            );
+        });
+
+        // Verify edge pole pills reflect the active custom poles, then switch back to Atlas.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("compass-pole-x-neg").label(), Some("← ocean"));
+            assert_eq!(w.find("compass-pole-x-pos").label(), Some("synth →"));
+            w.click("atlas-mode-atlas", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let restored: Vec<Point2D> = cx.read_entity(&view, |v, cx| {
+            v.stage()
+                .read(cx)
+                .atlas()
+                .read(cx)
+                .layout
+                .nodes
+                .iter()
+                .map(|n| n.pos)
+                .collect()
+        });
+        assert_eq!(
+            restored, pacmap_positions,
+            "Atlas restores exact PaCMAP positions"
         );
     }
 }

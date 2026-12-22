@@ -17,6 +17,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, canvas, div, point, prelude::*, px, quad, size,
 };
 
+use super::compass::AtlasMode;
 use super::{AtlasCamera, AtlasView, DragState, THUMB_DETAIL_ZOOM};
 use crate::search::MediaKind;
 use crate::search::atlas::{AtlasLayout, ClusterHull, Point2D};
@@ -26,6 +27,7 @@ use crate::theme::{StoragePalette, TABULAR_FIGURES};
 /// Snapshot passed into the GPU `canvas` paint closure for one frame.
 struct PaintFrame {
     camera: AtlasCamera,
+    mode: AtlasMode,
     layout: AtlasLayout,
     active_matches: Vec<bool>,
     thumbs: Vec<Option<Arc<RenderImage>>>,
@@ -67,6 +69,7 @@ impl AtlasView {
 
         let frame = PaintFrame {
             camera: self.camera,
+            mode: self.compass.mode,
             layout: self.layout.clone(),
             active_matches,
             thumbs,
@@ -94,6 +97,7 @@ impl AtlasView {
         .size_full();
 
         let cluster_labels = self.render_cluster_labels(cx);
+        let compass_poles = self.render_compass_pole_labels(cx);
         let controls = self.render_hud_controls(cx);
         let dragging = self.drag.is_some_and(|d| d.moved);
         let node_count = self.layout.nodes.len();
@@ -128,6 +132,7 @@ impl AtlasView {
             .on_scroll(window.listener_for(&entity, Self::handle_scroll))
             .child(gpu_canvas)
             .children(cluster_labels)
+            .children(compass_poles)
             .child(controls)
             .into_any_element()
     }
@@ -221,8 +226,11 @@ impl AtlasView {
     }
 
     fn render_cluster_labels(&self, cx: &App) -> Vec<AnyElement> {
-        // Hide cluster pills when deeply zoomed in so decoded thumbnails shine unobscured.
-        if self.camera.zoom >= 5.0 || self.layout.clusters.len() <= 1 {
+        // Hide cluster pills in Compass mode or when deeply zoomed into thumbnails.
+        if self.compass.mode == AtlasMode::Compass
+            || self.camera.zoom >= 5.0
+            || self.layout.clusters.len() <= 1
+        {
             return Vec::new();
         }
         let bounds = self.last_bounds.get();
@@ -388,8 +396,54 @@ fn paint_atlas(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) 
     }
 
     paint_dot_grid(bounds, frame, window);
-    paint_cluster_hulls(bounds, frame, window);
+    match frame.mode {
+        AtlasMode::Atlas => paint_cluster_hulls(bounds, frame, window),
+        AtlasMode::Compass => paint_compass_axes(bounds, frame, window),
+    }
     paint_nodes(bounds, frame, window);
+}
+
+fn paint_compass_axes(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    let origin = frame.camera.world_to_screen(Point2D::new(0.0, 0.0), bounds);
+    let left = bounds.origin.x;
+    let right = bounds.origin.x + bounds.size.width;
+    let top = bounds.origin.y;
+    let bottom = bounds.origin.y + bounds.size.height;
+
+    let guide_color = frame.muted.opacity(if frame.is_dark { 0.16 } else { 0.20 });
+    for tick in [-0.5_f32, 0.5_f32] {
+        let p = frame
+            .camera
+            .world_to_screen(Point2D::new(tick, tick), bounds);
+        let mut vx = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(4.0)]);
+        vx.move_to(point(p.x, top));
+        vx.line_to(point(p.x, bottom));
+        if let Ok(path) = vx.build() {
+            window.paint_path(path, guide_color);
+        }
+        let mut hy = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(4.0)]);
+        hy.move_to(point(left, p.y));
+        hy.line_to(point(right, p.y));
+        if let Ok(path) = hy.build() {
+            window.paint_path(path, guide_color);
+        }
+    }
+
+    let axis_color = frame
+        .primary
+        .opacity(if frame.is_dark { 0.42 } else { 0.36 });
+    let mut x_axis = PathBuilder::stroke(px(1.5));
+    x_axis.move_to(point(left, origin.y));
+    x_axis.line_to(point(right, origin.y));
+    if let Ok(path) = x_axis.build() {
+        window.paint_path(path, axis_color);
+    }
+    let mut y_axis = PathBuilder::stroke(px(1.5));
+    y_axis.move_to(point(origin.x, top));
+    y_axis.line_to(point(origin.x, bottom));
+    if let Ok(path) = y_axis.build() {
+        window.paint_path(path, axis_color);
+    }
 }
 
 fn paint_dot_grid(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {

@@ -1,0 +1,653 @@
+//! **2D Concept Compass** (`STR-72`): live custom semantic axis controls,
+//! curated presets, file-seed pole pinning, and cached pole encoding inside
+//! [`super::AtlasView`].
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use gpui_kit::assets::IconName as Icons;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement,
+    ParentElement as _, Role, SharedString, Styled as _, Subscription, Task, TestSupportExt as _,
+    Window, div, prelude::*, px,
+};
+
+use super::{AtlasView, file_name};
+use crate::search::atlas::{Point2D, QuadTree, project_compass_centroids, resolve_concept_pole};
+use crate::search::backend::WIDTH;
+
+/// Which projection coordinate system the Semantic Atlas canvas displays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AtlasMode {
+    /// Unsupervised progressive `PaCMAP` constellation.
+    #[default]
+    Atlas,
+    /// Supervised linear 2D Concept Compass (`X− ↔ X+` and `Y− ↔ Y+`).
+    Compass,
+}
+
+/// Which of the 4 semantic axis poles a file or phrase occupies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompassPole {
+    XNeg = 0,
+    XPos = 1,
+    YNeg = 2,
+    YPos = 3,
+}
+
+impl CompassPole {
+    pub(super) const ALL: [Self; 4] = [Self::XNeg, Self::XPos, Self::YNeg, Self::YPos];
+
+    pub(super) const fn short_label(self) -> &'static str {
+        match self {
+            Self::XNeg => "X−",
+            Self::XPos => "X+",
+            Self::YNeg => "Y−",
+            Self::YPos => "Y+",
+        }
+    }
+
+    pub(super) const fn pin_id(self) -> &'static str {
+        match self {
+            Self::XNeg => "atlas-pin-x-neg",
+            Self::XPos => "atlas-pin-x-pos",
+            Self::YNeg => "atlas-pin-y-neg",
+            Self::YPos => "atlas-pin-y-pos",
+        }
+    }
+}
+
+/// Curated Concept Compass semantic axis preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CompassPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub x_neg: &'static str,
+    pub x_pos: &'static str,
+    pub y_neg: &'static str,
+    pub y_pos: &'static str,
+}
+
+pub(super) const COMPASS_PRESETS: [CompassPreset; 3] = [
+    CompassPreset {
+        id: "compass-preset-mood",
+        label: "Mood",
+        x_neg: "Calm",
+        x_pos: "Energetic",
+        y_neg: "Dark",
+        y_pos: "Bright",
+    },
+    CompassPreset {
+        id: "compass-preset-texture",
+        label: "Texture",
+        x_neg: "Organic",
+        x_pos: "Technical",
+        y_neg: "Minimal",
+        y_pos: "Detailed",
+    },
+    CompassPreset {
+        id: "compass-preset-atmosphere",
+        label: "Atmosphere",
+        x_neg: "Quiet",
+        x_pos: "Intense",
+        y_neg: "Cool",
+        y_pos: "Warm",
+    },
+];
+
+/// Owned 2D Concept Compass state inside [`AtlasView`].
+pub(super) struct CompassState {
+    pub(super) mode: AtlasMode,
+    pub(super) active_preset: Option<&'static str>,
+    pub(super) inputs: [Entity<InputState>; 4],
+    pub(super) labels: [SharedString; 4],
+    pub(super) pinned_files: [Option<(PathBuf, [f32; WIDTH])>; 4],
+    pub(super) phrase_cache: HashMap<String, [f32; WIDTH]>,
+    pub(super) atlas_positions: Vec<Point2D>,
+    pub(super) compass_positions: Vec<Point2D>,
+    pub(super) projecting: bool,
+    pub(super) error: Option<SharedString>,
+    gen_id: u64,
+    task: Option<Task<()>>,
+    _subs: [Subscription; 4],
+}
+
+impl CompassState {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<AtlasView>) -> Self {
+        let default = COMPASS_PRESETS[0];
+        let initial = [default.x_neg, default.x_pos, default.y_neg, default.y_pos];
+        let placeholders = ["Left (X−)", "Right (X+)", "Bottom (Y−)", "Top (Y+)"];
+
+        let inputs = [
+            make_pole_input(initial[0], placeholders[0], window, cx),
+            make_pole_input(initial[1], placeholders[1], window, cx),
+            make_pole_input(initial[2], placeholders[2], window, cx),
+            make_pole_input(initial[3], placeholders[3], window, cx),
+        ];
+
+        let subs = [
+            subscribe_pole(&inputs[0], CompassPole::XNeg, window, cx),
+            subscribe_pole(&inputs[1], CompassPole::XPos, window, cx),
+            subscribe_pole(&inputs[2], CompassPole::YNeg, window, cx),
+            subscribe_pole(&inputs[3], CompassPole::YPos, window, cx),
+        ];
+
+        Self {
+            mode: AtlasMode::Atlas,
+            active_preset: Some(default.id),
+            inputs,
+            labels: [
+                default.x_neg.into(),
+                default.x_pos.into(),
+                default.y_neg.into(),
+                default.y_pos.into(),
+            ],
+            pinned_files: [None, None, None, None],
+            phrase_cache: HashMap::new(),
+            atlas_positions: Vec::new(),
+            compass_positions: Vec::new(),
+            projecting: false,
+            error: None,
+            gen_id: 0,
+            task: None,
+            _subs: subs,
+        }
+    }
+
+    pub(super) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.inputs
+            .iter()
+            .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn clear_for_new_scope(&mut self) {
+        self.gen_id = self.gen_id.wrapping_add(1);
+        self.task = None;
+        self.projecting = false;
+        self.error = None;
+        self.atlas_positions.clear();
+        self.compass_positions.clear();
+        self.pinned_files = [None, None, None, None];
+    }
+
+    pub(super) fn cancel_task(&mut self) {
+        self.gen_id = self.gen_id.wrapping_add(1);
+        self.task = None;
+        self.projecting = false;
+    }
+
+    pub(super) fn invalidate_phrase_cache(&mut self) {
+        self.phrase_cache.clear();
+        self.compass_positions.clear();
+    }
+}
+
+fn make_pole_input(
+    initial: &'static str,
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<AtlasView>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial)
+            .placeholder(placeholder)
+    })
+}
+
+fn subscribe_pole(
+    input: &Entity<InputState>,
+    pole: CompassPole,
+    window: &mut Window,
+    cx: &mut Context<AtlasView>,
+) -> Subscription {
+    cx.subscribe_in(input, window, move |this, _, event: &InputEvent, _, cx| {
+        match event {
+            InputEvent::Change => {
+                // Typing manually detaches any pinned file override on this pole.
+                if let Some((path, _)) = &this.compass.pinned_files[pole as usize] {
+                    let typed = this.compass.inputs[pole as usize].read(cx).value();
+                    if typed.as_ref() != file_name(path) {
+                        this.compass.pinned_files[pole as usize] = None;
+                        this.compass.active_preset = None;
+                    }
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                this.compass.active_preset = None;
+                this.apply_compass_projection(cx);
+            }
+            _ => {}
+        }
+    })
+}
+
+impl AtlasView {
+    /// Switches between unsupervised `PaCMAP` Atlas and supervised 2D Concept Compass.
+    pub(super) fn set_atlas_mode(&mut self, mode: AtlasMode, cx: &mut Context<Self>) {
+        if self.compass.mode == mode {
+            return;
+        }
+        self.compass.mode = mode;
+        self.compass.error = None;
+        self.camera.reset();
+        match mode {
+            AtlasMode::Atlas => {
+                self.compass.cancel_task();
+                if self.compass.atlas_positions.len() == self.layout.nodes.len() {
+                    let restored = self.compass.atlas_positions.clone();
+                    self.install_positions(&restored);
+                }
+                cx.notify();
+            }
+            AtlasMode::Compass => {
+                if self.compass.compass_positions.len() == self.layout.nodes.len()
+                    && !self.compass.compass_positions.is_empty()
+                {
+                    let cached = self.compass.compass_positions.clone();
+                    self.install_positions(&cached);
+                    cx.notify();
+                } else {
+                    self.apply_compass_projection(cx);
+                }
+            }
+        }
+    }
+
+    /// Loads one curated preset into all 4 axis inputs and projects immediately.
+    pub(super) fn apply_compass_preset(
+        &mut self,
+        preset: CompassPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compass.active_preset = Some(preset.id);
+        self.compass.pinned_files = [None, None, None, None];
+        let values = [preset.x_neg, preset.x_pos, preset.y_neg, preset.y_pos];
+        for (ix, val) in values.into_iter().enumerate() {
+            self.compass.labels[ix] = val.into();
+            self.compass.inputs[ix].update(cx, |input, cx| {
+                input.set_value(val, window, cx);
+            });
+        }
+        self.compass.mode = AtlasMode::Compass;
+        self.apply_compass_projection(cx);
+    }
+
+    /// Pins the indexed file at `node_idx` as one of the 4 Concept Compass poles
+    /// using its exact cached 256d centroid vector (zero ML inference required).
+    pub(super) fn pin_node_as_compass_pole(
+        &mut self,
+        node_idx: usize,
+        pole: CompassPole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self.layout.nodes.get(node_idx) else {
+            return;
+        };
+        let Some(&centroid) = self.layout.centroids.get(node_idx) else {
+            return;
+        };
+        let label = file_name(&node.path);
+        let slot = pole as usize;
+        self.compass.pinned_files[slot] = Some((node.path.clone(), centroid));
+        self.compass.labels[slot] = label.clone().into();
+        self.compass.active_preset = None;
+        self.compass.inputs[slot].update(cx, |input, cx| {
+            input.set_value(label, window, cx);
+        });
+        self.compass.mode = AtlasMode::Compass;
+        self.apply_compass_projection(cx);
+    }
+
+    fn read_pole_phrases_and_cache(
+        &mut self,
+        cx: &App,
+    ) -> ([String; 4], [Option<[f32; WIDTH]>; 4]) {
+        let phrases: [String; 4] = [
+            self.compass.inputs[0].read(cx).value().trim().to_owned(),
+            self.compass.inputs[1].read(cx).value().trim().to_owned(),
+            self.compass.inputs[2].read(cx).value().trim().to_owned(),
+            self.compass.inputs[3].read(cx).value().trim().to_owned(),
+        ];
+        let mut resolved: [Option<[f32; WIDTH]>; 4] = [None, None, None, None];
+        for ix in 0..4 {
+            if !phrases[ix].is_empty() {
+                self.compass.labels[ix] = phrases[ix].clone().into();
+            }
+            if let Some((_, vec)) = &self.compass.pinned_files[ix] {
+                resolved[ix] = Some(*vec);
+            } else if let Some(&cached) = self.compass.phrase_cache.get(&phrases[ix]) {
+                resolved[ix] = Some(cached);
+            }
+        }
+        (phrases, resolved)
+    }
+
+    /// Resolves all 4 axis poles (using pinned files, phrase cache, live model,
+    /// or lexical centroid fallback) and projects the active Atlas in `< 2 ms`.
+    pub(super) fn apply_compass_projection(&mut self, cx: &mut Context<Self>) {
+        if self.layout.nodes.is_empty() || self.layout.centroids.len() != self.layout.nodes.len() {
+            return;
+        }
+        let Some(store) = self.search_store.clone() else {
+            self.compass.error = Some("No search index configured".into());
+            cx.notify();
+            return;
+        };
+
+        let (phrases, resolved) = self.read_pole_phrases_and_cache(cx);
+        if let [Some(xn), Some(xp), Some(yn), Some(yp)] = resolved {
+            let projected = project_compass_centroids(&self.layout.centroids, &xn, &xp, &yn, &yp);
+            self.compass.compass_positions.clone_from(&projected);
+            self.compass.projecting = false;
+            self.compass.error = None;
+            self.install_positions(&projected);
+            self.camera.reset();
+            cx.notify();
+            return;
+        }
+
+        self.compass.gen_id = self.compass.gen_id.wrapping_add(1);
+        let gen_id = self.compass.gen_id;
+        self.compass.projecting = true;
+        self.compass.error = None;
+        let settings = self.search_settings;
+        let nodes = self.layout.nodes.clone();
+        let centroids = self.layout.centroids.clone();
+
+        self.compass.task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let mut vectors = [[0.0_f32; WIDTH]; 4];
+                    let mut fresh: Vec<(String, [f32; WIDTH])> = Vec::new();
+                    for ix in 0..4 {
+                        if let Some(vec) = resolved[ix] {
+                            vectors[ix] = vec;
+                            continue;
+                        }
+                        let vec = resolve_concept_pole(
+                            &store,
+                            settings,
+                            &phrases[ix],
+                            &nodes,
+                            &centroids,
+                        )?;
+                        vectors[ix] = vec;
+                        fresh.push((phrases[ix].clone(), vec));
+                    }
+                    let projected = project_compass_centroids(
+                        &centroids,
+                        &vectors[0],
+                        &vectors[1],
+                        &vectors[2],
+                        &vectors[3],
+                    );
+                    anyhow::Ok((fresh, projected))
+                })
+                .await;
+
+            drop(this.update(cx, |view, cx| {
+                if view.compass.gen_id != gen_id {
+                    return;
+                }
+                view.compass.projecting = false;
+                match outcome {
+                    Ok((fresh, projected)) => {
+                        for (phrase, vec) in fresh {
+                            view.compass.phrase_cache.insert(phrase, vec);
+                        }
+                        view.compass.error = None;
+                        view.compass.compass_positions.clone_from(&projected);
+                        if view.compass.mode == AtlasMode::Compass
+                            && projected.len() == view.layout.nodes.len()
+                        {
+                            view.install_positions(&projected);
+                            view.camera.reset();
+                        }
+                    }
+                    Err(err) => {
+                        view.compass.error = Some(err.to_string().into());
+                    }
+                }
+                cx.notify();
+            }));
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn install_positions(&mut self, positions: &[Point2D]) {
+        if positions.len() != self.layout.nodes.len() {
+            return;
+        }
+        for (node, &pos) in self.layout.nodes.iter_mut().zip(positions) {
+            node.pos = pos;
+        }
+        self.layout.quadtree = QuadTree::build(positions);
+    }
+
+    /// Compact sub-bar housing the `Atlas ↔ Compass` mode switch and live axis inputs.
+    pub(super) fn render_subbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let mode = self.compass.mode;
+        let mode_switch = ButtonGroup::new("atlas-mode-switch")
+            .xsmall()
+            .compact()
+            .child(
+                Button::new("atlas-mode-atlas")
+                    .icon(Icons::Orbit)
+                    .label("Atlas")
+                    .selected(mode == AtlasMode::Atlas)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_atlas_mode(AtlasMode::Atlas, cx);
+                    })),
+            )
+            .child(
+                Button::new("atlas-mode-compass")
+                    .icon(Icons::Compass)
+                    .label("Compass")
+                    .selected(mode == AtlasMode::Compass)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_atlas_mode(AtlasMode::Compass, cx);
+                    })),
+            );
+
+        h_flex()
+            .id("atlas-subbar")
+            .test_support()
+            .w_full()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.6))
+            .bg(theme
+                .sidebar
+                .opacity(if theme.is_dark() { 0.25 } else { 0.35 }))
+            .child(mode_switch)
+            .when(mode == AtlasMode::Compass, |row| {
+                row.child(self.render_compass_controls(cx))
+            })
+    }
+
+    fn render_compass_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let mut presets = ButtonGroup::new("compass-presets").xsmall().compact();
+        for preset in COMPASS_PRESETS {
+            presets = presets.child(
+                Button::new(preset.id)
+                    .label(preset.label)
+                    .selected(self.compass.active_preset == Some(preset.id))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_compass_preset(preset, window, cx);
+                    })),
+            );
+        }
+
+        h_flex()
+            .id("compass-controls")
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(presets)
+            .child(axis_pair_inputs(
+                "X",
+                ("compass-x-neg", &self.compass.inputs[0]),
+                ("compass-x-pos", &self.compass.inputs[1]),
+                cx,
+            ))
+            .child(axis_pair_inputs(
+                "Y",
+                ("compass-y-neg", &self.compass.inputs[2]),
+                ("compass-y-pos", &self.compass.inputs[3]),
+                cx,
+            ))
+            .child(
+                Button::new("compass-apply")
+                    .xsmall()
+                    .primary()
+                    .label("Project")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.compass.active_preset = None;
+                        this.apply_compass_projection(cx);
+                    })),
+            )
+            .when(self.compass.projecting, |row| {
+                row.child(Spinner::new().xsmall())
+            })
+            .when_some(self.compass.error.clone(), |row, err| {
+                row.child(
+                    div()
+                        .id("compass-error")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(err.clone())
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .truncate()
+                        .child(err),
+                )
+            })
+    }
+
+    /// Four floating semantic pole pills pinned to West, East, South, and North edges.
+    pub(super) fn render_compass_pole_labels(&self, cx: &App) -> Vec<AnyElement> {
+        if self.compass.mode != AtlasMode::Compass {
+            return Vec::new();
+        }
+        let theme = cx.theme();
+        let bg = theme
+            .popover
+            .opacity(if theme.is_dark() { 0.84 } else { 0.90 });
+        let border = theme.border;
+        let fg = theme.foreground;
+
+        let pill = |id: &'static str, text: SharedString| {
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Label)
+                .aria_label(text.clone())
+                .px_2p5()
+                .py_1()
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(text)
+        };
+
+        let x_neg: SharedString = format!("← {}", self.compass.labels[0]).into();
+        let x_pos: SharedString = format!("{} →", self.compass.labels[1]).into();
+        let y_neg: SharedString = format!("↓ {}", self.compass.labels[2]).into();
+        let y_pos: SharedString = format!("↑ {}", self.compass.labels[3]).into();
+
+        vec![
+            div()
+                .absolute()
+                .top_3()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(pill("compass-pole-y-pos", y_pos))
+                .into_any_element(),
+            div()
+                .absolute()
+                .bottom_12()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(pill("compass-pole-y-neg", y_neg))
+                .into_any_element(),
+            div()
+                .absolute()
+                .left_3()
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .child(pill("compass-pole-x-neg", x_neg))
+                .into_any_element(),
+            div()
+                .absolute()
+                .right_3()
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .child(pill("compass-pole-x-pos", x_pos))
+                .into_any_element(),
+        ]
+    }
+}
+
+fn axis_pair_inputs(
+    axis: &'static str,
+    neg: (&'static str, &Entity<InputState>),
+    pos: (&'static str, &Entity<InputState>),
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    h_flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(axis),
+        )
+        .child(
+            div()
+                .w(px(92.))
+                .child(Input::new(neg.1).id(neg.0).xsmall().cleanable(false)),
+        )
+        .child(
+            Icon::new(Icons::ArrowRight)
+                .size_3()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .w(px(92.))
+                .child(Input::new(pos.1).id(pos.0).xsmall().cleanable(false)),
+        )
+}

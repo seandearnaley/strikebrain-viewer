@@ -501,13 +501,8 @@ impl Stage {
             cx.new(|cx| StorageView::new(state, focus, store, search_profile, cache, cx))
         };
         let atlas = {
-            let (state, store, cache, eng) = (
-                state.clone(),
-                search_store.clone(),
-                disk_cache.clone(),
-                audio_engine.clone(),
-            );
-            cx.new(|cx| AtlasView::new(state, store, search_profile, cache, eng, cx))
+            let (state, cache, eng) = (state.clone(), disk_cache.clone(), audio_engine.clone());
+            cx.new(|cx| AtlasView::new(state, session, cache, eng, window, cx))
         };
         let search = {
             let (state, eng, cache) = (state.clone(), audio_engine.clone(), disk_cache.clone());
@@ -635,6 +630,7 @@ impl Stage {
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.contains_focused(window, cx)
             || self.search.read(cx).contains_focused(window, cx)
+            || self.atlas.read(cx).contains_focused(window, cx)
             || self.find.contains_focused(window, cx)
     }
 
