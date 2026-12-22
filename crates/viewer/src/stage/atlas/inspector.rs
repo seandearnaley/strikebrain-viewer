@@ -14,6 +14,7 @@ use gpui_kit::{
     TestSupportExt as _, div, img, prelude::*, px,
 };
 
+use super::compass::CompassPole;
 use super::{AtlasView, file_name};
 use crate::menus::REVEAL;
 use crate::row::file_icon;
@@ -55,6 +56,7 @@ impl AtlasView {
         let reveal_path = node.path;
 
         let actions = render_inspector_actions(idx, is_audio, playing, audio_path, reveal_path, cx);
+        let compass_pins = render_compass_pole_pins(idx, cx);
         let neighbors = self.render_neighbors_list(idx, cx);
 
         div()
@@ -79,6 +81,7 @@ impl AtlasView {
                     .child(render_preview(look, &ext, cx))
                     .child(render_inspector_meta(name, rel, meta, cluster_name, cx))
                     .child(actions)
+                    .child(compass_pins)
                     .children(neighbors),
             )
             .into_any_element()
@@ -290,6 +293,37 @@ fn render_inspector_actions(
                 .tooltip(REVEAL)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
         )
+}
+
+fn render_compass_pole_pins(idx: usize, cx: &Context<AtlasView>) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let mut row = h_flex().items_center().gap_1();
+    for pole in CompassPole::ALL {
+        row = row.child(
+            Button::new(pole.pin_id())
+                .xsmall()
+                .outline()
+                .compact()
+                .label(pole.short_label())
+                .tooltip(format!("Set as Compass {} pole", pole.short_label()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pin_node_as_compass_pole(idx, pole, window, cx);
+                })),
+        );
+    }
+    v_flex()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme.border.opacity(0.6))
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child("COMPASS POLE"),
+        )
+        .child(row)
 }
 
 fn render_preview(look: Option<Look>, ext: &str, cx: &App) -> AnyElement {

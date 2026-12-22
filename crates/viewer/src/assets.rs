@@ -39,7 +39,8 @@ icon_assets!(
         HardDrive,
         Database,
         Sparkles,
-        Orbit
+        Orbit,
+        Compass
     ]
 );
 
@@ -102,6 +103,7 @@ mod tests {
             IconName::Database,
             IconName::Sparkles,
             IconName::Orbit,
+            IconName::Compass,
         ] {
             assert!(AppAssets.load(&icon.path()).unwrap().is_some());
         }
