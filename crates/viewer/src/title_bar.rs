@@ -38,7 +38,7 @@ use gpui_kit::{
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
     DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, OpenSearch, Refresh, SelectAllFiles,
-    StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar,
+    StartPresenting, ToggleCheckAutomatically, ToggleRelated, ToggleShowIgnored, ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
 use crate::theme::Appearance;
@@ -301,9 +301,9 @@ fn stage_part(
     let reserved = if state.is_empty() {
         px(130.)
     } else if updater.and_then(Updater::offer).is_some() {
-        px(360.)
+        px(392.)
     } else {
-        px(230.)
+        px(262.)
     };
     let available_title = (stage_width - reserved).max(px(120.));
     h_flex()
@@ -360,6 +360,20 @@ fn stage_part(
         })
         .when(!state.is_empty(), |part| {
             part.child(search_pill(state.shows_search(), cx))
+        })
+        .when(!state.is_empty(), |part| {
+            let related_open = state.shows_related();
+            let (icon, label) = if related_open {
+                (Icons::PanelRightClose, "Hide Related")
+            } else {
+                (Icons::PanelRightOpen, "Show Related")
+            };
+            let disabled = state.stage_title().is_none()
+                || matches!(
+                    state.stage_view(),
+                    crate::StageView::Folder | crate::StageView::Gallery | crate::StageView::Search
+                );
+            part.child(command("related-toggle", icon, label, ToggleRelated).disabled(disabled))
         })
         .child(
             // Disabled while the stage is blank, which is when it has no

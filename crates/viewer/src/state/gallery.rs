@@ -206,19 +206,41 @@ impl AppState {
     /// Opens Stage Search seeded with `path` for cross-modal "Find Similar"
     /// retrieval, recording a navigation history step so Back returns cleanly.
     pub fn find_similar(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.find_similar_with_seeds(vec![crate::search::SeedTerm::positive_file(path)], cx);
+    }
+
+    /// Opens Stage Search seeded with an ordered list of positive/negative
+    /// [`crate::search::SeedTerm`]s (used by Find Similar and Related rail steering).
+    pub(crate) fn find_similar_with_seeds(
+        &mut self,
+        seeds: Vec<crate::search::SeedTerm>,
+        cx: &mut Context<Self>,
+    ) {
         if self.presenting {
             self.presenting = false;
         }
-        self.search_seeds = vec![crate::search::SeedTerm::positive_file(path.clone())];
-        self.pending_similar = Some(path);
+        self.search_seeds.clone_from(&seeds);
+        self.pending_similar = Some(seeds);
         self.view = StageView::Search;
         self.record(Record::Add);
         cx.emit(StateEvent::FindSimilarRequested);
         cx.notify();
     }
 
-    pub(crate) fn take_pending_similar(&mut self) -> Option<std::path::PathBuf> {
+    pub(crate) fn take_pending_similar(&mut self) -> Option<Vec<crate::search::SeedTerm>> {
         self.pending_similar.take()
+    }
+
+    /// Whether the Stage collapsible Related neighbor rail is toggled open.
+    #[must_use]
+    pub fn shows_related(&self) -> bool {
+        self.related_open
+    }
+
+    /// Toggles the collapsible Related neighbor rail beside the Stage file view.
+    pub fn toggle_related(&mut self, cx: &mut Context<Self>) {
+        self.related_open = !self.related_open;
+        cx.notify();
     }
 
     pub(crate) fn search_seeds(&self) -> &[crate::search::SeedTerm] {

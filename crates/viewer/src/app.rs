@@ -41,8 +41,8 @@ use crate::keys::{
     CollapseAll, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
     FocusSidebarFilter, FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward,
     InstallUpdate, Minimize, NextPane, OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles,
-    StartPresenting, ToggleCheckAutomatically, ToggleFullScreen, ToggleShowIgnored, ToggleSidebar,
-    Zoom, ZoomIn, ZoomOut, ZoomReset,
+    StartPresenting, ToggleCheckAutomatically, ToggleFullScreen, ToggleRelated, ToggleShowIgnored,
+    ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -1114,6 +1114,9 @@ impl Render for AppView {
         .on_action(cx.listener(Self::select_all_files))
         .on_action(cx.listener(Self::deselect_all))
         .on_action(cx.listener(Self::toggle_sidebar))
+        .on_action(cx.listener(|this, _: &ToggleRelated, _, cx| {
+            this.state.update(cx, AppState::toggle_related);
+        }))
         .on_action(cx.listener(Self::go_back))
         .on_action(cx.listener(Self::go_forward))
         // The mouse's back and forward buttons, anywhere over the window.

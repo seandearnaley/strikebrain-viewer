@@ -58,6 +58,7 @@ impl Stage {
             self.load = None;
             self.preload = None;
             self.clear_media_players(cx);
+            self.sync_related(false, window, cx);
             cx.notify();
             return;
         }
@@ -73,6 +74,7 @@ impl Stage {
             self.load = None;
             self.preload = None;
             self.clear_media_players(cx);
+            self.sync_related(false, window, cx);
             self.focus_from_view(window, cx);
             self.content = Content::Blank;
             self.showing = None;
@@ -107,9 +109,11 @@ impl Stage {
                 asked.gallery,
                 asked.folder_layout,
                 asked.search,
+                asked.related,
                 asked.back,
             )
         };
+        self.sync_related(false, window, cx);
         if shape(asked) != shape(was) || was.folder.is_some() {
             cx.notify();
         }
@@ -275,6 +279,7 @@ impl Stage {
         self.reveal_match(window, cx);
         self.reveal_seek(cx);
         self.reveal_heatmap(cx);
+        self.sync_related(false, window, cx);
         self.preload_neighbours(window, cx);
     }
 
@@ -343,6 +348,29 @@ impl Stage {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn sync_related(&mut self, force: bool, window: &Window, cx: &mut Context<Self>) {
+        if !self.asked.related.is_open() {
+            self.related.update(cx, super::related::RelatedRail::clear);
+            return;
+        }
+        let path: Option<Arc<Path>> = match &self.content {
+            Content::Image(f, _)
+            | Content::Audio(f)
+            | Content::Video(f)
+            | Content::Markdown(f)
+            | Content::Code(f) => Some(Arc::clone(&f.path)),
+            Content::Blank | Content::Unsupported { .. } => self.asked_file(cx).map(|f| f.path),
+        };
+        let query = super::related::RelatedQuery {
+            store: self.search_store.clone(),
+            profile: self.search_profile,
+            roots: self.state.read(cx).root_folders(),
+        };
+        self.related.update(cx, |rail, cx| {
+            rail.sync(path, query, force, window, cx);
+        });
     }
 
     fn clear_heatmap(&mut self, cx: &mut Context<Self>) {

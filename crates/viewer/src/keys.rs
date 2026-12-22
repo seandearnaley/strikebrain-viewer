@@ -181,6 +181,8 @@ actions!(
         DeselectAll,
         /// Hides the explorer, or shows it again.
         ToggleSidebar,
+        /// Shows or hides the Stage Related neighbor rail.
+        ToggleRelated,
         /// Browse the current folder as thumbnails.
         FolderGalleryView,
         /// Browse the current folder in columns.
@@ -467,6 +469,7 @@ fn presentation_bindings() -> Vec<KeyBinding> {
             KeyBinding::new("tab", NoAction, presentation),
             KeyBinding::new("shift-tab", NoAction, presentation),
             KeyBinding::new(SIDEBAR, NoAction, presentation),
+            KeyBinding::new(secondary!("shift-l"), NoAction, presentation),
             KeyBinding::new(BACK, NoAction, presentation),
             KeyBinding::new(FORWARD, NoAction, presentation),
         ]);
@@ -519,6 +522,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("alt-c"), CopyPath, None),
         KeyBinding::new(FULL_SCREEN, ToggleFullScreen, None),
         KeyBinding::new(SIDEBAR, ToggleSidebar, None),
+        KeyBinding::new(secondary!("shift-l"), ToggleRelated, None),
         KeyBinding::new(secondary!("1"), FolderGalleryView, None),
         KeyBinding::new(secondary!("2"), FolderListView, None),
         KeyBinding::new(secondary!("3"), FolderStorageView, None),

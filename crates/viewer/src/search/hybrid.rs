@@ -799,6 +799,44 @@ pub(crate) fn find_similar_cached(
     })
 }
 
+/// Fast zero-inference nearest-neighbor lookup for the Stage Related rail
+/// (`STR-65`): reads the target file's cached vectors directly from SQLite and
+/// ranks its top `limit` cross-modal neighbors across all open `roots`.
+pub(crate) fn find_related_cached(
+    store: &Path,
+    profile: ModelProfile,
+    roots: &[PathBuf],
+    target: &Path,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<Hit>> {
+    if limit == 0 || roots.is_empty() || cancel.load(AtomicOrdering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let Some(seed_vecs) = roots.iter().find_map(|root| {
+        index::read_file_vectors(store, profile, root, target)
+            .ok()
+            .flatten()
+    }) else {
+        return Ok(Vec::new());
+    };
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let scopes: Vec<(PathBuf, PathBuf)> = roots.iter().map(|r| (r.clone(), r.clone())).collect();
+    let vec_store = MultiRootVectors::load(store, profile, scopes)?;
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    Ok(vec_store.slab.rank_similar_excluding(
+        &seed_vecs,
+        std::slice::from_ref(&target.to_path_buf()),
+        KindFilter::All,
+        super::results::Sensitivity::Balanced.similar_min_score(),
+        limit,
+    ))
+}
+
 /// Multi-root vector cache backing Phase 2 semantic scoring via [`VectorSlab`].
 struct MultiRootVectors {
     scopes: Vec<(PathBuf, PathBuf)>,
