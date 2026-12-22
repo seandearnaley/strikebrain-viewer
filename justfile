@@ -32,8 +32,12 @@ cov:
 bench *args:
     cargo bench -p explorer --bench engine -- {{args}}
 
-# Paired retrieval quality, latency, throughput, and isolated Peak RSS gate
-# across EmbeddingGemma 2 GGUF profiles. Requires model packs in `store`.
+# The test `bench-models` runs. The test runner succeeds when a name matches
+# nothing, so each recipe first checks that the test exists.
+model_gate := "search::parity_bench::paired_bf16_vs_q8_benchmark_gate"
+
+# Needs the model and media packs of both EmbeddingGemma 2 profiles in `store`.
+# Benchmark Balanced (Q8) against Full (BF16): a retrieval quality gate, latency and throughput.
 [unix]
 bench-models store: fetch-llama
     #!/usr/bin/env bash
@@ -47,15 +51,22 @@ bench-models store: fetch-llama
             if exe: print(exe)
     ' | tail -n1)"
     export STRIKEBRAIN_VIEWER_SEARCH_DIR="{{store}}"
-    "$bin" search::parity_bench::paired_profile_benchmark_gate --exact --ignored --nocapture
+    if ! "$bin" "{{model_gate}}" --exact --ignored --list | grep -Fx "{{model_gate}}: test" > /dev/null; then
+        echo "No ignored test is named {{model_gate}}" >&2
+        exit 1
+    fi
+    "$bin" "{{model_gate}}" --exact --ignored --nocapture
 
 [windows]
 [extension(".ps1")]
 bench-models store: fetch-llama
     #!pwsh
     $ErrorActionPreference = 'Stop'
+    $PSNativeCommandUseErrorActionPreference = $true
     $env:STRIKEBRAIN_VIEWER_SEARCH_DIR = '{{store}}'
-    cargo test --release -p viewer --lib search::parity_bench::paired_profile_benchmark_gate -- --exact --ignored --nocapture
+    $found = cargo test --release -p viewer --lib '{{model_gate}}' -- --exact --ignored --list
+    if ($found -cnotcontains '{{model_gate}}: test') { throw 'No ignored test is named {{model_gate}}' }
+    cargo test --release -p viewer --lib '{{model_gate}}' -- --exact --ignored --nocapture
 
 # Unused dependencies or source files, then advisories, licenses, bans, sources.
 deps:
