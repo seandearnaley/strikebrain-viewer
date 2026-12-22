@@ -51,6 +51,7 @@ pub(crate) mod load;
 mod loading;
 mod render;
 pub(crate) mod search;
+mod storage;
 mod text;
 mod video;
 mod zoom;
@@ -80,6 +81,7 @@ pub use gallery::GalleryProbe;
 use images::StageImages;
 use load::Stamp;
 use search::StageSearch;
+use storage::StorageView;
 use text::{Scroll, TextViews};
 use video::{VideoProbe, VideoView};
 
@@ -113,6 +115,7 @@ struct Asked {
     /// Full-width hybrid search shows on the stage.
     search: bool,
     folder: Option<folder::Options>,
+    folder_layout: crate::FolderLayout,
     /// The file view offers the way back to the gallery: two or more
     /// files are checked.
     back: Option<crate::StageView>,
@@ -136,6 +139,7 @@ impl Asked {
             gallery,
             search,
             folder,
+            folder_layout: state.folder_layout(),
             back: match state.stage_view() {
                 crate::StageView::FolderFile if file_view => Some(crate::StageView::Folder),
                 crate::StageView::File if file_view && state.selected_count() >= 2 => {
@@ -390,6 +394,7 @@ pub(crate) struct Stage {
     text_views: TextViews,
     find: StageFind,
     gallery: Entity<Gallery>,
+    storage: Entity<StorageView>,
     search: Entity<StageSearch>,
     renders: usize,
     loads: usize,
@@ -472,6 +477,10 @@ impl Stage {
             );
             cx.new(|cx| Gallery::new(state, focus, disk_cache, eng, cx))
         };
+        let storage = {
+            let (state, focus) = (state.clone(), focus_handle.clone());
+            cx.new(|cx| StorageView::new(state, focus, cx))
+        };
         let search = {
             let (state, eng) = (state.clone(), audio_engine.clone());
             cx.new(|cx| StageSearch::new(state, session, disk_cache, eng, window, cx))
@@ -506,6 +515,7 @@ impl Stage {
             _markdown_observer: markdown_observer,
             _state_events: state_events,
             gallery,
+            storage,
             search,
             renders: 0,
             loads: 0,
@@ -662,12 +672,33 @@ impl Stage {
         }
     }
 
+    /// Refreshes the active Storage analysis when Storage layout is showing.
+    pub(crate) fn refresh_storage(&mut self, cx: &mut Context<Self>) {
+        if self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Storage {
+            self.storage.update(cx, StorageView::rescan);
+        }
+    }
+
+    /// The path pointed to in Storage view (focused row or drilled-in folder),
+    /// when Storage layout is showing.
+    pub(crate) fn storage_pointed(&self, cx: &App) -> Option<std::path::PathBuf> {
+        if self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Storage {
+            self.storage.read(cx).pointed_path()
+        } else {
+            None
+        }
+    }
+
     /// Tab or shift-Tab brought keyboard focus to the stage: the gallery's
-    /// focus ring shows, or Stage Search focuses its query input.
+    /// focus ring shows, Storage focuses its list, or Stage Search focuses its query input.
     pub(crate) fn focused_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.asked.search {
             self.search
                 .update(cx, |search, cx| search.focus_input(window, cx));
+        } else if self.asked.folder.is_some()
+            && self.asked.folder_layout == crate::FolderLayout::Storage
+        {
+            self.storage.update(cx, StorageView::key_pressed);
         } else if self.asked.gallery || self.asked.folder.is_some() {
             self.gallery.update(cx, Gallery::key_pressed);
         }

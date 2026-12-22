@@ -1,0 +1,2342 @@
+//! Disk usage analysis: full recursive scan including `.gitignore`d folders,
+//! dotfiles, and `.git`, tracking both logical file sizes and allocated space
+//! on disk, with hidden-space partitioning, per-kind byte buckets, hardlink
+//! deduplication, macOS `getattrlistbulk` acceleration, extension totals,
+//! top files, instant zero-I/O slicing, and live progressive snapshots.
+
+mod bulk;
+mod slice;
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::fs;
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use crate::scan::resolve_root;
+use crate::tree::{extension_of, push_lowercase};
+use crate::{
+    Kind, KindFilter, ScanError, TreeError, compare_names, is_audio_extension, is_binary_extension,
+    is_image_extension, is_video_extension,
+};
+
+pub use slice::{StorageFilter, StorageSlice};
+
+/// Maximum number of individual direct files kept under one folder node; any
+/// remaining smaller direct files fold into a synthetic `[N Files]` node.
+const MAX_DIRECT_FILES: usize = 16;
+
+/// Maximum number of largest files kept per metric across the whole report.
+const MAX_TOP_FILES: usize = 100;
+
+/// Maximum number of largest files kept per modality (`Images`/`Audio`/`Video`/`Text`).
+const MAX_KIND_TOP_FILES: usize = 50;
+
+/// Maximum number of unreadable directory paths kept for display.
+const MAX_UNREADABLE_PATHS: usize = 32;
+
+/// Maximum worker threads for storage scanning. Matches `scan/sizes.rs`: on
+/// macOS, more than 5 threads doing metadata reads contend on vnode recycling.
+const MAX_STORAGE_THREADS: usize = 5;
+
+/// Queue length above which workers switch from breadth-first (discovering
+/// top-level folders promptly) to depth-first (completing subtrees and keeping
+/// the queue bounded).
+const BFS_QUEUE_LIMIT: usize = 256;
+
+/// Wait before emitting the very first partial snapshot so tiny folders finish
+/// cleanly in one shot without an intermediate redraw while larger folders
+/// paint promptly.
+const FIRST_SNAPSHOT_DELAY: Duration = Duration::from_millis(80);
+
+/// Floor and ceiling for spacing progressive snapshots. Actual delay adapts to
+/// `last_build * 8` so snapshot assembly stays under ~12% of one core.
+const MIN_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(1200);
+
+/// Maximum wall time a worker buffers local stats before flushing into shared
+/// counters, keeping progress smooth on slow or network folders.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Folder key for the scanned root directory.
+const ROOT_KEY: usize = 0;
+
+/// Number of mutually exclusive content-kind buckets (`Images`, `Audio`, `Video`, `Text`).
+const KIND_SLOTS: usize = 4;
+
+/// Which byte measurement to display and rank by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SizeMetric {
+    /// Bytes allocated on disk (POSIX `st_blocks * 512` / macOS `ATTR_FILE_ALLOCSIZE`,
+    /// deduplicated across Unix hardlinks, or cluster-rounded on non-Unix).
+    #[default]
+    Allocated,
+    /// Logical file length (`Metadata::len`).
+    Logical,
+}
+
+/// Both logical and allocated byte counts for a file or subtree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SizePair {
+    /// Sum of logical file lengths (`Metadata::len`).
+    pub logical: u64,
+    /// Sum of allocated disk bytes.
+    pub allocated: u64,
+}
+
+impl SizePair {
+    /// Returns the size for the requested `metric`.
+    #[must_use]
+    pub const fn get(self, metric: SizeMetric) -> u64 {
+        match metric {
+            SizeMetric::Allocated => self.allocated,
+            SizeMetric::Logical => self.logical,
+        }
+    }
+
+    /// Adds `other` using saturating arithmetic.
+    pub const fn add_assign(&mut self, other: Self) {
+        self.logical = self.logical.saturating_add(other.logical);
+        self.allocated = self.allocated.saturating_add(other.allocated);
+    }
+}
+
+/// Live counters emitted alongside progressive storage snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageProgress {
+    /// Total entries visited so far (files + folders).
+    pub items_seen: u64,
+    /// Files measured so far.
+    pub files_seen: u64,
+    /// Folders discovered so far.
+    pub folders_seen: u64,
+    /// Running logical and allocated byte totals measured so far.
+    pub size: SizePair,
+    /// Whether the walk has ended and final report assembly is running.
+    pub finalizing: bool,
+}
+
+/// Exclusive primary category for every file so the partition sums to 100%.
+/// Precedence: [`Self::Git`] > [`Self::Ignored`] > [`Self::Dotfile`] > [`Self::Visible`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HiddenBucket {
+    /// Regular non-hidden, non-ignored entry.
+    #[default]
+    Visible,
+    /// Matched by `.gitignore`, `.ignore`, `.git/info/exclude`, or global git excludes.
+    Ignored,
+    /// Inside `.git` (or `.git` itself).
+    Git,
+    /// Name starts with `.` (or lives under a dot-prefixed folder) and is not `.git`/ignored.
+    Dotfile,
+}
+
+/// Why an entry is considered hidden or opaque in normal views.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HiddenFlags(u8);
+
+impl HiddenFlags {
+    /// Normal visible entry.
+    pub const NONE: Self = Self(0);
+    /// Name starts with `.` or entry resides inside a dot-prefixed directory.
+    pub const DOTFILE: Self = Self(1 << 0);
+    /// Excluded by gitignore / ignore rules or inside an ignored directory.
+    pub const IGNORED: Self = Self(1 << 1);
+    /// `.git` directory or one of its descendants.
+    pub const GIT_INTERNAL: Self = Self(1 << 2);
+
+    /// Whether the entry carries any hidden flag.
+    #[must_use]
+    pub const fn is_hidden(self) -> bool {
+        self.0 != 0
+    }
+
+    /// Whether the entry is a dotfile or inside one.
+    #[must_use]
+    pub const fn is_dotfile(self) -> bool {
+        self.0 & Self::DOTFILE.0 != 0
+    }
+
+    /// Whether the entry is excluded by ignore rules.
+    #[must_use]
+    pub const fn is_ignored(self) -> bool {
+        self.0 & Self::IGNORED.0 != 0
+    }
+
+    /// Whether the entry is `.git` or inside `.git`.
+    #[must_use]
+    pub const fn is_git_internal(self) -> bool {
+        self.0 & Self::GIT_INTERNAL.0 != 0
+    }
+
+    /// Exclusive partition bucket for summing bytes without double-counting.
+    #[must_use]
+    pub const fn bucket(self) -> HiddenBucket {
+        if self.is_git_internal() {
+            HiddenBucket::Git
+        } else if self.is_ignored() {
+            HiddenBucket::Ignored
+        } else if self.is_dotfile() {
+            HiddenBucket::Dotfile
+        } else {
+            HiddenBucket::Visible
+        }
+    }
+
+    /// Short badge label for hidden entries.
+    #[must_use]
+    pub const fn label(self) -> Option<&'static str> {
+        match self.bucket() {
+            HiddenBucket::Git => Some(".git"),
+            HiddenBucket::Ignored => Some("Ignored"),
+            HiddenBucket::Dotfile => Some("Hidden"),
+            HiddenBucket::Visible => None,
+        }
+    }
+
+    const fn with(self, flag: Self) -> Self {
+        Self(self.0 | flag.0)
+    }
+}
+
+/// Partition of a node's bytes into mutually exclusive visibility buckets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageBuckets {
+    /// Normal files shown by default in the explorer.
+    pub visible: SizePair,
+    /// Files skipped by ignore rules (excluding `.git`).
+    pub ignored: SizePair,
+    /// Files inside `.git`.
+    pub git: SizePair,
+    /// Dotfiles / dot-folder contents (excluding `.git` and ignored).
+    pub dotfile: SizePair,
+}
+
+impl StorageBuckets {
+    /// Returns the bytes in `bucket`.
+    #[must_use]
+    pub const fn get(self, bucket: HiddenBucket) -> SizePair {
+        match bucket {
+            HiddenBucket::Visible => self.visible,
+            HiddenBucket::Ignored => self.ignored,
+            HiddenBucket::Git => self.git,
+            HiddenBucket::Dotfile => self.dotfile,
+        }
+    }
+
+    /// Total bytes across all four buckets.
+    #[must_use]
+    pub const fn total(self) -> SizePair {
+        SizePair {
+            logical: self
+                .visible
+                .logical
+                .saturating_add(self.ignored.logical)
+                .saturating_add(self.git.logical)
+                .saturating_add(self.dotfile.logical),
+            allocated: self
+                .visible
+                .allocated
+                .saturating_add(self.ignored.allocated)
+                .saturating_add(self.git.allocated)
+                .saturating_add(self.dotfile.allocated),
+        }
+    }
+
+    /// Total non-visible bytes (`ignored + git + dotfile`).
+    #[must_use]
+    pub const fn hidden(self) -> SizePair {
+        SizePair {
+            logical: self
+                .ignored
+                .logical
+                .saturating_add(self.git.logical)
+                .saturating_add(self.dotfile.logical),
+            allocated: self
+                .ignored
+                .allocated
+                .saturating_add(self.git.allocated)
+                .saturating_add(self.dotfile.allocated),
+        }
+    }
+
+    pub(super) const fn add(&mut self, bucket: HiddenBucket, size: SizePair) {
+        match bucket {
+            HiddenBucket::Visible => self.visible.add_assign(size),
+            HiddenBucket::Ignored => self.ignored.add_assign(size),
+            HiddenBucket::Git => self.git.add_assign(size),
+            HiddenBucket::Dotfile => self.dotfile.add_assign(size),
+        }
+    }
+
+    pub(super) const fn add_assign(&mut self, other: Self) {
+        self.visible.add_assign(other.visible);
+        self.ignored.add_assign(other.ignored);
+        self.git.add_assign(other.git);
+        self.dotfile.add_assign(other.dotfile);
+    }
+}
+
+/// Partition of a node's bytes by sidebar [`KindFilter`] modality.
+///
+/// Known binary formats ([`crate::BINARY_EXTENSIONS`]) are counted in
+/// [`StorageNode::size`] (`KindFilter::All`) and omitted from all four fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageKinds {
+    /// Image files ([`crate::IMAGE_EXTENSIONS`]).
+    pub images: SizePair,
+    /// Audio files ([`crate::AUDIO_EXTENSIONS`]).
+    pub audio: SizePair,
+    /// Video files ([`crate::VIDEO_EXTENSIONS`]).
+    pub video: SizePair,
+    /// Text and source files (neither media nor known binary formats).
+    pub text: SizePair,
+}
+
+impl StorageKinds {
+    /// Returns the bytes matching `kind`, using `total` for [`KindFilter::All`].
+    #[must_use]
+    pub const fn size_for(self, total: SizePair, kind: KindFilter) -> SizePair {
+        match kind {
+            KindFilter::All => total,
+            KindFilter::Images => self.images,
+            KindFilter::Audio => self.audio,
+            KindFilter::Video => self.video,
+            KindFilter::Text => self.text,
+        }
+    }
+
+    const fn add_slot(&mut self, slot: Option<u8>, size: SizePair) {
+        match slot {
+            Some(0) => self.images.add_assign(size),
+            Some(1) => self.audio.add_assign(size),
+            Some(2) => self.video.add_assign(size),
+            Some(3) => self.text.add_assign(size),
+            _ => {}
+        }
+    }
+
+    const fn add_assign(&mut self, other: Self) {
+        self.images.add_assign(other.images);
+        self.audio.add_assign(other.audio);
+        self.video.add_assign(other.video);
+        self.text.add_assign(other.text);
+    }
+}
+
+fn kind_slot_for_ext(ext: &str) -> Option<u8> {
+    if is_image_extension(ext) {
+        Some(0)
+    } else if is_audio_extension(ext) {
+        Some(1)
+    } else if is_video_extension(ext) {
+        Some(2)
+    } else if !is_binary_extension(ext) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+const fn kind_filter_index(kind: KindFilter) -> Option<usize> {
+    match kind {
+        KindFilter::All => None,
+        KindFilter::Images => Some(0),
+        KindFilter::Audio => Some(1),
+        KindFilter::Video => Some(2),
+        KindFilter::Text => Some(3),
+    }
+}
+
+/// Identifier of one node in a [`StorageReport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageId(u32);
+
+impl StorageId {
+    /// The scanned root node.
+    pub const ROOT: Self = Self(0);
+
+    /// Wraps a raw id.
+    #[must_use]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the array index of this id.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Kind of entry in a [`StorageReport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StorageKind {
+    /// Directory with measured subtree totals.
+    Dir,
+    /// Individual direct file (or symlink).
+    File,
+    /// Synthetic bucket holding direct files beyond the per-folder display limit.
+    FileGroup,
+    /// Directory whose listing could not be read.
+    Unreadable,
+}
+
+/// One node (folder, file, or `[N Files]` group) in a [`StorageReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageNode {
+    /// This node's id.
+    pub id: StorageId,
+    /// Parent folder id, or `None` for the root.
+    pub parent: Option<StorageId>,
+    /// Display name (or `[N Files]` for [`StorageKind::FileGroup`]).
+    pub name: Arc<str>,
+    /// Path relative to [`StorageReport::root`] with `/` separators. Empty for root and file groups.
+    pub rel_path: Arc<str>,
+    /// What kind of node this represents.
+    pub kind: StorageKind,
+    /// Total logical and allocated bytes in this subtree.
+    pub size: SizePair,
+    /// Mutually exclusive partition of `size` by visibility.
+    pub buckets: StorageBuckets,
+    /// Partition of `size` by sidebar content kind.
+    pub kinds: StorageKinds,
+    /// Total file (and symlink) count in this subtree.
+    pub files: u64,
+    /// Total descendant folder count (excluding self).
+    pub folders: u64,
+    /// Hidden classification of this node itself.
+    pub flags: HiddenFlags,
+    children: Range<usize>,
+}
+
+/// Aggregated space usage for one lowercase file extension (`""` means no extension).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionStat {
+    /// Lowercase extension without leading dot, or `""` for extensionless files.
+    pub ext: Arc<str>,
+    /// Total bytes across all files with this extension.
+    pub size: SizePair,
+    /// Subset of `size` belonging to hidden/ignored/`.git` files.
+    pub hidden: SizePair,
+    /// Visibility bucket partition across all files with this extension.
+    pub buckets: StorageBuckets,
+    /// Number of files with this extension.
+    pub files: u64,
+}
+
+/// One of the largest files discovered in a storage scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopFile {
+    /// Path relative to [`StorageReport::root`] with `/` separators.
+    pub rel_path: Arc<str>,
+    /// File name.
+    pub name: Arc<str>,
+    /// Lowercase extension without leading dot.
+    pub ext: Arc<str>,
+    /// Logical and allocated bytes.
+    pub size: SizePair,
+    /// Hidden classification of this file.
+    pub flags: HiddenFlags,
+}
+
+/// Complete or partial disk usage snapshot of one root directory (or single file).
+#[derive(Clone, Debug)]
+pub struct StorageReport {
+    root: PathBuf,
+    nodes: Vec<StorageNode>,
+    child_ids: Vec<StorageId>,
+    extensions: Vec<ExtensionStat>,
+    top_allocated: Vec<TopFile>,
+    top_logical: Vec<TopFile>,
+    top_allocated_by_kind: [Vec<TopFile>; KIND_SLOTS],
+    top_logical_by_kind: [Vec<TopFile>; KIND_SLOTS],
+    unreadable: Vec<PathBuf>,
+    unreadable_count: u64,
+}
+
+impl StorageReport {
+    /// Canonical path of the scanned root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the node for `id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is out of bounds for this report.
+    #[must_use]
+    pub fn node(&self, id: StorageId) -> &StorageNode {
+        &self.nodes[id.index()]
+    }
+
+    /// Total number of nodes in the report.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Direct child ids of `id`, in arbitrary stored order.
+    #[must_use]
+    pub fn children(&self, id: StorageId) -> &[StorageId] {
+        let range = self.nodes[id.index()].children.clone();
+        &self.child_ids[range]
+    }
+
+    /// Direct child ids of `id`, sorted largest-first by `metric`, then by the
+    /// other metric descending, then naturally by name ascending.
+    #[must_use]
+    pub fn children_sorted(&self, id: StorageId, metric: SizeMetric) -> Vec<StorageId> {
+        let other = match metric {
+            SizeMetric::Allocated => SizeMetric::Logical,
+            SizeMetric::Logical => SizeMetric::Allocated,
+        };
+        let mut children = self.children(id).to_vec();
+        children.sort_by(|&a, &b| {
+            let na = &self.nodes[a.index()];
+            let nb = &self.nodes[b.index()];
+            nb.size
+                .get(metric)
+                .cmp(&na.size.get(metric))
+                .then_with(|| nb.size.get(other).cmp(&na.size.get(other)))
+                .then_with(|| compare_names(&na.name, &nb.name))
+        });
+        children
+    }
+
+    /// Ancestor chain from [`StorageId::ROOT`] down to and including `id`.
+    #[must_use]
+    pub fn ancestors(&self, id: StorageId) -> Vec<StorageId> {
+        let mut chain = Vec::new();
+        let mut cursor = Some(id);
+        while let Some(node_id) = cursor {
+            chain.push(node_id);
+            cursor = self.nodes[node_id.index()].parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Resolves a relative `/`-separated path to its node id.
+    #[must_use]
+    pub fn find_rel(&self, rel: &str) -> Option<StorageId> {
+        if rel.is_empty() {
+            return Some(StorageId::ROOT);
+        }
+        let mut node = StorageId::ROOT;
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            node = self
+                .children(node)
+                .iter()
+                .copied()
+                .find(|&child| self.nodes[child.index()].name.as_ref() == part)?;
+        }
+        Some(node)
+    }
+
+    /// Resolves an absolute path inside [`Self::root`] to its node id, if stored.
+    #[must_use]
+    pub fn node_for_abs(&self, abs: &Path) -> Option<StorageId> {
+        let below = abs.strip_prefix(&self.root).ok()?;
+        let mut node = StorageId::ROOT;
+        for part in below.components() {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            let name = name.to_str()?;
+            node = self
+                .children(node)
+                .iter()
+                .copied()
+                .find(|&child| self.nodes[child.index()].name.as_ref() == name)?;
+        }
+        Some(node)
+    }
+
+    /// Returns the absolute path of `id` on disk. For [`StorageKind::FileGroup`],
+    /// returns the parent folder's path.
+    #[must_use]
+    pub fn abs_path(&self, id: StorageId) -> PathBuf {
+        let node = &self.nodes[id.index()];
+        let target = if node.kind == StorageKind::FileGroup {
+            node.parent.map_or(node, |p| &self.nodes[p.index()])
+        } else {
+            node
+        };
+        if target.rel_path.is_empty() {
+            return self.root.clone();
+        }
+        let mut path = self.root.clone();
+        for part in target.rel_path.split('/').filter(|p| !p.is_empty()) {
+            path.push(part);
+        }
+        path
+    }
+
+    /// Extension totals sorted largest-first by `metric`.
+    #[must_use]
+    pub fn extensions_sorted(&self, metric: SizeMetric) -> Vec<&ExtensionStat> {
+        let mut list: Vec<&ExtensionStat> = self.extensions.iter().collect();
+        list.sort_by(|a, b| {
+            b.size
+                .get(metric)
+                .cmp(&a.size.get(metric))
+                .then_with(|| b.files.cmp(&a.files))
+                .then_with(|| compare_names(&a.ext, &b.ext))
+        });
+        list
+    }
+
+    /// Largest files across the scanned root ranked by `metric`.
+    #[must_use]
+    pub fn top_files(&self, metric: SizeMetric) -> &[TopFile] {
+        match metric {
+            SizeMetric::Allocated => &self.top_allocated,
+            SizeMetric::Logical => &self.top_logical,
+        }
+    }
+
+    /// Largest files matching `kind` across the scanned root ranked by `metric`.
+    #[must_use]
+    pub fn top_files_for(&self, metric: SizeMetric, kind: KindFilter) -> &[TopFile] {
+        let Some(slot) = kind_filter_index(kind) else {
+            return self.top_files(metric);
+        };
+        match metric {
+            SizeMetric::Allocated => &self.top_allocated_by_kind[slot],
+            SizeMetric::Logical => &self.top_logical_by_kind[slot],
+        }
+    }
+
+    /// Paths of unreadable folders discovered (capped at 32 paths).
+    #[must_use]
+    pub fn unreadable(&self) -> &[PathBuf] {
+        &self.unreadable
+    }
+
+    /// Total count of unreadable folders discovered.
+    #[must_use]
+    pub const fn unreadable_count(&self) -> u64 {
+        self.unreadable_count
+    }
+}
+
+/// Formats a byte count using binary units (`B`, `KB`, `MB`, `GB`, `TB`) with
+/// one decimal place for KB and above, rounding half up.
+///
+/// ```
+/// # use explorer::format_storage_size;
+/// assert_eq!(format_storage_size(512), "512 B");
+/// assert_eq!(format_storage_size(1536), "1.5 KB");
+/// assert_eq!(format_storage_size(2 * 1024 * 1024 * 1024 * 1024), "2.0 TB");
+/// ```
+#[must_use]
+pub fn format_storage_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let tenths = |scale: u128| (u128::from(bytes) * 10 + scale / 2) / scale;
+    let mut scale: u128 = 1024;
+    for unit in ["KB", "MB", "GB"] {
+        let t = tenths(scale);
+        if t < 10_240 {
+            return format!("{}.{} {unit}", t / 10, t % 10);
+        }
+        scale *= 1024;
+    }
+    let t = tenths(scale);
+    format!("{}.{} TB", t / 10, t % 10)
+}
+
+/// Scans `root` for full disk usage, including `.gitignore`d files, dotfiles,
+/// and `.git`, without following symlinks. Hardlinked inodes are counted once
+/// in `allocated` bytes and per-entry in `logical` bytes.
+///
+/// Pass `progress` to observe entry counts from another thread while the scan
+/// runs. Setting `cancel` aborts the walk and returns [`ScanError::Cancelled`].
+///
+/// # Errors
+///
+/// Returns [`ScanError::Root`] when `root` cannot be resolved or read,
+/// [`ScanError::Cancelled`] when cancelled, and [`ScanError::Tree`] past `u32`
+/// node limits.
+pub fn scan_storage(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicU64>,
+) -> Result<StorageReport, ScanError> {
+    scan_storage_progressive(root, cancel, progress, |_, _| {})
+}
+
+/// Scans `root` like [`scan_storage`], emitting live partial [`StorageReport`]
+/// snapshots via `on_snapshot` as folders are scanned.
+///
+/// Snapshot cadence adapts automatically to tree size so snapshot assembly never
+/// dominates scan time on very large directories.
+///
+/// # Errors
+///
+/// Returns [`ScanError::Root`] when `root` cannot be resolved or read,
+/// [`ScanError::Cancelled`] when cancelled, and [`ScanError::Tree`] past `u32`
+/// node limits.
+pub fn scan_storage_progressive<F>(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicU64>,
+    on_snapshot: F,
+) -> Result<StorageReport, ScanError>
+where
+    F: FnMut(StorageReport, StorageProgress) + Send,
+{
+    let (root, single_file) = resolve_root(root)?;
+    if let Some(logical) = single_file {
+        return single_file_report(root, logical);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ScanError::Cancelled);
+    }
+
+    let root_name: Arc<str> = Arc::from(
+        root.file_name()
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy()
+            .as_ref(),
+    );
+    let initial_ignore = initial_ignore(&root);
+    let threads =
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_STORAGE_THREADS));
+
+    let shared = SharedScan {
+        root: root.clone(),
+        cancel,
+        progress,
+        counters: Counters::default(),
+        hardlinks: bulk::SeenHardlinks::default(),
+        queue: Mutex::new(WorkQueue {
+            items: VecDeque::from([WorkItem {
+                dir_id: ROOT_KEY,
+                abs_path: root.clone(),
+                ignore: initial_ignore,
+            }]),
+            active: 0,
+        }),
+        wake: Condvar::new(),
+        state: Mutex::new(ScanState {
+            dirs: vec![DirData::root(root_name)],
+            ext_map: HashMap::new(),
+            top_alloc: BinaryHeap::new(),
+            top_logic: BinaryHeap::new(),
+            top_alloc_kind: std::array::from_fn(|_| BinaryHeap::new()),
+            top_logic_kind: std::array::from_fn(|_| BinaryHeap::new()),
+            unreadable: Vec::new(),
+            unreadable_count: 0,
+        }),
+        root_error: Mutex::new(None),
+        snapshot: Mutex::new(SnapshotGate {
+            next_due: Instant::now() + FIRST_SNAPSHOT_DELAY,
+            emitted_any: false,
+            callback: on_snapshot,
+        }),
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| worker_loop(&shared));
+        }
+    });
+
+    if let Some(err) = shared
+        .root_error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
+        return Err(ScanError::Root(err));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ScanError::Cancelled);
+    }
+
+    shared.counters.finalizing.store(true, Ordering::Relaxed);
+    let state = shared
+        .state
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    build_report(&root, state)
+}
+
+fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, ScanError> {
+    let meta = fs::symlink_metadata(&root).map_err(ScanError::Root)?;
+    let size = SizePair {
+        logical,
+        allocated: bulk::allocated_bytes(&meta),
+    };
+    let name: Arc<str> = Arc::from(
+        root.file_name()
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy()
+            .as_ref(),
+    );
+    let flags = name_flags(&name);
+    let mut buckets = StorageBuckets::default();
+    buckets.add(flags.bucket(), size);
+    let ext = ext_of(&name);
+    let slot = kind_slot_for_ext(&ext);
+    let mut kinds = StorageKinds::default();
+    kinds.add_slot(slot, size);
+    let top = TopFile {
+        rel_path: Arc::clone(&name),
+        name: Arc::clone(&name),
+        ext: Arc::clone(&ext),
+        size,
+        flags,
+    };
+    let mut top_allocated_by_kind: [Vec<TopFile>; KIND_SLOTS] = std::array::from_fn(|_| Vec::new());
+    let mut top_logical_by_kind: [Vec<TopFile>; KIND_SLOTS] = std::array::from_fn(|_| Vec::new());
+    if let Some(ix) = slot.map(usize::from) {
+        top_allocated_by_kind[ix].push(top.clone());
+        top_logical_by_kind[ix].push(top.clone());
+    }
+    Ok(StorageReport {
+        root,
+        nodes: vec![StorageNode {
+            id: StorageId::ROOT,
+            parent: None,
+            name,
+            rel_path: Arc::from(""),
+            kind: StorageKind::File,
+            size,
+            buckets,
+            kinds,
+            files: 1,
+            folders: 0,
+            flags,
+            children: 0..0,
+        }],
+        child_ids: Vec::new(),
+        extensions: vec![ExtensionStat {
+            ext,
+            size,
+            hidden: buckets.hidden(),
+            buckets,
+            files: 1,
+        }],
+        top_allocated: vec![top.clone()],
+        top_logical: vec![top],
+        top_allocated_by_kind,
+        top_logical_by_kind,
+        unreadable: Vec::new(),
+        unreadable_count: 0,
+    })
+}
+
+fn name_flags(name: &str) -> HiddenFlags {
+    if name == ".git" {
+        HiddenFlags::GIT_INTERNAL
+    } else if name.starts_with('.') {
+        HiddenFlags::DOTFILE
+    } else {
+        HiddenFlags::NONE
+    }
+}
+
+fn ext_of(name: &str) -> Arc<str> {
+    let mut lower = String::new();
+    push_lowercase(&mut lower, name);
+    Arc::from(extension_of(&lower))
+}
+
+/// Immutable linked chain of directory `Gitignore` matchers. Cloning bumps a
+/// single `Arc` refcount instead of copying compiled glob sets per folder.
+struct IgnoreNode {
+    matcher: Gitignore,
+    parent: Option<Arc<Self>>,
+}
+
+impl IgnoreNode {
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        let mut cursor = Some(self);
+        while let Some(node) = cursor {
+            match node.matcher.matched(path, is_dir) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => cursor = node.parent.as_deref(),
+            }
+        }
+        false
+    }
+}
+
+fn initial_ignore(root: &Path) -> Option<Arc<IgnoreNode>> {
+    let mut chain = None;
+    let (global, _) = Gitignore::global();
+    if !global.is_empty() {
+        chain = Some(Arc::new(IgnoreNode {
+            matcher: global,
+            parent: chain,
+        }));
+    }
+    let Some(git_root) = root.ancestors().find(|dir| dir.join(".git").exists()) else {
+        return chain;
+    };
+    let mut ancestors: Vec<&Path> = root.ancestors().skip(1).collect();
+    ancestors.reverse();
+    let mut in_repo = false;
+    for dir in ancestors {
+        if dir == git_root {
+            in_repo = true;
+        }
+        let has_git_dir = in_repo && dir.join(".git").is_dir();
+        let has_gitignore = in_repo && dir.join(".gitignore").is_file();
+        let has_ignore = dir.join(".ignore").is_file();
+        if has_git_dir || has_gitignore || has_ignore {
+            chain = push_dir_ignore(chain, dir, has_git_dir, has_gitignore, has_ignore);
+        }
+    }
+    chain
+}
+
+fn push_dir_ignore(
+    parent: Option<Arc<IgnoreNode>>,
+    dir: &Path,
+    has_git_dir: bool,
+    has_gitignore: bool,
+    has_ignore: bool,
+) -> Option<Arc<IgnoreNode>> {
+    let mut builder = GitignoreBuilder::new(dir);
+    let mut added = false;
+    // Precedence: .ignore overrides .gitignore, which overrides .git/info/exclude.
+    // `Gitignore::matched` iterates matching globs in reverse order, so last wins.
+    if has_git_dir {
+        let exclude = dir.join(".git/info/exclude");
+        if exclude.is_file() {
+            let _ = builder.add(exclude);
+            added = true;
+        }
+    }
+    if has_gitignore {
+        let _ = builder.add(dir.join(".gitignore"));
+        added = true;
+    }
+    if has_ignore {
+        let _ = builder.add(dir.join(".ignore"));
+        added = true;
+    }
+    if !added {
+        return parent;
+    }
+    let Ok(matcher) = builder.build() else {
+        return parent;
+    };
+    if matcher.is_empty() {
+        return parent;
+    }
+    Some(Arc::new(IgnoreNode { matcher, parent }))
+}
+
+#[derive(Default)]
+struct Counters {
+    items: AtomicU64,
+    files: AtomicU64,
+    folders: AtomicU64,
+    allocated: AtomicU64,
+    logical: AtomicU64,
+    finalizing: AtomicBool,
+}
+
+impl Counters {
+    fn snapshot(&self) -> StorageProgress {
+        StorageProgress {
+            items_seen: self.items.load(Ordering::Relaxed),
+            files_seen: self.files.load(Ordering::Relaxed),
+            folders_seen: self.folders.load(Ordering::Relaxed),
+            size: SizePair {
+                logical: self.logical.load(Ordering::Relaxed),
+                allocated: self.allocated.load(Ordering::Relaxed),
+            },
+            finalizing: self.finalizing.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct WorkItem {
+    dir_id: usize,
+    abs_path: PathBuf,
+    ignore: Option<Arc<IgnoreNode>>,
+}
+
+struct WorkQueue {
+    items: VecDeque<WorkItem>,
+    active: usize,
+}
+
+struct SnapshotGate<F> {
+    next_due: Instant,
+    emitted_any: bool,
+    callback: F,
+}
+
+struct SharedScan<'a, F> {
+    root: PathBuf,
+    cancel: &'a AtomicBool,
+    progress: Option<&'a AtomicU64>,
+    counters: Counters,
+    hardlinks: bulk::SeenHardlinks,
+    queue: Mutex<WorkQueue>,
+    wake: Condvar,
+    state: Mutex<ScanState>,
+    root_error: Mutex<Option<std::io::Error>>,
+    snapshot: Mutex<SnapshotGate<F>>,
+}
+
+#[derive(Clone)]
+struct DirData {
+    name: Arc<str>,
+    rel_path: Arc<str>,
+    flags: HiddenFlags,
+    unreadable: bool,
+    own_buckets: StorageBuckets,
+    own_kinds: StorageKinds,
+    own_files: u64,
+    child_dirs: Vec<usize>,
+    top_direct: Vec<DirectFile>,
+    remainder_buckets: StorageBuckets,
+    remainder_kinds: StorageKinds,
+    remainder_count: u64,
+}
+
+impl DirData {
+    fn root(name: Arc<str>) -> Self {
+        Self {
+            name,
+            rel_path: Arc::from(""),
+            flags: HiddenFlags::NONE,
+            unreadable: false,
+            own_buckets: StorageBuckets::default(),
+            own_kinds: StorageKinds::default(),
+            own_files: 0,
+            child_dirs: Vec::new(),
+            top_direct: Vec::new(),
+            remainder_buckets: StorageBuckets::default(),
+            remainder_kinds: StorageKinds::default(),
+            remainder_count: 0,
+        }
+    }
+
+    fn child(name: Arc<str>, rel_path: Arc<str>, flags: HiddenFlags) -> Self {
+        Self {
+            name,
+            rel_path,
+            flags,
+            unreadable: false,
+            own_buckets: StorageBuckets::default(),
+            own_kinds: StorageKinds::default(),
+            own_files: 0,
+            child_dirs: Vec::new(),
+            top_direct: Vec::new(),
+            remainder_buckets: StorageBuckets::default(),
+            remainder_kinds: StorageKinds::default(),
+            remainder_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DirectFile {
+    name: Arc<str>,
+    size: SizePair,
+    flags: HiddenFlags,
+    kind_slot: Option<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct RankedFile {
+    score: u64,
+    other: u64,
+    file: TopFile,
+}
+
+impl PartialEq for RankedFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score
+            && self.other == other.other
+            && self.file.rel_path == other.file.rel_path
+    }
+}
+
+impl Eq for RankedFile {}
+
+impl PartialOrd for RankedFile {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedFile {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| self.other.cmp(&other.other))
+            .then_with(|| compare_names(&other.file.rel_path, &self.file.rel_path))
+    }
+}
+
+#[derive(Clone)]
+struct ScanState {
+    dirs: Vec<DirData>,
+    ext_map: HashMap<Arc<str>, ExtensionStat>,
+    top_alloc: BinaryHeap<Reverse<RankedFile>>,
+    top_logic: BinaryHeap<Reverse<RankedFile>>,
+    top_alloc_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
+    top_logic_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
+    unreadable: Vec<PathBuf>,
+    unreadable_count: u64,
+}
+
+struct WorkerStats {
+    ext_map: HashMap<Arc<str>, ExtensionStat>,
+    top_alloc: BinaryHeap<Reverse<RankedFile>>,
+    top_logic: BinaryHeap<Reverse<RankedFile>>,
+    top_alloc_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
+    top_logic_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
+    lower_buf: String,
+    #[cfg(target_os = "macos")]
+    bulk_buf: Vec<u8>,
+    items: u64,
+    files: u64,
+    folders: u64,
+    size: SizePair,
+    last_flush: Instant,
+}
+
+impl Default for WorkerStats {
+    fn default() -> Self {
+        Self {
+            ext_map: HashMap::new(),
+            top_alloc: BinaryHeap::new(),
+            top_logic: BinaryHeap::new(),
+            top_alloc_kind: std::array::from_fn(|_| BinaryHeap::new()),
+            top_logic_kind: std::array::from_fn(|_| BinaryHeap::new()),
+            lower_buf: String::new(),
+            #[cfg(target_os = "macos")]
+            bulk_buf: Vec::new(),
+            items: 0,
+            files: 0,
+            folders: 0,
+            size: SizePair::default(),
+            last_flush: Instant::now(),
+        }
+    }
+}
+
+impl WorkerStats {
+    fn is_empty(&self) -> bool {
+        self.items == 0
+            && self.ext_map.is_empty()
+            && self.top_alloc.is_empty()
+            && self.top_logic.is_empty()
+            && self.top_alloc_kind.iter().all(BinaryHeap::is_empty)
+            && self.top_logic_kind.iter().all(BinaryHeap::is_empty)
+    }
+
+    fn record_file(
+        &mut self,
+        parent_rel: &str,
+        name: &str,
+        size: SizePair,
+        flags: HiddenFlags,
+    ) -> Option<u8> {
+        self.lower_buf.clear();
+        push_lowercase(&mut self.lower_buf, name);
+        let ext = extension_of(&self.lower_buf);
+        let kind_slot = kind_slot_for_ext(ext);
+        let bucket = flags.bucket();
+
+        let owned_ext = if let Some(stat) = self.ext_map.get_mut(ext) {
+            stat.size.add_assign(size);
+            stat.buckets.add(bucket, size);
+            stat.hidden = stat.buckets.hidden();
+            stat.files += 1;
+            Arc::clone(&stat.ext)
+        } else {
+            let owned: Arc<str> = Arc::from(ext);
+            let mut buckets = StorageBuckets::default();
+            buckets.add(bucket, size);
+            self.ext_map.insert(
+                Arc::clone(&owned),
+                ExtensionStat {
+                    ext: Arc::clone(&owned),
+                    size,
+                    hidden: buckets.hidden(),
+                    buckets,
+                    files: 1,
+                },
+            );
+            owned
+        };
+
+        let want_alloc =
+            should_insert_top(&self.top_alloc, MAX_TOP_FILES, size.allocated, size.logical);
+        let want_logic =
+            should_insert_top(&self.top_logic, MAX_TOP_FILES, size.logical, size.allocated);
+        let kind_ix = kind_slot.map(usize::from);
+        let want_kind_alloc = kind_ix.is_some_and(|ix| {
+            should_insert_top(
+                &self.top_alloc_kind[ix],
+                MAX_KIND_TOP_FILES,
+                size.allocated,
+                size.logical,
+            )
+        });
+        let want_kind_logic = kind_ix.is_some_and(|ix| {
+            should_insert_top(
+                &self.top_logic_kind[ix],
+                MAX_KIND_TOP_FILES,
+                size.logical,
+                size.allocated,
+            )
+        });
+
+        if want_alloc || want_logic || want_kind_alloc || want_kind_logic {
+            let top = TopFile {
+                rel_path: join_rel(parent_rel, name),
+                name: Arc::from(name),
+                ext: owned_ext,
+                size,
+                flags,
+            };
+            if want_alloc {
+                insert_top(
+                    &mut self.top_alloc,
+                    MAX_TOP_FILES,
+                    size.allocated,
+                    size.logical,
+                    top.clone(),
+                );
+            }
+            if want_logic {
+                insert_top(
+                    &mut self.top_logic,
+                    MAX_TOP_FILES,
+                    size.logical,
+                    size.allocated,
+                    top.clone(),
+                );
+            }
+            if let Some(ix) = kind_ix {
+                if want_kind_alloc {
+                    insert_top(
+                        &mut self.top_alloc_kind[ix],
+                        MAX_KIND_TOP_FILES,
+                        size.allocated,
+                        size.logical,
+                        top.clone(),
+                    );
+                }
+                if want_kind_logic {
+                    insert_top(
+                        &mut self.top_logic_kind[ix],
+                        MAX_KIND_TOP_FILES,
+                        size.logical,
+                        size.allocated,
+                        top,
+                    );
+                }
+            }
+        }
+        self.files += 1;
+        self.items += 1;
+        self.size.add_assign(size);
+        kind_slot
+    }
+
+    fn flush_into(
+        &mut self,
+        state: &mut ScanState,
+        counters: &Counters,
+        progress: Option<&AtomicU64>,
+    ) {
+        if self.items > 0 {
+            counters.items.fetch_add(self.items, Ordering::Relaxed);
+            counters.files.fetch_add(self.files, Ordering::Relaxed);
+            counters.folders.fetch_add(self.folders, Ordering::Relaxed);
+            counters
+                .allocated
+                .fetch_add(self.size.allocated, Ordering::Relaxed);
+            counters
+                .logical
+                .fetch_add(self.size.logical, Ordering::Relaxed);
+            if let Some(atom) = progress {
+                atom.fetch_add(self.items, Ordering::Relaxed);
+            }
+            self.items = 0;
+            self.files = 0;
+            self.folders = 0;
+            self.size = SizePair::default();
+        }
+        merge_ext_map(&mut state.ext_map, &mut self.ext_map);
+        merge_top_heap(&mut state.top_alloc, &mut self.top_alloc, MAX_TOP_FILES);
+        merge_top_heap(&mut state.top_logic, &mut self.top_logic, MAX_TOP_FILES);
+        for ix in 0..KIND_SLOTS {
+            merge_top_heap(
+                &mut state.top_alloc_kind[ix],
+                &mut self.top_alloc_kind[ix],
+                MAX_KIND_TOP_FILES,
+            );
+            merge_top_heap(
+                &mut state.top_logic_kind[ix],
+                &mut self.top_logic_kind[ix],
+                MAX_KIND_TOP_FILES,
+            );
+        }
+        self.last_flush = Instant::now();
+    }
+}
+
+fn should_insert_top(
+    heap: &BinaryHeap<Reverse<RankedFile>>,
+    cap: usize,
+    score: u64,
+    other: u64,
+) -> bool {
+    if heap.len() < cap {
+        return true;
+    }
+    if score == 0 {
+        return false;
+    }
+    heap.peek()
+        .is_some_and(|smallest| (score, other) >= (smallest.0.score, smallest.0.other))
+}
+
+fn insert_top(
+    heap: &mut BinaryHeap<Reverse<RankedFile>>,
+    cap: usize,
+    score: u64,
+    other: u64,
+    file: TopFile,
+) {
+    heap.push(Reverse(RankedFile { score, other, file }));
+    if heap.len() > cap {
+        heap.pop();
+    }
+}
+
+fn merge_ext_map(
+    dst: &mut HashMap<Arc<str>, ExtensionStat>,
+    src: &mut HashMap<Arc<str>, ExtensionStat>,
+) {
+    for (ext, part) in src.drain() {
+        if let Some(existing) = dst.get_mut(&ext) {
+            existing.size.add_assign(part.size);
+            existing.buckets.add_assign(part.buckets);
+            existing.hidden = existing.buckets.hidden();
+            existing.files += part.files;
+        } else {
+            dst.insert(ext, part);
+        }
+    }
+}
+
+fn merge_top_heap(
+    dst: &mut BinaryHeap<Reverse<RankedFile>>,
+    src: &mut BinaryHeap<Reverse<RankedFile>>,
+    cap: usize,
+) {
+    for item in src.drain() {
+        if dst.len() < cap {
+            dst.push(item);
+        } else if let Some(smallest) = dst.peek()
+            && item.0 > smallest.0
+        {
+            dst.pop();
+            dst.push(item);
+        }
+    }
+}
+
+fn finish_top(heap: BinaryHeap<Reverse<RankedFile>>) -> Vec<TopFile> {
+    let mut items: Vec<RankedFile> = heap.into_iter().map(|r| r.0).collect();
+    items.sort_by(|a, b| b.cmp(a));
+    items.into_iter().map(|r| r.file).collect()
+}
+
+fn worker_loop<F: FnMut(StorageReport, StorageProgress) + Send>(shared: &SharedScan<'_, F>) {
+    let mut totals = WorkerStats::default();
+    let mut dirs_since_flush = 0_u32;
+
+    while let Some(item) = next_work_item(shared) {
+        if shared.cancel.load(Ordering::Relaxed) {
+            finish_work_item(shared);
+            break;
+        }
+
+        let (parent_rel, parent_flags) = {
+            let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let dir = &state.dirs[item.dir_id];
+            (Arc::clone(&dir.rel_path), dir.flags)
+        };
+
+        let result = scan_dir(
+            &item.abs_path,
+            &parent_rel,
+            parent_flags,
+            item.ignore,
+            shared.cancel,
+            &shared.hardlinks,
+            &mut totals,
+        );
+
+        commit_dir_result(
+            shared,
+            item.dir_id,
+            &item.abs_path,
+            result,
+            &mut totals,
+            &mut dirs_since_flush,
+        );
+        finish_work_item(shared);
+        maybe_emit_snapshot(shared);
+    }
+
+    if !totals.is_empty() {
+        let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        totals.flush_into(&mut state, &shared.counters, shared.progress);
+    }
+}
+
+fn next_work_item<F>(shared: &SharedScan<'_, F>) -> Option<WorkItem> {
+    let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if shared.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let next = if queue.items.len() > BFS_QUEUE_LIMIT {
+            queue.items.pop_back()
+        } else {
+            queue.items.pop_front()
+        };
+        if let Some(item) = next {
+            queue.active += 1;
+            return Some(item);
+        }
+        if queue.active == 0 {
+            return None;
+        }
+        queue = shared
+            .wake
+            .wait(queue)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+fn finish_work_item<F>(shared: &SharedScan<'_, F>) {
+    let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    queue.active -= 1;
+    if shared.cancel.load(Ordering::Relaxed) || (queue.items.is_empty() && queue.active == 0) {
+        shared.wake.notify_all();
+    }
+}
+
+struct ScannedDir {
+    own_buckets: StorageBuckets,
+    own_kinds: StorageKinds,
+    own_files: u64,
+    top_direct: Vec<DirectFile>,
+    remainder_buckets: StorageBuckets,
+    remainder_kinds: StorageKinds,
+    remainder_count: u64,
+    subdirs: Vec<PendingSubdir>,
+}
+
+struct PendingSubdir {
+    name: Arc<str>,
+    rel_path: Arc<str>,
+    abs_path: PathBuf,
+    flags: HiddenFlags,
+    ignore: Option<Arc<IgnoreNode>>,
+}
+
+fn scan_dir(
+    dir_path: &Path,
+    parent_rel: &str,
+    parent_flags: HiddenFlags,
+    parent_ignore: Option<Arc<IgnoreNode>>,
+    cancel: &AtomicBool,
+    hardlinks: &bulk::SeenHardlinks,
+    totals: &mut WorkerStats,
+) -> Result<ScannedDir, std::io::Error> {
+    #[cfg(target_os = "macos")]
+    let listing = bulk::read_dir_listing(dir_path, cancel, &mut totals.bulk_buf)?;
+    #[cfg(not(target_os = "macos"))]
+    let listing = bulk::read_dir_listing(dir_path, cancel)?;
+
+    let dir_ignore = if !parent_flags.is_git_internal() && !parent_flags.is_ignored() {
+        if listing.has_git_dir || listing.has_gitignore || listing.has_ignore {
+            push_dir_ignore(
+                parent_ignore,
+                dir_path,
+                listing.has_git_dir,
+                listing.has_gitignore,
+                listing.has_ignore,
+            )
+        } else {
+            parent_ignore
+        }
+    } else {
+        None
+    };
+
+    let mut path_buf = dir_path.to_path_buf();
+    let mut own_buckets = StorageBuckets::default();
+    let mut own_kinds = StorageKinds::default();
+    let mut own_files = 0_u64;
+    let mut direct_files = DirectTracker::default();
+    let mut subdirs = Vec::new();
+
+    for (ix, entry) in listing.entries.into_iter().enumerate() {
+        if ix.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        path_buf.push(&entry.file_name);
+        let is_dir = entry.kind == Kind::Dir;
+        let flags = classify_entry(
+            parent_flags,
+            &entry.name,
+            &path_buf,
+            is_dir,
+            dir_ignore.as_deref(),
+        );
+        if is_dir {
+            let child_ignore = if flags.is_git_internal() || flags.is_ignored() {
+                None
+            } else {
+                dir_ignore.clone()
+            };
+            subdirs.push(PendingSubdir {
+                rel_path: join_rel(parent_rel, &entry.name),
+                abs_path: path_buf.clone(),
+                name: Arc::from(entry.name.as_str()),
+                flags,
+                ignore: child_ignore,
+            });
+            totals.folders += 1;
+            totals.items += 1;
+        } else {
+            let measured = entry
+                .measured
+                .unwrap_or_else(|| bulk::measure_file_portable(&path_buf));
+            let size = hardlinks.deduplicate(measured);
+            own_buckets.add(flags.bucket(), size);
+            own_files += 1;
+            let kind_slot = totals.record_file(parent_rel, &entry.name, size, flags);
+            own_kinds.add_slot(kind_slot, size);
+            direct_files.push(DirectFile {
+                name: Arc::from(entry.name.as_str()),
+                size,
+                flags,
+                kind_slot,
+            });
+        }
+        path_buf.pop();
+    }
+
+    Ok(ScannedDir {
+        own_buckets,
+        own_kinds,
+        own_files,
+        top_direct: direct_files.top,
+        remainder_buckets: direct_files.remainder_buckets,
+        remainder_kinds: direct_files.remainder_kinds,
+        remainder_count: direct_files.remainder_count,
+        subdirs,
+    })
+}
+
+fn classify_entry(
+    parent_flags: HiddenFlags,
+    name: &str,
+    abs_path: &Path,
+    is_dir: bool,
+    ignore: Option<&IgnoreNode>,
+) -> HiddenFlags {
+    let mut flags = parent_flags.with(name_flags(name));
+    if !flags.is_git_internal()
+        && !flags.is_ignored()
+        && let Some(matcher) = ignore
+        && matcher.is_ignored(abs_path, is_dir)
+    {
+        flags = flags.with(HiddenFlags::IGNORED);
+    }
+    flags
+}
+
+#[derive(Default)]
+struct DirectTracker {
+    top: Vec<DirectFile>,
+    remainder_buckets: StorageBuckets,
+    remainder_kinds: StorageKinds,
+    remainder_count: u64,
+}
+
+impl DirectTracker {
+    fn push(&mut self, file: DirectFile) {
+        if self.top.len() == MAX_DIRECT_FILES
+            && let Some(smallest) = self.top.last()
+            && file_order(&file, smallest).is_ge()
+        {
+            self.fold_remainder(&file);
+            return;
+        }
+        self.top.push(file);
+        self.top.sort_by(file_order);
+        if self.top.len() > MAX_DIRECT_FILES
+            && let Some(evicted) = self.top.pop()
+        {
+            self.fold_remainder(&evicted);
+        }
+    }
+
+    fn fold_remainder(&mut self, file: &DirectFile) {
+        self.remainder_buckets.add(file.flags.bucket(), file.size);
+        self.remainder_kinds.add_slot(file.kind_slot, file.size);
+        self.remainder_count += 1;
+    }
+}
+
+fn file_order(a: &DirectFile, b: &DirectFile) -> std::cmp::Ordering {
+    b.size
+        .allocated
+        .max(b.size.logical)
+        .cmp(&a.size.allocated.max(a.size.logical))
+        .then_with(|| b.size.allocated.cmp(&a.size.allocated))
+        .then_with(|| b.size.logical.cmp(&a.size.logical))
+        .then_with(|| compare_names(&a.name, &b.name))
+}
+
+fn commit_dir_result<F>(
+    shared: &SharedScan<'_, F>,
+    dir_id: usize,
+    dir_path: &Path,
+    result: Result<ScannedDir, std::io::Error>,
+    totals: &mut WorkerStats,
+    dirs_since_flush: &mut u32,
+) {
+    let mut new_work = Vec::new();
+    {
+        let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match result {
+            Ok(scanned) => {
+                let mut child_ids = Vec::with_capacity(scanned.subdirs.len());
+                new_work.reserve(scanned.subdirs.len());
+                for sub in scanned.subdirs {
+                    let child_id = state.dirs.len();
+                    state
+                        .dirs
+                        .push(DirData::child(sub.name, sub.rel_path, sub.flags));
+                    child_ids.push(child_id);
+                    new_work.push(WorkItem {
+                        dir_id: child_id,
+                        abs_path: sub.abs_path,
+                        ignore: sub.ignore,
+                    });
+                }
+                let dir = &mut state.dirs[dir_id];
+                dir.own_buckets = scanned.own_buckets;
+                dir.own_kinds = scanned.own_kinds;
+                dir.own_files = scanned.own_files;
+                dir.top_direct = scanned.top_direct;
+                dir.remainder_buckets = scanned.remainder_buckets;
+                dir.remainder_kinds = scanned.remainder_kinds;
+                dir.remainder_count = scanned.remainder_count;
+                dir.child_dirs = child_ids;
+            }
+            Err(err) if dir_id == ROOT_KEY => {
+                *shared
+                    .root_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(err);
+                shared.cancel.store(true, Ordering::Relaxed);
+            }
+            Err(_) => {
+                state.dirs[dir_id].unreadable = true;
+                state.unreadable_count += 1;
+                if state.unreadable.len() < MAX_UNREADABLE_PATHS {
+                    state.unreadable.push(dir_path.to_path_buf());
+                }
+            }
+        }
+        *dirs_since_flush += 1;
+        if *dirs_since_flush >= 32
+            || totals.items >= 512
+            || totals.last_flush.elapsed() >= FLUSH_INTERVAL
+        {
+            totals.flush_into(&mut state, &shared.counters, shared.progress);
+            *dirs_since_flush = 0;
+        }
+    }
+
+    if !new_work.is_empty() {
+        let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        for item in new_work {
+            queue.items.push_back(item);
+        }
+        shared.wake.notify_all();
+    }
+}
+
+fn maybe_emit_snapshot<F: FnMut(StorageReport, StorageProgress) + Send>(
+    shared: &SharedScan<'_, F>,
+) {
+    let Ok(mut gate) = shared.snapshot.try_lock() else {
+        return;
+    };
+    if shared.cancel.load(Ordering::Relaxed) || Instant::now() < gate.next_due {
+        return;
+    }
+    let progress = shared.counters.snapshot();
+    if progress.items_seen == 0 {
+        gate.next_due = Instant::now() + FIRST_SNAPSHOT_DELAY;
+        return;
+    }
+    let start = Instant::now();
+    let cloned = shared
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Ok(report) = build_report(&shared.root, cloned) {
+        (gate.callback)(report, progress);
+        gate.emitted_any = true;
+    }
+    let elapsed = start.elapsed();
+    let interval = (elapsed * 8).clamp(MIN_SNAPSHOT_INTERVAL, MAX_SNAPSHOT_INTERVAL);
+    gate.next_due = Instant::now() + interval;
+}
+
+fn build_report(root: &Path, mut state: ScanState) -> Result<StorageReport, ScanError> {
+    let order = bfs_order(&state.dirs);
+    let rolled = rollup_totals(&state.dirs, &order);
+    let (nodes, child_ids) = emit_nodes(&mut state.dirs, &order, &rolled)?;
+    state.unreadable.sort();
+    Ok(StorageReport {
+        root: root.to_path_buf(),
+        nodes,
+        child_ids,
+        extensions: state.ext_map.into_values().collect(),
+        top_allocated: finish_top(state.top_alloc),
+        top_logical: finish_top(state.top_logic),
+        top_allocated_by_kind: state.top_alloc_kind.map(finish_top),
+        top_logical_by_kind: state.top_logic_kind.map(finish_top),
+        unreadable: state.unreadable,
+        unreadable_count: state.unreadable_count,
+    })
+}
+
+fn bfs_order(dirs: &[DirData]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(dirs.len());
+    order.push(ROOT_KEY);
+    let mut cursor = 0;
+    while cursor < order.len() {
+        let key = order[cursor];
+        cursor += 1;
+        order.extend_from_slice(&dirs[key].child_dirs);
+    }
+    order
+}
+
+struct RolledTotals {
+    buckets: Vec<StorageBuckets>,
+    kinds: Vec<StorageKinds>,
+    files: Vec<u64>,
+    folders: Vec<u64>,
+}
+
+fn rollup_totals(dirs: &[DirData], order: &[usize]) -> RolledTotals {
+    let dir_count = dirs.len();
+    let mut buckets = vec![StorageBuckets::default(); dir_count];
+    let mut kinds = vec![StorageKinds::default(); dir_count];
+    let mut files = vec![0_u64; dir_count];
+    let mut folders = vec![0_u64; dir_count];
+    for &key in order.iter().rev() {
+        let dir = &dirs[key];
+        let mut b = dir.own_buckets;
+        let mut k = dir.own_kinds;
+        let mut f = dir.own_files;
+        let mut sub_folders = 0_u64;
+        for &child_key in &dir.child_dirs {
+            b.add_assign(buckets[child_key]);
+            k.add_assign(kinds[child_key]);
+            f += files[child_key];
+            sub_folders += 1 + folders[child_key];
+        }
+        buckets[key] = b;
+        kinds[key] = k;
+        files[key] = f;
+        folders[key] = sub_folders;
+    }
+    RolledTotals {
+        buckets,
+        kinds,
+        files,
+        folders,
+    }
+}
+
+fn emit_nodes(
+    dirs: &mut [DirData],
+    order: &[usize],
+    rolled: &RolledTotals,
+) -> Result<(Vec<StorageNode>, Vec<StorageId>), ScanError> {
+    let dir_count = dirs.len();
+    let mut nodes: Vec<StorageNode> = Vec::with_capacity(dir_count);
+    let mut child_ids: Vec<StorageId> = Vec::new();
+    let mut dir_to_node = vec![StorageId::ROOT; dir_count];
+
+    let root_kind = dir_kind(dirs[ROOT_KEY].unreadable);
+    dir_to_node[ROOT_KEY] = push_node(
+        &mut nodes,
+        None,
+        Arc::clone(&dirs[ROOT_KEY].name),
+        Arc::clone(&dirs[ROOT_KEY].rel_path),
+        root_kind,
+        rolled.buckets[ROOT_KEY],
+        rolled.kinds[ROOT_KEY],
+        rolled.files[ROOT_KEY],
+        rolled.folders[ROOT_KEY],
+        dirs[ROOT_KEY].flags,
+    )?;
+
+    for &key in order {
+        let parent_id = dir_to_node[key];
+        let start = child_ids.len();
+        for i in 0..dirs[key].child_dirs.len() {
+            let child_key = dirs[key].child_dirs[i];
+            let child_node_id = push_node(
+                &mut nodes,
+                Some(parent_id),
+                Arc::clone(&dirs[child_key].name),
+                Arc::clone(&dirs[child_key].rel_path),
+                dir_kind(dirs[child_key].unreadable),
+                rolled.buckets[child_key],
+                rolled.kinds[child_key],
+                rolled.files[child_key],
+                rolled.folders[child_key],
+                dirs[child_key].flags,
+            )?;
+            dir_to_node[child_key] = child_node_id;
+            child_ids.push(child_node_id);
+        }
+        let parent_rel = Arc::clone(&dirs[key].rel_path);
+        let top_direct = std::mem::take(&mut dirs[key].top_direct);
+        let remainder_buckets = dirs[key].remainder_buckets;
+        let remainder_kinds = dirs[key].remainder_kinds;
+        let remainder_count = dirs[key].remainder_count;
+        emit_direct_files(
+            &mut nodes,
+            &mut child_ids,
+            parent_id,
+            &parent_rel,
+            top_direct,
+            remainder_buckets,
+            remainder_kinds,
+            remainder_count,
+        )?;
+        nodes[parent_id.index()].children = start..child_ids.len();
+    }
+    Ok((nodes, child_ids))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits direct file and synthetic group nodes for one parent folder"
+)]
+fn emit_direct_files(
+    nodes: &mut Vec<StorageNode>,
+    child_ids: &mut Vec<StorageId>,
+    parent_id: StorageId,
+    parent_rel: &str,
+    mut direct: Vec<DirectFile>,
+    remainder_buckets: StorageBuckets,
+    remainder_kinds: StorageKinds,
+    remainder_count: u64,
+) -> Result<(), ScanError> {
+    direct.sort_by(file_order);
+    for f in direct {
+        let rel = join_rel(parent_rel, &f.name);
+        let mut buckets = StorageBuckets::default();
+        buckets.add(f.flags.bucket(), f.size);
+        let mut kinds = StorageKinds::default();
+        kinds.add_slot(f.kind_slot, f.size);
+        child_ids.push(push_node(
+            nodes,
+            Some(parent_id),
+            f.name,
+            rel,
+            StorageKind::File,
+            buckets,
+            kinds,
+            1,
+            0,
+            f.flags,
+        )?);
+    }
+    if remainder_count > 0 {
+        let group_name: Arc<str> = if remainder_count == 1 {
+            Arc::from("[1 File]")
+        } else {
+            Arc::from(format!("[{remainder_count} Files]"))
+        };
+        let group_flags = if remainder_buckets.git.allocated > 0
+            || remainder_buckets.git.logical > 0
+        {
+            HiddenFlags::GIT_INTERNAL
+        } else if remainder_buckets.ignored.allocated > 0 || remainder_buckets.ignored.logical > 0 {
+            HiddenFlags::IGNORED
+        } else if remainder_buckets.dotfile.allocated > 0 || remainder_buckets.dotfile.logical > 0 {
+            HiddenFlags::DOTFILE
+        } else {
+            HiddenFlags::NONE
+        };
+        child_ids.push(push_node(
+            nodes,
+            Some(parent_id),
+            group_name,
+            Arc::from(""),
+            StorageKind::FileGroup,
+            remainder_buckets,
+            remainder_kinds,
+            remainder_count,
+            0,
+            group_flags,
+        )?);
+    }
+    Ok(())
+}
+
+fn dir_kind(unreadable: bool) -> StorageKind {
+    if unreadable {
+        StorageKind::Unreadable
+    } else {
+        StorageKind::Dir
+    }
+}
+
+fn join_rel(parent_rel: &str, name: &str) -> Arc<str> {
+    if parent_rel.is_empty() {
+        Arc::from(name)
+    } else {
+        Arc::from(format!("{parent_rel}/{name}"))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "node constructor maps directly to StorageNode fields"
+)]
+fn push_node(
+    nodes: &mut Vec<StorageNode>,
+    parent: Option<StorageId>,
+    name: Arc<str>,
+    rel_path: Arc<str>,
+    kind: StorageKind,
+    buckets: StorageBuckets,
+    kinds: StorageKinds,
+    files: u64,
+    folders: u64,
+    flags: HiddenFlags,
+) -> Result<StorageId, ScanError> {
+    let raw = u32::try_from(nodes.len()).map_err(|_| TreeError::TooLarge)?;
+    let id = StorageId::new(raw);
+    nodes.push(StorageNode {
+        id,
+        parent,
+        name,
+        rel_path,
+        kind,
+        size: buckets.total(),
+        buckets,
+        kinds,
+        files,
+        folders,
+        flags,
+        children: 0..0,
+    });
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{
+        DirectFile, DirectTracker, HiddenBucket, HiddenFlags, MAX_DIRECT_FILES, SizeMetric,
+        SizePair, StorageFilter, StorageId, StorageKind, bulk, format_storage_size, scan_storage,
+        scan_storage_progressive,
+    };
+    use crate::{KindFilter, Query, ScanError};
+
+    #[test]
+    fn formats_storage_sizes_through_terabytes() {
+        for (bytes, text) in [
+            (0, "0 B"),
+            (512, "512 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KB"),
+            (1536, "1.5 KB"),
+            (1024 * 1024 - 1, "1.0 MB"),
+            (1024 * 1024 * 1024, "1.0 GB"),
+            (1024_u64 * 1024 * 1024 * 1024 - 1, "1.0 TB"),
+            (2_u64 * 1024 * 1024 * 1024 * 1024, "2.0 TB"),
+        ] {
+            assert_eq!(format_storage_size(bytes), text, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn scans_hidden_ignored_and_git_into_exact_buckets() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git/pack"), vec![1_u8; 300]).unwrap();
+        fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(dir.path().join("build")).unwrap();
+        fs::write(dir.path().join("build/out.bin"), vec![2_u8; 500]).unwrap();
+        fs::write(dir.path().join(".env"), vec![3_u8; 100]).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/main.rs"), vec![4_u8; 200]).unwrap();
+
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let root = report.node(StorageId::ROOT);
+        assert_eq!(root.files, 5);
+        assert_eq!(root.folders, 3);
+        assert_eq!(root.buckets.git.logical, 300);
+        assert_eq!(root.buckets.ignored.logical, 500);
+        assert_eq!(root.buckets.dotfile.logical, 100 + 7);
+        assert_eq!(root.buckets.visible.logical, 200);
+        assert_eq!(root.buckets.total(), root.size);
+        assert_eq!(root.buckets.hidden().logical, 907);
+
+        let build = report.find_rel("build").unwrap();
+        assert_eq!(report.node(build).flags.bucket(), HiddenBucket::Ignored);
+        assert_eq!(report.node(build).flags.label(), Some("Ignored"));
+        let git = report.find_rel(".git").unwrap();
+        assert_eq!(report.node(git).flags.label(), Some(".git"));
+        let env = report.find_rel(".env").unwrap();
+        assert_eq!(report.node(env).flags.label(), Some("Hidden"));
+        assert_eq!(
+            report.node(report.find_rel("src").unwrap()).flags,
+            HiddenFlags::NONE
+        );
+
+        let abs_src = report.abs_path(report.find_rel("src").unwrap());
+        assert_eq!(report.node_for_abs(&abs_src), report.find_rel("src"));
+        assert_eq!(
+            report
+                .ancestors(report.find_rel("src/main.rs").unwrap())
+                .len(),
+            3
+        );
+
+        let exts = report.extensions_sorted(SizeMetric::Logical);
+        assert_eq!(exts[0].ext.as_ref(), "bin");
+        assert_eq!(exts[0].hidden.logical, 500);
+        assert_eq!(exts[0].buckets.ignored.logical, 500);
+
+        let top = report.top_files(SizeMetric::Logical);
+        assert_eq!(top[0].name.as_ref(), "out.bin");
+        assert_eq!(top[0].size.logical, 500);
+        assert!(top[0].flags.is_ignored());
+    }
+
+    #[test]
+    fn nested_ignore_overrides_parent_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub/.ignore"), "!keep.log\n").unwrap();
+        fs::write(dir.path().join("sub/drop.log"), vec![1_u8; 40]).unwrap();
+        fs::write(dir.path().join("sub/keep.log"), vec![2_u8; 60]).unwrap();
+
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let drop_id = report.find_rel("sub/drop.log").unwrap();
+        let keep_id = report.find_rel("sub/keep.log").unwrap();
+        assert!(report.node(drop_id).flags.is_ignored());
+        assert!(!report.node(keep_id).flags.is_ignored());
+        assert_eq!(report.node(keep_id).flags.bucket(), HiddenBucket::Visible);
+    }
+
+    #[test]
+    fn groups_direct_files_past_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let total = MAX_DIRECT_FILES + 5;
+        for i in 0..total {
+            fs::write(dir.path().join(format!("f{i:02}.txt")), vec![b'x'; i + 1]).unwrap();
+        }
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let children = report.children_sorted(StorageId::ROOT, SizeMetric::Logical);
+        assert_eq!(children.len(), MAX_DIRECT_FILES + 1);
+        let group = children
+            .iter()
+            .map(|&id| report.node(id))
+            .find(|n| n.kind == StorageKind::FileGroup)
+            .unwrap();
+        assert_eq!(group.name.as_ref(), "[5 Files]");
+        assert_eq!(group.files, 5);
+        assert_eq!(group.size.logical, 1 + 2 + 3 + 4 + 5);
+        assert_eq!(group.kinds.text.logical, 1 + 2 + 3 + 4 + 5);
+    }
+
+    #[test]
+    fn sparse_files_are_not_evicted_from_direct_tracker() {
+        let mut tracker = DirectTracker::default();
+        for i in 0..MAX_DIRECT_FILES {
+            tracker.push(DirectFile {
+                name: std::sync::Arc::from(format!("small_{i:02}.txt")),
+                size: SizePair {
+                    logical: 100,
+                    allocated: 4096,
+                },
+                flags: HiddenFlags::NONE,
+                kind_slot: Some(3),
+            });
+        }
+        tracker.push(DirectFile {
+            name: std::sync::Arc::from("huge_sparse.img"),
+            size: SizePair {
+                logical: 10_000_000,
+                allocated: 0,
+            },
+            flags: HiddenFlags::NONE,
+            kind_slot: None,
+        });
+        assert_eq!(tracker.top[0].name.as_ref(), "huge_sparse.img");
+        assert_eq!(tracker.remainder_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinks_count_allocated_space_once_and_logical_per_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.bin");
+        let link = dir.path().join("hardlink.bin");
+        fs::write(&original, vec![7_u8; 32 * 1024]).unwrap();
+        fs::hard_link(&original, &link).unwrap();
+
+        let single_alloc = bulk::allocated_bytes(&fs::symlink_metadata(&original).unwrap());
+        assert!(single_alloc > 0);
+
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let root = report.node(StorageId::ROOT);
+        assert_eq!(root.files, 2);
+        assert_eq!(root.size.logical, 64 * 1024);
+        assert_eq!(root.size.allocated, single_alloc);
+    }
+
+    fn make_mixed_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+        fs::create_dir_all(dir.path().join("media")).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("target")).unwrap();
+        fs::write(dir.path().join("media/photo.png"), vec![1_u8; 1200]).unwrap();
+        fs::write(dir.path().join("media/song.wav"), vec![2_u8; 2400]).unwrap();
+        fs::write(dir.path().join("media/clip.mp4"), vec![3_u8; 3600]).unwrap();
+        fs::write(dir.path().join("src/main.rs"), vec![4_u8; 800]).unwrap();
+        fs::write(dir.path().join("target/build.bin"), vec![5_u8; 9000]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tracks_per_kind_totals_and_top_files() {
+        let dir = make_mixed_fixture();
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let root = report.node(StorageId::ROOT);
+        assert_eq!(root.kinds.images.logical, 1200);
+        assert_eq!(root.kinds.audio.logical, 2400);
+        assert_eq!(root.kinds.video.logical, 3600);
+        assert_eq!(root.kinds.text.logical, 800 + 8); // main.rs + .gitignore
+
+        assert_eq!(
+            report.top_files_for(SizeMetric::Logical, KindFilter::Images)[0]
+                .name
+                .as_ref(),
+            "photo.png"
+        );
+        assert_eq!(
+            report.top_files_for(SizeMetric::Logical, KindFilter::Audio)[0]
+                .name
+                .as_ref(),
+            "song.wav"
+        );
+        assert_eq!(
+            report.top_files_for(SizeMetric::Logical, KindFilter::Video)[0]
+                .name
+                .as_ref(),
+            "clip.mp4"
+        );
+    }
+
+    #[test]
+    fn slices_report_by_kind_query_and_bucket_without_rescan() {
+        let dir = make_mixed_fixture();
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+
+        // Kind slice isolates Images cleanly.
+        let img_filter = StorageFilter {
+            kind: KindFilter::Images,
+            ..StorageFilter::default()
+        };
+        let img_slice = report.slice(&img_filter);
+        assert_eq!(img_slice.size(&report, StorageId::ROOT).logical, 1200);
+        let img_children = img_slice.children_sorted(&report, StorageId::ROOT, SizeMetric::Logical);
+        assert_eq!(img_children.len(), 1);
+        assert_eq!(report.node(img_children[0]).name.as_ref(), "media");
+        assert_eq!(
+            img_slice.buckets(&report, StorageId::ROOT).visible.logical,
+            1200
+        );
+
+        // Exclude query drops `target` and recalculates root total.
+        let excl_filter = StorageFilter {
+            query: Query::parse("-target"),
+            ..StorageFilter::default()
+        };
+        let excl_slice = report.slice(&excl_filter);
+        assert_eq!(
+            excl_slice.size(&report, StorageId::ROOT).logical,
+            1200 + 2400 + 3600 + 800 + 8
+        );
+        assert!(
+            excl_slice
+                .children_sorted(&report, StorageId::ROOT, SizeMetric::Logical)
+                .iter()
+                .all(|&id| report.node(id).name.as_ref() != "target")
+        );
+
+        // Include query matches nested paths and filters extensions + top files.
+        let q_filter = StorageFilter {
+            query: Query::parse(".rs"),
+            ..StorageFilter::default()
+        };
+        let exts = report.extensions_filtered(SizeMetric::Logical, &q_filter);
+        assert_eq!(exts.len(), 1);
+        assert_eq!(exts[0].0.ext.as_ref(), "rs");
+        let tops = report.top_files_filtered(SizeMetric::Logical, &q_filter);
+        assert_eq!(tops.len(), 1);
+        assert_eq!(tops[0].name.as_ref(), "main.rs");
+
+        // Bucket filter isolates ignored space.
+        let ign_filter = StorageFilter {
+            bucket: Some(HiddenBucket::Ignored),
+            ..StorageFilter::default()
+        };
+        let ign_slice = report.slice(&ign_filter);
+        assert_eq!(ign_slice.size(&report, StorageId::ROOT).logical, 9000);
+        let ign_exts = report.extensions_filtered(SizeMetric::Logical, &ign_filter);
+        assert_eq!(ign_exts.len(), 1);
+        assert_eq!(ign_exts[0].0.ext.as_ref(), "bin");
+        assert_eq!(ign_exts[0].1.logical, 9000);
+
+        // Combined bucket + kind filter handles homogeneous hidden dirs, leaf files, and mixed dirs.
+        let combo = StorageFilter {
+            bucket: Some(HiddenBucket::Visible),
+            kind: KindFilter::Images,
+            query: Query::parse("media -clip"),
+        };
+        let combo_slice = report.slice(&combo);
+        assert!(combo_slice.is_filtered());
+        assert_eq!(combo_slice.size(&report, StorageId::ROOT).logical, 1200);
+        assert_eq!(
+            combo_slice
+                .buckets(&report, StorageId::ROOT)
+                .visible
+                .logical,
+            1200
+        );
+        let combo_top = report.top_files_filtered(SizeMetric::Logical, &combo);
+        assert_eq!(combo_top.len(), 1);
+        assert_eq!(combo_top[0].name.as_ref(), "photo.png");
+
+        // Ignored + Text combination exercises hidden-dir propagation branch.
+        let ign_text = StorageFilter {
+            bucket: Some(HiddenBucket::Ignored),
+            kind: KindFilter::Text,
+            query: Query::default(),
+        };
+        let ign_text_slice = report.slice(&ign_text);
+        let target_id = report.find_rel("target").unwrap();
+        assert_eq!(ign_text_slice.size(&report, target_id).logical, 0);
+        assert!(!ign_text_slice.is_visible(&report, target_id));
+    }
+
+    #[test]
+    fn bulk_and_portable_listings_agree_on_regular_files_dirs_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("a.txt"), vec![1_u8; 5000]).unwrap();
+        fs::write(dir.path().join("empty.txt"), b"").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", dir.path().join("link.txt")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let portable = bulk::read_dir_portable(dir.path(), &cancel).unwrap();
+        #[cfg(target_os = "macos")]
+        let mut buf = Vec::new();
+        let active = bulk::read_dir_listing(
+            dir.path(),
+            &cancel,
+            #[cfg(target_os = "macos")]
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(portable.entries.len(), active.entries.len());
+
+        for entry in &active.entries {
+            let p = dir.path().join(&entry.file_name);
+            let port_entry = portable
+                .entries
+                .iter()
+                .find(|e| e.name == entry.name)
+                .expect("matching entry");
+            assert_eq!(entry.kind, port_entry.kind);
+            if let Some(measured) = entry.measured {
+                let port_measured = bulk::measure_file_portable(&p);
+                assert_eq!(measured.size.logical, port_measured.size.logical);
+                assert_eq!(measured.size.allocated, port_measured.size.allocated);
+            }
+        }
+    }
+
+    #[test]
+    fn handles_single_file_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("only.png");
+        fs::write(&file, vec![9_u8; 42]).unwrap();
+        let report = scan_storage(&file, &AtomicBool::new(false), None).unwrap();
+        assert_eq!(report.node_count(), 1);
+        assert_eq!(report.node(StorageId::ROOT).size.logical, 42);
+        assert_eq!(report.node(StorageId::ROOT).kinds.images.logical, 42);
+        assert_eq!(report.top_files(SizeMetric::Allocated).len(), 1);
+        assert_eq!(
+            report
+                .top_files_for(SizeMetric::Logical, KindFilter::Images)
+                .len(),
+            1
+        );
+
+        let err = scan_storage(dir.path(), &AtomicBool::new(true), None).unwrap_err();
+        assert!(matches!(err, ScanError::Cancelled), "{err:?}");
+
+        let err = scan_storage_progressive(dir.path(), &AtomicBool::new(true), None, |_, _| {})
+            .unwrap_err();
+        assert!(matches!(err, ScanError::Cancelled), "{err:?}");
+    }
+}

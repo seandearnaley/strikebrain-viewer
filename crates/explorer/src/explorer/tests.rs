@@ -355,6 +355,7 @@ fn a_row_view_holds_what_a_row_draws() {
             open: true,
             can_open: true,
             size: Some(15),
+            size_bps: Some(9_375),
             ext: "",
         }
     );
@@ -367,9 +368,19 @@ fn a_row_view_holds_what_a_row_draws() {
             file.open,
             file.can_open,
             file.size,
+            file.size_bps,
             file.ext
         ),
-        ("b.MD", 2, Check::Off, false, false, Some(5), "md")
+        (
+            "b.MD",
+            2,
+            Check::Off,
+            false,
+            false,
+            Some(5),
+            Some(3_333),
+            "md"
+        )
     );
     assert_eq!(explorer.row(3).unwrap().ext, "");
     assert_eq!(explorer.row(4), None);

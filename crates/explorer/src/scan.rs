@@ -214,7 +214,7 @@ pub fn scan_with_cache(
 /// What to scan: `root` made absolute and canonical, so the tree's root is
 /// named after the real folder or file (not `.` or `..`) and a root that is
 /// a symlink is its target; with its size when it is a regular file.
-fn resolve_root(root: &Path) -> Result<(PathBuf, Option<u64>), ScanError> {
+pub(crate) fn resolve_root(root: &Path) -> Result<(PathBuf, Option<u64>), ScanError> {
     let followed = fs::metadata(root).map_err(ScanError::Root)?;
     let file = if followed.is_dir() {
         None
@@ -275,7 +275,7 @@ fn always_skipped(entry: &DirEntry) -> bool {
 }
 
 /// A walker over `root` with this app's ignore rules and no other filter.
-fn rules(root: &Path, options: ScanOptions) -> WalkBuilder {
+pub(crate) fn rules(root: &Path, options: ScanOptions) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     if options.show_ignored {
         builder.standard_filters(false);
@@ -302,7 +302,7 @@ fn inside_git_work_tree(root: &Path) -> bool {
 }
 
 /// Walker threads: one per core, up to [`MAX_WALK_THREADS`].
-fn walk_threads() -> usize {
+pub(crate) fn walk_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_WALK_THREADS))
 }
 
@@ -451,7 +451,7 @@ impl Drop for Collector<'_> {
 }
 
 /// Kinds the explorer can display without opening a special file.
-fn entry_kind(file_type: fs::FileType) -> Option<Kind> {
+pub(crate) fn entry_kind(file_type: fs::FileType) -> Option<Kind> {
     if file_type.is_symlink() {
         Some(Kind::Symlink)
     } else if file_type.is_dir() {
@@ -540,7 +540,7 @@ fn assemble(root: &Path, shared: Shared<'_>) -> Result<Tree, ScanError> {
 /// The key of the folder whose listing failed, if `err` reports that.
 /// Errors about single entries inside a folder carry the folder's path one
 /// level deeper, and are not failures of the folder.
-fn unreadable_folder(
+pub(crate) fn unreadable_folder(
     root: &Path,
     folders: &HashMap<PathBuf, usize>,
     err: &ignore::Error,

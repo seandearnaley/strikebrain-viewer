@@ -45,6 +45,8 @@ pub enum FolderLayout {
     Gallery,
     /// Rows with sortable columns.
     List,
+    /// Disk usage charts, hidden-space breakdown, extensions, and largest files.
+    Storage,
 }
 
 /// How gallery and folder tile thumbnails fit inside their 4:3 frame.

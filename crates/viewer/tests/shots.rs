@@ -1422,6 +1422,126 @@ fn main() {
             &dir,
             &format!("video-player-{suffix}"),
         ));
+
+        // Storage analysis shots (Treemap, Pie, Bar, Extensions, Top Files).
+        let storage_tmp = tempfile::tempdir().expect("storage shot fixture");
+        let root = storage_tmp.path();
+        std::fs::create_dir_all(root.join(".git/objects")).expect("git dir");
+        std::fs::write(root.join(".git/objects/pack-a.pack"), vec![1_u8; 420_000]).expect("pack");
+        std::fs::write(root.join(".gitignore"), "target/\nnode_modules/\n").expect("gitignore");
+        std::fs::create_dir_all(root.join("target/debug/deps")).expect("target dir");
+        std::fs::write(root.join("target/debug/app"), vec![2_u8; 920_000]).expect("bin");
+        std::fs::write(
+            root.join("target/debug/deps/libcore.rlib"),
+            vec![2_u8; 480_000],
+        )
+        .expect("rlib");
+        std::fs::write(
+            root.join("target/debug/deps/libui.rlib"),
+            vec![2_u8; 310_000],
+        )
+        .expect("rlib");
+        std::fs::create_dir_all(root.join("node_modules/pkg")).expect("nm dir");
+        std::fs::write(root.join("node_modules/pkg/bundle.js"), vec![3_u8; 290_000]).expect("js");
+        std::fs::create_dir_all(root.join(".cache")).expect("cache dir");
+        std::fs::write(root.join(".cache/thumbs.bin"), vec![4_u8; 180_000]).expect("cache");
+        std::fs::create_dir_all(root.join("assets/media")).expect("assets dir");
+        std::fs::write(root.join("assets/media/intro.mp4"), vec![5_u8; 640_000]).expect("mp4");
+        std::fs::write(root.join("assets/media/cover.png"), vec![5_u8; 240_000]).expect("png");
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        for i in 0..20 {
+            std::fs::write(
+                root.join(format!("src/mod_{i:02}.rs")),
+                vec![6_u8; 12_000 + i * 2_500],
+            )
+            .expect("rs");
+        }
+        std::fs::write(root.join("README.md"), vec![7_u8; 18_000]).expect("md");
+
+        let mut scx = context();
+        let (shandle, sview) = open_sized(
+            &mut scx,
+            Launch::Folders(vec![root.to_owned()]),
+            size(px(1100.), px(680.)),
+        );
+        let sroot = scx.read_entity(&sview, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0]
+        });
+        scx.update_window(shandle, |_, window, cx| {
+            window.click(("row", sroot.index()), cx);
+        })
+        .expect("select storage root folder");
+        scx.run_until_parked();
+        scx.update_window(shandle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("folder-storage-view", cx);
+        })
+        .expect("open storage view");
+        scx.run_until_parked();
+        written.push(save(
+            &mut scx,
+            shandle,
+            mode,
+            &dir,
+            &format!("storage-treemap-{suffix}"),
+        ));
+
+        scx.update_window(shandle, |_, window, cx| {
+            window.click("chart-pie", cx);
+        })
+        .expect("switch to pie chart");
+        scx.run_until_parked();
+        written.push(save(
+            &mut scx,
+            shandle,
+            mode,
+            &dir,
+            &format!("storage-pie-{suffix}"),
+        ));
+
+        scx.update_window(shandle, |_, window, cx| {
+            window.click("chart-bar", cx);
+        })
+        .expect("switch to bar chart");
+        scx.run_until_parked();
+        written.push(save(
+            &mut scx,
+            shandle,
+            mode,
+            &dir,
+            &format!("storage-bar-{suffix}"),
+        ));
+
+        if !mode.is_dark() {
+            scx.update_window(shandle, |_, window, cx| {
+                window
+                    .within("storage-tabs-wrap")
+                    .click(ElementId::from(1_usize), cx);
+            })
+            .expect("open extensions tab");
+            scx.run_until_parked();
+            written.push(save(
+                &mut scx,
+                shandle,
+                mode,
+                &dir,
+                "storage-extensions-light",
+            ));
+            scx.update_window(shandle, |_, window, cx| {
+                window
+                    .within("storage-tabs-wrap")
+                    .click(ElementId::from(2_usize), cx);
+            })
+            .expect("open top files tab");
+            scx.run_until_parked();
+            written.push(save(
+                &mut scx,
+                shandle,
+                mode,
+                &dir,
+                "storage-top-files-light",
+            ));
+        }
     }
 
     for path in written {

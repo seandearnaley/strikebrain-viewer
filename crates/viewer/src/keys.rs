@@ -54,6 +54,9 @@ pub(crate) const STAGE: &str = "Stage";
 /// The key context the stage declares while it shows the gallery.
 pub(crate) const GALLERY: &str = "Gallery";
 
+/// The key context the stage declares while showing folder storage analysis.
+pub(crate) const STORAGE: &str = "Storage";
+
 /// The key context the stage declares while showing hybrid search results.
 pub(crate) const SEARCH_RESULTS: &str = "SearchResults";
 
@@ -182,6 +185,8 @@ actions!(
         FolderGalleryView,
         /// Browse the current folder in columns.
         FolderListView,
+        /// Analyze disk usage of the current folder.
+        FolderStorageView,
         /// Zooms in on the image on the stage.
         ZoomIn,
         /// Zooms out on the image on the stage.
@@ -277,6 +282,28 @@ actions!(
     ]
 );
 
+actions!(
+    storage,
+    [
+        /// Moves keyboard focus one row up in the active Storage list.
+        StorageFocusPrevious,
+        /// Moves keyboard focus one row down in the active Storage list.
+        StorageFocusNext,
+        /// Moves keyboard focus to the first row in the active Storage list.
+        StorageFocusFirst,
+        /// Moves keyboard focus to the last row in the active Storage list.
+        StorageFocusLast,
+        /// Moves keyboard focus one page up in the active Storage list.
+        StorageFocusPageUp,
+        /// Moves keyboard focus one page down in the active Storage list.
+        StorageFocusPageDown,
+        /// Activates the focused item in Storage (drill into folder, open file, or filter extension).
+        StorageOpenFocused,
+        /// Navigates to the parent folder in Storage view.
+        StorageParentFolder,
+    ]
+);
+
 /// The key that toggles fullscreen: the system's own on each platform.
 const FULL_SCREEN: &str = if cfg!(target_os = "macos") {
     "ctrl-cmd-f"
@@ -327,6 +354,33 @@ fn gallery_bindings() -> [KeyBinding; 14] {
         KeyBinding::new(secondary!("f"), FocusFilter, gallery),
         KeyBinding::new("tab", NextPane, gallery),
         KeyBinding::new("shift-tab", PreviousPane, gallery),
+    ]
+}
+
+/// Keyboard navigation in Storage view: vertical arrows move through the active
+/// breakdown or table list while leaving horizontal arrows and Space free for
+/// tabs and buttons.
+fn storage_bindings() -> [KeyBinding; 13] {
+    let storage = Some(STORAGE);
+    let parent_shortcut = if cfg!(target_os = "macos") {
+        "cmd-up"
+    } else {
+        "alt-up"
+    };
+    [
+        KeyBinding::new("up", StorageFocusPrevious, storage),
+        KeyBinding::new("down", StorageFocusNext, storage),
+        KeyBinding::new("home", StorageFocusFirst, storage),
+        KeyBinding::new("end", StorageFocusLast, storage),
+        KeyBinding::new("pageup", StorageFocusPageUp, storage),
+        KeyBinding::new("pagedown", StorageFocusPageDown, storage),
+        KeyBinding::new("enter", StorageOpenFocused, storage),
+        KeyBinding::new("backspace", StorageParentFolder, storage),
+        KeyBinding::new(parent_shortcut, StorageParentFolder, storage),
+        KeyBinding::new("escape", FocusExplorer, storage),
+        KeyBinding::new(secondary!("f"), FocusFilter, storage),
+        KeyBinding::new("tab", NextPane, storage),
+        KeyBinding::new("shift-tab", PreviousPane, storage),
     ]
 }
 
@@ -467,6 +521,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(SIDEBAR, ToggleSidebar, None),
         KeyBinding::new(secondary!("1"), FolderGalleryView, None),
         KeyBinding::new(secondary!("2"), FolderListView, None),
+        KeyBinding::new(secondary!("3"), FolderStorageView, None),
         KeyBinding::new(secondary!("="), ZoomIn, None),
         KeyBinding::new(secondary!("+"), ZoomIn, None),
         KeyBinding::new(secondary!("shift-="), ZoomIn, None),
@@ -485,6 +540,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
     }
     bindings.extend(stage_bindings());
     bindings.extend(gallery_bindings());
+    bindings.extend(storage_bindings());
     bindings.extend(search_results_bindings());
     bindings.extend(presentation_bindings());
     bindings
