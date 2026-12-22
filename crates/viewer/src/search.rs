@@ -1,6 +1,14 @@
 //! Local hybrid search (filename + SQLite FTS5 + semantic embeddings).
 //! Workers own inference and storage; GPUI receives bounded result lists.
 mod actor;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "STR-70 Semantic Atlas engine consumed by STR-71..STR-73 UI"
+    )
+)]
+pub(crate) mod atlas;
 pub(crate) mod backend;
 mod diagnostics;
 use diagnostics::Journal;
