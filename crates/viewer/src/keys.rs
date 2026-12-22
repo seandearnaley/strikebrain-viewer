@@ -57,6 +57,9 @@ pub(crate) const GALLERY: &str = "Gallery";
 /// The key context the stage declares while showing folder storage analysis.
 pub(crate) const STORAGE: &str = "Storage";
 
+/// The key context the stage declares while showing the Semantic Atlas canvas.
+pub(crate) const ATLAS: &str = "Atlas";
+
 /// The key context the stage declares while showing hybrid search results.
 pub(crate) const SEARCH_RESULTS: &str = "SearchResults";
 
@@ -189,6 +192,8 @@ actions!(
         FolderListView,
         /// Analyze disk usage of the current folder.
         FolderStorageView,
+        /// Explore the current folder as a 2D Semantic Atlas.
+        FolderAtlasView,
         /// Zooms in on the image on the stage.
         ZoomIn,
         /// Zooms out on the image on the stage.
@@ -526,6 +531,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("1"), FolderGalleryView, None),
         KeyBinding::new(secondary!("2"), FolderListView, None),
         KeyBinding::new(secondary!("3"), FolderStorageView, None),
+        KeyBinding::new(secondary!("4"), FolderAtlasView, None),
         KeyBinding::new(secondary!("="), ZoomIn, None),
         KeyBinding::new(secondary!("+"), ZoomIn, None),
         KeyBinding::new(secondary!("shift-="), ZoomIn, None),

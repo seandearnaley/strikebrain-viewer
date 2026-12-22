@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use crate::keys::{
-    FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
+    ATLAS, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION, STAGE,
     STORAGE, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp,
     ShowGallery, StorageFocusFirst, StorageFocusLast, StorageFocusNext, StorageFocusPageDown,
@@ -342,9 +342,13 @@ impl Render for Stage {
         }
         let storage =
             self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Storage;
-        let gallery = self.asked.gallery || (self.asked.folder.is_some() && !storage);
+        let atlas =
+            self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Atlas;
+        let gallery = self.asked.gallery || (self.asked.folder.is_some() && !storage && !atlas);
         let content = if storage {
             Some(self.storage.clone().into_any_element())
+        } else if atlas {
+            Some(self.atlas.clone().into_any_element())
         } else if gallery {
             Some(self.gallery.clone().into_any_element())
         } else {
@@ -360,6 +364,7 @@ impl Render for Stage {
         let show_related = self.asked.related.is_open()
             && !self.asked.presenting
             && !storage
+            && !atlas
             && !gallery
             && !matches!(self.content, Content::Blank);
         let stage_body = if show_related {
@@ -395,6 +400,8 @@ impl Render for Stage {
                     PRESENTATION
                 } else if storage {
                     STORAGE
+                } else if atlas {
+                    ATLAS
                 } else if gallery {
                     GALLERY
                 } else {

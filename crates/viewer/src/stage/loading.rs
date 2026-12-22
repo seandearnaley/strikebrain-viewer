@@ -10,7 +10,7 @@ use explorer::{Viewer, is_image_extension};
 use gpui_kit::{App, AppContext as _, Context, Resource, Window};
 
 use super::load::{self, Held, Loaded, Stamp};
-use super::{Asked, CachedText, Content, File, Load, Showing, Stage, StorageView};
+use super::{Asked, AtlasView, CachedText, Content, File, Load, Showing, Stage, StorageView};
 
 impl Stage {
     /// Follows the state: starts reading a new file, and redraws when the
@@ -46,14 +46,7 @@ impl Stage {
             self.gallery
                 .update(cx, |gallery, _| gallery.stop_audition());
         }
-        let was_storage = was.folder.is_some() && was.folder_layout == crate::FolderLayout::Storage;
-        let is_storage = !asked.search
-            && !asked.presenting
-            && asked.folder.is_some()
-            && asked.folder_layout == crate::FolderLayout::Storage;
-        if was_storage && !is_storage {
-            self.storage.update(cx, StorageView::on_hidden);
-        }
+        self.sync_hidden_folder_views(was, asked, cx);
         if asked.search {
             self.load = None;
             self.preload = None;
@@ -63,12 +56,7 @@ impl Stage {
             return;
         }
         if asked.folder.is_some() || was.folder.is_some() {
-            if is_storage {
-                self.storage.update(cx, StorageView::sync);
-            } else {
-                self.gallery
-                    .update(cx, |gallery, cx| gallery.sync_folder(was.staged, cx));
-            }
+            self.sync_active_folder_view(was, asked, cx);
         }
         if asked.folder.is_some() {
             self.load = None;
@@ -116,6 +104,32 @@ impl Stage {
         self.sync_related(false, window, cx);
         if shape(asked) != shape(was) || was.folder.is_some() {
             cx.notify();
+        }
+    }
+
+    fn sync_hidden_folder_views(&mut self, was: Asked, asked: Asked, cx: &mut Context<Self>) {
+        let active_folder = !asked.search && !asked.presenting && asked.folder.is_some();
+        let was_storage = was.folder.is_some() && was.folder_layout == crate::FolderLayout::Storage;
+        let is_storage = active_folder && asked.folder_layout == crate::FolderLayout::Storage;
+        if was_storage && !is_storage {
+            self.storage.update(cx, StorageView::on_hidden);
+        }
+        let was_atlas = was.folder.is_some() && was.folder_layout == crate::FolderLayout::Atlas;
+        let is_atlas = active_folder && asked.folder_layout == crate::FolderLayout::Atlas;
+        if was_atlas && !is_atlas {
+            self.atlas.update(cx, AtlasView::on_hidden);
+        }
+    }
+
+    fn sync_active_folder_view(&mut self, was: Asked, asked: Asked, cx: &mut Context<Self>) {
+        let active_folder = !asked.search && !asked.presenting && asked.folder.is_some();
+        if active_folder && asked.folder_layout == crate::FolderLayout::Storage {
+            self.storage.update(cx, StorageView::sync);
+        } else if active_folder && asked.folder_layout == crate::FolderLayout::Atlas {
+            self.atlas.update(cx, AtlasView::sync);
+        } else {
+            self.gallery
+                .update(cx, |gallery, cx| gallery.sync_folder(was.staged, cx));
         }
     }
 

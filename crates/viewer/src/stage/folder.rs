@@ -154,28 +154,35 @@ pub(super) fn toolbar(bar: Toolbar, cx: &App) -> impl IntoElement + use<> {
 }
 
 fn layout_switch(layout: FolderLayout, labels: bool) -> impl IntoElement + use<> {
-    ButtonGroup::new("folder-views").small().compact().children(
-        [
-            (
-                "folder-gallery-view",
-                "Gallery view",
-                Icons::LayoutGrid,
-                FolderLayout::Gallery,
-            ),
-            (
-                "folder-list-view",
-                "List view",
-                Icons::List,
-                FolderLayout::List,
-            ),
-            (
-                "folder-storage-view",
-                "Storage view",
-                Icons::ChartPie,
-                FolderLayout::Storage,
-            ),
-        ]
-        .map(|(id, label, icon, mode)| {
+    let items = [
+        (
+            "folder-gallery-view",
+            "Gallery view",
+            Icons::LayoutGrid,
+            FolderLayout::Gallery,
+        ),
+        (
+            "folder-list-view",
+            "List view",
+            Icons::List,
+            FolderLayout::List,
+        ),
+        (
+            "folder-storage-view",
+            "Storage view",
+            Icons::ChartPie,
+            FolderLayout::Storage,
+        ),
+        (
+            "folder-atlas-view",
+            "Atlas view",
+            Icons::Orbit,
+            FolderLayout::Atlas,
+        ),
+    ];
+    let mut group = ButtonGroup::new("folder-views").small().compact();
+    for (id, label, icon, mode) in items {
+        group = group.child(
             Button::new(id)
                 .icon(icon)
                 .when(labels, |button| {
@@ -183,6 +190,7 @@ fn layout_switch(layout: FolderLayout, labels: bool) -> impl IntoElement + use<>
                         FolderLayout::Gallery => "Gallery",
                         FolderLayout::List => "List",
                         FolderLayout::Storage => "Storage",
+                        FolderLayout::Atlas => "Atlas",
                     })
                 })
                 .accessibility_label(label)
@@ -198,9 +206,13 @@ fn layout_switch(layout: FolderLayout, labels: bool) -> impl IntoElement + use<>
                     FolderLayout::Storage => {
                         window.dispatch_action(Box::new(crate::keys::FolderStorageView), cx);
                     }
-                })
-        }),
-    )
+                    FolderLayout::Atlas => {
+                        window.dispatch_action(Box::new(crate::keys::FolderAtlasView), cx);
+                    }
+                }),
+        );
+    }
+    group
 }
 
 fn toolbar_count(count: usize, folder: Option<FolderToolbar>) -> String {
@@ -284,7 +296,9 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
     } = bar;
     let is_list = folder.is_some_and(|f| f.layout == FolderLayout::List);
     let is_storage = folder.is_some_and(|f| f.layout == FolderLayout::Storage);
-    let labels = width >= px(520.);
+    let is_atlas = folder.is_some_and(|f| f.layout == FolderLayout::Atlas);
+    let hide_grid_tools = is_list || is_storage || is_atlas;
+    let labels = width >= px(560.);
     let show_sort_label = if folder.is_some() {
         width >= px(560.)
     } else {
@@ -316,7 +330,7 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
                 .child(count_override.unwrap_or_else(|| toolbar_count(count, folder))),
         )
         .when_some(
-            (!is_list && !is_storage)
+            (!hide_grid_tools)
                 .then_some(slider_width)
                 .flatten()
                 .zip(density),
@@ -337,11 +351,11 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
                 )
             },
         )
-        .when(!is_list && !is_storage, |row| {
+        .when(!hide_grid_tools, |row| {
             row.child(crop_button(crop, state.clone()))
         })
         .when_some(
-            (!is_list && !is_storage).then_some(grouping).flatten(),
+            (!hide_grid_tools).then_some(grouping).flatten(),
             |row, ctrl| row.child(grouping_button(ctrl, cx)),
         )
         .when_some(folder, |row, folder| {
@@ -358,7 +372,7 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
                     }),
             )
         })
-        .when(!is_storage, |row| {
+        .when(!is_storage && !is_atlas, |row| {
             row.child(sort_button(sort, show_sort_label, state))
         })
         .children(folder.map(|f| layout_switch(f.layout, labels)))

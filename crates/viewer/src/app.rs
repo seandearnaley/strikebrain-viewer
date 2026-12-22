@@ -39,10 +39,10 @@ use crate::explorer_panel::{ExplorerFocus, ExplorerPanel, IndexEvent};
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CloseWindow,
     CollapseAll, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
-    FocusSidebarFilter, FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward,
-    InstallUpdate, Minimize, NextPane, OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles,
-    StartPresenting, ToggleCheckAutomatically, ToggleFullScreen, ToggleRelated, ToggleShowIgnored,
-    ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView, FolderStorageView,
+    GoBack, GoForward, InstallUpdate, Minimize, NextPane, OpenSearch, PreviousPane, Refresh,
+    Reveal, SelectAllFiles, StartPresenting, ToggleCheckAutomatically, ToggleFullScreen,
+    ToggleRelated, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -974,6 +974,10 @@ impl AppView {
         .on_action(cx.listener(|this, _: &FolderStorageView, _, cx| {
             this.state
                 .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Storage, cx));
+        }))
+        .on_action(cx.listener(|this, _: &FolderAtlasView, _, cx| {
+            this.state
+                .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Atlas, cx));
         }))
     }
 

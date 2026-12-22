@@ -17,10 +17,10 @@ use gpui_kit::{App, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Windo
 
 use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
-    CloseWindow, CopyPath, FindInFile, FocusSidebarFilter, FolderGalleryView, FolderListView,
-    FolderStorageView, GoBack, GoForward, Hide, HideOthers, Minimize, Quit, Refresh, Reveal,
-    ShowAll, StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom,
-    ZoomIn, ZoomOut, ZoomReset,
+    CloseWindow, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView, FolderGalleryView,
+    FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers, Minimize, Quit,
+    Refresh, Reveal, ShowAll, StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored,
+    ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -119,6 +119,8 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
                 .checked(bar.folder_layout == crate::FolderLayout::List),
             MenuItem::action("As Storage", FolderStorageView)
                 .checked(bar.folder_layout == crate::FolderLayout::Storage),
+            MenuItem::action("As Atlas", FolderAtlasView)
+                .checked(bar.folder_layout == crate::FolderLayout::Atlas),
             MenuItem::separator(),
             MenuItem::submenu(
                 Menu::new("Appearance").items([
@@ -288,6 +290,7 @@ mod tests {
                 "As Gallery",
                 "As List",
                 "As Storage",
+                "As Atlas",
                 "-",
                 "Appearance"
             ]

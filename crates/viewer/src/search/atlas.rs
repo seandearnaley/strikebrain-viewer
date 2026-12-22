@@ -84,6 +84,13 @@ pub(crate) struct AtlasLayout {
     /// Per-node top semantic neighbors as `(neighbor_node_index, cosine_score)`.
     pub neighbors: Vec<Vec<(usize, f32)>>,
     /// Top deduplicated cross-modal kNN bridges sorted by descending similarity.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "rendered by STR-73 Cross-Modal Bridges overlay in Semantic Atlas"
+        )
+    )]
     pub bridges: Vec<CrossModalBridge>,
     /// Spatial index over `nodes[i].pos` for frustum culling, hover, and lasso.
     pub quadtree: QuadTree,
@@ -343,6 +350,13 @@ impl QuadTree {
     }
 
     /// Returns sorted point indices strictly inside the closed `polygon` (freehand lasso).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by STR-73 freehand Lasso-to-Gallery selection"
+        )
+    )]
     pub(crate) fn query_polygon(&self, polygon: &[Point2D]) -> Vec<usize> {
         if polygon.len() < 3 {
             return Vec::new();
@@ -384,6 +398,13 @@ impl QuadTree {
 }
 
 /// Ray-casting even-odd point-in-polygon test.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by QuadTree::query_polygon in STR-73 Lasso selection"
+    )
+)]
 fn point_in_polygon(pt: Point2D, polygon: &[Point2D]) -> bool {
     let mut inside = false;
     let n = polygon.len();
@@ -1092,6 +1113,13 @@ fn cross(o: Point2D, a: Point2D, b: Point2D) -> f32 {
 ///
 /// Positive pole matches land toward `+NORMALIZED_EXTENT`, negative pole matches
 /// toward `-NORMALIZED_EXTENT`, and neutral/orthogonal items stay centered at `0`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by STR-72 2D Concept Compass custom semantic axes"
+    )
+)]
 pub(crate) fn project_concept_compass(
     items: &[CentroidItem],
     x_neg: &[f32; WIDTH],
@@ -1133,6 +1161,13 @@ pub(crate) fn project_concept_compass(
     raw
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by project_concept_compass in STR-72 Concept Compass"
+    )
+)]
 fn difference_axis(pos: &[f32; WIDTH], neg: &[f32; WIDTH]) -> [f32; WIDTH] {
     let mut diff = [0.0_f32; WIDTH];
     for d in 0..WIDTH {

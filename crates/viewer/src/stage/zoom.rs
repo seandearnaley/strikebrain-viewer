@@ -111,7 +111,18 @@ impl Stage {
             && self.asked.folder.is_none()
     }
 
+    fn is_atlas_active(&self) -> bool {
+        self.asked.folder.is_some()
+            && self.asked.folder_layout == crate::FolderLayout::Atlas
+            && !self.asked.presenting
+            && !self.asked.search
+    }
+
     pub(crate) fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        if self.is_atlas_active() {
+            self.atlas.update(cx, super::AtlasView::zoom_in);
+            return;
+        }
         if !self.can_zoom_image() {
             return;
         }
@@ -125,6 +136,10 @@ impl Stage {
     }
 
     pub(crate) fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        if self.is_atlas_active() {
+            self.atlas.update(cx, super::AtlasView::zoom_out);
+            return;
+        }
         if !self.can_zoom_image() {
             return;
         }
@@ -138,6 +153,10 @@ impl Stage {
     }
 
     pub(crate) fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        if self.is_atlas_active() {
+            self.atlas.update(cx, super::AtlasView::zoom_reset);
+            return;
+        }
         if !self.can_zoom_image() {
             return;
         }
