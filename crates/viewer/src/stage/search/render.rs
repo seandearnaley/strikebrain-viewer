@@ -18,7 +18,10 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
@@ -33,7 +36,10 @@ use super::{ActiveDownload, BannerState, SearchLayout, StageSearch, StageSearchE
 use crate::explorer_panel::ModelDownloadState;
 use crate::keys::{SEARCH_INPUT, SEARCH_RESULTS};
 use crate::row::file_icon;
-use crate::search::{self, Hit, MediaKind, Order, SearchScope};
+use crate::search::{
+    self, Hit, MediaKind, ModifiedFilter, Order, ResultLimit, SearchMode, SearchScope, Sensitivity,
+    SizeFilter,
+};
 use crate::stage::gallery::grid::{GAP, Grid};
 use crate::stage::gallery::thumbs::Look;
 use crate::theme::TABULAR_FIGURES;
@@ -83,17 +89,82 @@ impl StageSearch {
         if self.store.is_none() {
             return false;
         }
+        if self.options.mode == SearchMode::Exact && self.seed.is_none() {
+            return false;
+        }
         if self.banner.core == BannerState::Missing {
             return true;
         }
-        let audio_seed = self
+        let media_seed = self
             .seed
             .as_deref()
-            .is_some_and(|p| MediaKind::from_path(p) == MediaKind::Audio);
+            .is_some_and(|p| MediaKind::from_path(p) != MediaKind::Text);
+        let media_kind = matches!(
+            self.kind,
+            KindFilter::Images | KindFilter::Audio | KindFilter::Video
+        );
         self.banner.core == BannerState::Installed
-            && self.profile.supports_audio()
-            && self.banner.audio == BannerState::Missing
-            && (self.kind == KindFilter::Audio || audio_seed)
+            && self.settings.media_enabled
+            && self.banner.media == BannerState::Missing
+            && (media_kind || media_seed)
+    }
+
+    fn render_active_chips(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let mut chips: Vec<AnyElement> = Vec::new();
+        if let Some(seed_chip) = self.render_seed_chip(cx) {
+            chips.push(seed_chip);
+        }
+        if self.options.mode != SearchMode::Hybrid {
+            chips.push(render_option_chip(
+                "search-chip-mode",
+                format!("Mode: {}", self.options.mode.label()),
+                cx.listener(|this, _, _, cx| this.set_mode(SearchMode::Hybrid, cx)),
+                cx,
+            ));
+        }
+        if self.options.sensitivity != Sensitivity::Balanced {
+            chips.push(render_option_chip(
+                "search-chip-sensitivity",
+                format!("Sensitivity: {}", self.options.sensitivity.label()),
+                cx.listener(|this, _, _, cx| this.set_sensitivity(Sensitivity::Balanced, cx)),
+                cx,
+            ));
+        }
+        if self.options.size != SizeFilter::Any {
+            chips.push(render_option_chip(
+                "search-chip-size",
+                format!("Size: {}", self.options.size.label()),
+                cx.listener(|this, _, _, cx| this.set_size_filter(SizeFilter::Any, cx)),
+                cx,
+            ));
+        }
+        if self.options.modified != ModifiedFilter::Any {
+            chips.push(render_option_chip(
+                "search-chip-modified",
+                self.options.modified.label().to_owned(),
+                cx.listener(|this, _, _, cx| this.set_modified_filter(ModifiedFilter::Any, cx)),
+                cx,
+            ));
+        }
+        if self.options.limit != ResultLimit::Top100 {
+            chips.push(render_option_chip(
+                "search-chip-limit",
+                self.options.limit.label().to_owned(),
+                cx.listener(|this, _, _, cx| this.set_result_limit(ResultLimit::Top100, cx)),
+                cx,
+            ));
+        }
+        (!chips.is_empty()).then(|| {
+            h_flex()
+                .id("search-active-chips")
+                .test_support()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap_1p5()
+                .children(chips)
+                .into_any_element()
+        })
     }
 
     fn render_seed_chip(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -103,60 +174,55 @@ impl StageSearch {
         let aria: SharedString = format!("Similar to: {name}").into();
         Some(
             h_flex()
-                .w_full()
+                .id("search-seed-chip")
+                .test_support()
+                .role(Role::Group)
+                .aria_label(aria)
+                .max_w_full()
                 .items_center()
+                .gap_1p5()
+                .pl_2p5()
+                .pr_1()
+                .py_0p5()
+                .rounded_full()
+                .bg(theme
+                    .primary
+                    .opacity(if theme.is_dark() { 0.16 } else { 0.12 }))
+                .border_1()
+                .border_color(theme.primary.opacity(0.35))
                 .child(
-                    h_flex()
-                        .id("search-seed-chip")
-                        .test_support()
-                        .role(Role::Group)
-                        .aria_label(aria)
-                        .max_w_full()
-                        .items_center()
-                        .gap_1p5()
-                        .pl_2p5()
-                        .pr_1()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(theme
-                            .primary
-                            .opacity(if theme.is_dark() { 0.16 } else { 0.12 }))
-                        .border_1()
-                        .border_color(theme.primary.opacity(0.35))
-                        .child(
-                            Icon::new(Icons::Sparkles)
-                                .size_3p5()
-                                .text_color(theme.primary),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Similar to:"),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .max_w(px(360.))
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .child(name),
-                        )
-                        .child(
-                            Button::new("search-seed-clear")
-                                .xsmall()
-                                .compact()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .tooltip("Clear similar file")
-                                .accessibility_label("Clear similar file")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_seed(cx);
-                                })),
-                        ),
+                    Icon::new(Icons::Sparkles)
+                        .size_3p5()
+                        .text_color(theme.primary),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Similar to:"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(360.))
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(name),
+                )
+                .child(
+                    Button::new("search-seed-clear")
+                        .xsmall()
+                        .compact()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .tooltip("Clear similar file")
+                        .accessibility_label("Clear similar file")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_seed(cx);
+                        })),
                 )
                 .into_any_element(),
         )
@@ -164,23 +230,93 @@ impl StageSearch {
 
     fn render_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let input_row = div()
-            .w_full()
-            .key_context(SEARCH_INPUT)
-            .on_action(cx.listener(Self::cancel_input))
-            .capture_key_down(cx.listener(Self::input_key_down))
-            .child(
-                Input::new(&self.input)
-                    .id("stage-search-input")
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .size_4()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .cleanable(true),
-            );
+        let searching = self.is_searching();
+        v_flex()
+            .relative()
+            .flex_shrink_0()
+            .px_4()
+            .pt_3()
+            .pb_2p5()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(self.render_input_row(searching, cx))
+            .children(self.render_active_chips(cx))
+            .child(self.render_filter_row(cx))
+            .when(searching, |header| {
+                header.child(
+                    div().absolute().bottom_0().left_0().right_0().child(
+                        Progress::new("search-loading-bar")
+                            .loading(true)
+                            .h(px(2.))
+                            .rounded_none(),
+                    ),
+                )
+            })
+    }
 
-        let filter_row = h_flex()
+    fn render_input_row(&self, searching: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let has_input = !self.input.read(cx).value().is_empty() || self.seed.is_some();
+        let prefix = if searching {
+            Spinner::new()
+                .xsmall()
+                .color(theme.primary)
+                .into_any_element()
+        } else {
+            Icon::new(IconName::Search)
+                .size_4()
+                .text_color(theme.muted_foreground)
+                .into_any_element()
+        };
+        let input = Input::new(&self.input)
+            .id("stage-search-input")
+            .large()
+            .prefix(prefix)
+            .cleanable(false)
+            .when(has_input, |field| {
+                field.suffix(
+                    Button::new("search-clear")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .label("Clear")
+                        .tooltip("Clear search (Esc)")
+                        .accessibility_label("Clear search")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_search(window, cx);
+                        })),
+                )
+            });
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .key_context(SEARCH_INPUT)
+                    .on_action(cx.listener(Self::cancel_input))
+                    .capture_key_down(cx.listener(Self::input_key_down))
+                    .child(input),
+            )
+            .child(
+                Button::new("search-close")
+                    .small()
+                    .ghost()
+                    .label("Done")
+                    .tooltip("Close search (Esc)")
+                    .accessibility_label("Close search")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_search(cx);
+                    })),
+            )
+    }
+
+    fn render_filter_row(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
             .w_full()
             .items_center()
             .justify_between()
@@ -189,9 +325,25 @@ impl StageSearch {
             .child(
                 h_flex()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
                     .child(self.render_scope_menu(cx))
-                    .child(self.render_kind_tabs(cx)),
+                    .child(self.render_kind_tabs(cx))
+                    .child(self.render_mode_menu(cx))
+                    .child(self.render_filters_menu(cx))
+                    .when(self.has_active_filters(), |row| {
+                        row.child(
+                            Button::new("search-reset-filters")
+                                .xsmall()
+                                .ghost()
+                                .label("Reset")
+                                .tooltip("Reset all filters")
+                                .accessibility_label("Reset filters")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_filters(cx);
+                                })),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -200,18 +352,131 @@ impl StageSearch {
                     .children(self.render_status(cx))
                     .child(self.render_sort_menu(cx))
                     .child(self.render_layout_toggle(cx)),
-            );
+            )
+    }
 
-        v_flex()
-            .flex_shrink_0()
-            .px_4()
-            .py_3()
-            .gap_2p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(input_row)
-            .children(self.render_seed_chip(cx))
-            .child(filter_row)
+    fn render_mode_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        let options = self.options;
+        let theme = cx.theme();
+        let custom =
+            options.mode != SearchMode::Hybrid || options.sensitivity != Sensitivity::Balanced;
+        let label = if options.sensitivity == Sensitivity::Balanced {
+            options.mode.label().to_owned()
+        } else {
+            format!("{} · {}", options.mode.label(), options.sensitivity.label())
+        };
+        let icon_color = if options.mode == SearchMode::Exact {
+            theme.muted_foreground
+        } else {
+            theme.primary
+        };
+        Button::new("search-mode")
+            .small()
+            .ghost()
+            .selected(custom)
+            .icon(Icon::new(Icons::Sparkles).size_3p5().text_color(icon_color))
+            .label(label.clone())
+            .accessibility_label(format!("Search mode: {label}"))
+            .tooltip("Match mode & sensitivity")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.label("Match Mode");
+                for mode in SearchMode::ALL {
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(mode.menu_label())
+                            .checked(options.mode == mode)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.set_mode(mode, cx));
+                            }),
+                    );
+                }
+                menu = menu.separator().label("Semantic Sensitivity");
+                for sensitivity in Sensitivity::ALL {
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(sensitivity.label())
+                            .checked(options.sensitivity == sensitivity)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.set_sensitivity(sensitivity, cx));
+                            }),
+                    );
+                }
+                let settings_entity = entity.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Index Settings…").on_click(move |_, _, cx| {
+                            settings_entity
+                                .update(cx, |_, cx| cx.emit(StageSearchEvent::OpenIndexSettings));
+                        }),
+                    )
+            })
+    }
+
+    fn render_filters_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        let options = self.options;
+        let count = options.filter_count();
+        let label = if count > 0 {
+            format!("Filters · {count}")
+        } else {
+            "Filters".to_owned()
+        };
+        Button::new("search-filters")
+            .small()
+            .ghost()
+            .selected(count > 0)
+            .icon(Icons::ListFilter)
+            .label(label.clone())
+            .accessibility_label(label)
+            .tooltip("Size, date, and result limit")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.label("File Size");
+                for size in SizeFilter::ALL {
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(size.label())
+                            .checked(options.size == size)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.set_size_filter(size, cx));
+                            }),
+                    );
+                }
+                menu = menu.separator().label("Modified");
+                for modified in ModifiedFilter::ALL {
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(modified.label())
+                            .checked(options.modified == modified)
+                            .on_click(move |_, _, cx| {
+                                entity
+                                    .update(cx, |this, cx| this.set_modified_filter(modified, cx));
+                            }),
+                    );
+                }
+                menu = menu.separator().label("Results");
+                for limit in ResultLimit::ALL {
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(limit.label())
+                            .checked(options.limit == limit)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.set_result_limit(limit, cx));
+                            }),
+                    );
+                }
+                if count > 0 {
+                    let reset_entity = entity.clone();
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("Reset Filters").on_click(move |_, _, cx| {
+                                reset_entity.update(cx, StageSearch::reset_options);
+                            }),
+                        );
+                }
+                menu
+            })
     }
 
     fn render_scope_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -321,7 +586,7 @@ impl StageSearch {
             return None;
         }
         let count = self.visible.len();
-        let label = if self.results.semantic_pending {
+        let label = if self.is_searching() {
             if count == 0 {
                 "Searching…".to_owned()
             } else if count == 1 {
@@ -414,23 +679,23 @@ impl StageSearch {
             .opacity(if theme.is_dark() { 0.45 } else { 0.55 });
         let (left, right) = match &self.banner.download {
             Some(ActiveDownload {
-                for_audio,
+                for_media,
                 state: ModelDownloadState::Progress { bytes, status },
             }) => Self::render_download_progress(
-                self.profile,
-                *for_audio,
+                self.settings,
+                *for_media,
                 *bytes,
                 status.as_deref(),
                 cx,
             ),
             Some(ActiveDownload {
-                for_audio,
+                for_media,
                 state: ModelDownloadState::Error(error),
-            }) => Self::render_download_error(*for_audio, error.clone(), cx),
+            }) => Self::render_download_error(*for_media, error.clone(), cx),
             None if self.banner.core == BannerState::Installed => {
-                Self::render_audio_download_offer(cx)
+                Self::render_media_download_offer(self.settings.profile, cx)
             }
-            None => Self::render_download_offer(self.profile, cx),
+            None => Self::render_download_offer(self.settings, cx),
         };
         h_flex()
             .id("search-model-banner")
@@ -450,20 +715,20 @@ impl StageSearch {
     }
 
     fn render_download_progress(
-        profile: crate::ModelProfile,
-        for_audio: bool,
+        settings: crate::SearchSettings,
+        for_media: bool,
         bytes: u64,
         status: Option<&str>,
         cx: &Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let total = if for_audio {
-            search::audio_total()
+        let total = if for_media {
+            search::media_total(settings.profile)
         } else {
-            search::total(profile)
+            search::total(settings.profile, settings.media_enabled)
         }
         .max(1);
-        let noun = if for_audio { "audio encoder" } else { "model" };
+        let noun = if for_media { "media encoder" } else { "model" };
         let label = status.map_or_else(
             || {
                 format!(
@@ -511,7 +776,7 @@ impl StageSearch {
     }
 
     fn render_download_error(
-        for_audio: bool,
+        for_media: bool,
         error: String,
         cx: &Context<Self>,
     ) -> (AnyElement, AnyElement) {
@@ -532,8 +797,8 @@ impl StageSearch {
                     .primary()
                     .label("Retry")
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(if for_audio {
-                            StageSearchEvent::DownloadAudio
+                        cx.emit(if for_media {
+                            StageSearchEvent::DownloadMedia
                         } else {
                             StageSearchEvent::DownloadModel
                         });
@@ -548,8 +813,8 @@ impl StageSearch {
                     .accessibility_label("Dismiss")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.banner.download = None;
-                        if for_audio {
-                            this.banner.audio = BannerState::Dismissed;
+                        if for_media {
+                            this.banner.media = BannerState::Dismissed;
                         } else {
                             this.banner.core = BannerState::Dismissed;
                         }
@@ -561,11 +826,11 @@ impl StageSearch {
     }
 
     fn render_download_offer(
-        profile: crate::ModelProfile,
+        settings: crate::SearchSettings,
         cx: &Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let mb = search::total(profile).div_ceil(1_000_000);
+        let mb = search::total(settings.profile, settings.media_enabled).div_ceil(1_000_000);
         let left = h_flex()
             .flex_1()
             .min_w_0()
@@ -580,7 +845,10 @@ impl StageSearch {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Semantic model · {} · {mb} MB", profile.label())),
+                    .child(format!(
+                        "Semantic model · {} · {mb} MB",
+                        settings.profile.label()
+                    )),
             )
             .into_any_element();
         let right = h_flex()
@@ -611,16 +879,19 @@ impl StageSearch {
         (left, right)
     }
 
-    fn render_audio_download_offer(cx: &Context<Self>) -> (AnyElement, AnyElement) {
+    fn render_media_download_offer(
+        profile: crate::ModelProfile,
+        cx: &Context<Self>,
+    ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let mb = search::audio_total().div_ceil(1_000_000);
+        let mb = search::media_total(profile).div_ceil(1_000_000);
         let left = h_flex()
             .flex_1()
             .min_w_0()
             .items_center()
             .gap_2()
             .child(
-                Icon::new(Icons::AudioWaveform)
+                Icon::new(Icons::Image)
                     .size_3p5()
                     .text_color(theme.muted_foreground),
             )
@@ -628,19 +899,19 @@ impl StageSearch {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Audio encoder · {mb} MB")),
+                    .child(format!("Media encoder · {mb} MB")),
             )
             .into_any_element();
         let right = h_flex()
             .items_center()
             .gap_1()
             .child(
-                Button::new("search-download-audio")
+                Button::new("search-download-media")
                     .xsmall()
                     .primary()
-                    .label("Download Audio")
+                    .label("Download Media")
                     .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(StageSearchEvent::DownloadAudio);
+                        cx.emit(StageSearchEvent::DownloadMedia);
                     })),
             )
             .child(
@@ -651,7 +922,7 @@ impl StageSearch {
                     .tooltip("Dismiss")
                     .accessibility_label("Dismiss")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.banner.audio = BannerState::Dismissed;
+                        this.banner.media = BannerState::Dismissed;
                         cx.notify();
                     })),
             )
@@ -684,9 +955,12 @@ impl StageSearch {
             .w_full();
 
         if query_empty {
-            return container.child(Self::render_prompt_empty(cx));
+            return container.child(self.render_prompt_empty(cx));
         }
-        if !has_hits && !self.results.semantic_pending {
+        if !has_hits && self.is_searching() {
+            return container.child(self.render_loading_skeleton(cx));
+        }
+        if !has_hits {
             return container.child(self.render_no_matches(cx));
         }
 
@@ -725,26 +999,139 @@ impl StageSearch {
         }))
     }
 
-    fn render_prompt_empty(cx: &Context<Self>) -> AnyElement {
+    fn render_loading_skeleton(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let body = match self.layout {
+            SearchLayout::Grid => h_flex()
+                .flex_wrap()
+                .p(GAP)
+                .gap(GAP)
+                .children((0..6).map(|_| {
+                    v_flex()
+                        .w(px(196.))
+                        .gap_1p5()
+                        .child(Skeleton::new().w_full().h(px(140.)).rounded(theme.radius))
+                        .child(Skeleton::new().w(px(136.)).h(px(12.)).rounded_sm())
+                        .child(
+                            Skeleton::new()
+                                .secondary()
+                                .w(px(88.))
+                                .h(px(10.))
+                                .rounded_sm(),
+                        )
+                }))
+                .into_any_element(),
+            SearchLayout::List => v_flex()
+                .w_full()
+                .children((0..5).map(|_| {
+                    h_flex()
+                        .w_full()
+                        .h(LIST_ROW_HEIGHT)
+                        .px_4()
+                        .gap_3()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .child(Skeleton::new().w(px(48.)).h(px(36.)).rounded(theme.radius))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1p5()
+                                .child(Skeleton::new().w(px(200.)).h(px(13.)).rounded_sm())
+                                .child(
+                                    Skeleton::new()
+                                        .secondary()
+                                        .w(px(300.))
+                                        .h(px(10.))
+                                        .rounded_sm(),
+                                ),
+                        )
+                        .child(
+                            Skeleton::new()
+                                .secondary()
+                                .w(px(48.))
+                                .h(px(11.))
+                                .rounded_sm(),
+                        )
+                }))
+                .into_any_element(),
+        };
+        div()
+            .id("search-skeleton")
+            .test_support()
+            .size_full()
+            .overflow_hidden()
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_prompt_empty(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let has_recent = !self.recent_queries.is_empty();
+        let recent = has_recent.then(|| {
+            v_flex()
+                .id("search-recent")
+                .test_support()
+                .items_center()
+                .gap_2()
+                .max_w(px(520.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child("Recent"),
+                        )
+                        .child(
+                            Button::new("search-recent-clear")
+                                .xsmall()
+                                .ghost()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_recent(cx);
+                                })),
+                        ),
+                )
+                .child(h_flex().flex_wrap().justify_center().gap_1p5().children(
+                    self.recent_queries.iter().enumerate().map(|(ix, query)| {
+                        let value = query.clone();
+                        Button::new(("search-recent-item", ix))
+                            .small()
+                            .outline()
+                            .label(value.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_recent(value.clone(), window, cx);
+                            }))
+                    }),
+                ))
+        });
         div()
             .id("search-idle")
             .test_support()
             .size_full()
             .flex()
             .child(
-                Empty::new().header(
-                    EmptyHeader::new()
-                        .media(
-                            EmptyMedia::new()
-                                .with_variant(EmptyMediaVariant::Icon)
-                                .child(
-                                    Icon::new(IconName::Search)
-                                        .size_4()
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        )
-                        .title(EmptyTitle::new().child("Search")),
-                ),
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .size_4()
+                                            .text_color(theme.muted_foreground),
+                                    ),
+                            )
+                            .title(EmptyTitle::new().child("Search")),
+                    )
+                    .when_some(recent, |empty, section| {
+                        empty.content(EmptyContent::new().child(section))
+                    }),
             )
             .into_any_element()
     }
@@ -752,7 +1139,8 @@ impl StageSearch {
     fn render_no_matches(&self, cx: &Context<Self>) -> AnyElement {
         let narrowed_scope = self.scope != SearchScope::AllFolders;
         let narrowed_kind = self.kind != KindFilter::All;
-        let mut actions = h_flex().items_center().gap_2();
+        let narrowed_options = !self.options.is_default();
+        let mut actions = h_flex().items_center().flex_wrap().justify_center().gap_2();
         if narrowed_scope {
             actions = actions.child(
                 Button::new("search-reset-scope")
@@ -773,6 +1161,25 @@ impl StageSearch {
                     })),
             );
         }
+        if narrowed_options {
+            actions = actions.child(
+                Button::new("search-reset-options")
+                    .small()
+                    .label("Reset Filters")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_options(cx);
+                    })),
+            );
+        }
+        actions = actions.child(
+            Button::new("search-clear-empty")
+                .small()
+                .ghost()
+                .label("Clear Search")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.clear_search(window, cx);
+                })),
+        );
         div()
             .id("search-empty")
             .test_support()
@@ -793,9 +1200,7 @@ impl StageSearch {
                             )
                             .title(EmptyTitle::new().child("No matches")),
                     )
-                    .when(narrowed_scope || narrowed_kind, |empty| {
-                        empty.content(EmptyContent::new().child(actions))
-                    }),
+                    .content(EmptyContent::new().child(actions)),
             )
             .into_any_element()
     }
@@ -864,6 +1269,9 @@ impl StageSearch {
                         let scrub_index = self
                             .scrub
                             .and_then(|(s_ix, f_ix)| (s_ix == ix).then_some(f_ix));
+                        let show_similar = hovered
+                            && hit.path.is_absolute()
+                            && self.seed.as_deref() != Some(hit.path.as_path());
                         Self::render_grid_card(
                             CardCtx {
                                 index: ix,
@@ -872,6 +1280,7 @@ impl StageSearch {
                                 size: grid.tile,
                                 focus,
                                 reveal_check,
+                                show_similar,
                                 audition: audition_state,
                                 scrub_index,
                                 generation,
@@ -939,6 +1348,9 @@ impl StageSearch {
                         CardAudition::Hidden
                     }
                 });
+                let show_similar = hovered
+                    && hit.path.is_absolute()
+                    && self.seed.as_deref() != Some(hit.path.as_path());
                 Some(Self::render_list_row(
                     RowCtx {
                         index: ix,
@@ -946,6 +1358,7 @@ impl StageSearch {
                         look,
                         focus,
                         reveal_check,
+                        show_similar,
                         audition: audition_state,
                         generation,
                         node_info,
@@ -1034,6 +1447,9 @@ impl StageSearch {
             let start_ms = ctx.hit.span.map_or(0, |s| s.start_ms);
             Some(render_audition_button(ix, playing, play_path, start_ms, cx))
         });
+        let similar_btn = ctx
+            .show_similar
+            .then(|| render_similar_button(ix, ctx.hit.path.clone(), cx));
         let snippet_line = ctx
             .hit
             .snippet
@@ -1089,6 +1505,7 @@ impl StageSearch {
                 snippet_line,
                 cx,
             ))
+            .children(similar_btn)
             .children(audition_btn)
             .child(
                 div()
@@ -1138,6 +1555,7 @@ struct CardCtx<'a> {
     size: gpui_kit::Size<Pixels>,
     focus: HitFocus,
     reveal_check: bool,
+    show_similar: bool,
     audition: Option<CardAudition>,
     scrub_index: Option<usize>,
     generation: u64,
@@ -1152,6 +1570,7 @@ struct RowCtx<'a> {
     look: Option<Look>,
     focus: HitFocus,
     reveal_check: bool,
+    show_similar: bool,
     audition: Option<CardAudition>,
     generation: u64,
     node_info: Option<(NodeId, Check)>,
@@ -1184,6 +1603,10 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
             ctx.index, playing, play_path, start_ms, cx,
         ))
     });
+    let similar_overlay = ctx
+        .show_similar
+        .then(|| render_similar_button(ctx.index, ctx.hit.path.clone(), cx));
+    let has_right_actions = similar_overlay.is_some() || audition_overlay.is_some();
     let preview = render_card_preview(
         ctx.index,
         &ctx.hit,
@@ -1217,8 +1640,16 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
                 .when_some(check_overlay, |frame, check| {
                     frame.child(div().absolute().top_2().left_2().child(check))
                 })
-                .when_some(audition_overlay, |frame, btn| {
-                    frame.child(div().absolute().top_2().right_2().child(btn))
+                .when(has_right_actions, |frame| {
+                    frame.child(
+                        h_flex()
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .gap_1()
+                            .children(similar_overlay)
+                            .children(audition_overlay),
+                    )
                 }),
         )
         .when(ctx.focus == HitFocus::Ringed, |frame| {
@@ -1377,6 +1808,88 @@ fn render_list_meta(
                     .child(snip),
             )
         })
+}
+
+fn render_option_chip(
+    id: &'static str,
+    label: String,
+    on_clear: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let aria: SharedString = format!("Remove filter: {label}").into();
+    h_flex()
+        .id(id)
+        .test_support()
+        .role(Role::Group)
+        .aria_label(label.clone())
+        .items_center()
+        .gap_1()
+        .pl_2()
+        .pr_0p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(theme
+            .muted
+            .opacity(if theme.is_dark() { 0.65 } else { 0.8 }))
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(label),
+        )
+        .child(
+            Button::new((id, 1usize))
+                .xsmall()
+                .compact()
+                .ghost()
+                .icon(IconName::Close)
+                .tooltip("Remove filter")
+                .accessibility_label(aria)
+                .on_click(on_clear),
+        )
+        .into_any_element()
+}
+
+fn render_similar_button(
+    ix: usize,
+    path: PathBuf,
+    cx: &Context<StageSearch>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    div()
+        .id(("search-similar", ix))
+        .test_support()
+        .role(Role::Button)
+        .aria_label("Find similar")
+        .flex_shrink_0()
+        .size_6()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(theme.background.opacity(0.9))
+        .border_1()
+        .border_color(theme.border)
+        .hover(move |s| s.border_color(theme.primary).bg(theme.background))
+        .tooltip(|window, cx| Tooltip::new("Find similar").build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.pivot_similar(path.clone(), cx);
+        }))
+        .child(
+            Icon::new(Icons::Sparkles)
+                .size_3()
+                .text_color(theme.primary),
+        )
 }
 
 fn render_audition_button(
@@ -1827,20 +2340,25 @@ fn render_hit_checkbox(
 }
 
 fn provenance_label(hit: &Hit) -> Option<SharedString> {
-    let mut parts: Vec<&'static str> = Vec::with_capacity(3);
+    let mut parts: Vec<String> = Vec::with_capacity(3);
     if hit.provenance.filename {
-        parts.push("Name");
+        parts.push("Name".to_owned());
     }
     if hit.provenance.lexical {
-        parts.push(if hit.is_audio() { "Tags" } else { "Text" });
+        parts.push(if hit.is_audio() { "Tags" } else { "Text" }.to_owned());
     }
     if hit.provenance.semantic {
-        parts.push(match hit.kind {
+        let kind = match hit.kind {
             MediaKind::Image => "Visual",
             MediaKind::Audio => "Audio",
             MediaKind::Video => "Video",
             MediaKind::Text => "Semantic",
-        });
+        };
+        if let Some(pct) = hit.provenance.score_pct {
+            parts.push(format!("{kind} {pct}%"));
+        } else {
+            parts.push(kind.to_owned());
+        }
     }
     (!parts.is_empty()).then(|| parts.join(" · ").into())
 }
@@ -1857,6 +2375,7 @@ fn provenance_pill(text: SharedString, cx: &App) -> impl IntoElement + use<> {
             .opacity(if theme.is_dark() { 0.82 } else { 0.9 }))
         .border_1()
         .border_color(theme.border)
+        .font_features(TABULAR_FIGURES.clone())
         .text_size(px(10.))
         .line_height(px(12.))
         .text_color(theme.muted_foreground)

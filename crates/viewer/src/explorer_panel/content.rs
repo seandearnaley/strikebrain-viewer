@@ -4,6 +4,8 @@
 mod library;
 mod storage;
 
+pub(in crate::explorer_panel) use library::ActivityBar;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -12,12 +14,15 @@ use futures::StreamExt as _;
 use gpui_kit::{App, Context};
 
 use super::ExplorerPanel;
-use crate::search::{self, DownloadEvent, ModelProfile};
+use crate::search::{self, DownloadEvent, ModelProfile, SearchSettings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DownloadKind {
-    Core(ModelProfile),
-    Audio,
+    Core {
+        profile: ModelProfile,
+        include_media: bool,
+    },
+    Media(ModelProfile),
 }
 
 /// Live model download progress reported to both the sidebar footer and the
@@ -63,12 +68,7 @@ struct BarrierState {
 
 /// Collector passed through [`IndexEvent::StopSearch`] so Stage Search can
 /// stop any active worker and hand back its completion handle before a
-/// background removal or repair task runs.
-///
-/// GPUI delivers `cx.emit` effects asynchronously when the current update
-/// flushes, so `wait_all` waits until the follow-up `cx.defer` seal fires
-/// (strictly after all `StopSearch` subscribers have run) before draining the
-/// registered handles.
+/// background removal, settings switch, or repair task runs.
 #[derive(Clone, Default)]
 pub(crate) struct WorkerBarrier {
     inner: Arc<(Mutex<BarrierState>, Condvar)>,
@@ -128,10 +128,10 @@ pub(crate) enum IndexEvent {
     Reconciled(search::library::ReconcileDelta),
     StopSearch(WorkerBarrier),
     ModelState {
-        profile: ModelProfile,
+        settings: SearchSettings,
         installed: bool,
-        audio_installed: bool,
-        downloading_audio: bool,
+        media_installed: bool,
+        downloading_media: bool,
         downloading: Option<ModelDownloadState>,
     },
 }
@@ -153,10 +153,10 @@ pub(super) struct Content {
     settings_generation: u64,
     store: Option<PathBuf>,
     thumbnail_cache_dir: Option<PathBuf>,
-    profile: ModelProfile,
+    search_settings: SearchSettings,
     configured_profile: Option<ModelProfile>,
     installed: bool,
-    audio_installed: bool,
+    media_installed: bool,
     download: Option<DownloadJob>,
     download_generation: u64,
     download_state: Option<ModelDownloadState>,
@@ -167,10 +167,18 @@ impl Content {
     pub(super) fn new(session: &crate::Session, cx: &mut Context<ExplorerPanel>) -> Self {
         let store = session.search_dir.clone();
         let profile = search::resolve_profile(store.as_deref(), session.model_profile);
+        let search_settings = SearchSettings {
+            profile,
+            compute: session.compute_mode,
+            media_enabled: session.media_indexing.is_enabled(),
+            vision_detail: session.vision_detail,
+        };
         let installed = store
             .as_deref()
             .is_some_and(|dir| search::installed(dir, profile));
-        let audio_installed = store.as_deref().is_some_and(search::audio_installed);
+        let media_installed = store
+            .as_deref()
+            .is_some_and(|dir| search::media_installed(dir, profile));
         Self {
             library: library::Library::new(
                 session.indexing_paused,
@@ -182,10 +190,10 @@ impl Content {
             settings_generation: 0,
             store,
             thumbnail_cache_dir: session.thumbnail_cache_dir.clone(),
-            profile,
+            search_settings,
             configured_profile: session.model_profile,
             installed,
-            audio_installed,
+            media_installed,
             download: None,
             download_generation: 0,
             download_state: None,
@@ -203,6 +211,10 @@ impl Content {
 impl ExplorerPanel {
     pub(crate) const fn configured_model_profile(&self) -> Option<ModelProfile> {
         self.content.configured_profile
+    }
+
+    pub(crate) const fn search_settings(&self) -> SearchSettings {
+        self.content.search_settings
     }
 
     pub(crate) fn set_search_listening(&mut self, active: bool) {
@@ -234,16 +246,26 @@ impl ExplorerPanel {
         barrier
     }
 
-    /// Starts downloading (or repairing) the active semantic search model profile
-    /// on a worker thread, streaming progress to both the sidebar footer and Stage Search.
+    /// Starts downloading (or repairing) the active semantic search model pack
+    /// (plus its paired media projector when media indexing is enabled).
     pub(crate) fn start_model_download(&mut self, cx: &mut Context<Self>) {
-        self.start_download(DownloadKind::Core(self.content.profile), cx);
+        let settings = self.content.search_settings;
+        self.start_download(
+            DownloadKind::Core {
+                profile: settings.profile,
+                include_media: settings.media_enabled,
+            },
+            cx,
+        );
     }
 
-    /// Starts downloading (or repairing) the optional Compact (Q8) audio encoder
-    /// module on a worker thread.
-    pub(crate) fn start_audio_download(&mut self, cx: &mut Context<Self>) {
-        self.start_download(DownloadKind::Audio, cx);
+    /// Starts downloading (or repairing) only the paired multimodal media
+    /// projector (`mmproj`) for the active profile.
+    pub(crate) fn start_media_download(&mut self, cx: &mut Context<Self>) {
+        self.start_download(
+            DownloadKind::Media(self.content.search_settings.profile),
+            cx,
+        );
     }
 
     fn start_download(&mut self, kind: DownloadKind, cx: &mut Context<Self>) {
@@ -268,14 +290,17 @@ impl ExplorerPanel {
             .spawn(move || {
                 barrier.wait_all();
                 let outcome = match kind {
-                    DownloadKind::Core(profile) => {
-                        search::install_model(&store, profile, &cancel, |event| {
+                    DownloadKind::Core {
+                        profile,
+                        include_media,
+                    } => search::install_model(&store, profile, include_media, &cancel, |event| {
+                        let _alive = updates.unbounded_send(Ok(Some(event)));
+                    }),
+                    DownloadKind::Media(profile) => {
+                        search::install_media(&store, profile, &cancel, |event| {
                             let _alive = updates.unbounded_send(Ok(Some(event)));
                         })
                     }
-                    DownloadKind::Audio => search::install_audio(&store, &cancel, |event| {
-                        let _alive = updates.unbounded_send(Ok(Some(event)));
-                    }),
                 };
                 let _done = tx.unbounded_send(outcome.map(|_| None).map_err(|e| format!("{e:#}")));
             });
@@ -351,13 +376,20 @@ impl ExplorerPanel {
             Ok(None) => {
                 let finished_kind = self.content.download.take().map(|job| job.kind);
                 self.content.download_state = None;
+                let active_profile = self.content.search_settings.profile;
                 match finished_kind {
-                    Some(DownloadKind::Core(profile)) if profile == self.content.profile => {
+                    Some(DownloadKind::Core {
+                        profile,
+                        include_media,
+                    }) if profile == active_profile => {
                         self.content.installed = true;
+                        if include_media {
+                            self.content.media_installed = true;
+                        }
                     }
-                    Some(DownloadKind::Audio) => {
-                        self.content.audio_installed = true;
-                        self.requeue_library_for_audio();
+                    Some(DownloadKind::Media(profile)) if profile == active_profile => {
+                        self.content.media_installed = true;
+                        self.requeue_library_for_settings();
                     }
                     _ => {}
                 }
@@ -373,37 +405,66 @@ impl ExplorerPanel {
     }
 
     pub(super) fn emit_model_state(&self, cx: &mut Context<Self>) {
-        let downloading_audio = self
+        let downloading_media = self
             .content
             .download
             .as_ref()
-            .is_some_and(|job| job.kind == DownloadKind::Audio);
+            .is_some_and(|job| matches!(job.kind, DownloadKind::Media(_)));
         cx.emit(IndexEvent::ModelState {
-            profile: self.content.profile,
+            settings: self.content.search_settings,
             installed: self.content.installed,
-            audio_installed: self.content.audio_installed,
-            downloading_audio,
+            media_installed: self.content.media_installed,
+            downloading_media,
             downloading: self.content.download_state.clone(),
         });
+    }
+
+    pub(in crate::explorer_panel) fn download_progress_bar(&self) -> Option<ActivityBar> {
+        match self.content.download_state.as_ref()? {
+            ModelDownloadState::Progress { bytes, status } => {
+                let total = match self.content.download.as_ref().map(|job| job.kind) {
+                    Some(DownloadKind::Core {
+                        profile,
+                        include_media,
+                    }) => search::total(profile, include_media),
+                    Some(DownloadKind::Media(profile)) => search::media_total(profile),
+                    None => 0,
+                };
+                if status.is_some() || total == 0 {
+                    Some(ActivityBar::Indeterminate)
+                } else {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        clippy::cast_possible_truncation,
+                        reason = "download byte ratio is clamped to 0..=100 for progress bar"
+                    )]
+                    let pct = ((*bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                    Some(ActivityBar::Determinate(pct))
+                }
+            }
+            ModelDownloadState::Error(_) => None,
+        }
     }
 
     pub(in crate::explorer_panel) fn download_activity(
         &self,
         cx: &Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
-        use gpui_kit::IntoElement as _;
-        let is_audio = self
+        use gpui_kit::component::spinner::Spinner;
+        use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
+        use gpui_kit::{IntoElement as _, ParentElement as _, Styled as _};
+        let is_media = self
             .content
             .download
             .as_ref()
-            .is_some_and(|job| job.kind == DownloadKind::Audio);
+            .is_some_and(|job| matches!(job.kind, DownloadKind::Media(_)));
         let label = match self.content.download_state.as_ref()? {
             ModelDownloadState::Progress {
                 status: Some(s), ..
             } => s.clone(),
             ModelDownloadState::Progress { bytes, .. } => {
-                if is_audio {
-                    format!("Downloading audio encoder · {} MB", bytes / 1_000_000)
+                if is_media {
+                    format!("Downloading media encoder · {} MB", bytes / 1_000_000)
                 } else {
                     format!("Downloading model · {} MB", bytes / 1_000_000)
                 }
@@ -411,7 +472,17 @@ impl ExplorerPanel {
             ModelDownloadState::Error(_) => return None,
         };
         Some(
-            crate::title_bar::activity_label("search-activity", label.into(), cx)
+            h_flex()
+                .min_w_0()
+                .flex_1()
+                .items_center()
+                .gap_1p5()
+                .child(Spinner::new().xsmall().color(cx.theme().muted_foreground))
+                .child(crate::title_bar::activity_label(
+                    "search-activity",
+                    label.into(),
+                    cx,
+                ))
                 .into_any_element(),
         )
     }

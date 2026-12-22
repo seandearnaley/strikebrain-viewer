@@ -46,7 +46,7 @@ pub(super) struct Journal {
 fn is_buffered_event(event: &str) -> bool {
     matches!(
         event,
-        "text_progress" | "hybrid_phase1" | "hybrid_phase2" | "document_encoded"
+        "encoding" | "text_progress" | "hybrid_phase1" | "hybrid_phase2" | "document_encoded"
     )
 }
 

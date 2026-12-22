@@ -6,25 +6,25 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogEntrance, DialogFooter};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, px,
+    ParentElement as _, Render, Styled as _, Subscription, TestSupportExt as _, Window, div, px,
 };
 
 use super::ExplorerPanel;
-use crate::search::{self, ModelProfile, ModelStatus};
+use crate::search::{self, ComputeMode, ModelProfile, ModelStatus, SearchSettings, VisionDetail};
 use crate::stage::gallery::disk_cache;
 
 #[derive(Clone)]
 pub(super) enum Remove {
     Model,
     Partial,
-    Audio,
-    AudioPartial,
+    Media,
+    MediaPartial,
     Index(PathBuf),
     Thumbnails,
 }
@@ -36,35 +36,32 @@ pub(super) enum Settings {
 }
 
 pub(super) struct Storage {
-    profile: ModelProfile,
+    settings: SearchSettings,
     model: ModelStatus,
     partial: u64,
-    audio: ModelStatus,
-    audio_partial: u64,
+    media: ModelStatus,
+    media_partial: u64,
     indexes: Vec<search::StoredIndex>,
     log: Option<PathBuf>,
     thumbnails: Option<u64>,
 }
 
 impl Storage {
-    fn read(dir: &Path, profile: ModelProfile, thumb_dir: Option<&Path>) -> anyhow::Result<Self> {
+    fn read(
+        dir: &Path,
+        settings: SearchSettings,
+        thumb_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let profile = settings.profile;
         Ok(Self {
-            profile,
+            settings,
             log: search::diagnostics_path(dir)
                 .try_exists()?
                 .then(|| search::diagnostics_path(dir)),
             model: search::model_status(dir, profile),
             partial: search::partial_bytes(dir, profile)?,
-            audio: if profile.supports_audio() {
-                search::audio_status(dir)
-            } else {
-                ModelStatus::Missing
-            },
-            audio_partial: if profile.supports_audio() {
-                search::audio_partial_bytes(dir)?
-            } else {
-                0
-            },
+            media: search::media_status(dir, profile),
+            media_partial: search::media_partial_bytes(dir, profile)?,
             indexes: search::catalog(dir, profile)?,
             thumbnails: thumb_dir.map(disk_cache::disk_usage),
         })
@@ -73,7 +70,7 @@ impl Storage {
 
 /// Reactive body rendered inside the native Index Settings `Dialog`. Observing
 /// `ExplorerPanel` keeps the dialog live as background reads, deletions,
-/// profile switches, and indexing progress complete without reopening the overlay.
+/// settings switches, and indexing progress complete without reopening the overlay.
 struct IndexSettingsView {
     panel: Entity<ExplorerPanel>,
     _observe: Subscription,
@@ -130,7 +127,7 @@ impl ExplorerPanel {
             let on_done = on_done.clone();
             dialog
                 .title("Index Settings")
-                .width(px(500.))
+                .width(px(540.))
                 .centered()
                 .entrance(DialogEntrance::None)
                 .on_close(move |_, _, cx| {
@@ -153,32 +150,87 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    /// Switches the active `EmbeddingGemma` 2 profile, unloads any resident model
-    /// for the old profile, persists the selection, and reloads Index Settings.
+    /// Switches the active `EmbeddingGemma` 2 precision profile, unloads any
+    /// resident worker, persists the selection, and reloads Index Settings.
     pub(super) fn select_model_profile(&mut self, profile: ModelProfile, cx: &mut Context<Self>) {
-        if self.content.profile == profile {
+        if self.content.search_settings.profile == profile {
             return;
         }
         self.content.stop_download();
         let barrier = Self::stop_search(cx);
         self.reset_library_for_profile_switch();
-        self.content.profile = profile;
+        self.content.search_settings.profile = profile;
         self.content.configured_profile = Some(profile);
         self.content.installed = self
             .content
             .store
             .as_deref()
             .is_some_and(|dir| search::installed(dir, profile));
+        self.content.media_installed = self
+            .content
+            .store
+            .as_deref()
+            .is_some_and(|dir| search::media_installed(dir, profile));
         self.state.update(cx, |_, cx| cx.notify());
         self.emit_model_state(cx);
         cx.emit(super::IndexEvent::Reconciled(
             search::library::ReconcileDelta::ReloadAll,
         ));
+        self.reload_after_settings_change(barrier, cx);
+    }
 
+    /// Switches hardware compute (`Auto (GPU)` / `CPU`) without invalidating
+    /// folder indexes: GPU and CPU share identical vector namespaces.
+    pub(super) fn select_compute_mode(&mut self, compute: ComputeMode, cx: &mut Context<Self>) {
+        if self.content.search_settings.compute == compute {
+            return;
+        }
+        let barrier = Self::stop_search(cx);
+        self.stop_active_library();
+        self.content.search_settings.compute = compute;
+        self.state.update(cx, |_, cx| cx.notify());
+        self.emit_model_state(cx);
+        self.reload_after_settings_change(barrier, cx);
+    }
+
+    /// Switches vision soft-token detail (`Fast` / `Balanced` / `Detailed`),
+    /// restarting the worker and re-queuing folders so only affected media
+    /// re-encodes while text and audio stay cached.
+    pub(super) fn select_vision_detail(&mut self, detail: VisionDetail, cx: &mut Context<Self>) {
+        if self.content.search_settings.vision_detail == detail {
+            return;
+        }
+        let barrier = Self::stop_search(cx);
+        self.content.search_settings.vision_detail = detail;
+        self.requeue_library_for_settings();
+        self.state.update(cx, |_, cx| cx.notify());
+        self.emit_model_state(cx);
+        self.reload_after_settings_change(barrier, cx);
+    }
+
+    /// Toggles multimodal media indexing (images, audio, and video).
+    pub(super) fn set_media_indexing(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.content.search_settings.media_enabled == enabled {
+            return;
+        }
+        let barrier = Self::stop_search(cx);
+        self.content.search_settings.media_enabled = enabled;
+        self.requeue_library_for_settings();
+        self.state.update(cx, |_, cx| cx.notify());
+        self.emit_model_state(cx);
+        self.reload_after_settings_change(barrier, cx);
+    }
+
+    fn reload_after_settings_change(
+        &mut self,
+        barrier: super::WorkerBarrier,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dir) = self.content.store.clone() else {
             cx.notify();
             return;
         };
+        let settings = self.content.search_settings;
         let thumb_dir = self.content.thumbnail_cache_dir.clone();
         self.content.settings_generation += 1;
         let generation = self.content.settings_generation;
@@ -190,7 +242,7 @@ impl ExplorerPanel {
         let task = cx.background_spawn(async move {
             barrier.wait_all();
             search::unload_store(&dir);
-            Storage::read(&dir, profile, thumb_dir.as_deref())
+            Storage::read(&dir, settings, thumb_dir.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let storage = task.await;
@@ -203,7 +255,8 @@ impl ExplorerPanel {
                 this.content.settings = Some(match storage {
                     Ok(storage) => {
                         this.content.installed = storage.model == ModelStatus::Installed;
-                        this.content.audio_installed = storage.audio == ModelStatus::Installed;
+                        this.content.media_installed =
+                            this.content.installed && storage.media == ModelStatus::Installed;
                         this.emit_model_state(cx);
                         Settings::Storage(storage)
                     }
@@ -223,14 +276,15 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
-        let profile = self.content.profile;
+        let settings = self.content.search_settings;
+        let profile = settings.profile;
         let thumb_dir = self.content.thumbnail_cache_dir.clone();
         let mut barrier = super::WorkerBarrier::sealed();
         if let Some(action) = &remove
             && !matches!(action, Remove::Thumbnails)
         {
             self.content.stop_download();
-            if matches!(action, Remove::Model | Remove::Audio | Remove::Index(_)) {
+            if matches!(action, Remove::Model | Remove::Media | Remove::Index(_)) {
                 barrier = Self::stop_search(cx);
             }
             if self.suspend_for_removal(action) {
@@ -248,10 +302,10 @@ impl ExplorerPanel {
             barrier.wait_all();
             match remove {
                 Some(Remove::Model) => search::remove_model(&dir, profile)?,
-                Some(Remove::Audio) => search::remove_audio(&dir)?,
+                Some(Remove::Media) => search::remove_media(&dir, profile)?,
                 Some(Remove::Index(path)) => search::delete_index(&path)?,
                 Some(Remove::Partial) => search::discard(&dir, profile)?,
-                Some(Remove::AudioPartial) => search::discard_audio(&dir)?,
+                Some(Remove::MediaPartial) => search::discard_media(&dir, profile)?,
                 Some(Remove::Thumbnails) => {
                     if let Some(thumb_dir) = &thumb_dir {
                         disk_cache::clear(thumb_dir)?;
@@ -259,7 +313,7 @@ impl ExplorerPanel {
                 }
                 None => {}
             }
-            Storage::read(&dir, profile, thumb_dir.as_deref())
+            Storage::read(&dir, settings, thumb_dir.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let storage = task.await;
@@ -283,7 +337,8 @@ impl ExplorerPanel {
                 this.content.settings = Some(match storage {
                     Ok(storage) => {
                         this.content.installed = storage.model == ModelStatus::Installed;
-                        this.content.audio_installed = storage.audio == ModelStatus::Installed;
+                        this.content.media_installed =
+                            this.content.installed && storage.media == ModelStatus::Installed;
                         this.emit_model_state(cx);
                         Settings::Storage(storage)
                     }
@@ -319,6 +374,7 @@ impl ExplorerPanel {
 
     fn storage_controls(&self, panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
         let installed = storage.model == ModelStatus::Installed;
+        let settings = storage.settings;
         let top_row = h_flex()
             .items_center()
             .justify_between()
@@ -333,39 +389,48 @@ impl ExplorerPanel {
                     .on_click(move |_, _, cx| cx.reveal_path(&path))
             }));
 
-        let model_header = h_flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Local model"),
-            )
-            .child(Self::profile_switcher(panel, storage.profile));
-
-        let show_audio_row =
-            storage.profile.supports_audio() && storage.model == ModelStatus::Installed;
+        let show_media_row = storage.model == ModelStatus::Installed
+            && (settings.media_enabled
+                || storage.media != ModelStatus::Missing
+                || storage.media_partial > 0);
 
         v_flex()
             .id("search-storage")
             .test_support()
-            .max_h(px(440.))
-            .overflow_y_scroll()
             .gap_3()
             .text_sm()
             .child(top_row)
             .children(self.source_states(panel, &storage.indexes, installed, cx))
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap_2p5()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .pt_3()
-                    .child(model_header)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Local model"),
+                    )
+                    .child(Self::setting_row(
+                        "Model",
+                        Self::profile_switcher(panel, settings.profile),
+                        cx,
+                    ))
+                    .child(Self::setting_row(
+                        "Compute",
+                        Self::compute_switcher(panel, settings.compute),
+                        cx,
+                    ))
+                    .child(Self::setting_row(
+                        "Image detail",
+                        Self::vision_switcher(panel, settings.vision_detail),
+                        cx,
+                    ))
+                    .child(Self::media_toggle(panel, settings.media_enabled))
                     .child(Self::model_controls(panel, storage, cx))
-                    .children(show_audio_row.then(|| Self::audio_controls(panel, storage, cx))),
+                    .children(show_media_row.then(|| Self::media_controls(panel, storage, cx))),
             )
             .children(storage.thumbnails.map(|bytes| {
                 v_flex()
@@ -384,10 +449,26 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
+    fn setting_row(label: &'static str, control: AnyElement, cx: &App) -> AnyElement {
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(control)
+            .into_any_element()
+    }
+
     fn profile_switcher(panel: &Entity<Self>, active: ModelProfile) -> AnyElement {
         let buttons = ModelProfile::ALL.map(|profile| {
             let id = match profile {
-                ModelProfile::CompactQ8 => "profile-compact-q8",
+                ModelProfile::CompactQ4 => "profile-compact-q4",
+                ModelProfile::BalancedQ8 => "profile-balanced-q8",
                 ModelProfile::FullBf16 => "profile-full-bf16",
             };
             let switch_panel = panel.clone();
@@ -404,6 +485,65 @@ impl ExplorerPanel {
             .small()
             .outline()
             .children(buttons)
+            .into_any_element()
+    }
+
+    fn compute_switcher(panel: &Entity<Self>, active: ComputeMode) -> AnyElement {
+        let buttons = ComputeMode::ALL.map(|mode| {
+            let id = match mode {
+                ComputeMode::Auto => "compute-auto",
+                ComputeMode::Cpu => "compute-cpu",
+            };
+            let switch_panel = panel.clone();
+            Button::new(id)
+                .label(mode.label())
+                .selected(mode == active)
+                .on_click(move |_, _, cx| {
+                    switch_panel.update(cx, |this, cx| {
+                        this.select_compute_mode(mode, cx);
+                    });
+                })
+        });
+        ButtonGroup::new("compute-mode")
+            .small()
+            .outline()
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn vision_switcher(panel: &Entity<Self>, active: VisionDetail) -> AnyElement {
+        let buttons = VisionDetail::ALL.map(|detail| {
+            let id = match detail {
+                VisionDetail::Fast => "vision-fast",
+                VisionDetail::Balanced => "vision-balanced",
+                VisionDetail::Detailed => "vision-detailed",
+            };
+            let switch_panel = panel.clone();
+            Button::new(id)
+                .label(detail.label())
+                .selected(detail == active)
+                .on_click(move |_, _, cx| {
+                    switch_panel.update(cx, |this, cx| {
+                        this.select_vision_detail(detail, cx);
+                    });
+                })
+        });
+        ButtonGroup::new("vision-detail")
+            .small()
+            .outline()
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn media_toggle(panel: &Entity<Self>, enabled: bool) -> AnyElement {
+        let panel = panel.clone();
+        Switch::new("media-indexing-toggle")
+            .small()
+            .checked(enabled)
+            .label("Images, audio & video")
+            .on_change(move |checked, _, cx| {
+                panel.update(cx, |this, cx| this.set_media_indexing(*checked, cx));
+            })
             .into_any_element()
     }
 
@@ -451,34 +591,47 @@ impl ExplorerPanel {
 
     fn model_controls(panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        let total = search::total(storage.profile);
-        let installed_bytes =
-            if storage.profile.supports_audio() && storage.audio == ModelStatus::Installed {
-                total + search::audio_total()
-            } else {
-                total
-            };
-        let modalities =
-            if storage.profile.supports_audio() && storage.audio == ModelStatus::Installed {
-                "Text, Images, Audio"
-            } else {
-                "Text, Images"
-            };
+        let profile = storage.settings.profile;
+        let core_bytes = search::core_total(profile);
+        let media_active =
+            storage.settings.media_enabled && storage.media == ModelStatus::Installed;
+        let installed_bytes = if storage.media == ModelStatus::Installed {
+            core_bytes + search::media_total(profile)
+        } else {
+            core_bytes
+        };
+        let download_bytes = search::total(
+            profile,
+            storage.settings.media_enabled && storage.media != ModelStatus::Installed,
+        );
+        let active_modalities = if media_active {
+            "Text, Images, Audio, Video"
+        } else {
+            "Text only"
+        };
+        let planned_modalities = if storage.settings.media_enabled {
+            "Text, Images, Audio, Video"
+        } else {
+            "Text only"
+        };
         let (detail, detail_color) = match storage.model {
             ModelStatus::Installed => (
                 format!(
-                    "Installed · {} · {modalities}",
+                    "Installed · {} · {active_modalities}",
                     explorer::format_size(installed_bytes)
                 ),
                 theme.muted_foreground,
             ),
             ModelStatus::Damaged => ("Model files incomplete or damaged".into(), theme.warning),
             ModelStatus::Missing => (
-                format!("{} MB download · Text, Images", total.div_ceil(1_000_000)),
+                format!(
+                    "{} MB download · {planned_modalities}",
+                    download_bytes.div_ceil(1_000_000)
+                ),
                 theme.muted_foreground,
             ),
         };
-        let actions = Self::model_actions(panel, storage, installed_bytes);
+        let actions = Self::model_actions(panel, storage, core_bytes);
         h_flex()
             .items_center()
             .justify_between()
@@ -488,14 +641,14 @@ impl ExplorerPanel {
                     .min_w_0()
                     .flex_1()
                     .gap_0p5()
-                    .child(format!("EmbeddingGemma 2 · {}", storage.profile.label()))
+                    .child(format!("EmbeddingGemma 2 · {}", profile.label()))
                     .child(div().text_xs().text_color(detail_color).child(detail)),
             )
             .child(actions)
             .into_any_element()
     }
 
-    fn model_actions(panel: &Entity<Self>, storage: &Storage, installed_bytes: u64) -> AnyElement {
+    fn model_actions(panel: &Entity<Self>, storage: &Storage, core_bytes: u64) -> AnyElement {
         let mut actions = h_flex().items_center().gap_2().flex_wrap();
         match storage.model {
             ModelStatus::Installed => {
@@ -503,7 +656,7 @@ impl ExplorerPanel {
                     panel,
                     Remove::Model,
                     "Remove Model",
-                    installed_bytes,
+                    core_bytes,
                     "remove-model",
                 ));
             }
@@ -564,81 +717,81 @@ impl ExplorerPanel {
         actions.into_any_element()
     }
 
-    fn audio_controls(panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
+    fn media_controls(panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        let total = search::audio_total();
-        let (detail, detail_color) = match storage.audio {
+        let total = search::media_total(storage.settings.profile);
+        let (detail, detail_color) = match storage.media {
             ModelStatus::Installed => (
                 format!("Installed · {}", explorer::format_size(total)),
                 theme.muted_foreground,
             ),
-            ModelStatus::Damaged => ("Audio encoder incomplete or damaged".into(), theme.warning),
+            ModelStatus::Damaged => ("Media encoder incomplete or damaged".into(), theme.warning),
             ModelStatus::Missing => (
                 format!("{} MB download", total.div_ceil(1_000_000)),
                 theme.muted_foreground,
             ),
         };
         let mut actions = h_flex().items_center().gap_2().flex_wrap();
-        match storage.audio {
+        match storage.media {
             ModelStatus::Installed => {
                 actions = actions.child(Self::confirm_remove(
                     panel,
-                    Remove::Audio,
-                    "Remove Audio",
+                    Remove::Media,
+                    "Remove Media",
                     total,
-                    "remove-audio",
+                    "remove-media",
                 ));
             }
             ModelStatus::Damaged => {
                 let repair_panel = panel.clone();
                 actions = actions
                     .child(
-                        Button::new("repair-audio")
+                        Button::new("repair-media")
                             .small()
                             .primary()
-                            .label("Repair Audio")
+                            .label("Repair Media")
                             .on_click(move |_, window, cx| {
                                 repair_panel.update(cx, |this, cx| {
                                     this.content.settings = None;
-                                    this.start_audio_download(cx);
+                                    this.start_media_download(cx);
                                 });
                                 window.close_dialog(cx);
                             }),
                     )
                     .child(Self::confirm_remove(
                         panel,
-                        Remove::Audio,
-                        "Remove Damaged Audio",
+                        Remove::Media,
+                        "Remove Damaged Media",
                         0,
-                        "remove-audio",
+                        "remove-media",
                     ));
             }
             ModelStatus::Missing => {
                 let start_panel = panel.clone();
                 actions = actions.child(
-                    Button::new("download-audio")
+                    Button::new("download-media")
                         .small()
                         .ghost()
-                        .label(if storage.audio_partial == 0 {
-                            "Download Audio"
+                        .label(if storage.media_partial == 0 {
+                            "Download Media"
                         } else {
-                            "Resume Audio"
+                            "Resume Media"
                         })
                         .on_click(move |_, window, cx| {
                             start_panel.update(cx, |this, cx| {
                                 this.content.settings = None;
-                                this.start_audio_download(cx);
+                                this.start_media_download(cx);
                             });
                             window.close_dialog(cx);
                         }),
                 );
-                if storage.audio_partial > 0 {
+                if storage.media_partial > 0 {
                     actions = actions.child(Self::confirm_remove(
                         panel,
-                        Remove::AudioPartial,
-                        "Discard Audio Download",
-                        storage.audio_partial,
-                        "discard-audio-part",
+                        Remove::MediaPartial,
+                        "Discard Media Download",
+                        storage.media_partial,
+                        "discard-media-part",
                     ));
                 }
             }
@@ -652,7 +805,7 @@ impl ExplorerPanel {
                     .min_w_0()
                     .flex_1()
                     .gap_0p5()
-                    .child("Audio encoder")
+                    .child("Media encoder")
                     .child(div().text_xs().text_color(detail_color).child(detail)),
             )
             .child(actions)
@@ -674,15 +827,15 @@ pub(super) fn open_confirm_dialog(
             "Search will need a new download. Folder indexes are kept.",
             "Remove",
         ),
-        Remove::Audio => (
-            "Audio indexing will require downloading the audio encoder again.",
+        Remove::Media => (
+            "Image, audio, and video indexing will require downloading the media encoder again.",
             "Remove",
         ),
         Remove::Index(_) => (
             "Automatic indexing resumes when this folder is reopened.",
             "Remove",
         ),
-        Remove::Partial | Remove::AudioPartial => {
+        Remove::Partial | Remove::MediaPartial => {
             ("Saved download progress will be discarded.", "Remove")
         }
         Remove::Thumbnails => ("Thumbnails regenerate when folders are browsed.", "Clear"),

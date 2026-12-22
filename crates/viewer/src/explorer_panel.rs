@@ -20,13 +20,14 @@ use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    UniformListScrollHandle, Window, div, point, prelude::*, uniform_list,
+    UniformListScrollHandle, Window, div, point, prelude::*, px, uniform_list,
 };
 
 use crate::keys::{
@@ -666,9 +667,13 @@ impl ExplorerPanel {
                         .into_any_element()
                 })
             });
+        let progress_bar = self
+            .library_progress_bar()
+            .or_else(|| self.download_progress_bar());
         h_flex()
             .id("sidebar-footer")
             .test_support()
+            .relative()
             .flex_shrink_0()
             .h_7()
             .px_2()
@@ -677,6 +682,21 @@ impl ExplorerPanel {
             .justify_between()
             .border_t_1()
             .border_color(theme.sidebar_border)
+            .when_some(progress_bar, |footer, bar| {
+                let indicator = match bar {
+                    content::ActivityBar::Indeterminate => {
+                        Progress::new("sidebar-activity-progress")
+                            .loading(true)
+                            .h(px(2.))
+                    }
+                    content::ActivityBar::Determinate(pct) => {
+                        Progress::new("sidebar-activity-progress")
+                            .value(pct)
+                            .h(px(2.))
+                    }
+                };
+                footer.child(div().absolute().left_0().right_0().top_0().child(indicator))
+            })
             .child(
                 div()
                     .min_w_0()

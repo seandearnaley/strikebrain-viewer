@@ -25,7 +25,7 @@ pub use launch::{open_main_window, path_from_url};
 pub use persist::{
     APP_ID, Plan, STATE_FILE_VAR, Saved, SavedView, SavedWindow, StateStore, fit, plan_launch,
 };
-pub use search::ModelProfile;
+pub use search::{ComputeMode, MediaIndexing, ModelProfile, SearchSettings, VisionDetail};
 pub use stage::{GalleryProbe, StageProbe};
 pub use state::{
     AppState, FolderLayout, Launch, ScanStatus, StageView, StateOptions, TILE_SIZE_DEFAULT,
@@ -46,6 +46,10 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &keys::Hide, cx| cx.hide());
     cx.on_action(|_: &keys::HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &keys::ShowAll, cx| cx.unhide_other_apps());
+    cx.on_app_quit(|_| async {
+        search::unload_all();
+    })
+    .detach();
     menus::install(menus::MenuBar::default(), cx);
     theme::install(cx);
 }

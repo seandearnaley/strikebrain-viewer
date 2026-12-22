@@ -50,6 +50,7 @@ impl Related {
                     continue;
                 }
                 let db = Connection::open_with_flags(&*db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let _timeout = db.busy_timeout(std::time::Duration::from_secs(5));
                 self.open = Some((db_path.clone(), db, lock));
             }
             let (_, db, _) = self.open.as_ref().expect("opened the related index");

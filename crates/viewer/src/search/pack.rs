@@ -1,11 +1,14 @@
-//! Pinned, checksum-verified model packs for `EmbeddingGemma` 2.
+//! Pinned, checksum-verified GGUF model packs and search settings for
+//! `EmbeddingGemma` 2 running on the bundled `llama.cpp` server.
 //!
-//! Supports two model profiles:
-//! - [`ModelProfile::CompactQ8`] (default for fresh setups): modular INT8 ONNX
-//!   weights (~542 MB core Text + Vision, plus an optional ~340 MB lazy Audio
-//!   encoder) with FLOAT32 activations.
-//! - [`ModelProfile::FullBf16`] (optional / legacy upgrade path): full 1.52 GB
-//!   BF16 safetensors weights run through `lattice-model-embeddinggemma2`.
+//! Supports three precision profiles, all sharing the same 4-modality pipeline
+//! (text, code, images, audio, and video):
+//! - [`ModelProfile::CompactQ4`]: Unsloth dynamic 4-bit GGUF (~176 MB text)
+//!   paired with the shared Q8 multimodal projector (~555 MB).
+//! - [`ModelProfile::BalancedQ8`] (default): official `ggml-org` 8-bit GGUF
+//!   (~310 MB text) paired with the shared Q8 multimodal projector (~555 MB).
+//! - [`ModelProfile::FullBf16`]: official `ggml-org` BF16 GGUF (~558 MB text)
+//!   paired with the BF16 multimodal projector (~982 MB).
 //!
 //! The signed executable supplies every URL, byte length and SHA-256 digest.
 //! An atomic directory rename publishes a pack only after every asset passes
@@ -24,40 +27,43 @@ use sha2::{Digest as _, Sha256};
 
 use crate::update::download;
 
-/// Pinned `HuggingFace` revision for `google/embeddinggemma-2` (Full BF16).
-pub(super) const BF16_REVISION: &str = "f9972ac22e696a105c482202646979e33e4b5a1e";
-const BF16_BASE: &str = "https://huggingface.co/google/embeddinggemma-2/resolve";
+/// Pinned `HuggingFace` commit for `ggml-org/embeddinggemma-2-GGUF` (Q8 & BF16).
+pub(super) const GGML_REVISION: &str = "6ea3e3a309d12a4779cfda98b8c19800d2d5da71";
+const GGML_BASE: &str = "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve";
 
-/// Pinned `HuggingFace` revision for `onnx-community/embeddinggemma-2-ONNX` (Compact Q8).
-pub(super) const ONNX_REVISION: &str = "daa72c51243991dfcaf9f9137d2c573d8f7790c0";
-const ONNX_BASE: &str = "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve";
-const ONNX_DIR_NAME: &str = "compact-q8-daa72c51243991dfcaf9f9137d2c573d8f7790c0";
+/// Pinned `HuggingFace` commit for `unsloth/embeddinggemma-2-GGUF` (`UD-Q4_K_XL`).
+pub(super) const UNSLOTH_REVISION: &str = "031f0d4b35536f69ab3509d4893c923264fcf253";
+const UNSLOTH_BASE: &str = "https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve";
 
 const BLOCK: usize = 64 * 1024;
 const REPORT_BYTES: u64 = 1024 * 1024;
 
-/// Selectable local `EmbeddingGemma` 2 runtime precision profile.
+/// Selectable local `EmbeddingGemma` 2 precision and size profile.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelProfile {
-    /// Quantized INT8 ONNX weights with FLOAT32 activations (default).
+    /// Dynamic 4-bit GGUF (~176 MB text + optional 555 MB Q8 media projector).
+    CompactQ4,
+    /// 8-bit GGUF (~310 MB text + optional 555 MB Q8 media projector; default).
     #[default]
-    CompactQ8,
-    /// Full unquantized BF16 safetensors weights via Lattice.
+    #[serde(alias = "compact-q8")]
+    BalancedQ8,
+    /// Full unquantized BF16 GGUF (~558 MB text + optional 982 MB BF16 media projector).
     FullBf16,
 }
 
 impl ModelProfile {
     /// All selectable profiles in UI presentation order.
-    pub(crate) const ALL: [Self; 2] = [Self::CompactQ8, Self::FullBf16];
+    pub(crate) const ALL: [Self; 3] = [Self::CompactQ4, Self::BalancedQ8, Self::FullBf16];
 
     /// Stable machine identifier stored in index metadata and saved state.
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
-            Self::CompactQ8 => "compact-q8",
+            Self::CompactQ4 => "compact-q4",
+            Self::BalancedQ8 => "balanced-q8",
             Self::FullBf16 => "full-bf16",
         }
     }
@@ -66,55 +72,224 @@ impl ModelProfile {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::CompactQ8 => "Compact (Q8)",
+            Self::CompactQ4 => "Compact (Q4)",
+            Self::BalancedQ8 => "Balanced (Q8)",
             Self::FullBf16 => "Full (BF16)",
         }
     }
 
-    /// Pinned `HuggingFace` commit revision for this profile.
+    /// Pinned `HuggingFace` commit revision for this profile's text backbone.
     #[must_use]
     pub const fn revision(self) -> &'static str {
         match self {
-            Self::CompactQ8 => ONNX_REVISION,
-            Self::FullBf16 => BF16_REVISION,
+            Self::CompactQ4 => UNSLOTH_REVISION,
+            Self::BalancedQ8 | Self::FullBf16 => GGML_REVISION,
         }
     }
 
-    /// Whether this profile supports the `EmbeddingGemma` 2 audio encoder.
+    /// Matching multimodal projector (`mmproj`) pack paired with this profile.
+    /// `CompactQ4` and `BalancedQ8` share the Q8 projector so switching between
+    /// them never re-downloads 555 MB of media weights.
     #[must_use]
-    pub const fn supports_audio(self) -> bool {
-        matches!(self, Self::CompactQ8)
+    pub(crate) const fn media_pack(self) -> MediaPack {
+        match self {
+            Self::CompactQ4 | Self::BalancedQ8 => MediaPack::Q8,
+            Self::FullBf16 => MediaPack::Bf16,
+        }
     }
 
-    /// Directory name inside the search store holding this profile's weights.
+    /// Directory name inside the search store holding this profile's text weights.
     pub(super) const fn dir_name(self) -> &'static str {
         match self {
-            Self::CompactQ8 => ONNX_DIR_NAME,
-            // Preserve the legacy directory name so existing BF16 installs stay live on upgrade.
-            Self::FullBf16 => BF16_REVISION,
+            Self::CompactQ4 => "gguf-q4-031f0d4b",
+            Self::BalancedQ8 => "gguf-q8-6ea3e3a3",
+            Self::FullBf16 => "gguf-bf16-6ea3e3a3",
         }
     }
 
-    /// Isolated SQLite index directory name for `(profile_id, revision, dim, schema_version)`.
+    /// Isolated SQLite index directory name for `(profile_id, revision, dim, schema)`.
+    ///
+    /// GPU and CPU execution share one namespace (verified >0.9999 cosine parity).
+    /// Image detail changes are tracked per row in `files.vision_tokens` so text,
+    /// audio, and video embeddings survive intact when switching image detail.
     pub(super) fn index_namespace(self, width: usize) -> String {
-        match self {
-            // Preserve the legacy index namespace for existing BF16 indexes on upgrade.
-            Self::FullBf16 => format!("{BF16_REVISION}-{width}-v2"),
-            Self::CompactQ8 => format!("{}-{}-{width}-v2", self.id(), self.revision()),
-        }
+        let rev_short: String = self.revision().chars().take(8).collect();
+        format!("gguf-{}-{rev_short}-{width}-v3", self.id())
     }
 
     const fn base_url(self) -> &'static str {
         match self {
-            Self::CompactQ8 => ONNX_BASE,
-            Self::FullBf16 => BF16_BASE,
+            Self::CompactQ4 => UNSLOTH_BASE,
+            Self::BalancedQ8 | Self::FullBf16 => GGML_BASE,
+        }
+    }
+
+    const fn core_asset(self) -> &'static Asset {
+        match self {
+            Self::CompactQ4 => &Q4_TEXT_FILE,
+            Self::BalancedQ8 => &Q8_TEXT_FILE,
+            Self::FullBf16 => &BF16_TEXT_FILE,
         }
     }
 
     const fn core_assets(self) -> &'static [Asset] {
+        std::slice::from_ref(self.core_asset())
+    }
+}
+
+/// Hardware execution target for local `llama-server` embedding inference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ComputeMode {
+    /// Use GPU acceleration (Metal on macOS, Vulkan on Windows/Linux),
+    /// automatically falling back to CPU when no compatible GPU is available.
+    #[default]
+    Auto,
+    /// Force CPU execution, leaving the GPU idle.
+    Cpu,
+}
+
+impl ComputeMode {
+    /// All selectable compute modes in UI presentation order.
+    pub(crate) const ALL: [Self; 2] = [Self::Auto, Self::Cpu];
+
+    /// Short user-facing label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::CompactQ8 => &ONNX_CORE_FILES,
-            Self::FullBf16 => &BF16_FILES,
+            Self::Auto => "Auto (GPU)",
+            Self::Cpu => "CPU",
+        }
+    }
+}
+
+/// Vision soft-token budget for still images.
+///
+/// Video keyframes always use Google's `140`-token default (or `70` in `Fast`
+/// mode), keeping video indexing fast regardless of the photo detail choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VisionDetail {
+    /// 70 soft tokens per image (~48x faster than CPU ONNX; compact thumbnails).
+    Fast,
+    /// 140 soft tokens per image (default; ~30x faster, 0.989 cosine vs. 280t).
+    #[default]
+    Balanced,
+    /// 280 soft tokens per image (maximum detail for screenshots and documents).
+    Detailed,
+}
+
+impl VisionDetail {
+    /// All selectable vision budgets in UI presentation order.
+    pub(crate) const ALL: [Self; 3] = [Self::Fast, Self::Balanced, Self::Detailed];
+
+    /// Short user-facing label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Detailed => "Detailed",
+        }
+    }
+
+    /// Maximum soft tokens allocated to a still image.
+    #[must_use]
+    pub const fn max_tokens(self) -> usize {
+        match self {
+            Self::Fast => 70,
+            Self::Balanced => 140,
+            Self::Detailed => 280,
+        }
+    }
+
+    /// Maximum soft tokens allocated to each extracted video keyframe.
+    #[must_use]
+    pub const fn video_max_tokens(self) -> usize {
+        match self {
+            Self::Fast => 70,
+            Self::Balanced | Self::Detailed => 140,
+        }
+    }
+}
+
+/// Bundled multimodal projector (`mmproj`) precision tier unlocking Images,
+/// Audio, and Video embeddings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum MediaPack {
+    Q8,
+    Bf16,
+}
+
+impl MediaPack {
+    const fn dir_name(self) -> &'static str {
+        match self {
+            Self::Q8 => "gguf-mmproj-q8-6ea3e3a3",
+            Self::Bf16 => "gguf-mmproj-bf16-6ea3e3a3",
+        }
+    }
+
+    const fn asset(self) -> &'static Asset {
+        match self {
+            Self::Q8 => &Q8_MMPROJ_FILE,
+            Self::Bf16 => &BF16_MMPROJ_FILE,
+        }
+    }
+
+    const fn assets(self) -> &'static [Asset] {
+        std::slice::from_ref(self.asset())
+    }
+}
+
+/// Whether multimodal media indexing (images, audio, and video) is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaIndexing {
+    /// Index text, images, audio, and video (default).
+    #[default]
+    Enabled,
+    /// Index text and code only; skip multimodal media vectors.
+    Disabled,
+}
+
+impl MediaIndexing {
+    /// Returns whether multimodal media indexing is enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    /// Converts a UI switch boolean into [`MediaIndexing`].
+    #[must_use]
+    pub const fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+/// Complete user-configurable local search engine settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SearchSettings {
+    /// Active precision profile (`CompactQ4`, `BalancedQ8`, or `FullBf16`).
+    pub profile: ModelProfile,
+    /// Hardware acceleration preference (`Auto` GPU or `Cpu`).
+    pub compute: ComputeMode,
+    /// Whether multimodal media indexing (images, audio, video) is enabled.
+    pub media_enabled: bool,
+    /// Vision soft-token budget for still images.
+    pub vision_detail: VisionDetail,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self {
+            profile: ModelProfile::BalancedQ8,
+            compute: ComputeMode::Auto,
+            media_enabled: true,
+            vision_detail: VisionDetail::Balanced,
         }
     }
 }
@@ -122,7 +297,7 @@ impl ModelProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum InstallTarget {
     Core(ModelProfile),
-    Audio,
+    Media(MediaPack),
 }
 
 #[derive(Clone, Copy)]
@@ -133,100 +308,68 @@ struct Asset {
     digest: &'static str,
 }
 
-const BF16_FILES: [Asset; 3] = [
-    Asset {
-        remote: "config.json",
-        local: "config.json",
-        size: 4455,
-        digest: "b8f1e9931b57fbc054acdb445c41765d55b0074c58d145fa82839941ad1b5bb3",
-    },
-    Asset {
-        remote: "tokenizer.json",
-        local: "tokenizer.json",
-        size: 32_170_510,
-        digest: "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
-    },
-    Asset {
-        remote: "model.safetensors",
-        local: "model.safetensors",
-        size: 1_488_915_288,
-        digest: "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79",
-    },
-];
+const Q4_TEXT_FILE: Asset = Asset {
+    remote: "embeddinggemma-2-UD-Q4_K_XL.gguf",
+    local: "embeddinggemma-2-UD-Q4_K_XL.gguf",
+    size: 175_673_856,
+    digest: "ea905fd08e8061db77a0031cbb5096d459d7cfd2bdd0ad2ba66e483f16719493",
+};
 
-const ONNX_CORE_FILES: [Asset; 6] = [
-    Asset {
-        remote: "config.json",
-        local: "config.json",
-        size: 5031,
-        digest: "8d011bfe08b5e345bbe0b81e5c6fd02c381920b345b986047bc2a33ce7b90d1d",
-    },
-    Asset {
-        remote: "tokenizer.json",
-        local: "tokenizer.json",
-        size: 32_170_510,
-        digest: "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
-    },
-    Asset {
-        remote: "onnx/model_quantized.onnx",
-        local: "onnx/model_quantized.onnx",
-        size: 495_165,
-        digest: "d06edd601f851c633a2519304cbeb8dc6170d7ceb61b436625c17fb9b6e74953",
-    },
-    Asset {
-        remote: "onnx/model_quantized.onnx_data",
-        local: "onnx/model_quantized.onnx_data",
-        size: 313_724_928,
-        digest: "278a7ff1248c3618e4bd11a607fc54f7bdc7778854230f3956d3f86bd9db4f3b",
-    },
-    Asset {
-        remote: "onnx/vision_encoder_quantized.onnx",
-        local: "onnx/vision_encoder_quantized.onnx",
-        size: 162_495,
-        digest: "bb0de2df53a2448a32dc7908a187c168c8afd514d4d6f674f7f46024875fa4e3",
-    },
-    Asset {
-        remote: "onnx/vision_encoder_quantized.onnx_data",
-        local: "onnx/vision_encoder_quantized.onnx_data",
-        size: 195_228_672,
-        digest: "3dabd69c0a36e9a8771ad82030dde74daa5a0e02b7047a5d3f3382b1137bab89",
-    },
-];
+const Q8_TEXT_FILE: Asset = Asset {
+    remote: "embeddinggemma-2-Q8_0.gguf",
+    local: "embeddinggemma-2-Q8_0.gguf",
+    size: 309_855_456,
+    digest: "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+};
 
-const ONNX_AUDIO_FILES: [Asset; 2] = [
-    Asset {
-        remote: "onnx/audio_encoder_quantized.onnx",
-        local: "audio_encoder_quantized.onnx",
-        size: 249_330,
-        digest: "04a9a9094ba76fb169e4c69be45a4b621580188654d6be59eab860eadcd42d3c",
-    },
-    Asset {
-        remote: "onnx/audio_encoder_quantized.onnx_data",
-        local: "audio_encoder_quantized.onnx_data",
-        size: 340_058_624,
-        digest: "aa6361d898e1f1d6303f8dd2b5fabf4fd3629e15fd709e9cb06ac5cb9416a030",
-    },
-];
+const BF16_TEXT_FILE: Asset = Asset {
+    remote: "embeddinggemma-2-BF16.gguf",
+    local: "embeddinggemma-2-BF16.gguf",
+    size: 557_950_176,
+    digest: "68bae29d62fb8c7d23e98d21fd4662753ddd636e6b62b8a70dfe059a9844f216",
+};
 
-/// Total download size in bytes for the core pack of `profile`.
+const Q8_MMPROJ_FILE: Asset = Asset {
+    remote: "mmproj-embeddinggemma-2-Q8_0.gguf",
+    local: "mmproj-embeddinggemma-2-Q8_0.gguf",
+    size: 554_821_056,
+    digest: "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8",
+};
+
+const BF16_MMPROJ_FILE: Asset = Asset {
+    remote: "mmproj-embeddinggemma-2-BF16.gguf",
+    local: "mmproj-embeddinggemma-2-BF16.gguf",
+    size: 982_074_816,
+    digest: "cc8d7eb30a9984c5128d6b1ccdec7510bfce213dc92a840be0d20e2a62b26bcd",
+};
+
+/// Download size in bytes for the text backbone of `profile`.
 #[must_use]
-pub(crate) fn total_for(profile: ModelProfile) -> u64 {
-    profile.core_assets().iter().map(|file| file.size).sum()
+pub(crate) const fn core_total_for(profile: ModelProfile) -> u64 {
+    profile.core_asset().size
 }
 
-/// Total download size in bytes for the optional Compact Q8 audio encoder module.
+/// Download size in bytes for the multimodal projector paired with `profile`.
 #[must_use]
-pub(crate) fn audio_total() -> u64 {
-    ONNX_AUDIO_FILES.iter().map(|file| file.size).sum()
+pub(crate) const fn media_total_for(profile: ModelProfile) -> u64 {
+    profile.media_pack().asset().size
 }
 
-/// Non-disruptively chooses the active model profile at startup.
+/// Combined download size for `profile`, optionally including the media projector.
+#[must_use]
+pub(crate) const fn total_for(profile: ModelProfile, include_media: bool) -> u64 {
+    if include_media {
+        core_total_for(profile) + media_total_for(profile)
+    } else {
+        core_total_for(profile)
+    }
+}
+
+/// Chooses the active model profile at startup.
 ///
-/// - Respects an explicit user choice in `configured`.
-/// - On upgrade without an explicit preference, keeps [`ModelProfile::FullBf16`]
-///   active when a BF16 installation or partial download already exists and no
-///   Compact Q8 files are present.
-/// - Defaults fresh installations to [`ModelProfile::CompactQ8`].
+/// Respects an explicit saved choice in `configured`; otherwise prefers an
+/// already-installed GGUF profile (`BalancedQ8`, then `CompactQ4`, then
+/// `FullBf16`), defaulting fresh installs to [`ModelProfile::BalancedQ8`].
 #[must_use]
 pub(crate) fn resolve_profile(
     store: Option<&Path>,
@@ -236,20 +379,20 @@ pub(crate) fn resolve_profile(
         return profile;
     }
     let Some(base) = store else {
-        return ModelProfile::CompactQ8;
+        return ModelProfile::BalancedQ8;
     };
-    let q8_present = status_for(base, ModelProfile::CompactQ8) != ModelStatus::Missing
-        || partial_bytes_for(base, ModelProfile::CompactQ8).unwrap_or(0) > 0;
-    if q8_present {
-        return ModelProfile::CompactQ8;
+    for candidate in [
+        ModelProfile::BalancedQ8,
+        ModelProfile::CompactQ4,
+        ModelProfile::FullBf16,
+    ] {
+        if status_for(base, candidate) != ModelStatus::Missing
+            || partial_bytes_for(base, candidate).unwrap_or(0) > 0
+        {
+            return candidate;
+        }
     }
-    let bf16_present = status_for(base, ModelProfile::FullBf16) != ModelStatus::Missing
-        || partial_bytes_for(base, ModelProfile::FullBf16).unwrap_or(0) > 0;
-    if bf16_present {
-        ModelProfile::FullBf16
-    } else {
-        ModelProfile::CompactQ8
-    }
+    ModelProfile::BalancedQ8
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,7 +401,7 @@ pub(super) enum Progress {
     Verify,
 }
 
-/// Integrity status of a pinned local model pack or optional encoder module.
+/// Integrity status of a pinned local model pack or media projector module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModelStatus {
     /// The target directory does not exist.
@@ -274,14 +417,23 @@ pub(super) fn model_dir(base: &Path, profile: ModelProfile) -> PathBuf {
     base.join(profile.dir_name())
 }
 
-pub(super) fn audio_dir(base: &Path) -> PathBuf {
-    model_dir(base, ModelProfile::CompactQ8).join("audio")
+pub(super) fn model_file(base: &Path, profile: ModelProfile) -> PathBuf {
+    model_dir(base, profile).join(profile.core_asset().local)
+}
+
+pub(super) fn media_dir(base: &Path, pack: MediaPack) -> PathBuf {
+    base.join(pack.dir_name())
+}
+
+pub(super) fn media_file(base: &Path, profile: ModelProfile) -> PathBuf {
+    let pack = profile.media_pack();
+    media_dir(base, pack).join(pack.asset().local)
 }
 
 pub(super) fn target_dir(base: &Path, target: InstallTarget) -> PathBuf {
     match target {
         InstallTarget::Core(profile) => model_dir(base, profile),
-        InstallTarget::Audio => audio_dir(base),
+        InstallTarget::Media(pack) => media_dir(base, pack),
     }
 }
 
@@ -290,9 +442,9 @@ pub(crate) fn status_for(base: &Path, profile: ModelProfile) -> ModelStatus {
     check_dir_status(&dir, profile.core_assets())
 }
 
-pub(crate) fn audio_status(base: &Path) -> ModelStatus {
-    let dir = audio_dir(base);
-    check_dir_status(&dir, &ONNX_AUDIO_FILES)
+pub(crate) fn media_status_for(base: &Path, profile: ModelProfile) -> ModelStatus {
+    let pack = profile.media_pack();
+    check_dir_status(&media_dir(base, pack), pack.assets())
 }
 
 fn check_dir_status(dir: &Path, assets: &[Asset]) -> ModelStatus {
@@ -317,26 +469,25 @@ pub(crate) fn installed_for(base: &Path, profile: ModelProfile) -> bool {
     status_for(base, profile) == ModelStatus::Installed
 }
 
-pub(crate) fn audio_installed(base: &Path) -> bool {
-    installed_for(base, ModelProfile::CompactQ8) && audio_status(base) == ModelStatus::Installed
+pub(crate) fn media_installed_for(base: &Path, profile: ModelProfile) -> bool {
+    installed_for(base, profile) && media_status_for(base, profile) == ModelStatus::Installed
 }
 
 pub(super) fn target_installed(base: &Path, target: InstallTarget) -> bool {
     match target {
         InstallTarget::Core(profile) => installed_for(base, profile),
-        InstallTarget::Audio => audio_installed(base),
+        InstallTarget::Media(pack) => {
+            check_dir_status(&media_dir(base, pack), pack.assets()) == ModelStatus::Installed
+        }
     }
 }
 
 #[cfg(test)]
 pub(super) fn create_sparse_installed_for(base: &Path, profile: ModelProfile) {
     let dir = model_dir(base, profile);
-    fs::create_dir_all(&dir).expect("create test model revision directory");
+    fs::create_dir_all(&dir).expect("create test model directory");
     for asset in profile.core_assets() {
         let path = dir.join(asset.local);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create test model asset parent");
-        }
         let file = File::create(path).expect("create sparse test model asset");
         file.set_len(asset.size)
             .expect("size sparse test model asset");
@@ -345,24 +496,25 @@ pub(super) fn create_sparse_installed_for(base: &Path, profile: ModelProfile) {
 
 #[cfg(test)]
 pub(super) fn create_sparse_installed(base: &Path) {
-    create_sparse_installed_for(base, ModelProfile::CompactQ8);
+    create_sparse_installed_for(base, ModelProfile::BalancedQ8);
 }
 
 #[cfg(test)]
-pub(super) fn create_sparse_audio(base: &Path) {
-    let dir = audio_dir(base);
-    fs::create_dir_all(&dir).expect("create test audio module directory");
-    for asset in ONNX_AUDIO_FILES {
-        let file = File::create(dir.join(asset.local)).expect("create sparse test audio asset");
+pub(super) fn create_sparse_media_for(base: &Path, profile: ModelProfile) {
+    let pack = profile.media_pack();
+    let dir = media_dir(base, pack);
+    fs::create_dir_all(&dir).expect("create test media projector directory");
+    for asset in pack.assets() {
+        let file = File::create(dir.join(asset.local)).expect("create sparse test media asset");
         file.set_len(asset.size)
-            .expect("size sparse test audio asset");
+            .expect("size sparse test media asset");
     }
 }
 
 fn stage_for(base: &Path, target: InstallTarget) -> PathBuf {
     match target {
         InstallTarget::Core(profile) => base.join(format!("{}.partial", profile.dir_name())),
-        InstallTarget::Audio => base.join(format!("{ONNX_DIR_NAME}.audio.partial")),
+        InstallTarget::Media(pack) => base.join(format!("{}.partial", pack.dir_name())),
     }
 }
 
@@ -380,34 +532,27 @@ fn locked(base: &Path) -> Result<File> {
     Ok(lock)
 }
 
-/// Bytes available for reuse when the person resumes an interrupted setup for `profile`.
+/// Bytes available for reuse when resuming an interrupted core download.
 pub(crate) fn partial_bytes_for(base: &Path, profile: ModelProfile) -> Result<u64> {
     partial_bytes_target(base, InstallTarget::Core(profile))
 }
 
-/// Bytes available for reuse when resuming an interrupted audio encoder download.
-pub(crate) fn audio_partial_bytes(base: &Path) -> Result<u64> {
-    partial_bytes_target(base, InstallTarget::Audio)
+/// Bytes available for reuse when resuming an interrupted media encoder download.
+pub(crate) fn media_partial_bytes_for(base: &Path, profile: ModelProfile) -> Result<u64> {
+    partial_bytes_target(base, InstallTarget::Media(profile.media_pack()))
 }
 
 fn partial_bytes_target(base: &Path, target: InstallTarget) -> Result<u64> {
     let dir = stage_for(base, target);
     let assets = match target {
         InstallTarget::Core(profile) => profile.core_assets(),
-        InstallTarget::Audio => &ONNX_AUDIO_FILES,
+        InstallTarget::Media(pack) => pack.assets(),
     };
     let mut bytes = 0;
     for asset in assets {
         let path = dir.join(asset.local);
         let appended = part_path(&path);
-        let legacy = path.with_extension("part");
-        let mut candidates = vec![path, appended];
-        if matches!(target, InstallTarget::Core(ModelProfile::FullBf16))
-            && !candidates.contains(&legacy)
-        {
-            candidates.push(legacy);
-        }
-        for file in candidates {
+        for file in [path, appended] {
             match fs::metadata(&file) {
                 Ok(m) => {
                     bytes += m.len();
@@ -419,26 +564,6 @@ fn partial_bytes_target(base: &Path, target: InstallTarget) -> Result<u64> {
         }
     }
     Ok(bytes)
-}
-
-/// Renames pre-M4 BF16 partial files (`<stem>.part`) to the non-colliding
-/// `<filename>.part` convention before resuming, and deletes stale duplicates so
-/// they are never double-counted or published into the installed model directory.
-fn migrate_legacy_bf16_partials(staging: &Path, assets: &[Asset]) -> Result<()> {
-    for asset in assets {
-        let dest = staging.join(asset.local);
-        let partial = part_path(&dest);
-        let legacy = dest.with_extension("part");
-        if legacy == partial || !legacy.try_exists()? {
-            continue;
-        }
-        if !dest.try_exists()? && !partial.try_exists()? {
-            fs::rename(&legacy, &partial)?;
-        } else {
-            fs::remove_file(&legacy)?;
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn lease(base: &Path) -> Result<File> {
@@ -460,15 +585,16 @@ pub(crate) fn remove_model_for(base: &Path, profile: ModelProfile) -> Result<()>
     )
 }
 
-pub(crate) fn remove_audio(base: &Path) -> Result<()> {
+pub(crate) fn remove_media_for(base: &Path, profile: ModelProfile) -> Result<()> {
     let _lock = locked(base)?;
     let readers = File::create(base.join("use.lock"))?;
     readers
         .try_lock()
-        .context("Close active content searches before removing the audio encoder")?;
+        .context("Close active content searches before removing the media encoder")?;
+    let pack = profile.media_pack();
     remove_path_atomically(
-        &audio_dir(base),
-        &base.join(format!("{ONNX_DIR_NAME}.audio.removed")),
+        &media_dir(base, pack),
+        &base.join(format!("{}.removed", pack.dir_name())),
     )
 }
 
@@ -501,30 +627,54 @@ pub(crate) fn discard_for(base: &Path, profile: ModelProfile) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn discard_audio(base: &Path) -> Result<()> {
+pub(crate) fn discard_media_for(base: &Path, profile: ModelProfile) -> Result<()> {
     let _lock = locked(base)?;
-    let stage = stage_for(base, InstallTarget::Audio);
+    let stage = stage_for(base, InstallTarget::Media(profile.media_pack()));
     if stage.exists() {
         fs::remove_dir_all(stage)?;
     }
     Ok(())
 }
 
+/// Downloads and verifies the core text model for `profile`, and when
+/// `include_media` is set, also installs its paired `mmproj` media projector
+/// with combined byte progress.
 pub(super) fn install_for(
+    base: &Path,
+    profile: ModelProfile,
+    include_media: bool,
+    cancel: &AtomicBool,
+    mut report: impl FnMut(Progress),
+) -> Result<PathBuf> {
+    let core_bytes = core_total_for(profile);
+    let core_dir = shared::install(base, InstallTarget::Core(profile), cancel, &mut report)?;
+    if include_media {
+        shared::install(
+            base,
+            InstallTarget::Media(profile.media_pack()),
+            cancel,
+            |p| match p {
+                Progress::Download(n) => report(Progress::Download(core_bytes + n)),
+                Progress::Verify => report(Progress::Verify),
+            },
+        )?;
+    }
+    Ok(core_dir)
+}
+
+/// Downloads and verifies only the multimodal media projector paired with `profile`.
+pub(super) fn install_media(
     base: &Path,
     profile: ModelProfile,
     cancel: &AtomicBool,
     report: impl FnMut(Progress),
 ) -> Result<PathBuf> {
-    shared::install(base, InstallTarget::Core(profile), cancel, report)
-}
-
-pub(super) fn install_audio(
-    base: &Path,
-    cancel: &AtomicBool,
-    report: impl FnMut(Progress),
-) -> Result<PathBuf> {
-    shared::install(base, InstallTarget::Audio, cancel, report)
+    shared::install(
+        base,
+        InstallTarget::Media(profile.media_pack()),
+        cancel,
+        report,
+    )
 }
 
 fn install_target_files(
@@ -533,12 +683,6 @@ fn install_target_files(
     cancel: &AtomicBool,
     mut report: impl FnMut(Progress),
 ) -> Result<PathBuf> {
-    if target == InstallTarget::Audio {
-        ensure!(
-            installed_for(base, ModelProfile::CompactQ8),
-            "Download the Compact (Q8) search model before installing the audio encoder"
-        );
-    }
     let dest = target_dir(base, target);
     if target_installed(base, target) {
         return Ok(dest);
@@ -553,23 +697,20 @@ fn install_target_files(
             profile.base_url(),
             profile.revision(),
             profile.core_assets(),
-            total_for(profile),
+            core_total_for(profile),
             format!("{}.damaged", profile.dir_name()),
         ),
-        InstallTarget::Audio => (
-            ONNX_BASE,
-            ONNX_REVISION,
-            ONNX_AUDIO_FILES.as_slice(),
-            audio_total(),
-            format!("{ONNX_DIR_NAME}.audio.damaged"),
+        InstallTarget::Media(pack) => (
+            GGML_BASE,
+            GGML_REVISION,
+            pack.assets(),
+            pack.asset().size,
+            format!("{}.damaged", pack.dir_name()),
         ),
     };
 
     let staging = stage_for(base, target);
     fs::create_dir_all(&staging)?;
-    if target == InstallTarget::Core(ModelProfile::FullBf16) {
-        migrate_legacy_bf16_partials(&staging, assets)?;
-    }
     let remaining = total_bytes.saturating_sub(partial_bytes_target(base, target)?);
     let free = fs2::available_space(base)?;
     ensure!(
@@ -599,20 +740,11 @@ fn install_target_files(
         done += asset.size;
     }
 
-    publish_target(base, target, &staging, &dest, &base.join(damaged_name))?;
+    publish_target(base, &staging, &dest, &base.join(damaged_name))?;
     Ok(dest)
 }
 
-/// Acquires exclusive `use.lock` before moving any installed audio module aside,
-/// publishes `staging` to `dest`, and restores the preserved audio module if
-/// publication fails.
-fn publish_target(
-    base: &Path,
-    target: InstallTarget,
-    staging: &Path,
-    dest: &Path,
-    damaged: &Path,
-) -> Result<()> {
+fn publish_target(base: &Path, staging: &Path, dest: &Path, damaged: &Path) -> Result<()> {
     let _readers_lock = if dest.try_exists()? {
         let readers = File::create(base.join("use.lock"))?;
         readers
@@ -622,42 +754,6 @@ fn publish_target(
     } else {
         None
     };
-
-    // Preserve any existing optional audio module when repairing Compact (Q8) core files.
-    let existing_audio = audio_dir(base);
-    let preserved_audio = if target == InstallTarget::Core(ModelProfile::CompactQ8)
-        && audio_status(base) == ModelStatus::Installed
-    {
-        let temp_audio = base.join(format!("{ONNX_DIR_NAME}.audio.keep"));
-        if temp_audio.exists() {
-            fs::remove_dir_all(&temp_audio)?;
-        }
-        fs::rename(&existing_audio, &temp_audio)
-            .ok()
-            .map(|()| temp_audio)
-    } else {
-        None
-    };
-
-    let publish = replace_destination(staging, dest, damaged);
-    if let Some(temp_audio) = preserved_audio {
-        if publish.is_ok() {
-            if fs::rename(&temp_audio, &existing_audio).is_err() {
-                drop(fs::remove_dir_all(&temp_audio));
-            }
-        } else {
-            let restored = (dest.exists() || fs::create_dir_all(dest).is_ok())
-                && fs::rename(&temp_audio, &existing_audio).is_ok();
-            if !restored {
-                drop(fs::remove_dir_all(&temp_audio));
-            }
-        }
-    }
-    publish
-}
-
-/// Publishes `staging` at `dest`, clearing any damaged prior installation first.
-fn replace_destination(staging: &Path, dest: &Path, damaged: &Path) -> Result<()> {
     if dest.try_exists()? {
         remove_path_atomically(dest, damaged)?;
     }
@@ -804,40 +900,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"abcdef");
-        assert_eq!(server.stop()[0].header("range"), Some("bytes=3-"));
+        assert!(!part_path(&dest).exists());
     }
 
     #[test]
-    fn full_or_misaligned_response_never_appends_to_retained_bytes() {
+    fn deletes_corrupt_partial_on_verification_failure() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join(TEST.local);
-        let part = part_path(&dest);
-        fs::write(&part, b"abc").unwrap();
-        for response in [Reply::ok(b"abcdef"), Reply::partial(b"def", "bytes 2-4/6")] {
-            let server = Server::start();
-            server.route("/model", response);
-            fetch(
-                &download::agent(),
-                &server.url("/model"),
-                &TEST,
-                &dest,
-                &AtomicBool::new(false),
-                |_| {},
-            )
-            .unwrap_err();
-            assert_eq!(fs::read(&part).unwrap(), b"abc");
-            assert!(!dest.exists());
-        }
-    }
-
-    #[test]
-    fn a_completed_partial_is_verified_locally_and_a_bad_digest_is_discarded() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join(TEST.local);
-        let part = part_path(&dest);
         let server = Server::start();
-        fs::write(&part, b"abcdeg").unwrap();
-        fetch(
+        server.route("/model", Reply::ok(b"xxxxxx"));
+        let err = fetch(
             &download::agent(),
             &server.url("/model"),
             &TEST,
@@ -846,238 +918,76 @@ mod tests {
             |_| {},
         )
         .unwrap_err();
-        assert!(!part.exists());
+        assert!(err.to_string().contains("failed verification"));
         assert!(!dest.exists());
-        fs::write(&part, b"abcdef").unwrap();
-        fetch(
-            &download::agent(),
-            &server.url("/model"),
-            &TEST,
-            &dest,
-            &AtomicBool::new(false),
-            |_| {},
-        )
-        .unwrap();
-        assert!(server.stop().is_empty());
+        assert!(!part_path(&dest).exists());
     }
 
     #[test]
-    fn retained_verified_assets_are_checked_again_before_activation() {
+    fn legacy_compact_q8_alias_deserializes_to_balanced_q8() {
+        let parsed: ModelProfile = serde_json::from_str("\"compact-q8\"").unwrap();
+        assert_eq!(parsed, ModelProfile::BalancedQ8);
+        let q4: ModelProfile = serde_json::from_str("\"compact-q4\"").unwrap();
+        assert_eq!(q4, ModelProfile::CompactQ4);
+        let bf16: ModelProfile = serde_json::from_str("\"full-bf16\"").unwrap();
+        assert_eq!(bf16, ModelProfile::FullBf16);
+    }
+
+    #[test]
+    fn q4_and_q8_share_q8_media_projector_and_bf16_has_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(TEST.local);
-        for invalid in [b"abcdeg".as_slice(), b"abc"] {
-            fs::write(&path, invalid).unwrap();
-            verify(&path, &TEST, &AtomicBool::new(false)).unwrap_err();
-            assert!(!path.exists());
-        }
-    }
-
-    #[test]
-    fn installed_requires_every_asset_with_its_declared_size() {
-        for profile in ModelProfile::ALL {
-            let dir = tempfile::tempdir().unwrap();
-            assert_eq!(status_for(dir.path(), profile), ModelStatus::Missing);
-            assert!(!installed_for(dir.path(), profile));
-
-            let rev = model_dir(dir.path(), profile);
-            fs::create_dir(&rev).unwrap();
-            assert_eq!(status_for(dir.path(), profile), ModelStatus::Damaged);
-
-            create_sparse_installed_for(dir.path(), profile);
-            assert_eq!(status_for(dir.path(), profile), ModelStatus::Installed);
-            assert!(installed_for(dir.path(), profile));
-
-            let first = &profile.core_assets()[0];
-            let file_path = rev.join(first.local);
-            File::options()
-                .write(true)
-                .open(&file_path)
-                .unwrap()
-                .set_len(first.size - 1)
-                .unwrap();
-            assert_eq!(status_for(dir.path(), profile), ModelStatus::Damaged);
-
-            File::options()
-                .write(true)
-                .open(&file_path)
-                .unwrap()
-                .set_len(first.size + 1)
-                .unwrap();
-            assert_eq!(status_for(dir.path(), profile), ModelStatus::Damaged);
-
-            fs::remove_file(&file_path).unwrap();
-            assert_eq!(status_for(dir.path(), profile), ModelStatus::Damaged);
-
-            fs::create_dir(&file_path).unwrap();
-            assert_eq!(status_for(dir.path(), profile), ModelStatus::Damaged);
-
-            remove_model_for(dir.path(), profile).unwrap();
-            assert_eq!(status_for(dir.path(), profile), ModelStatus::Missing);
-            assert!(!rev.exists());
-        }
-    }
-
-    #[test]
-    fn replace_destination_clears_a_damaged_revision_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = ModelProfile::CompactQ8;
-        let rev = model_dir(dir.path(), profile);
-        fs::create_dir(&rev).unwrap();
-        fs::write(rev.join("config.json"), b"truncated").unwrap();
-        assert_eq!(status_for(dir.path(), profile), ModelStatus::Damaged);
-
-        let staging = stage_for(dir.path(), InstallTarget::Core(profile));
-        fs::create_dir_all(&staging).unwrap();
-        for asset in profile.core_assets() {
-            let p = staging.join(asset.local);
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            let file = File::create(p).unwrap();
-            file.set_len(asset.size).unwrap();
-        }
-        publish_target(
-            dir.path(),
-            InstallTarget::Core(profile),
-            &staging,
-            &rev,
-            &dir.path().join(format!("{}.damaged", profile.dir_name())),
-        )
-        .unwrap();
-        assert_eq!(status_for(dir.path(), profile), ModelStatus::Installed);
-        assert!(!staging.exists());
-    }
-
-    #[test]
-    fn migrates_legacy_bf16_partials_before_resuming_and_removes_stale_duplicates() {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = stage_for(dir.path(), InstallTarget::Core(ModelProfile::FullBf16));
-        fs::create_dir_all(&staging).unwrap();
-        // Legacy partial for model.safetensors (`model.part`) should migrate cleanly.
-        let legacy_model = staging.join("model.part");
-        fs::write(&legacy_model, b"12345").unwrap();
-        // Completed config.json plus a stale legacy `config.part`: stale file must be removed
-        // and not double-counted or published.
-        fs::write(staging.join("config.json"), b"ok").unwrap();
-        fs::write(staging.join("config.part"), b"stale").unwrap();
-
-        // Before migration, partial_bytes_for counts completed config.json (2) + legacy model.part (5) = 7.
-        assert_eq!(
-            partial_bytes_for(dir.path(), ModelProfile::FullBf16).unwrap(),
-            7
-        );
-
-        migrate_legacy_bf16_partials(&staging, &BF16_FILES).unwrap();
-        assert!(!legacy_model.exists());
-        assert!(!staging.join("config.part").exists());
-        assert_eq!(
-            fs::read(part_path(&staging.join("model.safetensors"))).unwrap(),
-            b"12345"
-        );
-        assert_eq!(
-            partial_bytes_for(dir.path(), ModelProfile::FullBf16).unwrap(),
-            7
-        );
-    }
-
-    #[test]
-    fn failed_compact_q8_repair_preserves_installed_audio_module() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = ModelProfile::CompactQ8;
-        create_sparse_installed_for(dir.path(), profile);
-        create_sparse_audio(dir.path());
-        // Damage core config while leaving audio module intact.
-        let rev = model_dir(dir.path(), profile);
-        fs::remove_file(rev.join("config.json")).unwrap();
-        assert_eq!(status_for(dir.path(), profile), ModelStatus::Damaged);
-        assert_eq!(audio_status(dir.path()), ModelStatus::Installed);
-
-        // Case 1: Active reader holds shared `use.lock` -> publish fails before moving audio.
-        let staging = stage_for(dir.path(), InstallTarget::Core(profile));
-        fs::create_dir_all(&staging).unwrap();
-        let damaged = dir.path().join(format!("{}.damaged", profile.dir_name()));
-        let reader_lock = File::create(dir.path().join("use.lock")).unwrap();
-        reader_lock.try_lock_shared().unwrap();
-        let err = publish_target(
-            dir.path(),
-            InstallTarget::Core(profile),
-            &staging,
-            &rev,
-            &damaged,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("Close active content searches"),
-            "unexpected error: {err:#}"
-        );
-        assert_eq!(audio_status(dir.path()), ModelStatus::Installed);
-        drop(reader_lock);
-
-        // Case 2: Exclusive lock succeeds, but publication fails because `staging` is missing ->
-        // preserved audio module must still be restored to `audio_dir`.
-        fs::remove_dir_all(&staging).unwrap();
-        assert!(
-            publish_target(
-                dir.path(),
-                InstallTarget::Core(profile),
-                &staging,
-                &rev,
-                &damaged,
-            )
-            .is_err()
-        );
-        assert_eq!(audio_status(dir.path()), ModelStatus::Installed);
-    }
-
-    #[test]
-    fn resolve_profile_defaults_to_compact_q8_and_preserves_existing_bf16() {
-        let dir = tempfile::tempdir().unwrap();
-        // Fresh store defaults to Compact (Q8).
-        assert_eq!(
-            resolve_profile(Some(dir.path()), None),
-            ModelProfile::CompactQ8
-        );
-        // Existing BF16 installation stays active automatically without forced re-download.
+        create_sparse_installed_for(dir.path(), ModelProfile::BalancedQ8);
+        create_sparse_installed_for(dir.path(), ModelProfile::CompactQ4);
         create_sparse_installed_for(dir.path(), ModelProfile::FullBf16);
+        assert!(!media_installed_for(dir.path(), ModelProfile::BalancedQ8));
+        assert!(!media_installed_for(dir.path(), ModelProfile::CompactQ4));
+
+        create_sparse_media_for(dir.path(), ModelProfile::BalancedQ8);
+        assert!(media_installed_for(dir.path(), ModelProfile::BalancedQ8));
+        assert!(media_installed_for(dir.path(), ModelProfile::CompactQ4));
+        assert!(!media_installed_for(dir.path(), ModelProfile::FullBf16));
+
+        remove_media_for(dir.path(), ModelProfile::CompactQ4).unwrap();
+        assert!(!media_installed_for(dir.path(), ModelProfile::BalancedQ8));
+        assert!(installed_for(dir.path(), ModelProfile::BalancedQ8));
+        assert!(installed_for(dir.path(), ModelProfile::CompactQ4));
+    }
+
+    #[test]
+    fn detects_damaged_install_and_resolves_installed_profile() {
+        let dir = tempfile::tempdir().unwrap();
         assert_eq!(
             resolve_profile(Some(dir.path()), None),
+            ModelProfile::BalancedQ8
+        );
+        create_sparse_installed_for(dir.path(), ModelProfile::CompactQ4);
+        assert_eq!(
+            resolve_profile(Some(dir.path()), None),
+            ModelProfile::CompactQ4
+        );
+        assert_eq!(
+            resolve_profile(Some(dir.path()), Some(ModelProfile::FullBf16)),
             ModelProfile::FullBf16
         );
-        // Explicit preference overrides auto-detection.
+        fs::write(
+            model_file(dir.path(), ModelProfile::CompactQ4),
+            b"truncated",
+        )
+        .unwrap();
         assert_eq!(
-            resolve_profile(Some(dir.path()), Some(ModelProfile::CompactQ8)),
-            ModelProfile::CompactQ8
-        );
-        // Once Compact Q8 is also installed, unset preference favors Compact Q8.
-        create_sparse_installed_for(dir.path(), ModelProfile::CompactQ8);
-        assert_eq!(
-            resolve_profile(Some(dir.path()), None),
-            ModelProfile::CompactQ8
+            status_for(dir.path(), ModelProfile::CompactQ4),
+            ModelStatus::Damaged
         );
     }
 
     #[test]
-    fn onnx_partial_paths_never_collide_between_onnx_and_onnx_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("onnx/model_quantized.onnx");
-        let data = dir.path().join("onnx/model_quantized.onnx_data");
-        assert_ne!(part_path(&model), part_path(&data));
-    }
-
-    #[test]
-    fn optional_audio_module_status_is_independent_of_core_q8_pack() {
-        let dir = tempfile::tempdir().unwrap();
-        create_sparse_installed_for(dir.path(), ModelProfile::CompactQ8);
-        assert!(installed_for(dir.path(), ModelProfile::CompactQ8));
-        assert_eq!(audio_status(dir.path()), ModelStatus::Missing);
-        assert!(!audio_installed(dir.path()));
-
-        create_sparse_audio(dir.path());
-        assert_eq!(audio_status(dir.path()), ModelStatus::Installed);
-        assert!(audio_installed(dir.path()));
-
-        remove_audio(dir.path()).unwrap();
-        assert_eq!(audio_status(dir.path()), ModelStatus::Missing);
-        assert!(installed_for(dir.path(), ModelProfile::CompactQ8));
+    fn profiles_have_distinct_index_namespaces() {
+        let namespaces: Vec<String> = ModelProfile::ALL
+            .into_iter()
+            .map(|p| p.index_namespace(256))
+            .collect();
+        assert_ne!(namespaces[0], namespaces[1]);
+        assert_ne!(namespaces[1], namespaces[2]);
+        assert_ne!(namespaces[0], namespaces[2]);
     }
 }

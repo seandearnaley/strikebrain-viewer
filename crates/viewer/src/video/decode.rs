@@ -369,21 +369,37 @@ pub(crate) fn extract_sampled_frames(
     Ok((meta, frames))
 }
 
+/// Adaptive keyframe budget based on video duration: short clips need fewer
+/// frames while longer reels keep up to 12 distinct visual moments.
+fn adaptive_frame_budget(duration_ms: u64) -> usize {
+    if duration_ms == 0 {
+        12
+    } else if duration_ms <= 10_000 {
+        4
+    } else if duration_ms <= 60_000 {
+        8
+    } else {
+        12
+    }
+}
+
 /// Extracts representative frames for `EmbeddingGemma` 2 visual indexing (`ENG-17`),
-/// filtering out near-duplicate consecutive static frames so the frame budget
-/// focuses on distinct visual moments across the clip.
+/// scaling the frame budget to the clip's duration and filtering out
+/// near-duplicate consecutive static frames so the budget focuses on distinct
+/// visual moments across the clip.
 pub(crate) fn extract_index_frames(
     path: &Path,
     max_frames: usize,
     cancel: &AtomicBool,
 ) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
-    // Request a slightly denser pool and deduplicate near-identical static frames.
+    // Request a denser pool and deduplicate near-identical static frames.
     let pool_size = max_frames.saturating_mul(2).min(24).max(max_frames);
     let (meta, pool) = extract_sampled_frames(path, pool_size, 512, cancel)?;
-    if pool.len() <= max_frames {
+    if pool.len() <= 1 {
         return Ok((meta, pool));
     }
-    let mut kept: Vec<DecodedVideoFrame> = Vec::with_capacity(max_frames);
+    let budget = max_frames.min(adaptive_frame_budget(meta.duration_ms));
+    let mut kept: Vec<DecodedVideoFrame> = Vec::with_capacity(budget);
     for frame in &pool {
         if kept
             .last()
@@ -392,8 +408,8 @@ pub(crate) fn extract_index_frames(
             kept.push(frame.clone());
         }
     }
-    if kept.len() > max_frames {
-        kept = pick_evenly(kept, max_frames);
+    if kept.len() > budget {
+        kept = pick_evenly(kept, budget);
     } else if kept.is_empty()
         && let Some(first) = pool.into_iter().next()
     {

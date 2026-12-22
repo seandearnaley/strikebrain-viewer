@@ -18,7 +18,7 @@ use super::backend::{self, SearchBackend};
 use super::encoder::format_passage;
 use super::hybrid::{self, SearchScope};
 use super::index::{self, Index};
-use super::pack::{self, ModelProfile};
+use super::pack::{self, ModelProfile, SearchSettings};
 use super::results::{Hit, MatchProvenance, Query};
 use super::{Entry, fts};
 
@@ -573,9 +573,14 @@ fn run_profile(
     audio_probes: &[(&str, Vec<f32>)],
 ) -> ProfileRun {
     let cancel = AtomicBool::new(false);
+    let settings = SearchSettings {
+        profile,
+        ..SearchSettings::default()
+    };
+    let vision_tokens = settings.vision_detail.max_tokens();
     let t_load = Instant::now();
     let mut backend: Box<dyn SearchBackend> =
-        backend::load_backend(store, profile).expect("load search backend");
+        backend::load_backend(store, settings).expect("load search backend");
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     // Warmup one query before latency timing.
@@ -616,7 +621,9 @@ fn run_profile(
     let t_img = Instant::now();
     let mut image_vecs = HashMap::new();
     for (rel, rgb) in images {
-        let v = backend.encode_image(rgb, &cancel).expect("encode image");
+        let v = backend
+            .encode_image(rgb, vision_tokens, &cancel)
+            .expect("encode image");
         image_vecs.insert((*rel).to_owned(), v);
     }
     let image_ms_avg = t_img.elapsed().as_secs_f64() * 1000.0 / images.len() as f64;
@@ -624,7 +631,7 @@ fn run_profile(
     let mut image_probe_vecs = Vec::new();
     for (rel, rgb) in image_probes {
         let v = backend
-            .encode_image(rgb, &cancel)
+            .encode_image(rgb, vision_tokens, &cancel)
             .expect("encode image probe");
         image_probe_vecs.push(((*rel).to_owned(), v));
     }
@@ -727,8 +734,8 @@ fn paired_bf16_vs_q8_benchmark_gate() {
         store.display()
     );
     assert!(
-        pack::installed_for(&store, ModelProfile::CompactQ8),
-        "Compact (Q8) pack must be installed in {}",
+        pack::installed_for(&store, ModelProfile::BalancedQ8),
+        "Balanced (Q8) pack must be installed in {}",
         store.display()
     );
 
@@ -777,7 +784,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
     );
     let q8 = run_profile(
         &store,
-        ModelProfile::CompactQ8,
+        ModelProfile::BalancedQ8,
         &images,
         &audios,
         &image_probes,
@@ -833,7 +840,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
             let query_obj = Query {
                 text: q.text.to_owned(),
                 kind,
-                seed: None,
+                ..Query::default()
             };
             let (filenames, fts_hits, _) = hybrid::phase1_lexical(
                 Some(idx_store.path()),
@@ -897,7 +904,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
     let q8_text = eval_set(
         &q8,
         &q8_corpus,
-        ModelProfile::CompactQ8,
+        ModelProfile::BalancedQ8,
         TEXT_QUERIES,
         KindFilter::Text,
     );
@@ -914,7 +921,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
     let q8_ident = eval_set(
         &q8,
         &q8_corpus,
-        ModelProfile::CompactQ8,
+        ModelProfile::BalancedQ8,
         &ident_queries,
         KindFilter::Text,
     );
@@ -936,7 +943,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
     let q8_img = eval_set(
         &q8,
         &q8_corpus,
-        ModelProfile::CompactQ8,
+        ModelProfile::BalancedQ8,
         IMAGE_QUERIES,
         KindFilter::Images,
     );
@@ -1147,12 +1154,16 @@ fn run_rss_probe(profile: ModelProfile) {
             .expect("set STRIKEBRAIN_VIEWER_SEARCH_DIR"),
     );
     let cancel = AtomicBool::new(false);
-    let mut backend = backend::load_backend(&store, profile).expect("load backend");
+    let settings = SearchSettings {
+        profile,
+        ..SearchSettings::default()
+    };
+    let mut backend = backend::load_backend(&store, settings).expect("load backend");
     let q = backend.encode_query("red checkerboard").expect("query");
     assert_eq!(q.len(), backend::WIDTH);
     let images = synth_images();
     let iv = backend
-        .encode_image(&images[0].1, &cancel)
+        .encode_image(&images[0].1, settings.vision_detail.max_tokens(), &cancel)
         .expect("encode image");
     assert_eq!(iv.len(), backend::WIDTH);
     if backend.capabilities().audio {
@@ -1171,9 +1182,9 @@ fn rss_probe_bf16() {
 }
 
 #[test]
-#[ignore = "invoked by `just bench-models` in an isolated process to measure Compact (Q8) peak RSS"]
+#[ignore = "invoked by `just bench-models` in an isolated process to measure Balanced (Q8) peak RSS"]
 fn rss_probe_q8() {
-    run_rss_probe(ModelProfile::CompactQ8);
+    run_rss_probe(ModelProfile::BalancedQ8);
 }
 
 #[test]

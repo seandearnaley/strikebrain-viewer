@@ -375,17 +375,12 @@ async fn wait_until(
 }
 
 fn create_sparse_model_pack(store: &std::path::Path) -> std::path::PathBuf {
-    let revision = store.join("f9972ac22e696a105c482202646979e33e4b5a1e");
+    let revision = store.join("gguf-q8-6ea3e3a3");
     std::fs::create_dir_all(&revision).expect("create test model revision directory");
-    for (name, size) in [
-        ("config.json", 4_455_u64),
-        ("tokenizer.json", 32_170_510_u64),
-        ("model.safetensors", 1_488_915_288_u64),
-    ] {
-        let file =
-            std::fs::File::create(revision.join(name)).expect("create sparse test model asset");
-        file.set_len(size).expect("size sparse test model asset");
-    }
+    let file = std::fs::File::create(revision.join("embeddinggemma-2-Q8_0.gguf"))
+        .expect("create sparse test model asset");
+    file.set_len(309_855_456)
+        .expect("size sparse test model asset");
     revision
 }
 
@@ -534,6 +529,201 @@ fn find_similar_entry_points_from_context_menu_and_image_hud_and_escape_cascade(
             w.find("search-seed-chip").label(),
             Some("Similar to: cover.png")
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn stage_search_clear_done_recent_and_up_arrow_return_to_input(cx: &mut TestAppContext) {
+    let dir = folder(&[("alpha-guide.md", "alpha"), ("beta-guide.md", "beta")]);
+    let store = tempfile::tempdir().unwrap();
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+    let alpha = node(cx, &view, "alpha-guide.md");
+    click(cx, handle, row(alpha));
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::FolderFile);
+
+    press(cx, handle, "secondary-k");
+    type_stage_search(cx, handle, "alpha");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-status").label(), Some("1 match"));
+        assert!(w.find("search-clear").visible());
+        assert!(w.find("search-close").visible());
+    })
+    .unwrap();
+
+    // Down into results, then Up from row 0 returns focus smoothly to the search input.
+    press(cx, handle, "down");
+    press(cx, handle, "up");
+    press(cx, handle, "escape");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("search-idle").visible());
+        assert!(w.find("search-recent").visible());
+        assert_eq!(
+            w.find(("search-recent-item", 0usize)).label(),
+            Some("alpha")
+        );
+    })
+    .unwrap();
+
+    // Clicking a recent query pill immediately re-runs the search.
+    click(cx, handle, ("search-recent-item", 0usize));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-status").label(), Some("1 match"));
+        assert_eq!(
+            w.find(("search-hit", 0usize)).label(),
+            Some("alpha-guide.md")
+        );
+    })
+    .unwrap();
+
+    // Explicit Clear button clears query & results, returning to idle with recents intact.
+    click(cx, handle, "search-clear");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("search-idle").visible());
+        assert!(w.try_find("search-clear").is_none());
+        assert!(w.find("search-recent").visible());
+    })
+    .unwrap();
+
+    // Clearing recents hides the recent strip cleanly.
+    click(cx, handle, "search-recent-clear");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("search-recent").is_none());
+    })
+    .unwrap();
+
+    // Done button closes Stage Search and returns to the previous file view.
+    click(cx, handle, "search-close");
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::FolderFile);
+    assert_eq!(current(cx, &view), Some(alpha));
+}
+
+#[gpui_kit::test]
+fn stage_search_mode_and_filters_menus_chips_and_reset(cx: &mut TestAppContext) {
+    let dir = folder(&[("asset-small.txt", "tiny payload")]);
+    std::fs::File::create(dir.path().join("asset-large.bin"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let (handle, _) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+
+    press(cx, handle, "secondary-k");
+    type_stage_search(cx, handle, "asset");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-status").label(), Some("2 matches"));
+        assert_eq!(w.find("search-filters").label(), Some("Filters"));
+        assert!(w.try_find("search-reset-filters").is_none());
+    })
+    .unwrap();
+
+    // Apply < 1 MB size filter: narrows to asset-small.txt and shows active filter chip + count.
+    click(cx, handle, "search-filters");
+    choose_popup_item(cx, handle, "< 1 MB");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-filters").label(), Some("Filters · 1"));
+        assert!(w.find("search-chip-size").visible());
+        assert!(w.find("search-reset-filters").visible());
+        assert_eq!(w.find("search-status").label(), Some("1 match"));
+        assert_eq!(
+            w.find(("search-hit", 0usize)).label(),
+            Some("asset-small.txt")
+        );
+    })
+    .unwrap();
+
+    // Switch to Exact mode: hides the model download banner and displays Mode chip.
+    click(cx, handle, "search-mode");
+    choose_popup_item(cx, handle, "Exact (Names & text only)");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("search-chip-mode").visible());
+        assert!(w.try_find("search-model-banner").is_none());
+    })
+    .unwrap();
+
+    // Reset button restores default mode and filters in one click.
+    click(cx, handle, "search-reset-filters");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("search-filters").label(), Some("Filters"));
+        assert!(w.try_find("search-chip-size").is_none());
+        assert!(w.try_find("search-chip-mode").is_none());
+        assert!(w.try_find("search-reset-filters").is_none());
+        assert_eq!(w.find("search-status").label(), Some("2 matches"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn stage_search_hover_similar_button_pivots_and_clear_resets_seed(cx: &mut TestAppContext) {
+    let dir = folder(&[("studio-notes.md", "drum rack"), ("studio-mix.txt", "bus")]);
+    let store = tempfile::tempdir().unwrap();
+    let (handle, _) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+
+    press(cx, handle, "secondary-k");
+    type_stage_search(cx, handle, "studio");
+
+    // Hovering a hit reveals its 1-click Find Similar action.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.hover(("search-hit", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find(("search-similar", 0usize)).visible());
+        w.click(("search-similar", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find("search-seed-chip")
+                .label()
+                .is_some_and(|l| l.starts_with("Similar to: studio-"))
+        );
+        assert!(w.find("search-clear").visible());
+    })
+    .unwrap();
+
+    // Explicit Clear button clears the seed chip too in one click.
+    click(cx, handle, "search-clear");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("search-seed-chip").is_none());
+        assert!(w.find("search-idle").visible());
     })
     .unwrap();
 }

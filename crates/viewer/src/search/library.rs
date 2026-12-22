@@ -6,19 +6,53 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use super::Journal;
 use anyhow::{Result, ensure};
-use explorer::{KindFilter, Tree};
+use explorer::{KindFilter, NodeId, Tree};
 use serde_json::json;
 
-use super::actor::{self, ModelLoadError};
+use super::Journal;
+use super::actor::{self, Actor, LiveBackend, ModelLoadError};
+use super::encoder::{self, BatchEncoded, BatchInput, BatchStage};
 use super::hybrid::{self, HybridRequest};
-use super::pack::{self, ModelProfile};
+use super::index::{self, CheckPolicy, Index, PreparedFile, ProbeOutcome, WarmSnapshot};
+use super::pack::{self, ComputeMode, SearchSettings};
 use super::results::MediaKind;
-use super::{Entry, Inventory, Query, Results, encoder, index};
+use super::{Entry, Inventory, Query, Results};
+
+const COMMIT_BATCH_FILES: usize = 32;
+const COMMIT_BATCH_MAX_AGE: Duration = Duration::from_millis(500);
+const TEXT_PULL_BATCH: usize = 32;
+/// Match `media_batch_size(Auto)` so the first batch hits GPU/CPU promptly,
+/// SMB read latency stays bounded, and UI progress updates twice as often.
+const MEDIA_PULL_BATCH: usize = 4;
+/// Audio files above this size (~60 s uncompressed WAV or long compressed tracks)
+/// run through single-file checkpointing so partial windows survive pause/resume.
+const AUDIO_RESUMABLE_MIN_BYTES: u64 = 12 * 1024 * 1024;
+
+/// Fine-grained phase of an active background indexing pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IndexPhase {
+    /// Opening the SQLite index and classifying folder entries.
+    Scanning { scanned: usize, total: usize },
+    /// Verifying files against the warm SQLite metadata cache.
+    Checking,
+    /// Cold-starting `llama-server` and loading weights onto GPU or CPU.
+    LoadingModel { label: &'static str, gpu: bool },
+    /// Reading and decoding a batch of files before inference.
+    Reading {
+        kind: MediaKind,
+        file: Option<String>,
+    },
+    /// Running embedding inference on GPU or CPU.
+    Embedding { kind: MediaKind, gpu: bool },
+    /// Finalizing the index and pruning removed paths.
+    Finalizing,
+}
 
 pub(crate) struct Progress {
     pub encoding: bool,
+    pub encoded_delta: usize,
+    pub phase: IndexPhase,
     pub counts: Results,
     pub changes: Vec<Entry>,
     pub removed: Vec<PathBuf>,
@@ -33,9 +67,387 @@ pub(crate) enum ReconcileDelta {
     ReloadAll,
 }
 
+struct BuildCtx<'a> {
+    tree: &'a Tree,
+    top: NodeId,
+    root: &'a Path,
+    settings: SearchSettings,
+    policy: CheckPolicy,
+    actor: Arc<Actor<LiveBackend>>,
+    cancel: &'a Arc<AtomicBool>,
+    listening: &'a AtomicBool,
+    log: &'a Journal,
+    query: Query,
+    encoded_any: bool,
+    encoded_since_publish: usize,
+    last_phase: IndexPhase,
+    changes: Vec<Entry>,
+    pending_writes: usize,
+    last_commit: Instant,
+    last_publish: Instant,
+}
+
+impl BuildCtx<'_> {
+    const fn use_gpu(&self) -> bool {
+        matches!(self.settings.compute, ComputeMode::Auto)
+    }
+
+    fn inference_phase(&self, kind: MediaKind) -> IndexPhase {
+        let gpu = self.use_gpu();
+        if self.actor.is_loaded() {
+            IndexPhase::Embedding { kind, gpu }
+        } else {
+            IndexPhase::LoadingModel {
+                label: self.settings.profile.label(),
+                gpu,
+            }
+        }
+    }
+
+    fn emit_phase(
+        &mut self,
+        phase: IndexPhase,
+        counts: Results,
+        encoding: bool,
+        publish: &mut impl FnMut(Progress),
+    ) {
+        self.last_phase = phase.clone();
+        publish(Progress {
+            encoding,
+            encoded_delta: std::mem::take(&mut self.encoded_since_publish),
+            phase,
+            counts,
+            changes: std::mem::take(&mut self.changes),
+            removed: Vec::new(),
+        });
+        self.last_publish = Instant::now();
+    }
+
+    fn maybe_commit(&mut self, db: &mut Index) -> Result<()> {
+        if self.pending_writes >= COMMIT_BATCH_FILES
+            || self.last_commit.elapsed() >= COMMIT_BATCH_MAX_AGE
+        {
+            db.commit_batch()?;
+            db.begin_batch()?;
+            self.pending_writes = 0;
+            self.last_commit = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn maybe_publish(&mut self, inventory: &Inventory, publish: &mut impl FnMut(Progress)) {
+        if self.last_publish.elapsed() >= Duration::from_millis(100) {
+            let mut counts = inventory.results(&self.query);
+            counts.complete = false;
+            let phase = self.last_phase.clone();
+            let encoding = self.encoded_any;
+            self.emit_phase(phase, counts, encoding, publish);
+        }
+    }
+
+    fn record_entry(&mut self, entry: Entry) {
+        if self.listening.load(Ordering::Relaxed) {
+            self.changes.push(entry);
+        }
+    }
+
+    fn run_resumable_single(
+        &mut self,
+        db: &mut Index,
+        inventory: &mut Inventory,
+        id: NodeId,
+        media: MediaKind,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+        // Commit open batch writes first so per-segment `partial_text` checkpoints
+        // commit immediately on disk and survive mid-file pause/resume.
+        db.commit_batch()?;
+        self.pending_writes = 0;
+        self.last_commit = Instant::now();
+
+        let path = self.tree.abs_path(id);
+        let relative = path.strip_prefix(self.root)?;
+        let target = encoder::EncodeTarget {
+            abs_path: &path,
+            relative_path: relative,
+            kind: media,
+            settings: self.settings,
+            media_vectors_enabled: self.policy.media_vectors_enabled,
+        };
+        let log = self.log;
+        let use_gpu = self.use_gpu();
+        let profile_label = self.settings.profile.label();
+        let file_name = self.tree.name(id);
+        let outcome = log.processing(relative, || {
+            db.checkpoint(&path, media, false, self.policy, |file| {
+                self.encoded_any = true;
+                let initial_phase = if self.actor.is_loaded() {
+                    IndexPhase::Reading {
+                        kind: media,
+                        file: Some(file_name.to_owned()),
+                    }
+                } else {
+                    IndexPhase::LoadingModel {
+                        label: profile_label,
+                        gpu: use_gpu,
+                    }
+                };
+                self.emit_phase(
+                    initial_phase,
+                    inventory.processing(&self.query, file_name, 0, 0),
+                    true,
+                    publish,
+                );
+                let actor = Arc::clone(&self.actor);
+                let cancel = self.cancel;
+                encoder::encode_file(&actor, file, &target, cancel, log, |d, t| {
+                    if t == 0 || self.last_publish.elapsed() >= Duration::from_millis(100) {
+                        let phase = if actor.is_loaded() {
+                            IndexPhase::Embedding {
+                                kind: media,
+                                gpu: use_gpu,
+                            }
+                        } else {
+                            IndexPhase::LoadingModel {
+                                label: profile_label,
+                                gpu: use_gpu,
+                            }
+                        };
+                        self.last_phase = phase.clone();
+                        publish(Progress {
+                            counts: inventory.processing(&self.query, file_name, d, t),
+                            changes: std::mem::take(&mut self.changes),
+                            encoding: true,
+                            encoded_delta: std::mem::take(&mut self.encoded_since_publish),
+                            phase,
+                            removed: Vec::new(),
+                        });
+                        self.last_publish = Instant::now();
+                    }
+                })
+            })
+        })?;
+        db.begin_batch()?;
+        if let Err(error) = &outcome
+            && (error.downcast_ref::<ModelLoadError>().is_some()
+                || self.cancel.load(Ordering::Relaxed))
+        {
+            return Err(anyhow::anyhow!("{error:#}"));
+        }
+        if let Some(Some(entry)) =
+            inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?
+        {
+            self.encoded_since_publish += 1;
+            self.record_entry(entry);
+        }
+        Ok(())
+    }
+
+    fn process_homogeneous_batch(
+        &mut self,
+        db: &mut Index,
+        warm: &WarmSnapshot,
+        inventory: &mut Inventory,
+        batch: Vec<(NodeId, MediaKind)>,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        let Some(&(_, media)) = batch.first() else {
+            return Ok(());
+        };
+        if media != MediaKind::Text && !self.policy.media_vectors_enabled {
+            for (id, _) in batch {
+                ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+                let path = self.tree.abs_path(id);
+                let relative = path.strip_prefix(self.root)?;
+                let outcome = self
+                    .log
+                    .processing(relative, || db.index_media_metadata_only(&path, media))?;
+                inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?;
+                self.pending_writes += 1;
+            }
+            return Ok(());
+        }
+
+        let mut to_batch: Vec<(NodeId, PreparedFile)> = Vec::new();
+        let mut singles: Vec<NodeId> = Vec::new();
+
+        for (id, _) in batch {
+            ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+            let path = self.tree.abs_path(id);
+            let relative = path.strip_prefix(self.root)?;
+            let probe = self.log.processing(relative, || {
+                db.probe_file(&path, media, self.policy, Some(warm))
+            })?;
+            match probe {
+                Ok(ProbeOutcome::CachedHit) => {
+                    inventory.record_file(media, Ok(()), || self.tree.path_from(self.top, id))?;
+                    self.pending_writes += 1;
+                }
+                Ok(ProbeOutcome::ReusedRelated(entry)) => {
+                    inventory.record_file(media, Ok(()), || self.tree.path_from(self.top, id))?;
+                    self.record_entry(entry);
+                    self.pending_writes += 1;
+                }
+                Ok(ProbeOutcome::NeedsEncode(prepared)) => {
+                    let is_resumable = match media {
+                        MediaKind::Video => true,
+                        MediaKind::Text => {
+                            u64::try_from(prepared.size).unwrap_or(u64::MAX)
+                                > index::PASSAGE_CACHE_MIN
+                        }
+                        MediaKind::Audio => {
+                            u64::try_from(prepared.size).unwrap_or(u64::MAX)
+                                > AUDIO_RESUMABLE_MIN_BYTES
+                        }
+                        MediaKind::Image => false,
+                    };
+                    if is_resumable {
+                        singles.push(id);
+                    } else {
+                        to_batch.push((id, prepared));
+                    }
+                }
+                Err(error) => {
+                    inventory.record_file::<()>(media, Err(error), || {
+                        self.tree.path_from(self.top, id)
+                    })?;
+                }
+            }
+        }
+
+        if !to_batch.is_empty() {
+            self.encode_and_commit_batch(db, inventory, media, to_batch, publish)?;
+        }
+        for id in singles {
+            self.run_resumable_single(db, inventory, id, media, publish)?;
+        }
+        Ok(())
+    }
+
+    fn encode_and_commit_batch(
+        &mut self,
+        db: &mut Index,
+        inventory: &mut Inventory,
+        media: MediaKind,
+        items: Vec<(NodeId, PreparedFile)>,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+        self.encoded_any = true;
+        let inputs: Vec<BatchInput<'_>> = items
+            .iter()
+            .map(|(_, prepared)| BatchInput {
+                prepared,
+                relative: Path::new(&prepared.key),
+            })
+            .collect();
+        for input in &inputs {
+            self.log.event(
+                "encoding",
+                json!({"path": input.prepared.key, "kind": media as u8}),
+            )?;
+        }
+        let actor = Arc::clone(&self.actor);
+        let cancel = self.cancel;
+        let vision_tokens = self.policy.image_vision_tokens;
+        let mut emitted_reading = false;
+        let mut on_stage = |stage: BatchStage<'_>| match stage {
+            BatchStage::Reading(file_name) => {
+                if !emitted_reading || self.last_publish.elapsed() >= Duration::from_millis(100) {
+                    emitted_reading = true;
+                    let mut counts = inventory.results(&self.query);
+                    counts.complete = false;
+                    counts.active_file = Some(file_name.to_owned());
+                    self.emit_phase(
+                        IndexPhase::Reading {
+                            kind: media,
+                            file: Some(file_name.to_owned()),
+                        },
+                        counts,
+                        true,
+                        publish,
+                    );
+                }
+            }
+            BatchStage::Embedding => {
+                let mut counts = inventory.results(&self.query);
+                counts.complete = false;
+                let phase = self.inference_phase(media);
+                self.emit_phase(phase, counts, true, publish);
+            }
+        };
+        let encoded_batch: Result<Vec<Result<BatchEncoded>>> = match media {
+            MediaKind::Text => {
+                encoder::encode_text_files_batch(&actor, &inputs, cancel, &mut on_stage)
+            }
+            MediaKind::Image => encoder::encode_image_files_batch(
+                &actor,
+                &inputs,
+                vision_tokens,
+                cancel,
+                &mut on_stage,
+            ),
+            MediaKind::Audio => {
+                encoder::encode_audio_files_batch(&actor, &inputs, cancel, &mut on_stage)
+            }
+            MediaKind::Video => unreachable!("videos route through resumable single-file encoding"),
+        };
+        let encoded_results = match encoded_batch {
+            Ok(results) => results,
+            Err(error) => {
+                let _committed = db.commit_batch();
+                return Err(error);
+            }
+        };
+        for ((id, prepared), encoded_res) in items.into_iter().zip(encoded_results) {
+            let relative = Path::new(&prepared.key);
+            let outcome = self.log.processing(relative, || {
+                let batch_item = encoded_res?;
+                db.commit_encoded(
+                    &prepared,
+                    &batch_item.opened,
+                    batch_item.encoded,
+                    self.policy,
+                )
+            })?;
+            if let Some(entry) =
+                inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?
+            {
+                self.encoded_since_publish += 1;
+                self.record_entry(entry);
+                self.pending_writes += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_inventory(
+        &mut self,
+        db: &mut Index,
+        warm: &WarmSnapshot,
+        inventory: &mut Inventory,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        while let Some(next_kind) = inventory.peek_kind(KindFilter::All) {
+            ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+            let pull_limit = match next_kind {
+                MediaKind::Text => TEXT_PULL_BATCH,
+                MediaKind::Image | MediaKind::Audio => MEDIA_PULL_BATCH,
+                MediaKind::Video => 1,
+            };
+            let batch = inventory.next_batch(KindFilter::All, pull_limit);
+            self.process_homogeneous_batch(db, warm, inventory, batch, publish)?;
+            self.maybe_commit(db)?;
+            self.maybe_publish(inventory, publish);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn build(
     store: &Path,
-    profile: ModelProfile,
+    settings: SearchSettings,
     tree: &Tree,
     root: &Path,
     cancel: &Arc<AtomicBool>,
@@ -48,92 +460,92 @@ pub(crate) fn build(
             .ok_or_else(|| anyhow::anyhow!("Folder is no longer in the library"))?;
         let _lease = pack::lease(store)?;
         ensure!(
-            pack::installed_for(store, profile),
+            pack::installed_for(store, settings.profile),
             "Search model has been removed"
         );
-        let mut db = index::Index::open(store, profile, root)?.with_cancel(Arc::clone(cancel));
-        let actor = actor::for_store(store, profile);
-        let audio_vectors_enabled = profile.supports_audio() && pack::audio_installed(store);
-        let mut encoded_any = false;
-        let mut inventory = Inventory::for_source(tree, top, store, log, cancel)?;
-        let mut changes = Vec::new();
-        let mut last = Instant::now();
+        let mut db = Index::open(store, settings.profile, root)?.with_cancel(Arc::clone(cancel));
+        let warm = db.preload_warm()?;
+        let media_vectors_enabled =
+            settings.media_enabled && pack::media_installed_for(store, settings.profile);
+        let policy = CheckPolicy::from_settings(settings, media_vectors_enabled);
+        let actor = actor::for_store(store, settings);
+        let mut inventory =
+            Inventory::for_source(tree, top, store, log, cancel, |scanned, total| {
+                publish(Progress {
+                    encoding: false,
+                    encoded_delta: 0,
+                    phase: IndexPhase::Scanning { scanned, total },
+                    counts: Results {
+                        complete: false,
+                        ..Results::default()
+                    },
+                    changes: Vec::new(),
+                    removed: Vec::new(),
+                });
+            })?;
         let query = Query::default();
         let mut counts = inventory.results(&query);
         counts.complete = false;
         publish(Progress {
             encoding: false,
+            encoded_delta: 0,
+            phase: IndexPhase::Checking,
             counts,
             changes: Vec::new(),
             removed: Vec::new(),
         });
-        while let Some((id, media)) = inventory.next(KindFilter::All) {
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            let path = tree.abs_path(id);
-            let relative = path.strip_prefix(root)?;
-            if media == MediaKind::Audio && !audio_vectors_enabled {
-                let outcome = log.processing(relative, || db.index_audio_metadata_only(&path))?;
-                inventory.record_file(media, outcome, || tree.path_from(top, id))?;
-            } else {
-                let outcome = log.processing(relative, || {
-                    let target = encoder::EncodeTarget {
-                        abs_path: &path,
-                        relative_path: relative,
-                        kind: media,
-                        audio_vectors_enabled,
-                    };
-                    db.checkpoint(&path, media, false, audio_vectors_enabled, |file| {
-                        encoded_any = true;
-                        encoder::encode_file(&actor, file, &target, cancel, log, |d, t| {
-                            if t == 0 || last.elapsed() >= Duration::from_millis(100) {
-                                publish(Progress {
-                                    counts: inventory.processing(&query, tree.name(id), d, t),
-                                    changes: std::mem::take(&mut changes),
-                                    encoding: true,
-                                    removed: Vec::new(),
-                                });
-                                last = Instant::now();
-                            }
-                        })
-                    })
-                })?;
-                if let Err(error) = &outcome
-                    && error.downcast_ref::<ModelLoadError>().is_some()
-                {
-                    return Err(anyhow::anyhow!("{error:#}"));
-                }
-                if let Some(Some(entry)) =
-                    inventory.record_file(media, outcome, || tree.path_from(top, id))?
-                    && listening.load(Ordering::Relaxed)
-                {
-                    changes.push(entry);
-                }
-            }
-            if last.elapsed() >= Duration::from_millis(100) {
-                let mut counts = inventory.results(&query);
-                counts.complete = false;
-                publish(Progress {
-                    encoding: encoded_any,
-                    counts,
-                    changes: std::mem::take(&mut changes),
-                    removed: Vec::new(),
-                });
-                last = Instant::now();
-            }
-        }
+
+        db.begin_batch()?;
+        let mut ctx = BuildCtx {
+            tree,
+            top,
+            root,
+            settings,
+            policy,
+            actor,
+            cancel,
+            listening,
+            log,
+            query: query.clone(),
+            encoded_any: false,
+            encoded_since_publish: 0,
+            last_phase: IndexPhase::Checking,
+            changes: Vec::new(),
+            pending_writes: 0,
+            last_commit: Instant::now(),
+            last_publish: Instant::now(),
+        };
+        ctx.drain_inventory(&mut db, &warm, &mut inventory, &mut publish)?;
+        db.commit_batch()?;
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
         std::fs::read_dir(root)?;
+        let pre_counts = inventory.results(&query);
+        if pre_counts.total >= 250 {
+            let mut finalizing = pre_counts;
+            finalizing.complete = false;
+            ctx.emit_phase(
+                IndexPhase::Finalizing,
+                finalizing,
+                ctx.encoded_any,
+                &mut publish,
+            );
+        }
         let removed = if inventory.unreadable {
             Vec::new()
         } else {
             db.reconcile(KindFilter::All)?
         };
         let counts = inventory.results(&query);
-        log.event("index_summary",json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}))?;
+        log.event(
+            "index_summary",
+            json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
+        )?;
         publish(Progress {
-            encoding: encoded_any,
+            encoding: ctx.encoded_any,
+            encoded_delta: ctx.encoded_since_publish,
+            phase: IndexPhase::Finalizing,
             counts,
-            changes,
+            changes: ctx.changes,
             removed,
         });
         Ok(())
@@ -141,7 +553,8 @@ pub(crate) fn build(
 }
 
 pub(crate) enum Read {
-    Query(Query),
+    Query { query: Query, immediate: bool },
+    Flush,
     Committed(Vec<Entry>),
     Reconciled(ReconcileDelta),
 }
@@ -161,6 +574,30 @@ mod tests {
 
     use super::*;
     use crate::search::encoder::WIDTH;
+    use crate::search::pack::{ComputeMode, ModelProfile, VisionDetail};
+
+    fn bench_settings(store: &Path) -> SearchSettings {
+        let profile = match std::env::var("STRIKEBRAIN_BENCH_PROFILE").ok().as_deref() {
+            Some("compact-q4" | "q4") => ModelProfile::CompactQ4,
+            Some("full-bf16" | "bf16") => ModelProfile::FullBf16,
+            _ => pack::resolve_profile(Some(store), None),
+        };
+        let compute = match std::env::var("STRIKEBRAIN_BENCH_COMPUTE").ok().as_deref() {
+            Some("cpu") => ComputeMode::Cpu,
+            _ => ComputeMode::Auto,
+        };
+        let vision_detail = match std::env::var("STRIKEBRAIN_BENCH_VISION").ok().as_deref() {
+            Some("fast" | "70") => VisionDetail::Fast,
+            Some("detailed" | "280") => VisionDetail::Detailed,
+            _ => VisionDetail::Balanced,
+        };
+        SearchSettings {
+            profile,
+            compute,
+            media_enabled: true,
+            vision_detail,
+        }
+    }
 
     #[test]
     #[ignore = "requires an explicit benchmark store and source"]
@@ -173,21 +610,39 @@ mod tests {
         let mut final_counts = None;
         let mut intra_file_updates = 0;
         let started = Instant::now();
-        let profile = pack::resolve_profile(Some(&store), None);
-        build(&store, profile, &tree, &root, &cancel, &false.into(), |p| {
-            intra_file_updates += usize::from(p.counts.active_file.is_some());
-            if p.counts.complete {
-                final_counts = Some(p.counts);
-            }
-        })
+        let settings = bench_settings(&store);
+        build(
+            &store,
+            settings,
+            &tree,
+            &root,
+            &cancel,
+            &false.into(),
+            |p| {
+                intra_file_updates += usize::from(p.counts.active_file.is_some());
+                if p.counts.complete {
+                    final_counts = Some(p.counts);
+                }
+            },
+        )
         .unwrap();
         let counts = final_counts.unwrap();
-        let report = json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"seconds":started.elapsed().as_secs_f64(),"intra_file_updates":intra_file_updates});
+        let report = json!({
+            "profile": settings.profile.id(),
+            "compute": format!("{:?}", settings.compute),
+            "vision_tokens": settings.vision_detail.max_tokens(),
+            "indexed": counts.indexed,
+            "skipped": counts.failed,
+            "total": counts.total,
+            "seconds": started.elapsed().as_secs_f64(),
+            "intra_file_updates": intra_file_updates,
+        });
         std::fs::write(
             std::env::var_os("STRIKEBRAIN_BENCH_RESULT").unwrap(),
             report.to_string(),
         )
         .unwrap();
+        actor::unload_store(&store);
     }
 
     #[test]
@@ -195,12 +650,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = explorer::canonical(tmp.path()).unwrap();
         let store = root.join("search-storage");
-        let profile = ModelProfile::CompactQ8;
+        let settings = SearchSettings::default();
+        let profile = settings.profile;
         pack::create_sparse_installed(&store);
         std::fs::write(store.join("internal.txt"), "never search the index itself").unwrap();
         let kept = root.join("kept.md");
         let gone = root.join("gone.md");
-        let mut db = index::Index::open(&store, profile, &root).unwrap();
+        let mut db = Index::open(&store, profile, &root).unwrap();
         for file in [&kept, &gone] {
             std::fs::write(file, "checked").unwrap();
             db.vectors(file, |_| Ok(vec![0.5; WIDTH])).unwrap();
@@ -214,7 +670,7 @@ mod tests {
         let mut last = None;
         build(
             &store,
-            profile,
+            settings,
             &tree,
             &root,
             &cancel,
@@ -251,11 +707,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = explorer::canonical(tmp.path()).unwrap();
         let store = root.join("store");
-        let profile = ModelProfile::CompactQ8;
+        let settings = SearchSettings::default();
+        let profile = settings.profile;
         pack::create_sparse_installed(&store);
         let stale = root.join("stale.md");
         std::fs::write(&stale, "old").unwrap();
-        index::Index::open(&store, profile, &root)
+        Index::open(&store, profile, &root)
             .unwrap()
             .vectors(&stale, |_| Ok(vec![1.0; WIDTH]))
             .unwrap();
@@ -263,7 +720,7 @@ mod tests {
         std::fs::write(root.join("new.txt"), "new").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
-        let paused = build(&store, profile, &tree, &root, &cancel, &cancel, |_| {
+        let paused = build(&store, settings, &tree, &root, &cancel, &cancel, |_| {
             cancel.store(true, Ordering::Relaxed);
         })
         .unwrap_err();
@@ -272,7 +729,7 @@ mod tests {
         assert!(
             build(
                 &store,
-                profile,
+                settings,
                 &tree,
                 &root,
                 &cancel,

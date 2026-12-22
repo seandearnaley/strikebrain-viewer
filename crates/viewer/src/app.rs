@@ -78,8 +78,14 @@ pub struct Session {
     pub thumbnail_cache_dir: Option<PathBuf>,
     /// Search only on demand when automatic library indexing is paused.
     pub indexing_paused: bool,
-    /// Explicitly chosen semantic model profile (`None` auto-selects Compact Q8 or existing BF16).
+    /// Explicitly chosen semantic model profile (`None` auto-selects Balanced Q8 or an installed pack).
     pub model_profile: Option<crate::ModelProfile>,
+    /// Preferred compute mode for local embeddings (`Auto` GPU or `Cpu`).
+    pub compute_mode: crate::ComputeMode,
+    /// Whether multimodal media indexing (images, audio, video) is enabled.
+    pub media_indexing: crate::MediaIndexing,
+    /// Vision soft-token budget for still images.
+    pub vision_detail: crate::VisionDetail,
     /// Use a native worker pool when benchmarking in a window with a simulated executor.
     pub index_executor: Option<fn() -> gpui_kit::BackgroundExecutor>,
     /// The saved view of the folders being opened.
@@ -328,13 +334,18 @@ impl AppView {
                 this.stage
                     .update(cx, |stage, cx| stage.forward_index_event(event, cx));
             }),
-            cx.subscribe(stage_search, |this, _, event: &StageSearchEvent, cx| {
-                this.explorer.update(cx, |panel, cx| match event {
-                    StageSearchEvent::DownloadModel => panel.start_model_download(cx),
-                    StageSearchEvent::DownloadAudio => panel.start_audio_download(cx),
-                    StageSearchEvent::CancelDownload => panel.cancel_model_download(cx),
-                });
-            }),
+            cx.subscribe_in(
+                stage_search,
+                window,
+                |this, _, event: &StageSearchEvent, window, cx| {
+                    this.explorer.update(cx, |panel, cx| match event {
+                        StageSearchEvent::DownloadModel => panel.start_model_download(cx),
+                        StageSearchEvent::DownloadMedia => panel.start_media_download(cx),
+                        StageSearchEvent::CancelDownload => panel.cancel_model_download(cx),
+                        StageSearchEvent::OpenIndexSettings => panel.manage_content(window, cx),
+                    });
+                },
+            ),
             cx.observe_in(app_state, window, |this, _, window, cx| {
                 if this.explorer_hidden && this.state.read(cx).is_empty() {
                     this.show_explorer(window, cx);
@@ -656,6 +667,11 @@ impl AppView {
             check_updates: self.update_settings.automatic,
             indexing_paused: self.explorer.read(cx).indexing_paused(),
             model_profile: self.explorer.read(cx).configured_model_profile(),
+            compute_mode: self.explorer.read(cx).search_settings().compute,
+            media_indexing: crate::MediaIndexing::from_bool(
+                self.explorer.read(cx).search_settings().media_enabled,
+            ),
+            vision_detail: self.explorer.read(cx).search_settings().vision_detail,
             last_update_check: self.update_settings.last_check,
             appearance: self.appearance,
         };

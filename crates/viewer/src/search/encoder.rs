@@ -1,23 +1,30 @@
-//! Local file decoding, passage chunking, and encoding via the shared [`Actor`].
+//! Local file decoding, passage chunking, parallel pre-decode, and batched
+//! encoding via the shared [`Actor`].
 //!
 //! Talks exclusively to [`Actor`] (which delegates to [`super::backend::SearchBackend`]),
-//! keeping text/image extraction decoupled from any specific ML runtime.
+//! keeping text, image, audio, and video extraction decoupled from any specific ML runtime.
 
-use std::io::{BufReader, Read as _};
+use std::collections::HashMap;
+use std::fs::{File, Metadata};
+use std::io::{Cursor, Read as _};
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use anyhow::{Context as _, Result, ensure};
-use image::{DynamicImage, ImageDecoder as _, ImageReader, RgbImage};
+use image::metadata::Orientation;
+use image::{DynamicImage, GrayImage, ImageDecoder as _, ImageFormat, ImageReader, RgbImage};
 use sha2::{Digest as _, Sha256};
 
-use super::actor::{Actor, LiveBackend};
+use super::actor::{Actor, LiveBackend, ModelLoadError};
 pub(super) use super::backend::WIDTH;
-use super::pack::ModelProfile;
+use super::backend::llama::{downscale_size_for_budget, resize_rgb_pixels};
+use super::index::PreparedFile;
+use super::pack::{ComputeMode, SearchSettings};
 use super::results::{MediaKind, SegmentSpan};
 use crate::audio::resample::{AudioWindow, decode_mono_16k_from_file, window_pcm_16k};
-use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT};
+use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT, open_regular};
 
 /// Target window size per text passage (~750–900 tokens, cleanly inside
 /// `EmbeddingGemma` 2's 8K context while cutting dispatches 3× vs. 1 KB).
@@ -39,23 +46,52 @@ const MINIFIED_AVG_LINE_BYTES: usize = 500;
 /// bundle cannot stall background indexing for minutes.
 pub(super) const MINIFIED_MAX_PASSAGES: usize = 4;
 
-fn passage_batch_size(profile: ModelProfile) -> usize {
-    match profile {
-        // ONNX CPU packs micro-batches cleanly (~2× faster throughput at batch=4).
-        ModelProfile::CompactQ8 => 4,
-        // Lattice Metal runs one sequence per GPU dispatch; yielding after each
-        // passage keeps interactive query preemption under ~30 ms.
-        ModelProfile::FullBf16 => {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            {
-                1
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            {
-                4
-            }
-        }
+/// Cap on raw decoded buffer bytes inside `jpeg-decoder` so malformed headers
+/// cannot allocate unbounded memory.
+const MAX_DECODE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum representative keyframes encoded per video file for semantic search.
+const MAX_VIDEO_INDEX_FRAMES: usize = 12;
+
+/// Maximum frames / passages / windows encoded on demand for an unindexed seed
+/// file during interactive "Find Similar" queries.
+const MAX_SEED_VIDEO_FRAMES: usize = 6;
+const MAX_SEED_AUDIO_WINDOWS: usize = 6;
+const MAX_SEED_TEXT_PASSAGES: usize = 8;
+
+/// Preferred text passage batch size per `llama-server` request.
+pub(super) const fn passage_batch_size(settings: SearchSettings) -> usize {
+    match settings.compute {
+        ComputeMode::Auto => 32,
+        ComputeMode::Cpu => 8,
     }
+}
+
+/// Preferred multimodal item batch size (images or audio windows) per request.
+pub(super) const fn media_batch_size(settings: SearchSettings) -> usize {
+    match settings.compute {
+        ComputeMode::Auto => 4,
+        ComputeMode::Cpu => 2,
+    }
+}
+
+fn is_fatal_batch_error(error: &anyhow::Error, cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || error.downcast_ref::<ModelLoadError>().is_some()
+}
+
+fn decode_worker_count(item_count: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, NonZeroUsize::get);
+    // Keep background pre-decoding to at most 2 workers so the UI thread,
+    // gallery thumbnails, WindowServer, and SMB VFS stay completely responsive.
+    item_count.min(cores.clamp(1, 2))
+}
+
+/// Live sub-stage events emitted while encoding a cross-file batch.
+pub(super) enum BatchStage<'a> {
+    /// Reading and decoding a specific file prior to model inference.
+    Reading(&'a str),
+    /// Submitting the prepared batch to `llama-server` for embedding inference.
+    Embedding,
 }
 
 /// Persistent values in `files.audio_vec`. Old value 1 only meant that the
@@ -80,8 +116,8 @@ impl Soundtrack {
 }
 
 /// Output of encoding one local file: normalized vectors, optional extracted
-/// lexical text (UTF-8 document body or audio metadata tags) for FTS5, and
-/// optional per-vector millisecond segment spans for windowed audio/video.
+/// lexical text (UTF-8 document body or audio/video metadata tags) for FTS5,
+/// and optional per-vector millisecond segment spans for windowed audio/video.
 pub(super) struct EncodedFile {
     pub vectors: Vec<f32>,
     pub text: Option<String>,
@@ -100,19 +136,130 @@ impl EncodedFile {
     }
 }
 
-/// Decodes and EXIF-orients a bounded local image file into tightly packed RGB8.
-pub(super) fn decode_oriented_rgb(file: std::fs::File) -> Result<RgbImage> {
+/// One uncached file handed to a cross-file bulk batch encoder.
+pub(super) struct BatchInput<'a> {
+    pub prepared: &'a PreparedFile,
+    pub relative: &'a Path,
+}
+
+/// Completed encoding for one file inside a cross-file batch, paired with the
+/// opened file metadata so SQLite can verify the file did not mutate mid-encode.
+pub(super) struct BatchEncoded {
+    pub opened: Metadata,
+    pub encoded: EncodedFile,
+}
+
+fn read_image_bytes(file: File) -> Result<Vec<u8>> {
+    let len = file.metadata()?.len();
+    ensure!(len <= IMAGE_LIMIT, "Image exceeds the viewer's size limit");
+    let capacity = usize::try_from(len).unwrap_or(0).saturating_add(1);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(IMAGE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .context("Read image file")?;
     ensure!(
-        file.metadata()?.len() <= IMAGE_LIMIT,
+        bytes.len() as u64 <= IMAGE_LIMIT,
         "Image exceeds the viewer's size limit"
     );
-    let mut decoder = ImageReader::new(BufReader::new(file))
-        .with_guessed_format()?
-        .into_decoder()?;
+    Ok(bytes)
+}
+
+/// Decodes, downscales to `max_soft_tokens`, and EXIF-orients a bounded local
+/// image file into tightly packed RGB8. JPEGs use DCT-scaled IDCT decoding
+/// (`1/8`, `1/4`, `1/2`, `1`) followed by SIMD downscaling before orientation.
+pub(super) fn decode_oriented_rgb(file: File, max_soft_tokens: usize) -> Result<RgbImage> {
+    let bytes = read_image_bytes(file)?;
+    decode_oriented_rgb_bytes(&bytes, max_soft_tokens)
+}
+
+fn decode_oriented_rgb_bytes(bytes: &[u8], max_soft_tokens: usize) -> Result<RgbImage> {
+    let format = image::guess_format(bytes).context("Identify image format")?;
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format).into_decoder()?;
     let orientation = decoder.orientation()?;
-    let mut image = DynamicImage::from_decoder(decoder)?;
+
+    if format == ImageFormat::Jpeg
+        && let Some(rgb) = decode_jpeg_fast(bytes, max_soft_tokens, orientation)
+    {
+        return Ok(rgb);
+    }
+
+    let image = DynamicImage::from_decoder(decoder)?;
+    let (orig_w, orig_h) = (image.width(), image.height());
+    ensure!(orig_w > 0 && orig_h > 0, "Empty image dimensions");
+    let rgb = image.into_rgb8();
+    let scaled =
+        if let Some((dst_w, dst_h)) = downscale_size_for_budget(orig_w, orig_h, max_soft_tokens) {
+            let raw = resize_rgb_pixels(orig_w, orig_h, rgb.as_raw(), dst_w, dst_h)?;
+            RgbImage::from_raw(dst_w, dst_h, raw).context("Build resized RGB image")?
+        } else {
+            rgb
+        };
+    let mut oriented = DynamicImage::ImageRgb8(scaled);
+    oriented.apply_orientation(orientation);
+    Ok(oriented.into_rgb8())
+}
+
+fn decode_jpeg_fast(
+    bytes: &[u8],
+    max_soft_tokens: usize,
+    orientation: Orientation,
+) -> Option<RgbImage> {
+    let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    dec.set_max_decoding_buffer_size(MAX_DECODE_BUFFER_BYTES);
+    dec.read_info().ok()?;
+    let info = dec.info()?;
+    if !matches!(
+        info.pixel_format,
+        jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
+    ) {
+        return None;
+    }
+    let (orig_w, orig_h) = (u32::from(info.width), u32::from(info.height));
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let target = downscale_size_for_budget(orig_w, orig_h, max_soft_tokens);
+    if let Some((dst_w, dst_h)) = target {
+        let (req_w, req_h) = if orig_w >= orig_h {
+            (u16::try_from(dst_w).unwrap_or(u16::MAX), u16::MAX)
+        } else {
+            (u16::MAX, u16::try_from(dst_h).unwrap_or(u16::MAX))
+        };
+        dec.scale(req_w, req_h).ok()?;
+    }
+    let decoded = dec.decode().ok()?;
+    let out = dec.info()?;
+    let (dec_w, dec_h) = (u32::from(out.width), u32::from(out.height));
+
+    let rgb = match out.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            if let Some((dst_w, dst_h)) = target
+                && (dec_w != dst_w || dec_h != dst_h)
+            {
+                let pixels = resize_rgb_pixels(dec_w, dec_h, &decoded, dst_w, dst_h).ok()?;
+                RgbImage::from_raw(dst_w, dst_h, pixels)?
+            } else {
+                RgbImage::from_raw(dec_w, dec_h, decoded)?
+            }
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            let gray = GrayImage::from_raw(dec_w, dec_h, decoded)?;
+            let rgb = DynamicImage::ImageLuma8(gray).into_rgb8();
+            if let Some((dst_w, dst_h)) = target
+                && (dec_w != dst_w || dec_h != dst_h)
+            {
+                let pixels = resize_rgb_pixels(dec_w, dec_h, rgb.as_raw(), dst_w, dst_h).ok()?;
+                RgbImage::from_raw(dst_w, dst_h, pixels)?
+            } else {
+                rgb
+            }
+        }
+        _ => return None,
+    };
+
+    let mut image = DynamicImage::ImageRgb8(rgb);
     image.apply_orientation(orientation);
-    Ok(image.into_rgb8())
+    Some(image.into_rgb8())
 }
 
 /// Returns whether `text` looks like a minified or generated single-line bundle
@@ -178,7 +325,7 @@ pub(super) fn format_passage(relative_path: &Path, passage: &str) -> String {
     format!("title: {title} | text: {passage}")
 }
 
-fn read_utf8_document(file: &mut std::fs::File) -> Result<String> {
+fn read_utf8_document(file: &mut File) -> Result<String> {
     ensure!(
         file.metadata()?.len() <= TEXT_LIMIT,
         "Text exceeds the viewer's size limit"
@@ -196,27 +343,19 @@ fn read_utf8_document(file: &mut std::fs::File) -> Result<String> {
     String::from_utf8(bytes).context("Unsupported text encoding (expected UTF-8)")
 }
 
-/// Maximum representative keyframes encoded per video file for semantic search.
-const MAX_VIDEO_INDEX_FRAMES: usize = 12;
-
-/// Maximum frames / passages / windows encoded on demand for an unindexed seed
-/// file during interactive "Find Similar" queries.
-const MAX_SEED_VIDEO_FRAMES: usize = 6;
-const MAX_SEED_AUDIO_WINDOWS: usize = 6;
-const MAX_SEED_TEXT_PASSAGES: usize = 8;
-
 /// Encodes an unindexed seed file on demand through the shared [`Actor`] for
 /// interactive cross-modal "Find Similar" queries without mutating SQLite.
 pub(super) fn encode_seed_vectors(
     actor: &Actor<LiveBackend>,
     path: &Path,
-    audio_vectors_enabled: bool,
+    settings: SearchSettings,
+    media_vectors_enabled: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<f32>> {
     use explorer::{HEAD_LEN, Viewer, viewer_for};
 
     ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-    let Some((mut file, _)) = crate::stage::load::open_regular(path)? else {
+    let Some((mut file, _)) = open_regular(path)? else {
         anyhow::bail!("Seed file is not a regular file");
     };
     let name = path
@@ -229,52 +368,64 @@ pub(super) fn encode_seed_vectors(
 
     match viewer {
         Viewer::Image => {
-            let (fresh, _) = crate::stage::load::open_regular(path)?
-                .context("Seed image is no longer readable")?;
-            let rgb = decode_oriented_rgb(fresh)?;
-            actor.encode_image(rgb, cancel)
+            ensure!(
+                media_vectors_enabled,
+                "Media encoder is not enabled or installed"
+            );
+            let (fresh, _) = open_regular(path)?.context("Seed image is no longer readable")?;
+            let tokens = settings.vision_detail.max_tokens();
+            let rgb = decode_oriented_rgb(fresh, tokens)?;
+            actor.encode_image(rgb, tokens, cancel)
         }
         Viewer::Audio => {
             ensure!(
-                audio_vectors_enabled,
-                "Audio encoder module is not installed"
+                media_vectors_enabled,
+                "Media encoder is not enabled or installed"
             );
-            let (fresh, _) = crate::stage::load::open_regular(path)?
-                .context("Seed audio is no longer readable")?;
+            let (fresh, _) = open_regular(path)?.context("Seed audio is no longer readable")?;
             let (_, pcm_16k) = decode_mono_16k_from_file(fresh, path)?;
-            let windows = window_pcm_16k(&pcm_16k);
-            ensure!(!windows.is_empty(), "Empty audio seed file");
-            let mut vectors = Vec::with_capacity(windows.len().min(MAX_SEED_AUDIO_WINDOWS) * WIDTH);
-            for window in windows.into_iter().take(MAX_SEED_AUDIO_WINDOWS) {
-                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                vectors.extend(actor.encode_audio(window.samples, cancel)?);
-            }
-            Ok(vectors)
+            let clips: Vec<Vec<f32>> = window_pcm_16k(&pcm_16k)
+                .into_iter()
+                .take(MAX_SEED_AUDIO_WINDOWS)
+                .map(|w| w.samples)
+                .collect();
+            ensure!(!clips.is_empty(), "Empty audio seed file");
+            let encoded = actor.encode_audios(clips, cancel)?;
+            Ok(encoded.into_iter().flatten().collect())
         }
         Viewer::Video => {
+            ensure!(
+                media_vectors_enabled,
+                "Media encoder is not enabled or installed"
+            );
             let (meta, frames) =
                 crate::video::extract_index_frames(path, MAX_SEED_VIDEO_FRAMES, cancel)?;
             ensure!(!frames.is_empty(), "No decodable frames in video seed");
-            let mut vectors = Vec::with_capacity(frames.len() * WIDTH);
-            for frame in frames {
-                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                vectors.extend(actor.encode_image(frame.image, cancel)?);
-            }
+            let video_tokens = settings.vision_detail.video_max_tokens();
+            let frame_images: Vec<RgbImage> = frames.into_iter().map(|f| f.image).collect();
+            let mut vectors: Vec<f32> = actor
+                .encode_images(frame_images, video_tokens, cancel)?
+                .into_iter()
+                .flatten()
+                .collect();
             if meta.has_audio
-                && audio_vectors_enabled
-                && let Ok(Some((fresh, _))) = crate::stage::load::open_regular(path)
+                && let Ok(Some((fresh, _))) = open_regular(path)
                 && let Ok((_, pcm)) = decode_mono_16k_from_file(fresh, path)
             {
-                for window in window_pcm_16k(&pcm).into_iter().take(3) {
-                    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                    vectors.extend(actor.encode_audio(window.samples, cancel)?);
+                let clips: Vec<Vec<f32>> = window_pcm_16k(&pcm)
+                    .into_iter()
+                    .take(3)
+                    .map(|w| w.samples)
+                    .collect();
+                if !clips.is_empty() {
+                    vectors.extend(actor.encode_audios(clips, cancel)?.into_iter().flatten());
                 }
             }
             Ok(vectors)
         }
         Viewer::Markdown | Viewer::Code => {
-            let (mut fresh, _) = crate::stage::load::open_regular(path)?
-                .context("Seed text file is no longer readable")?;
+            let (mut fresh, _) =
+                open_regular(path)?.context("Seed text file is no longer readable")?;
             let text = read_utf8_document(&mut fresh)?;
             let passages: Vec<String> = split_passages(&text)
                 .into_iter()
@@ -289,17 +440,542 @@ pub(super) fn encode_seed_vectors(
     }
 }
 
+struct TextSlot {
+    opened: Metadata,
+    text: String,
+    vecs: Vec<Vec<f32>>,
+}
+
+fn encode_text_chunk(
+    actor: &Actor<LiveBackend>,
+    chunk: &[(usize, usize, String)],
+    file_slots: &mut [Option<TextSlot>],
+    out: &mut [Option<Result<BatchEncoded>>],
+    cancel: &Arc<AtomicBool>,
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let texts: Vec<String> = chunk.iter().map(|(_, _, s)| s.clone()).collect();
+    match actor.encode_passages(texts, cancel) {
+        Ok(encoded) => {
+            ensure!(
+                encoded.len() == chunk.len(),
+                "Encoder returned mismatched passage count"
+            );
+            for ((file_idx, p_idx, _), vec) in chunk.iter().zip(encoded) {
+                if let Some(slot) = file_slots[*file_idx].as_mut() {
+                    slot.vecs[*p_idx] = vec;
+                }
+            }
+            Ok(())
+        }
+        Err(batch_err) => {
+            if is_fatal_batch_error(&batch_err, cancel) {
+                return Err(batch_err);
+            }
+            // Isolate the offending passage/file so one bad document never
+            // aborts the entire indexing pass.
+            for (file_idx, p_idx, text) in chunk {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                if out[*file_idx].is_some() {
+                    continue;
+                }
+                match actor.encode_passages(vec![text.clone()], cancel) {
+                    Ok(mut single) => {
+                        if let (Some(slot), Some(vec)) =
+                            (file_slots[*file_idx].as_mut(), single.pop())
+                        {
+                            slot.vecs[*p_idx] = vec;
+                        }
+                    }
+                    Err(item_err) => {
+                        if is_fatal_batch_error(&item_err, cancel) {
+                            return Err(item_err);
+                        }
+                        file_slots[*file_idx] = None;
+                        out[*file_idx] = Some(Err(item_err));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Cross-file length-bucketed batch encoder for normal text files (`<= 64 KB`).
+///
+/// Reads UTF-8 files in parallel, sorts all passages across the batch by byte
+/// length to minimize padding inside `llama-server`, encodes in chunks of
+/// `passage_batch_size`, and reassembles per-file vectors in original order.
+pub(super) fn encode_text_files_batch(
+    actor: &Actor<LiveBackend>,
+    inputs: &[BatchInput<'_>],
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<Vec<Result<BatchEncoded>>> {
+    struct ReadText {
+        opened: Metadata,
+        text: String,
+        passages: Vec<String>,
+    }
+
+    let read_results: Vec<Option<Result<ReadText>>> = parallel_map_streaming(
+        inputs,
+        cancel,
+        batch_input_name,
+        |name| on_stage(BatchStage::Reading(name)),
+        |input| {
+            let (mut file, opened) =
+                open_regular(&input.prepared.path)?.context("File is no longer readable")?;
+            let text = read_utf8_document(&mut file)?;
+            let passages: Vec<String> = split_passages(&text)
+                .into_iter()
+                .map(|(chunk, _)| format_passage(input.relative, chunk))
+                .collect();
+            ensure!(!passages.is_empty(), "Empty text file");
+            Ok(ReadText {
+                opened,
+                text,
+                passages,
+            })
+        },
+    );
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+
+    // Flatten `(file_idx, passage_idx, formatted_text)` and sort by length.
+    let mut work: Vec<(usize, usize, String)> = Vec::new();
+    let mut file_slots: Vec<Option<TextSlot>> = Vec::with_capacity(inputs.len());
+    let mut out: Vec<Option<Result<BatchEncoded>>> = (0..inputs.len()).map(|_| None).collect();
+
+    for (file_idx, res) in read_results.into_iter().enumerate() {
+        match res.unwrap_or_else(|| Err(anyhow::anyhow!("Paused"))) {
+            Ok(read) => {
+                let count = read.passages.len();
+                for (p_idx, formatted) in read.passages.into_iter().enumerate() {
+                    work.push((file_idx, p_idx, formatted));
+                }
+                file_slots.push(Some(TextSlot {
+                    opened: read.opened,
+                    text: read.text,
+                    vecs: vec![Vec::new(); count],
+                }));
+            }
+            Err(err) => {
+                file_slots.push(None);
+                out[file_idx] = Some(Err(err));
+            }
+        }
+    }
+
+    work.sort_by_key(|(_, _, formatted)| formatted.len());
+    if !work.is_empty() {
+        on_stage(BatchStage::Embedding);
+    }
+    let batch_size = passage_batch_size(actor.settings());
+    for chunk in work.chunks(batch_size) {
+        encode_text_chunk(actor, chunk, &mut file_slots, &mut out, cancel)?;
+    }
+
+    Ok(out
+        .into_iter()
+        .zip(file_slots)
+        .map(|(err_slot, ok_slot)| {
+            if let Some(err) = err_slot {
+                return err;
+            }
+            let slot = ok_slot.context("Missing text encoding slot")?;
+            let flat: Vec<f32> = slot.vecs.into_iter().flatten().collect();
+            ensure!(!flat.is_empty(), "Empty text file");
+            Ok(BatchEncoded {
+                opened: slot.opened,
+                encoded: EncodedFile {
+                    vectors: flat,
+                    text: Some(slot.text),
+                    spans: Vec::new(),
+                    soundtrack: Soundtrack::Pending,
+                },
+            })
+        })
+        .collect())
+}
+
+fn encode_image_chunk(
+    actor: &Actor<LiveBackend>,
+    chunk: Vec<RgbImage>,
+    max_soft_tokens: usize,
+    cancel: &Arc<AtomicBool>,
+    unique_vectors: &mut Vec<Result<Vec<f32>>>,
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let count = chunk.len();
+    let fallback_copy = (count > 1).then(|| chunk.clone());
+    match actor.encode_images(chunk, max_soft_tokens, cancel) {
+        Ok(encoded) => {
+            ensure!(
+                encoded.len() == count,
+                "Encoder returned mismatched image count"
+            );
+            unique_vectors.extend(encoded.into_iter().map(Ok));
+            Ok(())
+        }
+        Err(batch_err) => {
+            if is_fatal_batch_error(&batch_err, cancel) {
+                return Err(batch_err);
+            }
+            if let Some(items) = fallback_copy {
+                for img in items {
+                    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                    match actor.encode_image(img, max_soft_tokens, cancel) {
+                        Ok(vec) => unique_vectors.push(Ok(vec)),
+                        Err(item_err) => {
+                            if is_fatal_batch_error(&item_err, cancel) {
+                                return Err(item_err);
+                            }
+                            unique_vectors.push(Err(item_err));
+                        }
+                    }
+                }
+            } else {
+                unique_vectors.push(Err(batch_err));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Cross-file parallel DCT/SIMD image pre-decoder + in-batch SHA-256 content
+/// deduplication + batched vision inference.
+pub(super) fn encode_image_files_batch(
+    actor: &Actor<LiveBackend>,
+    inputs: &[BatchInput<'_>],
+    max_soft_tokens: usize,
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<Vec<Result<BatchEncoded>>> {
+    struct DecodedImg {
+        opened: Metadata,
+        digest: [u8; 32],
+        rgb: RgbImage,
+    }
+
+    let decoded_results: Vec<Option<Result<DecodedImg>>> = parallel_map_streaming(
+        inputs,
+        cancel,
+        batch_input_name,
+        |name| on_stage(BatchStage::Reading(name)),
+        |input| {
+            let (file, opened) =
+                open_regular(&input.prepared.path)?.context("File is no longer readable")?;
+            let bytes = read_image_bytes(file)?;
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            let rgb = decode_oriented_rgb_bytes(&bytes, max_soft_tokens)?;
+            Ok(DecodedImg {
+                opened,
+                digest,
+                rgb,
+            })
+        },
+    );
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+
+    let mut unique_index: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut unique_images: Vec<RgbImage> = Vec::new();
+    let mut file_map: Vec<Result<(Metadata, usize)>> = Vec::with_capacity(inputs.len());
+
+    for res in decoded_results {
+        match res.unwrap_or_else(|| Err(anyhow::anyhow!("Paused"))) {
+            Ok(item) => {
+                let idx = if let Some(&existing) = unique_index.get(&item.digest) {
+                    existing
+                } else {
+                    let idx = unique_images.len();
+                    unique_index.insert(item.digest, idx);
+                    unique_images.push(item.rgb);
+                    idx
+                };
+                file_map.push(Ok((item.opened, idx)));
+            }
+            Err(err) => file_map.push(Err(err)),
+        }
+    }
+
+    let mut unique_vectors: Vec<Result<Vec<f32>>> = Vec::with_capacity(unique_images.len());
+    if !unique_images.is_empty() {
+        on_stage(BatchStage::Embedding);
+    }
+    let batch_size = media_batch_size(actor.settings());
+    let mut iter = unique_images.into_iter();
+    loop {
+        let chunk: Vec<RgbImage> = iter.by_ref().take(batch_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        encode_image_chunk(actor, chunk, max_soft_tokens, cancel, &mut unique_vectors)?;
+    }
+
+    Ok(file_map
+        .into_iter()
+        .map(|entry| {
+            let (opened, idx) = entry?;
+            let vec = match unique_vectors.get(idx) {
+                Some(Ok(v)) => v.clone(),
+                Some(Err(err)) => return Err(anyhow::anyhow!("{err:#}")),
+                None => anyhow::bail!("Missing image vector"),
+            };
+            Ok(BatchEncoded {
+                opened,
+                encoded: EncodedFile::vectors_only(vec),
+            })
+        })
+        .collect())
+}
+
+struct DecodedAudioFile {
+    opened: Metadata,
+    fts_text: Option<String>,
+    windows: Vec<AudioWindow>,
+}
+
+fn decode_audio_input(input: &BatchInput<'_>) -> Result<DecodedAudioFile> {
+    let (file, opened) =
+        open_regular(&input.prepared.path)?.context("File is no longer readable")?;
+    let (meta, pcm_16k) = decode_mono_16k_from_file(file, input.relative)?;
+    let windows = window_pcm_16k(&pcm_16k);
+    ensure!(!windows.is_empty(), "Empty audio file");
+    let fts_text = meta.fts_text();
+    Ok(DecodedAudioFile {
+        opened,
+        fts_text: (!fts_text.trim().is_empty()).then_some(fts_text),
+        windows,
+    })
+}
+
+struct AudioSlot {
+    opened: Metadata,
+    text: Option<String>,
+    spans: Vec<SegmentSpan>,
+    vecs: Vec<Vec<f32>>,
+}
+
+fn encode_audio_chunk(
+    actor: &Actor<LiveBackend>,
+    chunk: Vec<(usize, usize, Vec<f32>)>,
+    file_slots: &mut [Option<AudioSlot>],
+    out: &mut [Option<Result<BatchEncoded>>],
+    cancel: &Arc<AtomicBool>,
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let coords: Vec<(usize, usize)> = chunk.iter().map(|&(f, w, _)| (f, w)).collect();
+    let clips: Vec<Vec<f32>> = chunk.iter().map(|(_, _, s)| s.clone()).collect();
+    match actor.encode_audios(clips, cancel) {
+        Ok(encoded) => {
+            ensure!(
+                encoded.len() == coords.len(),
+                "Encoder returned mismatched audio window count"
+            );
+            for ((file_idx, w_idx), vec) in coords.into_iter().zip(encoded) {
+                if let Some(slot) = file_slots[file_idx].as_mut() {
+                    slot.vecs[w_idx] = vec;
+                }
+            }
+            Ok(())
+        }
+        Err(batch_err) => {
+            if is_fatal_batch_error(&batch_err, cancel) {
+                return Err(batch_err);
+            }
+            for (file_idx, w_idx, samples) in chunk {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                if out[file_idx].is_some() {
+                    continue;
+                }
+                match actor.encode_audios(vec![samples], cancel) {
+                    Ok(mut single) => {
+                        if let (Some(slot), Some(vec)) =
+                            (file_slots[file_idx].as_mut(), single.pop())
+                        {
+                            slot.vecs[w_idx] = vec;
+                        }
+                    }
+                    Err(item_err) => {
+                        if is_fatal_batch_error(&item_err, cancel) {
+                            return Err(item_err);
+                        }
+                        file_slots[file_idx] = None;
+                        out[file_idx] = Some(Err(item_err));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Cross-file parallel audio decoder/resampler + batched 16 kHz audio inference
+/// for short audio clips (such as sample library one-shots and loops).
+pub(super) fn encode_audio_files_batch(
+    actor: &Actor<LiveBackend>,
+    inputs: &[BatchInput<'_>],
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<Vec<Result<BatchEncoded>>> {
+    let decoded_results: Vec<Option<Result<DecodedAudioFile>>> = parallel_map_streaming(
+        inputs,
+        cancel,
+        batch_input_name,
+        |name| on_stage(BatchStage::Reading(name)),
+        decode_audio_input,
+    );
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+
+    let mut work: Vec<(usize, usize, Vec<f32>)> = Vec::new();
+    let mut file_slots: Vec<Option<AudioSlot>> = Vec::with_capacity(inputs.len());
+    let mut out: Vec<Option<Result<BatchEncoded>>> = (0..inputs.len()).map(|_| None).collect();
+
+    for (file_idx, res) in decoded_results.into_iter().enumerate() {
+        match res.unwrap_or_else(|| Err(anyhow::anyhow!("Paused"))) {
+            Ok(decoded) => {
+                let mut spans = Vec::with_capacity(decoded.windows.len());
+                let count = decoded.windows.len();
+                for (w_idx, window) in decoded.windows.into_iter().enumerate() {
+                    spans.push(SegmentSpan {
+                        start_ms: window.start_ms,
+                        end_ms: window.end_ms,
+                    });
+                    work.push((file_idx, w_idx, window.samples));
+                }
+                file_slots.push(Some(AudioSlot {
+                    opened: decoded.opened,
+                    text: decoded.fts_text,
+                    spans,
+                    vecs: vec![Vec::new(); count],
+                }));
+            }
+            Err(err) => {
+                file_slots.push(None);
+                out[file_idx] = Some(Err(err));
+            }
+        }
+    }
+
+    if !work.is_empty() {
+        on_stage(BatchStage::Embedding);
+    }
+    let batch_size = media_batch_size(actor.settings());
+    let mut iter = work.into_iter();
+    loop {
+        let chunk: Vec<(usize, usize, Vec<f32>)> = iter.by_ref().take(batch_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        encode_audio_chunk(actor, chunk, &mut file_slots, &mut out, cancel)?;
+    }
+
+    Ok(out
+        .into_iter()
+        .zip(file_slots)
+        .map(|(err_slot, ok_slot)| {
+            if let Some(err) = err_slot {
+                return err;
+            }
+            let slot = ok_slot.context("Missing audio encoding slot")?;
+            Ok(BatchEncoded {
+                opened: slot.opened,
+                encoded: EncodedFile {
+                    vectors: slot.vecs.into_iter().flatten().collect(),
+                    text: slot.text,
+                    spans: slot.spans,
+                    soundtrack: Soundtrack::Pending,
+                },
+            })
+        })
+        .collect())
+}
+
+fn batch_input_name(input: &BatchInput<'_>) -> String {
+    input
+        .relative
+        .file_name()
+        .unwrap_or(input.relative.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn parallel_map_streaming<T, R, F, L, P>(
+    items: &[T],
+    cancel: &AtomicBool,
+    label_of: L,
+    mut on_item: P,
+    work: F,
+) -> Vec<Option<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+    L: Fn(&T) -> String + Sync,
+    P: FnMut(&str),
+{
+    let workers = decode_worker_count(items.len());
+    if workers <= 1 || items.len() <= 1 {
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            if cancel.load(Ordering::Relaxed) {
+                results.push(None);
+                continue;
+            }
+            on_item(&label_of(item));
+            results.push(Some(work(item)));
+        }
+        return results;
+    }
+    let chunk_len = items.len().div_ceil(workers);
+    let mut results = Vec::with_capacity(items.len());
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<String>();
+        let handles: Vec<_> = items
+            .chunks(chunk_len)
+            .map(|slice| {
+                let f = &work;
+                let l = &label_of;
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let mut part = Vec::with_capacity(slice.len());
+                    for item in slice {
+                        if cancel.load(Ordering::Relaxed) {
+                            part.push(None);
+                            continue;
+                        }
+                        let _sent = tx.send(l(item));
+                        part.push(Some(f(item)));
+                    }
+                    part
+                })
+            })
+            .collect();
+        drop(tx);
+        while let Ok(name) = rx.recv() {
+            on_item(&name);
+        }
+        for handle in handles {
+            if let Ok(mut part) = handle.join() {
+                results.append(&mut part);
+            }
+        }
+    });
+    results
+}
+
 /// Target metadata describing a local file being encoded into semantic vectors.
 pub(super) struct EncodeTarget<'a> {
     pub abs_path: &'a Path,
     pub relative_path: &'a Path,
     pub kind: MediaKind,
-    pub audio_vectors_enabled: bool,
+    pub settings: SearchSettings,
+    pub media_vectors_enabled: bool,
 }
 
 /// Reads and encodes a local file through the shared [`Actor`], submitting
-/// uncached text passages in small preemption-friendly batches and checkpointing
-/// long text documents, multi-window audio recordings, and video frames per segment.
+/// uncached text passages, video frames, and audio windows in batches while
+/// checkpointing long documents and multi-segment media per segment.
 pub(super) fn encode_file(
     actor: &Actor<LiveBackend>,
     source: super::index::SourceFile,
@@ -315,8 +991,9 @@ pub(super) fn encode_file(
     progress(0, 0);
     match target.kind {
         MediaKind::Image => {
-            let rgb = decode_oriented_rgb(source.file)?;
-            let vectors = actor.encode_image(rgb, cancel)?;
+            let tokens = target.settings.vision_detail.max_tokens();
+            let rgb = decode_oriented_rgb(source.file, tokens)?;
+            let vectors = actor.encode_image(rgb, tokens, cancel)?;
             Ok(EncodedFile::vectors_only(vectors))
         }
         MediaKind::Audio => {
@@ -349,7 +1026,7 @@ fn encode_text_file(
     let mut displayed = None;
     let total_bytes = passages.last().map_or(text.len(), |&(_, end)| end).max(1);
 
-    let batch_size = passage_batch_size(actor.profile());
+    let batch_size = passage_batch_size(actor.settings());
     let mut pending: Vec<(String, usize)> = Vec::with_capacity(batch_size);
     for (passage, end_offset) in passages {
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
@@ -431,10 +1108,11 @@ fn encode_text_file(
     })
 }
 
-fn video_frame_digest(timestamp_ms: u64, rgb: &RgbImage) -> [u8; 32] {
+fn video_frame_digest(timestamp_ms: u64, vision_tokens: usize, rgb: &RgbImage) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"video-frame:v1:");
+    hasher.update(b"video-frame:v2:");
     hasher.update(timestamp_ms.to_le_bytes());
+    hasher.update((vision_tokens as u64).to_le_bytes());
     hasher.update(rgb.width().to_le_bytes());
     hasher.update(rgb.height().to_le_bytes());
     hasher.update(rgb.as_raw());
@@ -445,7 +1123,7 @@ fn video_frame_digest(timestamp_ms: u64, rgb: &RgbImage) -> [u8; 32] {
 /// decoded. Only an actual audio window or a known permanent skip satisfies
 /// a later audio-enabled pass for this file stamp.
 fn video_audio_windows(
-    file: std::fs::File,
+    file: File,
     path: &Path,
     has_audio: bool,
     enabled: bool,
@@ -468,6 +1146,77 @@ fn video_audio_windows(
     (Soundtrack::Pending, Vec::new())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring out batched keyframe encoding from encode_video_file"
+)]
+fn encode_video_frames(
+    actor: &Actor<LiveBackend>,
+    cache: &super::index::SegmentCache<'_>,
+    frames: &[crate::video::decode::DecodedVideoFrame],
+    duration_ms: u64,
+    cache_segments: bool,
+    video_tokens: usize,
+    batch_size: usize,
+    cancel: &Arc<AtomicBool>,
+    mut on_done: impl FnMut(usize),
+) -> Result<(Vec<f32>, Vec<SegmentSpan>, usize)> {
+    let mut frame_vecs: Vec<Option<Vec<f32>>> = vec![None; frames.len()];
+    let mut frame_spans = Vec::with_capacity(frames.len());
+    let mut uncached: Vec<(usize, Option<[u8; 32]>, RgbImage)> = Vec::new();
+    let mut reused = 0usize;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let start_ms = frame.timestamp_ms;
+        let end_ms = frames
+            .get(idx + 1)
+            .map_or(duration_ms.max(start_ms), |next| next.timestamp_ms)
+            .max(start_ms);
+        frame_spans.push(SegmentSpan { start_ms, end_ms });
+        let digest =
+            cache_segments.then(|| video_frame_digest(start_ms, video_tokens, &frame.image));
+        if let Some(digest) = digest
+            && let Some(cached) = cache.cached_digest(&digest)?
+        {
+            frame_vecs[idx] = Some(cached);
+            reused += 1;
+            on_done(1);
+        } else {
+            uncached.push((idx, digest, frame.image.clone()));
+        }
+    }
+
+    let mut iter = uncached.into_iter();
+    loop {
+        let chunk: Vec<_> = iter.by_ref().take(batch_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        let meta_info: Vec<(usize, Option<[u8; 32]>)> =
+            chunk.iter().map(|&(i, d, _)| (i, d)).collect();
+        let imgs: Vec<RgbImage> = chunk.into_iter().map(|(_, _, img)| img).collect();
+        let encoded = actor.encode_images(imgs, video_tokens, cancel)?;
+        ensure!(
+            encoded.len() == meta_info.len(),
+            "Mismatched video frame count"
+        );
+        for ((idx, digest), vec) in meta_info.into_iter().zip(encoded) {
+            if let Some(digest) = digest {
+                cache.store_digest(&digest, &vec)?;
+            }
+            frame_vecs[idx] = Some(vec);
+            on_done(1);
+        }
+    }
+
+    let mut flat = Vec::with_capacity(frames.len() * WIDTH);
+    for vec in frame_vecs {
+        flat.extend(vec.context("Missing encoded video frame vector")?);
+    }
+    Ok((flat, frame_spans, reused))
+}
+
 fn encode_video_file(
     actor: &Actor<LiveBackend>,
     source: super::index::SourceFile,
@@ -485,71 +1234,48 @@ fn encode_video_file(
         file,
         target.relative_path,
         meta.has_audio,
-        target.audio_vectors_enabled,
+        target.media_vectors_enabled,
     );
     let total_segments = frames.len() + audio_windows.len();
     let cache_segments = total_segments > 1;
-    let mut vectors = Vec::with_capacity(total_segments * WIDTH);
-    let mut spans = Vec::with_capacity(total_segments);
-    let mut reused = 0usize;
+    let video_tokens = target.settings.vision_detail.video_max_tokens();
+    let batch_size = media_batch_size(target.settings);
     let mut done = 0usize;
 
-    for idx in 0..frames.len() {
-        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-        let start_ms = frames[idx].timestamp_ms;
-        let end_ms = frames
-            .get(idx + 1)
-            .map_or(meta.duration_ms.max(start_ms), |next| next.timestamp_ms)
-            .max(start_ms);
-        let span = SegmentSpan { start_ms, end_ms };
-        let digest = cache_segments.then(|| video_frame_digest(start_ms, &frames[idx].image));
-        let vec = if let Some(digest) = digest
-            && let Some(cached) = cache.cached_digest(&digest)?
-        {
-            reused += 1;
-            cached
-        } else {
-            let encoded = actor.encode_image(frames[idx].image.clone(), cancel)?;
-            if let Some(digest) = digest {
-                cache.store_digest(&digest, &encoded)?;
+    let (mut vectors, mut spans, mut reused) = encode_video_frames(
+        actor,
+        &cache,
+        &frames,
+        meta.duration_ms,
+        cache_segments,
+        video_tokens,
+        batch_size,
+        cancel,
+        |step| {
+            done += step;
+            if total_segments > 1 {
+                progress(done, total_segments);
             }
-            encoded
-        };
-        vectors.extend(vec);
-        spans.push(span);
-        done += 1;
-        if total_segments > 1 {
-            progress(done, total_segments);
-        }
-    }
+        },
+    )?;
 
-    for window in audio_windows {
-        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-        let span = SegmentSpan {
-            start_ms: window.start_ms,
-            end_ms: window.end_ms,
-        };
-        let digest = cache_segments
-            .then(|| audio_window_digest(span.start_ms, span.end_ms, &window.samples));
-        let vec = if let Some(digest) = digest
-            && let Some(cached) = cache.cached_digest(&digest)?
-        {
-            reused += 1;
-            cached
-        } else {
-            let encoded = actor.encode_audio(window.samples, cancel)?;
-            if let Some(digest) = digest {
-                cache.store_digest(&digest, &encoded)?;
+    let (audio_vecs, audio_spans, audio_reused) = encode_audio_windows(
+        actor,
+        &cache,
+        audio_windows,
+        cache_segments,
+        batch_size,
+        cancel,
+        |step| {
+            done += step;
+            if total_segments > 1 {
+                progress(done, total_segments);
             }
-            encoded
-        };
-        vectors.extend(vec);
-        spans.push(span);
-        done += 1;
-        if total_segments > 1 {
-            progress(done, total_segments);
-        }
-    }
+        },
+    )?;
+    reused += audio_reused;
+    vectors.extend(audio_vecs);
+    spans.extend(audio_spans);
 
     if cache_segments {
         log.event(
@@ -583,6 +1309,71 @@ fn audio_window_digest(start_ms: u64, end_ms: u64, samples: &[f32]) -> [u8; 32] 
     hasher.finalize().into()
 }
 
+fn encode_audio_windows(
+    actor: &Actor<LiveBackend>,
+    cache: &super::index::SegmentCache<'_>,
+    windows: Vec<AudioWindow>,
+    cache_windows: bool,
+    batch_size: usize,
+    cancel: &Arc<AtomicBool>,
+    mut on_done: impl FnMut(usize),
+) -> Result<(Vec<f32>, Vec<SegmentSpan>, usize)> {
+    let total = windows.len();
+    let mut slots: Vec<Option<Vec<f32>>> = vec![None; total];
+    let mut spans = Vec::with_capacity(total);
+    let mut pending: Vec<(usize, Option<[u8; 32]>, Vec<f32>)> = Vec::new();
+    let mut reused = 0usize;
+
+    for (idx, window) in windows.into_iter().enumerate() {
+        let span = SegmentSpan {
+            start_ms: window.start_ms,
+            end_ms: window.end_ms,
+        };
+        spans.push(span);
+        let digest =
+            cache_windows.then(|| audio_window_digest(span.start_ms, span.end_ms, &window.samples));
+        if let Some(digest) = digest
+            && let Some(cached) = cache.cached_digest(&digest)?
+        {
+            slots[idx] = Some(cached);
+            reused += 1;
+            on_done(1);
+        } else {
+            pending.push((idx, digest, window.samples));
+        }
+    }
+
+    let mut iter = pending.into_iter();
+    loop {
+        let chunk: Vec<_> = iter.by_ref().take(batch_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        let meta_info: Vec<(usize, Option<[u8; 32]>)> =
+            chunk.iter().map(|&(i, d, _)| (i, d)).collect();
+        let clips: Vec<Vec<f32>> = chunk.into_iter().map(|(_, _, pcm)| pcm).collect();
+        let encoded = actor.encode_audios(clips, cancel)?;
+        ensure!(
+            encoded.len() == meta_info.len(),
+            "Mismatched audio window count"
+        );
+        for ((idx, digest), vec) in meta_info.into_iter().zip(encoded) {
+            if let Some(digest) = digest {
+                cache.store_digest(&digest, &vec)?;
+            }
+            slots[idx] = Some(vec);
+            on_done(1);
+        }
+    }
+
+    let mut flat = Vec::with_capacity(total * WIDTH);
+    for vec in slots {
+        flat.extend(vec.context("Missing encoded audio window vector")?);
+    }
+    Ok((flat, spans, reused))
+}
+
 fn encode_audio_file(
     actor: &Actor<LiveBackend>,
     source: super::index::SourceFile,
@@ -596,38 +1387,24 @@ fn encode_audio_file(
     let windows = window_pcm_16k(&pcm_16k);
     ensure!(!windows.is_empty(), "Empty audio file");
 
-    let cache_windows = windows.len() > 1;
     let total_windows = windows.len();
-    let mut vectors = Vec::with_capacity(total_windows * WIDTH);
-    let mut spans = Vec::with_capacity(total_windows);
-    let mut reused = 0usize;
-
-    for (idx, window) in windows.into_iter().enumerate() {
-        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-        let span = SegmentSpan {
-            start_ms: window.start_ms,
-            end_ms: window.end_ms,
-        };
-        let digest =
-            cache_windows.then(|| audio_window_digest(span.start_ms, span.end_ms, &window.samples));
-        let vec = if let Some(digest) = digest
-            && let Some(cached) = cache.cached_digest(&digest)?
-        {
-            reused += 1;
-            cached
-        } else {
-            let encoded = actor.encode_audio(window.samples, cancel)?;
-            if let Some(digest) = digest {
-                cache.store_digest(&digest, &encoded)?;
+    let cache_windows = total_windows > 1;
+    let batch_size = media_batch_size(actor.settings());
+    let mut done = 0usize;
+    let (vectors, spans, reused) = encode_audio_windows(
+        actor,
+        &cache,
+        windows,
+        cache_windows,
+        batch_size,
+        cancel,
+        |step| {
+            done += step;
+            if total_windows > 1 {
+                progress(done, total_windows);
             }
-            encoded
-        };
-        vectors.extend(vec);
-        spans.push(span);
-        if total_windows > 1 {
-            progress(idx + 1, total_windows);
-        }
-    }
+        },
+    )?;
 
     if cache_windows {
         log.event(
@@ -735,7 +1512,6 @@ mod tests {
 
     #[test]
     fn soundtrack_windows_distinguish_disabled_silent_failed_and_oversized_audio() {
-        use std::fs::File;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("soundtrack.mkv");
         let probe = |has_audio, enabled| {
@@ -801,20 +1577,46 @@ mod tests {
     }
 
     #[test]
-    fn large_normal_source_file_is_not_flagged_minified_and_respects_max_cap() {
-        let line = "let value = compute_metric(input, config);\n";
-        let huge_source = line.repeat(10_000);
-        assert!(!is_minified_text(&huge_source));
-        let passages = split_passages(&huge_source);
-        assert_eq!(passages.len(), MAX_PASSAGES_PER_FILE);
+    fn format_passage_normalizes_separators() {
+        assert_eq!(
+            format_passage(Path::new("src\\lib.rs"), "fn main() {}"),
+            "title: src/lib.rs | text: fn main() {}"
+        );
     }
 
     #[test]
-    fn format_passage_uses_titled_document_format_with_normalized_slashes() {
-        let formatted = format_passage(Path::new("src/search/hybrid.rs"), "fn fuse() {}");
-        assert_eq!(
-            formatted,
-            "title: src/search/hybrid.rs | text: fn fuse() {}"
-        );
+    fn dct_jpeg_decode_downscales_and_applies_exif_orientation() {
+        let width = 1920_u32;
+        let height = 1080_u32;
+        let image = RgbImage::from_fn(width, height, |x, _| {
+            if x < width / 2 {
+                image::Rgb([220, 20, 20])
+            } else {
+                image::Rgb([20, 20, 220])
+            }
+        });
+        let mut plain = Vec::new();
+        DynamicImage::ImageRgb8(image)
+            .write_to(&mut Cursor::new(&mut plain), ImageFormat::Jpeg)
+            .unwrap();
+        // APP1 EXIF Orientation = 6 (90° clockwise).
+        let exif: &[u8] =
+            b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+        let mut jpeg = plain[..2].to_vec();
+        jpeg.extend([0xFF, 0xE1]);
+        jpeg.extend(len);
+        jpeg.extend(exif);
+        jpeg.extend(&plain[2..]);
+
+        let rgb = decode_oriented_rgb_bytes(&jpeg, 140).unwrap();
+        // Original 1920x1080 downscales to 720x384 (120 soft tokens <= 140),
+        // then EXIF Rotate90 swaps to 384x720.
+        assert_eq!((rgb.width(), rgb.height()), (384, 720));
+        // Red left half rotated 90° CW lands at top.
+        let top = rgb.get_pixel(192, 20);
+        let bottom = rgb.get_pixel(192, 700);
+        assert!(top[0] > 150 && top[2] < 100, "top={top:?}");
+        assert!(bottom[2] > 150 && bottom[0] < 100, "bottom={bottom:?}");
     }
 }

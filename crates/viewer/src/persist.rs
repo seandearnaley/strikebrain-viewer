@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use explorer::{KindFilter, SavedFolder, Sort, ViewSnapshot};
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, size};
 
-use crate::search::ModelProfile;
+use crate::search::{ComputeMode, MediaIndexing, ModelProfile, VisionDetail};
 use crate::state::{Launch, StageView};
 use crate::theme::Appearance;
 
@@ -96,6 +96,12 @@ pub struct Saved {
     pub indexing_paused: bool,
     /// Explicitly chosen semantic model precision profile (`None` = auto-resolve).
     pub model_profile: Option<ModelProfile>,
+    /// Preferred hardware compute mode for local embeddings (`Auto` GPU or `Cpu`).
+    pub compute_mode: ComputeMode,
+    /// Whether multimodal media indexing (images, audio, video) is enabled.
+    pub media_indexing: MediaIndexing,
+    /// Vision soft-token budget for still images.
+    pub vision_detail: VisionDetail,
     /// When updates were last checked for, in seconds since the Unix epoch.
     pub last_update_check: Option<u64>,
     /// The window's colour appearance preference.
@@ -112,6 +118,9 @@ impl Default for Saved {
             check_updates: true,
             indexing_paused: false,
             model_profile: None,
+            compute_mode: ComputeMode::Auto,
+            media_indexing: MediaIndexing::Enabled,
+            vision_detail: VisionDetail::Balanced,
             last_update_check: None,
             appearance: Appearance::System,
         }
@@ -144,6 +153,12 @@ pub struct Plan {
     pub indexing_paused: bool,
     /// Explicitly chosen semantic model precision profile (`None` = auto-resolve).
     pub model_profile: Option<ModelProfile>,
+    /// Preferred hardware compute mode for local embeddings (`Auto` GPU or `Cpu`).
+    pub compute_mode: ComputeMode,
+    /// Whether multimodal media indexing (images, audio, video) is enabled.
+    pub media_indexing: MediaIndexing,
+    /// Vision soft-token budget for still images.
+    pub vision_detail: VisionDetail,
     /// When updates were last checked for, in seconds since the Unix epoch.
     pub last_update_check: Option<u64>,
     /// The window's colour appearance preference.
@@ -223,6 +238,9 @@ pub(crate) fn plan_launch_resolved(
         check_updates: saved.check_updates,
         indexing_paused: saved.indexing_paused,
         model_profile: saved.model_profile,
+        compute_mode: saved.compute_mode,
+        media_indexing: saved.media_indexing,
+        vision_detail: saved.vision_detail,
         last_update_check: saved.last_update_check,
         appearance: saved.appearance,
     };
@@ -276,6 +294,9 @@ pub(crate) struct Snapshot {
     pub(crate) check_updates: bool,
     pub(crate) indexing_paused: bool,
     pub(crate) model_profile: Option<ModelProfile>,
+    pub(crate) compute_mode: ComputeMode,
+    pub(crate) media_indexing: MediaIndexing,
+    pub(crate) vision_detail: VisionDetail,
     pub(crate) last_update_check: Option<u64>,
     pub(crate) appearance: Appearance,
 }
@@ -341,6 +362,9 @@ impl Snapshot {
             check_updates: self.check_updates,
             indexing_paused: self.indexing_paused,
             model_profile: self.model_profile,
+            compute_mode: self.compute_mode,
+            media_indexing: self.media_indexing,
+            vision_detail: self.vision_detail,
             last_update_check: self.last_update_check,
             appearance: self.appearance,
         }

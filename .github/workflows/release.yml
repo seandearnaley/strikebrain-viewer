@@ -159,6 +159,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv --verbose=2 "$app" 2>&1 | grep -E "Authority|Signature|flags|Timestamp"
           "$app/Contents/MacOS/strikebrain-viewer" --version | grep -Fx "strikebrain-viewer $VERSION"
+          "$app/Contents/MacOS/llama-server" --version
           if [ "$SIGN" = true ]; then
             codesign -dvv "$app" 2>&1 | grep -Fx "Authority=$CODESIGN_IDENTITY"
             # The app carries its own ticket, for a first launch offline.
@@ -204,8 +205,10 @@ jobs:
         run: |
           sudo apt-get install -y ./target/release/bundle/*.deb
           strikebrain-viewer --version | grep -Fx "strikebrain-viewer $VERSION"
+          /usr/lib/strikebrain-viewer/llama/llama-server --version
           tar -xzf target/release/bundle/*.tar.gz -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/strikebrain-viewer-$VERSION-linux-$(uname -m)/bin/strikebrain-viewer" --version | grep -Fx "strikebrain-viewer $VERSION"
+          "$RUNNER_TEMP/strikebrain-viewer-$VERSION-linux-$(uname -m)/lib/strikebrain-viewer/llama/llama-server" --version
       - uses: actions/upload-artifact@v7
         with:
           name: linux
@@ -302,6 +305,7 @@ jobs:
           $version = & $exe --version | Out-String
           $version
           if ($version.Trim() -cne "strikebrain-viewer $env:VERSION") { throw "unexpected installed version: $version" }
+          & "$app\llama\llama-server.exe" --version
           $exe.VersionInfo | Format-List ProductName, ProductVersion, FileDescription
           $viewer = Start-Process $exe -PassThru
           try {
@@ -319,6 +323,7 @@ jobs:
           $portable = Get-Item "$env:RUNNER_TEMP\unzipped\*\strikebrain-viewer.exe"
           $version = & $portable --version | Out-String
           if ($version.Trim() -cne "strikebrain-viewer $env:VERSION") { throw "unexpected portable version: $version" }
+          & (Join-Path $portable.DirectoryName 'llama\llama-server.exe') --version
           $uninstaller = Get-Item "$app\unins000.exe"
           $files = $setup, $exe, $uninstaller, $portable
           $files | ForEach-Object { Get-AuthenticodeSignature $_ } |
