@@ -293,22 +293,22 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
         .when(!is_list && !is_storage, |row| {
             row.child(crop_button(crop, state.clone()))
         })
+        .when_some(folder, |row, folder| {
+            row.child(
+                Button::new("folder-filter")
+                    .ghost()
+                    .small()
+                    .icon(Icons::ListFilter)
+                    .tooltip("Filter files")
+                    .accessibility_label("Filter files")
+                    .selected(folder.filtered)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::keys::FocusFilter), cx);
+                    }),
+            )
+        })
         .when(!is_storage, |row| {
-            row.when_some(folder, |row, folder| {
-                row.child(
-                    Button::new("folder-filter")
-                        .ghost()
-                        .small()
-                        .icon(Icons::ListFilter)
-                        .tooltip("Filter files")
-                        .accessibility_label("Filter files")
-                        .selected(folder.filtered)
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(crate::keys::FocusFilter), cx);
-                        }),
-                )
-            })
-            .child(sort_button(sort, show_sort_label, state))
+            row.child(sort_button(sort, show_sort_label, state))
         })
         .children(folder.map(|f| layout_switch(f.layout, labels)))
 }

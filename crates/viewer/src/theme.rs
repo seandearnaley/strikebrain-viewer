@@ -8,8 +8,11 @@
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
+use explorer::{HiddenBucket, HiddenFlags};
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle, ThemeStyle};
-use gpui_kit::component::{Colorize as _, Theme, ThemeConfig, ThemeConfigColors, ThemeMode, hsl};
+use gpui_kit::component::{
+    ActiveTheme as _, Colorize as _, Theme, ThemeConfig, ThemeConfigColors, ThemeMode, hsl,
+};
 use gpui_kit::{App, FontFeatures, Hsla, SharedString, Window};
 use serde::{Deserialize, Serialize};
 
@@ -66,7 +69,115 @@ const RING_ALPHA: f32 = 0.5;
 const SEGMENTED_TRACK: Pair = ((30., 14., 90.5), (30., 8., 7.));
 const WARNING: Pair = ((30., 90., 29.), (38., 88., 60.));
 const DANGER: Pair = ((8., 55., 39.), (8., 50., 75.));
+const SUCCESS: Pair = ((146., 52., 30.), (146., 48., 58.));
 const POPOVER: Pair = ((0., 0., 100.), (30., 6., 14.));
+
+// Storage visualization tokens: visibility buckets, volume free/other bars,
+// and an 8-hue visible series that stays clear of amber (Ignored), violet
+// (.git), and teal (Hidden dotfiles).
+const STORAGE_VISIBLE: Pair = ((214., 58., 44.), (214., 56., 48.));
+const STORAGE_IGNORED: Pair = ((28., 86., 41.), (30., 84., 46.));
+const STORAGE_GIT: Pair = ((274., 52., 48.), (274., 52., 54.));
+const STORAGE_DOTFILE: Pair = ((178., 54., 34.), (178., 48., 40.));
+const STORAGE_FREE: Pair = ((146., 46., 34.), (146., 44., 44.));
+const STORAGE_OTHER_VOLUME: Pair = ((30., 8., 72.), (30., 6., 34.));
+
+// Accessible foreground text tokens for storage badges, volume free callout,
+// and extension hidden-bytes column (all >= 4.5:1 WCAG AA on background/sidebar).
+const STORAGE_IGNORED_TEXT: Pair = ((28., 88., 31.), (34., 90., 66.));
+const STORAGE_GIT_TEXT: Pair = ((274., 56., 43.), (274., 72., 76.));
+const STORAGE_DOTFILE_TEXT: Pair = ((178., 62., 27.), (178., 58., 62.));
+const STORAGE_FREE_TEXT: Pair = ((146., 56., 27.), (146., 54., 62.));
+
+const STORAGE_SERIES: [Pair; 8] = [
+    STORAGE_VISIBLE,
+    ((200., 56., 38.), (200., 54., 44.)),
+    ((228., 48., 48.), (228., 50., 54.)),
+    ((12., 56., 44.), (12., 56., 48.)),
+    ((206., 36., 42.), (206., 38., 46.)),
+    ((344., 44., 45.), (344., 46., 50.)),
+    ((218., 48., 36.), (218., 46., 42.)),
+    ((44., 58., 34.), (44., 56., 35.)),
+];
+
+/// Semantic colour tokens for Storage charts, summary bars, badges, and tables.
+/// Centralised here so UI modules contain no raw colour literals.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StoragePalette {
+    pub(crate) visible: Hsla,
+    pub(crate) ignored: Hsla,
+    pub(crate) git: Hsla,
+    pub(crate) dotfile: Hsla,
+    pub(crate) free: Hsla,
+    pub(crate) other_volume: Hsla,
+    pub(crate) ignored_text: Hsla,
+    pub(crate) git_text: Hsla,
+    pub(crate) dotfile_text: Hsla,
+    pub(crate) free_text: Hsla,
+    pub(crate) tile_foreground: Hsla,
+    series: [Hsla; 8],
+}
+
+impl StoragePalette {
+    /// Returns the storage palette for the active theme.
+    pub(crate) fn of(cx: &App) -> Self {
+        Self::for_mode(if cx.theme().is_dark() {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        })
+    }
+
+    /// Returns the storage palette for `mode`.
+    pub(crate) fn for_mode(mode: ThemeMode) -> Self {
+        let pick = |(light, dark): Pair| -> Hsla {
+            let (h, s, l) = if mode.is_dark() { dark } else { light };
+            hsl(h, s, l)
+        };
+        Self {
+            visible: pick(STORAGE_VISIBLE),
+            ignored: pick(STORAGE_IGNORED),
+            git: pick(STORAGE_GIT),
+            dotfile: pick(STORAGE_DOTFILE),
+            free: pick(STORAGE_FREE),
+            other_volume: pick(STORAGE_OTHER_VOLUME),
+            ignored_text: pick(STORAGE_IGNORED_TEXT),
+            git_text: pick(STORAGE_GIT_TEXT),
+            dotfile_text: pick(STORAGE_DOTFILE_TEXT),
+            free_text: pick(STORAGE_FREE_TEXT),
+            tile_foreground: pick(PRIMARY_FOREGROUND),
+            series: STORAGE_SERIES.map(pick),
+        }
+    }
+
+    /// Fill colour for one visibility bucket (bars, slices, swatches).
+    pub(crate) const fn bucket_color(self, bucket: HiddenBucket) -> Hsla {
+        match bucket {
+            HiddenBucket::Visible => self.visible,
+            HiddenBucket::Ignored => self.ignored,
+            HiddenBucket::Git => self.git,
+            HiddenBucket::Dotfile => self.dotfile,
+        }
+    }
+
+    /// Contrast-checked foreground text colour for one visibility bucket.
+    pub(crate) const fn bucket_text(self, bucket: HiddenBucket) -> Hsla {
+        match bucket {
+            HiddenBucket::Visible => self.visible,
+            HiddenBucket::Ignored => self.ignored_text,
+            HiddenBucket::Git => self.git_text,
+            HiddenBucket::Dotfile => self.dotfile_text,
+        }
+    }
+
+    /// Semantic hue for hidden/`.git`/dotfile entries, otherwise cycles the visible series.
+    pub(crate) const fn item_color(self, flags: HiddenFlags, index: usize) -> Hsla {
+        match flags.bucket() {
+            HiddenBucket::Visible => self.series[index % self.series.len()],
+            other => self.bucket_color(other),
+        }
+    }
+}
 /// The primary button: white text on primary blue at 4.5:1 or more. Dark
 /// mode's primary is too light for white text (3.7:1), so its buttons take
 /// light mode's blue, a step darker on hover and press.
@@ -143,6 +254,12 @@ fn config(mode: ThemeMode) -> ThemeConfig {
     colors.info = pick(INFO);
     colors.warning = pick(WARNING);
     colors.danger = pick(DANGER);
+    colors.success = pick(SUCCESS);
+    colors.chart_1 = pick(STORAGE_SERIES[0]);
+    colors.chart_2 = pick(STORAGE_SERIES[1]);
+    colors.chart_3 = pick(STORAGE_SERIES[2]);
+    colors.chart_4 = pick(STORAGE_SERIES[3]);
+    colors.chart_5 = pick(STORAGE_SERIES[4]);
     colors.popover = pick(POPOVER);
     colors.popover_foreground = pick(FOREGROUND);
     if mode.is_dark() {
@@ -345,6 +462,43 @@ mod tests {
                 "{mode:?} selected sidebar contrast: {:.2}",
                 contrast(fg, selected)
             );
+        }
+    }
+
+    #[test]
+    fn storage_palette_text_tokens_meet_wcag_aa_on_both_surfaces() {
+        let parse = |hex: Option<SharedString>| {
+            Hsla::parse_hex(&hex.expect("a colour")).expect("a hex colour")
+        };
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let colors = config(mode).colors;
+            let bg = parse(colors.background);
+            let sidebar = parse(colors.sidebar);
+            let palette = StoragePalette::for_mode(mode);
+            for (name, text) in [
+                ("ignored_text", palette.ignored_text),
+                ("git_text", palette.git_text),
+                ("dotfile_text", palette.dotfile_text),
+                ("free_text", palette.free_text),
+            ] {
+                assert!(
+                    contrast(text, bg) >= 4.5,
+                    "{mode:?} {name} on background: {:.2}",
+                    contrast(text, bg)
+                );
+                assert!(
+                    contrast(text, sidebar) >= 4.5,
+                    "{mode:?} {name} on sidebar: {:.2}",
+                    contrast(text, sidebar)
+                );
+            }
+            for (ix, fill) in palette.series.iter().enumerate() {
+                assert!(
+                    contrast(palette.tile_foreground, *fill) >= 4.0,
+                    "{mode:?} series[{ix}] tile contrast: {:.2}",
+                    contrast(palette.tile_foreground, *fill)
+                );
+            }
         }
     }
 }

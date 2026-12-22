@@ -668,9 +668,13 @@ impl Render for HiddenTooltip {
     }
 }
 
-/// Builds a row tooltip unless a popup menu currently holds focus, preventing
+/// Builds a tooltip unless a popup menu currently holds focus, preventing
 /// a delayed hover tooltip from painting over an open context menu.
-fn build_tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
+pub(crate) fn build_tooltip(
+    text: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
     if window
         .context_stack()
         .iter()

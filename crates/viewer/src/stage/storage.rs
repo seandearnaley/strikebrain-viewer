@@ -1,7 +1,9 @@
 //! TreeSize-inspired storage analysis view inside the folder stage:
 //! full disk-true scanning (including `.gitignore`d dirs, dotfiles, and `.git`),
-//! logical vs allocated sizing, hidden-space partitioning, volume free/used
-//! bar, Treemap / Pie / Bar charts, Extensions, and Top Files.
+//! logical vs allocated sizing, hidden-space partitioning with interactive
+//! bucket filters, live sidebar search/kind slicing, volume free/used bar,
+//! Treemap / Pie / Bar charts, virtualized Breakdown, sortable Extensions,
+//! and sortable Top Files.
 
 mod charts;
 mod tables;
@@ -10,44 +12,69 @@ mod volume;
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use explorer::{
-    HiddenBucket, SizeMetric, StorageId, StorageKind, StorageProgress, StorageReport,
-    format_storage_size, scan_storage_progressive,
+    HiddenBucket, KindFilter, Query, SizeMetric, StorageFilter, StorageId, StorageKind,
+    StorageProgress, StorageReport, StorageSlice, format_storage_size, scan_storage_progressive,
 };
+use futures::StreamExt as _;
+use futures::channel::mpsc;
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, ResizableState, Selectable as _, Sizable as _, h_flex,
+    h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, prelude::*, px,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
+    ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window, container_query, div, prelude::*, px,
 };
 
-use self::charts::Palette;
+use self::charts::share_pct;
+use self::tables::{ExtRow, ExtSort, TopSort};
 use self::volume::VolumeInfo;
 use crate::explorer_panel::grouped;
 use crate::stage::folder;
-use crate::state::{AppState, FolderLayout};
-use crate::theme::TABULAR_FIGURES;
+use crate::state::{AppState, FolderLayout, LibraryChange, Motion};
+use crate::theme::{StoragePalette, TABULAR_FIGURES};
 
-/// Poll cadence for live progress and progressive snapshots while scanning.
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Maximum completed root reports cached for instant back-and-forth folder switching.
+const REPORT_CACHE_CAP: usize = 4;
 
-/// Latest-wins handoff slot written by the scan thread and polled by the UI.
-#[derive(Default)]
-struct LiveScan {
-    volume: Option<VolumeInfo>,
-    progress: StorageProgress,
-    latest: Option<StorageReport>,
+/// Progress tick while waiting for the first progressive snapshot on slow folders.
+const INITIAL_PROGRESS_TICK: Duration = Duration::from_millis(120);
+
+/// Messages pushed from the background scan worker over an unbounded channel.
+enum ScanMessage {
+    Volume(Option<VolumeInfo>),
+    Snapshot(Box<StorageReport>, StorageProgress),
+}
+
+/// Active background scan phase for the current root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScanPhase {
+    #[default]
+    Idle,
+    Initial,
+    Refreshing,
+}
+
+impl ScanPhase {
+    const fn is_scanning(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
 }
 
 /// Active visualization inside the Charts tab.
@@ -68,22 +95,45 @@ enum StorageTab {
     TopFiles,
 }
 
+/// Cached completed report for one scanned root.
+struct CachedReport {
+    root: PathBuf,
+    report: Arc<StorageReport>,
+    volume: Option<VolumeInfo>,
+}
+
 /// Storage analysis view for the currently opened folder.
 pub(crate) struct StorageView {
     state: Entity<AppState>,
+    stage_focus: FocusHandle,
     scan_root: Option<PathBuf>,
+    /// Last folder path synced from the sidebar explorer so unrelated `AppState`
+    /// notifications (Expand All, Sort, Check, Filter) never reset drill-down.
+    last_explorer_target: Option<PathBuf>,
     target_path: Option<PathBuf>,
     target_rel: Option<String>,
     report: Option<Arc<StorageReport>>,
+    slice: Option<Arc<StorageSlice>>,
     volume: Option<VolumeInfo>,
+    cache: Vec<CachedReport>,
     selected: StorageId,
     hovered: Option<StorageId>,
+    hovered_row: Option<usize>,
+    focused_index: Option<usize>,
+    keyboard_ring: bool,
+    bucket_filter: Option<HiddenBucket>,
+    last_filter: StorageFilter,
     tab: StorageTab,
     chart_mode: ChartMode,
     metric: SizeMetric,
     show_free_space: bool,
-    scanning: bool,
-    refreshing_same: bool,
+    ext_sort: ExtSort,
+    top_sort: TopSort,
+    split: Entity<ResizableState>,
+    breakdown_scroll: UniformListScrollHandle,
+    ext_scroll: UniformListScrollHandle,
+    top_files_scroll: UniformListScrollHandle,
+    scan_phase: ScanPhase,
     root_label: SharedString,
     error: Option<SharedString>,
     progress: Arc<AtomicU64>,
@@ -91,8 +141,9 @@ pub(crate) struct StorageView {
     cancel: Arc<AtomicBool>,
     scan_id: u64,
     scan_task: Option<Task<()>>,
-    poll_task: Option<Task<()>>,
-    _observe: Subscription,
+    stream_task: Option<Task<()>>,
+    progress_task: Option<Task<()>>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl std::fmt::Debug for StorageView {
@@ -103,7 +154,7 @@ impl std::fmt::Debug for StorageView {
             .field("tab", &self.tab)
             .field("chart_mode", &self.chart_mode)
             .field("metric", &self.metric)
-            .field("scanning", &self.scanning)
+            .field("scan_phase", &self.scan_phase)
             .finish_non_exhaustive()
     }
 }
@@ -115,23 +166,45 @@ impl Drop for StorageView {
 }
 
 impl StorageView {
-    pub(crate) fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        state: Entity<AppState>,
+        stage_focus: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let observe = cx.observe(&state, |this, _, cx| this.sync(cx));
+        let library = cx.subscribe(&state, |this, _, event: &LibraryChange, cx| {
+            this.handle_library_change(event, cx);
+        });
+        let split = cx.new(|_| ResizableState::default());
         let mut this = Self {
             state,
+            stage_focus,
             scan_root: None,
+            last_explorer_target: None,
             target_path: None,
             target_rel: None,
             report: None,
+            slice: None,
             volume: None,
+            cache: Vec::new(),
             selected: StorageId::ROOT,
             hovered: None,
+            hovered_row: None,
+            focused_index: None,
+            keyboard_ring: false,
+            bucket_filter: None,
+            last_filter: StorageFilter::default(),
             tab: StorageTab::default(),
             chart_mode: ChartMode::default(),
             metric: SizeMetric::Allocated,
             show_free_space: false,
-            scanning: false,
-            refreshing_same: false,
+            ext_sort: ExtSort::default(),
+            top_sort: TopSort::default(),
+            split,
+            breakdown_scroll: UniformListScrollHandle::new(),
+            ext_scroll: UniformListScrollHandle::new(),
+            top_files_scroll: UniformListScrollHandle::new(),
+            scan_phase: ScanPhase::Idle,
             root_label: SharedString::default(),
             error: None,
             progress: Arc::new(AtomicU64::new(0)),
@@ -139,61 +212,178 @@ impl StorageView {
             cancel: Arc::new(AtomicBool::new(false)),
             scan_id: 0,
             scan_task: None,
-            poll_task: None,
-            _observe: observe,
+            stream_task: None,
+            progress_task: None,
+            _subscriptions: [observe, library],
         };
         this.sync(cx);
         this
     }
 
-    /// Synchronizes with `AppState`: starts a storage scan when switching to a
-    /// different top-level folder, or jumps immediately within the cached report.
+    /// Cancels any unfinished background scan when leaving Storage view, while
+    /// retaining completed reports in the LRU cache for instant return.
+    pub(crate) fn on_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.scan_phase.is_scanning() {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.scan_id += 1;
+            self.scan_phase = ScanPhase::Idle;
+            self.scan_task = None;
+            self.stream_task = None;
+            self.progress_task = None;
+            if self.report.is_none() {
+                // Force a fresh scan when returning to Storage for this root.
+                self.scan_root = None;
+                self.last_explorer_target = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Synchronizes with `AppState`: starts (or restores from cache) a storage
+    /// scan when switching to a different top-level folder, updates drill-down
+    /// only when the explorer itself moved to a different folder, and refreshes
+    /// live filter slices whenever sidebar query/kind changes.
     pub(crate) fn sync(&mut self, cx: &mut Context<Self>) {
-        let target = {
+        let (target, next_filter) = {
             let state = self.state.read(cx);
             if state.stage_view() != crate::StageView::Folder
                 || state.folder_layout() != FolderLayout::Storage
             {
                 return;
             }
-            let Some((explorer, id)) = state.explorer().zip(state.current()) else {
-                return;
+            let filter = StorageFilter {
+                bucket: self.bucket_filter,
+                kind: state.kind(),
+                query: Query::parse(state.query()),
             };
-            let tree = explorer.tree();
-            if !tree.kind(id).is_folder() {
-                return;
-            }
-            let folder_abs = tree.abs_path(id);
-            if !folder_abs.is_absolute() {
-                return;
-            }
-            let root_abs = tree
-                .folder_of(id)
-                .map_or_else(|| folder_abs.clone(), |top| tree.abs_path(top));
-            (root_abs, folder_abs)
+            let target = state.explorer().zip(state.current()).and_then(|(e, id)| {
+                let tree = e.tree();
+                if !tree.kind(id).is_folder() {
+                    return None;
+                }
+                let folder_abs = tree.abs_path(id);
+                if !folder_abs.is_absolute() {
+                    return None;
+                }
+                let root_abs = tree
+                    .folder_of(id)
+                    .map_or_else(|| folder_abs.clone(), |top| tree.abs_path(top));
+                Some((root_abs, folder_abs))
+            });
+            (target, filter)
         };
 
-        let (root_abs, folder_abs) = target;
+        let mut filter_changed = false;
+        if next_filter != self.last_filter {
+            self.last_filter = next_filter;
+            self.rebuild_slice();
+            self.focused_index = None;
+            self.hovered_row = None;
+            filter_changed = true;
+        }
+
+        let Some((root_abs, folder_abs)) = target else {
+            if filter_changed {
+                cx.notify();
+            }
+            return;
+        };
+
         if self.scan_root.as_deref() == Some(root_abs.as_path()) {
-            if let Some(report) = &self.report
-                && let Some(node_id) = report.node_for_abs(&folder_abs)
-            {
-                if self.selected != node_id
-                    && self.target_path.as_deref() != Some(folder_abs.as_path())
+            let explorer_moved = self.last_explorer_target.as_deref() != Some(folder_abs.as_path());
+            if explorer_moved {
+                self.last_explorer_target = Some(folder_abs.clone());
+                if let Some(report) = &self.report
+                    && let Some(node_id) = report.node_for_abs(&folder_abs)
                 {
-                    self.selected = node_id;
-                    self.hovered = None;
+                    if self.selected != node_id {
+                        self.selected = node_id;
+                        self.hovered = None;
+                        self.focused_index = None;
+                        self.target_rel = None;
+                        self.target_path = Some(folder_abs);
+                        cx.notify();
+                        return;
+                    }
+                } else if self.scan_phase.is_scanning() {
                     self.target_rel = None;
                     self.target_path = Some(folder_abs);
-                    cx.notify();
                 }
-            } else if self.scanning {
-                self.target_rel = None;
-                self.target_path = Some(folder_abs);
+            }
+            if filter_changed {
+                cx.notify();
             }
             return;
         }
+
+        self.last_explorer_target = Some(folder_abs.clone());
+        if let Some(cached) = self.take_cached(&root_abs) {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.scan_id += 1;
+            self.scan_task = None;
+            self.stream_task = None;
+            self.progress_task = None;
+            self.scan_phase = ScanPhase::Idle;
+            self.error = None;
+            self.root_label = label_for_path(&root_abs);
+            self.scan_root = Some(root_abs);
+            self.selected = cached
+                .report
+                .node_for_abs(&folder_abs)
+                .unwrap_or(StorageId::ROOT);
+            self.report = Some(cached.report);
+            self.rebuild_slice();
+            self.volume = cached.volume;
+            self.hovered = None;
+            self.hovered_row = None;
+            self.focused_index = None;
+            self.target_path = None;
+            self.target_rel = None;
+            self.store_cached();
+            cx.notify();
+            return;
+        }
         self.start_scan(root_abs, Some(folder_abs), None, cx);
+    }
+
+    fn handle_library_change(&mut self, event: &LibraryChange, cx: &mut Context<Self>) {
+        match event {
+            LibraryChange::Removed(path) | LibraryChange::Unavailable(path) => {
+                self.cache.retain(|entry| entry.root != *path);
+                if self.scan_root.as_deref() == Some(path.as_path()) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.scan_id += 1;
+                    self.scan_phase = ScanPhase::Idle;
+                    self.scan_task = None;
+                    self.stream_task = None;
+                    self.progress_task = None;
+                    self.scan_root = None;
+                    self.last_explorer_target = None;
+                    self.report = None;
+                    self.slice = None;
+                    self.volume = None;
+                    self.selected = StorageId::ROOT;
+                    self.hovered = None;
+                    self.focused_index = None;
+                    cx.notify();
+                }
+            }
+            LibraryChange::Listed(path) => {
+                self.cache.retain(|entry| entry.root != *path);
+                let visible_storage = {
+                    let s = self.state.read(cx);
+                    s.stage_view() == crate::StageView::Folder
+                        && s.folder_layout() == FolderLayout::Storage
+                };
+                if visible_storage
+                    && self.scan_root.as_deref() == Some(path.as_path())
+                    && !self.scan_phase.is_scanning()
+                    && self.report.is_some()
+                {
+                    self.rescan(cx);
+                }
+            }
+        }
     }
 
     /// Rescans the active root folder, preserving the drilled-in subfolder if present.
@@ -201,11 +391,32 @@ impl StorageView {
         let Some(root) = self.scan_root.clone() else {
             return;
         };
+        self.cache.retain(|entry| entry.root != root);
         let keep_rel = self
             .report
             .as_ref()
             .map(|r| r.node(self.selected).rel_path.to_string());
         self.start_scan(root, None, keep_rel, cx);
+    }
+
+    fn take_cached(&mut self, root: &std::path::Path) -> Option<CachedReport> {
+        let pos = self.cache.iter().position(|e| e.root == root)?;
+        Some(self.cache.remove(pos))
+    }
+
+    fn store_cached(&mut self) {
+        let (Some(root), Some(report)) = (self.scan_root.clone(), self.report.clone()) else {
+            return;
+        };
+        self.cache.retain(|e| e.root != root);
+        self.cache.push(CachedReport {
+            root,
+            report,
+            volume: self.volume,
+        });
+        if self.cache.len() > REPORT_CACHE_CAP {
+            self.cache.remove(0);
+        }
     }
 
     fn start_scan(
@@ -220,51 +431,46 @@ impl StorageView {
         if !same_root {
             // Never display the previous folder's charts under a new folder title.
             self.report = None;
+            self.slice = None;
             self.volume = None;
             self.selected = StorageId::ROOT;
+            self.focused_index = None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU64::new(0));
-        let live = Arc::new(Mutex::new(LiveScan::default()));
+        let (tx, rx) = mpsc::unbounded::<ScanMessage>();
         self.cancel = Arc::clone(&cancel);
         self.progress = Arc::clone(&progress);
         self.live_progress = StorageProgress::default();
         self.scan_id += 1;
         let scan_id = self.scan_id;
-        self.root_label = root
-            .file_name()
-            .unwrap_or(root.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-            .into();
+        self.root_label = label_for_path(&root);
         self.scan_root = Some(root.clone());
         self.target_path = target_path;
         self.target_rel = target_rel;
-        self.scanning = true;
-        self.refreshing_same = same_root && self.report.is_some();
+        self.scan_phase = if same_root && self.report.is_some() {
+            ScanPhase::Refreshing
+        } else {
+            ScanPhase::Initial
+        };
         self.error = None;
         self.hovered = None;
+        self.hovered_row = None;
 
         let worker_cancel = Arc::clone(&cancel);
         let worker_progress = Arc::clone(&progress);
-        let worker_live = Arc::clone(&live);
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
                     let volume = VolumeInfo::query(&root);
-                    {
-                        let mut slot = worker_live.lock().unwrap_or_else(PoisonError::into_inner);
-                        slot.volume = volume;
-                    }
+                    let _sent = tx.unbounded_send(ScanMessage::Volume(volume));
                     let report = scan_storage_progressive(
                         &root,
                         &worker_cancel,
                         Some(&worker_progress),
                         |snapshot, stats| {
-                            let mut slot =
-                                worker_live.lock().unwrap_or_else(PoisonError::into_inner);
-                            slot.progress = stats;
-                            slot.latest = Some(snapshot);
+                            let _sent =
+                                tx.unbounded_send(ScanMessage::Snapshot(Box::new(snapshot), stats));
                         },
                     );
                     (volume, report)
@@ -275,7 +481,8 @@ impl StorageView {
             });
         }));
 
-        self.poll_task = Some(Self::spawn_poll_task(scan_id, progress, live, cx));
+        self.stream_task = Some(Self::spawn_stream_task(scan_id, rx, cx));
+        self.progress_task = Some(Self::spawn_progress_task(scan_id, progress, cx));
         cx.notify();
     }
 
@@ -289,9 +496,9 @@ impl StorageView {
         if self.scan_id != scan_id {
             return;
         }
-        self.scanning = false;
-        self.refreshing_same = false;
-        self.poll_task = None;
+        self.scan_phase = ScanPhase::Idle;
+        self.stream_task = None;
+        self.progress_task = None;
         self.volume = volume;
         match report {
             Ok(report) => {
@@ -299,15 +506,25 @@ impl StorageView {
                     .report
                     .as_ref()
                     .map(|r| r.node(self.selected).rel_path.to_string());
+                let prev_hover_rel = self.hovered.and_then(|id| {
+                    self.report
+                        .as_ref()
+                        .map(|r| r.node(id).rel_path.to_string())
+                });
                 let next_selected = resolve_selected(
                     &report,
                     self.target_rel.take().as_deref(),
                     self.target_path.take().as_deref(),
                     prev_rel.as_deref(),
                 );
+                self.hovered = prev_hover_rel
+                    .as_deref()
+                    .and_then(|rel| report.find_rel(rel));
                 self.report = Some(Arc::new(report));
+                self.rebuild_slice();
                 self.selected = next_selected;
                 self.error = None;
+                self.store_cached();
             }
             Err(explorer::ScanError::Cancelled) => {}
             Err(err) => {
@@ -317,54 +534,63 @@ impl StorageView {
         cx.notify();
     }
 
-    fn spawn_poll_task(
+    /// Push-driven snapshot receiver: wakes immediately when a volume reading or
+    /// progressive snapshot arrives and coalesces any queued snapshots to the latest.
+    fn spawn_stream_task(
         scan_id: u64,
-        poll_progress: Arc<AtomicU64>,
-        poll_live: Arc<Mutex<LiveScan>>,
+        mut rx: mpsc::UnboundedReceiver<ScanMessage>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
-            let mut last_items = 0_u64;
-            let mut last_finalizing = false;
-            loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
+            while let Some(first) = rx.next().await {
+                let mut latest_vol: Option<Option<VolumeInfo>> = None;
+                let mut latest_snap: Option<(Box<StorageReport>, StorageProgress)> = None;
+                let mut absorb = |msg: ScanMessage| match msg {
+                    ScanMessage::Volume(vol) => latest_vol = Some(vol),
+                    ScanMessage::Snapshot(report, stats) => latest_snap = Some((report, stats)),
+                };
+                absorb(first);
+                while let Ok(next) = rx.try_recv() {
+                    absorb(next);
+                }
                 let alive = this.update(cx, |this, cx| {
-                    if this.scan_id != scan_id || !this.scanning {
+                    if this.scan_id != scan_id || !this.scan_phase.is_scanning() {
                         return false;
                     }
-                    let (volume, stats, snapshot) = {
-                        let mut slot = poll_live.lock().unwrap_or_else(PoisonError::into_inner);
-                        (slot.volume, slot.progress, slot.latest.take())
-                    };
                     let mut changed = false;
-                    if this.volume.is_none() && volume.is_some() {
-                        this.volume = volume;
+                    if let Some(vol) = latest_vol
+                        && this.volume.is_none()
+                        && vol.is_some()
+                    {
+                        this.volume = vol;
                         changed = true;
                     }
-                    let seen = stats.items_seen.max(poll_progress.load(Ordering::Relaxed));
-                    if seen != last_items || stats.finalizing != last_finalizing {
-                        last_items = seen;
-                        last_finalizing = stats.finalizing;
-                        this.live_progress = StorageProgress {
-                            items_seen: seen,
-                            ..stats
-                        };
-                        changed = true;
-                    }
-                    if let Some(snapshot) = snapshot {
+                    if let Some((snapshot, stats)) = latest_snap {
+                        let snapshot = *snapshot;
                         let prev_rel = this
                             .report
                             .as_ref()
                             .map(|r| r.node(this.selected).rel_path.to_string());
+                        let prev_hover_rel = this.hovered.and_then(|id| {
+                            this.report
+                                .as_ref()
+                                .map(|r| r.node(id).rel_path.to_string())
+                        });
                         let next_selected = resolve_selected(
                             &snapshot,
                             this.target_rel.as_deref(),
                             this.target_path.as_deref(),
                             prev_rel.as_deref(),
                         );
+                        this.hovered = prev_hover_rel
+                            .as_deref()
+                            .and_then(|rel| snapshot.find_rel(rel));
+                        this.live_progress = stats;
                         this.report = Some(Arc::new(snapshot));
+                        this.rebuild_slice();
                         this.selected = next_selected;
-                        this.hovered = None;
+                        // Once live snapshots flow, stop the initial counter ticker.
+                        this.progress_task = None;
                         changed = true;
                     }
                     if changed {
@@ -379,6 +605,239 @@ impl StorageView {
         })
     }
 
+    /// Lightweight counter refresh solely while waiting for the very first snapshot.
+    fn spawn_progress_task(
+        scan_id: u64,
+        progress: Arc<AtomicU64>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let mut last = 0_u64;
+            loop {
+                cx.background_executor().timer(INITIAL_PROGRESS_TICK).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.scan_id != scan_id
+                        || !this.scan_phase.is_scanning()
+                        || this.report.is_some()
+                    {
+                        return false;
+                    }
+                    let seen = progress.load(Ordering::Relaxed);
+                    if seen != last {
+                        last = seen;
+                        this.live_progress.items_seen = seen;
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Recomputes `self.slice` whenever the report or active filter changes so
+    /// `render` stays strictly read-only.
+    fn rebuild_slice(&mut self) {
+        let filter = self.active_filter();
+        self.slice = self
+            .report
+            .as_ref()
+            .map(|report| Arc::new(report.slice(&filter)));
+    }
+
+    fn current_slice(&self, report: &StorageReport) -> Arc<StorageSlice> {
+        self.slice
+            .as_ref()
+            .map_or_else(|| Arc::new(report.slice(&self.active_filter())), Arc::clone)
+    }
+
+    fn active_filter(&self) -> StorageFilter {
+        StorageFilter {
+            bucket: self.bucket_filter,
+            ..self.last_filter.clone()
+        }
+    }
+
+    fn toggle_bucket_filter(&mut self, bucket: HiddenBucket, cx: &mut Context<Self>) {
+        self.bucket_filter = if self.bucket_filter == Some(bucket) {
+            None
+        } else {
+            Some(bucket)
+        };
+        self.last_filter.bucket = self.bucket_filter;
+        self.rebuild_slice();
+        self.focused_index = None;
+        self.hovered_row = None;
+        cx.notify();
+    }
+
+    fn clear_all_filters(&mut self, cx: &mut Context<Self>) {
+        self.bucket_filter = None;
+        self.last_filter = StorageFilter::default();
+        self.rebuild_slice();
+        self.focused_index = None;
+        self.hovered_row = None;
+        self.state.update(cx, AppState::clear_filter);
+        cx.notify();
+    }
+
+    fn filter_by_extension(&mut self, ext: &str, cx: &mut Context<Self>) {
+        if ext.is_empty() {
+            return;
+        }
+        let query = format!(".{ext}");
+        self.state
+            .update(cx, |s, cx| s.set_query_external(&query, cx));
+    }
+
+    // Keyboard navigation & focus
+
+    /// Tab or shift-Tab brought keyboard focus to Storage: show the focus ring.
+    pub(crate) fn key_pressed(&mut self, cx: &mut Context<Self>) {
+        self.keyboard_ring = true;
+        if self.focused_index.is_none() {
+            self.focused_index = Some(0);
+            self.sync_hover_to_focus();
+        }
+        cx.notify();
+    }
+
+    /// Path acted on by `Reveal` (`⌘⇧R`) and `Copy Path` (`⌘⌥C`) while Storage holds focus.
+    pub(crate) fn pointed_path(&self) -> Option<PathBuf> {
+        let report = self.report.as_ref()?;
+        let filter = self.active_filter();
+        let slice = report.slice(&filter);
+        match self.tab {
+            StorageTab::Charts => {
+                if let Some(ix) = self.focused_index {
+                    let children = slice.children_sorted(report, self.selected, self.metric);
+                    if let Some(&id) = children.get(ix) {
+                        return Some(report.abs_path(id));
+                    }
+                }
+                Some(report.abs_path(self.selected))
+            }
+            StorageTab::TopFiles => {
+                if let Some(ix) = self.focused_index {
+                    let files =
+                        tables::sorted_top_files(report, &filter, self.metric, self.top_sort);
+                    if let Some(file) = files.get(ix) {
+                        return Some(tables::top_file_abs(report, &file.rel_path));
+                    }
+                }
+                Some(report.abs_path(self.selected))
+            }
+            StorageTab::Extensions => Some(report.abs_path(self.selected)),
+        }
+    }
+
+    pub(crate) fn move_focus(&mut self, motion: Motion, cx: &mut Context<Self>) {
+        let Some(report) = self.report.clone() else {
+            return;
+        };
+        let filter = self.active_filter();
+        let slice = self.current_slice(&report);
+        let len = match self.tab {
+            StorageTab::Charts => slice
+                .children_sorted(&report, self.selected, self.metric)
+                .len(),
+            StorageTab::Extensions => {
+                tables::sorted_extensions(&report, &filter, self.metric, self.ext_sort).len()
+            }
+            StorageTab::TopFiles => {
+                tables::sorted_top_files(&report, &filter, self.metric, self.top_sort).len()
+            }
+        };
+        if len == 0 {
+            self.focused_index = None;
+            return;
+        }
+        let next = match (motion, self.focused_index) {
+            (Motion::First, _) | (Motion::Down(_), None) => 0,
+            (Motion::Last, _) | (Motion::Up(_), None) => len - 1,
+            (Motion::Up(n), Some(cur)) => cur.saturating_sub(n),
+            (Motion::Down(n), Some(cur)) => cur.saturating_add(n).min(len - 1),
+        };
+        self.focused_index = Some(next);
+        self.keyboard_ring = true;
+        match self.tab {
+            StorageTab::Charts => {
+                self.breakdown_scroll
+                    .scroll_to_item(next, ScrollStrategy::Nearest);
+                self.sync_hover_to_focus();
+            }
+            StorageTab::Extensions => {
+                self.ext_scroll
+                    .scroll_to_item(next, ScrollStrategy::Nearest);
+            }
+            StorageTab::TopFiles => {
+                self.top_files_scroll
+                    .scroll_to_item(next, ScrollStrategy::Nearest);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.focused_index else {
+            return;
+        };
+        let Some(report) = self.report.clone() else {
+            return;
+        };
+        let filter = self.active_filter();
+        match self.tab {
+            StorageTab::Charts => {
+                let slice = self.current_slice(&report);
+                let children = slice.children_sorted(&report, self.selected, self.metric);
+                if let Some(&id) = children.get(ix) {
+                    let node = report.node(id);
+                    let abs = report.abs_path(id);
+                    self.select_node(id, node.kind, abs, cx);
+                }
+            }
+            StorageTab::Extensions => {
+                let rows = tables::sorted_extensions(&report, &filter, self.metric, self.ext_sort);
+                if let Some(row) = rows.get(ix)
+                    && !row.ext.is_empty()
+                {
+                    self.filter_by_extension(&row.ext, cx);
+                }
+            }
+            StorageTab::TopFiles => {
+                let rows = tables::sorted_top_files(&report, &filter, self.metric, self.top_sort);
+                if let Some(file) = rows.get(ix) {
+                    let abs = tables::top_file_abs(&report, &file.rel_path);
+                    self.open_file(&abs, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn go_parent(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = &self.report else {
+            return;
+        };
+        if let Some(parent_id) = report.node(self.selected).parent {
+            let abs = report.abs_path(parent_id);
+            self.select_node(parent_id, StorageKind::Dir, abs, cx);
+        }
+    }
+
+    fn sync_hover_to_focus(&mut self) {
+        if self.tab != StorageTab::Charts {
+            return;
+        }
+        let (Some(ix), Some(report)) = (self.focused_index, self.report.clone()) else {
+            return;
+        };
+        let slice = self.current_slice(&report);
+        let children = slice.children_sorted(&report, self.selected, self.metric);
+        self.hovered = children.get(ix).copied();
+    }
+
     fn select_node(
         &mut self,
         id: StorageId,
@@ -390,13 +849,24 @@ impl StorageView {
             StorageKind::Dir => {
                 self.selected = id;
                 self.hovered = None;
+                self.focused_index = None;
                 self.target_rel = None;
                 self.target_path = Some(abs);
+                self.breakdown_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
             StorageKind::File => self.open_file(&abs, cx),
             StorageKind::FileGroup | StorageKind::Unreadable => {}
         }
+    }
+
+    fn jump_breakdown_tail(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.focused_index = Some(index);
+        self.keyboard_ring = true;
+        self.breakdown_scroll
+            .scroll_to_item(index, ScrollStrategy::Top);
+        self.sync_hover_to_focus();
+        cx.notify();
     }
 
     fn open_file(&mut self, abs: &std::path::Path, cx: &mut Context<Self>) {
@@ -412,22 +882,29 @@ impl StorageView {
         }
     }
 
+    fn set_row_hover(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
+        if self.hovered_row != ix {
+            self.hovered_row = ix;
+            cx.notify();
+        }
+    }
+
     fn toolbar_count(&self) -> String {
         let seen = self
             .live_progress
             .items_seen
             .max(self.progress.load(Ordering::Relaxed));
-        if self.scanning && self.report.is_none() {
+        if self.scan_phase.is_scanning() && self.report.is_none() {
             return scanning_label(seen, self.live_progress.size.get(self.metric));
         }
         if let Some(report) = &self.report {
             let node = report.node(self.selected);
             let files = grouped(usize::try_from(node.files).unwrap_or(usize::MAX));
             let folders = grouped(usize::try_from(node.folders).unwrap_or(usize::MAX));
-            if self.scanning {
+            if self.scan_phase.is_scanning() {
                 let verb = if self.live_progress.finalizing {
                     "Finalizing…".to_owned()
-                } else if self.refreshing_same {
+                } else if self.scan_phase == ScanPhase::Refreshing {
                     if seen > 0 {
                         format!(
                             "Refreshing {} items…",
@@ -446,11 +923,20 @@ impl StorageView {
         "Storage".into()
     }
 
-    fn render_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+    // Rendering
+
+    fn render_controls(
+        &self,
+        report: &Arc<StorageReport>,
+        slice: &StorageSlice,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let metric = self.metric;
-        let report = self.report.as_ref();
-        let breadcrumbs = report.map(|r| self.render_breadcrumbs(r, cx));
+        let filter = self.active_filter();
+        let breadcrumbs = self.render_breadcrumbs(report, cx);
+        let filter_pill =
+            (!filter.is_empty()).then(|| self.render_filter_pill(&filter, report, slice, cx));
 
         let metric_toggle = ButtonGroup::new("storage-metric")
             .xsmall()
@@ -495,105 +981,124 @@ impl StorageView {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .overflow_hidden()
-                    .children(breadcrumbs),
+                    .child(breadcrumbs),
             )
+            .children(filter_pill)
             .child(metric_toggle)
             .child(refresh_btn)
     }
 
-    fn render_breadcrumbs(&self, report: &StorageReport, cx: &Context<Self>) -> impl IntoElement {
+    fn render_filter_pill(
+        &self,
+        filter: &StorageFilter,
+        report: &StorageReport,
+        slice: &StorageSlice,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
-        let ancestors = report.ancestors(self.selected);
-        let parent_id = report.node(self.selected).parent;
-        let mut items: Vec<AnyElement> = Vec::new();
-        if let Some(pid) = parent_id {
-            let abs = report.abs_path(pid);
-            items.push(
-                Button::new("storage-up")
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(bucket) = filter.bucket {
+            parts.push(match bucket {
+                HiddenBucket::Visible => "Visible".into(),
+                HiddenBucket::Ignored => "Ignored".into(),
+                HiddenBucket::Git => ".git".into(),
+                HiddenBucket::Dotfile => "Hidden".into(),
+            });
+        }
+        if filter.kind != KindFilter::All {
+            parts.push(match filter.kind {
+                KindFilter::All => String::new(),
+                KindFilter::Images => "Images".into(),
+                KindFilter::Audio => "Audio".into(),
+                KindFilter::Video => "Video".into(),
+                KindFilter::Text => "Text".into(),
+            });
+        }
+        let raw_query = self.state.read(cx).query().trim();
+        if !raw_query.is_empty() {
+            parts.push(format!("\"{raw_query}\""));
+        }
+        let matched_bytes = slice.size(report, self.selected).get(self.metric);
+        let summary = format!(
+            "{} · {}",
+            parts.join(" · "),
+            format_storage_size(matched_bytes)
+        );
+
+        h_flex()
+            .id("storage-active-filter")
+            .test_support()
+            .flex_shrink_0()
+            .h_6()
+            .pl_2()
+            .pr_0p5()
+            .gap_1()
+            .items_center()
+            .rounded_sm()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.muted)
+            .text_xs()
+            .child(
+                div()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.foreground)
+                    .child(summary),
+            )
+            .child(
+                Button::new("storage-clear-filter")
                     .ghost()
                     .xsmall()
                     .compact()
-                    .icon(Icon::new(Icons::FolderUp).size_3p5())
-                    .tooltip("Parent folder")
-                    .accessibility_label("Parent folder")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_node(pid, StorageKind::Dir, abs.clone(), cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
-        let last = ancestors.len().saturating_sub(1);
-        for (ix, id) in ancestors.into_iter().enumerate() {
-            if ix > 0 {
-                items.push(
-                    Icon::new(Icons::ChevronRight)
-                        .size_3()
-                        .flex_shrink_0()
-                        .text_color(theme.muted_foreground)
-                        .into_any_element(),
-                );
-            }
-            let node = report.node(id);
-            let name = node.name.to_string();
-            let abs = report.abs_path(id);
-            if ix == last {
-                items.push(
-                    div()
-                        .id(("storage-crumb-current", id.index()))
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(name)
-                        .context_menu(move |menu, _, _| {
-                            crate::context_menu::build_storage_menu(
-                                menu,
-                                StorageKind::Dir,
-                                abs.clone(),
-                                None,
-                            )
-                        })
-                        .into_any_element(),
-                );
-            } else {
-                let menu_abs = abs.clone();
-                items.push(
-                    div()
-                        .id(("storage-crumb", id.index()))
-                        .min_w_0()
-                        .max_w(px(140.))
-                        .truncate()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(theme.foreground))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_node(id, StorageKind::Dir, abs.clone(), cx);
-                        }))
-                        .child(name)
-                        .context_menu(move |menu, _, _| {
-                            crate::context_menu::build_storage_menu(
-                                menu,
-                                StorageKind::Dir,
-                                menu_abs.clone(),
-                                None,
-                            )
-                        })
-                        .into_any_element(),
-                );
-            }
-        }
-        h_flex().min_w_0().items_center().gap_1().children(items)
+                    .icon(Icon::new(Icons::X).size_3())
+                    .tooltip("Clear filter")
+                    .accessibility_label("Clear filter")
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_all_filters(cx))),
+            )
     }
 
-    fn render_summary(&self, report: &StorageReport, cx: &Context<Self>) -> impl IntoElement {
+    fn render_breadcrumbs(
+        &self,
+        report: &Arc<StorageReport>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let ancestors = report.ancestors(self.selected);
+        let parent_id = report.node(self.selected).parent;
+        let report_clone = Arc::clone(report);
+        let state_entity = self.state.clone();
+        let entity = cx.weak_entity();
+
+        div()
+            .size_full()
+            .min_w_0()
+            .child(container_query(move |size, _, cx| {
+                render_breadcrumbs_row(
+                    &report_clone,
+                    &ancestors,
+                    parent_id,
+                    size.width.as_f32(),
+                    &state_entity,
+                    &entity,
+                    cx,
+                )
+            }))
+    }
+
+    fn render_summary(
+        &self,
+        report: &StorageReport,
+        slice: &StorageSlice,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
-        let palette = Palette::for_mode(theme.is_dark());
-        let node = report.node(self.selected);
-        let root_size = report.node(StorageId::ROOT).size.get(self.metric);
-        let total = node.size.get(self.metric);
-        let hidden = node.buckets.hidden().get(self.metric);
+        let palette = StoragePalette::of(cx);
+        let size = slice.size(report, self.selected);
+        let buckets = slice.buckets(report, self.selected);
+        let bucket_total = buckets.total().get(self.metric);
+        let root_allocated = report.node(StorageId::ROOT).size.allocated;
+        let hidden = buckets.hidden().get(self.metric);
 
         let metrics = h_flex()
             .w_full()
@@ -602,14 +1107,14 @@ impl StorageView {
             .items_center()
             .child(stat_chip(
                 "Allocated",
-                format_storage_size(node.size.allocated),
+                format_storage_size(size.allocated),
                 self.metric == SizeMetric::Allocated,
                 theme.foreground,
                 theme.muted_foreground,
             ))
             .child(stat_chip(
                 "Logical",
-                format_storage_size(node.size.logical),
+                format_storage_size(size.logical),
                 self.metric == SizeMetric::Logical,
                 theme.foreground,
                 theme.muted_foreground,
@@ -619,11 +1124,11 @@ impl StorageView {
                 format!(
                     "{} ({})",
                     format_storage_size(hidden),
-                    fmt_pct(hidden, total)
+                    fmt_pct(hidden, bucket_total)
                 ),
                 false,
                 if hidden > 0 {
-                    palette.ignored
+                    palette.ignored_text
                 } else {
                     theme.muted_foreground
                 },
@@ -639,10 +1144,10 @@ impl StorageView {
                 ))
             });
 
-        let folder_bar = render_folder_bar(node.buckets, self.metric, total, palette, cx);
+        let folder_bar = self.render_folder_bar(buckets, self.metric, bucket_total, &palette, cx);
         let volume_strip = self
             .volume
-            .map(|vol| render_volume_strip(vol, root_size, palette, cx));
+            .map(|vol| render_volume_strip(vol, root_allocated, &palette, cx));
 
         v_flex()
             .flex_shrink_0()
@@ -658,6 +1163,162 @@ impl StorageView {
             .child(metrics)
             .child(folder_bar)
             .children(volume_strip)
+    }
+
+    fn render_folder_bar(
+        &self,
+        buckets: explorer::StorageBuckets,
+        metric: SizeMetric,
+        total: u64,
+        palette: &StoragePalette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let visible = buckets.visible.get(metric);
+        let ignored = buckets.ignored.get(metric);
+        let git = buckets.git.get(metric);
+        let dotfile = buckets.dotfile.get(metric);
+        let active_bucket = self.bucket_filter;
+
+        let seg_alpha = |bucket: HiddenBucket| {
+            if active_bucket.is_none_or(|b| b == bucket) {
+                1.0
+            } else {
+                0.22
+            }
+        };
+
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .h_2()
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .bg(cx.theme().muted)
+                    .children([
+                        segment(
+                            visible,
+                            total,
+                            palette.visible.opacity(seg_alpha(HiddenBucket::Visible)),
+                        ),
+                        segment(
+                            ignored,
+                            total,
+                            palette.ignored.opacity(seg_alpha(HiddenBucket::Ignored)),
+                        ),
+                        segment(
+                            git,
+                            total,
+                            palette.git.opacity(seg_alpha(HiddenBucket::Git)),
+                        ),
+                        segment(
+                            dotfile,
+                            total,
+                            palette.dotfile.opacity(seg_alpha(HiddenBucket::Dotfile)),
+                        ),
+                    ]),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .text_xs()
+                    .child(self.bucket_toggle_chip(
+                        "storage-bucket-visible",
+                        "Visible",
+                        visible,
+                        total,
+                        HiddenBucket::Visible,
+                        palette,
+                        cx,
+                    ))
+                    .child(self.bucket_toggle_chip(
+                        "storage-bucket-ignored",
+                        "Ignored",
+                        ignored,
+                        total,
+                        HiddenBucket::Ignored,
+                        palette,
+                        cx,
+                    ))
+                    .child(self.bucket_toggle_chip(
+                        "storage-bucket-git",
+                        ".git",
+                        git,
+                        total,
+                        HiddenBucket::Git,
+                        palette,
+                        cx,
+                    ))
+                    .child(self.bucket_toggle_chip(
+                        "storage-bucket-dotfile",
+                        "Hidden",
+                        dotfile,
+                        total,
+                        HiddenBucket::Dotfile,
+                        palette,
+                        cx,
+                    )),
+            )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "renders one interactive visibility-bucket filter chip"
+    )]
+    fn bucket_toggle_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        bytes: u64,
+        total: u64,
+        bucket: HiddenBucket,
+        palette: &StoragePalette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let color = palette.bucket_color(bucket);
+        let selected = self.bucket_filter == Some(bucket);
+        let dimmed = self.bucket_filter.is_some() && !selected;
+        h_flex()
+            .id(id)
+            .test_support()
+            .role(Role::Button)
+            .aria_label(format!("Filter {label}"))
+            .px_1p5()
+            .py(px(1.))
+            .gap_1()
+            .items_center()
+            .rounded_sm()
+            .border_1()
+            .border_color(if selected {
+                color.opacity(0.65)
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .when(selected, |chip| {
+                chip.bg(color.opacity(if theme.is_dark() { 0.18 } else { 0.10 }))
+            })
+            .when(dimmed, |chip| chip.opacity(0.55))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.muted))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_bucket_filter(bucket, cx)))
+            .child(div().size_2().rounded_xs().bg(color))
+            .child(div().text_color(theme.muted_foreground).child(label))
+            .child(
+                div()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.foreground)
+                    .child(format!(
+                        "{} ({})",
+                        format_storage_size(bytes),
+                        fmt_pct(bytes, total)
+                    )),
+            )
     }
 
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -678,6 +1339,8 @@ impl StorageView {
                         2 => StorageTab::TopFiles,
                         _ => StorageTab::Charts,
                     };
+                    this.focused_index = None;
+                    this.hovered_row = None;
                     cx.notify();
                 }))
                 .children([
@@ -696,7 +1359,7 @@ impl StorageView {
                     |row| {
                         row.child(
                             Button::new("storage-free-space")
-                                .ghost()
+                                .outline()
                                 .xsmall()
                                 .compact()
                                 .label("Free space")
@@ -757,7 +1420,42 @@ impl StorageView {
             .children(chart_controls)
     }
 
-    fn render_body(&self, report: &Arc<StorageReport>, cx: &Context<Self>) -> AnyElement {
+    fn render_body(
+        &self,
+        report: &Arc<StorageReport>,
+        slice: &Arc<StorageSlice>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let show_ring = self.keyboard_ring && self.stage_focus.is_focused(window);
+        let filter = self.active_filter();
+        let on_clear_filter: charts::ClearFilterFn = {
+            let entity = cx.weak_entity();
+            Rc::new(move |cx: &mut App| {
+                let _alive = entity.update(cx, Self::clear_all_filters);
+            })
+        };
+        match self.tab {
+            StorageTab::Charts => {
+                self.render_charts_tab(report, slice, show_ring, on_clear_filter, cx)
+            }
+            StorageTab::Extensions => {
+                self.render_extensions_tab(report, &filter, show_ring, on_clear_filter, cx)
+            }
+            StorageTab::TopFiles => {
+                self.render_top_files_tab(report, slice, &filter, show_ring, on_clear_filter, cx)
+            }
+        }
+    }
+
+    fn render_charts_tab(
+        &self,
+        report: &Arc<StorageReport>,
+        slice: &Arc<StorageSlice>,
+        show_ring: bool,
+        on_clear_filter: charts::ClearFilterFn,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let on_select: charts::SelectFn = {
             let entity = cx.weak_entity();
             Rc::new(move |id, kind, abs: PathBuf, cx: &mut App| {
@@ -770,165 +1468,383 @@ impl StorageView {
                 let _alive = entity.update(cx, |this, cx| this.set_hover(id, cx));
             })
         };
+        let on_jump_tail: charts::JumpTailFn = {
+            let entity = cx.weak_entity();
+            Rc::new(move |ix: usize, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| this.jump_breakdown_tail(ix, cx));
+            })
+        };
+        let viz = match self.chart_mode {
+            ChartMode::Treemap => div().size_full().p_2().flex().child(charts::render_treemap(
+                self.state.clone(),
+                Arc::clone(report),
+                Arc::clone(slice),
+                self.selected,
+                self.metric,
+                self.hovered,
+                Rc::clone(&on_select),
+                Rc::clone(&on_hover),
+                on_jump_tail,
+                Some(on_clear_filter),
+                cx,
+            )),
+            ChartMode::Pie => div().size_full().p_2().flex().child(charts::render_pie(
+                report,
+                slice,
+                self.selected,
+                self.metric,
+                self.volume,
+                self.show_free_space,
+                Some(on_clear_filter),
+                cx,
+            )),
+            ChartMode::Bar => div().size_full().p_2().flex().child(charts::render_bar(
+                report,
+                slice,
+                self.selected,
+                self.metric,
+                Some(on_clear_filter),
+                cx,
+            )),
+        };
+        let children: Arc<[StorageId]> = slice
+            .children_sorted(report, self.selected, self.metric)
+            .into();
+        let breakdown = charts::render_breakdown_list(
+            self.state.clone(),
+            Arc::clone(report),
+            Arc::clone(slice),
+            children,
+            self.selected,
+            self.metric,
+            self.hovered,
+            self.focused_index,
+            show_ring,
+            &self.breakdown_scroll,
+            on_select,
+            on_hover,
+            cx,
+        );
+        let split_body = h_resizable("storage-split")
+            .with_state(&self.split)
+            .child(
+                resizable_panel()
+                    .size_range(px(240.)..Pixels::MAX)
+                    .child(viz),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(320.))
+                    .size_range(px(220.)..px(560.))
+                    .fixed()
+                    .child(breakdown),
+            );
+        let status = self.render_charts_status_bar(report, slice, cx);
+        v_flex()
+            .size_full()
+            .child(div().flex_1().min_h_0().w_full().child(split_body))
+            .child(status)
+            .into_any_element()
+    }
+
+    fn render_extensions_tab(
+        &self,
+        report: &StorageReport,
+        filter: &StorageFilter,
+        show_ring: bool,
+        on_clear_filter: charts::ClearFilterFn,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let filtered = !filter.is_empty();
+        let rows: Arc<[ExtRow]> =
+            tables::sorted_extensions(report, filter, self.metric, self.ext_sort).into();
+        let total: u64 = if filtered {
+            rows.iter().map(|r| r.size.get(self.metric)).sum()
+        } else {
+            report.node(StorageId::ROOT).size.get(self.metric)
+        };
+        let on_sort: tables::ExtSortFn = {
+            let entity = cx.weak_entity();
+            Rc::new(move |key, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| {
+                    this.ext_sort.toggle(key);
+                    this.focused_index = None;
+                    cx.notify();
+                });
+            })
+        };
+        let on_filter_ext: tables::FilterExtFn = {
+            let entity = cx.weak_entity();
+            Rc::new(move |ext: String, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| this.filter_by_extension(&ext, cx));
+            })
+        };
+        let on_row_hover: tables::RowHoverFn = {
+            let entity = cx.weak_entity();
+            Rc::new(move |ix: Option<usize>, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| this.set_row_hover(ix, cx));
+            })
+        };
+        let status = self.render_extensions_status_bar(&rows, total, cx);
+        let table = tables::render_extensions(
+            self.state.clone(),
+            rows,
+            total,
+            self.metric,
+            self.ext_sort,
+            filtered,
+            self.focused_index,
+            show_ring,
+            &self.ext_scroll,
+            on_sort,
+            on_filter_ext,
+            on_row_hover,
+            Some(on_clear_filter),
+            cx,
+        );
+        v_flex()
+            .size_full()
+            .child(div().flex_1().min_h_0().w_full().child(table))
+            .child(status)
+            .into_any_element()
+    }
+
+    fn render_top_files_tab(
+        &self,
+        report: &Arc<StorageReport>,
+        slice: &StorageSlice,
+        filter: &StorageFilter,
+        show_ring: bool,
+        on_clear_filter: charts::ClearFilterFn,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let filtered = !filter.is_empty();
+        let rows: Arc<[explorer::TopFile]> =
+            tables::sorted_top_files(report, filter, self.metric, self.top_sort).into();
+        let total = slice.size(report, StorageId::ROOT).get(self.metric);
+        let on_sort: tables::TopSortFn = {
+            let entity = cx.weak_entity();
+            Rc::new(move |key, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| {
+                    this.top_sort.toggle(key, this.metric);
+                    this.focused_index = None;
+                    cx.notify();
+                });
+            })
+        };
         let on_open_file: tables::OpenFileFn = {
             let entity = cx.weak_entity();
             Rc::new(move |abs: PathBuf, cx: &mut App| {
                 let _alive = entity.update(cx, |this, cx| this.open_file(&abs, cx));
             })
         };
-
-        match self.tab {
-            StorageTab::Charts => {
-                let viz =
-                    match self.chart_mode {
-                        ChartMode::Treemap => div().flex_1().min_w_0().h_full().p_2().flex().child(
-                            charts::render_treemap(
-                                Arc::clone(report),
-                                self.selected,
-                                self.metric,
-                                self.hovered,
-                                Rc::clone(&on_select),
-                                Rc::clone(&on_hover),
-                                cx,
-                            ),
-                        ),
-                        ChartMode::Pie => div().flex_1().min_w_0().h_full().p_2().flex().child(
-                            charts::render_pie(
-                                report,
-                                self.selected,
-                                self.metric,
-                                self.volume,
-                                self.show_free_space,
-                                cx,
-                            ),
-                        ),
-                        ChartMode::Bar => div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p_2()
-                            .flex()
-                            .child(charts::render_bar(report, self.selected, self.metric, cx)),
-                    };
-                let breakdown = charts::render_breakdown_list(
-                    report,
-                    self.selected,
-                    self.metric,
-                    self.hovered,
-                    &on_select,
-                    &on_hover,
-                    cx,
-                );
-                let hover_bar = self.render_hover_bar(report, cx);
-                v_flex()
-                    .size_full()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(viz)
-                            .child(breakdown),
-                    )
-                    .child(hover_bar)
-                    .into_any_element()
-            }
-            StorageTab::Extensions => tables::render_extensions(report, self.metric, cx),
-            StorageTab::TopFiles => {
-                tables::render_top_files(report, self.metric, &on_open_file, cx)
-            }
-        }
+        let on_row_hover: tables::RowHoverFn = {
+            let entity = cx.weak_entity();
+            Rc::new(move |ix: Option<usize>, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| this.set_row_hover(ix, cx));
+            })
+        };
+        let status = self.render_top_files_status_bar(&rows, total, cx);
+        let table = tables::render_top_files(
+            self.state.clone(),
+            Arc::clone(report),
+            rows,
+            total,
+            self.metric,
+            self.top_sort,
+            filtered,
+            self.focused_index,
+            show_ring,
+            &self.top_files_scroll,
+            on_sort,
+            on_open_file,
+            on_row_hover,
+            Some(on_clear_filter),
+            cx,
+        );
+        v_flex()
+            .size_full()
+            .child(div().flex_1().min_h_0().w_full().child(table))
+            .child(status)
+            .into_any_element()
     }
 
-    fn render_hover_bar(&self, report: &StorageReport, cx: &Context<Self>) -> impl IntoElement {
+    fn render_charts_status_bar(
+        &self,
+        report: &StorageReport,
+        slice: &StorageSlice,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let palette = Palette::for_mode(theme.is_dark());
+        let palette = StoragePalette::of(cx);
         let id = self.hovered.unwrap_or(self.selected);
         let node = report.node(id);
-        let parent_total = node.parent.map_or_else(
-            || node.size.get(self.metric),
-            |p| report.node(p).size.get(self.metric),
-        );
+        let bytes = slice.size(report, id).get(self.metric);
+        let parent_total = node
+            .parent
+            .map_or(bytes, |p| slice.size(report, p).get(self.metric));
         let label = if node.rel_path.is_empty() {
             node.name.to_string()
         } else {
             node.rel_path.to_string()
         };
         let badge = node.flags.label();
-        h_flex()
-            .flex_shrink_0()
-            .h_6()
-            .w_full()
-            .px_3()
-            .gap_2()
-            .items_center()
-            .border_t_1()
-            .border_color(theme.border.opacity(0.6))
-            .text_xs()
-            .child(
-                div()
+
+        storage_status_bar(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .child(div().min_w_0().truncate().child(label))
+                .when_some(badge, |row, text| {
+                    row.child(charts::hidden_tag(text, node.flags.bucket(), &palette, cx))
+                }),
+            h_flex()
+                .flex_shrink_0()
+                .gap_2()
+                .items_center()
+                .font_features(TABULAR_FIGURES.clone())
+                .child(
+                    div()
+                        .text_color(theme.foreground)
+                        .child(format_storage_size(bytes)),
+                )
+                .child(div().child(fmt_pct(bytes, parent_total))),
+            cx,
+        )
+    }
+
+    fn render_extensions_status_bar(
+        &self,
+        rows: &[ExtRow],
+        total: u64,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let active = self
+            .hovered_row
+            .or(self.focused_index)
+            .and_then(|ix| rows.get(ix));
+        let (left_text, size_text, pct_text) = if let Some(row) = active {
+            let ext = if row.ext.is_empty() {
+                "(no ext)".to_owned()
+            } else {
+                format!(".{}", row.ext)
+            };
+            let bytes = row.size.get(self.metric);
+            let files = grouped(usize::try_from(row.files).unwrap_or(usize::MAX));
+            (
+                format!("{ext} · {files} files"),
+                format_storage_size(bytes),
+                format!("{:.1}%", share_pct(bytes, total)),
+            )
+        } else {
+            let label = if rows.len() == 1 {
+                "1 extension".to_owned()
+            } else {
+                format!("{} extensions", grouped(rows.len()))
+            };
+            (label, format_storage_size(total), String::new())
+        };
+
+        storage_status_bar(
+            div().min_w_0().truncate().child(left_text),
+            h_flex()
+                .flex_shrink_0()
+                .gap_2()
+                .items_center()
+                .font_features(TABULAR_FIGURES.clone())
+                .child(div().text_color(theme.foreground).child(size_text))
+                .when(!pct_text.is_empty(), |row| row.child(div().child(pct_text))),
+            cx,
+        )
+    }
+
+    fn render_top_files_status_bar(
+        &self,
+        rows: &[explorer::TopFile],
+        total: u64,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let palette = StoragePalette::of(cx);
+        let active = self
+            .hovered_row
+            .or(self.focused_index)
+            .and_then(|ix| rows.get(ix));
+        if let Some(file) = active {
+            let bytes = file.size.get(self.metric);
+            storage_status_bar(
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(theme.muted_foreground)
-                    .child(label),
-            )
-            .when_some(badge, |row, text| {
-                row.child(charts::hidden_pill(text, node.flags.bucket(), palette, cx))
-            })
-            .child(
-                div()
+                    .gap_2()
+                    .items_center()
+                    .child(div().min_w_0().truncate().child(file.rel_path.to_string()))
+                    .when_some(file.flags.label(), |row, text| {
+                        row.child(charts::hidden_tag(text, file.flags.bucket(), &palette, cx))
+                    }),
+                h_flex()
                     .flex_shrink_0()
+                    .gap_2()
+                    .items_center()
                     .font_features(TABULAR_FIGURES.clone())
-                    .text_color(theme.foreground)
-                    .child(format_storage_size(node.size.get(self.metric))),
+                    .child(
+                        div()
+                            .text_color(theme.foreground)
+                            .child(format_storage_size(bytes)),
+                    )
+                    .child(div().child(format!("{:.1}%", share_pct(bytes, total)))),
+                cx,
             )
-            .child(
-                div()
+        } else {
+            let shown_bytes: u64 = rows
+                .iter()
+                .fold(0_u64, |acc, f| acc.saturating_add(f.size.get(self.metric)));
+            let label = if rows.len() == 1 {
+                "1 file".to_owned()
+            } else {
+                format!("Top {} files", grouped(rows.len()))
+            };
+            storage_status_bar(
+                div().min_w_0().truncate().child(label),
+                h_flex()
                     .flex_shrink_0()
+                    .gap_2()
+                    .items_center()
                     .font_features(TABULAR_FIGURES.clone())
-                    .text_color(theme.muted_foreground)
-                    .child(fmt_pct(node.size.get(self.metric), parent_total)),
+                    .child(
+                        div()
+                            .text_color(theme.foreground)
+                            .child(format_storage_size(shown_bytes)),
+                    )
+                    .child(div().child(format!("{:.1}%", share_pct(shown_bytes, total)))),
+                cx,
             )
-    }
-
-    fn clear_stale_for_root(&mut self, cx: &App) {
-        let Some(root) = current_storage_root(self.state.read(cx)) else {
-            return;
-        };
-        if self.scan_root.as_deref() == Some(root.as_path()) {
-            return;
         }
-        // Never flash the previous folder's report before `observe` fires.
-        self.report = None;
-        self.volume = None;
-        self.selected = StorageId::ROOT;
-        self.hovered = None;
-        self.scanning = true;
-        self.progress = Arc::new(AtomicU64::new(0));
-        self.live_progress = StorageProgress::default();
-        self.root_label = root
-            .file_name()
-            .unwrap_or(root.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-            .into();
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, root_stale: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let state = self.state.read(cx);
         let total = state
             .explorer()
             .zip(state.current())
             .map_or(0, |(e, id)| e.children(id).len());
-        let filtered = state
-            .explorer()
-            .is_some_and(explorer::Explorer::is_filter_active);
+        let filtered = !self.active_filter().is_empty()
+            || state
+                .explorer()
+                .is_some_and(explorer::Explorer::is_filter_active);
+        let count_override = if root_stale {
+            "Scanning…".into()
+        } else {
+            self.toolbar_count()
+        };
         let toolbar = folder::Toolbar {
             sort: state.sort(),
             crop: state.tile_crop(),
             count: total,
-            count_override: Some(self.toolbar_count()),
+            count_override: Some(count_override),
             folder: Some(folder::FolderToolbar {
                 layout: FolderLayout::Storage,
                 total,
@@ -939,91 +1855,122 @@ impl StorageView {
         };
         folder::toolbar(toolbar, cx)
     }
+    fn render_scanning(label: SharedString, count: String, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .id("storage-scanning")
+            .test_support()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .when(!label.is_empty(), |col| {
+                col.child(div().text_sm().text_color(theme.foreground).child(label))
+            })
+            .child(
+                div().w_48().child(
+                    Progress::new("storage-scan-progress")
+                        .loading(true)
+                        .xsmall(),
+                ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(count),
+            )
+            .into_any_element()
+    }
+
+    fn render_empty_or_scanning(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        if let Some(err) = self.error.clone() {
+            Empty::new()
+                .flex_1()
+                .size_full()
+                .header(
+                    EmptyHeader::new()
+                        .media(
+                            EmptyMedia::new()
+                                .with_variant(EmptyMediaVariant::Icon)
+                                .child(Icon::new(Icons::TriangleAlert).text_color(theme.danger)),
+                        )
+                        .title(EmptyTitle::new().text_color(theme.danger).child(err)),
+                )
+                .content(
+                    EmptyContent::new().child(
+                        Button::new("storage-retry")
+                            .outline()
+                            .small()
+                            .label("Retry")
+                            .on_click(cx.listener(|this, _, _, cx| this.rescan(cx))),
+                    ),
+                )
+                .into_any_element()
+        } else if self.scan_phase.is_scanning() {
+            Self::render_scanning(self.root_label.clone(), self.toolbar_count(), cx)
+        } else {
+            Empty::new()
+                .flex_1()
+                .size_full()
+                .header(
+                    EmptyHeader::new()
+                        .media(
+                            EmptyMedia::new()
+                                .with_variant(EmptyMediaVariant::Icon)
+                                .child(
+                                    Icon::new(Icons::HardDrive).text_color(theme.muted_foreground),
+                                ),
+                        )
+                        .title(EmptyTitle::new().child("Open a folder on disk")),
+                )
+                .into_any_element()
+        }
+    }
 }
 
 impl Render for StorageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        self.clear_stale_for_root(cx);
-        let toolbar = self.render_toolbar(cx);
-        let content: AnyElement = if let Some(err) = &self.error {
-            div()
-                .flex_1()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px_6()
-                .text_sm()
-                .text_color(theme.danger)
-                .child(err.clone())
-                .into_any_element()
-        } else if let Some(report) = &self.report {
+        let active_root = current_storage_root(self.state.read(cx));
+        let root_stale =
+            active_root.is_some() && active_root.as_deref() != self.scan_root.as_deref();
+        let toolbar = self.render_toolbar(root_stale, cx);
+        let content: AnyElement = if let Some(pending_root) = active_root.filter(|_| root_stale) {
+            // Pure read-only guard: never flash the previous folder's charts on the
+            // frame between an explorer click and the observer flush.
+            Self::render_scanning(label_for_path(&pending_root), "Scanning…".into(), cx)
+        } else if self.error.is_none()
+            && let Some(report) = self.report.clone()
+        {
+            let slice = self.current_slice(&report);
             v_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .when(self.scanning, |col| {
+                .when(self.scan_phase.is_scanning(), |col| {
                     col.child(
                         Progress::new("storage-rescan-progress")
                             .loading(true)
                             .xsmall(),
                     )
                 })
-                .child(self.render_controls(cx))
-                .child(self.render_summary(report, cx))
+                .child(self.render_controls(&report, &slice, cx))
+                .child(self.render_summary(&report, &slice, cx))
                 .child(self.render_tabs(cx))
                 .child(
                     div()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .child(self.render_body(report, cx)),
-                )
-                .into_any_element()
-        } else if self.scanning {
-            v_flex()
-                .id("storage-scanning")
-                .test_support()
-                .flex_1()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .when(!self.root_label.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.foreground)
-                            .child(self.root_label.clone()),
-                    )
-                })
-                .child(
-                    div().w_48().child(
-                        Progress::new("storage-scan-progress")
-                            .loading(true)
-                            .xsmall(),
-                    ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_features(TABULAR_FIGURES.clone())
-                        .text_color(theme.muted_foreground)
-                        .child(self.toolbar_count()),
+                        .child(self.render_body(&report, &slice, window, cx)),
                 )
                 .into_any_element()
         } else {
-            div()
-                .flex_1()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("Open a folder on disk")
-                .into_any_element()
+            self.render_empty_or_scanning(cx)
         };
 
         v_flex()
@@ -1033,9 +1980,228 @@ impl Render for StorageView {
             .aria_label("Storage usage")
             .size_full()
             .bg(theme.background)
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.keyboard_ring {
+                        this.keyboard_ring = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(toolbar)
             .child(content)
     }
+}
+
+fn render_breadcrumbs_row(
+    report: &StorageReport,
+    ancestors: &[StorageId],
+    parent_id: Option<StorageId>,
+    available_px: f32,
+    state: &Entity<AppState>,
+    entity: &gpui_kit::WeakEntity<StorageView>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let names: Vec<&str> = ancestors
+        .iter()
+        .map(|&id| report.node(id).name.as_ref())
+        .collect();
+    let collapse = should_collapse_crumbs(&names, available_px);
+    let mut items: Vec<AnyElement> = Vec::new();
+    if let Some(pid) = parent_id {
+        let abs = report.abs_path(pid);
+        let nav = entity.clone();
+        items.push(
+            Button::new("storage-up")
+                .ghost()
+                .xsmall()
+                .compact()
+                .icon(Icon::new(Icons::FolderUp).size_3p5())
+                .tooltip("Parent folder")
+                .accessibility_label("Parent folder")
+                .on_click(move |_, _, cx| {
+                    let _alive = nav.update(cx, |this, cx| {
+                        this.select_node(pid, StorageKind::Dir, abs.clone(), cx);
+                    });
+                })
+                .into_any_element(),
+        );
+    }
+
+    let push_sep = |out: &mut Vec<AnyElement>| {
+        out.push(
+            Icon::new(Icons::ChevronRight)
+                .size_3()
+                .flex_shrink_0()
+                .text_color(theme.muted_foreground)
+                .into_any_element(),
+        );
+    };
+
+    if collapse && ancestors.len() >= 4 {
+        let len = ancestors.len();
+        items.push(render_crumb_item(
+            report,
+            ancestors[0],
+            false,
+            state,
+            entity,
+            cx,
+        ));
+        push_sep(&mut items);
+        items.push(render_crumb_overflow(
+            report,
+            &ancestors[1..len - 2],
+            entity,
+        ));
+        push_sep(&mut items);
+        items.push(render_crumb_item(
+            report,
+            ancestors[len - 2],
+            false,
+            state,
+            entity,
+            cx,
+        ));
+        push_sep(&mut items);
+        items.push(render_crumb_item(
+            report,
+            ancestors[len - 1],
+            true,
+            state,
+            entity,
+            cx,
+        ));
+    } else {
+        let last = ancestors.len().saturating_sub(1);
+        for (ix, &id) in ancestors.iter().enumerate() {
+            if ix > 0 {
+                push_sep(&mut items);
+            }
+            items.push(render_crumb_item(report, id, ix == last, state, entity, cx));
+        }
+    }
+    h_flex()
+        .size_full()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .children(items)
+}
+
+fn render_crumb_item(
+    report: &StorageReport,
+    id: StorageId,
+    is_last: bool,
+    state: &Entity<AppState>,
+    entity: &gpui_kit::WeakEntity<StorageView>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let name = report.node(id).name.to_string();
+    let abs = report.abs_path(id);
+    let menu_abs = abs.clone();
+    let menu_state = state.clone();
+    if is_last {
+        div()
+            .id(("storage-crumb-current", id.index()))
+            .test_support()
+            .min_w_0()
+            .truncate()
+            .text_xs()
+            .text_color(theme.foreground)
+            .child(name)
+            .context_menu(move |menu, _, _| {
+                crate::context_menu::build_storage_menu(
+                    menu,
+                    &menu_state,
+                    StorageKind::Dir,
+                    menu_abs.clone(),
+                    None,
+                )
+            })
+            .into_any_element()
+    } else {
+        let nav = entity.clone();
+        div()
+            .id(("storage-crumb", id.index()))
+            .test_support()
+            .min_w_0()
+            .max_w(px(140.))
+            .truncate()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme.foreground))
+            .on_click(move |_, _, cx| {
+                let _alive = nav.update(cx, |this, cx| {
+                    this.select_node(id, StorageKind::Dir, abs.clone(), cx);
+                });
+            })
+            .child(name)
+            .context_menu(move |menu, _, _| {
+                crate::context_menu::build_storage_menu(
+                    menu,
+                    &menu_state,
+                    StorageKind::Dir,
+                    menu_abs.clone(),
+                    None,
+                )
+            })
+            .into_any_element()
+    }
+}
+
+fn render_crumb_overflow(
+    report: &StorageReport,
+    middle: &[StorageId],
+    entity: &gpui_kit::WeakEntity<StorageView>,
+) -> AnyElement {
+    let entries: Vec<(StorageId, String, PathBuf)> = middle
+        .iter()
+        .map(|&id| (id, report.node(id).name.to_string(), report.abs_path(id)))
+        .collect();
+    let nav_entity = entity.clone();
+    Button::new("storage-crumb-overflow")
+        .ghost()
+        .xsmall()
+        .compact()
+        .icon(Icons::Ellipsis)
+        .tooltip("Parent folders")
+        .accessibility_label("Collapsed folders")
+        .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+            for (id, name, abs) in &entries {
+                let id = *id;
+                let abs = abs.clone();
+                let nav = nav_entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(name.clone())
+                        .icon(Icons::Folder)
+                        .on_click(move |_, _, cx| {
+                            let _alive = nav.update(cx, |this, cx| {
+                                this.select_node(id, StorageKind::Dir, abs.clone(), cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+fn storage_status_bar(left_flex: impl IntoElement, right: impl IntoElement, cx: &App) -> StatusBar {
+    let theme = cx.theme();
+    StatusBar::new()
+        .flex_shrink_0()
+        .h_6()
+        .px_3()
+        .py_0()
+        .border_color(theme.border.opacity(0.6))
+        .bg(theme.background)
+        .child(left_flex)
+        .right(right)
 }
 
 fn stat_chip(
@@ -1062,84 +2228,14 @@ fn stat_chip(
         )
 }
 
-fn render_folder_bar(
-    buckets: explorer::StorageBuckets,
-    metric: SizeMetric,
-    total: u64,
-    palette: Palette,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let visible = buckets.visible.get(metric);
-    let ignored = buckets.ignored.get(metric);
-    let git = buckets.git.get(metric);
-    let dotfile = buckets.dotfile.get(metric);
-    v_flex()
-        .w_full()
-        .gap_1()
-        .child(
-            h_flex()
-                .w_full()
-                .h_2()
-                .rounded_sm()
-                .overflow_hidden()
-                .bg(cx.theme().muted)
-                .children([
-                    segment(visible, total, palette.visible),
-                    segment(ignored, total, palette.ignored),
-                    segment(git, total, palette.git),
-                    segment(dotfile, total, palette.dotfile),
-                ]),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .gap_3()
-                .flex_wrap()
-                .items_center()
-                .text_xs()
-                .child(bucket_key(
-                    "Visible",
-                    visible,
-                    total,
-                    HiddenBucket::Visible,
-                    palette,
-                    cx,
-                ))
-                .child(bucket_key(
-                    "Ignored",
-                    ignored,
-                    total,
-                    HiddenBucket::Ignored,
-                    palette,
-                    cx,
-                ))
-                .child(bucket_key(
-                    ".git",
-                    git,
-                    total,
-                    HiddenBucket::Git,
-                    palette,
-                    cx,
-                ))
-                .child(bucket_key(
-                    "Hidden",
-                    dotfile,
-                    total,
-                    HiddenBucket::Dotfile,
-                    palette,
-                    cx,
-                )),
-        )
-}
-
 fn render_volume_strip(
     vol: VolumeInfo,
-    root_size: u64,
-    palette: Palette,
+    root_allocated: u64,
+    palette: &StoragePalette,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let folder_on_vol = root_size.min(vol.total);
+    let folder_on_vol = root_allocated.min(vol.total);
     let other_used = vol.other_used(folder_on_vol);
     let free = vol.available;
     v_flex()
@@ -1174,7 +2270,7 @@ fn render_volume_strip(
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_color(palette.free)
+                        .text_color(palette.free_text)
                         .font_features(TABULAR_FIGURES.clone())
                         .child(format!(
                             "{} free ({:.0}%)",
@@ -1216,30 +2312,53 @@ fn segment(part: u64, total: u64, color: gpui_kit::Hsla) -> impl IntoElement + u
         .bg(color)
 }
 
-fn bucket_key(
-    label: &'static str,
-    bytes: u64,
-    total: u64,
-    bucket: HiddenBucket,
-    palette: Palette,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let color = palette.bucket_color(bucket);
-    h_flex()
-        .gap_1()
-        .items_center()
-        .child(div().size_2().rounded_xs().bg(color))
-        .child(div().text_color(cx.theme().muted_foreground).child(label))
-        .child(
-            div()
-                .font_features(TABULAR_FIGURES.clone())
-                .text_color(cx.theme().foreground)
-                .child(format!(
-                    "{} ({})",
-                    format_storage_size(bytes),
-                    fmt_pct(bytes, total)
-                )),
-        )
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "segment counts and character counts are small UI dimensions"
+)]
+fn should_collapse_crumbs(names: &[&str], available_px: f32) -> bool {
+    if names.len() <= 3 {
+        return false;
+    }
+    if names.len() >= 5 {
+        return true;
+    }
+    let estimated: f32 = names
+        .iter()
+        .map(|n| n.chars().count() as f32 * 7.2)
+        .sum::<f32>()
+        + (names.len() - 1) as f32 * 20.0
+        + 28.0;
+    estimated > available_px
+}
+
+fn current_storage_root(state: &AppState) -> Option<PathBuf> {
+    if state.stage_view() != crate::StageView::Folder
+        || state.folder_layout() != FolderLayout::Storage
+    {
+        return None;
+    }
+    let (explorer, id) = state.explorer().zip(state.current())?;
+    let tree = explorer.tree();
+    if !tree.kind(id).is_folder() {
+        return None;
+    }
+    let folder_abs = tree.abs_path(id);
+    if !folder_abs.is_absolute() {
+        return None;
+    }
+    Some(
+        tree.folder_of(id)
+            .map_or(folder_abs, |top| tree.abs_path(top)),
+    )
+}
+
+fn label_for_path(path: &std::path::Path) -> SharedString {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+        .into()
 }
 
 #[expect(
@@ -1256,13 +2375,18 @@ fn fmt_pct(part: u64, total: u64) -> String {
 
 fn scanning_label(seen: u64, bytes: u64) -> String {
     if seen == 0 {
-        return "Scanning…".into();
-    }
-    let count = grouped(usize::try_from(seen).unwrap_or(usize::MAX));
-    if bytes > 0 {
-        format!("Scanning {count} items · {}…", format_storage_size(bytes))
+        "Scanning…".into()
+    } else if bytes > 0 {
+        format!(
+            "Scanning {} items ({})…",
+            grouped(usize::try_from(seen).unwrap_or(usize::MAX)),
+            format_storage_size(bytes),
+        )
     } else {
-        format!("Scanning {count} items…")
+        format!(
+            "Scanning {} items…",
+            grouped(usize::try_from(seen).unwrap_or(usize::MAX))
+        )
     }
 }
 
@@ -1274,23 +2398,7 @@ fn resolve_selected(
 ) -> StorageId {
     target_rel
         .and_then(|rel| report.find_rel(rel))
-        .or_else(|| target_path.and_then(|path| report.node_for_abs(path)))
+        .or_else(|| target_path.and_then(|abs| report.node_for_abs(abs)))
         .or_else(|| prev_rel.and_then(|rel| report.find_rel(rel)))
         .unwrap_or(StorageId::ROOT)
-}
-
-fn current_storage_root(state: &AppState) -> Option<PathBuf> {
-    let (explorer, id) = state.explorer().zip(state.current())?;
-    let tree = explorer.tree();
-    if !tree.kind(id).is_folder() {
-        return None;
-    }
-    let folder_abs = tree.abs_path(id);
-    if !folder_abs.is_absolute() {
-        return None;
-    }
-    Some(
-        tree.folder_of(id)
-            .map_or(folder_abs, |top| tree.abs_path(top)),
-    )
 }

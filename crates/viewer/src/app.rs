@@ -721,6 +721,7 @@ impl AppView {
 
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, AppState::refresh);
+        self.stage.update(cx, Stage::refresh_storage);
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
@@ -773,6 +774,9 @@ impl AppView {
     /// stage while the stage holds focus, the focus row otherwise.
     fn pointed(&self, window: &Window, cx: &App) -> Option<PathBuf> {
         let on_stage = self.focused_pane(window, cx) == Some(Pane::Stage);
+        if on_stage && let Some(path) = self.stage.read(cx).storage_pointed(cx) {
+            return Some(path);
+        }
         self.state.read(cx).pointed(on_stage)
     }
 

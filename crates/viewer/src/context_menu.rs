@@ -222,6 +222,7 @@ pub(crate) fn build_path_menu(
 /// breakdown row, top-file row, or breadcrumb folder).
 pub(crate) fn build_storage_menu(
     mut menu: PopupMenu,
+    state: &Entity<AppState>,
     kind: explorer::StorageKind,
     path: PathBuf,
     on_open: Option<ReindexHandler>,
@@ -248,6 +249,17 @@ pub(crate) fn build_storage_menu(
                 .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
         );
     }
+    if kind == explorer::StorageKind::File {
+        let similar_path = path.clone();
+        let similar_state = state.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Find Similar")
+                .disabled(!on_disk)
+                .on_click(move |_, _, cx| {
+                    similar_state.update(cx, |s, cx| s.find_similar(similar_path.clone(), cx));
+                }),
+        );
+    }
     let reveal_path = path.clone();
     menu.item(
         PopupMenuItem::new(REVEAL)
@@ -258,4 +270,31 @@ pub(crate) fn build_storage_menu(
         let text = path.to_string_lossy().into_owned();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }))
+}
+
+/// Builds the context menu for an extension row in the Storage Extensions tab.
+pub(crate) fn build_storage_extension_menu(
+    mut menu: PopupMenu,
+    state: &Entity<AppState>,
+    ext: &str,
+) -> PopupMenu {
+    let label = if ext.is_empty() {
+        "(no ext)".to_owned()
+    } else {
+        format!(".{ext}")
+    };
+    if !ext.is_empty() {
+        let query = label.clone();
+        let filter_state = state.clone();
+        menu = menu.item(PopupMenuItem::new(format!("Filter by {label}")).on_click(
+            move |_, _, cx| {
+                filter_state.update(cx, |s, cx| s.set_query_external(&query, cx));
+            },
+        ));
+    }
+    menu.item(
+        PopupMenuItem::new("Copy Extension").on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(label.clone()));
+        }),
+    )
 }

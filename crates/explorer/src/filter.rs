@@ -70,6 +70,49 @@ impl Query {
     pub fn is_empty(&self) -> bool {
         self.include.is_empty() && self.exclude.is_empty()
     }
+
+    /// Whether `text` (any case) contains every include term and no exclude term.
+    #[must_use]
+    pub fn matches(&self, text: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let mut lower = String::with_capacity(text.len());
+        push_lowercase(&mut lower, text);
+        self.include
+            .iter()
+            .all(|term| lower.contains(term.as_str()))
+            && !self
+                .exclude
+                .iter()
+                .any(|term| lower.contains(term.as_str()))
+    }
+
+    /// Whether `text` (any case) contains every include term (ignoring excludes).
+    #[must_use]
+    pub fn matches_included(&self, text: &str) -> bool {
+        if self.include.is_empty() {
+            return true;
+        }
+        let mut lower = String::with_capacity(text.len());
+        push_lowercase(&mut lower, text);
+        self.include
+            .iter()
+            .all(|term| lower.contains(term.as_str()))
+    }
+
+    /// Whether `text` (any case) contains any exclude term.
+    #[must_use]
+    pub fn matches_excluded(&self, text: &str) -> bool {
+        if self.exclude.is_empty() {
+            return false;
+        }
+        let mut lower = String::with_capacity(text.len());
+        push_lowercase(&mut lower, text);
+        self.exclude
+            .iter()
+            .any(|term| lower.contains(term.as_str()))
+    }
 }
 
 /// Which files the kind control lets through.

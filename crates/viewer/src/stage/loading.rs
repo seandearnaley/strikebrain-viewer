@@ -45,6 +45,14 @@ impl Stage {
             self.gallery
                 .update(cx, |gallery, _| gallery.stop_audition());
         }
+        let was_storage = was.folder.is_some() && was.folder_layout == crate::FolderLayout::Storage;
+        let is_storage = !asked.search
+            && !asked.presenting
+            && asked.folder.is_some()
+            && asked.folder_layout == crate::FolderLayout::Storage;
+        if was_storage && !is_storage {
+            self.storage.update(cx, StorageView::on_hidden);
+        }
         if asked.search {
             self.load = None;
             self.preload = None;
@@ -53,7 +61,7 @@ impl Stage {
             return;
         }
         if asked.folder.is_some() || was.folder.is_some() {
-            if asked.folder_layout == crate::FolderLayout::Storage {
+            if is_storage {
                 self.storage.update(cx, StorageView::sync);
             } else {
                 self.gallery

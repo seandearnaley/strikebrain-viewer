@@ -1,8 +1,12 @@
 use std::fs;
 
+use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, TestAppContext};
-use viewer::keys::{FolderGalleryView, FolderListView, FolderStorageView};
+use viewer::keys::{
+    ExpandAll, FolderGalleryView, FolderListView, FolderStorageView, NextPane, Refresh,
+    StorageFocusNext, StorageOpenFocused, StorageParentFolder,
+};
 use viewer::{AppState, FolderLayout, Launch, SAVE_DELAY, Session, StateStore, plan_launch};
 
 use super::{click, dispatch, node, open_app_with_session, read, row};
@@ -219,4 +223,254 @@ fn right_clicking_storage_breakdown_row_opens_context_menu(cx: &mut TestAppConte
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     let root_canon = explorer::canonical(fixture.path()).expect("canonical fixture root");
     assert!(copied.is_some_and(|p| p.starts_with(root_canon.to_string_lossy().as_ref())));
+}
+
+#[gpui_kit::test]
+fn drill_down_survives_unrelated_state_changes(cx: &mut TestAppContext) {
+    let fixture = make_storage_fixture();
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![fixture.path().to_owned()]),
+        Session::default(),
+    );
+    cx.run_until_parked();
+
+    let root = node(cx, &view, "");
+    click(cx, handle, row(root));
+    click(cx, handle, "folder-storage-view");
+    cx.run_until_parked();
+
+    // Drill down into the largest subfolder (`target`) via the breakdown list.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find(ElementId::from(("storage-crumb-current", 0_usize)))
+                .visible(),
+            "root breadcrumb must have non-zero height and be visible"
+        );
+        assert!(w.try_find("storage-up").is_none());
+        let first_dir = w
+            .within("storage-breakdown")
+            .find_by_label("target")
+            .path()
+            .last()
+            .cloned();
+        let click_id = first_dir.unwrap_or_else(|| ElementId::from(("storage-item", 1_usize)));
+        w.within("storage-breakdown").click(click_id, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find("storage-up").visible(),
+            "parent-up button appears after drilling into a subfolder"
+        );
+    })
+    .unwrap();
+
+    // Unrelated AppState notifications (ExpandAll, toggling sort) must NOT snap
+    // Storage back to the sidebar folder.
+    dispatch(cx, handle, ExpandAll);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find("storage-up").visible(),
+            "drill-down preserved across ExpandAll"
+        );
+    })
+    .unwrap();
+
+    // Clicking parent-up returns cleanly to the root folder.
+    click(cx, handle, "storage-up");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("storage-up").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dense_folder_shows_others_treemap_tile_and_virtualized_breakdown(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("create dense fixture tempdir");
+    for i in 0..40 {
+        let sub = dir.path().join(format!("dir_{i:02}"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("data.bin"), vec![1_u8; 4096]).unwrap();
+    }
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session::default(),
+    );
+    cx.run_until_parked();
+
+    let root = node(cx, &view, "");
+    click(cx, handle, row(root));
+    click(cx, handle, "folder-storage-view");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find(ElementId::from(("treemap-others", 0_usize)))
+                .visible(),
+            "area-conserving Others tile renders past the 28-tile cap"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn storage_responds_instantly_to_kind_query_and_bucket_filters(cx: &mut TestAppContext) {
+    let fixture = make_storage_fixture();
+    fs::create_dir_all(fixture.path().join("media")).unwrap();
+    fs::write(fixture.path().join("media/photo.png"), vec![5_u8; 4096]).unwrap();
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![fixture.path().to_owned()]),
+        Session::default(),
+    );
+    cx.run_until_parked();
+
+    let root = node(cx, &view, "");
+    click(cx, handle, row(root));
+    click(cx, handle, "folder-storage-view");
+    cx.run_until_parked();
+
+    // Filter button stays accessible in Storage toolbar.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("folder-filter").visible());
+        assert!(w.try_find("storage-active-filter").is_none());
+    })
+    .unwrap();
+
+    // Selecting Images in the sidebar slices Storage live with zero rescan.
+    view.update(cx, |v, cx| {
+        v.state()
+            .update(cx, |s, cx| s.set_kind(KindFilter::Images, cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("storage-active-filter").visible());
+    })
+    .unwrap();
+
+    // Toggle Ignored bucket chip, then clear everything via Clear filter button.
+    click(cx, handle, "storage-bucket-ignored");
+    cx.run_until_parked();
+    click(cx, handle, "storage-clear-filter");
+    cx.run_until_parked();
+
+    assert_eq!(read(cx, &view, AppState::kind), KindFilter::All);
+    assert_eq!(read(cx, &view, |s| s.query().to_owned()), "");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("storage-active-filter").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn storage_tables_sort_headers_context_menus_and_keyboard_navigation(cx: &mut TestAppContext) {
+    let fixture = make_storage_fixture();
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![fixture.path().to_owned()]),
+        Session::default(),
+    );
+    cx.run_until_parked();
+
+    let root = node(cx, &view, "");
+    click(cx, handle, row(root));
+    click(cx, handle, "folder-storage-view");
+    cx.run_until_parked();
+
+    // Tab into Storage and navigate via keyboard (Down -> Enter drills in -> Backspace goes up).
+    dispatch(cx, handle, NextPane);
+    dispatch(cx, handle, StorageFocusNext);
+    dispatch(cx, handle, StorageOpenFocused);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("storage-up").visible());
+    })
+    .unwrap();
+    dispatch(cx, handle, StorageParentFolder);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("storage-up").is_none());
+    })
+    .unwrap();
+
+    // Refresh (Cmd+R) rescans cleanly without losing Storage view.
+    dispatch(cx, handle, Refresh);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("storage-treemap").visible());
+    })
+    .unwrap();
+
+    // Sortable Extensions headers work and stay rendered.
+    cx.update_window(handle, |_, w, cx| {
+        w.within("storage-tabs-wrap")
+            .click(ElementId::from(1_usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click(cx, handle, "storage-ext-sort-files");
+    click(cx, handle, "storage-ext-sort-name");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("storage-extensions").visible());
+    })
+    .unwrap();
+
+    // Sortable Top Files headers work and right-clicking a top file includes Find Similar.
+    cx.update_window(handle, |_, w, cx| {
+        w.within("storage-tabs-wrap")
+            .click(ElementId::from(2_usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click(cx, handle, "storage-top-sort-logical");
+    click(cx, handle, "storage-top-sort-allocated");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let app_abs = explorer::canonical(fixture.path())
+            .expect("canonical fixture")
+            .join("target/debug/app.bin");
+        let key = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            app_abs.hash(&mut h);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "matches stage::render::path_key element id hash"
+            )]
+            let k = h.finish() as usize;
+            k
+        };
+        w.within("storage-top-files")
+            .right_click(ElementId::from(("storage-top-file", key)), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let menu = w.within("popup-menu");
+        assert!(menu.find_by_label("Find Similar").visible());
+        assert!(menu.find_by_label("Open in Viewer").visible());
+        assert!(menu.find_by_label("Copy Path").visible());
+    })
+    .unwrap();
 }

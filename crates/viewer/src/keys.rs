@@ -282,6 +282,28 @@ actions!(
     ]
 );
 
+actions!(
+    storage,
+    [
+        /// Moves keyboard focus one row up in the active Storage list.
+        StorageFocusPrevious,
+        /// Moves keyboard focus one row down in the active Storage list.
+        StorageFocusNext,
+        /// Moves keyboard focus to the first row in the active Storage list.
+        StorageFocusFirst,
+        /// Moves keyboard focus to the last row in the active Storage list.
+        StorageFocusLast,
+        /// Moves keyboard focus one page up in the active Storage list.
+        StorageFocusPageUp,
+        /// Moves keyboard focus one page down in the active Storage list.
+        StorageFocusPageDown,
+        /// Activates the focused item in Storage (drill into folder, open file, or filter extension).
+        StorageOpenFocused,
+        /// Navigates to the parent folder in Storage view.
+        StorageParentFolder,
+    ]
+);
+
 /// The key that toggles fullscreen: the system's own on each platform.
 const FULL_SCREEN: &str = if cfg!(target_os = "macos") {
     "ctrl-cmd-f"
@@ -335,10 +357,26 @@ fn gallery_bindings() -> [KeyBinding; 14] {
     ]
 }
 
-/// Keyboard navigation in Storage view: leave buttons and tabs free to handle arrows and Space.
-fn storage_bindings() -> [KeyBinding; 4] {
+/// Keyboard navigation in Storage view: vertical arrows move through the active
+/// breakdown or table list while leaving horizontal arrows and Space free for
+/// tabs and buttons.
+fn storage_bindings() -> [KeyBinding; 13] {
     let storage = Some(STORAGE);
+    let parent_shortcut = if cfg!(target_os = "macos") {
+        "cmd-up"
+    } else {
+        "alt-up"
+    };
     [
+        KeyBinding::new("up", StorageFocusPrevious, storage),
+        KeyBinding::new("down", StorageFocusNext, storage),
+        KeyBinding::new("home", StorageFocusFirst, storage),
+        KeyBinding::new("end", StorageFocusLast, storage),
+        KeyBinding::new("pageup", StorageFocusPageUp, storage),
+        KeyBinding::new("pagedown", StorageFocusPageDown, storage),
+        KeyBinding::new("enter", StorageOpenFocused, storage),
+        KeyBinding::new("backspace", StorageParentFolder, storage),
+        KeyBinding::new(parent_shortcut, StorageParentFolder, storage),
         KeyBinding::new("escape", FocusExplorer, storage),
         KeyBinding::new(secondary!("f"), FocusFilter, storage),
         KeyBinding::new("tab", NextPane, storage),

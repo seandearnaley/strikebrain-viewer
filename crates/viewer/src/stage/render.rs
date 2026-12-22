@@ -16,9 +16,10 @@ use crate::keys::{
     FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION, STAGE,
     STORAGE, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp,
-    ShowGallery,
+    ShowGallery, StorageFocusFirst, StorageFocusLast, StorageFocusNext, StorageFocusPageDown,
+    StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused, StorageParentFolder,
 };
-use crate::state::TileMotion;
+use crate::state::{Motion, TileMotion};
 use crate::theme::TABULAR_FIGURES;
 
 use super::text::Scroll;
@@ -207,6 +208,36 @@ impl Stage {
             }))
             .on_action(cx.listener(|this, _: &OpenTile, _, cx| {
                 this.gallery.update(cx, Gallery::open_focused);
+            }))
+            .on_action(cx.listener(|this, _: &StorageFocusPrevious, _, cx| {
+                this.storage
+                    .update(cx, |s, cx| s.move_focus(Motion::Up(1), cx));
+            }))
+            .on_action(cx.listener(|this, _: &StorageFocusNext, _, cx| {
+                this.storage
+                    .update(cx, |s, cx| s.move_focus(Motion::Down(1), cx));
+            }))
+            .on_action(cx.listener(|this, _: &StorageFocusFirst, _, cx| {
+                this.storage
+                    .update(cx, |s, cx| s.move_focus(Motion::First, cx));
+            }))
+            .on_action(cx.listener(|this, _: &StorageFocusLast, _, cx| {
+                this.storage
+                    .update(cx, |s, cx| s.move_focus(Motion::Last, cx));
+            }))
+            .on_action(cx.listener(|this, _: &StorageFocusPageUp, _, cx| {
+                this.storage
+                    .update(cx, |s, cx| s.move_focus(Motion::Up(10), cx));
+            }))
+            .on_action(cx.listener(|this, _: &StorageFocusPageDown, _, cx| {
+                this.storage
+                    .update(cx, |s, cx| s.move_focus(Motion::Down(10), cx));
+            }))
+            .on_action(cx.listener(|this, _: &StorageOpenFocused, _, cx| {
+                this.storage.update(cx, super::StorageView::open_focused);
+            }))
+            .on_action(cx.listener(|this, _: &StorageParentFolder, _, cx| {
+                this.storage.update(cx, super::StorageView::go_parent);
             }))
     }
 }

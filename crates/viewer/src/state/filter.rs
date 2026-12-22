@@ -6,7 +6,7 @@
 use explorer::{FilterResult, KindFilter};
 use gpui_kit::{AppContext as _, Context};
 
-use super::AppState;
+use super::{AppState, StateEvent};
 
 impl AppState {
     /// The filter text asked for, as typed.
@@ -32,6 +32,19 @@ impl AppState {
         self.start_filter(cx);
     }
 
+    /// Updates the filter query from outside the sidebar input (for example,
+    /// filtering by an extension from the Storage view) and synchronizes the
+    /// sidebar input box.
+    pub fn set_query_external(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text == self.query {
+            return;
+        }
+        text.clone_into(&mut self.query);
+        self.start_filter(cx);
+        cx.emit(StateEvent::FilterSynced);
+        cx.notify();
+    }
+
     /// Filters the tree to files of `kind`.
     pub fn set_kind(&mut self, kind: KindFilter, cx: &mut Context<Self>) {
         if kind == self.kind {
@@ -50,6 +63,7 @@ impl AppState {
         self.query.clear();
         self.kind = KindFilter::All;
         self.start_filter(cx);
+        cx.emit(StateEvent::FilterSynced);
         cx.notify();
     }
 

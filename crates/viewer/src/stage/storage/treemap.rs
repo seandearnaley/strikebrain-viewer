@@ -1,13 +1,33 @@
 //! Pure squarified treemap layout (Bruls, Huizing, van Wijk) returning
 //! axis-aligned pixel rectangles for one folder and optional nested children.
+//!
+//! When a folder has more positive-size children than the per-level tile cap,
+//! the remainder folds into an explicit [`TreemapTarget::Others`] tile carrying
+//! their exact summed bytes so 100% of area is conserved at every depth.
 
-use explorer::{SizeMetric, StorageId, StorageKind, StorageReport};
+use explorer::{SizeMetric, StorageId, StorageKind, StorageReport, StorageSlice};
+
+/// What one treemap tile represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TreemapTarget {
+    /// A concrete directory, file, or `[N Files]` node in the report.
+    Node(StorageId),
+    /// Aggregated remainder of positive-size children past the per-level tile cap.
+    Others {
+        /// Folder whose remaining children were folded into this tile.
+        parent: StorageId,
+        /// Number of folded positive-size children.
+        count: usize,
+        /// Exact summed bytes of all folded children for the active metric.
+        bytes: u64,
+    },
+}
 
 /// One laid-out tile inside a treemap canvas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct TreemapRect {
-    /// Node represented by this rectangle.
-    pub(super) id: StorageId,
+    /// Concrete node or aggregated `Others` group represented by this rectangle.
+    pub(super) target: TreemapTarget,
     /// Left offset in pixels.
     pub(super) x: f32,
     /// Top offset in pixels.
@@ -27,7 +47,7 @@ pub(super) struct TreemapRect {
 /// One weighted input item for squarifying.
 #[derive(Clone, Copy, Debug)]
 struct Item {
-    id: StorageId,
+    target: TreemapTarget,
     weight: f64,
 }
 
@@ -41,18 +61,22 @@ const INNER_PAD: f32 = 2.0;
 const NEST_MIN_W: f32 = 88.0;
 const NEST_MIN_H: f32 = 64.0;
 
-/// Maximum direct children drawn individually at one level so dense folders stay crisp.
-const MAX_TILES: usize = 28;
+/// Maximum top-level tiles drawn at depth 0 (including an `Others` tile when capped).
+pub(super) const MAX_TILES: usize = 28;
+
+/// Maximum nested tiles drawn inside one directory container (including `Others` when capped).
+const MAX_NESTED_TILES: usize = 12;
 
 /// Computes a squarified treemap of `root`'s children within `width x height`.
 /// Large directories are subdivided one level deeper so internal space hogs show immediately.
+/// All positive-size children are accounted for without distorting tile areas.
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "byte counts are converted to floating point only for proportional pixel layout"
+    reason = "shares convert f64 ratios to f32 display proportions"
 )]
 pub(super) fn layout(
     report: &StorageReport,
+    slice: &StorageSlice,
     root: StorageId,
     metric: SizeMetric,
     width: f32,
@@ -61,82 +85,64 @@ pub(super) fn layout(
     if width <= 1.0 || height <= 1.0 {
         return Vec::new();
     }
-    let total_bytes = report.node(root).size.get(metric);
-    if total_bytes == 0 {
+    let items = capped_items(report, slice, root, metric, MAX_TILES);
+    if items.is_empty() {
         return Vec::new();
     }
-    let total_f = total_bytes as f64;
-    let items: Vec<Item> = report
-        .children_sorted(root, metric)
-        .into_iter()
-        .filter_map(|id| {
-            let bytes = report.node(id).size.get(metric);
-            (bytes > 0).then_some(Item {
-                id,
-                weight: bytes as f64,
-            })
-        })
-        .take(MAX_TILES)
-        .collect();
+    let total_f: f64 = items.iter().map(|i| i.weight).sum();
+    if total_f <= 0.0 {
+        return Vec::new();
+    }
 
     let mut out = Vec::with_capacity(items.len() * 2);
     let top_rects = squarify(&items, (0.0, 0.0, width, height));
     for (item, (x, y, w, h)) in top_rects {
-        let node = report.node(item.id);
         let share = (item.weight / total_f).clamp(0.0, 1.0) as f32;
-        let can_nest = node.kind == StorageKind::Dir
-            && w >= NEST_MIN_W
-            && h >= NEST_MIN_H
-            && !report.children(item.id).is_empty();
-        if can_nest {
-            let sub_items: Vec<Item> = report
-                .children_sorted(item.id, metric)
-                .into_iter()
-                .filter_map(|cid| {
-                    let bytes = report.node(cid).size.get(metric);
-                    (bytes > 0).then_some(Item {
-                        id: cid,
-                        weight: bytes as f64,
-                    })
-                })
-                .take(12)
-                .collect();
-            if !sub_items.is_empty() {
-                out.push(TreemapRect {
-                    id: item.id,
-                    x,
-                    y,
-                    w,
-                    h,
-                    depth: 0,
-                    share,
-                    container: true,
-                });
-                let inner_x = x + INNER_PAD;
-                let inner_y = y + HEADER_HEIGHT;
-                let inner_w = (w - INNER_PAD * 2.0).max(0.0);
-                let inner_h = (h - HEADER_HEIGHT - INNER_PAD).max(0.0);
-                for (sub, (sx, sy, sw, sh)) in
-                    squarify(&sub_items, (inner_x, inner_y, inner_w, inner_h))
-                {
-                    if sw >= 2.0 && sh >= 2.0 {
-                        out.push(TreemapRect {
-                            id: sub.id,
-                            x: sx,
-                            y: sy,
-                            w: sw,
-                            h: sh,
-                            depth: 1,
-                            share: (sub.weight / total_f).clamp(0.0, 1.0) as f32,
-                            container: false,
-                        });
+        if let TreemapTarget::Node(id) = item.target {
+            let node = report.node(id);
+            let can_nest = node.kind == StorageKind::Dir
+                && w >= NEST_MIN_W
+                && h >= NEST_MIN_H
+                && !report.children(id).is_empty();
+            if can_nest {
+                let sub_items = capped_items(report, slice, id, metric, MAX_NESTED_TILES);
+                if !sub_items.is_empty() {
+                    out.push(TreemapRect {
+                        target: item.target,
+                        x,
+                        y,
+                        w,
+                        h,
+                        depth: 0,
+                        share,
+                        container: true,
+                    });
+                    let inner_x = x + INNER_PAD;
+                    let inner_y = y + HEADER_HEIGHT;
+                    let inner_w = (w - INNER_PAD * 2.0).max(0.0);
+                    let inner_h = (h - HEADER_HEIGHT - INNER_PAD).max(0.0);
+                    for (sub, (sx, sy, sw, sh)) in
+                        squarify(&sub_items, (inner_x, inner_y, inner_w, inner_h))
+                    {
+                        if sw >= 2.0 && sh >= 2.0 {
+                            out.push(TreemapRect {
+                                target: sub.target,
+                                x: sx,
+                                y: sy,
+                                w: sw,
+                                h: sh,
+                                depth: 1,
+                                share: (sub.weight / total_f).clamp(0.0, 1.0) as f32,
+                                container: false,
+                            });
+                        }
                     }
+                    continue;
                 }
-                continue;
             }
         }
         out.push(TreemapRect {
-            id: item.id,
+            target: item.target,
             x,
             y,
             w,
@@ -147,6 +153,62 @@ pub(super) fn layout(
         });
     }
     out
+}
+
+/// Collects positive-size children of `parent`, keeping at most `cap` tiles and
+/// folding any overflow into one [`TreemapTarget::Others`] tile so total weight
+/// is strictly conserved.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "byte counts are converted to floating point only for proportional pixel layout"
+)]
+fn capped_items(
+    report: &StorageReport,
+    slice: &StorageSlice,
+    parent: StorageId,
+    metric: SizeMetric,
+    cap: usize,
+) -> Vec<Item> {
+    let positive: Vec<(StorageId, u64)> = slice
+        .children_sorted(report, parent, metric)
+        .into_iter()
+        .filter_map(|id| {
+            let bytes = slice.size(report, id).get(metric);
+            (bytes > 0).then_some((id, bytes))
+        })
+        .collect();
+    if positive.len() <= cap || cap < 2 {
+        return positive
+            .into_iter()
+            .map(|(id, bytes)| Item {
+                target: TreemapTarget::Node(id),
+                weight: bytes as f64,
+            })
+            .collect();
+    }
+    let keep = cap - 1;
+    let mut items = Vec::with_capacity(cap);
+    for &(id, bytes) in &positive[..keep] {
+        items.push(Item {
+            target: TreemapTarget::Node(id),
+            weight: bytes as f64,
+        });
+    }
+    let rest = &positive[keep..];
+    let rest_bytes: u64 = rest
+        .iter()
+        .fold(0_u64, |acc, &(_, b)| acc.saturating_add(b));
+    if rest_bytes > 0 {
+        items.push(Item {
+            target: TreemapTarget::Others {
+                parent,
+                count: rest.len(),
+                bytes: rest_bytes,
+            },
+            weight: rest_bytes as f64,
+        });
+    }
+    items
 }
 
 /// Squarifies `items` (sorted largest-first) inside `(x, y, w, h)`.
@@ -249,9 +311,9 @@ mod tests {
     use std::fs;
     use std::sync::atomic::AtomicBool;
 
-    use explorer::{SizeMetric, StorageId, scan_storage};
+    use explorer::{KindFilter, Query, SizeMetric, StorageFilter, StorageId, scan_storage};
 
-    use super::layout;
+    use super::{MAX_NESTED_TILES, MAX_TILES, TreemapTarget, layout};
 
     #[test]
     fn treemap_fills_area_without_exceeding_bounds() {
@@ -262,7 +324,15 @@ mod tests {
         fs::write(dir.path().join("small.txt"), vec![2_u8; 1000]).unwrap();
 
         let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
-        let rects = layout(&report, StorageId::ROOT, SizeMetric::Logical, 600.0, 400.0);
+        let slice = report.slice(&StorageFilter::default());
+        let rects = layout(
+            &report,
+            &slice,
+            StorageId::ROOT,
+            SizeMetric::Logical,
+            600.0,
+            400.0,
+        );
         assert_ne!(rects, []);
         let top_area: f32 = rects
             .iter()
@@ -281,16 +351,140 @@ mod tests {
     }
 
     #[test]
+    fn treemap_conserves_area_past_tile_cap_at_both_depths() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = 40;
+        for i in 0..count {
+            let sub = dir.path().join(format!("dir_{i:02}"));
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("data.bin"), vec![1_u8; 1000]).unwrap();
+        }
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let slice = report.slice(&StorageFilter::default());
+        let canvas_area = 600.0_f32 * 400.0;
+        let rects = layout(
+            &report,
+            &slice,
+            StorageId::ROOT,
+            SizeMetric::Logical,
+            600.0,
+            400.0,
+        );
+        let top: Vec<_> = rects.iter().filter(|r| r.depth == 0).collect();
+        assert_eq!(top.len(), MAX_TILES);
+        let others = top
+            .iter()
+            .find(|r| matches!(r.target, TreemapTarget::Others { .. }))
+            .expect("explicit Others tile");
+        assert_eq!(
+            others.target,
+            TreemapTarget::Others {
+                parent: StorageId::ROOT,
+                count: count - (MAX_TILES - 1),
+                bytes: ((count - (MAX_TILES - 1)) * 1000) as u64,
+            }
+        );
+        // Each concrete tile must occupy 1/40th of canvas (not 1/28th).
+        let expected_one = canvas_area / 40.0;
+        let first_concrete = top
+            .iter()
+            .find(|r| matches!(r.target, TreemapTarget::Node(_)))
+            .unwrap();
+        let actual_one = first_concrete.w * first_concrete.h;
+        assert!(
+            (actual_one - expected_one).abs() < expected_one * 0.02,
+            "expected {expected_one}, got {actual_one}"
+        );
+        let expected_others = canvas_area * (13.0 / 40.0);
+        let actual_others = others.w * others.h;
+        assert!(
+            (actual_others - expected_others).abs() < expected_others * 0.02,
+            "expected {expected_others}, got {actual_others}"
+        );
+
+        // Nested conservation inside one large parent folder with 20 equal subdirs.
+        let nested_dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            let sub = nested_dir.path().join(format!("big/sub_{i:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("f.bin"), vec![1_u8; 1000]).unwrap();
+        }
+        let nested_report = scan_storage(nested_dir.path(), &AtomicBool::new(false), None).unwrap();
+        let nested_slice = nested_report.slice(&StorageFilter::default());
+        let nested_rects = layout(
+            &nested_report,
+            &nested_slice,
+            StorageId::ROOT,
+            SizeMetric::Logical,
+            600.0,
+            400.0,
+        );
+        let depth1: Vec<_> = nested_rects.iter().filter(|r| r.depth == 1).collect();
+        assert_eq!(depth1.len(), MAX_NESTED_TILES);
+        assert!(depth1.iter().any(|r| matches!(
+            r.target,
+            TreemapTarget::Others {
+                count: 9,
+                bytes: 9000,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn treemap_respects_storage_slice_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("photos")).unwrap();
+        fs::create_dir_all(dir.path().join("code")).unwrap();
+        fs::write(dir.path().join("photos/a.png"), vec![1_u8; 2000]).unwrap();
+        fs::write(dir.path().join("code/main.rs"), vec![2_u8; 8000]).unwrap();
+
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let filter = StorageFilter {
+            kind: KindFilter::Images,
+            query: Query::default(),
+            bucket: None,
+        };
+        let slice = report.slice(&filter);
+        let rects = layout(
+            &report,
+            &slice,
+            StorageId::ROOT,
+            SizeMetric::Logical,
+            600.0,
+            400.0,
+        );
+        let top: Vec<_> = rects.iter().filter(|r| r.depth == 0).collect();
+        assert_eq!(top.len(), 1);
+        assert!((top[0].share - 1.0).abs() < 0.001);
+    }
+
+    #[test]
     fn treemap_handles_zero_size_and_tiny_bounds() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("empty.txt"), b"").unwrap();
         let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let slice = report.slice(&StorageFilter::default());
         assert_eq!(
-            layout(&report, StorageId::ROOT, SizeMetric::Logical, 0.0, 0.0),
+            layout(
+                &report,
+                &slice,
+                StorageId::ROOT,
+                SizeMetric::Logical,
+                0.0,
+                0.0
+            ),
             []
         );
         assert_eq!(
-            layout(&report, StorageId::ROOT, SizeMetric::Logical, 400.0, 300.0),
+            layout(
+                &report,
+                &slice,
+                StorageId::ROOT,
+                SizeMetric::Logical,
+                400.0,
+                300.0
+            ),
             []
         );
     }

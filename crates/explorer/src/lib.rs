@@ -33,9 +33,9 @@ pub use scan::{
 pub use selection::{Check, Selection};
 pub use sort::{Direction, Sort, SortKey};
 pub use storage::{
-    ExtensionStat, HiddenBucket, HiddenFlags, SizeMetric, SizePair, StorageBuckets, StorageId,
-    StorageKind, StorageNode, StorageProgress, StorageReport, TopFile, format_storage_size,
-    scan_storage, scan_storage_progressive,
+    ExtensionStat, HiddenBucket, HiddenFlags, SizeMetric, SizePair, StorageBuckets, StorageFilter,
+    StorageId, StorageKind, StorageKinds, StorageNode, StorageProgress, StorageReport,
+    StorageSlice, TopFile, format_storage_size, scan_storage, scan_storage_progressive,
 };
 pub use tree::{Kind, Tree, TreeError, compare_names};
 
