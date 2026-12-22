@@ -352,17 +352,17 @@ impl StageSearch {
         cx.notify();
     }
 
-    /// Starts a cross-modal "Find Similar" query seeded by `path`, resetting
-    /// the query box and modality tabs to `All` while keeping scope intact so
-    /// the user can refine with optional text, `+`/`−` seeds, or modality pills.
-    pub(crate) fn start_find_similar(
+    /// Starts a cross-modal "Find Similar" / vector-algebra query seeded by
+    /// `seeds`, resetting the query box and modality tabs to `All` while keeping
+    /// scope intact.
+    pub(crate) fn start_find_similar_seeds(
         &mut self,
-        path: PathBuf,
+        seeds: Vec<SeedTerm>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.capture_browsed_folder(cx);
-        self.seeds = vec![SeedTerm::positive_file(path)];
+        self.seeds = seeds;
         self.kind = KindFilter::All;
         self.order = Order::Relevance;
         self.scroll = UniformListScrollHandle::new();

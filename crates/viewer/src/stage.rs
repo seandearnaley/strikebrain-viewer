@@ -49,6 +49,7 @@ mod images;
 mod links;
 pub(crate) mod load;
 mod loading;
+mod related;
 mod render;
 pub(crate) mod search;
 mod storage;
@@ -80,6 +81,7 @@ use gallery::Gallery;
 pub use gallery::GalleryProbe;
 use images::StageImages;
 use load::Stamp;
+use related::RelatedRail;
 use search::StageSearch;
 use storage::StorageView;
 use text::{Scroll, TextViews};
@@ -100,6 +102,20 @@ impl Drop for Load {
 /// How much loaded text the stage keeps: 32 MB.
 const TEXT_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Whether the Stage collapsible Related neighbor rail is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RelatedVisibility {
+    #[default]
+    Hidden,
+    Open,
+}
+
+impl RelatedVisibility {
+    const fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
 /// What the state asks the stage to show. The stage redraws when it
 /// changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +130,8 @@ struct Asked {
     gallery: bool,
     /// Full-width hybrid search shows on the stage.
     search: bool,
+    /// Collapsible Related neighbor rail visibility.
+    related: RelatedVisibility,
     folder: Option<folder::Options>,
     folder_layout: crate::FolderLayout,
     /// The file view offers the way back to the gallery: two or more
@@ -138,6 +156,11 @@ impl Asked {
             presenting,
             gallery,
             search,
+            related: if state.shows_related() && file_view {
+                RelatedVisibility::Open
+            } else {
+                RelatedVisibility::Hidden
+            },
             folder,
             folder_layout: state.folder_layout(),
             back: match state.stage_view() {
@@ -396,6 +419,7 @@ pub(crate) struct Stage {
     gallery: Entity<Gallery>,
     storage: Entity<StorageView>,
     search: Entity<StageSearch>,
+    related: Entity<RelatedRail>,
     search_store: Option<std::path::PathBuf>,
     search_profile: crate::ModelProfile,
     heatmap: Option<crate::search::SemanticHeatmap>,
@@ -435,29 +459,7 @@ impl Stage {
         // The state changes on every key in the tree; the stage acts only
         // when what it is asked to show does.
         let observe = cx.observe_in(&state, window, |this, _, window, cx| this.sync(window, cx));
-        let state_events = cx.subscribe_in(
-            &state,
-            window,
-            |this, state, event: &StateEvent, window, cx| match *event {
-                StateEvent::SearchOpened => {
-                    this.search
-                        .update(cx, |search, cx| search.focus_input(window, cx));
-                }
-                StateEvent::FindSimilarRequested => {
-                    if let Some(path) = state.update(cx, |s, _| s.take_pending_similar()) {
-                        this.search.update(cx, |search, cx| {
-                            search.start_find_similar(path, window, cx);
-                        });
-                    }
-                }
-                StateEvent::SearchSeedSynced => {
-                    let seeds = state.read(cx).search_seeds().to_vec();
-                    this.search
-                        .update(cx, |search, cx| search.sync_seeds_from_history(seeds, cx));
-                }
-                _ => {}
-            },
-        );
+        let state_events = Self::wire_state_events(&state, window, cx);
         let focus_handle = cx.focus_handle();
         let disk_cache = session
             .thumbnail_cache_dir
@@ -489,8 +491,12 @@ impl Stage {
         let search_profile =
             crate::search::resolve_profile(search_store.as_deref(), session.model_profile);
         let search = {
-            let (state, eng) = (state.clone(), audio_engine.clone());
-            cx.new(|cx| StageSearch::new(state, session, disk_cache, eng, window, cx))
+            let (state, eng, cache) = (state.clone(), audio_engine.clone(), disk_cache.clone());
+            cx.new(|cx| StageSearch::new(state, session, cache, eng, window, cx))
+        };
+        let related = {
+            let (state, cache) = (state.clone(), disk_cache);
+            cx.new(|cx| RelatedRail::new(state, cache, cx))
         };
         let text_views = TextViews::new(window, cx);
         let find = StageFind::new(window, cx);
@@ -524,6 +530,7 @@ impl Stage {
             gallery,
             storage,
             search,
+            related,
             search_store,
             search_profile,
             heatmap: None,
@@ -534,6 +541,36 @@ impl Stage {
         };
         this.sync(window, cx);
         this
+    }
+
+    fn wire_state_events(
+        state: &Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            state,
+            window,
+            |this, state, event: &StateEvent, window, cx| match *event {
+                StateEvent::SearchOpened => {
+                    this.search
+                        .update(cx, |search, cx| search.focus_input(window, cx));
+                }
+                StateEvent::FindSimilarRequested => {
+                    if let Some(seeds) = state.update(cx, |s, _| s.take_pending_similar()) {
+                        this.search.update(cx, |search, cx| {
+                            search.start_find_similar_seeds(seeds, window, cx);
+                        });
+                    }
+                }
+                StateEvent::SearchSeedSynced => {
+                    let seeds = state.read(cx).search_seeds().to_vec();
+                    this.search
+                        .update(cx, |search, cx| search.sync_seeds_from_history(seeds, cx));
+                }
+                _ => {}
+            },
+        )
     }
 
     pub(crate) fn search(&self) -> &Entity<StageSearch> {

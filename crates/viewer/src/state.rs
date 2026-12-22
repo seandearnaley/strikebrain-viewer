@@ -237,8 +237,10 @@ pub struct AppState {
     /// Active example seeds in Stage Search ("Find Similar" and vector algebra),
     /// mirrored for navigation history.
     search_seeds: Vec<crate::search::SeedTerm>,
-    /// Example file queued by `find_similar` for `StageSearch` to pick up.
-    pending_similar: Option<PathBuf>,
+    /// Example seeds queued by `find_similar` / `find_similar_with_seeds` for `StageSearch` to pick up.
+    pending_similar: Option<Vec<crate::search::SeedTerm>>,
+    /// Whether the collapsible Related rail is open beside the Stage file view.
+    related_open: bool,
     /// The tile with keyboard focus in the gallery, by node.
     tile: Option<NodeId>,
     /// Where `tile` was last seen in the gallery: where its focus goes if
@@ -358,6 +360,7 @@ impl AppState {
             pending_heatmap: None,
             search_seeds: Vec::new(),
             pending_similar: None,
+            related_open: false,
             tile: None,
             tile_at: 0,
             gallery_changes: 0,

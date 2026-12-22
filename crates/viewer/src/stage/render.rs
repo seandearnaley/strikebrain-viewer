@@ -357,6 +357,35 @@ impl Render for Stage {
 
         let find_bar =
             (self.find.is_open() && self.can_find_in_file()).then(|| self.render_find_bar(cx));
+        let show_related = self.asked.related.is_open()
+            && !self.asked.presenting
+            && !storage
+            && !gallery
+            && !matches!(self.content, Content::Blank);
+        let stage_body = if show_related {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .children(content),
+                )
+                .child(self.related.clone())
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .children(content)
+                .into_any_element()
+        };
         let stage = Self::bind_stage_actions(
             v_flex()
                 .id("stage")
@@ -382,14 +411,7 @@ impl Render for Stage {
             theme.background
         })
         .text_color(theme.foreground)
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .children(content),
-        )
+        .child(stage_body)
         .children(bar);
         div().relative().size_full().child(stage).children(find_bar)
     }
