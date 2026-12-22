@@ -764,7 +764,7 @@ mod tests {
             let state = view.read(cx).state().clone();
             state.update(cx, |s, cx| {
                 s.open_search(cx);
-                s.open_search_hit(&wav, None, Some(2_500), false, cx);
+                s.open_search_hit(&wav, None, Some(2_500), None, false, cx);
             });
         })
         .unwrap();
@@ -785,7 +785,7 @@ mod tests {
         cx.update_window(window, |_, _, cx| {
             let state = view.read(cx).state().clone();
             state.update(cx, |s, cx| {
-                s.open_search_hit(&wav, None, Some(4_000), false, cx);
+                s.open_search_hit(&wav, None, Some(4_000), None, false, cx);
             });
         })
         .unwrap();
@@ -850,7 +850,7 @@ mod tests {
             let state = view.read(cx).state().clone();
             state.update(cx, |s, cx| {
                 s.open_search(cx);
-                s.open_search_hit(&mkv, None, Some(2_000), false, cx);
+                s.open_search_hit(&mkv, None, Some(2_000), None, false, cx);
             });
         })
         .unwrap();
@@ -868,12 +868,201 @@ mod tests {
         cx.update_window(window, |_, _, cx| {
             let state = view.read(cx).state().clone();
             state.update(cx, |s, cx| {
-                s.open_search_hit(&mkv, None, Some(4_000), false, cx);
+                s.open_search_hit(&mkv, None, Some(4_000), None, false, cx);
             });
         })
         .unwrap();
         cx.run_until_parked();
         let probe2 = cx.update(|cx| view.read(cx).stage_probe(cx));
         assert_eq!(probe2.video_position_ms(), 4_000);
+    }
+
+    fn seed_heatmap_workspace(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        [std::path::PathBuf; 4],
+        gpui_kit::AnyWindowHandle,
+        gpui_kit::Entity<crate::AppView>,
+    ) {
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use image::{Rgb, RgbImage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let wav = root.join("session_mix.wav");
+        let mkv = root.join("demo_reel.mkv");
+        let txt = root.join("architecture.rs");
+        let plain = root.join("other.txt");
+
+        let samples: Vec<i16> = (0..(16_000 * 6)).map(|i| ((i % 64) as i16) * 20).collect();
+        crate::audio::decode::write_test_wav(&wav, 16_000, 1, &samples, None, None).unwrap();
+        let frames = vec![
+            (0_u64, RgbImage::from_pixel(160, 90, Rgb([220, 40, 40]))),
+            (2_000_u64, RgbImage::from_pixel(160, 90, Rgb([40, 210, 50]))),
+            (4_000_u64, RgbImage::from_pixel(160, 90, Rgb([40, 60, 230]))),
+        ];
+        crate::video::decode::write_test_mkv(&mkv, &frames, None).unwrap();
+        let mut code_body = String::new();
+        for i in 0..120 {
+            use std::fmt::Write as _;
+            writeln!(code_body, "fn step_{i}() {{ let value = {i}; }}").unwrap();
+        }
+        std::fs::write(&txt, code_body).unwrap();
+        std::fs::write(&plain, "plain file\n").unwrap();
+
+        let seg = |cos: f32| -> Vec<f32> {
+            let mut v = vec![0.0_f32; crate::search::backend::WIDTH];
+            v[0] = cos;
+            v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+            v
+        };
+        let mut packed = Vec::new();
+        packed.extend(seg(0.20));
+        packed.extend(seg(0.95));
+        packed.extend(seg(0.65));
+        let media_spans = vec![
+            crate::search::SegmentSpan {
+                start_ms: 0,
+                end_ms: 2_000,
+            },
+            crate::search::SegmentSpan {
+                start_ms: 2_000,
+                end_ms: 4_000,
+            },
+            crate::search::SegmentSpan {
+                start_ms: 4_000,
+                end_ms: 6_000,
+            },
+        ];
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&wav, packed.clone(), media_spans.clone()),
+                (&mkv, packed.clone(), media_spans),
+                (&txt, packed, Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let session = crate::Session {
+            search_dir: Some(store.path().to_owned()),
+            ..crate::Session::default()
+        };
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        size(px(1000.), px(640.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        crate::AppView::with_session(
+                            crate::Launch::Folders(vec![root]),
+                            session,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        (dir, store, [wav, mkv, txt, plain], window, view)
+    }
+
+    #[gpui_kit::test]
+    fn semantic_sparklines_render_seek_and_clear_across_audio_video_and_text(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (_dir, _store, [wav, mkv, txt, plain], window, view) = seed_heatmap_workspace(cx);
+        let mut q = vec![0.0_f32; crate::search::backend::WIDTH];
+        q[0] = 1.0;
+        let qvec: std::sync::Arc<[f32]> = std::sync::Arc::from(q);
+
+        // 1. Audio semantic sparkline renders and clicking span 2 seeks to 4,000 ms.
+        cx.update_window(window, |_, _, cx| {
+            let state = view.read(cx).state().clone();
+            state.update(cx, |s, cx| {
+                s.open_search_hit(&wav, None, Some(2_000), Some(qvec.clone()), false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("audio-semantic-heatmap").visible());
+            w.click(("audio-heatmap-span", 2usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let probe = cx.update(|cx| view.read(cx).stage_probe(cx));
+        assert!(probe.audio_position_ms() >= 4_000);
+
+        // 2. Video semantic sparkline renders and clicking span 2 seeks to 4,000 ms.
+        cx.update_window(window, |_, _, cx| {
+            let state = view.read(cx).state().clone();
+            state.update(cx, |s, cx| {
+                s.open_search_hit(&mkv, None, Some(2_000), Some(qvec.clone()), false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("video-semantic-heatmap").visible());
+            w.click(("video-heatmap-span", 2usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let vprobe = cx.update(|cx| view.read(cx).stage_probe(cx));
+        assert_eq!(vprobe.video_position_ms(), 4_000);
+
+        // 3. Text semantic strip renders and clicking span 2 jumps into the document,
+        // then unrelated navigation clears the heatmap.
+        cx.update_window(window, |_, _, cx| {
+            let state = view.read(cx).state().clone();
+            state.update(cx, |s, cx| {
+                s.open_search_hit(&txt, None, None, Some(qvec), false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("text-semantic-heatmap").visible());
+            w.click(("text-heatmap-span", 2usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, _, cx| {
+            let state = view.read(cx).state().clone();
+            state.update(cx, |s, cx| {
+                s.open_search_hit(&plain, None, None, None, false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("text-semantic-heatmap").is_none());
+        })
+        .unwrap();
     }
 }

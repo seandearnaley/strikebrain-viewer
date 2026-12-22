@@ -26,6 +26,7 @@ impl Stage {
             self.reveal_fragment(window, cx);
             self.reveal_match(window, cx);
             self.reveal_seek(cx);
+            self.reveal_heatmap(cx);
             return;
         }
         if self.asked.staged.1 != asked.staged.1 {
@@ -204,6 +205,7 @@ impl Stage {
                 self.reveal_fragment(window, cx);
                 self.reveal_match(window, cx);
                 self.reveal_seek(cx);
+                self.reveal_heatmap(cx);
                 return self.preload_neighbours(window, cx);
             }
             Loaded::Image(stamp) => {
@@ -272,6 +274,7 @@ impl Stage {
         self.reveal_fragment(window, cx);
         self.reveal_match(window, cx);
         self.reveal_seek(cx);
+        self.reveal_heatmap(cx);
         self.preload_neighbours(window, cx);
     }
 
@@ -342,10 +345,84 @@ impl Stage {
         }
     }
 
+    fn clear_heatmap(&mut self, cx: &mut Context<Self>) {
+        self.heatmap = None;
+        self.heatmap_task = None;
+        self.audio
+            .update(cx, |audio, cx| audio.set_heatmap(None, cx));
+        self.video
+            .update(cx, |video, cx| video.set_heatmap(None, cx));
+    }
+
+    fn reveal_heatmap(&mut self, cx: &mut Context<Self>) {
+        let shown_path: Option<Arc<Path>> = match &self.content {
+            Content::Audio(f) | Content::Video(f) | Content::Code(f) | Content::Markdown(f) => {
+                Some(Arc::clone(&f.path))
+            }
+            Content::Blank | Content::Image(..) | Content::Unsupported { .. } => None,
+        };
+        let Some(path) = shown_path else {
+            return;
+        };
+        let matches = self
+            .state
+            .read(cx)
+            .pending_heatmap()
+            .is_some_and(|pending| pending.path.as_path() == path.as_ref());
+        if !matches {
+            return;
+        }
+        let Some(pending) = self.state.update(cx, |s, _| s.take_pending_heatmap()) else {
+            return;
+        };
+        let Some(store) = self.search_store.clone() else {
+            return;
+        };
+        let profile = self.search_profile;
+        let roots = self.state.read(cx).root_folders();
+        let text_contents = self.texts.peek(&path).map(|cached| cached.text.clone());
+        let staged = self.asked.staged;
+        let target_path = Arc::clone(&path);
+        self.heatmap_task = Some(cx.spawn(async move |this, cx| {
+            let heatmap = cx
+                .background_spawn(async move {
+                    crate::search::score_file_heatmap(
+                        &store,
+                        profile,
+                        &roots,
+                        &target_path,
+                        &pending.query_vector,
+                        text_contents.as_deref(),
+                    )
+                })
+                .await;
+            let _alive = this.update(cx, |this, cx| {
+                if this.asked.staged != staged {
+                    return;
+                }
+                this.heatmap_task = None;
+                this.heatmap.clone_from(&heatmap);
+                match &this.content {
+                    Content::Audio(_) => {
+                        this.audio
+                            .update(cx, |audio, cx| audio.set_heatmap(heatmap, cx));
+                    }
+                    Content::Video(_) => {
+                        this.video
+                            .update(cx, |video, cx| video.set_heatmap(heatmap, cx));
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     /// Stops and clears the Stage audio/video players and invalidates their
     /// held stamp so returning to the same unchanged file reloads its payload
     /// instead of hitting `Loaded::Unchanged` against an empty player.
     fn clear_media_players(&mut self, cx: &mut Context<Self>) {
+        self.clear_heatmap(cx);
         self.audio.update(cx, super::audio::AudioView::clear);
         self.video.update(cx, super::video::VideoView::clear);
         if matches!(self.content, Content::Audio(_) | Content::Video(_)) {
@@ -376,6 +453,7 @@ impl Stage {
             _ => false,
         };
         if !same_view {
+            self.clear_heatmap(cx);
             self.zoom = super::zoom::Zoom::default();
             self.close_find(false, window, cx);
             self.focus_from_view(window, cx);

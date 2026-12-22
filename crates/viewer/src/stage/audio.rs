@@ -13,6 +13,7 @@ use explorer::format_size;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -22,6 +23,7 @@ use gpui_kit::{
 };
 
 use crate::audio::{AudioEngine, DecodedAudio, WaveformPeaks, format_duration_ms};
+use crate::search::SemanticHeatmap;
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
 
@@ -41,6 +43,7 @@ pub(crate) struct AudioView {
     name: SharedString,
     file_size: u64,
     decoded: Option<DecodedAudio>,
+    heatmap: Option<SemanticHeatmap>,
     waveform_bounds: Rc<Cell<Bounds<Pixels>>>,
     volume: Entity<SliderState>,
     _volume_sub: Subscription,
@@ -74,6 +77,7 @@ impl AudioView {
             name: SharedString::default(),
             file_size: 0,
             decoded: None,
+            heatmap: None,
             waveform_bounds: Rc::new(Cell::new(Bounds::default())),
             volume,
             _volume_sub: volume_sub,
@@ -95,6 +99,9 @@ impl AudioView {
         let should_play = self.engine.auto_audition();
         self.engine
             .load(Arc::clone(&path), &decoded, start_ms, should_play);
+        if self.path.as_deref() != Some(path.as_ref()) {
+            self.heatmap = None;
+        }
         self.path = Some(path);
         self.name = name;
         self.file_size = file_size;
@@ -117,8 +124,16 @@ impl AudioView {
         }
         self.path = None;
         self.decoded = None;
+        self.heatmap = None;
         self.playhead_task = None;
         cx.notify();
+    }
+
+    pub(crate) fn set_heatmap(&mut self, heatmap: Option<SemanticHeatmap>, cx: &mut Context<Self>) {
+        if self.heatmap != heatmap {
+            self.heatmap = heatmap;
+            cx.notify();
+        }
     }
 
     /// Toggles play/pause (Space shortcut and Play button).
@@ -316,9 +331,11 @@ impl Render for AudioView {
             }
         });
         let primary = theme.primary;
+        let warning = theme.warning;
         let muted_fg = theme.muted_foreground;
         let fg = theme.foreground;
         let border = theme.border;
+        let heatmap_for_paint = self.heatmap.clone();
 
         let waveform_canvas = canvas(
             move |bounds, _, _| {
@@ -332,13 +349,25 @@ impl Render for AudioView {
                     &peaks,
                     progress,
                     loop_range_norm,
+                    heatmap_for_paint.as_ref(),
                     primary,
+                    warning,
                     muted_fg,
                     fg,
                 );
             },
         )
         .size_full();
+
+        let semantic_strip = self.heatmap.as_ref().map(|hm| {
+            render_media_heatmap_strip(
+                "audio-semantic-heatmap",
+                "audio-heatmap-span",
+                hm,
+                warning,
+                cx,
+            )
+        });
 
         let waveform_box = div()
             .id("audio-waveform")
@@ -583,35 +612,133 @@ impl Render for AudioView {
                             .child(specs_row),
                     )
                     .child(
-                        v_flex().gap_1p5().child(waveform_box).child(
-                            h_flex()
-                                .w_full()
-                                .justify_between()
-                                .font_family(theme.mono_font_family.clone())
-                                .font_features(TABULAR_FIGURES.clone())
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(
-                                    div()
-                                        .id("audio-elapsed")
-                                        .test_support()
-                                        .role(Role::Label)
-                                        .aria_label(elapsed_label.clone())
-                                        .child(elapsed_label),
-                                )
-                                .child(
-                                    div()
-                                        .id("audio-duration")
-                                        .test_support()
-                                        .role(Role::Label)
-                                        .aria_label(total_label.clone())
-                                        .child(total_label),
-                                ),
-                        ),
+                        v_flex()
+                            .gap_1p5()
+                            .children(semantic_strip)
+                            .child(waveform_box)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .font_features(TABULAR_FIGURES.clone())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        div()
+                                            .id("audio-elapsed")
+                                            .test_support()
+                                            .role(Role::Label)
+                                            .aria_label(elapsed_label.clone())
+                                            .child(elapsed_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("audio-duration")
+                                            .test_support()
+                                            .role(Role::Label)
+                                            .aria_label(total_label.clone())
+                                            .child(total_label),
+                                    ),
+                            ),
                     )
                     .child(transport),
             )
             .into_any_element()
+    }
+}
+
+fn render_media_heatmap_strip(
+    group_id: &'static str,
+    span_prefix: &'static str,
+    heatmap: &SemanticHeatmap,
+    accent: gpui_kit::Hsla,
+    cx: &Context<AudioView>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let aria: SharedString = format!("{} semantic segments", heatmap.spans.len()).into();
+    div()
+        .id(group_id)
+        .test_support()
+        .role(Role::Group)
+        .aria_label(aria)
+        .relative()
+        .w_full()
+        .h(px(12.))
+        .rounded_sm()
+        .bg(theme
+            .secondary
+            .opacity(if theme.is_dark() { 0.35 } else { 0.45 }))
+        .overflow_hidden()
+        .children(heatmap.spans.iter().enumerate().map(|(ix, span)| {
+            let width_frac = (span.end_frac - span.start_frac).max(0.02);
+            let is_peak = ix == heatmap.peak_index;
+            let bar_h = if is_peak {
+                1.0_f32
+            } else {
+                (0.22 + 0.78 * span.intensity).clamp(0.22, 1.0)
+            };
+            let opacity = (0.14 + 0.82 * span.intensity).clamp(0.14, 0.96);
+            let start_ms = span.start_ms.unwrap_or(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "cosine score clamped to 0..=1 maps to percentage"
+            )]
+            let pct = (span.score.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let tip: SharedString =
+                format!("{} · {pct}%", format_duration_ms(start_ms, false)).into();
+            div()
+                .id((span_prefix, ix))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(tip.clone())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(gpui_kit::relative(span.start_frac))
+                .w(gpui_kit::relative(width_frac))
+                .flex()
+                .items_end()
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.seek_ms(start_ms, cx);
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .h(gpui_kit::relative(bar_h))
+                        .rounded_t(px(1.5))
+                        .bg(accent.opacity(opacity)),
+                )
+        }))
+}
+
+fn paint_waveform_heatmap(
+    window: &mut Window,
+    heatmap: &SemanticHeatmap,
+    ox: f32,
+    oy: f32,
+    draw_w: f32,
+    h: f32,
+    warning: gpui_kit::Hsla,
+) {
+    for (ix, span) in heatmap.spans.iter().enumerate() {
+        if span.intensity <= 0.04 {
+            continue;
+        }
+        let sx = ox + WAVEFORM_PAD_X + span.start_frac * draw_w;
+        let sw = ((span.end_frac - span.start_frac) * draw_w).max(2.0);
+        window.paint_quad(gpui_kit::fill(
+            Bounds::new(point(px(sx), px(oy)), size(px(sw), px(h))),
+            warning.opacity(0.04 + 0.14 * span.intensity),
+        ));
+        let ribbon_h = if ix == heatmap.peak_index { 4.0 } else { 2.5 };
+        window.paint_quad(gpui_kit::fill(
+            Bounds::new(point(px(sx), px(oy)), size(px(sw), px(ribbon_h))),
+            warning.opacity(0.32 + 0.64 * span.intensity),
+        ));
     }
 }
 
@@ -626,7 +753,9 @@ fn paint_waveform(
     peaks: &WaveformPeaks,
     progress: f32,
     loop_range: Option<(f32, f32)>,
+    heatmap: Option<&SemanticHeatmap>,
     primary: gpui_kit::Hsla,
+    warning: gpui_kit::Hsla,
     muted: gpui_kit::Hsla,
     foreground: gpui_kit::Hsla,
 ) {
@@ -644,6 +773,11 @@ fn paint_waveform(
     let draw_h = (h - pad_y * 2.0).max(2.0);
     let mid_y = oy + h * 0.5;
     let half_h = draw_h * 0.5;
+
+    // Optional semantic relevance glow bands across matching segments.
+    if let Some(hm) = heatmap {
+        paint_waveform_heatmap(window, hm, ox, oy, draw_w, h, warning);
+    }
 
     // Optional RIFF `smpl` loop range tint.
     if let Some((ls, le)) = loop_range {

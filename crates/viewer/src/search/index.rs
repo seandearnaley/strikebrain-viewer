@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use super::encoder::{EncodedFile, Soundtrack, WIDTH};
 use super::fts;
 use super::pack::{ModelProfile, SearchSettings, VisionDetail};
-use super::results::{MatchProvenance, MediaKind, SegmentSpan};
+use super::results::{MatchProvenance, MediaKind, SegmentSpan, SemanticHeatmap};
 use super::{Entry, Hit};
 use crate::stage::load::open_regular;
 
@@ -1144,15 +1144,21 @@ pub(super) fn library_entries(
     read_entries(&db, root, scope)
 }
 
-/// Reads stored embeddings for a single file directly from `root`'s SQLite
-/// index without scanning the full table or invoking any ML runtime. Returns
-/// `None` when the file is absent from the index or modified on disk since indexing.
-pub(super) fn read_file_vectors(
+/// Stored segment vectors and optional timestamp spans read for a single file.
+pub(super) struct FileSegments {
+    pub vectors: Vec<f16>,
+    pub spans: Vec<SegmentSpan>,
+}
+
+/// Reads stored segment vectors and spans for a single file directly from
+/// `root`'s SQLite index without scanning the full table or invoking any ML
+/// runtime. Returns `None` when the file is absent or modified on disk.
+pub(super) fn read_file_segments(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
     path: &Path,
-) -> Result<Option<Vec<f32>>> {
+) -> Result<Option<FileSegments>> {
     let Ok(relative) = path.strip_prefix(root) else {
         return Ok(None);
     };
@@ -1182,10 +1188,50 @@ pub(super) fn read_file_vectors(
     let Some(stored) = lookup(&db, key, size, stamp)? else {
         return Ok(None);
     };
-    let f16s = decode_vectors(&stored.bytes, stored.fmt)?;
-    let mut f32s = vec![0.0_f32; f16s.len()];
-    half::slice::HalfFloatSliceExt::convert_to_f32_slice(f16s.as_slice(), &mut f32s);
+    let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
+    let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
+    Ok(Some(FileSegments { vectors, spans }))
+}
+
+/// Reads stored embeddings for a single file directly from `root`'s SQLite
+/// index without scanning the full table or invoking any ML runtime. Returns
+/// `None` when the file is absent from the index or modified on disk since indexing.
+pub(super) fn read_file_vectors(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    path: &Path,
+) -> Result<Option<Vec<f32>>> {
+    let Some(segments) = read_file_segments(store, profile, root, path)? else {
+        return Ok(None);
+    };
+    let mut f32s = vec![0.0_f32; segments.vectors.len()];
+    half::slice::HalfFloatSliceExt::convert_to_f32_slice(segments.vectors.as_slice(), &mut f32s);
     Ok(Some(f32s))
+}
+
+/// Scores every indexed segment/passage of `path` against `query_vector` from
+/// the matching root's SQLite index and returns a normalized [`SemanticHeatmap`].
+pub(crate) fn score_file_heatmap(
+    store: &Path,
+    profile: ModelProfile,
+    roots: &[PathBuf],
+    path: &Path,
+    query_vector: &[f32],
+    text_contents: Option<&str>,
+) -> Option<SemanticHeatmap> {
+    let root = roots
+        .iter()
+        .filter(|r| path.starts_with(r))
+        .max_by_key(|r| r.components().count())?;
+    let segments = read_file_segments(store, profile, root, path).ok()??;
+    super::slab::score_segments_to_heatmap(
+        path,
+        &segments.vectors,
+        &segments.spans,
+        query_vector,
+        text_contents,
+    )
 }
 
 fn expected_meta(profile: ModelProfile) -> [(&'static str, String); 4] {

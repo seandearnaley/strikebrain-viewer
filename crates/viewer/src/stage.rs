@@ -396,6 +396,10 @@ pub(crate) struct Stage {
     gallery: Entity<Gallery>,
     storage: Entity<StorageView>,
     search: Entity<StageSearch>,
+    search_store: Option<std::path::PathBuf>,
+    search_profile: crate::ModelProfile,
+    heatmap: Option<crate::search::SemanticHeatmap>,
+    heatmap_task: Option<Task<()>>,
     renders: usize,
     loads: usize,
     link_task: Option<Task<Result<()>>>,
@@ -481,6 +485,9 @@ impl Stage {
             let (state, focus) = (state.clone(), focus_handle.clone());
             cx.new(|cx| StorageView::new(state, focus, cx))
         };
+        let search_store = session.search_dir.clone();
+        let search_profile =
+            crate::search::resolve_profile(search_store.as_deref(), session.model_profile);
         let search = {
             let (state, eng) = (state.clone(), audio_engine.clone());
             cx.new(|cx| StageSearch::new(state, session, disk_cache, eng, window, cx))
@@ -517,6 +524,10 @@ impl Stage {
             gallery,
             storage,
             search,
+            search_store,
+            search_profile,
+            heatmap: None,
+            heatmap_task: None,
             renders: 0,
             loads: 0,
             _observe: observe,
@@ -534,6 +545,9 @@ impl Stage {
         event: &crate::explorer_panel::IndexEvent,
         cx: &mut Context<Self>,
     ) {
+        if let crate::explorer_panel::IndexEvent::ModelState { settings, .. } = event {
+            self.search_profile = settings.profile;
+        }
         self.search
             .update(cx, |search, cx| search.handle_index_event(event, cx));
     }
