@@ -12,8 +12,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use explorer::{Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension};
-use half::f16;
-use half::slice::HalfFloatSliceExt as _;
 use serde_json::json;
 
 use super::actor;
@@ -24,6 +22,7 @@ use super::index;
 use super::library::{Read, ReconcileDelta};
 use super::pack::{self, ModelProfile, SearchSettings};
 use super::results::{Hit, LIMIT, MatchProvenance, MediaKind, Query, SearchOptions, unix_now_ns};
+use super::slab::VectorSlab;
 use super::{Entry, Results};
 
 /// Quiet typing window before running semantic query encoding on keystrokes.
@@ -333,15 +332,6 @@ fn matches_word_boundary(name: &str, lower_token: &str) -> bool {
     false
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "cosine score is clamped to 0.0..=1.0 before scaling to 0..=100"
-)]
-fn score_to_pct(score: f32) -> u8 {
-    (score.clamp(0.0, 1.0) * 100.0).round() as u8
-}
-
 fn filter_hits_metadata(mut hits: Vec<Hit>, options: SearchOptions, limit: usize) -> Vec<Hit> {
     if !options.has_metadata_filters() {
         hits.truncate(limit);
@@ -365,81 +355,6 @@ fn filter_hits_metadata(mut hits: Vec<Hit>, options: SearchOptions, limit: usize
     hits
 }
 
-/// Ranks indexed `entries` by cosine similarity to `seed_vectors` (one or more
-/// `WIDTH`-dim unit embeddings), excluding `exclude` (the seed file itself) and
-/// honoring `kind` and `min_score` for same-modal and cross-modal pivots.
-fn rank_similar_with_threshold(
-    entries: &[Entry],
-    seed_vectors: &[f32],
-    exclude: &Path,
-    kind: KindFilter,
-    min_score: f32,
-    limit: usize,
-) -> Vec<Hit> {
-    let seed_count = seed_vectors.len() / encoder::WIDTH;
-    if seed_count == 0 || limit == 0 {
-        return Vec::new();
-    }
-    let centroid = (seed_count > 12).then(|| centroid_unit(seed_vectors));
-    let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(entries.len()));
-
-    for (i, entry) in entries.iter().enumerate() {
-        if entry.hit.path == exclude || !entry.hit.kind.matches_filter(kind) {
-            continue;
-        }
-        let (score, best_vec) = if let Some(ref mean) = centroid {
-            best_cosine(&entry.vectors, mean)
-        } else {
-            let mut best = (f32::NEG_INFINITY, 0usize);
-            for seed_slice in seed_vectors.as_chunks::<{ encoder::WIDTH }>().0 {
-                let cand = best_cosine(&entry.vectors, seed_slice);
-                if cand.0 > best.0 {
-                    best = cand;
-                }
-            }
-            best
-        };
-        if score < min_score || !score.is_finite() {
-            continue;
-        }
-        let pos = top.partition_point(|(other, _, _)| *other >= score);
-        if pos < limit {
-            top.insert(pos, (score, i, best_vec));
-            top.truncate(limit);
-        }
-    }
-
-    top.into_iter()
-        .map(|(score, i, best_vec)| {
-            let entry = &entries[i];
-            let mut hit = entry.hit.clone();
-            hit.provenance = MatchProvenance {
-                semantic: true,
-                score_pct: Some(score_to_pct(score)),
-                ..MatchProvenance::default()
-            };
-            hit.span = entry.spans.get(best_vec).copied();
-            hit
-        })
-        .collect()
-}
-
-fn centroid_unit(vectors: &[f32]) -> Vec<f32> {
-    let mut sum = vec![0.0_f32; encoder::WIDTH];
-    for chunk in vectors.as_chunks::<{ encoder::WIDTH }>().0 {
-        for (acc, &val) in sum.iter_mut().zip(chunk) {
-            *acc += val;
-        }
-    }
-    let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > f32::EPSILON {
-        for val in &mut sum {
-            *val /= norm;
-        }
-    }
-    sum
-}
-
 /// Scores vector entries against `query_vec` with the balanced similarity
 /// threshold, returning hits ordered by descending cosine score with the
 /// matched segment [`super::SegmentSpan`] when present.
@@ -450,8 +365,8 @@ pub(crate) fn rank_semantic(
     kind: KindFilter,
     limit: usize,
 ) -> Vec<Hit> {
-    rank_semantic_with_threshold(
-        entries,
+    let slab = VectorSlab::from_entries(entries.iter().cloned());
+    slab.rank_semantic(
         query_vec,
         kind,
         super::Sensitivity::Balanced.semantic_min_score(),
@@ -459,83 +374,9 @@ pub(crate) fn rank_semantic(
     )
 }
 
-fn rank_semantic_with_threshold(
-    entries: &[Entry],
-    query_vec: &[f32],
-    kind: KindFilter,
-    min_score: f32,
-    limit: usize,
-) -> Vec<Hit> {
-    if query_vec.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(entries.len()));
-    for (i, entry) in entries.iter().enumerate() {
-        if !entry.hit.kind.matches_filter(kind) {
-            continue;
-        }
-        let (score, best_vec) = best_cosine(&entry.vectors, query_vec);
-        if score < min_score || !score.is_finite() {
-            continue;
-        }
-        let pos = top.partition_point(|(other, _, _)| *other >= score);
-        if pos < limit {
-            top.insert(pos, (score, i, best_vec));
-            top.truncate(limit);
-        }
-    }
-    top.into_iter()
-        .map(|(score, i, best_vec)| {
-            let entry = &entries[i];
-            let mut hit = entry.hit.clone();
-            hit.provenance = MatchProvenance {
-                semantic: true,
-                score_pct: Some(score_to_pct(score)),
-                ..MatchProvenance::default()
-            };
-            hit.span = entry.spans.get(best_vec).copied();
-            hit
-        })
-        .collect()
-}
-
-pub(super) fn best_cosine(vectors: &[f16], query_vec: &[f32]) -> (f32, usize) {
-    if query_vec.len() != encoder::WIDTH || vectors.is_empty() {
-        return (f32::NEG_INFINITY, 0);
-    }
-    let mut scratch = [0.0_f32; encoder::WIDTH];
-    let mut best = f32::NEG_INFINITY;
-    let mut best_idx = 0usize;
-    for (idx, chunk) in vectors
-        .as_chunks::<{ encoder::WIDTH }>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        chunk.convert_to_f32_slice(&mut scratch);
-        let mut acc = [0.0_f32; 8];
-        for (a, b) in scratch
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(query_vec.as_chunks::<8>().0)
-        {
-            for i in 0..8 {
-                acc[i] = a[i].mul_add(b[i], acc[i]);
-            }
-        }
-        let dot = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-        if dot > best {
-            best = dot;
-            best_idx = idx;
-        }
-    }
-    (best, best_idx)
-}
-
 #[cfg(test)]
-pub(super) fn max_cosine(vectors: &[f16], query_vec: &[f32]) -> f32 {
-    best_cosine(vectors, query_vec).0
+pub(super) fn max_cosine(vectors: &[half::f16], query_vec: &[f32]) -> f32 {
+    super::slab::best_cosine_slice(vectors, query_vec).0
 }
 
 struct RrfAcc {
@@ -865,8 +706,7 @@ pub(crate) fn find_similar_cached(
             })
         });
         let hits = seed_vecs.map_or_else(Vec::new, |vecs| {
-            rank_similar_with_threshold(
-                &vec_store.entries,
+            vec_store.slab.rank_similar(
                 &vecs,
                 seed_path,
                 query.kind,
@@ -894,35 +734,21 @@ pub(crate) fn find_similar_cached(
     })
 }
 
-/// Multi-root vector cache backing Phase 2 semantic scoring.
+/// Multi-root vector cache backing Phase 2 semantic scoring via [`VectorSlab`].
 struct MultiRootVectors {
     scopes: Vec<(PathBuf, PathBuf)>,
-    entries: Vec<Entry>,
-    positions: HashMap<PathBuf, usize>,
-    counts: [usize; 4],
+    slab: VectorSlab,
 }
 
 impl MultiRootVectors {
     fn load(store: &Path, profile: ModelProfile, scopes: Vec<(PathBuf, PathBuf)>) -> Result<Self> {
-        let mut entries = Vec::new();
-        let mut positions = HashMap::new();
-        let mut counts = [0usize; 4];
+        let mut loaded = Vec::new();
         for (root, sub_scope) in &scopes {
-            for entry in index::library_entries(store, profile, root, sub_scope)? {
-                if positions.contains_key(&entry.hit.path) {
-                    continue;
-                }
-                counts[entry.hit.kind.as_index()] += 1;
-                let idx = entries.len();
-                positions.insert(entry.hit.path.clone(), idx);
-                entries.push(entry);
-            }
+            loaded.extend(index::library_entries(store, profile, root, sub_scope)?);
         }
         Ok(Self {
             scopes,
-            entries,
-            positions,
-            counts,
+            slab: VectorSlab::from_entries(loaded),
         })
     }
 
@@ -934,56 +760,22 @@ impl MultiRootVectors {
 
     fn include(&mut self, delta: Vec<Entry>) {
         for entry in delta {
-            if !self.in_scope(&entry.hit.path) {
-                continue;
-            }
-            if let Some(&i) = self.positions.get(&entry.hit.path) {
-                self.counts[self.entries[i].hit.kind.as_index()] -= 1;
-                self.counts[entry.hit.kind.as_index()] += 1;
-                self.entries[i] = entry;
-            } else {
-                self.counts[entry.hit.kind.as_index()] += 1;
-                let i = self.entries.len();
-                self.positions.insert(entry.hit.path.clone(), i);
-                self.entries.push(entry);
+            if self.in_scope(&entry.hit.path) {
+                self.slab.upsert(entry);
             }
         }
     }
 
     fn remove_paths(&mut self, removed: &[PathBuf]) -> bool {
-        let mut any = false;
-        for path in removed {
-            if let Some(idx) = self.positions.remove(path) {
-                let entry = self.entries.swap_remove(idx);
-                self.counts[entry.hit.kind.as_index()] -= 1;
-                if let Some(swapped) = self.entries.get(idx) {
-                    self.positions.insert(swapped.hit.path.clone(), idx);
-                }
-                any = true;
-            }
-        }
-        any
+        self.slab.remove_paths(removed)
     }
 
     fn vectors_for(&self, path: &Path) -> Option<Vec<f32>> {
-        let &idx = self.positions.get(path)?;
-        let raw = &self.entries.get(idx)?.vectors;
-        if raw.is_empty() {
-            return None;
-        }
-        let mut out = vec![0.0_f32; raw.len()];
-        raw.convert_to_f32_slice(&mut out);
-        Some(out)
+        self.slab.seed_vectors_for(path)
     }
 
-    fn indexed_count(&self, kind: KindFilter) -> usize {
-        match kind {
-            KindFilter::All => self.entries.len(),
-            KindFilter::Images => self.counts[MediaKind::Image.as_index()],
-            KindFilter::Audio => self.counts[MediaKind::Audio.as_index()],
-            KindFilter::Video => self.counts[MediaKind::Video.as_index()],
-            KindFilter::Text => self.counts[MediaKind::Text.as_index()],
-        }
+    const fn indexed_count(&self, kind: KindFilter) -> usize {
+        self.slab.indexed_count(kind)
     }
 }
 
@@ -1170,8 +962,7 @@ impl HybridSession {
         let vec_store = self.vectors.as_ref();
         let indexed = vec_store.map_or(0, |v| v.indexed_count(query.kind));
         let similar_hits = match (vec_store, seed_vecs.as_deref()) {
-            (Some(store), Some(vecs)) if !store.entries.is_empty() => rank_similar_with_threshold(
-                &store.entries,
+            (Some(store), Some(vecs)) if !store.slab.is_empty() => store.slab.rank_similar(
                 vecs,
                 seed_path,
                 query.kind,
@@ -1186,7 +977,7 @@ impl HybridSession {
             && query.options.mode.includes_semantic()
             && !query.text.trim().is_empty()
             && let (Some(store), Some(vec_store)) = (self.store.clone(), self.vectors.as_ref())
-            && !vec_store.entries.is_empty()
+            && !vec_store.slab.is_empty()
         {
             if self.lease.is_none() {
                 self.lease = Some(pack::lease(&store)?);
@@ -1196,8 +987,7 @@ impl HybridSession {
                 self.last_query_vec = shared.encode_query(&query.text)?;
                 self.last_query_text = Some(query.text.clone());
             }
-            text_semantic = rank_semantic_with_threshold(
-                &vec_store.entries,
+            text_semantic = vec_store.slab.rank_semantic(
                 &self.last_query_vec,
                 query.kind,
                 query.options.sensitivity.semantic_min_score(),
@@ -1479,7 +1269,7 @@ impl HybridSession {
         let limit = query.options.limit.count();
         let signal_depth = limit.max(SIGNAL_LIMIT);
         let vec_store = self.vectors.as_ref().expect("vector cache loaded");
-        let semantic_hits = if vec_store.entries.is_empty() {
+        let semantic_hits = if vec_store.slab.is_empty() {
             Vec::new()
         } else {
             if self.last_query_text.as_deref() != Some(query.text.as_str()) {
@@ -1490,8 +1280,7 @@ impl HybridSession {
             if self.is_superseded(cancel, started_epoch) {
                 return Ok(());
             }
-            rank_semantic_with_threshold(
-                &vec_store.entries,
+            vec_store.slab.rank_semantic(
                 &self.last_query_vec,
                 query.kind,
                 query.options.sensitivity.semantic_min_score(),
@@ -1513,7 +1302,7 @@ impl HybridSession {
             filter_hits_metadata(semantic_hits.clone(), query.options, limit)
         };
         let indexed = vec_store.indexed_count(query.kind);
-        let entries_len = vec_store.entries.len();
+        let entries_len = vec_store.slab.len();
         let out = Results {
             query: query.clone(),
             hits: fused,
@@ -1559,8 +1348,7 @@ impl HybridSession {
             if self.last_seed_vecs.is_empty() {
                 return;
             }
-            let similar = rank_similar_with_threshold(
-                &vec_store.entries,
+            let similar = vec_store.slab.rank_similar(
                 &self.last_seed_vecs,
                 seed_path,
                 query.kind,
@@ -1568,8 +1356,7 @@ impl HybridSession {
                 signal_depth,
             );
             let text_sem = if !query.text.trim().is_empty() && !self.last_query_vec.is_empty() {
-                let mut s = rank_semantic_with_threshold(
-                    &vec_store.entries,
+                let mut s = vec_store.slab.rank_semantic(
                     &self.last_query_vec,
                     query.kind,
                     query.options.sensitivity.semantic_min_score(),
@@ -1595,8 +1382,7 @@ impl HybridSession {
             if self.last_query_vec.is_empty() {
                 return;
             }
-            let semantic_hits = rank_semantic_with_threshold(
-                &vec_store.entries,
+            let semantic_hits = vec_store.slab.rank_semantic(
                 &self.last_query_vec,
                 query.kind,
                 query.options.sensitivity.semantic_min_score(),
@@ -1811,6 +1597,7 @@ mod tests {
     use super::*;
     use crate::search::encoder::WIDTH;
     use crate::search::index::Index;
+    use half::f16;
 
     fn unit_vec(axis: usize) -> Vec<f32> {
         let mut v = vec![0.0_f32; WIDTH];
@@ -2252,7 +2039,7 @@ mod tests {
         let added = root.join("added.md");
         let mut store = MultiRootVectors {
             scopes: vec![(root.clone(), root)],
-            entries: vec![
+            slab: VectorSlab::from_entries([
                 Entry {
                     hit: make_hit(keep.to_str().unwrap(), false),
                     vectors: unit_f16(0),
@@ -2263,9 +2050,7 @@ mod tests {
                     vectors: unit_f16(1),
                     spans: Vec::new(),
                 },
-            ],
-            positions: HashMap::from([(keep.clone(), 0), (drop_a.clone(), 1)]),
-            counts: [1, 1, 0, 0],
+            ]),
         };
         store.include(vec![Entry {
             hit: make_hit(added.to_str().unwrap(), false),
@@ -2280,9 +2065,9 @@ mod tests {
         assert_eq!(store.indexed_count(KindFilter::All), 2);
         assert_eq!(store.indexed_count(KindFilter::Images), 0);
         assert_eq!(store.indexed_count(KindFilter::Text), 2);
-        assert!(!store.positions.contains_key(&drop_a));
-        assert_eq!(store.entries[store.positions[&added]].hit.path, added);
-        assert_eq!(store.entries[store.positions[&keep]].hit.path, keep);
+        assert!(!store.slab.contains_path(&drop_a));
+        assert!(store.slab.contains_path(&added));
+        assert!(store.slab.contains_path(&keep));
     }
 
     #[test]
