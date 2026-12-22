@@ -613,8 +613,10 @@ fn stage_search_clear_done_recent_and_up_arrow_return_to_input(cx: &mut TestAppC
 #[gpui_kit::test]
 fn stage_search_mode_and_filters_menus_chips_and_reset(cx: &mut TestAppContext) {
     let dir = folder(&[("asset-small.txt", "tiny payload")]);
-    let big = std::fs::File::create(dir.path().join("asset-large.bin")).unwrap();
-    big.set_len(2 * 1024 * 1024).unwrap();
+    std::fs::File::create(dir.path().join("asset-large.bin"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
     let store = tempfile::tempdir().unwrap();
     let (handle, _) = open_app_with_session(
         cx,

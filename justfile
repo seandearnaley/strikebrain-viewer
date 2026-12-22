@@ -306,17 +306,11 @@ linux-packages: fetch-llama
     # Wayland client library and the Vulkan loader are opened at run time,
     # so they are named by hand.
     depends=$(cd "$out" && mkdir -p debian && touch debian/control \
-        && dpkg-shlibdeps -l deb/usr/lib/strikebrain-viewer/llama -O \
+        && mapfile -t libs < <(find deb/usr/lib/strikebrain-viewer/llama -maxdepth 1 -type f -name '*.so*' | sort) \
+        && dpkg-shlibdeps -ldeb/usr/lib/strikebrain-viewer/llama -O \
             deb/usr/bin/strikebrain-viewer \
             deb/usr/lib/strikebrain-viewer/llama/llama-server \
-            deb/usr/lib/strikebrain-viewer/llama/libllama-server-impl.so \
-            deb/usr/lib/strikebrain-viewer/llama/libllama-common.so.1.2.0 \
-            deb/usr/lib/strikebrain-viewer/llama/libmtmd.so.1.2.0 \
-            deb/usr/lib/strikebrain-viewer/llama/libllama.so.1.2.0 \
-            deb/usr/lib/strikebrain-viewer/llama/libggml.so.1.3.0 \
-            deb/usr/lib/strikebrain-viewer/llama/libggml-base.so.1.3.0 \
-            deb/usr/lib/strikebrain-viewer/llama/libggml-vulkan.so \
-            deb/usr/lib/strikebrain-viewer/llama/libggml-cpu-x64.so \
+            "${libs[@]}" \
         | sed 's/^shlibs:Depends=//')
     rm -r "$out/debian"
     cat > "$out/deb/DEBIAN/control" <<CONTROL

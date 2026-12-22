@@ -690,11 +690,14 @@ fn index_settings_switches_profiles_compute_vision_media_and_persists(cx: &mut T
     let mmproj_dir = storage.path().join("gguf-mmproj-q8-6ea3e3a3");
     std::fs::create_dir_all(&q8_dir).unwrap();
     std::fs::create_dir_all(&mmproj_dir).unwrap();
-    let core_file = std::fs::File::create(q8_dir.join("embeddinggemma-2-Q8_0.gguf")).unwrap();
-    core_file.set_len(309_855_456).unwrap();
-    let mm_file =
-        std::fs::File::create(mmproj_dir.join("mmproj-embeddinggemma-2-Q8_0.gguf")).unwrap();
-    mm_file.set_len(554_821_056).unwrap();
+    std::fs::File::create(q8_dir.join("embeddinggemma-2-Q8_0.gguf"))
+        .unwrap()
+        .set_len(309_855_456)
+        .unwrap();
+    std::fs::File::create(mmproj_dir.join("mmproj-embeddinggemma-2-Q8_0.gguf"))
+        .unwrap()
+        .set_len(554_821_056)
+        .unwrap();
 
     crate::click(cx, window, "profile-balanced-q8");
     cx.update_window(window, |_, w, cx| {
