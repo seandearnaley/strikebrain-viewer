@@ -800,8 +800,9 @@ pub(crate) fn find_similar_cached(
 }
 
 /// Fast zero-inference nearest-neighbor lookup for the Stage Related rail
-/// (`STR-65`): reads the target file's cached vectors directly from SQLite and
-/// ranks its top `limit` cross-modal neighbors across all open `roots`.
+/// (`STR-65`, accelerated by precomputed `neighbors` rows from `STR-66`):
+/// checks warm SQLite kNN rows first for single-root workspaces and falls back
+/// seamlessly to live `VectorSlab` scoring when cold or multi-root.
 pub(crate) fn find_related_cached(
     store: &Path,
     profile: ModelProfile,
@@ -812,6 +813,15 @@ pub(crate) fn find_related_cached(
 ) -> Result<Vec<Hit>> {
     if limit == 0 || roots.is_empty() || cancel.load(AtomicOrdering::Relaxed) {
         return Ok(Vec::new());
+    }
+    if roots.len() == 1
+        && let Ok(warm) = index::read_neighbors(store, profile, &roots[0], target, limit)
+        && !warm.is_empty()
+    {
+        let hits = warm_neighbor_hits(warm);
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
     }
     let Some(seed_vecs) = roots.iter().find_map(|root| {
         index::read_file_vectors(store, profile, root, target)
@@ -835,6 +845,45 @@ pub(crate) fn find_related_cached(
         super::results::Sensitivity::Balanced.similar_min_score(),
         limit,
     ))
+}
+
+fn warm_neighbor_hits(warm: Vec<(PathBuf, f32)>) -> Vec<Hit> {
+    let min_score = super::results::Sensitivity::Balanced.similar_min_score();
+    let mut hits = Vec::with_capacity(warm.len());
+    for (path, score) in warm {
+        if score < min_score {
+            continue;
+        }
+        let (size, modified) = std::fs::metadata(&path).map_or((0, 0), |meta| {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                .unwrap_or(0);
+            (meta.len(), modified)
+        });
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "cosine score clamped to 0..=1 maps to integer percentage"
+        )]
+        let pct = (score.clamp(0.0, 1.0) * 100.0).round() as u8;
+        hits.push(Hit {
+            kind: MediaKind::from_path(&path),
+            path,
+            size,
+            modified,
+            provenance: MatchProvenance {
+                semantic: true,
+                score_pct: Some(pct),
+                ..MatchProvenance::default()
+            },
+            snippet: None,
+            span: None,
+        });
+    }
+    hits
 }
 
 /// Multi-root vector cache backing Phase 2 semantic scoring via [`VectorSlab`].

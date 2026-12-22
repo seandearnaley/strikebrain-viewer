@@ -334,6 +334,9 @@ impl Index {
             "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, vectors BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS partial_text(path TEXT NOT NULL, digest BLOB NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(path,digest)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS neighbors(src TEXT NOT NULL, dst TEXT NOT NULL, score REAL NOT NULL, PRIMARY KEY(src,dst)) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_neighbors_dst ON neighbors(dst);
+             CREATE TABLE IF NOT EXISTS atlas_coords(path TEXT PRIMARY KEY, cluster_id INTEGER, x REAL, y REAL) WITHOUT ROWID;
              CREATE TEMP TABLE seen(path TEXT PRIMARY KEY, keep_vectors INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;",
         )?;
         verify_or_seed_meta(&tx, profile)?;
@@ -545,6 +548,12 @@ impl Index {
             }
             stale
         };
+        for key in &removed_keys {
+            tx.prepare_cached("DELETE FROM neighbors WHERE src = ?1 OR dst = ?1")?
+                .execute([key])?;
+            tx.prepare_cached("DELETE FROM atlas_coords WHERE path = ?1")?
+                .execute([key])?;
+        }
         tx.commit()?;
         Ok(removed_keys
             .into_iter()
@@ -1208,6 +1217,209 @@ pub(super) fn read_file_vectors(
     let mut f32s = vec![0.0_f32; segments.vectors.len()];
     half::slice::HalfFloatSliceExt::convert_to_f32_slice(segments.vectors.as_slice(), &mut f32s);
     Ok(Some(f32s))
+}
+
+/// Persisted cluster assignment and optional 2D Atlas projection coordinate
+/// stored in the root SQLite index (`STR-66`, Phase 3 Atlas readiness).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AtlasCoord {
+    pub path: PathBuf,
+    pub cluster_id: Option<i64>,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+}
+
+/// Reads precomputed top-k semantic neighbors for `path` from `root`'s SQLite
+/// `neighbors` table (returning live files ordered by descending cosine score).
+pub(crate) fn read_neighbors(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    path: &Path,
+    limit: usize,
+) -> Result<Vec<(PathBuf, f32)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Ok(Vec::new());
+    };
+    let Some(key) = relative.to_str() else {
+        return Ok(Vec::new());
+    };
+    let db_path = index_path(store, profile, root);
+    if !db_path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    if !db.table_exists(None, "neighbors")? || !db.table_exists(None, "files")? {
+        return Ok(Vec::new());
+    }
+    if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = db.prepare(
+        "SELECT n.dst, n.score
+         FROM neighbors n
+         INNER JOIN files f ON f.path = n.dst
+         WHERE n.src = ?1
+         ORDER BY n.score DESC, n.dst ASC
+         LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(params![key, limit_i64])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let dst: String = row.get(0)?;
+        let sim: f64 = row.get(1)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cosine similarity in [-1, 1] fits f32 cleanly"
+        )]
+        out.push((root.join(dst), sim as f32));
+    }
+    Ok(out)
+}
+
+/// Persists outgoing top-k kNN edges for each `src` path in `edges` into
+/// `root`'s SQLite `neighbors` table in a single WAL transaction.
+pub(crate) fn write_neighbors(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    edges: &[(PathBuf, Vec<(PathBuf, f32)>)],
+) -> Result<()> {
+    if edges.is_empty() {
+        return Ok(());
+    }
+    let mut index = Index::open(store, profile, root)?;
+    let tx = index
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for (src, list) in edges {
+        let Ok(src_rel) = src.strip_prefix(root) else {
+            continue;
+        };
+        let Some(src_key) = src_rel.to_str() else {
+            continue;
+        };
+        tx.prepare_cached("DELETE FROM neighbors WHERE src = ?1")?
+            .execute([src_key])?;
+        for (dst, score) in list {
+            let Ok(dst_rel) = dst.strip_prefix(root) else {
+                continue;
+            };
+            let Some(dst_key) = dst_rel.to_str() else {
+                continue;
+            };
+            if dst_key == src_key {
+                continue;
+            }
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO neighbors(src, dst, score) VALUES(?1, ?2, ?3)",
+            )?
+            .execute(params![src_key, dst_key, f64::from(*score)])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Reads persisted cluster assignments and 2D Atlas coordinates from `root`'s
+/// SQLite `atlas_coords` table (empty if the table is not yet populated).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read seam consumed by STR-68/STR-69 topic & Phase 3 Atlas views"
+    )
+)]
+pub(crate) fn read_atlas_coords(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+) -> Result<Vec<AtlasCoord>> {
+    let db_path = index_path(store, profile, root);
+    if !db_path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    if !db.table_exists(None, "atlas_coords")? || !db.table_exists(None, "files")? {
+        return Ok(Vec::new());
+    }
+    if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT a.path, a.cluster_id, a.x, a.y
+         FROM atlas_coords a
+         INNER JOIN files f ON f.path = a.path
+         ORDER BY a.path ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rel: String = row.get(0)?;
+        let cluster_id: Option<i64> = row.get(1)?;
+        let x: Option<f64> = row.get(2)?;
+        let y: Option<f64> = row.get(3)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "normalized 2D atlas coordinates fit f32 cleanly"
+        )]
+        out.push(AtlasCoord {
+            path: root.join(rel),
+            cluster_id,
+            x: x.map(|v| v as f32),
+            y: y.map(|v| v as f32),
+        });
+    }
+    Ok(out)
+}
+
+/// Persists cluster assignments and/or 2D Atlas coordinates into `root`'s
+/// SQLite `atlas_coords` table transactionally.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "write seam consumed by STR-68/STR-69 topic & Phase 3 Atlas views"
+    )
+)]
+pub(crate) fn write_atlas_coords(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    coords: &[AtlasCoord],
+) -> Result<()> {
+    if coords.is_empty() {
+        return Ok(());
+    }
+    let mut index = Index::open(store, profile, root)?;
+    let tx = index
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for item in coords {
+        let Ok(rel) = item.path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(key) = rel.to_str() else {
+            continue;
+        };
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO atlas_coords(path, cluster_id, x, y) VALUES(?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![
+            key,
+            item.cluster_id,
+            item.x.map(f64::from),
+            item.y.map(f64::from),
+        ])?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Scores every indexed segment/passage of `path` against `query_vector` from
