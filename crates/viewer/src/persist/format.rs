@@ -9,8 +9,10 @@ use explorer::{Direction, KindFilter, SavedFolder, SavedSelection, Sort, SortKey
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
-use super::{Saved, SavedView, SavedWindow};
-use crate::search::{ComputeMode, MediaIndexing, ModelProfile, VisionDetail};
+use super::{Saved, SavedSeed, SavedSmartView, SavedView, SavedWindow};
+use crate::search::{
+    ComputeMode, MediaIndexing, ModelProfile, SearchMode, SeedPolarity, Sensitivity, VisionDetail,
+};
 use crate::state::StageView;
 use crate::theme::Appearance;
 
@@ -56,6 +58,30 @@ struct StateFile {
     vision_detail: VisionDetail,
     last_update_check: Option<u64>,
     appearance: Appearance,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    smart_views: Vec<SmartViewFile>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SeedFile {
+    path: PathBuf,
+    polarity: SeedPolarity,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SmartViewFile {
+    id: String,
+    name: String,
+    query: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seeds: Vec<SeedFile>,
+    kind: KindFile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<PathBuf>,
+    mode: SearchMode,
+    sensitivity: Sensitivity,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -253,6 +279,29 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         vision_detail: saved.vision_detail,
         last_update_check: saved.last_update_check,
         appearance: saved.appearance,
+        smart_views: saved
+            .smart_views
+            .iter()
+            .filter(|v| v.has_criteria())
+            .map(|view| SmartViewFile {
+                id: view.id.clone(),
+                name: view.name.clone(),
+                query: view.query.clone(),
+                seeds: view
+                    .seeds
+                    .iter()
+                    .filter(|seed| seed.path.is_absolute())
+                    .map(|seed| SeedFile {
+                        path: seed.path.clone(),
+                        polarity: seed.polarity,
+                    })
+                    .collect(),
+                kind: kind_file(view.kind),
+                scope: view.scope.clone().filter(|p| p.is_absolute()),
+                mode: view.mode,
+                sensitivity: view.sensitivity,
+            })
+            .collect(),
     };
     serde_json::to_vec_pretty(&file).map_err(io::Error::other)
 }
@@ -359,7 +408,54 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         vision_detail: file.vision_detail,
         last_update_check: file.last_update_check,
         appearance: file.appearance,
+        smart_views: decode_smart_views(file.smart_views),
     })
+}
+
+fn decode_smart_views(views: Vec<SmartViewFile>) -> Vec<SavedSmartView> {
+    views
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ix, sv)| {
+            let seeds: Vec<SavedSeed> = sv
+                .seeds
+                .into_iter()
+                .filter(|s| s.path.is_absolute())
+                .map(|s| SavedSeed {
+                    path: s.path,
+                    polarity: s.polarity,
+                })
+                .collect();
+            let query = sv.query.trim().to_owned();
+            if query.is_empty() && seeds.is_empty() {
+                return None;
+            }
+            let id = if sv.id.trim().is_empty() {
+                format!("smart-view-{ix}")
+            } else {
+                sv.id
+            };
+            let name = if sv.name.trim().is_empty() {
+                if query.is_empty() {
+                    "Smart View".to_owned()
+                } else {
+                    query.clone()
+                }
+            } else {
+                sv.name
+            };
+            Some(SavedSmartView {
+                id,
+                name,
+                query,
+                seeds,
+                kind: kind_filter(sv.kind),
+                scope: sv.scope.filter(|p| p.is_absolute()),
+                mode: sv.mode,
+                sensitivity: sv.sensitivity,
+            })
+        })
+        .collect()
 }
 
 /// A version 1 file as version 2: its folder, open as a folder added is,
@@ -406,6 +502,27 @@ fn from_version_1(file: StateFileV1) -> StateFile {
         vision_detail: VisionDetail::Balanced,
         last_update_check: None,
         appearance: Appearance::System,
+        smart_views: Vec::new(),
+    }
+}
+
+const fn kind_file(kind: KindFilter) -> KindFile {
+    match kind {
+        KindFilter::All => KindFile::All,
+        KindFilter::Images => KindFile::Images,
+        KindFilter::Audio => KindFile::Audio,
+        KindFilter::Video => KindFile::Video,
+        KindFilter::Text => KindFile::Text,
+    }
+}
+
+const fn kind_filter(kind: KindFile) -> KindFilter {
+    match kind {
+        KindFile::All => KindFilter::All,
+        KindFile::Images => KindFilter::Images,
+        KindFile::Audio => KindFilter::Audio,
+        KindFile::Video => KindFilter::Video,
+        KindFile::Text => KindFilter::Text,
     }
 }
 

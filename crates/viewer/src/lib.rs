@@ -23,9 +23,13 @@ pub use app::{AppView, EXPLORER_MIN_WIDTH, EXPLORER_WIDTH, SAVE_DELAY, STAGE_MIN
 pub use assets::AppAssets;
 pub use launch::{open_main_window, path_from_url};
 pub use persist::{
-    APP_ID, Plan, STATE_FILE_VAR, Saved, SavedView, SavedWindow, StateStore, fit, plan_launch,
+    APP_ID, Plan, STATE_FILE_VAR, Saved, SavedSeed, SavedSmartView, SavedView, SavedWindow,
+    StateStore, fit, plan_launch,
 };
-pub use search::{ComputeMode, MediaIndexing, ModelProfile, SearchSettings, VisionDetail};
+pub use search::{
+    ComputeMode, MediaIndexing, ModelProfile, SearchMode, SearchSettings, SeedPolarity,
+    Sensitivity, VisionDetail,
+};
 pub use stage::{GalleryProbe, StageProbe};
 pub use state::{
     AppState, FolderLayout, Launch, ScanStatus, StageView, StateOptions, TILE_SIZE_DEFAULT,

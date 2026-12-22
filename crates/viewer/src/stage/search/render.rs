@@ -353,6 +353,20 @@ impl StageSearch {
                     .capture_key_down(cx.listener(Self::input_key_down))
                     .child(input),
             )
+            .when(has_input, |row| {
+                row.child(
+                    Button::new("search-pin-view")
+                        .small()
+                        .ghost()
+                        .icon(Icons::Pin)
+                        .label("Pin")
+                        .tooltip("Pin as Smart View in sidebar")
+                        .accessibility_label("Pin Smart View")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pin_current_view(cx);
+                        })),
+                )
+            })
             .child(
                 Button::new("search-paste-image")
                     .small()

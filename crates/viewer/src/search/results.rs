@@ -119,8 +119,9 @@ pub(crate) struct SemanticHeatmap {
 }
 
 /// Retrieval signal blend used by hybrid search.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum SearchMode {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
     /// Fuse filename/path, full-text FTS5, and semantic embeddings (default).
     #[default]
     Hybrid,
@@ -159,11 +160,15 @@ impl SearchMode {
 }
 
 /// Minimum cosine similarity threshold for semantic and visual search.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Sensitivity {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sensitivity {
+    /// Broader recall for exploratory conceptual search.
     Broad,
+    /// Balanced recall and precision (default).
     #[default]
     Balanced,
+    /// Tighter cosine threshold for close matches only.
     Strict,
 }
 
@@ -345,7 +350,7 @@ pub(crate) fn unix_now_ns() -> i64 {
     Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum SeedPolarity {
+pub enum SeedPolarity {
     /// Pull results toward this seed (`+`).
     #[default]
     Positive,

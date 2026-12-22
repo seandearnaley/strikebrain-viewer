@@ -87,6 +87,25 @@ fn full(root: &Path) -> Saved {
         check_updates: false,
         last_update_check: Some(1_764_158_400),
         appearance: crate::Appearance::Dark,
+        smart_views: vec![super::SavedSmartView {
+            id: "sv-sunset".into(),
+            name: "Golden Sunset".into(),
+            query: "sunset".into(),
+            seeds: vec![
+                super::SavedSeed {
+                    path: root.join("src/main.rs"),
+                    polarity: crate::SeedPolarity::Positive,
+                },
+                super::SavedSeed {
+                    path: root.join("second"),
+                    polarity: crate::SeedPolarity::Negative,
+                },
+            ],
+            kind: KindFilter::Images,
+            scope: Some(root.to_owned()),
+            mode: crate::SearchMode::Semantic,
+            sensitivity: crate::Sensitivity::Strict,
+        }],
     }
 }
 
@@ -516,6 +535,7 @@ fn a_snapshot_names_each_folder_in_order() {
         check_updates: false,
         last_update_check: Some(7),
         appearance: crate::Appearance::Light,
+        smart_views: Vec::new(),
     }
     .saved();
     assert_eq!(
@@ -596,6 +616,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             check_updates: true,
             last_update_check: None,
             appearance: crate::Appearance::System,
+            smart_views: Vec::new(),
         };
         let ui = started.elapsed();
         let saved = snapshot.saved();

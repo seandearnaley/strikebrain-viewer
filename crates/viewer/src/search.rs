@@ -33,10 +33,10 @@ pub(crate) use pack::{
     total_for as total,
 };
 pub(crate) use results::{
-    Hit, MediaKind, ModifiedFilter, Order, Query, ResultLimit, SearchMode, SearchOptions,
-    SeedPolarity, SeedTarget, SeedTerm, SegmentSpan, SemanticHeatmap, Sensitivity, SizeFilter,
-    Snippet,
+    Hit, MediaKind, ModifiedFilter, Order, Query, ResultLimit, SearchOptions, SeedTarget, SeedTerm,
+    SegmentSpan, SemanticHeatmap, SizeFilter, Snippet,
 };
+pub use results::{SearchMode, SeedPolarity, Sensitivity};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;

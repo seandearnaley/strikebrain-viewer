@@ -1328,13 +1328,6 @@ pub(crate) fn write_neighbors(
 
 /// Reads persisted cluster assignments and 2D Atlas coordinates from `root`'s
 /// SQLite `atlas_coords` table (empty if the table is not yet populated).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read seam consumed by STR-68/STR-69 topic & Phase 3 Atlas views"
-    )
-)]
 pub(crate) fn read_atlas_coords(
     store: &Path,
     profile: ModelProfile,
@@ -1381,13 +1374,6 @@ pub(crate) fn read_atlas_coords(
 
 /// Persists cluster assignments and/or 2D Atlas coordinates into `root`'s
 /// SQLite `atlas_coords` table transactionally.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "write seam consumed by STR-68/STR-69 topic & Phase 3 Atlas views"
-    )
-)]
 pub(crate) fn write_atlas_coords(
     store: &Path,
     profile: ModelProfile,

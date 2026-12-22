@@ -9,6 +9,7 @@
 mod content;
 mod filter_bar;
 mod selection_bar;
+mod smart_views;
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -70,6 +71,7 @@ pub(crate) struct ExplorerPanel {
     /// a top-level folder's.
     hovered: Option<NodeId>,
     content: content::Content,
+    smart_views: smart_views::SmartViewsUi,
     _subscriptions: [Subscription; 4],
 }
 
@@ -144,7 +146,8 @@ impl ExplorerPanel {
                     | StateEvent::FolderAdded
                     | StateEvent::SearchOpened
                     | StateEvent::FindSimilarRequested
-                    | StateEvent::SearchSeedSynced => {}
+                    | StateEvent::SearchSeedSynced
+                    | StateEvent::SmartViewRequested => {}
                 },
             ),
             cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
@@ -164,6 +167,7 @@ impl ExplorerPanel {
             ring: false,
             hovered: None,
             content,
+            smart_views: smart_views::SmartViewsUi::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -802,6 +806,7 @@ impl Render for ExplorerPanel {
             .child(self.render_filter_bar(cx))
             .children(header)
             .child(body)
+            .children(self.render_smart_views(cx))
             .child(self.render_footer(cx))
     }
 }

@@ -77,6 +77,7 @@ pub fn open_main_window(
         explorer_width: saved.explorer_width,
         explorer_hidden: saved.explorer_hidden,
         appearance: saved.appearance,
+        smart_views: saved.smart_views,
         store,
         watch,
         opened_at: window_bounds.map(|bounds| bounds.get_bounds()),

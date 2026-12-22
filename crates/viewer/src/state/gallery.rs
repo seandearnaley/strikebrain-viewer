@@ -231,6 +231,95 @@ impl AppState {
         self.pending_similar.take()
     }
 
+    /// Pinned semantic Smart Views shown in the sidebar (`STR-69`).
+    #[must_use]
+    pub fn smart_views(&self) -> &[crate::persist::SavedSmartView] {
+        &self.smart_views
+    }
+
+    /// Pins a semantic Smart View in the sidebar, updating in place if an
+    /// identical search recipe is already pinned.
+    pub fn pin_smart_view(
+        &mut self,
+        mut view: crate::persist::SavedSmartView,
+        cx: &mut Context<Self>,
+    ) {
+        if !view.has_criteria() {
+            return;
+        }
+        if let Some(existing) = self.smart_views.iter_mut().find(|v| v.same_recipe(&view)) {
+            if !view.name.trim().is_empty() {
+                existing.name = view.name;
+            }
+            cx.notify();
+            return;
+        }
+        if view.id.trim().is_empty() || self.smart_views.iter().any(|v| v.id == view.id) {
+            let mut n = self.smart_views.len() + 1;
+            loop {
+                let candidate = format!("smart-view-{n}");
+                if !self.smart_views.iter().any(|v| v.id == candidate) {
+                    view.id = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        self.smart_views.push(view);
+        cx.notify();
+    }
+
+    /// Renames a pinned Smart View by `id` (ignores blank names).
+    pub fn rename_smart_view(&mut self, id: &str, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(view) = self.smart_views.iter_mut().find(|v| v.id == id)
+            && view.name != trimmed
+        {
+            trimmed.clone_into(&mut view.name);
+            cx.notify();
+        }
+    }
+
+    /// Removes a pinned Smart View by `id`.
+    pub fn unpin_smart_view(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.smart_views.len();
+        self.smart_views.retain(|v| v.id != id);
+        if self.smart_views.len() != before {
+            cx.notify();
+        }
+    }
+
+    /// Activates a pinned Smart View by `id`, switching to Stage Search and
+    /// restoring its query text, `+`/`−` seeds, kind, scope, mode, and sensitivity.
+    pub fn open_smart_view(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.smart_views.iter().find(|v| v.id == id).cloned() else {
+            return;
+        };
+        if self.presenting {
+            self.presenting = false;
+        }
+        self.search_seeds = view
+            .seeds
+            .iter()
+            .map(|seed| crate::search::SeedTerm {
+                target: crate::search::SeedTarget::File(seed.path.clone()),
+                polarity: seed.polarity,
+            })
+            .collect();
+        self.pending_smart_view = Some(view);
+        self.view = StageView::Search;
+        self.record(Record::Add);
+        cx.emit(StateEvent::SmartViewRequested);
+        cx.notify();
+    }
+
+    pub(crate) fn take_pending_smart_view(&mut self) -> Option<crate::persist::SavedSmartView> {
+        self.pending_smart_view.take()
+    }
+
     /// Whether the Stage collapsible Related neighbor rail is toggled open.
     #[must_use]
     pub fn shows_related(&self) -> bool {

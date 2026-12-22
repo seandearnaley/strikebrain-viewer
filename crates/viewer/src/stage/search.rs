@@ -619,6 +619,95 @@ impl StageSearch {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_query_for_test(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.run_search_with(true, true, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn query_text_for_test(&self, cx: &App) -> String {
+        self.query_text(cx)
+    }
+
+    /// Pins the active Stage Search query, `+`/`−` file seeds, modality, scope,
+    /// match mode, and sensitivity as a persistent Smart View in the sidebar (`STR-69`).
+    pub(super) fn pin_current_view(&mut self, cx: &mut Context<Self>) {
+        let query = self.query_text(cx);
+        let seeds: Vec<crate::persist::SavedSeed> = self
+            .seeds
+            .iter()
+            .filter_map(|term| match &term.target {
+                search::SeedTarget::File(path) if path.is_absolute() => {
+                    Some(crate::persist::SavedSeed {
+                        path: path.clone(),
+                        polarity: term.polarity,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        if query.is_empty() && seeds.is_empty() {
+            return;
+        }
+        let name = derive_smart_view_name(&query, &seeds);
+        let scope = match &self.scope {
+            SearchScope::AllFolders => None,
+            SearchScope::Folder(dir) => Some(dir.clone()),
+        };
+        let view = crate::persist::SavedSmartView {
+            id: String::new(),
+            name,
+            query,
+            seeds,
+            kind: self.kind,
+            scope,
+            mode: self.options.mode,
+            sensitivity: self.options.sensitivity,
+        };
+        self.state
+            .update(cx, |state, cx| state.pin_smart_view(view, cx));
+    }
+
+    /// Restores a pinned Smart View's full search recipe into Stage Search and
+    /// immediately executes it (`STR-69`).
+    pub(crate) fn apply_smart_view(
+        &mut self,
+        view: crate::persist::SavedSmartView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |input, cx| {
+            input.set_value(view.query.clone(), window, cx);
+        });
+        self.seeds = view
+            .seeds
+            .into_iter()
+            .map(|seed| SeedTerm {
+                target: search::SeedTarget::File(seed.path),
+                polarity: seed.polarity,
+            })
+            .collect();
+        let synced = self.seeds.clone();
+        self.state
+            .update(cx, |state, cx| state.sync_search_seeds(synced, cx));
+        self.kind = view.kind;
+        self.scope = view
+            .scope
+            .map_or(SearchScope::AllFolders, SearchScope::Folder);
+        self.options.mode = view.mode;
+        self.options.sensitivity = view.sensitivity;
+        self.scroll = UniformListScrollHandle::new();
+        self.run_search_with(true, true, cx);
+        cx.notify();
+    }
+
     fn record_recent(&mut self, text: &str) {
         let trimmed = text.trim();
         if trimmed.chars().count() < 2 {
@@ -1708,6 +1797,23 @@ impl StageSearch {
             cx.drop_image(image, Some(window));
         }
         cx.notify();
+    }
+}
+
+fn derive_smart_view_name(query: &str, seeds: &[crate::persist::SavedSeed]) -> String {
+    let trimmed = query.trim();
+    let first_seed_name = seeds.first().map(|seed| {
+        seed.path
+            .file_name()
+            .unwrap_or(seed.path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    });
+    match (trimmed.is_empty(), first_seed_name) {
+        (false, None) => trimmed.to_owned(),
+        (false, Some(seed)) => format!("{trimmed} · {seed}"),
+        (true, Some(seed)) => format!("Similar to {seed}"),
+        (true, None) => "Smart View".to_owned(),
     }
 }
 

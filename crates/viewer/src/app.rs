@@ -102,6 +102,8 @@ pub struct Session {
     pub explorer_hidden: bool,
     /// The window's colour appearance preference.
     pub appearance: Appearance,
+    /// Pinned semantic Smart Views shown in the sidebar (`STR-69`).
+    pub smart_views: Vec<crate::persist::SavedSmartView>,
     /// Where to save. `None` saves nothing.
     pub store: Option<StateStore>,
     /// Rescan a folder when it changes on disk.
@@ -126,6 +128,7 @@ impl Session {
             tile_crop: self.tile_crop,
             watch: self.watch,
             scan_cache: self.store.as_ref().map(|store| store.scan_cache.clone()),
+            smart_views: std::mem::take(&mut self.smart_views),
             quiet: self
                 .store
                 .as_ref()
@@ -679,6 +682,7 @@ impl AppView {
             vision_detail: self.explorer.read(cx).search_settings().vision_detail,
             last_update_check: self.update_settings.last_check,
             appearance: self.appearance,
+            smart_views: self.state.read(cx).smart_views().to_vec(),
         };
         let ticket = store.ticket();
         Some(cx.background_spawn(async move {

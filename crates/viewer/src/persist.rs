@@ -26,7 +26,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use explorer::{KindFilter, SavedFolder, Sort, ViewSnapshot};
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, size};
 
-use crate::search::{ComputeMode, MediaIndexing, ModelProfile, VisionDetail};
+use crate::search::{
+    ComputeMode, MediaIndexing, ModelProfile, SearchMode, SeedPolarity, Sensitivity, VisionDetail,
+};
 use crate::state::{Launch, StageView};
 use crate::theme::Appearance;
 
@@ -64,6 +66,55 @@ pub struct SavedView {
     pub tile_size: Option<f32>,
     /// Preferred thumbnail aspect handling inside gallery and folder tiles.
     pub tile_crop: crate::TileCrop,
+}
+
+/// One persisted file seed inside a [`SavedSmartView`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSeed {
+    /// Absolute path to the example file on disk.
+    pub path: PathBuf,
+    /// Positive (`+`) or negative (`−`) vector-algebra steering polarity.
+    pub polarity: SeedPolarity,
+}
+
+/// One user-pinned Semantic Smart View shown in the sidebar (`STR-69`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSmartView {
+    /// Stable identifier within the saved list.
+    pub id: String,
+    /// User-visible label in the sidebar.
+    pub name: String,
+    /// Query text restored into Stage Search.
+    pub query: String,
+    /// Positive/negative example file seeds restored into Stage Search.
+    pub seeds: Vec<SavedSeed>,
+    /// Modality filter restored into Stage Search.
+    pub kind: KindFilter,
+    /// Optional folder scope (`None` = All Folders).
+    pub scope: Option<PathBuf>,
+    /// Match mode (`Hybrid`, `Semantic`, or `Exact`).
+    pub mode: SearchMode,
+    /// Semantic similarity threshold preset.
+    pub sensitivity: Sensitivity,
+}
+
+impl SavedSmartView {
+    /// Whether this smart view has at least query text or one file seed.
+    #[must_use]
+    pub fn has_criteria(&self) -> bool {
+        !self.query.trim().is_empty() || !self.seeds.is_empty()
+    }
+
+    /// Whether two smart views capture the exact same search recipe (ignoring id and name).
+    #[must_use]
+    pub fn same_recipe(&self, other: &Self) -> bool {
+        self.query == other.query
+            && self.seeds == other.seeds
+            && self.kind == other.kind
+            && self.scope == other.scope
+            && self.mode == other.mode
+            && self.sensitivity == other.sensitivity
+    }
 }
 
 /// Where the window was, relative to the display it was on, and that
@@ -106,6 +157,8 @@ pub struct Saved {
     pub last_update_check: Option<u64>,
     /// The window's colour appearance preference.
     pub appearance: Appearance,
+    /// Pinned semantic Smart Views shown in the sidebar (`STR-69`).
+    pub smart_views: Vec<SavedSmartView>,
 }
 
 impl Default for Saved {
@@ -123,6 +176,7 @@ impl Default for Saved {
             vision_detail: VisionDetail::Balanced,
             last_update_check: None,
             appearance: Appearance::System,
+            smart_views: Vec::new(),
         }
     }
 }
@@ -163,6 +217,8 @@ pub struct Plan {
     pub last_update_check: Option<u64>,
     /// The window's colour appearance preference.
     pub appearance: Appearance,
+    /// Pinned semantic Smart Views restored into the sidebar.
+    pub smart_views: Vec<SavedSmartView>,
 }
 
 /// Decides what a launch opens. Folders from the command line open, or
@@ -243,6 +299,7 @@ pub(crate) fn plan_launch_resolved(
         vision_detail: saved.vision_detail,
         last_update_check: saved.last_update_check,
         appearance: saved.appearance,
+        smart_views: saved.smart_views,
     };
     (plan, resolved_open)
 }
@@ -299,6 +356,7 @@ pub(crate) struct Snapshot {
     pub(crate) vision_detail: VisionDetail,
     pub(crate) last_update_check: Option<u64>,
     pub(crate) appearance: Appearance,
+    pub(crate) smart_views: Vec<SavedSmartView>,
 }
 
 /// The view in a [`Snapshot`].
@@ -367,6 +425,7 @@ impl Snapshot {
             vision_detail: self.vision_detail,
             last_update_check: self.last_update_check,
             appearance: self.appearance,
+            smart_views: self.smart_views,
         }
     }
 }
