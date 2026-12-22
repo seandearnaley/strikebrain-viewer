@@ -20,8 +20,8 @@ use explorer::{KindFilter, NodeId};
 use futures::StreamExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    ScrollStrategy, Subscription, SvgRenderer, Task, UniformListScrollHandle, Window,
+    App, AppContext as _, ClipboardEntry, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    KeyDownEvent, ScrollStrategy, Subscription, SvgRenderer, Task, UniformListScrollHandle, Window,
 };
 
 use super::Load;
@@ -33,7 +33,7 @@ use crate::keys::{
 };
 use crate::search::{
     self, Hit, HybridRequest, ModifiedFilter, Order, Query, ResultLimit, Results, SearchMode,
-    SearchOptions, SearchScope, SearchSettings, Sensitivity, SizeFilter,
+    SearchOptions, SearchScope, SearchSettings, SeedPolarity, SeedTerm, Sensitivity, SizeFilter,
 };
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::grid::Grid;
@@ -54,6 +54,9 @@ pub(crate) enum SearchLayout {
 
 /// Maximum recent searches retained in memory for quick re-entry.
 const MAX_RECENT_QUERIES: usize = 6;
+
+/// Maximum concurrent positive/negative semantic seeds in a single Stage Search query.
+const MAX_SEEDS: usize = 8;
 
 /// Actions emitted by [`StageSearch`] up to [`crate::AppView`].
 pub(crate) enum StageSearchEvent {
@@ -162,8 +165,9 @@ pub(crate) struct StageSearch {
     audition_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     input: Entity<InputState>,
-    /// Active example file for cross-modal "Find Similar" retrieval (`ENG-18`).
-    seed: Option<PathBuf>,
+    /// Active positive (`+`) and negative (`−`) example seeds for cross-modal
+    /// "Find Similar" and Rocchio vector-algebra steering (`STR-63`).
+    seeds: Vec<SeedTerm>,
     scope: SearchScope,
     /// Most recently browsed subfolder before entering Search, offered as a
     /// quick scope option alongside `All Folders` and each open root.
@@ -278,7 +282,7 @@ impl StageSearch {
             audition_task: None,
             focus_handle: cx.focus_handle(),
             input,
-            seed: None,
+            seeds: Vec::new(),
             scope: SearchScope::AllFolders,
             browsed_folder: None,
             kind: KindFilter::All,
@@ -350,7 +354,7 @@ impl StageSearch {
 
     /// Starts a cross-modal "Find Similar" query seeded by `path`, resetting
     /// the query box and modality tabs to `All` while keeping scope intact so
-    /// the user can refine with optional text or modality pills.
+    /// the user can refine with optional text, `+`/`−` seeds, or modality pills.
     pub(crate) fn start_find_similar(
         &mut self,
         path: PathBuf,
@@ -358,7 +362,7 @@ impl StageSearch {
         cx: &mut Context<Self>,
     ) {
         self.capture_browsed_folder(cx);
-        self.seed = Some(path);
+        self.seeds = vec![SeedTerm::positive_file(path)];
         self.kind = KindFilter::All;
         self.order = Order::Relevance;
         self.scroll = UniformListScrollHandle::new();
@@ -370,28 +374,134 @@ impl StageSearch {
         cx.notify();
     }
 
-    /// Synchronizes the active similarity seed when Back/Forward history jumps
+    /// Synchronizes active similarity seeds when Back/Forward history jumps
     /// between different `Step::Search` entries.
-    pub(crate) fn sync_seed_from_history(&mut self, seed: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.seed != seed {
-            self.seed = seed;
+    pub(crate) fn sync_seeds_from_history(&mut self, seeds: Vec<SeedTerm>, cx: &mut Context<Self>) {
+        if self.seeds != seeds {
+            self.seeds = seeds;
             self.scroll = UniformListScrollHandle::new();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
     }
 
-    /// Dismisses the active "Find Similar" seed chip and refreshes results.
-    pub(super) fn clear_seed(&mut self, cx: &mut Context<Self>) {
-        if self.seed.take().is_some() {
-            self.state.update(cx, AppState::clear_search_seed);
-            self.scroll = UniformListScrollHandle::new();
-            self.run_search_with(true, true, cx);
-            cx.notify();
+    /// Adds a positive (`+`) or negative (`−`) file seed to the active query,
+    /// or flips its polarity if already present.
+    pub(super) fn steer_file_seed(
+        &mut self,
+        path: PathBuf,
+        polarity: SeedPolarity,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self
+            .seeds
+            .iter_mut()
+            .find(|s| s.target.file_path() == Some(path.as_path()))
+        {
+            if existing.polarity == polarity {
+                return;
+            }
+            existing.polarity = polarity;
+        } else if self.seeds.len() < MAX_SEEDS {
+            self.seeds.push(SeedTerm::file(path, polarity));
+        } else {
+            return;
+        }
+        self.sync_seeds_and_rerun(cx);
+    }
+
+    /// Flips one seed chip between positive (`+`) and negative (`−`).
+    pub(super) fn toggle_seed_polarity(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(seed) = self.seeds.get_mut(ix) {
+            seed.polarity = seed.polarity.toggle();
+            self.sync_seeds_and_rerun(cx);
         }
     }
 
-    /// Clears both the query text and any active similarity seed, cancels
+    /// Removes one seed chip and refreshes results.
+    pub(super) fn remove_seed(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.seeds.len() {
+            self.seeds.remove(ix);
+            self.sync_seeds_and_rerun(cx);
+        }
+    }
+
+    /// Reads an image or file path(s) from the system clipboard and attaches
+    /// them as positive semantic seed chips. Returns `false` when the clipboard
+    /// only holds text so normal text paste continues into the search input.
+    pub(super) fn paste_clipboard_seed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut added = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    let bytes = image.bytes();
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let term = SeedTerm::clipboard_image(bytes.to_vec());
+                    if self.push_or_activate_seed(term) {
+                        added = true;
+                    }
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    for path in paths.paths() {
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let resolved = explorer::canonical(path).unwrap_or_else(|_| path.clone());
+                        if self.push_or_activate_seed(SeedTerm::positive_file(resolved)) {
+                            added = true;
+                        }
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if added {
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+            self.sync_seeds_and_rerun(cx);
+        }
+        added
+    }
+
+    fn push_or_activate_seed(&mut self, term: SeedTerm) -> bool {
+        if let Some(existing) = self.seeds.iter_mut().find(|s| s.target == term.target) {
+            if existing.polarity == term.polarity {
+                return false;
+            }
+            existing.polarity = term.polarity;
+            return true;
+        }
+        if self.seeds.len() >= MAX_SEEDS {
+            return false;
+        }
+        self.seeds.push(term);
+        true
+    }
+
+    fn sync_seeds_and_rerun(&mut self, cx: &mut Context<Self>) {
+        let synced = self.seeds.clone();
+        self.state
+            .update(cx, |state, cx| state.sync_search_seeds(synced, cx));
+        self.scroll = UniformListScrollHandle::new();
+        self.run_search_with(true, true, cx);
+        cx.notify();
+    }
+
+    pub(super) fn has_file_seed(&self, path: &Path) -> bool {
+        self.seeds
+            .iter()
+            .any(|s| s.target.file_path() == Some(path))
+    }
+
+    /// Clears both the query text and any active similarity seeds, cancels
     /// in-flight work while keeping the warm vector cache alive, and focuses
     /// the search input for an immediate new query.
     pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -402,8 +512,10 @@ impl StageSearch {
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        if self.seed.take().is_some() {
-            self.state.update(cx, AppState::clear_search_seed);
+        if !self.seeds.is_empty() {
+            self.seeds.clear();
+            self.state
+                .update(cx, |state, cx| state.sync_search_seeds(Vec::new(), cx));
         }
         self.cancel_active_search();
         self.error = None;
@@ -486,7 +598,7 @@ impl StageSearch {
     }
 
     pub(super) fn has_active_query(&self, cx: &App) -> bool {
-        !self.query_text(cx).is_empty() || self.seed.is_some()
+        !self.query_text(cx).is_empty() || !self.seeds.is_empty()
     }
 
     pub(super) fn has_active_filters(&self) -> bool {
@@ -737,12 +849,12 @@ impl StageSearch {
 
     fn run_search_with(&mut self, immediate: bool, clear_stale: bool, cx: &mut Context<Self>) {
         let text = self.query_text(cx);
-        let seed = self.seed.clone();
+        let seeds = self.seeds.clone();
         self.error = None;
         let query = Query {
             text,
             kind: self.kind,
-            seed,
+            seeds,
             options: self.options,
         };
         if query.is_empty() {
@@ -774,9 +886,7 @@ impl StageSearch {
         self.reconcile_scope(&roots);
 
         if self.banner.core != BannerState::Installed
-            || (query.options.mode == SearchMode::Exact
-                && query.seed.is_none()
-                && self.job.is_none())
+            || (query.options.mode == SearchMode::Exact && !query.has_seeds() && self.job.is_none())
         {
             self.run_phase1_only(roots, tree, query, cx);
             return;
@@ -825,7 +935,7 @@ impl StageSearch {
             let outcome = cx
                 .background_spawn(async move {
                     let mut guard = memory_fts.lock().unwrap_or_else(PoisonError::into_inner);
-                    if query.seed.is_some() {
+                    if query.has_seeds() {
                         search::hybrid::find_similar_cached(
                             store.as_deref(),
                             profile,
@@ -1090,7 +1200,7 @@ impl StageSearch {
 
     fn submit_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query_text(cx);
-        if query.is_empty() && self.seed.is_none() {
+        if query.is_empty() && self.seeds.is_empty() {
             return;
         }
         self.record_recent(&query);
@@ -1098,7 +1208,7 @@ impl StageSearch {
             job.flush();
         }
         if self.results.query.text == query
-            && self.results.query.seed == self.seed
+            && self.results.query.seeds == self.seeds
             && !self.visible.is_empty()
         {
             let ix = self.selected.unwrap_or(0).min(self.visible.len() - 1);
@@ -1108,6 +1218,23 @@ impl StageSearch {
             if !self.visible.is_empty() {
                 self.focus_results(window, cx);
             }
+        }
+    }
+
+    pub(super) fn root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.eq_ignore_ascii_case("v")
+            && event.keystroke.modifiers.secondary(cx)
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.shift
+            && self.paste_clipboard_seed(window, cx)
+        {
+            cx.stop_propagation();
+            window.prevent_default();
         }
     }
 
@@ -1148,8 +1275,9 @@ impl StageSearch {
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.run_search(cx);
-        } else if self.seed.is_some() {
-            self.clear_seed(cx);
+        } else if !self.seeds.is_empty() {
+            let last = self.seeds.len() - 1;
+            self.remove_seed(last, cx);
         } else {
             self.state.update(cx, AppState::close_search);
         }
@@ -1667,6 +1795,182 @@ mod tests {
             assert_eq!(
                 w.find("search-seed-chip").label(),
                 Some("Similar to: drum_machine.png")
+            );
+        })
+        .unwrap();
+    }
+
+    fn open_vector_algebra_workspace(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        AnyWindowHandle,
+        Entity<AppView>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let seed_a = root.join("warm_pad.wav");
+        let seed_b = root.join("bright_lead.wav");
+        let blend = root.join("warm_bright.wav");
+        let warm_only = root.join("warm_dark.wav");
+        let bright_only = root.join("cold_lead.wav");
+
+        for f in [&seed_a, &seed_b, &blend, &warm_only, &bright_only] {
+            crate::audio::decode::write_test_wav(f, 16_000, 1, &[800i16; 1600], None, None)
+                .unwrap();
+        }
+
+        let unit2 = |x: f32, y: f32| -> Vec<f32> {
+            let mut v = vec![0.0_f32; crate::search::backend::WIDTH];
+            let norm = (x * x + y * y).sqrt();
+            v[0] = x / norm;
+            v[1] = y / norm;
+            v
+        };
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&seed_a, unit2(1.0, 0.0), Vec::new()),
+                (&seed_b, unit2(0.0, 1.0), Vec::new()),
+                (&blend, unit2(0.72, 0.72), Vec::new()),
+                (&warm_only, unit2(0.95, 0.10), Vec::new()),
+                (&bright_only, unit2(0.10, 0.95), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let session = Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Session::default()
+        };
+        let window_handle = cx.add_window(|window, cx| {
+            window.resize(size(px(1100.), px(720.)));
+            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
+        });
+        cx.run_until_parked();
+        let view = window_handle.root(cx).unwrap();
+        (dir, store, seed_a, *window_handle, view)
+    }
+
+    #[gpui_kit::test]
+    fn multi_seed_vector_algebra_steering_polarity_flip_and_clipboard_paste(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, _store, seed_a, handle, view) = open_vector_algebra_workspace(cx);
+
+        // Start Find Similar from `warm_pad.wav`: `warm_dark.wav` ranks first, `warm_bright.wav` second.
+        cx.update_entity(&view, |v, cx| {
+            v.state().update(cx, |s, cx| s.find_similar(seed_a, cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("search-seed-chip").label(),
+                Some("Similar to: warm_pad.wav")
+            );
+            assert_eq!(
+                w.find(("search-hit", 0usize)).label(),
+                Some("warm_dark.wav")
+            );
+            assert_eq!(
+                w.find(("search-hit", 1usize)).label(),
+                Some("warm_bright.wav")
+            );
+            // Right-click `warm_dark.wav` and choose "Less like this" (`−`).
+            w.right_click(("search-hit", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let mut controls = w.within("popup-menu");
+            let id = controls
+                .find_by_label("Less like this")
+                .path()
+                .last()
+                .cloned()
+                .expect("Less like this menu item");
+            controls.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Both chips show (`+` warm_pad, `−` warm_dark), and `warm_dark` is excluded while `warm_bright` stays.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("search-seed-chip").label(),
+                Some("More like: warm_pad.wav")
+            );
+            assert_eq!(
+                w.find(("search-seed-chip", 1usize)).label(),
+                Some("Less like: warm_dark.wav")
+            );
+            assert_eq!(
+                w.find(("search-hit", 0usize)).label(),
+                Some("warm_bright.wav")
+            );
+            // Flip the second chip from `−` to `+` via its polarity toggle button.
+            w.click(("search-seed-polarity", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(("search-seed-chip", 1usize)).label(),
+                Some("More like: warm_dark.wav")
+            );
+            // Remove the second seed chip via its close button.
+            w.click(("search-seed-clear", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("search-seed-chip", 1usize)).is_none());
+            assert_eq!(
+                w.find("search-seed-chip").label(),
+                Some("Similar to: warm_pad.wav")
+            );
+        })
+        .unwrap();
+
+        // Clipboard image paste attaches a "Clipboard image" positive seed chip.
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([180, 90, 40]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let clip_img = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png_bytes);
+        cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&clip_img)));
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("search-paste-image", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(("search-seed-chip", 1usize)).label(),
+                Some("More like: Clipboard image")
             );
         })
         .unwrap();

@@ -21,8 +21,11 @@ use super::fts::{self, FtsHit};
 use super::index;
 use super::library::{Read, ReconcileDelta};
 use super::pack::{self, ModelProfile, SearchSettings};
-use super::results::{Hit, LIMIT, MatchProvenance, MediaKind, Query, SearchOptions, unix_now_ns};
-use super::slab::VectorSlab;
+use super::results::{
+    Hit, LIMIT, MatchProvenance, MediaKind, Query, SearchOptions, SeedPolarity, SeedTarget,
+    unix_now_ns,
+};
+use super::slab::{VectorSlab, combine_rocchio};
 use super::{Entry, Results};
 
 /// Quiet typing window before running semantic query encoding on keystrokes.
@@ -643,8 +646,36 @@ pub(crate) fn phase1_lexical_live(
     Ok((filenames, fts_hits, fused))
 }
 
-/// Executes a zero-re-encode "Find Similar" query directly against cached SQLite
-/// vectors (plus optional lexical refinement) without invoking any ML model.
+/// Scores a multi-seed Rocchio query against `slab`, preserving multi-segment
+/// matching when exactly one positive seed (and no negative seeds) is active.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scores positive/negative seed sets with optional text anchor and exclusions"
+)]
+fn score_seed_algebra(
+    slab: &VectorSlab,
+    positives: &[Vec<f32>],
+    negatives: &[Vec<f32>],
+    text_anchor: Option<&[f32]>,
+    excluded: &[PathBuf],
+    kind: KindFilter,
+    min_score: f32,
+    limit: usize,
+) -> Vec<Hit> {
+    if slab.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    if positives.len() == 1 && negatives.is_empty() {
+        return slab.rank_similar_excluding(&positives[0], excluded, kind, min_score, limit);
+    }
+    let Some(combined) = combine_rocchio(positives, negatives, text_anchor) else {
+        return Vec::new();
+    };
+    slab.rank_similar_excluding(&combined, excluded, kind, min_score, limit)
+}
+
+/// Executes a zero-re-encode "Find Similar" / multi-seed query directly against
+/// cached SQLite vectors (plus optional lexical refinement) without invoking any ML model.
 #[expect(
     clippy::too_many_arguments,
     reason = "offline similarity search threads store, profile, roots, scope, tree, query, FTS cache, and cancellation"
@@ -659,7 +690,7 @@ pub(crate) fn find_similar_cached(
     memory_fts: &mut fts::MemoryFts,
     cancel: &AtomicBool,
 ) -> Result<Results> {
-    let Some(seed_path) = query.seed.as_deref() else {
+    if !query.has_seeds() {
         let (_, _, hits) = phase1_lexical_live(
             store, profile, roots, scope, tree, query, memory_fts, cancel,
         )?;
@@ -670,7 +701,8 @@ pub(crate) fn find_similar_cached(
             semantic_pending: false,
             ..Results::default()
         });
-    };
+    }
+    let excluded = query.excluded_paths();
     let limit = query.options.limit.count();
     let signal_depth = limit.max(SIGNAL_LIMIT);
     let scopes = resolve_scopes(roots, scope);
@@ -678,7 +710,7 @@ pub(crate) fn find_similar_cached(
         let mut filenames = tree.map_or_default(|t| {
             rank_filenames(t, scope, query, signal_depth, store, memory_fts, cancel)
         });
-        filenames.retain(|item| item.hit.path != seed_path);
+        filenames.retain(|item| !excluded.contains(&item.hit.path));
         let mut fts_hits = query_fts_with_memory(
             store,
             profile,
@@ -689,7 +721,7 @@ pub(crate) fn find_similar_cached(
             Some(memory_fts),
             cancel,
         )?;
-        fts_hits.retain(|item| item.hit.path != seed_path);
+        fts_hits.retain(|item| !excluded.contains(&item.hit.path));
         (filenames, fts_hits)
     } else {
         (Vec::new(), Vec::new())
@@ -698,22 +730,36 @@ pub(crate) fn find_similar_cached(
     let (similar, indexed) = if let Some(store) = store {
         let vec_store = MultiRootVectors::load(store, profile, scopes)?;
         let indexed = vec_store.indexed_count(query.kind);
-        let seed_vecs = vec_store.vectors_for(seed_path).or_else(|| {
-            roots.iter().find_map(|root| {
-                index::read_file_vectors(store, profile, root, seed_path)
-                    .ok()
-                    .flatten()
-            })
-        });
-        let hits = seed_vecs.map_or_else(Vec::new, |vecs| {
-            vec_store.slab.rank_similar(
-                &vecs,
-                seed_path,
-                query.kind,
-                query.options.sensitivity.similar_min_score(),
-                signal_depth,
-            )
-        });
+        let mut positives = Vec::new();
+        let mut negatives = Vec::new();
+        for seed in &query.seeds {
+            let Some(seed_path) = seed.target.file_path() else {
+                continue;
+            };
+            let vecs = vec_store.vectors_for(seed_path).or_else(|| {
+                roots.iter().find_map(|root| {
+                    index::read_file_vectors(store, profile, root, seed_path)
+                        .ok()
+                        .flatten()
+                })
+            });
+            if let Some(v) = vecs {
+                match seed.polarity {
+                    SeedPolarity::Positive => positives.push(v),
+                    SeedPolarity::Negative => negatives.push(v),
+                }
+            }
+        }
+        let hits = score_seed_algebra(
+            &vec_store.slab,
+            &positives,
+            &negatives,
+            None,
+            &excluded,
+            query.kind,
+            query.options.sensitivity.similar_min_score(),
+            signal_depth,
+        );
         (hits, indexed)
     } else {
         (Vec::new(), 0)
@@ -805,8 +851,7 @@ struct HybridSession {
     memory_fts: fts::MemoryFts,
     last_query_text: Option<String>,
     last_query_vec: Vec<f32>,
-    last_seed_path: Option<PathBuf>,
-    last_seed_vecs: Vec<f32>,
+    seed_cache: HashMap<SeedTarget, Vec<f32>>,
     last_filenames: Vec<FilenameHit>,
     last_fts_hits: Vec<FtsHit>,
     last_published_signature: (usize, Vec<PathBuf>),
@@ -841,8 +886,7 @@ impl HybridSession {
             memory_fts: fts::MemoryFts::new(),
             last_query_text: None,
             last_query_vec: Vec::new(),
-            last_seed_path: None,
-            last_seed_vecs: Vec::new(),
+            seed_cache: HashMap::new(),
             last_filenames: Vec::new(),
             last_fts_hits: Vec::new(),
             last_published_signature: (0, Vec::new()),
@@ -882,66 +926,170 @@ impl HybridSession {
         Ok(())
     }
 
-    fn resolve_seed_vectors(
+    fn resolve_seed_target(
         &mut self,
-        seed_path: &Path,
+        target: &SeedTarget,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Option<Vec<f32>>> {
-        if self.last_seed_path.as_deref() == Some(seed_path) && !self.last_seed_vecs.is_empty() {
-            return Ok(Some(self.last_seed_vecs.clone()));
+        if let Some(cached) = self.seed_cache.get(target) {
+            return Ok(Some(cached.clone()));
         }
         self.ensure_vectors_loaded()?;
-        // 1. Instant RAM vector cache hit (<0.1 ms, zero SQLite/model work).
-        if let Some(vecs) = self.vectors.as_ref().and_then(|v| v.vectors_for(seed_path)) {
-            self.last_seed_path = Some(seed_path.to_owned());
-            self.last_seed_vecs.clone_from(&vecs);
-            return Ok(Some(vecs));
-        }
-        // 2. Direct per-root SQLite lookup (covers seed outside narrowed scope).
-        if let Some(store) = self.store.as_deref() {
-            for root in &self.roots {
-                if let Some(vecs) =
-                    index::read_file_vectors(store, self.settings.profile, root, seed_path)?
-                {
-                    self.last_seed_path = Some(seed_path.to_owned());
-                    self.last_seed_vecs.clone_from(&vecs);
+        match target {
+            SeedTarget::File(seed_path) => {
+                // 1. Instant RAM vector cache hit (<0.1 ms, zero SQLite/model work).
+                if let Some(vecs) = self.vectors.as_ref().and_then(|v| v.vectors_for(seed_path)) {
+                    self.seed_cache.insert(target.clone(), vecs.clone());
                     return Ok(Some(vecs));
+                }
+                // 2. Direct per-root SQLite lookup (covers seed outside narrowed scope).
+                if let Some(store) = self.store.as_deref() {
+                    for root in &self.roots {
+                        if let Some(vecs) =
+                            index::read_file_vectors(store, self.settings.profile, root, seed_path)?
+                        {
+                            self.seed_cache.insert(target.clone(), vecs.clone());
+                            return Ok(Some(vecs));
+                        }
+                    }
+                }
+                // 3. On-demand single-file encoding fallback when the model is installed.
+                if self.model_ready
+                    && let Some(store) = self.store.clone()
+                {
+                    if self.lease.is_none() {
+                        self.lease = Some(pack::lease(&store)?);
+                    }
+                    let actor = actor::for_store(&store, self.settings);
+                    let media_enabled = self.settings.media_enabled
+                        && pack::media_installed_for(&store, self.settings.profile);
+                    let vecs = encoder::encode_seed_vectors(
+                        &actor,
+                        seed_path,
+                        self.settings,
+                        media_enabled,
+                        cancel,
+                    )?;
+                    self.seed_cache.insert(target.clone(), vecs.clone());
+                    return Ok(Some(vecs));
+                }
+                Ok(None)
+            }
+            SeedTarget::ClipboardImage { bytes, .. } => {
+                if self.model_ready
+                    && let Some(store) = self.store.clone()
+                {
+                    if self.lease.is_none() {
+                        self.lease = Some(pack::lease(&store)?);
+                    }
+                    let actor = actor::for_store(&store, self.settings);
+                    let media_enabled = self.settings.media_enabled
+                        && pack::media_installed_for(&store, self.settings.profile);
+                    let vecs = encoder::encode_image_bytes(
+                        &actor,
+                        bytes,
+                        self.settings,
+                        media_enabled,
+                        cancel,
+                    )?;
+                    self.seed_cache.insert(target.clone(), vecs.clone());
+                    return Ok(Some(vecs));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn encode_text_anchor(&mut self, query: &Query) -> Result<bool> {
+        if !self.model_ready
+            || !query.options.mode.includes_semantic()
+            || query.text.trim().is_empty()
+            || self.vectors.as_ref().is_none_or(|v| v.slab.is_empty())
+        {
+            return Ok(false);
+        }
+        let Some(store) = self.store.clone() else {
+            return Ok(false);
+        };
+        if self.lease.is_none() {
+            self.lease = Some(pack::lease(&store)?);
+        }
+        if self.last_query_text.as_deref() != Some(query.text.as_str()) {
+            let shared = actor::for_store(&store, self.settings);
+            self.last_query_vec = shared.encode_query(&query.text)?;
+            self.last_query_text = Some(query.text.clone());
+        }
+        Ok(!self.last_query_vec.is_empty())
+    }
+
+    fn resolve_cached_seeds(&self, query: &Query) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let mut positives = Vec::new();
+        let mut negatives = Vec::new();
+        let Some(vec_store) = self.vectors.as_ref() else {
+            return (positives, negatives);
+        };
+        for seed in &query.seeds {
+            let vecs = self.seed_cache.get(&seed.target).cloned().or_else(|| {
+                seed.target
+                    .file_path()
+                    .and_then(|p| vec_store.vectors_for(p))
+            });
+            if let Some(v) = vecs {
+                match seed.polarity {
+                    SeedPolarity::Positive => positives.push(v),
+                    SeedPolarity::Negative => negatives.push(v),
                 }
             }
         }
-        // 3. On-demand single-file encoding fallback when the model is installed.
-        if self.model_ready
-            && let Some(store) = self.store.clone()
-        {
-            if self.lease.is_none() {
-                self.lease = Some(pack::lease(&store)?);
-            }
-            let actor = actor::for_store(&store, self.settings);
-            let media_enabled = self.settings.media_enabled
-                && pack::media_installed_for(&store, self.settings.profile);
-            let vecs = encoder::encode_seed_vectors(
-                &actor,
-                seed_path,
-                self.settings,
-                media_enabled,
-                cancel,
-            )?;
-            self.last_seed_path = Some(seed_path.to_owned());
-            self.last_seed_vecs.clone_from(&vecs);
-            return Ok(Some(vecs));
+        (positives, negatives)
+    }
+
+    fn score_similar_signals(
+        &self,
+        query: &Query,
+        positives: &[Vec<f32>],
+        negatives: &[Vec<f32>],
+        text_anchor_ready: bool,
+        excluded: &[PathBuf],
+        signal_depth: usize,
+    ) -> (usize, Vec<Hit>, Vec<Hit>) {
+        let Some(vec_store) = self.vectors.as_ref() else {
+            return (0, Vec::new(), Vec::new());
+        };
+        let indexed = vec_store.indexed_count(query.kind);
+        let text_anchor = text_anchor_ready.then_some(self.last_query_vec.as_slice());
+        let similar_hits = score_seed_algebra(
+            &vec_store.slab,
+            positives,
+            negatives,
+            text_anchor,
+            excluded,
+            query.kind,
+            query.options.sensitivity.similar_min_score(),
+            signal_depth,
+        );
+        let mut text_semantic = Vec::new();
+        if text_anchor_ready && !positives.is_empty() {
+            text_semantic = vec_store.slab.rank_semantic(
+                &self.last_query_vec,
+                query.kind,
+                query.options.sensitivity.semantic_min_score(),
+                signal_depth,
+            );
+            text_semantic.retain(|hit| !excluded.contains(&hit.path));
         }
-        Ok(None)
+        (indexed, similar_hits, text_semantic)
     }
 
     fn run_similar_query(
         &mut self,
         query: &Query,
-        seed_path: &Path,
         cancel: &Arc<AtomicBool>,
         log: Option<&Journal>,
         publish: &mut impl FnMut(Results),
     ) -> Result<()> {
         let started = Instant::now();
+        let excluded = query.excluded_paths();
         let limit = query.options.limit.count();
         let signal_depth = limit.max(SIGNAL_LIMIT);
         let (mut filenames, mut fts_hits, _) = phase1_lexical_live(
@@ -954,48 +1102,29 @@ impl HybridSession {
             &mut self.memory_fts,
             cancel,
         )?;
-        filenames.retain(|item| item.hit.path != seed_path);
-        fts_hits.retain(|item| item.hit.path != seed_path);
+        filenames.retain(|item| !excluded.contains(&item.hit.path));
+        fts_hits.retain(|item| !excluded.contains(&item.hit.path));
 
         self.ensure_vectors_loaded()?;
-        let seed_vecs = self.resolve_seed_vectors(seed_path, cancel)?;
-        let vec_store = self.vectors.as_ref();
-        let indexed = vec_store.map_or(0, |v| v.indexed_count(query.kind));
-        let similar_hits = match (vec_store, seed_vecs.as_deref()) {
-            (Some(store), Some(vecs)) if !store.slab.is_empty() => store.slab.rank_similar(
-                vecs,
-                seed_path,
-                query.kind,
-                query.options.sensitivity.similar_min_score(),
-                signal_depth,
-            ),
-            _ => Vec::new(),
-        };
-
-        let mut text_semantic = Vec::new();
-        if self.model_ready
-            && query.options.mode.includes_semantic()
-            && !query.text.trim().is_empty()
-            && let (Some(store), Some(vec_store)) = (self.store.clone(), self.vectors.as_ref())
-            && !vec_store.slab.is_empty()
-        {
-            if self.lease.is_none() {
-                self.lease = Some(pack::lease(&store)?);
+        let mut positives = Vec::new();
+        let mut negatives = Vec::new();
+        for seed in &query.seeds {
+            if let Some(vecs) = self.resolve_seed_target(&seed.target, cancel)? {
+                match seed.polarity {
+                    SeedPolarity::Positive => positives.push(vecs),
+                    SeedPolarity::Negative => negatives.push(vecs),
+                }
             }
-            if self.last_query_text.as_deref() != Some(query.text.as_str()) {
-                let shared = actor::for_store(&store, self.settings);
-                self.last_query_vec = shared.encode_query(&query.text)?;
-                self.last_query_text = Some(query.text.clone());
-            }
-            text_semantic = vec_store.slab.rank_semantic(
-                &self.last_query_vec,
-                query.kind,
-                query.options.sensitivity.semantic_min_score(),
-                signal_depth,
-            );
-            text_semantic.retain(|hit| hit.path != seed_path);
         }
-
+        let text_anchor_ready = self.encode_text_anchor(query)?;
+        let (indexed, similar_hits, text_semantic) = self.score_similar_signals(
+            query,
+            &positives,
+            &negatives,
+            text_anchor_ready,
+            &excluded,
+            signal_depth,
+        );
         let fused = filter_hits_metadata(
             fuse_rrf_with_similar(
                 &filenames,
@@ -1024,6 +1153,7 @@ impl HybridSession {
             log.event(
                 "hybrid_similar",
                 json!({
+                    "seeds": query.seeds.len(),
                     "similar": similar_hits.len(),
                     "text_semantic": text_semantic.len(),
                     "ms": started.elapsed().as_millis(),
@@ -1050,8 +1180,8 @@ impl HybridSession {
             self.last_published_signature = (0, Vec::new());
             return Ok(false);
         }
-        if let Some(seed_path) = query.seed.clone() {
-            self.run_similar_query(query, &seed_path, cancel, log, publish)?;
+        if query.has_seeds() {
+            self.run_similar_query(query, cancel, log, publish)?;
             return Ok(false);
         }
 
@@ -1332,10 +1462,7 @@ impl HybridSession {
     fn refresh_from_committed(&mut self, query: &Query, publish: &mut impl FnMut(Results)) {
         self.pending_commit_refresh = false;
         self.last_commit_refresh = Instant::now();
-        if query.is_empty() {
-            return;
-        }
-        if !query.options.mode.includes_semantic() && query.seed.is_none() {
+        if query.is_empty() || (!query.options.mode.includes_semantic() && !query.has_seeds()) {
             return;
         }
         let Some(vec_store) = self.vectors.as_ref() else {
@@ -1344,29 +1471,22 @@ impl HybridSession {
         let limit = query.options.limit.count();
         let signal_depth = limit.max(SIGNAL_LIMIT);
         let indexed = vec_store.indexed_count(query.kind);
-        let fused = if let Some(seed_path) = query.seed.as_deref() {
-            if self.last_seed_vecs.is_empty() {
+        let fused = if query.has_seeds() {
+            let (positives, negatives) = self.resolve_cached_seeds(query);
+            if positives.is_empty() && negatives.is_empty() {
                 return;
             }
-            let similar = vec_store.slab.rank_similar(
-                &self.last_seed_vecs,
-                seed_path,
-                query.kind,
-                query.options.sensitivity.similar_min_score(),
+            let excluded = query.excluded_paths();
+            let text_anchor_ready =
+                !query.text.trim().is_empty() && !self.last_query_vec.is_empty();
+            let (_, similar, text_sem) = self.score_similar_signals(
+                query,
+                &positives,
+                &negatives,
+                text_anchor_ready,
+                &excluded,
                 signal_depth,
             );
-            let text_sem = if !query.text.trim().is_empty() && !self.last_query_vec.is_empty() {
-                let mut s = vec_store.slab.rank_semantic(
-                    &self.last_query_vec,
-                    query.kind,
-                    query.options.sensitivity.semantic_min_score(),
-                    signal_depth,
-                );
-                s.retain(|h| h.path != seed_path);
-                s
-            } else {
-                Vec::new()
-            };
             filter_hits_metadata(
                 fuse_rrf_with_similar(
                     &self.last_filenames,
@@ -1441,11 +1561,9 @@ impl HybridSession {
                     flushed = true;
                 }
                 Read::Committed(delta) => {
-                    if let Some(seed) = self.last_seed_path.as_deref()
-                        && delta.iter().any(|entry| entry.hit.path == seed)
-                    {
-                        self.last_seed_path = None;
-                        self.last_seed_vecs.clear();
+                    for entry in &delta {
+                        self.seed_cache
+                            .remove(&SeedTarget::File(entry.hit.path.clone()));
                     }
                     let has_non_image = delta.iter().any(|e| e.hit.kind != MediaKind::Image);
                     if let Some(vec_store) = self.vectors.as_mut() {
@@ -1457,11 +1575,8 @@ impl HybridSession {
                     committed_any = true;
                 }
                 Read::Reconciled(ReconcileDelta::Pruned(paths)) => {
-                    if let Some(seed) = self.last_seed_path.as_deref()
-                        && paths.iter().any(|p| p == seed)
-                    {
-                        self.last_seed_path = None;
-                        self.last_seed_vecs.clear();
+                    for p in &paths {
+                        self.seed_cache.remove(&SeedTarget::File(p.clone()));
                     }
                     self.memory_fts.clear();
                     if let Some(vec_store) = self.vectors.as_mut() {
@@ -1473,8 +1588,8 @@ impl HybridSession {
                     }
                 }
                 Read::Reconciled(ReconcileDelta::ReloadAll) => {
-                    self.last_seed_path = None;
-                    self.last_seed_vecs.clear();
+                    self.seed_cache
+                        .retain(|target, _| !matches!(target, SeedTarget::File(_)));
                     self.memory_fts.clear();
                     reload = true;
                     reconciled_changed = true;
@@ -2482,7 +2597,9 @@ mod tests {
             &Query {
                 text: String::new(),
                 kind: KindFilter::All,
-                seed: Some(seed_wav.clone()),
+                seeds: vec![super::super::results::SeedTerm::positive_file(
+                    seed_wav.clone(),
+                )],
                 ..Query::default()
             },
             &mut memory_fts,
@@ -2559,7 +2676,9 @@ mod tests {
             &Query {
                 text: String::new(),
                 kind: KindFilter::Audio,
-                seed: Some(seed_wav.clone()),
+                seeds: vec![super::super::results::SeedTerm::positive_file(
+                    seed_wav.clone(),
+                )],
                 ..Query::default()
             },
             &mut memory_fts,
@@ -2578,7 +2697,9 @@ mod tests {
             &Query {
                 text: String::new(),
                 kind: KindFilter::Images,
-                seed: Some(seed_wav.clone()),
+                seeds: vec![super::super::results::SeedTerm::positive_file(
+                    seed_wav.clone(),
+                )],
                 ..Query::default()
             },
             &mut memory_fts,
@@ -2597,7 +2718,7 @@ mod tests {
             &Query {
                 text: "synthesis patch notes".into(),
                 kind: KindFilter::All,
-                seed: Some(seed_wav),
+                seeds: vec![super::super::results::SeedTerm::positive_file(seed_wav)],
                 ..Query::default()
             },
             &mut memory_fts,
@@ -2716,7 +2837,7 @@ mod tests {
             query: Query {
                 text: String::new(),
                 kind: KindFilter::Audio,
-                seed: Some(seed.clone()),
+                seeds: vec![super::super::results::SeedTerm::positive_file(seed.clone())],
                 ..Query::default()
             },
             immediate: true,
@@ -2738,7 +2859,7 @@ mod tests {
                 query: Query {
                     text: String::new(),
                     kind: KindFilter::All,
-                    seed: Some(seed),
+                    seeds: vec![super::super::results::SeedTerm::positive_file(seed)],
                     ..Query::default()
                 },
                 epoch: None,
@@ -2758,6 +2879,85 @@ mod tests {
         assert_eq!(published[1].hits.len(), 1, "Audio modality narrows cleanly");
         assert_eq!(published[1].hits[0].path, audio);
         assert_eq!(published[1].hits[0].provenance.score_pct, Some(90));
+    }
+
+    #[test]
+    fn find_similar_cached_blends_positive_and_subtracts_negative_seeds() {
+        use super::super::results::{SeedPolarity, SeedTerm};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = store_dir.path();
+        let profile = super::super::resolve_profile(Some(store), None);
+
+        let pos_a = root.join("pos_a.wav");
+        let pos_b = root.join("pos_b.wav");
+        let neg = root.join("neg.wav");
+        let target_blend = root.join("blend.wav");
+        let near_neg = root.join("near_neg.wav");
+        for f in [&pos_a, &pos_b, &neg, &target_blend, &near_neg] {
+            std::fs::write(f, b"data").unwrap();
+        }
+
+        let vec3 = |a: f32, b: f32, c: f32| -> Vec<f32> {
+            let mut v = vec![0.0_f32; WIDTH];
+            let norm = (a * a + b * b + c * c).sqrt();
+            v[0] = a / norm;
+            v[1] = b / norm;
+            v[2] = c / norm;
+            v
+        };
+        super::super::seed_vectors_for_test(
+            store,
+            &root,
+            &[
+                (&pos_a, vec3(1.0, 0.0, 0.0), Vec::new()),
+                (&pos_b, vec3(0.0, 1.0, 0.0), Vec::new()),
+                (&neg, vec3(0.0, 0.0, 1.0), Vec::new()),
+                (&target_blend, vec3(0.7, 0.7, 0.0), Vec::new()),
+                (&near_neg, vec3(0.5, 0.5, 0.8), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap();
+        let mut memory_fts = fts::MemoryFts::new();
+        let cancel = AtomicBool::new(false);
+
+        let out = find_similar_cached(
+            Some(store),
+            profile,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &Query {
+                text: String::new(),
+                kind: KindFilter::All,
+                seeds: vec![
+                    SeedTerm::positive_file(pos_a.clone()),
+                    SeedTerm::positive_file(pos_b.clone()),
+                    SeedTerm::file(neg.clone(), SeedPolarity::Negative),
+                ],
+                ..Query::default()
+            },
+            &mut memory_fts,
+            &cancel,
+        )
+        .unwrap();
+
+        let paths: Vec<_> = out.hits.iter().map(|h| h.path.clone()).collect();
+        assert!(!paths.contains(&pos_a));
+        assert!(!paths.contains(&pos_b));
+        assert!(!paths.contains(&neg));
+        assert_eq!(
+            paths.first(),
+            Some(&target_blend),
+            "positive blend minus negative seed must rank pure blend first"
+        );
+        if let Some(neg_pos) = paths.iter().position(|p| p == &near_neg) {
+            assert!(neg_pos > 0);
+        }
     }
 
     #[test]

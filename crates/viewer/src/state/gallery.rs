@@ -209,7 +209,7 @@ impl AppState {
         if self.presenting {
             self.presenting = false;
         }
-        self.search_seed = Some(path.clone());
+        self.search_seeds = vec![crate::search::SeedTerm::positive_file(path.clone())];
         self.pending_similar = Some(path);
         self.view = StageView::Search;
         self.record(Record::Add);
@@ -221,12 +221,17 @@ impl AppState {
         self.pending_similar.take()
     }
 
-    pub(crate) fn search_seed(&self) -> Option<&std::path::Path> {
-        self.search_seed.as_deref()
+    pub(crate) fn search_seeds(&self) -> &[crate::search::SeedTerm] {
+        &self.search_seeds
     }
 
-    pub(crate) fn clear_search_seed(&mut self, cx: &mut Context<Self>) {
-        if self.search_seed.take().is_some() {
+    pub(crate) fn sync_search_seeds(
+        &mut self,
+        seeds: Vec<crate::search::SeedTerm>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_seeds != seeds {
+            self.search_seeds = seeds;
             if self.view == StageView::Search {
                 self.record(Record::Replace);
             }

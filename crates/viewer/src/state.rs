@@ -225,8 +225,9 @@ pub struct AppState {
     pending_link: Option<folders::PendingLink>,
     pending_match: Option<PendingMatch>,
     pending_seek: Option<PendingSeek>,
-    /// Active example file seeded into Stage Search ("Find Similar"), mirrored for history.
-    search_seed: Option<PathBuf>,
+    /// Active example seeds in Stage Search ("Find Similar" and vector algebra),
+    /// mirrored for navigation history.
+    search_seeds: Vec<crate::search::SeedTerm>,
     /// Example file queued by `find_similar` for `StageSearch` to pick up.
     pending_similar: Option<PathBuf>,
     /// The tile with keyboard focus in the gallery, by node.
@@ -345,7 +346,7 @@ impl AppState {
             pending_link: None,
             pending_match: None,
             pending_seek: None,
-            search_seed: None,
+            search_seeds: Vec::new(),
             pending_similar: None,
             tile: None,
             tile_at: 0,

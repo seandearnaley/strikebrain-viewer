@@ -4,7 +4,10 @@ use explorer::{
 };
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest as _, Sha256};
 
 pub(super) const LIMIT: usize = 100;
 const NANOS_PER_DAY: i64 = 86_400 * 1_000_000_000;
@@ -311,19 +314,131 @@ pub(crate) fn unix_now_ns() -> i64 {
         .unwrap_or(0)
 }
 
+/// Steering polarity for one semantic seed term in Stage Search.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SeedPolarity {
+    /// Pull results toward this seed (`+`).
+    #[default]
+    Positive,
+    /// Push results away from this seed (`−`).
+    Negative,
+}
+
+impl SeedPolarity {
+    /// Flips `Positive` to `Negative` and vice versa.
+    #[must_use]
+    pub(crate) const fn toggle(self) -> Self {
+        match self {
+            Self::Positive => Self::Negative,
+            Self::Negative => Self::Positive,
+        }
+    }
+}
+
+/// Source target of a semantic seed: either a file on disk or a pasted
+/// clipboard image held in memory.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum SeedTarget {
+    File(PathBuf),
+    ClipboardImage {
+        id: u64,
+        label: String,
+        bytes: Arc<Vec<u8>>,
+    },
+}
+
+impl SeedTarget {
+    pub(crate) fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::File(path) => Some(path.as_path()),
+            Self::ClipboardImage { .. } => None,
+        }
+    }
+
+    pub(crate) fn display_name(&self) -> String {
+        match self {
+            Self::File(path) => path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned),
+            Self::ClipboardImage { label, .. } => label.clone(),
+        }
+    }
+
+    pub(crate) fn requires_media_encoder(&self) -> bool {
+        match self {
+            Self::File(path) => MediaKind::from_path(path) != MediaKind::Text,
+            Self::ClipboardImage { .. } => true,
+        }
+    }
+}
+
+/// One positive (`+`) or negative (`−`) semantic steering seed in a [`Query`].
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct SeedTerm {
+    pub target: SeedTarget,
+    pub polarity: SeedPolarity,
+}
+
+impl SeedTerm {
+    pub(crate) const fn positive_file(path: PathBuf) -> Self {
+        Self {
+            target: SeedTarget::File(path),
+            polarity: SeedPolarity::Positive,
+        }
+    }
+
+    pub(crate) const fn file(path: PathBuf, polarity: SeedPolarity) -> Self {
+        Self {
+            target: SeedTarget::File(path),
+            polarity,
+        }
+    }
+
+    pub(crate) fn clipboard_image(bytes: Vec<u8>) -> Self {
+        let digest = Sha256::digest(&bytes);
+        let id = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        Self {
+            target: SeedTarget::ClipboardImage {
+                id,
+                label: "Clipboard image".into(),
+                bytes: Arc::new(bytes),
+            },
+            polarity: SeedPolarity::Positive,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Query {
     pub text: String,
     pub kind: KindFilter,
-    /// Optional example file path for cross-modal "Find Similar" search.
-    pub seed: Option<PathBuf>,
+    /// Ordered positive (`+`) and negative (`−`) example seeds for cross-modal
+    /// "Find Similar" and vector-algebra steering.
+    pub seeds: Vec<SeedTerm>,
     /// Match mode, semantic threshold, metadata filters, and result cap.
     pub options: SearchOptions,
 }
 
 impl Query {
     pub(crate) fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.seed.is_none()
+        self.text.trim().is_empty() && self.seeds.is_empty()
+    }
+
+    pub(crate) fn has_seeds(&self) -> bool {
+        !self.seeds.is_empty()
+    }
+
+    pub(crate) fn excluded_paths(&self) -> Vec<PathBuf> {
+        self.seeds
+            .iter()
+            .filter_map(|s| s.target.file_path().map(Path::to_path_buf))
+            .collect()
     }
 }
 
