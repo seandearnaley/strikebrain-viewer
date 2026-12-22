@@ -45,6 +45,7 @@ mod cache;
 mod find;
 mod folder;
 pub(crate) mod gallery;
+mod grouping;
 mod images;
 mod links;
 pub(crate) mod load;
@@ -474,18 +475,19 @@ impl Stage {
             let (state, eng) = (state.clone(), audio_engine.clone());
             cx.new(|cx| VideoView::new(state, eng, cx))
         };
-        let gallery = {
-            let (state, focus, disk_cache, eng) = (
-                state.clone(),
-                focus_handle.clone(),
-                disk_cache.clone(),
-                audio_engine.clone(),
-            );
-            cx.new(|cx| Gallery::new(state, focus, disk_cache, eng, cx))
-        };
         let search_store = session.search_dir.clone();
         let search_profile =
             crate::search::resolve_profile(search_store.as_deref(), session.model_profile);
+        let gallery = {
+            let (state, focus, store, disk_cache, eng) = (
+                state.clone(),
+                focus_handle.clone(),
+                search_store.clone(),
+                disk_cache.clone(),
+                audio_engine.clone(),
+            );
+            cx.new(|cx| Gallery::new(state, focus, store, search_profile, disk_cache, eng, cx))
+        };
         let storage = {
             let (state, focus, store, cache) = (
                 state.clone(),
@@ -582,6 +584,11 @@ impl Stage {
         &self.search
     }
 
+    #[cfg(test)]
+    pub(crate) fn gallery(&self) -> &Entity<Gallery> {
+        &self.gallery
+    }
+
     pub(crate) fn forward_index_event(
         &mut self,
         event: &crate::explorer_panel::IndexEvent,
@@ -590,6 +597,8 @@ impl Stage {
         if let crate::explorer_panel::IndexEvent::ModelState { settings, .. } = event {
             self.search_profile = settings.profile;
         }
+        self.gallery
+            .update(cx, |gallery, cx| gallery.handle_index_event(event, cx));
         self.storage
             .update(cx, |storage, cx| storage.handle_index_event(event, cx));
         self.search

@@ -2,6 +2,7 @@
 //! the engine's order directly unless a filter needs a subset of it.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use explorer::{Direction, Explorer, Kind, NodeId, Sort, SortKey, format_size};
 use gpui_kit::assets::IconName as Icons;
@@ -15,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::columns::{self, Columns};
+use crate::stage::grouping::ResultGrouping;
 use crate::state::{AppState, FolderLayout, TileCrop};
 use crate::theme::TABULAR_FIGURES;
 
@@ -111,6 +113,13 @@ impl Folder {
     }
 }
 
+pub(super) type GroupingSelectFn = Rc<dyn Fn(ResultGrouping, &mut App)>;
+
+pub(super) struct GroupingControl {
+    pub(super) active: ResultGrouping,
+    pub(super) on_select: GroupingSelectFn,
+}
+
 pub(super) struct Toolbar {
     pub(super) sort: Sort,
     pub(super) crop: TileCrop,
@@ -118,6 +127,7 @@ pub(super) struct Toolbar {
     pub(super) count_override: Option<String>,
     pub(super) folder: Option<FolderToolbar>,
     pub(super) density: Option<Entity<SliderState>>,
+    pub(super) grouping: Option<GroupingControl>,
     pub(super) state: Entity<AppState>,
 }
 
@@ -209,6 +219,42 @@ fn toolbar_count(count: usize, folder: Option<FolderToolbar>) -> String {
     }
 }
 
+fn grouping_button(ctrl: GroupingControl, cx: &App) -> impl IntoElement + use<> {
+    let active = ctrl.active;
+    let is_active = active != ResultGrouping::None;
+    let theme = cx.theme();
+    let on_select = ctrl.on_select;
+    Button::new("gallery-grouping")
+        .ghost()
+        .small()
+        .compact()
+        .selected(is_active)
+        .icon(
+            Icon::new(Icons::Layers)
+                .size_3p5()
+                .text_color(if is_active {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                }),
+        )
+        .label(active.label())
+        .accessibility_label(format!("Grouping: {}", active.menu_label()))
+        .tooltip("Group tiles by similarity or topic")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            menu = menu.label("Group Tiles");
+            for mode in ResultGrouping::ALL {
+                let on_select = Rc::clone(&on_select);
+                menu = menu.item(
+                    PopupMenuItem::new(mode.menu_label())
+                        .checked(active == mode)
+                        .on_click(move |_, _, cx| on_select(mode, cx)),
+                );
+            }
+            menu
+        })
+}
+
 fn crop_button(crop: TileCrop, state: Entity<AppState>) -> impl IntoElement + use<> {
     let (label, tip) = match crop {
         TileCrop::Fit => ("Fit", "Fit thumbnails inside frame (click for Fill)"),
@@ -233,6 +279,7 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
         count_override,
         folder,
         density,
+        grouping,
         state,
     } = bar;
     let is_list = folder.is_some_and(|f| f.layout == FolderLayout::List);
@@ -293,6 +340,10 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
         .when(!is_list && !is_storage, |row| {
             row.child(crop_button(crop, state.clone()))
         })
+        .when_some(
+            (!is_list && !is_storage).then_some(grouping).flatten(),
+            |row, ctrl| row.child(grouping_button(ctrl, cx)),
+        )
         .when_some(folder, |row, folder| {
             row.child(
                 Button::new("folder-filter")

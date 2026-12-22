@@ -211,19 +211,42 @@ fn capped_items(
     items
 }
 
+/// Squarifies indexed positive weights (sorted largest-first) inside `(x, y, w, h)`,
+/// returning `(input_index, (x, y, w, h))` with exact area conservation.
+pub(super) fn squarify_weights(
+    weights: &[f64],
+    bounds: (f32, f32, f32, f32),
+) -> Vec<(usize, (f32, f32, f32, f32))> {
+    let items: Vec<(usize, f64)> = weights
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, w)| w > 0.0)
+        .collect();
+    squarify_generic(&items, bounds)
+}
+
 /// Squarifies `items` (sorted largest-first) inside `(x, y, w, h)`.
+fn squarify(items: &[Item], bounds: (f32, f32, f32, f32)) -> Vec<(Item, (f32, f32, f32, f32))> {
+    let keyed: Vec<(Item, f64)> = items.iter().map(|&item| (item, item.weight)).collect();
+    squarify_generic(&keyed, bounds)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "screen coordinates in pixels are comfortably within f32"
 )]
-fn squarify(items: &[Item], bounds: (f32, f32, f32, f32)) -> Vec<(Item, (f32, f32, f32, f32))> {
+fn squarify_generic<T: Copy>(
+    items: &[(T, f64)],
+    bounds: (f32, f32, f32, f32),
+) -> Vec<(T, (f32, f32, f32, f32))> {
     let (mut left, mut top, mut width, mut height) = (
         f64::from(bounds.0),
         f64::from(bounds.1),
         f64::from(bounds.2),
         f64::from(bounds.3),
     );
-    let mut remaining_weight: f64 = items.iter().map(|i| i.weight).sum();
+    let mut remaining_weight: f64 = items.iter().map(|&(_, w)| w).sum();
     if remaining_weight <= 0.0 || width <= 0.0 || height <= 0.0 {
         return Vec::new();
     }
@@ -233,17 +256,17 @@ fn squarify(items: &[Item], bounds: (f32, f32, f32, f32)) -> Vec<(Item, (f32, f3
     while idx < items.len() && width > 0.0 && height > 0.0 && remaining_weight > 0.0 {
         let short = width.min(height);
         let area_scale = (width * height) / remaining_weight;
-        let mut row: Vec<Item> = Vec::new();
+        let mut row: Vec<(T, f64)> = Vec::new();
         let mut row_area = 0.0;
         let mut best_worst = f64::INFINITY;
 
         while idx < items.len() {
             let candidate = items[idx];
-            let cand_area = candidate.weight * area_scale;
+            let cand_area = candidate.1 * area_scale;
             let new_sum = row_area + cand_area;
             let mut worst = 0.0_f64;
-            for item in row.iter().chain(std::iter::once(&candidate)) {
-                let area = item.weight * area_scale;
+            for &(_, weight) in row.iter().chain(std::iter::once(&candidate)) {
+                let area = weight * area_scale;
                 if area <= 0.0 {
                     continue;
                 }
@@ -262,21 +285,21 @@ fn squarify(items: &[Item], bounds: (f32, f32, f32, f32)) -> Vec<(Item, (f32, f3
             }
         }
 
-        let row_weight: f64 = row.iter().map(|i| i.weight).sum();
+        let row_weight: f64 = row.iter().map(|&(_, w)| w).sum();
         if row_area <= 0.0 || row_weight <= 0.0 {
             break;
         }
         if width >= height {
             let strip_w = (row_area / height).min(width);
             let mut cursor_y = top;
-            for (pos, item) in row.iter().enumerate() {
+            for (pos, &(item, weight)) in row.iter().enumerate() {
                 let item_h = if pos + 1 == row.len() {
                     (top + height - cursor_y).max(0.0)
                 } else {
-                    ((item.weight / row_weight) * height).max(0.0)
+                    ((weight / row_weight) * height).max(0.0)
                 };
                 out.push((
-                    *item,
+                    item,
                     (left as f32, cursor_y as f32, strip_w as f32, item_h as f32),
                 ));
                 cursor_y += item_h;
@@ -286,14 +309,14 @@ fn squarify(items: &[Item], bounds: (f32, f32, f32, f32)) -> Vec<(Item, (f32, f3
         } else {
             let strip_h = (row_area / width).min(height);
             let mut cursor_x = left;
-            for (pos, item) in row.iter().enumerate() {
+            for (pos, &(item, weight)) in row.iter().enumerate() {
                 let item_w = if pos + 1 == row.len() {
                     (left + width - cursor_x).max(0.0)
                 } else {
-                    ((item.weight / row_weight) * width).max(0.0)
+                    ((weight / row_weight) * width).max(0.0)
                 };
                 out.push((
-                    *item,
+                    item,
                     (cursor_x as f32, top as f32, item_w as f32, strip_h as f32),
                 ));
                 cursor_x += item_w;
