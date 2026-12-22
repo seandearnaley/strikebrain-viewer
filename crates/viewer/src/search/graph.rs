@@ -32,10 +32,6 @@ const GRAPH_SHORTLIST: usize = 256;
 
 /// Sensitivity presets for perceptual near-duplicate clustering (`STR-67`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by STR-67 Duplicates tab UI")
-)]
 pub(crate) enum DuplicateSensitivity {
     /// Strict perceptual match (`>= 0.97` cosine): nearly identical frames/renders.
     Strict,
@@ -46,11 +42,8 @@ pub(crate) enum DuplicateSensitivity {
     Broad,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by STR-67 Duplicates tab UI")
-)]
 impl DuplicateSensitivity {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 3] = [Self::Strict, Self::Balanced, Self::Broad];
 
     pub(crate) const fn threshold(self) -> f32 {
@@ -85,13 +78,6 @@ pub(crate) struct NeighborGraph {
 
 /// One file inside a detected perceptual near-duplicate group.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by STR-67 Duplicates tab and STR-68 stacks"
-    )
-)]
 pub(crate) struct DuplicateMember {
     pub path: PathBuf,
     pub kind: MediaKind,
@@ -104,13 +90,6 @@ pub(crate) struct DuplicateMember {
 /// One perceptual near-duplicate cluster with an automatically recommended
 /// keeper and exact reclaimable byte count.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by STR-67 Duplicates tab and STR-68 stacks"
-    )
-)]
 pub(crate) struct DuplicateGroup {
     pub id: usize,
     pub kind: MediaKind,
@@ -157,10 +136,6 @@ pub(crate) struct TopicCluster {
 
 /// Loads all indexed centroids under `scope` across matching open `roots` into
 /// a sorted list of [`CentroidItem`]s.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by STR-67 Duplicates and STR-68 Topics")
-)]
 pub(crate) fn load_scope_centroids(
     store: &Path,
     profile: ModelProfile,
@@ -278,13 +253,6 @@ pub(crate) fn build_knn_graph(items: &[CentroidItem], k: usize, min_score: f32) 
 
 /// Detects perceptual near-duplicate groups among same-modality files whose
 /// centroid cosine similarity meets or exceeds `min_similarity`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by STR-67 Duplicates tab and STR-68 stacks"
-    )
-)]
 pub(crate) fn detect_near_duplicates(
     items: &[CentroidItem],
     min_similarity: f32,
