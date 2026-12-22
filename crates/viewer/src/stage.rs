@@ -483,13 +483,18 @@ impl Stage {
             );
             cx.new(|cx| Gallery::new(state, focus, disk_cache, eng, cx))
         };
-        let storage = {
-            let (state, focus) = (state.clone(), focus_handle.clone());
-            cx.new(|cx| StorageView::new(state, focus, cx))
-        };
         let search_store = session.search_dir.clone();
         let search_profile =
             crate::search::resolve_profile(search_store.as_deref(), session.model_profile);
+        let storage = {
+            let (state, focus, store, cache) = (
+                state.clone(),
+                focus_handle.clone(),
+                search_store.clone(),
+                disk_cache.clone(),
+            );
+            cx.new(|cx| StorageView::new(state, focus, store, search_profile, cache, cx))
+        };
         let search = {
             let (state, eng, cache) = (state.clone(), audio_engine.clone(), disk_cache.clone());
             cx.new(|cx| StageSearch::new(state, session, cache, eng, window, cx))
@@ -585,6 +590,8 @@ impl Stage {
         if let crate::explorer_panel::IndexEvent::ModelState { settings, .. } = event {
             self.search_profile = settings.profile;
         }
+        self.storage
+            .update(cx, |storage, cx| storage.handle_index_event(event, cx));
         self.search
             .update(cx, |search, cx| search.handle_index_event(event, cx));
     }

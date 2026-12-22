@@ -6,6 +6,7 @@
 //! and sortable Top Files.
 
 mod charts;
+mod duplicates;
 mod tables;
 mod treemap;
 mod volume;
@@ -93,6 +94,7 @@ enum StorageTab {
     Charts,
     Extensions,
     TopFiles,
+    Duplicates,
 }
 
 /// Cached completed report for one scanned root.
@@ -143,6 +145,9 @@ pub(crate) struct StorageView {
     scan_task: Option<Task<()>>,
     stream_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
+    search_store: Option<PathBuf>,
+    search_profile: crate::ModelProfile,
+    duplicates: duplicates::DuplicatesState,
     _subscriptions: [Subscription; 2],
 }
 
@@ -169,13 +174,23 @@ impl StorageView {
     pub(crate) fn new(
         state: Entity<AppState>,
         stage_focus: FocusHandle,
+        search_store: Option<PathBuf>,
+        search_profile: crate::ModelProfile,
+        disk_cache: Option<Arc<super::gallery::disk_cache::DiskCache>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&state, |this, _, cx| this.sync(cx));
         let library = cx.subscribe(&state, |this, _, event: &LibraryChange, cx| {
             this.handle_library_change(event, cx);
         });
+        cx.on_release(|this, cx| {
+            for image in this.duplicates.drain_thumbs() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         let split = cx.new(|_| ResizableState::default());
+        let svg = cx.svg_renderer();
         let mut this = Self {
             state,
             stage_focus,
@@ -214,10 +229,37 @@ impl StorageView {
             scan_task: None,
             stream_task: None,
             progress_task: None,
+            search_store,
+            search_profile,
+            duplicates: duplicates::DuplicatesState::new(disk_cache, svg),
             _subscriptions: [observe, library],
         };
         this.sync(cx);
         this
+    }
+
+    pub(crate) fn handle_index_event(
+        &mut self,
+        event: &crate::explorer_panel::IndexEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            crate::explorer_panel::IndexEvent::ModelState { settings, .. } => {
+                if self.search_profile != settings.profile {
+                    self.search_profile = settings.profile;
+                    self.duplicates.invalidate_index();
+                    cx.notify();
+                }
+            }
+            crate::explorer_panel::IndexEvent::Committed(_)
+            | crate::explorer_panel::IndexEvent::Reconciled(_) => {
+                self.duplicates.invalidate_index();
+                if self.tab == StorageTab::Duplicates {
+                    cx.notify();
+                }
+            }
+            crate::explorer_panel::IndexEvent::StopSearch(_) => {}
+        }
     }
 
     /// Cancels any unfinished background scan when leaving Storage view, while
@@ -730,6 +772,11 @@ impl StorageView {
                 Some(report.abs_path(self.selected))
             }
             StorageTab::Extensions => Some(report.abs_path(self.selected)),
+            StorageTab::Duplicates => self
+                .duplicates
+                .groups
+                .get(self.duplicates.selected_group)
+                .map(|group| group.keeper.path.clone()),
         }
     }
 
@@ -749,6 +796,7 @@ impl StorageView {
             StorageTab::TopFiles => {
                 tables::sorted_top_files(&report, &filter, self.metric, self.top_sort).len()
             }
+            StorageTab::Duplicates => self.duplicates.groups.len(),
         };
         if len == 0 {
             self.focused_index = None;
@@ -774,6 +822,13 @@ impl StorageView {
             }
             StorageTab::TopFiles => {
                 self.top_files_scroll
+                    .scroll_to_item(next, ScrollStrategy::Nearest);
+            }
+            StorageTab::Duplicates => {
+                self.duplicates.selected_group = next;
+                self.duplicates.selected_candidate = 1;
+                self.duplicates
+                    .scroll
                     .scroll_to_item(next, ScrollStrategy::Nearest);
             }
         }
@@ -810,6 +865,12 @@ impl StorageView {
                 let rows = tables::sorted_top_files(&report, &filter, self.metric, self.top_sort);
                 if let Some(file) = rows.get(ix) {
                     let abs = tables::top_file_abs(&report, &file.rel_path);
+                    self.open_file(&abs, cx);
+                }
+            }
+            StorageTab::Duplicates => {
+                if let Some(group) = self.duplicates.groups.get(ix) {
+                    let abs = group.keeper.path.clone();
                     self.open_file(&abs, cx);
                 }
             }
@@ -1327,6 +1388,7 @@ impl StorageView {
             StorageTab::Charts => 0,
             StorageTab::Extensions => 1,
             StorageTab::TopFiles => 2,
+            StorageTab::Duplicates => 3,
         };
         let tabs = div().id("storage-tabs-wrap").test_support().child(
             TabBar::new("storage-tabs")
@@ -1337,74 +1399,26 @@ impl StorageView {
                     this.tab = match *ix {
                         1 => StorageTab::Extensions,
                         2 => StorageTab::TopFiles,
+                        3 => StorageTab::Duplicates,
                         _ => StorageTab::Charts,
                     };
                     this.focused_index = None;
                     this.hovered_row = None;
+                    if this.tab == StorageTab::Duplicates {
+                        this.ensure_duplicates_loaded(cx);
+                    }
                     cx.notify();
                 }))
-                .children([
-                    Tab::new().label("Charts"),
-                    Tab::new().label("Extensions"),
-                    Tab::new().label("Top Files"),
-                ]),
+                .child(Tab::new().label("Charts"))
+                .child(Tab::new().label("Extensions"))
+                .child(Tab::new().label("Top Files"))
+                .child(Tab::new().label("Duplicates")),
         );
 
-        let chart_controls = (self.tab == StorageTab::Charts).then(|| {
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .when(
-                    self.chart_mode == ChartMode::Pie && self.volume.is_some(),
-                    |row| {
-                        row.child(
-                            Button::new("storage-free-space")
-                                .outline()
-                                .xsmall()
-                                .compact()
-                                .label("Free space")
-                                .selected(self.show_free_space)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_free_space = !this.show_free_space;
-                                    cx.notify();
-                                })),
-                        )
-                    },
-                )
-                .child(
-                    ButtonGroup::new("storage-chart-mode")
-                        .xsmall()
-                        .compact()
-                        .children(
-                            [
-                                (
-                                    "chart-treemap",
-                                    "Treemap",
-                                    Icons::LayoutDashboard,
-                                    ChartMode::Treemap,
-                                ),
-                                ("chart-pie", "Pie", Icons::ChartPie, ChartMode::Pie),
-                                (
-                                    "chart-bar",
-                                    "Bar",
-                                    Icons::ChartBarDecreasing,
-                                    ChartMode::Bar,
-                                ),
-                            ]
-                            .map(|(id, label, icon, mode)| {
-                                Button::new(id)
-                                    .icon(icon)
-                                    .tooltip(label)
-                                    .accessibility_label(label)
-                                    .selected(self.chart_mode == mode)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.chart_mode = mode;
-                                        cx.notify();
-                                    }))
-                            }),
-                        ),
-                )
-        });
+        let chart_controls =
+            (self.tab == StorageTab::Charts).then(|| self.render_chart_controls(cx));
+        let dup_controls =
+            (self.tab == StorageTab::Duplicates).then(|| self.render_duplicates_controls(cx));
 
         h_flex()
             .flex_shrink_0()
@@ -1418,14 +1432,71 @@ impl StorageView {
             .border_color(theme.border.opacity(0.6))
             .child(tabs)
             .children(chart_controls)
+            .children(dup_controls)
+    }
+
+    fn render_chart_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .gap_1p5()
+            .items_center()
+            .when(
+                self.chart_mode == ChartMode::Pie && self.volume.is_some(),
+                |row| {
+                    row.child(
+                        Button::new("storage-free-space")
+                            .outline()
+                            .xsmall()
+                            .compact()
+                            .label("Free space")
+                            .selected(self.show_free_space)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_free_space = !this.show_free_space;
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+            .child(
+                ButtonGroup::new("storage-chart-mode")
+                    .xsmall()
+                    .compact()
+                    .children(
+                        [
+                            (
+                                "chart-treemap",
+                                "Treemap",
+                                Icons::LayoutDashboard,
+                                ChartMode::Treemap,
+                            ),
+                            ("chart-pie", "Pie", Icons::ChartPie, ChartMode::Pie),
+                            (
+                                "chart-bar",
+                                "Bar",
+                                Icons::ChartBarDecreasing,
+                                ChartMode::Bar,
+                            ),
+                        ]
+                        .map(|(id, label, icon, mode)| {
+                            Button::new(id)
+                                .icon(icon)
+                                .tooltip(label)
+                                .accessibility_label(label)
+                                .selected(self.chart_mode == mode)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.chart_mode = mode;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+            )
     }
 
     fn render_body(
-        &self,
+        &mut self,
         report: &Arc<StorageReport>,
         slice: &Arc<StorageSlice>,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let show_ring = self.keyboard_ring && self.stage_focus.is_focused(window);
         let filter = self.active_filter();
@@ -1445,6 +1516,7 @@ impl StorageView {
             StorageTab::TopFiles => {
                 self.render_top_files_tab(report, slice, &filter, show_ring, on_clear_filter, cx)
             }
+            StorageTab::Duplicates => self.render_duplicates_tab(window, cx),
         }
     }
 
@@ -1934,7 +2006,7 @@ impl StorageView {
 
 impl Render for StorageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let bg = cx.theme().background;
         let active_root = current_storage_root(self.state.read(cx));
         let root_stale =
             active_root.is_some() && active_root.as_deref() != self.scan_root.as_deref();
@@ -1979,7 +2051,7 @@ impl Render for StorageView {
             .role(Role::Region)
             .aria_label("Storage usage")
             .size_full()
-            .bg(theme.background)
+            .bg(bg)
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {

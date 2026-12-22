@@ -120,6 +120,32 @@ impl AppState {
         self.toggle_check(id, cx);
     }
 
+    /// Batch-checks all checkable files matching `paths` without leaving the
+    /// current Folder/Storage view (used by Perceptual Near-Duplicates review).
+    pub(crate) fn check_paths_in_folder(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(explorer) = self.explorer.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        for path in paths {
+            let Some(id) = explorer.tree().find_abs(path) else {
+                continue;
+            };
+            if explorer.tree().is_file(id) && explorer.can_check(id) && !explorer.is_selected(id) {
+                explorer.toggle_check(id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.selection_changed();
+            cx.notify();
+        }
+    }
+
     /// Checks the file `id`, if it is not checked, and puts it on the
     /// stage as a check by hand does: a file opened with others. Records no
     /// step: the files opened together are one (see `settle_asked_files`).
