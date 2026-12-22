@@ -343,6 +343,29 @@ fn read_utf8_document(file: &mut File) -> Result<String> {
     String::from_utf8(bytes).context("Unsupported text encoding (expected UTF-8)")
 }
 
+/// Encodes an in-memory clipboard image on demand through the shared [`Actor`]
+/// for zero-import Stage Search queries without writing files to disk.
+pub(super) fn encode_image_bytes(
+    actor: &Actor<LiveBackend>,
+    bytes: &[u8],
+    settings: SearchSettings,
+    media_vectors_enabled: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<f32>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    ensure!(
+        media_vectors_enabled,
+        "Media encoder is not enabled or installed"
+    );
+    ensure!(
+        bytes.len() as u64 <= IMAGE_LIMIT,
+        "Clipboard image exceeds the viewer's size limit"
+    );
+    let tokens = settings.vision_detail.max_tokens();
+    let rgb = decode_oriented_rgb_bytes(bytes, tokens)?;
+    actor.encode_image(rgb, tokens, cancel)
+}
+
 /// Encodes an unindexed seed file on demand through the shared [`Actor`] for
 /// interactive cross-modal "Find Similar" queries without mutating SQLite.
 pub(super) fn encode_seed_vectors(

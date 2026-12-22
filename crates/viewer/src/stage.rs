@@ -447,9 +447,9 @@ impl Stage {
                     }
                 }
                 StateEvent::SearchSeedSynced => {
-                    let seed = state.read(cx).search_seed().map(Path::to_path_buf);
+                    let seeds = state.read(cx).search_seeds().to_vec();
                     this.search
-                        .update(cx, |search, cx| search.sync_seed_from_history(seed, cx));
+                        .update(cx, |search, cx| search.sync_seeds_from_history(seeds, cx));
                 }
                 _ => {}
             },

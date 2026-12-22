@@ -8,7 +8,7 @@
 //! two-stage funnel scans 32-byte binary sign codes to shortlist candidate files
 //! in linear time and reranks every shortlisted file with exact `f16` cosine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use explorer::KindFilter;
@@ -29,6 +29,8 @@ const SHORTLIST_MIN: usize = 512;
 const SHORTLIST_MAX: usize = 4096;
 const COMPACT_MIN_SLOTS: usize = 1024;
 const MAX_DIRECT_SEED_VECTORS: usize = 12;
+const ROCCHIO_ALPHA: f32 = 1.0;
+const ROCCHIO_BETA: f32 = 0.65;
 const TOMBSTONE: u32 = u32::MAX;
 
 const _: () = assert!(WIDTH == 256, "BinaryCode assumes 256-dim embeddings");
@@ -138,6 +140,64 @@ pub(crate) fn centroid_unit_f32(vectors: &[f32]) -> Vec<f32> {
     }
     normalize_in_place(&mut sum);
     sum
+}
+
+/// Combines positive and negative seed embeddings (and an optional text query
+/// anchor) via Rocchio vector algebra: `norm(alpha * mean(v+) - beta * mean(v-))`.
+///
+/// Each input slice may hold one or more packed `WIDTH`-dim vectors; multi-segment
+/// seeds are mean-pooled to a unit centroid before blending so long files do not
+/// drown out single-vector images.
+pub(crate) fn combine_rocchio(
+    positives: &[Vec<f32>],
+    negatives: &[Vec<f32>],
+    text_anchor: Option<&[f32]>,
+) -> Option<Vec<f32>> {
+    let pos_centroids: Vec<Vec<f32>> = positives
+        .iter()
+        .filter(|v| v.len() >= WIDTH)
+        .map(|v| centroid_unit_f32(v))
+        .collect();
+    let neg_centroids: Vec<Vec<f32>> = negatives
+        .iter()
+        .filter(|v| v.len() >= WIDTH)
+        .map(|v| centroid_unit_f32(v))
+        .collect();
+    let anchor = text_anchor.filter(|v| v.len() == WIDTH);
+
+    if pos_centroids.is_empty() && neg_centroids.is_empty() {
+        return anchor.map(<[f32]>::to_vec);
+    }
+
+    let mut combined = vec![0.0_f32; WIDTH];
+    if !pos_centroids.is_empty() {
+        let pos_flat: Vec<f32> = pos_centroids.into_iter().flatten().collect();
+        let pos_mean = centroid_unit_f32(&pos_flat);
+        for (acc, &val) in combined.iter_mut().zip(&pos_mean) {
+            *acc += ROCCHIO_ALPHA * val;
+        }
+    } else if let Some(text_vec) = anchor {
+        for (acc, &val) in combined.iter_mut().zip(text_vec) {
+            *acc += ROCCHIO_ALPHA * val;
+        }
+    }
+
+    if !neg_centroids.is_empty() {
+        let neg_flat: Vec<f32> = neg_centroids.into_iter().flatten().collect();
+        let neg_mean = centroid_unit_f32(&neg_flat);
+        for (acc, &val) in combined.iter_mut().zip(&neg_mean) {
+            *acc -= ROCCHIO_BETA * val;
+        }
+    }
+
+    let norm = combined.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    if !norm.is_finite() || norm <= f32::EPSILON {
+        return None;
+    }
+    for val in &mut combined {
+        *val /= norm;
+    }
+    Some(combined)
 }
 
 fn centroid_unit_f16(vectors: &[f16]) -> [f16; WIDTH] {
@@ -435,7 +495,7 @@ impl VectorSlab {
     ) -> Vec<Hit> {
         self.rank_queries_with_threshold(
             std::slice::from_ref(&query_vec),
-            None,
+            &ExcludeSet::None,
             kind,
             min_score,
             limit,
@@ -444,11 +504,11 @@ impl VectorSlab {
     }
 
     /// Ranks indexed files by cosine similarity to `seed_vectors` (one or more
-    /// packed `WIDTH`-dim unit embeddings), excluding `exclude`.
-    pub(crate) fn rank_similar(
+    /// packed `WIDTH`-dim unit embeddings), excluding every path in `exclude`.
+    pub(crate) fn rank_similar_excluding(
         &self,
         seed_vectors: &[f32],
-        exclude: &Path,
+        exclude: &[PathBuf],
         kind: KindFilter,
         min_score: f32,
         limit: usize,
@@ -469,10 +529,10 @@ impl VectorSlab {
                 .map(AsRef::as_ref)
                 .collect()
         };
-        let exclude_idx = self.positions.get(exclude).copied();
+        let excluded = self.build_exclude_set(exclude);
         self.rank_queries_with_threshold(
             &query_slices,
-            exclude_idx,
+            &excluded,
             kind,
             min_score,
             limit,
@@ -480,10 +540,32 @@ impl VectorSlab {
         )
     }
 
+    fn build_exclude_set(&self, paths: &[PathBuf]) -> ExcludeSet {
+        match paths {
+            [] => ExcludeSet::None,
+            [single] => self
+                .positions
+                .get(single)
+                .copied()
+                .map_or(ExcludeSet::None, ExcludeSet::One),
+            many => {
+                let ids: HashSet<usize> = many
+                    .iter()
+                    .filter_map(|p| self.positions.get(p).copied())
+                    .collect();
+                if ids.is_empty() {
+                    ExcludeSet::None
+                } else {
+                    ExcludeSet::Many(ids)
+                }
+            }
+        }
+    }
+
     fn rank_queries_with_threshold(
         &self,
         queries: &[&[f32]],
-        exclude_idx: Option<usize>,
+        excluded: &ExcludeSet,
         kind: KindFilter,
         min_score: f32,
         limit: usize,
@@ -497,16 +579,16 @@ impl VectorSlab {
             return Vec::new();
         }
         if self.live_vectors >= funnel_threshold {
-            self.rank_funnel(queries, exclude_idx, kind, min_score, limit)
+            self.rank_funnel(queries, excluded, kind, min_score, limit)
         } else {
-            self.rank_exact(queries, exclude_idx, kind, min_score, limit)
+            self.rank_exact(queries, excluded, kind, min_score, limit)
         }
     }
 
     fn rank_exact(
         &self,
         queries: &[&[f32]],
-        exclude_idx: Option<usize>,
+        excluded: &ExcludeSet,
         kind: KindFilter,
         min_score: f32,
         limit: usize,
@@ -515,7 +597,7 @@ impl VectorSlab {
         let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(self.files.len()));
 
         for (file_idx, record) in self.files.iter().enumerate() {
-            if Some(file_idx) == exclude_idx || !self.file_kinds[file_idx].matches_filter(kind) {
+            if excluded.contains(file_idx) || !self.file_kinds[file_idx].matches_filter(kind) {
                 continue;
             }
             let (score, best_vec) = self.best_file_cosine(record, queries, &mut scratch);
@@ -530,7 +612,7 @@ impl VectorSlab {
     fn rank_funnel(
         &self,
         queries: &[&[f32]],
-        exclude_idx: Option<usize>,
+        excluded: &ExcludeSet,
         kind: KindFilter,
         min_score: f32,
         limit: usize,
@@ -547,8 +629,7 @@ impl VectorSlab {
                     continue;
                 }
                 let file_idx = owner as usize;
-                if Some(file_idx) == exclude_idx || !self.file_kinds[file_idx].matches_filter(kind)
-                {
+                if excluded.contains(file_idx) || !self.file_kinds[file_idx].matches_filter(kind) {
                     continue;
                 }
                 #[expect(
@@ -566,8 +647,7 @@ impl VectorSlab {
                     continue;
                 }
                 let file_idx = owner as usize;
-                if Some(file_idx) == exclude_idx || !self.file_kinds[file_idx].matches_filter(kind)
-                {
+                if excluded.contains(file_idx) || !self.file_kinds[file_idx].matches_filter(kind) {
                     continue;
                 }
                 let mut best_d = u32::MAX;
@@ -676,6 +756,23 @@ impl VectorSlab {
     #[cfg(test)]
     pub(super) fn allocated_vector_slots(&self) -> usize {
         self.codes.len()
+    }
+}
+
+enum ExcludeSet {
+    None,
+    One(usize),
+    Many(HashSet<usize>),
+}
+
+impl ExcludeSet {
+    #[inline]
+    fn contains(&self, idx: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(only) => *only == idx,
+            Self::Many(set) => set.contains(&idx),
+        }
     }
 }
 
@@ -800,7 +897,7 @@ mod tests {
 
         let exact = slab.rank_queries_with_threshold(
             &[query.as_slice()],
-            None,
+            &ExcludeSet::None,
             KindFilter::All,
             0.15,
             20,
@@ -811,8 +908,7 @@ mod tests {
         assert_eq!(exact.len(), 20);
         assert_eq!(funnel.len(), 20);
 
-        let exact_paths: std::collections::HashSet<&PathBuf> =
-            exact.iter().map(|h| &h.path).collect();
+        let exact_paths: HashSet<&PathBuf> = exact.iter().map(|h| &h.path).collect();
         let overlap = funnel
             .iter()
             .filter(|h| exact_paths.contains(&h.path))
@@ -917,5 +1013,33 @@ mod tests {
             sim > 0.995,
             "centroid cosine {sim} should match source direction"
         );
+    }
+
+    #[test]
+    fn combine_rocchio_steers_toward_positives_and_away_from_negatives() {
+        let mut axis_a = vec![0.0_f32; WIDTH];
+        axis_a[0] = 1.0;
+        let mut axis_b = vec![0.0_f32; WIDTH];
+        axis_b[1] = 1.0;
+        let ab = blend_unit(&axis_a, &axis_b, 0.5);
+
+        let steered =
+            combine_rocchio(&[ab], &[axis_b.clone()], None).expect("non-zero steered vector");
+        let sim_a: f32 = steered.iter().zip(&axis_a).map(|(x, y)| x * y).sum();
+        let sim_b: f32 = steered.iter().zip(&axis_b).map(|(x, y)| x * y).sum();
+        assert!(
+            sim_a > 0.9 && sim_a > sim_b + 0.8,
+            "expected strong pull toward axis_a ({sim_a:.3}) over axis_b ({sim_b:.3})"
+        );
+
+        let text_steered = combine_rocchio(
+            &[],
+            &[axis_b.clone()],
+            Some(&blend_unit(&axis_a, &axis_b, 0.5)),
+        )
+        .expect("text + negative vector");
+        let t_a: f32 = text_steered.iter().zip(&axis_a).map(|(x, y)| x * y).sum();
+        let t_b: f32 = text_steered.iter().zip(&axis_b).map(|(x, y)| x * y).sum();
+        assert!(t_a > t_b + 0.8);
     }
 }

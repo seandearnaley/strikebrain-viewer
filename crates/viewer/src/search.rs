@@ -33,7 +33,7 @@ pub(crate) use pack::{
 };
 pub(crate) use results::{
     Hit, MediaKind, ModifiedFilter, Order, Query, ResultLimit, SearchMode, SearchOptions,
-    SegmentSpan, Sensitivity, SizeFilter, Snippet,
+    SeedPolarity, SeedTarget, SeedTerm, SegmentSpan, Sensitivity, SizeFilter, Snippet,
 };
 
 use std::path::{Path, PathBuf};

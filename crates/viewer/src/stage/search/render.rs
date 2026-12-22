@@ -37,8 +37,8 @@ use crate::explorer_panel::ModelDownloadState;
 use crate::keys::{SEARCH_INPUT, SEARCH_RESULTS};
 use crate::row::file_icon;
 use crate::search::{
-    self, Hit, MediaKind, ModifiedFilter, Order, ResultLimit, SearchMode, SearchScope, Sensitivity,
-    SizeFilter,
+    self, Hit, MediaKind, ModifiedFilter, Order, ResultLimit, SearchMode, SearchScope,
+    SeedPolarity, SeedTarget, SeedTerm, Sensitivity, SizeFilter,
 };
 use crate::stage::gallery::grid::{GAP, Grid};
 use crate::stage::gallery::thumbs::Look;
@@ -75,6 +75,7 @@ impl Render for StageSearch {
                     cx.notify();
                 }
             }))
+            .capture_key_down(cx.listener(Self::root_key_down))
             .child(self.render_controls(cx))
             .when(show_banner, |view| view.child(self.render_model_banner(cx)))
             .child(self.render_body(cx))
@@ -89,16 +90,16 @@ impl StageSearch {
         if self.store.is_none() {
             return false;
         }
-        if self.options.mode == SearchMode::Exact && self.seed.is_none() {
+        if self.options.mode == SearchMode::Exact && self.seeds.is_empty() {
             return false;
         }
         if self.banner.core == BannerState::Missing {
             return true;
         }
         let media_seed = self
-            .seed
-            .as_deref()
-            .is_some_and(|p| MediaKind::from_path(p) != MediaKind::Text);
+            .seeds
+            .iter()
+            .any(|term| term.target.requires_media_encoder());
         let media_kind = matches!(
             self.kind,
             KindFilter::Images | KindFilter::Audio | KindFilter::Video
@@ -111,8 +112,11 @@ impl StageSearch {
 
     fn render_active_chips(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let mut chips: Vec<AnyElement> = Vec::new();
-        if let Some(seed_chip) = self.render_seed_chip(cx) {
-            chips.push(seed_chip);
+        let single_positive = self.seeds.len() == 1
+            && self.seeds[0].polarity == SeedPolarity::Positive
+            && matches!(self.seeds[0].target, SeedTarget::File(_));
+        for (ix, term) in self.seeds.iter().enumerate() {
+            chips.push(Self::render_seed_chip(ix, term, single_positive, cx));
         }
         if self.options.mode != SearchMode::Hybrid {
             chips.push(render_option_chip(
@@ -167,30 +171,73 @@ impl StageSearch {
         })
     }
 
-    fn render_seed_chip(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let seed = self.seed.as_ref()?;
+    fn render_seed_chip(
+        ix: usize,
+        term: &SeedTerm,
+        single_positive_file: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
-        let name = file_name(seed);
-        let aria: SharedString = format!("Similar to: {name}").into();
-        Some(
-            h_flex()
-                .id("search-seed-chip")
-                .test_support()
-                .role(Role::Group)
-                .aria_label(aria)
-                .max_w_full()
-                .items_center()
-                .gap_1p5()
-                .pl_2p5()
-                .pr_1()
-                .py_0p5()
-                .rounded_full()
-                .bg(theme
-                    .primary
-                    .opacity(if theme.is_dark() { 0.16 } else { 0.12 }))
-                .border_1()
-                .border_color(theme.primary.opacity(0.35))
-                .child(
+        let name: SharedString = term.target.display_name().into();
+        let positive = term.polarity == SeedPolarity::Positive;
+        let is_clipboard = matches!(term.target, SeedTarget::ClipboardImage { .. });
+        let aria: SharedString = if single_positive_file {
+            format!("Similar to: {name}").into()
+        } else if positive {
+            format!("More like: {name}").into()
+        } else {
+            format!("Less like: {name}").into()
+        };
+        let accent = if positive {
+            theme.primary
+        } else {
+            theme.danger
+        };
+        let polarity_icon = if positive { Icons::Plus } else { Icons::Minus };
+        let polarity_tip = if positive {
+            "Switch to exclude (−)"
+        } else {
+            "Switch to include (+)"
+        };
+        let chip_id = if ix == 0 {
+            gpui_kit::ElementId::Name("search-seed-chip".into())
+        } else {
+            gpui_kit::ElementId::from(("search-seed-chip", ix))
+        };
+        let clear_id = if ix == 0 {
+            gpui_kit::ElementId::Name("search-seed-clear".into())
+        } else {
+            gpui_kit::ElementId::from(("search-seed-clear", ix))
+        };
+        h_flex()
+            .id(chip_id)
+            .test_support()
+            .role(Role::Group)
+            .aria_label(aria)
+            .max_w_full()
+            .items_center()
+            .gap_1()
+            .pl_1()
+            .pr_1()
+            .py_0p5()
+            .rounded_full()
+            .bg(accent.opacity(if theme.is_dark() { 0.16 } else { 0.12 }))
+            .border_1()
+            .border_color(accent.opacity(0.38))
+            .child(
+                Button::new(("search-seed-polarity", ix))
+                    .xsmall()
+                    .compact()
+                    .ghost()
+                    .icon(Icon::new(polarity_icon).size_3().text_color(accent))
+                    .tooltip(polarity_tip)
+                    .accessibility_label(format!("Toggle polarity for {name}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_seed_polarity(ix, cx);
+                    })),
+            )
+            .when(single_positive_file, |chip| {
+                chip.child(
                     Icon::new(Icons::Sparkles)
                         .size_3p5()
                         .text_color(theme.primary),
@@ -202,30 +249,33 @@ impl StageSearch {
                         .text_color(theme.muted_foreground)
                         .child("Similar to:"),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(360.))
-                        .truncate()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(name),
-                )
-                .child(
-                    Button::new("search-seed-clear")
-                        .xsmall()
-                        .compact()
-                        .ghost()
-                        .icon(IconName::Close)
-                        .tooltip("Clear similar file")
-                        .accessibility_label("Clear similar file")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_seed(cx);
-                        })),
-                )
-                .into_any_element(),
-        )
+            })
+            .when(is_clipboard, |chip| {
+                chip.child(Icon::new(Icons::Image).size_3p5().text_color(accent))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(320.))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(name),
+            )
+            .child(
+                Button::new(clear_id)
+                    .xsmall()
+                    .compact()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Remove seed")
+                    .accessibility_label("Remove seed")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remove_seed(ix, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     fn render_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -257,7 +307,7 @@ impl StageSearch {
 
     fn render_input_row(&self, searching: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let has_input = !self.input.read(cx).value().is_empty() || self.seed.is_some();
+        let has_input = !self.input.read(cx).value().is_empty() || !self.seeds.is_empty();
         let prefix = if searching {
             Spinner::new()
                 .xsmall()
@@ -301,6 +351,17 @@ impl StageSearch {
                     .on_action(cx.listener(Self::cancel_input))
                     .capture_key_down(cx.listener(Self::input_key_down))
                     .child(input),
+            )
+            .child(
+                Button::new("search-paste-image")
+                    .small()
+                    .ghost()
+                    .icon(Icons::Clipboard)
+                    .tooltip("Paste image or file from clipboard")
+                    .accessibility_label("Paste image to search")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let _pasted = this.paste_clipboard_seed(window, cx);
+                    })),
             )
             .child(
                 Button::new("search-close")
@@ -1269,9 +1330,8 @@ impl StageSearch {
                         let scrub_index = self
                             .scrub
                             .and_then(|(s_ix, f_ix)| (s_ix == ix).then_some(f_ix));
-                        let show_similar = hovered
-                            && hit.path.is_absolute()
-                            && self.seed.as_deref() != Some(hit.path.as_path());
+                        let show_similar =
+                            hovered && hit.path.is_absolute() && !self.has_file_seed(&hit.path);
                         Self::render_grid_card(
                             CardCtx {
                                 index: ix,
@@ -1348,9 +1408,8 @@ impl StageSearch {
                         CardAudition::Hidden
                     }
                 });
-                let show_similar = hovered
-                    && hit.path.is_absolute()
-                    && self.seed.as_deref() != Some(hit.path.as_path());
+                let show_similar =
+                    hovered && hit.path.is_absolute() && !self.has_file_seed(&hit.path);
                 Some(Self::render_list_row(
                     RowCtx {
                         index: ix,
@@ -1386,6 +1445,7 @@ impl StageSearch {
         let frame = render_card_frame(&ctx, cx);
         let caption = render_card_caption(name.clone(), parent, badge, cx);
         let menu_state = ctx.state_entity.clone();
+        let menu_search = cx.entity();
         let menu_node = ctx.node_info.map(|(id, _)| (id, ctx.generation));
         let menu_path = ctx.hit.path;
 
@@ -1405,11 +1465,8 @@ impl StageSearch {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_hit(ix, false, cx);
             }))
-            .context_menu(move |menu, _, cx| match menu_node {
-                Some((id, gen_id)) => {
-                    crate::context_menu::build_node_menu(menu, &menu_state, gen_id, id, None, cx)
-                }
-                None => crate::context_menu::build_path_menu(menu, &menu_state, menu_path.clone()),
+            .context_menu(move |menu, _, cx| {
+                build_hit_context_menu(menu, &menu_state, &menu_search, menu_node, &menu_path, cx)
             })
             .child(frame)
             .child(caption)
@@ -1447,15 +1504,16 @@ impl StageSearch {
             let start_ms = ctx.hit.span.map_or(0, |s| s.start_ms);
             Some(render_audition_button(ix, playing, play_path, start_ms, cx))
         });
-        let similar_btn = ctx
+        let similar_btns = ctx
             .show_similar
-            .then(|| render_similar_button(ix, ctx.hit.path.clone(), cx));
+            .then(|| render_steering_buttons(ix, ctx.hit.path.clone(), cx));
         let snippet_line = ctx
             .hit
             .snippet
             .as_ref()
             .map(|snip| format!("L{} · {}", snip.line, snip.text.trim()));
         let menu_state = ctx.state_entity.clone();
+        let menu_search = cx.entity();
         let menu_node = ctx.node_info.map(|(id, _)| (id, ctx.generation));
         let menu_path = ctx.hit.path;
         let hover = theme
@@ -1488,11 +1546,8 @@ impl StageSearch {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_hit(ix, false, cx);
             }))
-            .context_menu(move |menu, _, cx| match menu_node {
-                Some((id, gen_id)) => {
-                    crate::context_menu::build_node_menu(menu, &menu_state, gen_id, id, None, cx)
-                }
-                None => crate::context_menu::build_path_menu(menu, &menu_state, menu_path.clone()),
+            .context_menu(move |menu, _, cx| {
+                build_hit_context_menu(menu, &menu_state, &menu_search, menu_node, &menu_path, cx)
             })
             .child(div().w_4().flex_shrink_0().children(check))
             .child(thumb)
@@ -1505,7 +1560,7 @@ impl StageSearch {
                 snippet_line,
                 cx,
             ))
-            .children(similar_btn)
+            .children(similar_btns)
             .children(audition_btn)
             .child(
                 div()
@@ -1603,10 +1658,10 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
             ctx.index, playing, play_path, start_ms, cx,
         ))
     });
-    let similar_overlay = ctx
+    let steering_overlay = ctx
         .show_similar
-        .then(|| render_similar_button(ctx.index, ctx.hit.path.clone(), cx));
-    let has_right_actions = similar_overlay.is_some() || audition_overlay.is_some();
+        .then(|| render_steering_buttons(ctx.index, ctx.hit.path.clone(), cx));
+    let has_right_actions = steering_overlay.is_some() || audition_overlay.is_some();
     let preview = render_card_preview(
         ctx.index,
         &ctx.hit,
@@ -1647,7 +1702,7 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
                             .top_2()
                             .right_2()
                             .gap_1()
-                            .children(similar_overlay)
+                            .children(steering_overlay)
                             .children(audition_overlay),
                     )
                 }),
@@ -1852,6 +1907,128 @@ fn render_option_chip(
                 .on_click(on_clear),
         )
         .into_any_element()
+}
+
+fn build_hit_context_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    state: &gpui_kit::Entity<crate::state::AppState>,
+    search: &gpui_kit::Entity<StageSearch>,
+    node: Option<(NodeId, u64)>,
+    path: &Path,
+    cx: &App,
+) -> gpui_kit::component::menu::PopupMenu {
+    let menu = match node {
+        Some((id, gen_id)) => {
+            crate::context_menu::build_node_menu(menu, state, gen_id, id, None, cx)
+        }
+        None => crate::context_menu::build_path_menu(menu, state, path.to_path_buf()),
+    };
+    append_steering_menu_items(menu, search, path)
+}
+
+fn append_steering_menu_items(
+    menu: gpui_kit::component::menu::PopupMenu,
+    search: &gpui_kit::Entity<StageSearch>,
+    path: &Path,
+) -> gpui_kit::component::menu::PopupMenu {
+    let on_disk = path.is_absolute();
+    let more_path = path.to_path_buf();
+    let more_search = search.clone();
+    let less_path = path.to_path_buf();
+    let less_search = search.clone();
+    menu.separator()
+        .item(
+            PopupMenuItem::new("More like this")
+                .disabled(!on_disk)
+                .on_click(move |_, _, cx| {
+                    more_search.update(cx, |this, cx| {
+                        this.steer_file_seed(more_path.clone(), SeedPolarity::Positive, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Less like this")
+                .disabled(!on_disk)
+                .on_click(move |_, _, cx| {
+                    less_search.update(cx, |this, cx| {
+                        this.steer_file_seed(less_path.clone(), SeedPolarity::Negative, cx);
+                    });
+                }),
+        )
+}
+
+fn render_steering_buttons(
+    ix: usize,
+    path: PathBuf,
+    cx: &Context<StageSearch>,
+) -> impl IntoElement + use<> {
+    h_flex()
+        .items_center()
+        .gap_1()
+        .child(render_steer_button(
+            ("search-more", ix),
+            Icons::Plus,
+            "More like this",
+            "More like this (+)",
+            cx.theme().primary,
+            path.clone(),
+            SeedPolarity::Positive,
+            cx,
+        ))
+        .child(render_steer_button(
+            ("search-less", ix),
+            Icons::Minus,
+            "Less like this",
+            "Less like this (−)",
+            cx.theme().danger,
+            path.clone(),
+            SeedPolarity::Negative,
+            cx,
+        ))
+        .child(render_similar_button(ix, path, cx))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compact button helper captures icon, labels, polarity, and path"
+)]
+fn render_steer_button(
+    id: (&'static str, usize),
+    icon: Icons,
+    label: &'static str,
+    tip: &'static str,
+    accent: gpui_kit::Hsla,
+    path: PathBuf,
+    polarity: SeedPolarity,
+    cx: &Context<StageSearch>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_shrink_0()
+        .size_6()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(theme.background.opacity(0.9))
+        .border_1()
+        .border_color(theme.border)
+        .hover(move |s| s.border_color(accent).bg(theme.background))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.steer_file_seed(path.clone(), polarity, cx);
+        }))
+        .child(Icon::new(icon).size_3().text_color(accent))
 }
 
 fn render_similar_button(
