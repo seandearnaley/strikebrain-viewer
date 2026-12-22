@@ -443,6 +443,11 @@ impl AppView {
         &self.state
     }
 
+    #[cfg(test)]
+    pub(crate) fn stage(&self) -> &Entity<Stage> {
+        &self.stage
+    }
+
     /// What the stage holds and how often it has rendered: a probe that
     /// tests use to see that work in the explorer leaves the stage alone
     /// and that its caches stay within their budgets.

@@ -61,6 +61,19 @@ struct TileAudition {
     on_toggle: ToggleHandler,
 }
 
+struct TileStackBadge {
+    stack_id: usize,
+    count: usize,
+    expanded: bool,
+    on_toggle: ToggleHandler,
+}
+
+enum TileStackRole {
+    None,
+    Leader(TileStackBadge),
+    Member,
+}
+
 /// One tile, built fresh each frame.
 #[derive(IntoElement)]
 pub(crate) struct Tile {
@@ -84,6 +97,7 @@ pub(crate) struct Tile {
     on_toggle_check: Option<ToggleHandler>,
     on_hover: Option<HoverHandler>,
     audition: Option<TileAudition>,
+    stack_role: TileStackRole,
     scrub_index: Option<usize>,
     on_scrub: Option<ScrubHandler>,
     context_menu: Option<MenuBuilder>,
@@ -116,6 +130,7 @@ impl Tile {
             on_toggle_check: None,
             on_hover: None,
             audition: None,
+            stack_role: TileStackRole::None,
             scrub_index: None,
             on_scrub: None,
             context_menu: None,
@@ -143,6 +158,31 @@ impl Tile {
             playing,
             on_toggle: Rc::new(on_audition),
         });
+        self
+    }
+
+    /// Attaches a clickable `×N` similarity-stack toggle badge on the tile frame.
+    pub(crate) fn stack_badge(
+        mut self,
+        stack_id: usize,
+        count: usize,
+        expanded: bool,
+        on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.stack_role = TileStackRole::Leader(TileStackBadge {
+            stack_id,
+            count,
+            expanded,
+            on_toggle: Rc::new(on_toggle),
+        });
+        self
+    }
+
+    /// Marks this tile as an inline expanded member of a similarity stack.
+    pub(crate) fn stack_member(mut self, member: bool) -> Self {
+        if member {
+            self.stack_role = TileStackRole::Member;
+        }
         self
     }
 
@@ -590,6 +630,74 @@ impl Tile {
     }
 
     /// The 4:3 frame and, after a key press, the focus ring around it.
+    fn quick_stack_badge(&self, cx: &App) -> Option<AnyElement> {
+        let TileStackRole::Leader(badge) = &self.stack_role else {
+            return None;
+        };
+        let on_toggle = Rc::clone(&badge.on_toggle);
+        let theme = cx.theme();
+        let label: SharedString = if badge.expanded {
+            format!("− ×{}", badge.count).into()
+        } else {
+            format!("×{}", badge.count).into()
+        };
+        let aria: SharedString = if badge.expanded {
+            format!("Collapse stack of {} items", badge.count).into()
+        } else {
+            format!("Expand stack of {} similar items", badge.count).into()
+        };
+        Some(
+            h_flex()
+                .id(("gallery-stack-badge", badge.stack_id))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(aria)
+                .absolute()
+                .bottom_1p5()
+                .right_1p5()
+                .px_1p5()
+                .py_0p5()
+                .gap_1()
+                .items_center()
+                .rounded_full()
+                .bg(if badge.expanded {
+                    theme.primary
+                } else {
+                    theme.background.opacity(0.92)
+                })
+                .border_1()
+                .border_color(theme.primary.opacity(0.65))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(window, cx);
+                })
+                .child(
+                    Icon::new(AssetIcon::Layers)
+                        .size_3()
+                        .text_color(if badge.expanded {
+                            theme.primary_foreground
+                        } else {
+                            theme.primary
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_size(px(10.))
+                        .text_color(if badge.expanded {
+                            theme.primary_foreground
+                        } else {
+                            theme.primary
+                        })
+                        .child(label),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn frame(&self, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (muted, accent) = (theme.muted, theme.accent);
@@ -615,8 +723,12 @@ impl Tile {
                             frame.bg(muted).hover(|style| style.bg(hover))
                         }
                     })
+                    .when(matches!(self.stack_role, TileStackRole::Member), |frame| {
+                        frame.border_1().border_color(theme.primary.opacity(0.55))
+                    })
                     .children(self.content(cx))
                     .children(self.quick_audition(cx))
+                    .children(self.quick_stack_badge(cx))
                     .children(self.quick_checkbox(cx)),
             )
             .when(self.focus == Focus::Ringed, |frame| {

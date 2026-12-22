@@ -101,13 +101,6 @@ pub(crate) struct DuplicateGroup {
 
 /// One file assigned to a semantic topic cluster.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by STR-68 By Topic treemap and Gallery grouping"
-    )
-)]
 pub(crate) struct TopicFile {
     pub path: PathBuf,
     pub kind: MediaKind,
@@ -118,13 +111,6 @@ pub(crate) struct TopicFile {
 
 /// One deterministic unsupervised semantic topic cluster with zero-LLM label.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by STR-68 By Topic treemap and Gallery grouping"
-    )
-)]
 pub(crate) struct TopicCluster {
     pub id: usize,
     pub label: String,
@@ -430,13 +416,6 @@ fn format_quality_tier(path: &Path, kind: MediaKind) -> u8 {
 
 /// Partitions `items` into deterministic unsupervised semantic topic clusters
 /// via spherical k-means++ and synthesizes zero-LLM human-readable topic labels.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by STR-68 By Topic treemap and Gallery grouping"
-    )
-)]
 pub(crate) fn cluster_topics(
     items: &[CentroidItem],
     max_clusters: Option<usize>,

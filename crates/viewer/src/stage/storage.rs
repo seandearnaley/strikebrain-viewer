@@ -8,6 +8,7 @@
 mod charts;
 mod duplicates;
 mod tables;
+mod topics;
 mod treemap;
 mod volume;
 
@@ -87,6 +88,14 @@ enum ChartMode {
     Bar,
 }
 
+/// How the Storage Treemap groups files inside the focused folder (`STR-68`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TreemapGrouping {
+    #[default]
+    ByFolder,
+    ByTopic,
+}
+
 /// Active tab inside the Storage view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum StorageTab {
@@ -127,6 +136,7 @@ pub(crate) struct StorageView {
     last_filter: StorageFilter,
     tab: StorageTab,
     chart_mode: ChartMode,
+    treemap_grouping: TreemapGrouping,
     metric: SizeMetric,
     show_free_space: bool,
     ext_sort: ExtSort,
@@ -148,6 +158,7 @@ pub(crate) struct StorageView {
     search_store: Option<PathBuf>,
     search_profile: crate::ModelProfile,
     duplicates: duplicates::DuplicatesState,
+    topics: topics::TopicsState,
     _subscriptions: [Subscription; 2],
 }
 
@@ -211,6 +222,7 @@ impl StorageView {
             last_filter: StorageFilter::default(),
             tab: StorageTab::default(),
             chart_mode: ChartMode::default(),
+            treemap_grouping: TreemapGrouping::default(),
             metric: SizeMetric::Allocated,
             show_free_space: false,
             ext_sort: ExtSort::default(),
@@ -232,6 +244,7 @@ impl StorageView {
             search_store,
             search_profile,
             duplicates: duplicates::DuplicatesState::new(disk_cache, svg),
+            topics: topics::TopicsState::new(),
             _subscriptions: [observe, library],
         };
         this.sync(cx);
@@ -248,13 +261,19 @@ impl StorageView {
                 if self.search_profile != settings.profile {
                     self.search_profile = settings.profile;
                     self.duplicates.invalidate_index();
+                    self.topics.invalidate_index();
                     cx.notify();
                 }
             }
             crate::explorer_panel::IndexEvent::Committed(_)
             | crate::explorer_panel::IndexEvent::Reconciled(_) => {
                 self.duplicates.invalidate_index();
-                if self.tab == StorageTab::Duplicates {
+                self.topics.invalidate_index();
+                if self.tab == StorageTab::Duplicates
+                    || (self.tab == StorageTab::Charts
+                        && self.chart_mode == ChartMode::Treemap
+                        && self.treemap_grouping == TreemapGrouping::ByTopic)
+                {
                     cx.notify();
                 }
             }
@@ -1439,6 +1458,34 @@ impl StorageView {
         h_flex()
             .gap_1p5()
             .items_center()
+            .when(self.chart_mode == ChartMode::Treemap, |row| {
+                row.child(
+                    ButtonGroup::new("storage-treemap-grouping")
+                        .xsmall()
+                        .compact()
+                        .children(
+                            [
+                                ("treemap-by-folder", "By Folder", TreemapGrouping::ByFolder),
+                                ("treemap-by-topic", "By Topic", TreemapGrouping::ByTopic),
+                            ]
+                            .map(|(id, label, mode)| {
+                                Button::new(id)
+                                    .label(label)
+                                    .selected(self.treemap_grouping == mode)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.treemap_grouping != mode {
+                                            this.treemap_grouping = mode;
+                                            this.focused_index = None;
+                                            if mode == TreemapGrouping::ByTopic {
+                                                this.ensure_topics_loaded(cx);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                        ),
+                )
+            })
             .when(
                 self.chart_mode == ChartMode::Pie && self.volume.is_some(),
                 |row| {
@@ -1521,13 +1568,18 @@ impl StorageView {
     }
 
     fn render_charts_tab(
-        &self,
+        &mut self,
         report: &Arc<StorageReport>,
         slice: &Arc<StorageSlice>,
         show_ring: bool,
         on_clear_filter: charts::ClearFilterFn,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.chart_mode == ChartMode::Treemap
+            && self.treemap_grouping == TreemapGrouping::ByTopic
+        {
+            return self.render_topic_treemap_split(report, slice, on_clear_filter, cx);
+        }
         let on_select: charts::SelectFn = {
             let entity = cx.weak_entity();
             Rc::new(move |id, kind, abs: PathBuf, cx: &mut App| {
@@ -1924,6 +1976,7 @@ impl StorageView {
             }),
             state: self.state.clone(),
             density: None,
+            grouping: None,
         };
         folder::toolbar(toolbar, cx)
     }

@@ -34,11 +34,15 @@ use crate::keys::{
 use crate::search::{
     self, Hit, HybridRequest, ModifiedFilter, Order, Query, ResultLimit, Results, SearchMode,
     SearchOptions, SearchScope, SearchSettings, SeedPolarity, SeedTerm, Sensitivity, SizeFilter,
+    graph::load_scope_centroids, slab::CentroidItem,
 };
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::grid::Grid;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
 use crate::stage::gallery::thumbs::{Reading, THUMBNAIL_BYTES, Thumbs};
+use crate::stage::grouping::{
+    ResultGrouping, StackEntry, TopicSection, build_stacked_order, build_topic_sections,
+};
 use crate::state::{AppState, TileMotion, tile_after};
 
 /// Maximum concurrent thumbnail reads for search cards/rows.
@@ -155,6 +159,23 @@ struct ModelBanner {
     download: Option<ActiveDownload>,
 }
 
+impl ModelBanner {
+    fn initial(store: Option<&Path>, profile: crate::ModelProfile) -> Self {
+        let state = |ok| {
+            if ok {
+                BannerState::Installed
+            } else {
+                BannerState::Missing
+            }
+        };
+        Self {
+            core: state(store.is_some_and(|dir| search::installed(dir, profile))),
+            media: state(store.is_some_and(|dir| search::media_installed(dir, profile))),
+            download: None,
+        }
+    }
+}
+
 /// Full-width Stage Search entity owned by [`crate::stage::Stage`].
 pub(crate) struct StageSearch {
     state: Entity<AppState>,
@@ -176,6 +197,16 @@ pub(crate) struct StageSearch {
     options: SearchOptions,
     order: Order,
     layout: SearchLayout,
+    grouping: ResultGrouping,
+    centroids: Arc<HashMap<PathBuf, CentroidItem>>,
+    centroid_key: Option<(Vec<PathBuf>, crate::ModelProfile, u64)>,
+    centroid_index_rev: u64,
+    centroid_gen: u64,
+    centroid_task: Option<Task<()>>,
+    expanded_stacks: HashSet<usize>,
+    collapsed_topics: HashSet<usize>,
+    stack_entries: Vec<StackEntry>,
+    topic_sections: Vec<TopicSection>,
     recent_queries: Vec<String>,
     scroll: UniformListScrollHandle,
     grid: Option<Grid>,
@@ -242,12 +273,7 @@ impl StageSearch {
             media_enabled: session.media_indexing.is_enabled(),
             vision_detail: session.vision_detail,
         };
-        let model_installed = store
-            .as_deref()
-            .is_some_and(|dir| search::installed(dir, profile));
-        let media_installed = store
-            .as_deref()
-            .is_some_and(|dir| search::media_installed(dir, profile));
+        let banner = ModelBanner::initial(store.as_deref(), profile);
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files and contents"));
         let subscriptions =
@@ -289,6 +315,16 @@ impl StageSearch {
             options: SearchOptions::default(),
             order: Order::Relevance,
             layout: SearchLayout::Grid,
+            grouping: ResultGrouping::None,
+            centroids: Arc::new(HashMap::new()),
+            centroid_key: None,
+            centroid_index_rev: 0,
+            centroid_gen: 0,
+            centroid_task: None,
+            expanded_stacks: HashSet::new(),
+            collapsed_topics: HashSet::new(),
+            stack_entries: Vec::new(),
+            topic_sections: Vec::new(),
             recent_queries: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             grid: None,
@@ -298,19 +334,7 @@ impl StageSearch {
             loading: HashMap::new(),
             pump_queued: false,
             svg: cx.svg_renderer(),
-            banner: ModelBanner {
-                core: if model_installed {
-                    BannerState::Installed
-                } else {
-                    BannerState::Missing
-                },
-                media: if media_installed {
-                    BannerState::Installed
-                } else {
-                    BannerState::Missing
-                },
-                download: None,
-            },
+            banner,
             results: Results::default(),
             visible: Vec::new(),
             selected: None,
@@ -521,6 +545,10 @@ impl StageSearch {
         self.error = None;
         self.results = Results::default();
         self.visible.clear();
+        self.stack_entries.clear();
+        self.topic_sections.clear();
+        self.expanded_stacks.clear();
+        self.collapsed_topics.clear();
         self.selected = None;
         self.hovered = None;
         self.scrub = None;
@@ -550,6 +578,11 @@ impl StageSearch {
         self.kind = KindFilter::All;
         self.options = SearchOptions::default();
         self.order = Order::Relevance;
+        self.grouping = ResultGrouping::None;
+        self.stack_entries.clear();
+        self.topic_sections.clear();
+        self.expanded_stacks.clear();
+        self.collapsed_topics.clear();
         self.scroll = UniformListScrollHandle::new();
         self.run_search_with(true, true, cx);
         cx.notify();
@@ -606,6 +639,7 @@ impl StageSearch {
             || self.kind != KindFilter::All
             || !self.options.is_default()
             || self.order != Order::Relevance
+            || self.grouping != ResultGrouping::None
     }
 
     pub(super) const fn is_searching(&self) -> bool {
@@ -661,6 +695,7 @@ impl StageSearch {
     pub(crate) fn handle_index_event(&mut self, event: &IndexEvent, cx: &mut Context<Self>) {
         match event {
             IndexEvent::Committed(entries) => {
+                self.invalidate_centroids(cx);
                 if let Some(job) = &self.job {
                     let _alive = job
                         .commands
@@ -668,6 +703,7 @@ impl StageSearch {
                 }
             }
             IndexEvent::Reconciled(delta) => {
+                self.invalidate_centroids(cx);
                 self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 if let Some(job) = &self.job {
                     let _alive = job
@@ -725,6 +761,7 @@ impl StageSearch {
                 });
                 if profile_changed {
                     self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
+                    self.invalidate_centroids(cx);
                 }
                 if settings_changed || became_installed || removed || media_changed {
                     self.stop_job();
@@ -1082,6 +1119,10 @@ impl StageSearch {
                 self.selected = previously_selected
                     .and_then(|path| self.visible.iter().position(|h| h.path == path))
                     .or_else(|| (!self.visible.is_empty()).then_some(0));
+                self.recompute_grouping();
+                if self.grouping != ResultGrouping::None {
+                    self.ensure_centroids_loaded(cx);
+                }
             }
             Err(error) => {
                 if error != "Paused" {
@@ -1169,7 +1210,105 @@ impl StageSearch {
                 .and_then(|path| self.visible.iter().position(|h| h.path == path))
                 .or_else(|| (!self.visible.is_empty()).then_some(0));
             self.scroll = UniformListScrollHandle::new();
+            self.recompute_grouping();
             cx.notify();
+        }
+    }
+
+    pub(super) fn set_grouping(&mut self, grouping: ResultGrouping, cx: &mut Context<Self>) {
+        if self.grouping != grouping {
+            self.grouping = grouping;
+            self.expanded_stacks.clear();
+            self.collapsed_topics.clear();
+            self.scroll = UniformListScrollHandle::new();
+            if grouping != ResultGrouping::None {
+                self.ensure_centroids_loaded(cx);
+            }
+            self.recompute_grouping();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_stack_expanded(&mut self, stack_id: usize, cx: &mut Context<Self>) {
+        if !self.expanded_stacks.remove(&stack_id) {
+            self.expanded_stacks.insert(stack_id);
+        }
+        self.recompute_grouping();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_topic_collapsed(&mut self, section_id: usize, cx: &mut Context<Self>) {
+        if !self.collapsed_topics.remove(&section_id) {
+            self.collapsed_topics.insert(section_id);
+        }
+        cx.notify();
+    }
+
+    fn invalidate_centroids(&mut self, cx: &mut Context<Self>) {
+        self.centroid_index_rev = self.centroid_index_rev.wrapping_add(1);
+        self.centroid_key = None;
+        if self.grouping != ResultGrouping::None {
+            self.ensure_centroids_loaded(cx);
+        }
+    }
+
+    fn ensure_centroids_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let roots = self.state.read(cx).root_folders();
+        let profile = self.settings.profile;
+        let key = (roots.clone(), profile, self.centroid_index_rev);
+        if self.centroid_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.centroid_key = Some(key);
+        self.centroid_gen += 1;
+        let gen_id = self.centroid_gen;
+        self.centroid_task = Some(cx.spawn(async move |this, cx| {
+            let map = cx
+                .background_spawn(async move {
+                    let mut map = HashMap::new();
+                    for root in &roots {
+                        if let Ok(items) =
+                            load_scope_centroids(&store, profile, std::slice::from_ref(root), root)
+                        {
+                            for item in items {
+                                map.insert(item.path.clone(), item);
+                            }
+                        }
+                    }
+                    map
+                })
+                .await;
+            let _alive = this.update(cx, |this, cx| {
+                if this.centroid_gen != gen_id {
+                    return;
+                }
+                this.centroid_task = None;
+                this.centroids = Arc::new(map);
+                this.recompute_grouping();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn recompute_grouping(&mut self) {
+        let paths: Vec<PathBuf> = self.visible.iter().map(|h| h.path.clone()).collect();
+        match self.grouping {
+            ResultGrouping::None => {
+                self.stack_entries.clear();
+                self.topic_sections.clear();
+            }
+            ResultGrouping::Stacks => {
+                self.topic_sections.clear();
+                self.stack_entries =
+                    build_stacked_order(&paths, &self.centroids, &self.expanded_stacks);
+            }
+            ResultGrouping::Topics => {
+                self.stack_entries.clear();
+                self.topic_sections = build_topic_sections(&paths, &self.centroids);
+            }
         }
     }
 
@@ -1444,43 +1583,81 @@ impl StageSearch {
                 (w, h)
             }
         };
+        let mut wanted = Vec::new();
+        if self.grouping == ResultGrouping::Topics {
+            let mut count = 0usize;
+            for section in &self.topic_sections {
+                if self.collapsed_topics.contains(&section.id) {
+                    continue;
+                }
+                for &ix in &section.indices {
+                    if count >= 40 {
+                        return wanted;
+                    }
+                    count += 1;
+                    if let Some(hit) = self.visible.get(ix) {
+                        self.push_thumb_want(hit, generation, fit, &mut wanted);
+                    }
+                }
+            }
+            return wanted;
+        }
         let drawn = self.drawn.start.min(grid.rows)..self.drawn.end.min(grid.rows);
         let below = drawn.end..(drawn.end + 1).min(grid.rows);
         let above = drawn.start.saturating_sub(1)..drawn.start;
-        let mut wanted = Vec::new();
         for rows in [drawn, below, above] {
             let start = rows.start * grid.columns;
-            let end = (rows.end * grid.columns).min(self.visible.len());
-            for hit in self.visible.get(start..end).into_iter().flatten() {
-                if self.layout == SearchLayout::List
-                    && !hit.is_image()
-                    && !hit.is_audio()
-                    && !hit.is_video()
-                {
-                    continue;
+            let end = rows.end * grid.columns;
+            if self.grouping == ResultGrouping::Stacks {
+                let end = end.min(self.stack_entries.len());
+                for entry in self.stack_entries.get(start..end).into_iter().flatten() {
+                    if let Some(hit) = self.visible.get(entry.item_index) {
+                        self.push_thumb_want(hit, generation, fit, &mut wanted);
+                    }
                 }
-                if !hit.path.is_absolute() {
-                    continue;
-                }
-                let path: Arc<Path> = hit.path.as_path().into();
-                if let Some(Reading { held }) = self.thumbs.wants(&path, generation, fit) {
-                    let name = hit
-                        .path
-                        .file_name()
-                        .unwrap_or(hit.path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned();
-                    wanted.push(ThumbWant {
-                        path,
-                        name: name.into(),
-                        held,
-                        fit,
-                        tree: generation,
-                    });
+            } else {
+                let end = end.min(self.visible.len());
+                for hit in self.visible.get(start..end).into_iter().flatten() {
+                    self.push_thumb_want(hit, generation, fit, &mut wanted);
                 }
             }
         }
         wanted
+    }
+
+    fn push_thumb_want(
+        &self,
+        hit: &Hit,
+        generation: u64,
+        fit: (u32, u32),
+        wanted: &mut Vec<ThumbWant>,
+    ) {
+        if self.layout == SearchLayout::List
+            && !hit.is_image()
+            && !hit.is_audio()
+            && !hit.is_video()
+        {
+            return;
+        }
+        if !hit.path.is_absolute() {
+            return;
+        }
+        let path: Arc<Path> = hit.path.as_path().into();
+        if let Some(Reading { held }) = self.thumbs.wants(&path, generation, fit) {
+            let name = hit
+                .path
+                .file_name()
+                .unwrap_or(hit.path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            wanted.push(ThumbWant {
+                path,
+                name: name.into(),
+                held,
+                fit,
+                tree: generation,
+            });
+        }
     }
 
     fn start_thumb(&mut self, want: ThumbWant, window: &mut Window, cx: &mut Context<Self>) {
@@ -1975,5 +2152,143 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    fn seed_grouped_search_dir() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let burst_1 = root.join("beach_burst_1.jpg");
+        let burst_2 = root.join("beach_burst_2.jpg");
+        let burst_3 = root.join("beach_burst_3.jpg");
+        let studio_1 = root.join("beach_studio_notes.txt");
+        let studio_2 = root.join("beach_studio_mix.txt");
+        for img_path in [&burst_1, &burst_2, &burst_3] {
+            image::RgbImage::from_pixel(16, 16, image::Rgb([220, 140, 60]))
+                .save(img_path)
+                .unwrap();
+        }
+        std::fs::write(&studio_1, "beach studio mixing notes\n").unwrap();
+        std::fs::write(&studio_2, "beach studio mastering chain\n").unwrap();
+
+        let vec_in_plane = |cos: f32, axis: usize| -> Vec<f32> {
+            let mut v = vec![0.0_f32; crate::search::backend::WIDTH];
+            v[0] = cos;
+            v[axis] = (1.0 - cos * cos).max(0.0).sqrt();
+            v
+        };
+        let pair_vec = |a: usize, b: usize, cos: f32| -> Vec<f32> {
+            let mut v = vec![0.0_f32; crate::search::backend::WIDTH];
+            v[a] = cos;
+            v[b] = (1.0 - cos * cos).max(0.0).sqrt();
+            v
+        };
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&burst_1, vec_in_plane(1.0, 1), Vec::new()),
+                (&burst_2, vec_in_plane(0.98, 1), Vec::new()),
+                (&burst_3, vec_in_plane(0.97, 2), Vec::new()),
+                (&studio_1, pair_vec(4, 5, 1.0), Vec::new()),
+                (&studio_2, pair_vec(4, 5, 0.85), Vec::new()),
+            ],
+        )
+        .unwrap();
+        (dir, store, root)
+    }
+
+    #[gpui_kit::test]
+    fn stage_search_similarity_stacks_and_topic_grouping(cx: &mut TestAppContext) {
+        let (_dir, store, root) = seed_grouped_search_dir();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let session = Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Session::default()
+        };
+        let window_handle = cx.add_window(|window, cx| {
+            window.resize(size(px(1100.), px(720.)));
+            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
+        });
+        cx.run_until_parked();
+        let view = window_handle.root(cx).unwrap();
+        let handle = *window_handle;
+
+        // Open Stage Search and search "beach" so all 5 files match immediately.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("title-search", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let search_entity = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
+        cx.update_window(handle, |_, w, cx| {
+            search_entity.update(cx, |s, cx| {
+                s.input
+                    .update(cx, |input, cx| input.set_value("beach", w, cx));
+                s.run_search_with(true, true, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.read_entity(&search_entity, |s, _| s.visible.len()), 5);
+
+        // Switch to Similarity Stacks: 3 burst photos collapse into 1 leader with ×3 badge.
+        cx.update_window(handle, |_, _, cx| {
+            search_entity.update(cx, |s, cx| {
+                s.set_grouping(crate::stage::grouping::ResultGrouping::Stacks, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let collapsed_count = cx.read_entity(&search_entity, |s, _| s.stack_entries.len());
+        assert_eq!(
+            collapsed_count, 3,
+            "5 hits collapse to 1 burst stack + 2 notes"
+        );
+
+        // Click the ×3 stack badge to expand inline to all 5 items.
+        let stack_id = cx
+            .read_entity(&search_entity, |s, _| {
+                s.stack_entries.iter().find_map(|e| e.stack_id)
+            })
+            .expect("burst stack exists");
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(("search-stack-badge", stack_id)).visible());
+            w.click(("search-stack-badge", stack_id), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&search_entity, |s, _| s.stack_entries.len()),
+            5,
+            "expanding stack reveals all 3 burst members inline"
+        );
+
+        // Switch to Topic Clusters: renders collapsible labeled headers.
+        cx.update_window(handle, |_, _, cx| {
+            search_entity.update(cx, |s, cx| {
+                s.set_grouping(crate::stage::grouping::ResultGrouping::Topics, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("search-topics-body").visible());
+            assert!(w.find(("search-topic-header", 0usize)).visible());
+            assert!(w.find(("search-topic-header", 1usize)).visible());
+            // Clicking header 0 collapses it.
+            w.click(("search-topic-header", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.read_entity(&search_entity, |s, _| s.collapsed_topics.contains(&0)));
     }
 }

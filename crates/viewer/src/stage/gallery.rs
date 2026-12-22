@@ -29,19 +29,26 @@ mod tile;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::folder::{self, Folder};
+use super::grouping::{
+    ResultGrouping, StackEntry, TopicSection, build_stacked_order, build_topic_sections,
+};
 use crate::columns::{self, Columns};
+use crate::search::graph::load_scope_centroids;
+use crate::search::slab::CentroidItem;
 use crate::state::{FolderLayout, StageView, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop, tile_after};
 use explorer::{Explorer, Kind, NodeId, Sort};
+use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, IntoElement,
     ParentElement as _, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SvgRenderer, Task,
     TestSupportExt as _, UniformListScrollHandle, Window, container_query, div, point, prelude::*,
@@ -49,6 +56,7 @@ use gpui_kit::{
 };
 
 use crate::state::{AppState, StateEvent, TileMotion};
+use crate::theme::TABULAR_FIGURES;
 
 use super::Load;
 use super::load::Stamp;
@@ -217,6 +225,16 @@ pub(crate) struct Gallery {
     /// A look at what to read is waiting for the frame to end.
     pump_queued: bool,
     svg: SvgRenderer,
+    search_store: Option<PathBuf>,
+    search_profile: crate::ModelProfile,
+    grouping: ResultGrouping,
+    centroids: Arc<HashMap<PathBuf, CentroidItem>>,
+    centroid_key: Option<(Vec<PathBuf>, crate::ModelProfile, u64)>,
+    centroid_index_rev: u64,
+    centroid_gen: u64,
+    centroid_task: Option<Task<()>>,
+    expanded_stacks: HashSet<usize>,
+    collapsed_topics: HashSet<usize>,
     seen: Seen,
     renders: usize,
     _subscriptions: [Subscription; 3],
@@ -235,6 +253,8 @@ impl Gallery {
     pub(crate) fn new(
         state: Entity<AppState>,
         focus: FocusHandle,
+        search_store: Option<PathBuf>,
+        search_profile: crate::ModelProfile,
         disk_cache: Option<Arc<disk_cache::DiskCache>>,
         audio_engine: crate::audio::AudioEngine,
         cx: &mut Context<Self>,
@@ -307,10 +327,138 @@ impl Gallery {
             loading: HashMap::new(),
             pump_queued: false,
             svg: cx.svg_renderer(),
+            search_store,
+            search_profile,
+            grouping: ResultGrouping::None,
+            centroids: Arc::new(HashMap::new()),
+            centroid_key: None,
+            centroid_index_rev: 0,
+            centroid_gen: 0,
+            centroid_task: None,
+            expanded_stacks: HashSet::new(),
+            collapsed_topics: HashSet::new(),
             seen,
             renders: 0,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn handle_index_event(
+        &mut self,
+        event: &crate::explorer_panel::IndexEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            crate::explorer_panel::IndexEvent::ModelState { settings, .. } => {
+                if self.search_profile != settings.profile {
+                    self.search_profile = settings.profile;
+                    self.invalidate_centroids(cx);
+                }
+            }
+            crate::explorer_panel::IndexEvent::Committed(_)
+            | crate::explorer_panel::IndexEvent::Reconciled(_) => {
+                self.invalidate_centroids(cx);
+            }
+            crate::explorer_panel::IndexEvent::StopSearch(_) => {}
+        }
+    }
+
+    pub(crate) fn set_grouping(&mut self, grouping: ResultGrouping, cx: &mut Context<Self>) {
+        if self.grouping != grouping {
+            self.grouping = grouping;
+            self.expanded_stacks.clear();
+            self.collapsed_topics.clear();
+            self.scroll = UniformListScrollHandle::new();
+            if grouping != ResultGrouping::None {
+                self.ensure_centroids_loaded(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_stack_expanded(&mut self, stack_id: usize, cx: &mut Context<Self>) {
+        if !self.expanded_stacks.remove(&stack_id) {
+            self.expanded_stacks.insert(stack_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_topic_collapsed(&mut self, section_id: usize, cx: &mut Context<Self>) {
+        if !self.collapsed_topics.remove(&section_id) {
+            self.collapsed_topics.insert(section_id);
+        }
+        cx.notify();
+    }
+
+    fn invalidate_centroids(&mut self, cx: &mut Context<Self>) {
+        self.centroid_index_rev = self.centroid_index_rev.wrapping_add(1);
+        self.centroid_key = None;
+        if self.grouping != ResultGrouping::None {
+            self.ensure_centroids_loaded(cx);
+        }
+    }
+
+    fn ensure_centroids_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.search_store.clone() else {
+            return;
+        };
+        let roots = self.state.read(cx).root_folders();
+        let profile = self.search_profile;
+        let key = (roots.clone(), profile, self.centroid_index_rev);
+        if self.centroid_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.centroid_key = Some(key);
+        self.centroid_gen += 1;
+        let gen_id = self.centroid_gen;
+        self.centroid_task = Some(cx.spawn(async move |this, cx| {
+            let map = cx
+                .background_spawn(async move {
+                    let mut map = HashMap::new();
+                    for root in &roots {
+                        if let Ok(items) =
+                            load_scope_centroids(&store, profile, std::slice::from_ref(root), root)
+                        {
+                            for item in items {
+                                map.insert(item.path.clone(), item);
+                            }
+                        }
+                    }
+                    map
+                })
+                .await;
+            let _alive = this.update(cx, |this, cx| {
+                if this.centroid_gen != gen_id {
+                    return;
+                }
+                this.centroid_task = None;
+                this.centroids = Arc::new(map);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn collect_item_ids_and_paths(&self, cx: &App) -> (Vec<NodeId>, Vec<PathBuf>) {
+        let state = self.state.read(cx);
+        let Some(explorer) = state.explorer() else {
+            return (Vec::new(), Vec::new());
+        };
+        let tree = explorer.tree();
+        let ids: Vec<NodeId> = Items::new(explorer, self.folder.as_ref()).from(0).collect();
+        let paths = ids.iter().map(|&id| tree.abs_path(id)).collect();
+        (ids, paths)
+    }
+
+    fn compute_stacks(&self, cx: &App) -> (Vec<NodeId>, Vec<StackEntry>) {
+        let (ids, paths) = self.collect_item_ids_and_paths(cx);
+        let entries = build_stacked_order(&paths, &self.centroids, &self.expanded_stacks);
+        (ids, entries)
+    }
+
+    fn compute_topics(&self, cx: &App) -> (Vec<NodeId>, Vec<TopicSection>) {
+        let (ids, paths) = self.collect_item_ids_and_paths(cx);
+        let sections = build_topic_sections(&paths, &self.centroids);
+        (ids, sections)
     }
 
     fn hover(&mut self, id: NodeId, hovered: bool, cx: &mut Context<Self>) {
@@ -813,27 +961,77 @@ impl Gallery {
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let (focus, ids): (Option<NodeId>, Vec<NodeId>) = {
+        let focus: Option<NodeId> = {
             let state = self.state.read(cx);
             let Some(explorer) = state.explorer() else {
                 return Vec::new();
             };
-            let folder = self.folder.as_ref();
-            let focus = match folder {
+            match self.folder.as_ref() {
                 Some(f) => f
                     .focused()
                     .and_then(|ix| f.entries(explorer).get(ix))
                     .copied(),
                 None => state.tile(),
-            };
-            let items = Items::new(explorer, folder);
-            let ids = items
-                .from(range.start * grid.columns)
-                .take(range.len() * grid.columns)
-                .collect();
-            (focus, ids)
+            }
         };
         let ring = self.ring && self.focus.is_focused(window);
+        if self.grouping == ResultGrouping::Stacks {
+            let (ids, entries) = self.compute_stacks(cx);
+            return range
+                .map(|row| {
+                    let start = row * grid.columns;
+                    let end = (start + grid.columns).min(entries.len());
+                    let tiles: Vec<Tile> = (start..end)
+                        .enumerate()
+                        .filter_map(|(column, slot)| {
+                            let entry = entries[slot];
+                            let id = *ids.get(entry.item_index)?;
+                            let mut tile =
+                                self.build_tile(id, (row, column), grid, ring, focus, cx)?;
+                            if entry.is_member {
+                                tile = tile.stack_member(true);
+                            } else if let Some(stack_id) =
+                                entry.stack_id.filter(|_| entry.stack_size > 1)
+                            {
+                                let weak = cx.weak_entity();
+                                tile = tile.stack_badge(
+                                    stack_id,
+                                    entry.stack_size,
+                                    entry.expanded,
+                                    move |_, cx| {
+                                        let _alive = weak.update(cx, |this, cx| {
+                                            this.toggle_stack_expanded(stack_id, cx);
+                                        });
+                                    },
+                                );
+                            }
+                            Some(tile)
+                        })
+                        .collect();
+                    div()
+                        .id(("tile-row", row))
+                        .role(Role::Row)
+                        .h(grid.row_height)
+                        .w_full()
+                        .pt(GAP)
+                        .px(GAP)
+                        .flex()
+                        .gap(GAP)
+                        .children(tiles)
+                        .into_any_element()
+                })
+                .collect();
+        }
+        let ids: Vec<NodeId> = {
+            let state = self.state.read(cx);
+            let Some(explorer) = state.explorer() else {
+                return Vec::new();
+            };
+            Items::new(explorer, self.folder.as_ref())
+                .from(range.start * grid.columns)
+                .take(range.len() * grid.columns)
+                .collect()
+        };
         let mut files = ids.into_iter();
         range
             .map(|row| {
@@ -856,6 +1054,73 @@ impl Gallery {
                     .into_any_element()
             })
             .collect()
+    }
+
+    fn render_topics_body(
+        &mut self,
+        tile_size: f32,
+        scale: f32,
+        size: gpui_kit::Size<gpui_kit::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (ids, sections) = self.compute_topics(cx);
+        let grid = Grid::with_minimum(size, ids.len().max(1), scale, px(tile_size));
+        self.grid = Some(grid);
+        self.queue_pump(window, cx);
+        let focus = {
+            let state = self.state.read(cx);
+            state
+                .explorer()
+                .and_then(|explorer| match self.folder.as_ref() {
+                    Some(f) => f
+                        .focused()
+                        .and_then(|ix| f.entries(explorer).get(ix))
+                        .copied(),
+                    None => state.tile(),
+                })
+        };
+        let ring = self.ring && self.focus.is_focused(window);
+        let mut body = v_flex().size_full().overflow_y_scrollbar().pb(GAP);
+
+        for section in sections {
+            let collapsed = self.collapsed_topics.contains(&section.id);
+            let header = render_gallery_topic_header(
+                section.id,
+                section.label,
+                section.indices.len(),
+                section.is_other,
+                collapsed,
+                cx,
+            );
+            body = body.child(header);
+            if collapsed {
+                continue;
+            }
+            let tiles: Vec<Tile> = section
+                .indices
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &idx)| {
+                    let id = *ids.get(idx)?;
+                    self.build_tile(id, (section.id, pos), grid, ring, focus, cx)
+                })
+                .collect();
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .p(GAP)
+                    .gap(GAP)
+                    .children(tiles),
+            );
+        }
+        div()
+            .id("gallery-topics-body")
+            .test_support()
+            .size_full()
+            .child(body)
+            .into_any_element()
     }
 
     // Reading tiles
@@ -1105,6 +1370,31 @@ impl Gallery {
             is_folder: folder.is_some(),
         }
     }
+
+    fn render_toolbar(&self, snap: &RenderState, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let grouping = self.search_store.is_some().then(|| {
+            let entity = cx.weak_entity();
+            folder::GroupingControl {
+                active: self.grouping,
+                on_select: Rc::new(move |mode, cx| {
+                    let _alive = entity.update(cx, |this, cx| this.set_grouping(mode, cx));
+                }),
+            }
+        });
+        folder::toolbar(
+            folder::Toolbar {
+                sort: snap.sort,
+                crop: snap.tile_crop,
+                count: snap.tiles,
+                count_override: None,
+                folder: snap.folder_bar,
+                density: Some(self.density.clone()),
+                grouping,
+                state: self.state.clone(),
+            },
+            cx,
+        )
+    }
 }
 
 impl Render for Gallery {
@@ -1116,18 +1406,7 @@ impl Render for Gallery {
                 slider.set_value(snap.tile_size, window, cx);
             });
         }
-        let toolbar = folder::toolbar(
-            folder::Toolbar {
-                sort: snap.sort,
-                crop: snap.tile_crop,
-                count: snap.tiles,
-                count_override: None,
-                folder: snap.folder_bar,
-                density: Some(self.density.clone()),
-                state: self.state.clone(),
-            },
-            cx,
-        );
+        let toolbar = self.render_toolbar(&snap, cx);
         let surface = if snap.list {
             "folder-list"
         } else if snap.is_folder {
@@ -1137,26 +1416,49 @@ impl Render for Gallery {
         };
         let row_height = window.rem_size() * 2.;
         let scale = window.scale_factor();
+        let active_grouping = if snap.list {
+            ResultGrouping::None
+        } else {
+            self.grouping
+        };
+        if active_grouping != ResultGrouping::None {
+            self.ensure_centroids_loaded(cx);
+        }
+        let tiles = if active_grouping == ResultGrouping::Stacks {
+            self.compute_stacks(cx).1.len()
+        } else {
+            snap.tiles
+        };
         let rows = cx.processor(|this, (range, grid): (Range<usize>, Grid), window, cx| {
             this.render_rows(range, grid, window, cx)
         });
         let laid_out = cx.processor(|this, grid: Grid, _, cx| this.laid_out(grid, cx));
         let scroll = self.scroll.clone();
-        let (list, tiles, tile_size) = (snap.list, snap.tiles, snap.tile_size);
+        let (list, tile_size) = (snap.list, snap.tile_size);
+        let entity = cx.entity();
 
         let body = div()
             .id(surface)
             .test_support()
             .role(if list { Role::List } else { Role::Grid })
             .aria_label(if list { "Folder contents" } else { "Gallery" })
-            .when_some(self.grid.filter(|_| !list), |grid, laid_out| {
-                grid.aria_row_count(laid_out.rows)
-                    .aria_column_count(laid_out.columns)
-            })
+            .when_some(
+                self.grid
+                    .filter(|_| !list && active_grouping != ResultGrouping::Topics),
+                |grid, laid_out| {
+                    grid.aria_row_count(laid_out.rows)
+                        .aria_column_count(laid_out.columns)
+                },
+            )
             .relative()
             .size_full()
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.pointer_down(cx)))
             .child(container_query(move |size, window, cx| {
+                if active_grouping == ResultGrouping::Topics {
+                    return entity.update(cx, |this, cx| {
+                        this.render_topics_body(tile_size, scale, size, window, cx)
+                    });
+                }
                 let grid = if list {
                     Grid::list(size, tiles, row_height)
                 } else {
@@ -1169,8 +1471,11 @@ impl Render for Gallery {
                 .track_scroll(&scroll)
                 .size_full()
                 .pb(GAP)
+                .into_any_element()
             }))
-            .vertical_scrollbar(&self.scroll);
+            .when(active_grouping != ResultGrouping::Topics, |el| {
+                el.vertical_scrollbar(&self.scroll)
+            });
         v_flex()
             .size_full()
             .child(toolbar)
@@ -1193,5 +1498,207 @@ impl Render for Gallery {
                     )
                 },
             ))
+    }
+}
+
+fn render_gallery_topic_header(
+    section_id: usize,
+    label: String,
+    count: usize,
+    is_other: bool,
+    collapsed: bool,
+    cx: &Context<Gallery>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let count_text: SharedString = format!("{count}").into();
+    h_flex()
+        .id(("gallery-topic-header", section_id))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(theme.border.opacity(0.6))
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.muted.opacity(0.5)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_topic_collapsed(section_id, cx);
+        }))
+        .child(
+            Icon::new(if collapsed {
+                Icons::ChevronRight
+            } else {
+                Icons::ChevronDown
+            })
+            .size_3p5()
+            .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if is_other {
+                    theme.muted_foreground
+                } else {
+                    theme.foreground
+                })
+                .child(label),
+        )
+        .child(
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(if is_other {
+                    theme.muted
+                } else {
+                    theme.primary.opacity(0.14)
+                })
+                .font_features(TABULAR_FIGURES.clone())
+                .text_size(px(10.))
+                .text_color(if is_other {
+                    theme.muted_foreground
+                } else {
+                    theme.primary
+                })
+                .child(count_text),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+
+    use crate::stage::grouping::ResultGrouping;
+    use crate::{AppView, FolderLayout, Launch, Session};
+
+    fn seed_grouped_gallery_dir() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let burst_1 = root.join("sunset_burst_1.jpg");
+        let burst_2 = root.join("sunset_burst_2.jpg");
+        let burst_3 = root.join("sunset_burst_3.jpg");
+        let note_1 = root.join("studio_notes.txt");
+        let note_2 = root.join("studio_mix.txt");
+        for img_path in [&burst_1, &burst_2, &burst_3] {
+            image::RgbImage::from_pixel(16, 16, image::Rgb([220, 120, 40]))
+                .save(img_path)
+                .unwrap();
+        }
+        std::fs::write(&note_1, "studio notes\n").unwrap();
+        std::fs::write(&note_2, "studio mix\n").unwrap();
+
+        let vec_in_plane = |cos: f32, axis: usize| -> Vec<f32> {
+            let mut v = vec![0.0_f32; crate::search::backend::WIDTH];
+            v[0] = cos;
+            v[axis] = (1.0 - cos * cos).max(0.0).sqrt();
+            v
+        };
+        let pair_vec = |a: usize, b: usize, cos: f32| -> Vec<f32> {
+            let mut v = vec![0.0_f32; crate::search::backend::WIDTH];
+            v[a] = cos;
+            v[b] = (1.0 - cos * cos).max(0.0).sqrt();
+            v
+        };
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&burst_1, vec_in_plane(1.0, 1), Vec::new()),
+                (&burst_2, vec_in_plane(0.98, 1), Vec::new()),
+                (&burst_3, vec_in_plane(0.97, 2), Vec::new()),
+                (&note_1, pair_vec(4, 5, 1.0), Vec::new()),
+                (&note_2, pair_vec(4, 5, 0.85), Vec::new()),
+            ],
+        )
+        .unwrap();
+        (dir, store, root)
+    }
+
+    #[gpui_kit::test]
+    fn folder_gallery_similarity_stacks_and_topic_grouping(cx: &mut TestAppContext) {
+        let (_dir, store, root) = seed_grouped_gallery_dir();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let session = Session {
+            search_dir: Some(store.path().to_owned()),
+            folder_layout: FolderLayout::Gallery,
+            ..Session::default()
+        };
+        let window_handle = cx.add_window(|window, cx| {
+            window.resize(size(px(1100.), px(720.)));
+            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
+        });
+        cx.run_until_parked();
+        let view = window_handle.root(cx).unwrap();
+        let handle = *window_handle;
+
+        let root_row = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0].index()
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("row", root_row), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let gallery = cx.read_entity(&view, |v, cx| v.stage().read(cx).gallery().clone());
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("gallery-grouping").visible());
+            gallery.update(cx, |g, cx| g.set_grouping(ResultGrouping::Stacks, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (stack_count, stack_id) = cx.read_entity(&gallery, |g, cx| {
+            let entries = g.compute_stacks(cx).1;
+            let sid = entries.iter().find_map(|e| e.stack_id);
+            (entries.len(), sid)
+        });
+        assert_eq!(
+            stack_count, 3,
+            "5 folder files collapse to 1 burst + 2 notes"
+        );
+        let stack_id = stack_id.expect("burst stack exists");
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(("gallery-stack-badge", stack_id)).visible());
+            w.click(("gallery-stack-badge", stack_id), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&gallery, |g, cx| g.compute_stacks(cx).1.len()),
+            5,
+            "clicking ×3 expands burst stack inline"
+        );
+
+        cx.update_window(handle, |_, _, cx| {
+            gallery.update(cx, |g, cx| g.set_grouping(ResultGrouping::Topics, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("gallery-topics-body").visible());
+            assert!(w.find(("gallery-topic-header", 0usize)).visible());
+            w.click(("gallery-topic-header", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.read_entity(&gallery, |g, _| g.collapsed_topics.contains(&0)));
     }
 }

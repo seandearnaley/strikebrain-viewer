@@ -42,6 +42,7 @@ use crate::search::{
 };
 use crate::stage::gallery::grid::{GAP, Grid};
 use crate::stage::gallery::thumbs::Look;
+use crate::stage::grouping::ResultGrouping;
 use crate::theme::TABULAR_FIGURES;
 
 const KINDS: [(KindFilter, &str); 5] = [
@@ -411,6 +412,7 @@ impl StageSearch {
                     .items_center()
                     .gap_2()
                     .children(self.render_status(cx))
+                    .child(self.render_grouping_menu(cx))
                     .child(self.render_sort_menu(cx))
                     .child(self.render_layout_toggle(cx)),
             )
@@ -679,6 +681,39 @@ impl StageSearch {
                 .child(text)
                 .into_any_element(),
         )
+    }
+
+    fn render_grouping_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        let current = self.grouping;
+        let active = current != ResultGrouping::None;
+        let theme = cx.theme();
+        Button::new("search-grouping")
+            .small()
+            .ghost()
+            .selected(active)
+            .icon(Icon::new(Icons::Layers).size_3p5().text_color(if active {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            }))
+            .label(current.label())
+            .accessibility_label(format!("Grouping: {}", current.menu_label()))
+            .tooltip("Group results by similarity or topic")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                menu = menu.label("Group Results");
+                for mode in ResultGrouping::ALL {
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(mode.menu_label())
+                            .checked(current == mode)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.set_grouping(mode, cx));
+                            }),
+                    );
+                }
+                menu
+            })
     }
 
     fn render_sort_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -1025,9 +1060,17 @@ impl StageSearch {
             return container.child(self.render_no_matches(cx));
         }
 
+        if self.grouping == ResultGrouping::Topics {
+            return container.child(Self::render_topics_body(cx));
+        }
+
         let entity = cx.entity();
         let scroll = self.scroll.clone();
-        let count = self.visible.len();
+        let count = if self.grouping == ResultGrouping::Stacks {
+            self.stack_entries.len()
+        } else {
+            self.visible.len()
+        };
         let layout = self.layout;
         container.child(container_query(move |size, window, cx| {
             let mut grid = match layout {
@@ -1281,6 +1324,118 @@ impl StageSearch {
         }
     }
 
+    fn render_topics_body(cx: &Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        container_query(move |size, window, cx| {
+            entity.update(cx, |this, cx| this.render_topics_contents(size, window, cx))
+        })
+    }
+
+    fn render_topics_contents(
+        &mut self,
+        size: gpui_kit::Size<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let grid = match self.layout {
+            SearchLayout::Grid => {
+                let mut g = Grid::with_minimum(
+                    size,
+                    self.visible.len().max(1),
+                    window.scale_factor(),
+                    CARD_MIN_WIDTH,
+                );
+                g.row_height += CARD_EXTRA_CAPTION;
+                g
+            }
+            SearchLayout::List => Grid::list(size, self.visible.len().max(1), LIST_ROW_HEIGHT),
+        };
+        self.grid = Some(grid);
+        self.queue_pump(window, cx);
+
+        let ring = self.ring && self.focus_handle.is_focused(window);
+        let state_entity = self.state.clone();
+        let (generation, any_selected, roots) = {
+            let state = self.state.read(cx);
+            (
+                state.staged().0,
+                state.selected_count() > 0,
+                state.root_folders(),
+            )
+        };
+        let sections = self.topic_sections.clone();
+        let mut list = v_flex().size_full().overflow_y_scrollbar().pb(GAP);
+
+        for section in sections {
+            let collapsed = self.collapsed_topics.contains(&section.id);
+            let header = render_search_topic_header(
+                section.id,
+                section.label,
+                section.indices.len(),
+                section.is_other,
+                collapsed,
+                cx,
+            );
+            list = list.child(header);
+            if collapsed {
+                continue;
+            }
+            if self.layout == SearchLayout::Grid {
+                let cards: Vec<AnyElement> = section
+                    .indices
+                    .iter()
+                    .filter_map(|&ix| {
+                        self.build_grid_card_element(
+                            ix,
+                            None,
+                            false,
+                            grid.tile,
+                            ring,
+                            any_selected,
+                            generation,
+                            &roots,
+                            &state_entity,
+                            cx,
+                        )
+                    })
+                    .collect();
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .p(GAP)
+                        .gap(GAP)
+                        .children(cards),
+                );
+            } else {
+                let rows: Vec<AnyElement> = section
+                    .indices
+                    .iter()
+                    .filter_map(|&ix| {
+                        self.build_list_row_element(
+                            ix,
+                            None,
+                            false,
+                            ring,
+                            any_selected,
+                            generation,
+                            &roots,
+                            &state_entity,
+                            cx,
+                        )
+                    })
+                    .collect();
+                list = list.child(v_flex().w_full().children(rows));
+            }
+        }
+        div()
+            .id("search-topics-body")
+            .test_support()
+            .size_full()
+            .child(list)
+            .into_any_element()
+    }
+
     fn render_grid_rows(
         &mut self,
         range: Range<usize>,
@@ -1298,56 +1453,29 @@ impl StageSearch {
                 state.root_folders(),
             )
         };
+        let total = if self.grouping == ResultGrouping::Stacks {
+            self.stack_entries.len()
+        } else {
+            self.visible.len()
+        };
 
         range
             .map(|row| {
                 let start = row * grid.columns;
-                let end = (start + grid.columns).min(self.visible.len());
+                let end = (start + grid.columns).min(total);
                 let cards: Vec<AnyElement> = (start..end)
-                    .map(|ix| {
-                        let hit = self.visible[ix].clone();
-                        let path: Arc<Path> = hit.path.as_path().into();
-                        let look = if hit.path.is_absolute() {
-                            self.thumbs.get(&path)
-                        } else {
-                            Some(Look::Icon)
-                        };
-                        let node_info = self.node_check_info(&hit.path, cx);
-                        let focus = HitFocus::of(self.selected == Some(ix), ring);
-                        let hovered = self.hovered == Some(ix);
-                        let reveal_check = hovered
-                            || any_selected
-                            || node_info.is_some_and(|(_, c)| c != Check::Off);
-                        let audition_state = hit.is_audio().then(|| {
-                            if self.audio_engine.is_playing_path(&path) {
-                                CardAudition::Playing
-                            } else if hovered {
-                                CardAudition::Hovered
-                            } else {
-                                CardAudition::Hidden
-                            }
-                        });
-                        let scrub_index = self
-                            .scrub
-                            .and_then(|(s_ix, f_ix)| (s_ix == ix).then_some(f_ix));
-                        let show_similar =
-                            hovered && hit.path.is_absolute() && !self.has_file_seed(&hit.path);
-                        Self::render_grid_card(
-                            CardCtx {
-                                index: ix,
-                                hit,
-                                look,
-                                size: grid.tile,
-                                focus,
-                                reveal_check,
-                                show_similar,
-                                audition: audition_state,
-                                scrub_index,
-                                generation,
-                                node_info,
-                                roots: &roots,
-                                state_entity: &state_entity,
-                            },
+                    .filter_map(|slot| {
+                        let info = self.slot_descriptor(slot)?;
+                        self.build_grid_card_element(
+                            info.index,
+                            info.stack_badge,
+                            info.is_stack_member,
+                            grid.tile,
+                            ring,
+                            any_selected,
+                            generation,
+                            &roots,
+                            &state_entity,
                             cx,
                         )
                     })
@@ -1384,50 +1512,165 @@ impl StageSearch {
             )
         };
         range
-            .filter_map(|ix| {
-                let hit = self.visible.get(ix)?.clone();
-                let path: Arc<Path> = hit.path.as_path().into();
-                let look = if (hit.is_image() || hit.is_audio() || hit.is_video())
-                    && hit.path.is_absolute()
-                {
-                    self.thumbs.get(&path)
-                } else {
-                    None
-                };
-                let node_info = self.node_check_info(&hit.path, cx);
-                let focus = HitFocus::of(self.selected == Some(ix), ring);
-                let hovered = self.hovered == Some(ix);
-                let reveal_check =
-                    hovered || any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
-                let audition_state = hit.is_audio().then(|| {
-                    if self.audio_engine.is_playing_path(&path) {
-                        CardAudition::Playing
-                    } else if hovered {
-                        CardAudition::Hovered
-                    } else {
-                        CardAudition::Hidden
-                    }
-                });
-                let show_similar =
-                    hovered && hit.path.is_absolute() && !self.has_file_seed(&hit.path);
-                Some(Self::render_list_row(
-                    RowCtx {
-                        index: ix,
-                        hit,
-                        look,
-                        focus,
-                        reveal_check,
-                        show_similar,
-                        audition: audition_state,
-                        generation,
-                        node_info,
-                        roots: &roots,
-                        state_entity: &state_entity,
-                    },
+            .filter_map(|slot| {
+                let info = self.slot_descriptor(slot)?;
+                self.build_list_row_element(
+                    info.index,
+                    info.stack_badge,
+                    info.is_stack_member,
+                    ring,
+                    any_selected,
+                    generation,
+                    &roots,
+                    &state_entity,
                     cx,
-                ))
+                )
             })
             .collect()
+    }
+
+    fn slot_descriptor(&self, slot: usize) -> Option<SlotDescriptor> {
+        if self.grouping == ResultGrouping::Stacks {
+            let entry = *self.stack_entries.get(slot)?;
+            let stack_badge = entry
+                .stack_id
+                .filter(|_| !entry.is_member && entry.stack_size > 1)
+                .map(|id| (id, entry.stack_size, entry.expanded));
+            Some(SlotDescriptor {
+                index: entry.item_index,
+                stack_badge,
+                is_stack_member: entry.is_member,
+            })
+        } else {
+            (slot < self.visible.len()).then_some(SlotDescriptor {
+                index: slot,
+                stack_badge: None,
+                is_stack_member: false,
+            })
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared card builder for virtualized grid rows and topic sections"
+    )]
+    fn build_grid_card_element(
+        &mut self,
+        ix: usize,
+        stack_badge: Option<(usize, usize, bool)>,
+        is_stack_member: bool,
+        tile_size: gpui_kit::Size<Pixels>,
+        ring: bool,
+        any_selected: bool,
+        generation: u64,
+        roots: &[PathBuf],
+        state_entity: &gpui_kit::Entity<crate::state::AppState>,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let hit = self.visible.get(ix)?.clone();
+        let path: Arc<Path> = hit.path.as_path().into();
+        let look = if hit.path.is_absolute() {
+            self.thumbs.get(&path)
+        } else {
+            Some(Look::Icon)
+        };
+        let node_info = self.node_check_info(&hit.path, cx);
+        let focus = HitFocus::of(self.selected == Some(ix), ring);
+        let hovered = self.hovered == Some(ix);
+        let reveal_check =
+            hovered || any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
+        let audition_state = hit.is_audio().then(|| {
+            if self.audio_engine.is_playing_path(&path) {
+                CardAudition::Playing
+            } else if hovered {
+                CardAudition::Hovered
+            } else {
+                CardAudition::Hidden
+            }
+        });
+        let scrub_index = self
+            .scrub
+            .and_then(|(s_ix, f_ix)| (s_ix == ix).then_some(f_ix));
+        let show_similar = hovered && hit.path.is_absolute() && !self.has_file_seed(&hit.path);
+        Some(Self::render_grid_card(
+            CardCtx {
+                index: ix,
+                hit,
+                look,
+                size: tile_size,
+                focus,
+                reveal_check,
+                show_similar,
+                stack_badge,
+                is_stack_member,
+                audition: audition_state,
+                scrub_index,
+                generation,
+                node_info,
+                roots,
+                state_entity,
+            },
+            cx,
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared list row builder for virtualized list rows and topic sections"
+    )]
+    fn build_list_row_element(
+        &mut self,
+        ix: usize,
+        stack_badge: Option<(usize, usize, bool)>,
+        is_stack_member: bool,
+        ring: bool,
+        any_selected: bool,
+        generation: u64,
+        roots: &[PathBuf],
+        state_entity: &gpui_kit::Entity<crate::state::AppState>,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let hit = self.visible.get(ix)?.clone();
+        let path: Arc<Path> = hit.path.as_path().into();
+        let look = if (hit.is_image() || hit.is_audio() || hit.is_video()) && hit.path.is_absolute()
+        {
+            self.thumbs.get(&path)
+        } else {
+            None
+        };
+        let node_info = self.node_check_info(&hit.path, cx);
+        let focus = HitFocus::of(self.selected == Some(ix), ring);
+        let hovered = self.hovered == Some(ix);
+        let reveal_check =
+            hovered || any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
+        let audition_state = hit.is_audio().then(|| {
+            if self.audio_engine.is_playing_path(&path) {
+                CardAudition::Playing
+            } else if hovered {
+                CardAudition::Hovered
+            } else {
+                CardAudition::Hidden
+            }
+        });
+        let show_similar = hovered && hit.path.is_absolute() && !self.has_file_seed(&hit.path);
+        Some(Self::render_list_row(
+            RowCtx {
+                index: ix,
+                hit,
+                look,
+                focus,
+                reveal_check,
+                show_similar,
+                stack_badge,
+                is_stack_member,
+                audition: audition_state,
+                generation,
+                node_info,
+                roots,
+                state_entity,
+            },
+            cx,
+        ))
     }
 
     fn node_check_info(&self, path: &Path, cx: &App) -> Option<(NodeId, Check)> {
@@ -1494,16 +1737,7 @@ impl StageSearch {
         });
         let thumb = render_list_thumb(ctx.look, &ext, cx);
         let timestamp_badge = matched_timestamp_label(&ctx.hit);
-        let audition_btn = ctx.audition.and_then(|state| {
-            let show = !matches!(state, CardAudition::Hidden);
-            if !show {
-                return None;
-            }
-            let playing = matches!(state, CardAudition::Playing);
-            let play_path: Arc<Path> = ctx.hit.path.as_path().into();
-            let start_ms = ctx.hit.span.map_or(0, |s| s.start_ms);
-            Some(render_audition_button(ix, playing, play_path, start_ms, cx))
-        });
+        let audition_btn = render_list_audition(ctx.audition, ix, &ctx.hit, cx);
         let similar_btns = ctx
             .show_similar
             .then(|| render_steering_buttons(ix, ctx.hit.path.clone(), cx));
@@ -1549,6 +1783,11 @@ impl StageSearch {
             .context_menu(move |menu, _, cx| {
                 build_hit_context_menu(menu, &menu_state, &menu_search, menu_node, &menu_path, cx)
             })
+            .when(ctx.is_stack_member, |row| {
+                row.pl_8()
+                    .border_l_2()
+                    .border_color(theme.primary.opacity(0.45))
+            })
             .child(div().w_4().flex_shrink_0().children(check))
             .child(thumb)
             .child(render_list_meta(
@@ -1560,6 +1799,9 @@ impl StageSearch {
                 snippet_line,
                 cx,
             ))
+            .when_some(ctx.stack_badge, |row, (stack_id, count, expanded)| {
+                row.child(render_search_stack_badge(stack_id, count, expanded, cx))
+            })
             .children(similar_btns)
             .children(audition_btn)
             .child(
@@ -1573,6 +1815,29 @@ impl StageSearch {
             )
             .into_any_element()
     }
+}
+
+#[derive(Clone, Copy)]
+struct SlotDescriptor {
+    index: usize,
+    stack_badge: Option<(usize, usize, bool)>,
+    is_stack_member: bool,
+}
+
+fn render_list_audition(
+    audition: Option<CardAudition>,
+    ix: usize,
+    hit: &Hit,
+    cx: &Context<StageSearch>,
+) -> Option<impl IntoElement + use<>> {
+    let state = audition?;
+    if matches!(state, CardAudition::Hidden) {
+        return None;
+    }
+    let playing = matches!(state, CardAudition::Playing);
+    let play_path: Arc<Path> = hit.path.as_path().into();
+    let start_ms = hit.span.map_or(0, |s| s.start_ms);
+    Some(render_audition_button(ix, playing, play_path, start_ms, cx))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1611,6 +1876,8 @@ struct CardCtx<'a> {
     focus: HitFocus,
     reveal_check: bool,
     show_similar: bool,
+    stack_badge: Option<(usize, usize, bool)>,
+    is_stack_member: bool,
     audition: Option<CardAudition>,
     scrub_index: Option<usize>,
     generation: u64,
@@ -1626,6 +1893,8 @@ struct RowCtx<'a> {
     focus: HitFocus,
     reveal_check: bool,
     show_similar: bool,
+    stack_badge: Option<(usize, usize, bool)>,
+    is_stack_member: bool,
     audition: Option<CardAudition>,
     generation: u64,
     node_info: Option<(NodeId, Check)>,
@@ -1691,9 +1960,21 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
                         .accent
                         .opacity(if theme.is_dark() { 0.6 } else { 0.7 }))
                 })
+                .when(ctx.is_stack_member, |frame| {
+                    frame.border_1().border_color(theme.primary.opacity(0.55))
+                })
                 .children(preview)
                 .when_some(check_overlay, |frame, check| {
                     frame.child(div().absolute().top_2().left_2().child(check))
+                })
+                .when_some(ctx.stack_badge, |frame, (stack_id, count, expanded)| {
+                    frame.child(
+                        div()
+                            .absolute()
+                            .bottom_2()
+                            .right_2()
+                            .child(render_search_stack_badge(stack_id, count, expanded, cx)),
+                    )
                 })
                 .when(has_right_actions, |frame| {
                     frame.child(
@@ -2557,6 +2838,135 @@ fn provenance_pill(text: SharedString, cx: &App) -> impl IntoElement + use<> {
         .line_height(px(12.))
         .text_color(theme.muted_foreground)
         .child(text)
+}
+
+fn render_search_stack_badge(
+    stack_id: usize,
+    count: usize,
+    expanded: bool,
+    cx: &Context<StageSearch>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let label: SharedString = if expanded {
+        format!("− ×{count}").into()
+    } else {
+        format!("×{count}").into()
+    };
+    let aria: SharedString = if expanded {
+        format!("Collapse stack of {count} items").into()
+    } else {
+        format!("Expand stack of {count} similar items").into()
+    };
+    h_flex()
+        .id(("search-stack-badge", stack_id))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(aria)
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .gap_1()
+        .items_center()
+        .rounded_full()
+        .bg(if expanded {
+            theme.primary
+        } else {
+            theme.background.opacity(0.92)
+        })
+        .border_1()
+        .border_color(theme.primary.opacity(0.65))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_stack_expanded(stack_id, cx);
+        }))
+        .child(Icon::new(Icons::Layers).size_3().text_color(if expanded {
+            theme.primary_foreground
+        } else {
+            theme.primary
+        }))
+        .child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .font_features(TABULAR_FIGURES.clone())
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if expanded {
+                    theme.primary_foreground
+                } else {
+                    theme.primary
+                })
+                .child(label),
+        )
+}
+
+fn render_search_topic_header(
+    section_id: usize,
+    label: String,
+    count: usize,
+    is_other: bool,
+    collapsed: bool,
+    cx: &Context<StageSearch>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let count_text: SharedString = format!("{count}").into();
+    h_flex()
+        .id(("search-topic-header", section_id))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .w_full()
+        .px_4()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(theme.border.opacity(0.6))
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.muted.opacity(0.5)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_topic_collapsed(section_id, cx);
+        }))
+        .child(
+            Icon::new(if collapsed {
+                Icons::ChevronRight
+            } else {
+                Icons::ChevronDown
+            })
+            .size_3p5()
+            .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if is_other {
+                    theme.muted_foreground
+                } else {
+                    theme.foreground
+                })
+                .child(label),
+        )
+        .child(
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(if is_other {
+                    theme.muted
+                } else {
+                    theme.primary.opacity(0.14)
+                })
+                .font_features(TABULAR_FIGURES.clone())
+                .text_size(px(10.))
+                .text_color(if is_other {
+                    theme.muted_foreground
+                } else {
+                    theme.primary
+                })
+                .child(count_text),
+        )
 }
 
 fn scope_label(scope: &SearchScope) -> String {
