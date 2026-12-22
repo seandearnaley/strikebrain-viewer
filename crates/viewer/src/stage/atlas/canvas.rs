@@ -2,6 +2,7 @@
 //! interactive pan/zoom/hover/select/HUD controls (`STR-71`).
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use gpui_kit::{
 };
 
 use super::compass::AtlasMode;
-use super::{AtlasCamera, AtlasView, DragState, THUMB_DETAIL_ZOOM};
+use super::{AtlasCamera, AtlasTool, AtlasView, DragState, THUMB_DETAIL_ZOOM};
 use crate::search::MediaKind;
 use crate::search::atlas::{AtlasLayout, ClusterHull, Point2D};
 use crate::stage::gallery::thumbs::Look;
@@ -33,8 +34,12 @@ struct PaintFrame {
     thumbs: Vec<Option<Arc<RenderImage>>>,
     hovered: Option<usize>,
     selected: Option<usize>,
+    lasso_selected: HashSet<usize>,
+    lasso_draft: Vec<Point2D>,
+    show_bridges: bool,
     palette: StoragePalette,
     primary: Hsla,
+    info: Hsla,
     foreground: Hsla,
     muted: Hsla,
     card_bg: Hsla,
@@ -75,8 +80,12 @@ impl AtlasView {
             thumbs,
             hovered: self.hovered,
             selected: self.selected,
+            lasso_selected: self.lasso_selected.clone(),
+            lasso_draft: self.lasso_draft.clone(),
+            show_bridges: self.show_bridges,
             palette: StoragePalette::of(cx),
             primary: theme.primary,
+            info: theme.info,
             foreground: theme.foreground,
             muted: theme.muted_foreground,
             card_bg: theme.popover,
@@ -99,6 +108,7 @@ impl AtlasView {
         let cluster_labels = self.render_cluster_labels(cx);
         let compass_poles = self.render_compass_pole_labels(cx);
         let controls = self.render_hud_controls(cx);
+        let lasso_bar = self.render_lasso_bar(cx);
         let dragging = self.drag.is_some_and(|d| d.moved);
         let node_count = self.layout.nodes.len();
         let aria: SharedString = format!("Semantic Atlas ({node_count} files)").into();
@@ -113,13 +123,17 @@ impl AtlasView {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .cursor(if dragging {
-                CursorStyle::ClosedHand
-            } else if self.hovered.is_some() {
-                CursorStyle::PointingHand
-            } else {
-                CursorStyle::OpenHand
-            })
+            .cursor(
+                if self.tool == AtlasTool::Lasso || !self.lasso_draft.is_empty() {
+                    CursorStyle::Crosshair
+                } else if dragging {
+                    CursorStyle::ClosedHand
+                } else if self.hovered.is_some() {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::OpenHand
+                },
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 window.listener_for(&entity, Self::handle_mouse_down),
@@ -134,6 +148,7 @@ impl AtlasView {
             .children(cluster_labels)
             .children(compass_poles)
             .child(controls)
+            .children(lasso_bar)
             .into_any_element()
     }
 
@@ -143,6 +158,14 @@ impl AtlasView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tool == AtlasTool::Lasso || event.modifiers.shift {
+            self.drag = None;
+            let bounds = self.last_bounds.get();
+            let world = self.camera.screen_to_world(event.position, bounds);
+            self.lasso_draft = vec![world];
+            cx.notify();
+            return;
+        }
         if event.click_count == 2
             && let Some(hit) = self.hit_test(event.position)
         {
@@ -164,6 +187,20 @@ impl AtlasView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.pressed_button == Some(MouseButton::Left) && !self.lasso_draft.is_empty() {
+            let bounds = self.last_bounds.get();
+            let world = self.camera.screen_to_world(event.position, bounds);
+            let min_world = 4.0 / self.camera.scale_px(bounds).max(1e-3);
+            if self
+                .lasso_draft
+                .last()
+                .is_none_or(|prev| prev.dist_sq(world) >= min_world * min_world)
+            {
+                self.lasso_draft.push(world);
+                cx.notify();
+            }
+            return;
+        }
         if event.pressed_button == Some(MouseButton::Left)
             && let Some(mut drag) = self.drag
         {
@@ -188,6 +225,15 @@ impl AtlasView {
     }
 
     fn handle_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.lasso_draft.is_empty() {
+            let poly = std::mem::take(&mut self.lasso_draft);
+            if poly.len() >= 3 {
+                self.apply_lasso_polygon(&poly, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
         let was_drag = self.drag.take().is_some_and(|d| d.moved);
         if !was_drag {
             let hit = self.hit_test(event.position);
@@ -383,6 +429,85 @@ impl AtlasView {
 
         div().absolute().bottom_3().left_3().child(pill)
     }
+
+    fn render_lasso_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let count = self.lasso_selected.len();
+        if count == 0 {
+            return None;
+        }
+        let theme = cx.theme();
+        let count_text: SharedString = format!("{count} selected").into();
+        let pill = h_flex()
+            .id("atlas-lasso-bar")
+            .test_support()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .bg(theme
+                .popover
+                .opacity(if theme.is_dark() { 0.90 } else { 0.95 }))
+            .border_1()
+            .border_color(theme.primary.opacity(0.55))
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("atlas-lasso-count")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(count_text.clone())
+                    .px_1()
+                    .font_family(theme.mono_font_family.clone())
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(count_text),
+            )
+            .child(
+                Button::new("atlas-lasso-gallery")
+                    .xsmall()
+                    .primary()
+                    .icon(Icons::LayoutGrid)
+                    .label("Open Gallery")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_lasso_in_gallery(cx);
+                    })),
+            )
+            .child(
+                Button::new("atlas-lasso-pin")
+                    .xsmall()
+                    .outline()
+                    .icon(Icons::Pin)
+                    .label("Pin Smart View")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pin_lasso_as_smart_view(cx);
+                    })),
+            )
+            .child(
+                Button::new("atlas-lasso-clear")
+                    .xsmall()
+                    .ghost()
+                    .label("Clear")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_lasso(cx);
+                    })),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .bottom_3()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(pill)
+                .into_any_element(),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -400,7 +525,119 @@ fn paint_atlas(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) 
         AtlasMode::Atlas => paint_cluster_hulls(bounds, frame, window),
         AtlasMode::Compass => paint_compass_axes(bounds, frame, window),
     }
+    if frame.show_bridges {
+        paint_cross_modal_bridges(bounds, frame, window);
+    }
     paint_nodes(bounds, frame, window);
+    if !frame.lasso_draft.is_empty() {
+        paint_lasso_draft(bounds, frame, window);
+    }
+}
+
+fn paint_cross_modal_bridges(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    let focused = frame.hovered.or(frame.selected);
+    let mut drawn: HashSet<(usize, usize)> = HashSet::new();
+
+    if let Some(src) = focused
+        && let Some(src_node) = frame.layout.nodes.get(src)
+        && let Some(neighbors) = frame.layout.neighbors.get(src)
+    {
+        for &(dst, score) in neighbors {
+            if score < 0.45 {
+                continue;
+            }
+            let Some(dst_node) = frame.layout.nodes.get(dst) else {
+                continue;
+            };
+            if src_node.kind == dst_node.kind {
+                continue;
+            }
+            let key = if src < dst { (src, dst) } else { (dst, src) };
+            if drawn.insert(key) {
+                paint_bridge_arc(
+                    frame.camera.world_to_screen(src_node.pos, bounds),
+                    frame.camera.world_to_screen(dst_node.pos, bounds),
+                    px(1.8),
+                    frame.primary.opacity(0.78),
+                    window,
+                );
+            }
+        }
+    }
+
+    let base_alpha = if focused.is_some() { 0.24 } else { 0.46 };
+    for bridge in frame.layout.bridges.iter().take(40) {
+        let key = if bridge.src < bridge.dst {
+            (bridge.src, bridge.dst)
+        } else {
+            (bridge.dst, bridge.src)
+        };
+        if !drawn.insert(key) {
+            continue;
+        }
+        let (Some(a), Some(b)) = (
+            frame.layout.nodes.get(bridge.src),
+            frame.layout.nodes.get(bridge.dst),
+        ) else {
+            continue;
+        };
+        let strength = ((bridge.score - 0.5) * 1.4).clamp(0.4, 1.0);
+        paint_bridge_arc(
+            frame.camera.world_to_screen(a.pos, bounds),
+            frame.camera.world_to_screen(b.pos, bounds),
+            px(1.25),
+            frame.info.opacity(base_alpha * strength),
+            window,
+        );
+    }
+}
+
+fn paint_bridge_arc(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    width: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let dx = to.x.as_f32() - from.x.as_f32();
+    let dy = to.y.as_f32() - from.y.as_f32();
+    let len = dx.hypot(dy);
+    if len < 4.0 {
+        return;
+    }
+    let mid_x = f32::midpoint(from.x.as_f32(), to.x.as_f32());
+    let mid_y = f32::midpoint(from.y.as_f32(), to.y.as_f32());
+    let bow = (len * 0.16).clamp(8.0, 64.0);
+    let ctrl = point(px(mid_x - (dy / len) * bow), px(mid_y + (dx / len) * bow));
+
+    let mut pb = PathBuilder::stroke(width);
+    pb.move_to(from);
+    pb.curve_to(to, ctrl);
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_lasso_draft(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    let screen_pts: Vec<Point<Pixels>> = frame
+        .lasso_draft
+        .iter()
+        .map(|&p| frame.camera.world_to_screen(p, bounds))
+        .collect();
+    if screen_pts.len() >= 3 {
+        let mut fill = PathBuilder::fill();
+        fill.add_polygon(&screen_pts, true);
+        if let Ok(path) = fill.build() {
+            window.paint_path(path, frame.primary.opacity(0.14));
+        }
+    }
+    if screen_pts.len() >= 2 {
+        let mut stroke = PathBuilder::stroke(px(1.8)).dash_array(&[px(6.0), px(4.0)]);
+        stroke.add_polygon(&screen_pts, screen_pts.len() >= 3);
+        if let Ok(path) = stroke.build() {
+            window.paint_path(path, frame.primary.opacity(0.9));
+        }
+    }
 }
 
 fn paint_compass_axes(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
@@ -533,12 +770,13 @@ fn paint_nodes(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) 
         .quadtree
         .query_rect(min_x, min_y, max_x, max_y, &mut visible);
 
-    // Paint normal nodes first, then selected, then hovered so active focus stays crisp on top.
+    // Paint normal nodes first, then lasso/selected, then hovered so active focus stays crisp on top.
     for &idx in &visible {
         if Some(idx) == frame.selected || Some(idx) == frame.hovered {
             continue;
         }
-        paint_single_node(bounds, frame, idx, false, false, window);
+        let lassoed = frame.lasso_selected.contains(&idx);
+        paint_single_node(bounds, frame, idx, lassoed, false, window);
     }
     if let Some(sel) = frame.selected
         && Some(sel) != frame.hovered

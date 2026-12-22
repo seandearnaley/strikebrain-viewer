@@ -14,7 +14,7 @@ mod compass;
 mod inspector;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -40,8 +40,11 @@ use gpui_kit::{
 
 use crate::audio::AudioEngine;
 use crate::explorer_panel::IndexEvent;
+use crate::persist::{SavedSeed, SavedSmartView};
 use crate::search::atlas::{AtlasFrame, AtlasLayout, AtlasNode, Point2D, build_or_load_atlas};
-use crate::search::{MediaKind, ModelProfile, SearchSettings};
+use crate::search::{
+    MediaKind, ModelProfile, SearchMode, SearchSettings, SeedPolarity, Sensitivity,
+};
 use crate::stage::Load;
 use crate::stage::folder;
 use crate::stage::gallery::disk_cache::DiskCache;
@@ -181,6 +184,16 @@ pub(super) struct DragState {
     pub moved: bool,
 }
 
+/// Active pointer interaction tool on the Semantic Atlas canvas (`STR-73`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AtlasTool {
+    /// Drag to pan camera, click to inspect, double-click to open.
+    #[default]
+    Pan,
+    /// Freehand lasso drag to select an arbitrary cluster of files.
+    Lasso,
+}
+
 enum AtlasMessage {
     Progress(AtlasFrame),
     Ready(Box<AtlasLayout>),
@@ -209,6 +222,10 @@ pub(crate) struct AtlasView {
     pub(super) hovered: Option<usize>,
     pub(super) selected: Option<usize>,
     pub(super) drag: Option<DragState>,
+    pub(super) tool: AtlasTool,
+    pub(super) show_bridges: bool,
+    pub(super) lasso_draft: Vec<Point2D>,
+    pub(super) lasso_selected: HashSet<usize>,
     pub(super) hover_audition: bool,
     pub(super) audition_path: Option<Arc<Path>>,
     audition_task: Option<Task<()>>,
@@ -292,6 +309,10 @@ impl AtlasView {
             hovered: None,
             selected: None,
             drag: None,
+            tool: AtlasTool::default(),
+            show_bridges: false,
+            lasso_draft: Vec::new(),
+            lasso_selected: HashSet::new(),
             hover_audition: false,
             audition_path: None,
             audition_task: None,
@@ -337,6 +358,8 @@ impl AtlasView {
             self.hovered = None;
             self.selected = None;
             self.drag = None;
+            self.lasso_draft.clear();
+            self.lasso_selected.clear();
             self.camera.reset();
             self.compass.clear_for_new_scope();
             self.stop_audition();
@@ -355,6 +378,7 @@ impl AtlasView {
         self.load_task = None;
         self.stream_task = None;
         self.drag = None;
+        self.lasso_draft.clear();
         self.hovered = None;
         if self.loading {
             self.loading = false;
@@ -425,6 +449,135 @@ impl AtlasView {
             let path: Arc<Path> = node.path.as_path().into();
             self.start_hover_audition(path, cx);
         }
+        cx.notify();
+    }
+
+    /// Switches between Pan and Lasso pointer interaction modes.
+    pub(super) fn set_tool(&mut self, tool: AtlasTool, cx: &mut Context<Self>) {
+        if self.tool != tool {
+            self.tool = tool;
+            self.drag = None;
+            self.lasso_draft.clear();
+            cx.notify();
+        }
+    }
+
+    /// Toggles the curved Cross-Modal Bridges overlay.
+    pub(super) fn toggle_bridges(&mut self, cx: &mut Context<Self>) {
+        self.show_bridges = !self.show_bridges;
+        cx.notify();
+    }
+
+    /// Selects every active-filter-matching node enclosed by world-space `polygon`.
+    pub(super) fn apply_lasso_polygon(&mut self, polygon: &[Point2D], cx: &mut Context<Self>) {
+        let hits = self.layout.quadtree.query_polygon(polygon);
+        self.lasso_selected = hits
+            .into_iter()
+            .filter(|&idx| {
+                self.layout
+                    .nodes
+                    .get(idx)
+                    .is_some_and(|node| self.matches_active_filter(node, cx))
+            })
+            .collect();
+        cx.notify();
+    }
+
+    /// Clears any active lasso selection.
+    pub(super) fn clear_lasso(&mut self, cx: &mut Context<Self>) {
+        if !self.lasso_selected.is_empty() || !self.lasso_draft.is_empty() {
+            self.lasso_selected.clear();
+            self.lasso_draft.clear();
+            cx.notify();
+        }
+    }
+
+    /// Sends all lassoed files directly into Checked Gallery for rapid review / presentation.
+    pub(super) fn open_lasso_in_gallery(&mut self, cx: &mut Context<Self>) {
+        let mut indices: Vec<usize> = self.lasso_selected.iter().copied().collect();
+        indices.sort_unstable();
+        let paths: Vec<PathBuf> = indices
+            .into_iter()
+            .filter_map(|idx| self.layout.nodes.get(idx).map(|n| n.path.clone()))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.stop_audition();
+        self.state
+            .update(cx, |s, cx| s.open_lasso_gallery(&paths, cx));
+    }
+
+    /// Pins up to 4 exemplar files nearest the lasso centroid as a sidebar Smart View.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "small lasso selection count converts to f32 cleanly for centroid mean"
+    )]
+    pub(super) fn pin_lasso_as_smart_view(&mut self, cx: &mut Context<Self>) {
+        let indices: Vec<usize> = self
+            .lasso_selected
+            .iter()
+            .copied()
+            .filter(|&idx| idx < self.layout.nodes.len())
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let inv = 1.0 / (indices.len() as f32);
+        let mean_x = indices
+            .iter()
+            .map(|&i| self.layout.nodes[i].pos.x)
+            .sum::<f32>()
+            * inv;
+        let mean_y = indices
+            .iter()
+            .map(|&i| self.layout.nodes[i].pos.y)
+            .sum::<f32>()
+            * inv;
+        let center = Point2D::new(mean_x, mean_y);
+
+        let mut ranked = indices.clone();
+        ranked.sort_by(|&a, &b| {
+            self.layout.nodes[a]
+                .pos
+                .dist_sq(center)
+                .total_cmp(&self.layout.nodes[b].pos.dist_sq(center))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let seeds: Vec<SavedSeed> = ranked
+            .into_iter()
+            .take(4)
+            .map(|idx| SavedSeed {
+                path: self.layout.nodes[idx].path.clone(),
+                polarity: SeedPolarity::Positive,
+            })
+            .collect();
+
+        let mut cluster_counts: HashMap<usize, usize> = HashMap::new();
+        for &idx in &indices {
+            *cluster_counts
+                .entry(self.layout.nodes[idx].cluster_id)
+                .or_default() += 1;
+        }
+        let dominant_cluster = cluster_counts
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .and_then(|(cid, _)| self.layout.clusters.iter().find(|c| c.id == cid))
+            .map(|c| c.label.clone());
+        let name = dominant_cluster.unwrap_or_else(|| format!("Atlas ({})", indices.len()));
+
+        let view = SavedSmartView {
+            id: String::new(),
+            name,
+            query: String::new(),
+            seeds,
+            kind: KindFilter::All,
+            scope: self.scope.clone(),
+            mode: SearchMode::Semantic,
+            sensitivity: Sensitivity::default(),
+        };
+        self.state.update(cx, |s, cx| s.pin_smart_view(view, cx));
         cx.notify();
     }
 
@@ -648,6 +801,7 @@ impl AtlasView {
                             if view.hovered.is_some_and(|i| i >= view.layout.nodes.len()) {
                                 view.hovered = None;
                             }
+                            view.lasso_selected.retain(|&i| i < view.layout.nodes.len());
                             if view.compass.mode == AtlasMode::Compass {
                                 view.apply_compass_projection(cx);
                             }
@@ -1220,6 +1374,142 @@ mod tests {
         assert_eq!(
             restored, pacmap_positions,
             "Atlas restores exact PaCMAP positions"
+        );
+    }
+
+    fn setup_cross_modal_atlas_window(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        gpui_kit::Entity<AppView>,
+        gpui_kit::AnyWindowHandle,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let wave_img = root.join("ocean_wave.png");
+        let wave_wav = root.join("ocean_wave.wav");
+        let notes_a = root.join("code_notes.txt");
+        let notes_b = root.join("code_spec.txt");
+        fs::write(&wave_img, b"png").unwrap();
+        fs::write(&wave_wav, b"wav").unwrap();
+        fs::write(&notes_a, b"rust architecture").unwrap();
+        fs::write(&notes_b, b"memory model").unwrap();
+
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&wave_img, axis_vec(0, 10, 0.04), Vec::new()),
+                (&wave_wav, axis_vec(0, 11, 0.05), Vec::new()),
+                (&notes_a, axis_vec(1, 20, 0.04), Vec::new()),
+                (&notes_b, axis_vec(1, 21, 0.05), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let session = Session {
+            search_dir: Some(store.path().to_owned()),
+            folder_layout: FolderLayout::Atlas,
+            ..Session::default()
+        };
+        let window_handle = cx.add_window(|window, cx| {
+            window.resize(size(px(1100.), px(720.)));
+            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
+        });
+        cx.run_until_parked();
+        let view = window_handle.root(cx).unwrap();
+        (dir, store, view, *window_handle)
+    }
+
+    #[gpui_kit::test]
+    fn atlas_lasso_to_gallery_pin_and_cross_modal_bridges(cx: &mut TestAppContext) {
+        let (_dir, _store, view, handle) = setup_cross_modal_atlas_window(cx);
+        let root_row = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0].index()
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("row", root_row), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Toggle Cross-Modal Bridges overlay & Lasso tool and verify bridges exist.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("atlas-bridges-toggle").visible());
+            assert!(w.find("atlas-tool-lasso").visible());
+            w.click("atlas-bridges-toggle", cx);
+            w.click("atlas-tool-lasso", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Enclose the two cross-modal ocean files (PNG + WAV) in a lasso polygon.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let atlas = view.read(cx).stage().read(cx).atlas().clone();
+            atlas.update(cx, |a, cx| {
+                assert!(a.show_bridges);
+                assert_eq!(a.layout.bridges.len(), 1);
+                let pts: Vec<Point2D> = a
+                    .layout
+                    .nodes
+                    .iter()
+                    .filter(|n| n.path.to_string_lossy().contains("ocean_wave"))
+                    .map(|n| n.pos)
+                    .collect();
+                assert_eq!(pts.len(), 2);
+                let (min_x, max_x) = (pts[0].x.min(pts[1].x) - 0.12, pts[0].x.max(pts[1].x) + 0.12);
+                let (min_y, max_y) = (pts[0].y.min(pts[1].y) - 0.12, pts[0].y.max(pts[1].y) + 0.12);
+                a.apply_lasso_polygon(
+                    &[
+                        Point2D::new(min_x, min_y),
+                        Point2D::new(max_x, min_y),
+                        Point2D::new(max_x, max_y),
+                        Point2D::new(min_x, max_y),
+                    ],
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("atlas-lasso-bar").visible());
+            assert_eq!(w.find("atlas-lasso-count").label(), Some("2 selected"));
+            w.click("atlas-lasso-pin", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, cx| v.state().read(cx).smart_views().len()),
+            1
+        );
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("atlas-lasso-gallery", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.read_entity(&view, |v, cx| v.state().read(cx).stage_view()),
+            StageView::Gallery
+        );
+        assert_eq!(
+            cx.read_entity(&view, |v, cx| v.state().read(cx).selected_count()),
+            2
         );
     }
 }

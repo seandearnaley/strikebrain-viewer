@@ -146,6 +146,40 @@ impl AppState {
         }
     }
 
+    /// Replaces the checked selection with `paths` (from a Semantic Atlas lasso)
+    /// and switches the Stage directly to Checked Gallery (or File view for one
+    /// file), recording one navigation step so Back returns cleanly to the Atlas.
+    pub(crate) fn open_lasso_gallery(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.current;
+        let Some(explorer) = self.explorer.as_mut() else {
+            return;
+        };
+        let mut ids = Vec::new();
+        for path in paths {
+            if let Some(id) = explorer.tree().find_abs(path)
+                && explorer.tree().is_file(id)
+                && explorer.can_check(id)
+            {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        explorer.clear_selection();
+        for id in ids {
+            if !explorer.is_selected(id) {
+                explorer.toggle_check(id);
+            }
+        }
+        self.presenting = false;
+        self.checks_changed(before, cx);
+    }
+
     /// Checks the file `id`, if it is not checked, and puts it on the
     /// stage as a check by hand does: a file opened with others. Records no
     /// step: the files opened together are one (see `settle_asked_files`).
