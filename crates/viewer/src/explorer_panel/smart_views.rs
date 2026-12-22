@@ -1,0 +1,430 @@
+//! Quiet collapsible **Smart Views** section rendered in the Explorer sidebar
+//! only when at least one semantic search view is pinned (`STR-69`).
+//!
+//! When no views are pinned, renders nothing so the default sidebar remains
+//! visually identical.
+
+use gpui_kit::assets::IconName as Icons;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window, div, prelude::*, px,
+};
+
+use super::ExplorerPanel;
+use crate::persist::SavedSmartView;
+use crate::theme::TABULAR_FIGURES;
+
+/// Active inline rename session for one Smart View row.
+struct RenameSession {
+    id: String,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+/// Owned UI state for the collapsible Smart Views sidebar section.
+#[derive(Default)]
+pub(super) struct SmartViewsUi {
+    collapsed: bool,
+    rename: Option<RenameSession>,
+}
+
+impl ExplorerPanel {
+    pub(super) fn render_smart_views(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let views = self.state.read(cx).smart_views().to_vec();
+        if views.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let collapsed = self.smart_views.collapsed;
+        let count_text: SharedString = format!("{}", views.len()).into();
+
+        let header = h_flex()
+            .id("smart-views-toggle")
+            .test_support()
+            .role(Role::Button)
+            .aria_label("Smart Views")
+            .w_full()
+            .h_7()
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.sidebar_accent.opacity(0.6)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.smart_views.collapsed = !this.smart_views.collapsed;
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Icon::new(if collapsed {
+                            Icons::ChevronRight
+                        } else {
+                            Icons::ChevronDown
+                        })
+                        .size_3()
+                        .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Smart Views"),
+                    ),
+            )
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_size(px(10.))
+                    .text_color(theme.muted_foreground)
+                    .child(count_text),
+            );
+
+        let rows = (!collapsed).then(|| {
+            v_flex().w_full().pb_1().children(
+                views
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, view)| self.render_smart_view_row(ix, view, cx)),
+            )
+        });
+
+        Some(
+            v_flex()
+                .id("sidebar-smart-views")
+                .test_support()
+                .role(Role::Region)
+                .aria_label("Smart Views")
+                .flex_shrink_0()
+                .w_full()
+                .max_h(px(184.))
+                .border_t_1()
+                .border_color(theme.sidebar_border)
+                .child(header)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn render_smart_view_row(
+        &self,
+        ix: usize,
+        view: &SavedSmartView,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if let Some(rename) = self.smart_views.rename.as_ref().filter(|r| r.id == view.id) {
+            return render_smart_view_rename_row(ix, &rename.input, cx);
+        }
+
+        let theme = cx.theme();
+        let open_id = view.id.clone();
+        let unpin_id = view.id.clone();
+        let menu_open_id = view.id.clone();
+        let menu_rename_id = view.id.clone();
+        let menu_rename_name = view.name.clone();
+        let menu_unpin_id = view.id.clone();
+        let entity = cx.entity();
+        let state_entity = self.state.clone();
+        let label: SharedString = view.name.clone().into();
+        let icon = if view.seeds.is_empty() {
+            Icons::Sparkles
+        } else {
+            Icons::Pin
+        };
+
+        h_flex()
+            .id(("smart-view", ix))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(label.clone())
+            .w_full()
+            .h_7()
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.sidebar_accent))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state
+                    .update(cx, |s, cx| s.open_smart_view(&open_id, cx));
+            }))
+            .context_menu(move |menu, _, _| {
+                let open_state = state_entity.clone();
+                let unpin_state = state_entity.clone();
+                let rename_panel = entity.clone();
+                let open_id = menu_open_id.clone();
+                let rename_id = menu_rename_id.clone();
+                let rename_name = menu_rename_name.clone();
+                let unpin_id = menu_unpin_id.clone();
+                menu.item(PopupMenuItem::new("Open").on_click(move |_, _, cx| {
+                    open_state.update(cx, |s, cx| s.open_smart_view(&open_id, cx));
+                }))
+                .item(
+                    PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                        rename_panel.update(cx, |this, cx| {
+                            this.begin_smart_view_rename(
+                                rename_id.clone(),
+                                rename_name.clone(),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+                )
+                .separator()
+                .item(PopupMenuItem::new("Unpin").on_click(move |_, _, cx| {
+                    unpin_state.update(cx, |s, cx| s.unpin_smart_view(&unpin_id, cx));
+                }))
+            })
+            .child(Icon::new(icon).size_3p5().text_color(theme.primary))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.sidebar_foreground)
+                    .child(label),
+            )
+            .child(
+                Button::new(("smart-view-unpin", ix))
+                    .xsmall()
+                    .compact()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Unpin Smart View")
+                    .accessibility_label("Unpin Smart View")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state
+                            .update(cx, |s, cx| s.unpin_smart_view(&unpin_id, cx));
+                    })),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn begin_smart_view_rename(
+        &mut self,
+        id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).default_value(current_name);
+            state.focus(window, cx);
+            state.select_all(window, cx);
+            state
+        });
+        let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                this.commit_smart_view_rename(cx);
+            }
+            _ => {}
+        });
+        self.smart_views.rename = Some(RenameSession {
+            id,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn commit_smart_view_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.smart_views.rename.take() else {
+            return;
+        };
+        let next = rename.input.read(cx).value().to_string();
+        self.state
+            .update(cx, |s, cx| s.rename_smart_view(&rename.id, &next, cx));
+        cx.notify();
+    }
+
+    fn cancel_smart_view_rename(&mut self, cx: &mut Context<Self>) {
+        self.smart_views.rename = None;
+        cx.notify();
+    }
+}
+
+fn render_smart_view_rename_row(
+    ix: usize,
+    input: &Entity<InputState>,
+    cx: &Context<ExplorerPanel>,
+) -> AnyElement {
+    h_flex()
+        .id(("smart-view-rename-row", ix))
+        .test_support()
+        .w_full()
+        .px_2()
+        .py_0p5()
+        .items_center()
+        .gap_1()
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                this.cancel_smart_view_rename(cx);
+                cx.stop_propagation();
+            }
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(input).id("smart-view-rename-input").xsmall()),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, ElementId, TestAppContext, px, size};
+
+    use crate::{AppView, Launch, SAVE_DELAY, Session, StageView, StateStore};
+
+    fn open_smart_view_workspace(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        gpui_kit::AnyWindowHandle,
+        gpui_kit::Entity<AppView>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("state.json");
+        std::fs::write(root.join("warm_sunset.txt"), "golden sunset over ocean\n").unwrap();
+        std::fs::write(root.join("cold_rain.txt"), "cold grey rain\n").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+        });
+        let session = Session {
+            store: Some(StateStore::at(&state_path)),
+            ..Session::default()
+        };
+        let window_handle = cx.add_window(|window, cx| {
+            window.resize(size(px(1100.), px(720.)));
+            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
+        });
+        cx.run_until_parked();
+        let view = window_handle.root(cx).unwrap();
+        (dir, state_dir, state_path, *window_handle, view)
+    }
+
+    #[gpui_kit::test]
+    fn pin_open_rename_persist_and_unpin_smart_views(cx: &mut TestAppContext) {
+        let (_dir, _state_dir, state_path, handle, view) = open_smart_view_workspace(cx);
+
+        // Sidebar shows no Smart Views section while empty.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("sidebar-smart-views").is_none());
+            // Open Stage Search.
+            w.click("title-search", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Enter a query, choose Text modality, and pin it as a Smart View.
+        let search_entity = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
+        cx.update_window(handle, |_, w, cx| {
+            search_entity.update(cx, |s, cx| {
+                s.set_query_for_test("sunset", w, cx);
+            });
+            w.render_frame(cx);
+            w.within("search-kind").click(ElementId::from(4usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("search-pin-view").visible());
+            w.click("search-pin-view", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Sidebar Smart Views section now appears with the pinned view.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("sidebar-smart-views").visible());
+            assert_eq!(w.find(("smart-view", 0usize)).label(), Some("sunset"));
+        })
+        .unwrap();
+
+        // Advance clock so StateStore persists the pinned Smart View to state.json.
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let saved = StateStore::at(&state_path).load().expect("state saved");
+        assert_eq!(saved.smart_views.len(), 1);
+        assert_eq!(saved.smart_views[0].query, "sunset");
+        assert_eq!(saved.smart_views[0].kind, explorer::KindFilter::Text);
+
+        // Clear search, close it, then click the sidebar Smart View to restore query & kind.
+        cx.update_window(handle, |_, w, cx| {
+            w.click("search-clear", cx);
+            w.click("search-close", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("smart-view", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, cx| v.state().read(cx).stage_view()),
+            StageView::Search
+        );
+        assert_eq!(
+            cx.read_entity(
+                &search_entity,
+                crate::stage::search::StageSearch::query_text_for_test
+            ),
+            "sunset"
+        );
+
+        // Rename updates label in sidebar; Unpin hides the section cleanly.
+        let id = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).smart_views()[0].id.clone()
+        });
+        let state_entity = cx.read_entity(&view, |v, _| v.state().clone());
+        cx.update_window(handle, |_, _, cx| {
+            state_entity.update(cx, |s, cx| {
+                s.rename_smart_view(&id, "Golden Hour", cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("smart-view", 0usize)).label(), Some("Golden Hour"));
+            w.click(("smart-view-unpin", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("sidebar-smart-views").is_none());
+        })
+        .unwrap();
+    }
+}

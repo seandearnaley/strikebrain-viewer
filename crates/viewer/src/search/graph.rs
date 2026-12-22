@@ -120,6 +120,67 @@ pub(crate) struct TopicCluster {
     pub centroid: [f32; WIDTH],
 }
 
+/// Complete Phase 3 Semantic Atlas data snapshot for one root (`STR-69`):
+/// per-file L2-normalized centroids, top-k semantic neighbor graph, and any
+/// persisted 2D Atlas projection coordinates from SQLite `atlas_coords`.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Phase 3 Semantic Atlas data-load seam ready for STR-70+"
+    )
+)]
+pub(crate) struct AtlasSeedData {
+    pub items: Vec<CentroidItem>,
+    pub neighbors: NeighborGraph,
+    pub coords: Vec<index::AtlasCoord>,
+}
+
+/// Loads centroids, builds the deterministic top-k kNN graph, and reads any
+/// persisted 2D Atlas coordinates for `root` in a single Phase 3 entry point.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Phase 3 Semantic Atlas data-load seam ready for STR-70+"
+    )
+)]
+pub(crate) fn load_atlas_seed_data(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+) -> Result<AtlasSeedData> {
+    let entries = index::library_entries(store, profile, root, root)?;
+    let slab = VectorSlab::from_entries(entries);
+    let items = slab.centroid_items();
+    let neighbors = build_knn_graph(&items, DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE);
+    let coords = index::read_atlas_coords(store, profile, root)?;
+    Ok(AtlasSeedData {
+        items,
+        neighbors,
+        coords,
+    })
+}
+
+/// Persists computed 2D Semantic Atlas coordinates and cluster IDs into
+/// `root`'s SQLite `atlas_coords` table (`STR-69` Phase 3 write seam).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Phase 3 Semantic Atlas persistence seam ready for STR-70+"
+    )
+)]
+pub(crate) fn save_atlas_coords(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    coords: &[index::AtlasCoord],
+) -> Result<()> {
+    index::write_atlas_coords(store, profile, root, coords)
+}
+
 /// Loads all indexed centroids under `scope` across matching open `roots` into
 /// a sorted list of [`CentroidItem`]s.
 pub(crate) fn load_scope_centroids(
@@ -875,7 +936,30 @@ mod tests {
             load_scope_centroids(store, profile, std::slice::from_ref(&root), &root).unwrap();
         assert_eq!(scoped.len(), 3);
 
-        // Reconciling after removing `b` prunes `b` from `neighbors` too.
+        // Phase 3 AtlasSeedData seam loads centroids, kNN graph, and persisted coords together.
+        save_atlas_coords(
+            store,
+            profile,
+            &root,
+            &[index::AtlasCoord {
+                path: a.clone(),
+                cluster_id: Some(0),
+                x: Some(0.5),
+                y: Some(-0.25),
+            }],
+        )
+        .unwrap();
+        let atlas = load_atlas_seed_data(store, profile, &root).unwrap();
+        assert_eq!(atlas.items.len(), 3);
+        assert!(
+            atlas.neighbors.edges.contains_key(&a),
+            "kNN graph includes live edge a <-> b"
+        );
+        assert_eq!(atlas.coords.len(), 1);
+        assert_eq!(atlas.coords[0].path, a);
+        assert_eq!(atlas.coords[0].x, Some(0.5));
+
+        // Reconciling with empty `seen` prunes stale rows from `neighbors` and `atlas_coords` too.
         let mut db = index::Index::open(store, profile, &root).unwrap();
         db.reconcile_scope(&root, explorer::KindFilter::All)
             .unwrap();

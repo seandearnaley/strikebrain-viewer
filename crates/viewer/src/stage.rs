@@ -575,6 +575,13 @@ impl Stage {
                     this.search
                         .update(cx, |search, cx| search.sync_seeds_from_history(seeds, cx));
                 }
+                StateEvent::SmartViewRequested => {
+                    if let Some(view) = state.update(cx, |s, _| s.take_pending_smart_view()) {
+                        this.search.update(cx, |search, cx| {
+                            search.apply_smart_view(view, window, cx);
+                        });
+                    }
+                }
                 _ => {}
             },
         )

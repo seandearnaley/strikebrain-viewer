@@ -32,7 +32,7 @@ use explorer::{Explorer, IdMap, KindFilter, NodeId, Sort, Tree};
 use gpui_kit::component::history::History;
 use gpui_kit::{Context, EventEmitter, Result, Task};
 
-use crate::persist::SavedView;
+use crate::persist::{SavedSmartView, SavedView};
 use folders::{AskedFiles, Folder, PendingOpens};
 pub(crate) use gallery::{DrawnTile, TileMotion, clamp_tile_size, tile_after};
 pub use gallery::{
@@ -77,6 +77,8 @@ pub struct StateOptions {
     pub quiet: Vec<PathBuf>,
     /// Local storage for validated directory listings on SMB volumes.
     pub scan_cache: Option<PathBuf>,
+    /// Pinned semantic Smart Views restored into the sidebar (`STR-69`).
+    pub smart_views: Vec<SavedSmartView>,
 }
 
 /// Where the folders' scans stand.
@@ -172,6 +174,8 @@ pub(crate) enum StateEvent {
     FindSimilarRequested,
     /// Back/Forward navigation restored a different Stage Search similarity seed.
     SearchSeedSynced,
+    /// A pinned Smart View was activated from the sidebar: restore query, seeds, and filters.
+    SmartViewRequested,
     /// Deferred launch restore updated the sidebar filter query out-of-band.
     FilterSynced,
 }
@@ -239,6 +243,10 @@ pub struct AppState {
     search_seeds: Vec<crate::search::SeedTerm>,
     /// Example seeds queued by `find_similar` / `find_similar_with_seeds` for `StageSearch` to pick up.
     pending_similar: Option<Vec<crate::search::SeedTerm>>,
+    /// Pinned semantic Smart Views displayed in the Explorer sidebar (`STR-69`).
+    smart_views: Vec<SavedSmartView>,
+    /// Queued Smart View activation for `StageSearch` to apply.
+    pending_smart_view: Option<SavedSmartView>,
     /// Whether the collapsible Related rail is open beside the Stage file view.
     related_open: bool,
     /// The tile with keyboard focus in the gallery, by node.
@@ -360,6 +368,8 @@ impl AppState {
             pending_heatmap: None,
             search_seeds: Vec::new(),
             pending_similar: None,
+            smart_views: options.smart_views,
+            pending_smart_view: None,
             related_open: false,
             tile: None,
             tile_at: 0,
