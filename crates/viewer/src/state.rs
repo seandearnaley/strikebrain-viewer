@@ -201,6 +201,14 @@ pub(crate) struct PendingSeek {
     pub(crate) timestamp_ms: u64,
 }
 
+/// Active semantic query vector carried from Stage Search to compute a
+/// sub-file relevance sparkline when opening an Audio, Video, or Text hit.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingHeatmap {
+    pub(crate) path: PathBuf,
+    pub(crate) query_vector: Arc<[f32]>,
+}
+
 /// The application state. See the module docs.
 pub struct AppState {
     /// Every folder asked for, in the order added: being scanned, on
@@ -225,6 +233,7 @@ pub struct AppState {
     pending_link: Option<folders::PendingLink>,
     pending_match: Option<PendingMatch>,
     pending_seek: Option<PendingSeek>,
+    pending_heatmap: Option<PendingHeatmap>,
     /// Active example seeds in Stage Search ("Find Similar" and vector algebra),
     /// mirrored for navigation history.
     search_seeds: Vec<crate::search::SeedTerm>,
@@ -346,6 +355,7 @@ impl AppState {
             pending_link: None,
             pending_match: None,
             pending_seek: None,
+            pending_heatmap: None,
             search_seeds: Vec::new(),
             pending_similar: None,
             tile: None,

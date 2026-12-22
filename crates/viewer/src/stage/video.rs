@@ -13,6 +13,7 @@ use explorer::format_size;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -22,6 +23,7 @@ use gpui_kit::{
 };
 
 use crate::audio::{AudioEngine, format_duration_ms};
+use crate::search::SemanticHeatmap;
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
 use crate::video::VideoPreview;
@@ -50,6 +52,7 @@ pub(crate) struct VideoView {
     name: SharedString,
     file_size: u64,
     preview: Option<VideoPreview>,
+    heatmap: Option<SemanticHeatmap>,
     /// Current playhead position in milliseconds (for silent videos, or
     /// mirrored from `AudioEngine` when an audio track is loaded).
     position_ms: u64,
@@ -98,6 +101,7 @@ impl VideoView {
             name: SharedString::default(),
             file_size: 0,
             preview: None,
+            heatmap: None,
             position_ms: 0,
             silent_playing: false,
             silent_anchor: None,
@@ -133,6 +137,9 @@ impl VideoView {
             self.engine
                 .load_one_shot(Arc::clone(&path), audio, clamped_ms, false);
         }
+        if self.path.as_deref() != Some(path.as_ref()) {
+            self.heatmap = None;
+        }
         self.path = Some(path);
         self.name = name;
         self.file_size = file_size;
@@ -154,11 +161,19 @@ impl VideoView {
         }
         self.release_frames(cx);
         self.path = None;
+        self.heatmap = None;
         self.position_ms = 0;
         self.silent_playing = false;
         self.silent_anchor = None;
         self.playhead_task = None;
         cx.notify();
+    }
+
+    pub(crate) fn set_heatmap(&mut self, heatmap: Option<SemanticHeatmap>, cx: &mut Context<Self>) {
+        if self.heatmap != heatmap {
+            self.heatmap = heatmap;
+            cx.notify();
+        }
     }
 
     fn release_frames(&mut self, cx: &mut Context<Self>) {
@@ -509,8 +524,10 @@ impl Render for VideoView {
 
         let bounds_cell = Rc::clone(&self.timeline_bounds);
         let primary = theme.primary;
+        let warning = theme.warning;
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
+        let heatmap_for_paint = self.heatmap.clone();
 
         let timeline_canvas = canvas(
             move |bounds, _, _| {
@@ -523,13 +540,20 @@ impl Render for VideoView {
                     bounds,
                     progress,
                     &tick_positions,
+                    heatmap_for_paint.as_ref(),
                     primary,
+                    warning,
                     muted,
                     fg,
                 );
             },
         )
         .size_full();
+
+        let semantic_strip = self
+            .heatmap
+            .as_ref()
+            .map(|hm| render_video_heatmap_strip(hm, warning, cx));
 
         let timeline_box = div()
             .id("video-timeline")
@@ -742,6 +766,7 @@ impl Render for VideoView {
                         v_flex()
                             .flex_shrink_0()
                             .gap_1p5()
+                            .children(semantic_strip)
                             .child(timeline_box)
                             .child(
                                 h_flex()
@@ -790,12 +815,83 @@ impl Render for VideoView {
     }
 }
 
+fn render_video_heatmap_strip(
+    heatmap: &SemanticHeatmap,
+    accent: gpui_kit::Hsla,
+    cx: &Context<VideoView>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let aria: SharedString = format!("{} semantic segments", heatmap.spans.len()).into();
+    div()
+        .id("video-semantic-heatmap")
+        .test_support()
+        .role(Role::Group)
+        .aria_label(aria)
+        .relative()
+        .w_full()
+        .h(px(12.))
+        .rounded_sm()
+        .bg(theme
+            .secondary
+            .opacity(if theme.is_dark() { 0.35 } else { 0.45 }))
+        .overflow_hidden()
+        .children(heatmap.spans.iter().enumerate().map(|(ix, span)| {
+            let width_frac = (span.end_frac - span.start_frac).max(0.02);
+            let is_peak = ix == heatmap.peak_index;
+            let bar_h = if is_peak {
+                1.0_f32
+            } else {
+                (0.22 + 0.78 * span.intensity).clamp(0.22, 1.0)
+            };
+            let opacity = (0.14 + 0.82 * span.intensity).clamp(0.14, 0.96);
+            let start_ms = span.start_ms.unwrap_or(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "cosine score clamped to 0..=1 maps to percentage"
+            )]
+            let pct = (span.score.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let tip: SharedString =
+                format!("{} · {pct}%", format_duration_ms(start_ms, false)).into();
+            div()
+                .id(("video-heatmap-span", ix))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(tip.clone())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(gpui_kit::relative(span.start_frac))
+                .w(gpui_kit::relative(width_frac))
+                .flex()
+                .items_end()
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.seek_ms(start_ms, cx);
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .h(gpui_kit::relative(bar_h))
+                        .rounded_t(px(1.5))
+                        .bg(accent.opacity(opacity)),
+                )
+        }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "canvas paint helper receives palette colors, heatmap, and layout bounds directly"
+)]
 fn paint_timeline(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     progress: f32,
     ticks: &[f32],
+    heatmap: Option<&SemanticHeatmap>,
     primary: gpui_kit::Hsla,
+    warning: gpui_kit::Hsla,
     muted: gpui_kit::Hsla,
     foreground: gpui_kit::Hsla,
 ) {
@@ -810,6 +906,33 @@ fn paint_timeline(
     let track_h = 4.0_f32;
     let track_y = oy + (h - track_h) * 0.5;
     let track_x = ox + TIMELINE_PAD_X;
+
+    // Optional semantic relevance glow bands along the timeline rail.
+    if let Some(hm) = heatmap {
+        for (ix, span) in hm.spans.iter().enumerate() {
+            if span.intensity <= 0.04 {
+                continue;
+            }
+            let sx = track_x + span.start_frac * draw_w;
+            let sw = ((span.end_frac - span.start_frac) * draw_w).max(2.0);
+            let bar_h = if ix == hm.peak_index {
+                10.0
+            } else {
+                3.0 + 6.0 * span.intensity
+            };
+            window.paint_quad(PaintQuad {
+                bounds: Bounds::new(
+                    point(px(sx), px(track_y - bar_h + track_h * 0.5)),
+                    size(px(sw), px(bar_h)),
+                ),
+                corner_radii: Corners::all(px(1.5)),
+                background: warning.opacity(0.24 + 0.68 * span.intensity).into(),
+                border_widths: (0.).into(),
+                border_color: gpui_kit::transparent_black(),
+                border_style: gpui_kit::BorderStyle::default(),
+            });
+        }
+    }
 
     // Background rail.
     window.paint_quad(PaintQuad {

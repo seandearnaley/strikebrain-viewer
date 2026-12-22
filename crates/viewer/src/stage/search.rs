@@ -1190,11 +1190,12 @@ impl StageSearch {
         let path = hit.path.clone();
         let snippet = hit.snippet.clone();
         let timestamp_ms = hit.span.map(|s| s.start_ms);
+        let query_vector = self.results.query_vector.clone();
         let query_text = self.query_text(cx);
         self.record_recent(&query_text);
         self.selected = Some(index);
         self.state.update(cx, |state, cx| {
-            state.open_search_hit(&path, snippet, timestamp_ms, present, cx);
+            state.open_search_hit(&path, snippet, timestamp_ms, query_vector, present, cx);
         });
     }
 

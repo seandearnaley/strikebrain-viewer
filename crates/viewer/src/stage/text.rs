@@ -297,6 +297,27 @@ impl TextViews {
             .update(cx, |editor, cx| editor.set_selected_range(range, cx));
     }
 
+    /// Selects and scrolls the code viewer directly to `byte_offset` (clipped to
+    /// the nearest UTF-8 character boundary by the editor).
+    pub(super) fn jump_to_code_byte<T: 'static>(&self, byte_offset: usize, cx: &mut Context<T>) {
+        self.code.update(cx, |editor, cx| {
+            let pos = byte_offset.min(editor.text().len());
+            editor.set_selected_range(pos..pos, cx);
+        });
+    }
+
+    /// Scrolls the Markdown view to the normalized vertical `fraction` (`0.0..=1.0`).
+    pub(super) fn scroll_markdown_fraction<T: 'static>(&self, fraction: f32, cx: &mut Context<T>) {
+        self.markdown.update(cx, |markdown, cx| {
+            let list = markdown.list_state();
+            let max_y = list.max_offset_for_scrollbar().y;
+            let target = -(max_y * fraction.clamp(0.0, 1.0));
+            let current = list.scroll_px_offset_for_scrollbar().y;
+            list.scroll_by(current - target);
+            cx.notify();
+        });
+    }
+
     /// Selects and scrolls the code viewer directly to `snippet`'s matched
     /// byte span (or line start when `match_len == 0`).
     pub(super) fn jump_to_code_match<T: 'static>(

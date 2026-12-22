@@ -648,6 +648,23 @@ pub(crate) fn phase1_lexical_live(
 
 /// Scores a multi-seed Rocchio query against `slab`, preserving multi-segment
 /// matching when exactly one positive seed (and no negative seeds) is active.
+fn algebra_query_vector(
+    positives: &[Vec<f32>],
+    negatives: &[Vec<f32>],
+    text_anchor: Option<&[f32]>,
+) -> Option<Arc<[f32]>> {
+    if positives.len() == 1 && negatives.is_empty() {
+        let first = &positives[0];
+        if first.len() == encoder::WIDTH {
+            return Some(Arc::from(first.as_slice()));
+        }
+        if first.len() > encoder::WIDTH {
+            return Some(Arc::from(super::slab::centroid_unit_f32(first)));
+        }
+    }
+    combine_rocchio(positives, negatives, text_anchor).map(Arc::from)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "scores positive/negative seed sets with optional text anchor and exclusions"
@@ -727,7 +744,7 @@ pub(crate) fn find_similar_cached(
         (Vec::new(), Vec::new())
     };
 
-    let (similar, indexed) = if let Some(store) = store {
+    let (similar, indexed, query_vector) = if let Some(store) = store {
         let vec_store = MultiRootVectors::load(store, profile, scopes)?;
         let indexed = vec_store.indexed_count(query.kind);
         let mut positives = Vec::new();
@@ -760,9 +777,10 @@ pub(crate) fn find_similar_cached(
             query.options.sensitivity.similar_min_score(),
             signal_depth,
         );
-        (hits, indexed)
+        let qvec = algebra_query_vector(&positives, &negatives, None);
+        (hits, indexed, qvec)
     } else {
-        (Vec::new(), 0)
+        (Vec::new(), 0, None)
     };
     let fused = filter_hits_metadata(
         fuse_rrf_with_similar(&filenames, &fts_hits, &[], &similar, signal_depth),
@@ -776,6 +794,7 @@ pub(crate) fn find_similar_cached(
         total: indexed,
         complete: true,
         semantic_pending: false,
+        query_vector,
         ..Results::default()
     })
 }
@@ -1117,6 +1136,8 @@ impl HybridSession {
             }
         }
         let text_anchor_ready = self.encode_text_anchor(query)?;
+        let text_anchor = text_anchor_ready.then_some(self.last_query_vec.as_slice());
+        let query_vector = algebra_query_vector(&positives, &negatives, text_anchor);
         let (indexed, similar_hits, text_semantic) = self.score_similar_signals(
             query,
             &positives,
@@ -1145,6 +1166,7 @@ impl HybridSession {
             total: indexed,
             complete: true,
             semantic_pending: false,
+            query_vector,
             ..Results::default()
         };
         self.record_published(&out);
@@ -1433,6 +1455,8 @@ impl HybridSession {
         };
         let indexed = vec_store.indexed_count(query.kind);
         let entries_len = vec_store.slab.len();
+        let query_vector =
+            (!self.last_query_vec.is_empty()).then(|| Arc::from(self.last_query_vec.as_slice()));
         let out = Results {
             query: query.clone(),
             hits: fused,
@@ -1440,6 +1464,7 @@ impl HybridSession {
             total: indexed,
             complete: true,
             semantic_pending: false,
+            query_vector,
             ..Results::default()
         };
         self.record_published(&out);
@@ -1471,7 +1496,7 @@ impl HybridSession {
         let limit = query.options.limit.count();
         let signal_depth = limit.max(SIGNAL_LIMIT);
         let indexed = vec_store.indexed_count(query.kind);
-        let fused = if query.has_seeds() {
+        let (fused, query_vector) = if query.has_seeds() {
             let (positives, negatives) = self.resolve_cached_seeds(query);
             if positives.is_empty() && negatives.is_empty() {
                 return;
@@ -1479,6 +1504,8 @@ impl HybridSession {
             let excluded = query.excluded_paths();
             let text_anchor_ready =
                 !query.text.trim().is_empty() && !self.last_query_vec.is_empty();
+            let text_anchor = text_anchor_ready.then_some(self.last_query_vec.as_slice());
+            let qvec = algebra_query_vector(&positives, &negatives, text_anchor);
             let (_, similar, text_sem) = self.score_similar_signals(
                 query,
                 &positives,
@@ -1487,16 +1514,19 @@ impl HybridSession {
                 &excluded,
                 signal_depth,
             );
-            filter_hits_metadata(
-                fuse_rrf_with_similar(
-                    &self.last_filenames,
-                    &self.last_fts_hits,
-                    &text_sem,
-                    &similar,
-                    signal_depth,
+            (
+                filter_hits_metadata(
+                    fuse_rrf_with_similar(
+                        &self.last_filenames,
+                        &self.last_fts_hits,
+                        &text_sem,
+                        &similar,
+                        signal_depth,
+                    ),
+                    query.options,
+                    limit,
                 ),
-                query.options,
-                limit,
+                qvec,
             )
         } else {
             if self.last_query_vec.is_empty() {
@@ -1508,7 +1538,8 @@ impl HybridSession {
                 query.options.sensitivity.semantic_min_score(),
                 signal_depth,
             );
-            if query.options.mode.includes_lexical() {
+            let qvec = Some(Arc::from(self.last_query_vec.as_slice()));
+            let hits = if query.options.mode.includes_lexical() {
                 filter_hits_metadata(
                     fuse_rrf(
                         &self.last_filenames,
@@ -1521,7 +1552,8 @@ impl HybridSession {
                 )
             } else {
                 filter_hits_metadata(semantic_hits, query.options, limit)
-            }
+            };
+            (hits, qvec)
         };
         let signature = (indexed, fused.iter().map(|h| h.path.clone()).collect());
         if signature == self.last_published_signature {
@@ -1534,6 +1566,7 @@ impl HybridSession {
             total: indexed,
             complete: true,
             semantic_pending: false,
+            query_vector,
             ..Results::default()
         };
         self.record_published(&out);

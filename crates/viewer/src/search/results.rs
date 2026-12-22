@@ -92,6 +92,32 @@ pub(crate) struct SegmentSpan {
     pub end_ms: u64,
 }
 
+/// One scored sub-file segment (audio/video window or text passage) for Stage
+/// relevance sparklines (`STR-64`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SemanticSpan {
+    /// Normalized start position along the file (`0.0..=1.0`).
+    pub start_frac: f32,
+    /// Normalized end position along the file (`0.0..=1.0`).
+    pub end_frac: f32,
+    /// Raw cosine similarity against the active query vector.
+    pub score: f32,
+    /// Visual relevance intensity (`0.0..=1.0`), normalized relative to file peak.
+    pub intensity: f32,
+    /// Window start timestamp for Audio/Video files (`None` for text passages).
+    pub start_ms: Option<u64>,
+    /// Approximate UTF-8 byte offset for Text passages (`None` for Audio/Video).
+    pub byte_offset: Option<usize>,
+}
+
+/// Sub-file semantic relevance profile attached to an opened Stage Search hit.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SemanticHeatmap {
+    pub path: PathBuf,
+    pub spans: Vec<SemanticSpan>,
+    pub peak_index: usize,
+}
+
 /// Retrieval signal blend used by hybrid search.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum SearchMode {

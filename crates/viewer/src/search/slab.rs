@@ -17,7 +17,7 @@ use half::slice::HalfFloatSliceExt as _;
 
 use super::Entry;
 use super::encoder::WIDTH;
-use super::results::{Hit, MatchProvenance, MediaKind, SegmentSpan};
+use super::results::{Hit, MatchProvenance, MediaKind, SegmentSpan, SemanticHeatmap, SemanticSpan};
 
 /// Minimum number of live vectors before activating the two-stage binary
 /// Hamming shortlist funnel. Below this count, exact contiguous `f16` scanning
@@ -91,7 +91,6 @@ impl BinaryCode {
 
 /// Exact dot product between one `WIDTH`-dim `f16` slice and one `WIDTH`-dim `f32`
 /// query vector using an 8-wide FMA accumulator.
-#[cfg(test)]
 #[inline]
 pub(crate) fn dot_f16_f32(half_vec: &[f16], query_vec: &[f32], scratch: &mut [f32; WIDTH]) -> f32 {
     debug_assert_eq!(half_vec.len(), WIDTH);
@@ -239,6 +238,122 @@ fn normalize_in_place(vec: &mut [f32]) {
 )]
 fn score_to_pct(score: f32) -> u8 {
     (score.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+/// Minimum peak cosine similarity required before displaying a sub-file
+/// semantic relevance sparkline.
+const HEATMAP_MIN_PEAK: f32 = 0.15;
+
+/// Scores every stored sub-file segment (`vectors`, packed in `WIDTH`-dim `f16`
+/// slices) against a normalized `WIDTH`-dim `query_vector` and produces a
+/// normalized [`SemanticHeatmap`] for Audio, Video, or Text views.
+///
+/// Returns `None` when the file has fewer than two segments (no sub-file
+/// distribution to visualize) or its peak relevance sits below [`HEATMAP_MIN_PEAK`].
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "segment indices, timestamps, and byte offsets normalize cleanly to 0..=1 fractions"
+)]
+pub(super) fn score_segments_to_heatmap(
+    path: &Path,
+    vectors: &[f16],
+    spans: &[SegmentSpan],
+    query_vector: &[f32],
+    text_contents: Option<&str>,
+) -> Option<SemanticHeatmap> {
+    if query_vector.len() != WIDTH {
+        return None;
+    }
+    let chunks = vectors.as_chunks::<WIDTH>().0;
+    if chunks.len() < 2 {
+        return None;
+    }
+    let mut scratch = [0.0_f32; WIDTH];
+    let mut scores = Vec::with_capacity(chunks.len());
+    let mut peak = f32::NEG_INFINITY;
+    let mut min_score = f32::INFINITY;
+    let mut peak_index = 0usize;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let score = dot_f16_f32(chunk, query_vector, &mut scratch);
+        if score > peak {
+            peak = score;
+            peak_index = idx;
+        }
+        if score < min_score {
+            min_score = score;
+        }
+        scores.push(score);
+    }
+    if !peak.is_finite() || peak < HEATMAP_MIN_PEAK {
+        return None;
+    }
+    let flat_band = (peak - min_score) < 0.04;
+    let floor = (peak * 0.45).max(0.10).min(min_score.max(0.10));
+    let denom = (peak - floor).max(0.05);
+    let intensity_for = |score: f32| -> f32 {
+        if flat_band {
+            score.clamp(0.0, 1.0)
+        } else {
+            ((score - floor) / denom).clamp(0.0, 1.0)
+        }
+    };
+
+    let count = chunks.len();
+    let mut out = Vec::with_capacity(count);
+    if spans.len() == count {
+        let total_ms = spans.iter().map(|s| s.end_ms).max().unwrap_or(1).max(1) as f32;
+        for (span, score) in spans.iter().zip(scores) {
+            let start_frac = (span.start_ms as f32 / total_ms).clamp(0.0, 1.0);
+            let end_frac = (span.end_ms as f32 / total_ms).clamp(start_frac, 1.0);
+            out.push(SemanticSpan {
+                start_frac,
+                end_frac,
+                score,
+                intensity: intensity_for(score),
+                start_ms: Some(span.start_ms),
+                byte_offset: None,
+            });
+        }
+    } else {
+        let passages = text_contents.map(super::encoder::split_passages);
+        let total_bytes = text_contents.map_or(0, str::len);
+        if let Some(passages) = passages.filter(|p| p.len() == count && total_bytes > 0) {
+            let total_f = total_bytes as f32;
+            for ((chunk, end_offset), score) in passages.into_iter().zip(scores) {
+                let start_byte = end_offset.saturating_sub(chunk.len());
+                let start_frac = (start_byte as f32 / total_f).clamp(0.0, 1.0);
+                let end_frac = (end_offset as f32 / total_f).clamp(start_frac, 1.0);
+                out.push(SemanticSpan {
+                    start_frac,
+                    end_frac,
+                    score,
+                    intensity: intensity_for(score),
+                    start_ms: None,
+                    byte_offset: Some(start_byte),
+                });
+            }
+        } else {
+            for (idx, score) in scores.into_iter().enumerate() {
+                let start_frac = idx as f32 / count as f32;
+                let end_frac = (idx + 1) as f32 / count as f32;
+                let byte_offset = (total_bytes > 0).then(|| idx * total_bytes / count);
+                out.push(SemanticSpan {
+                    start_frac,
+                    end_frac,
+                    score,
+                    intensity: intensity_for(score),
+                    start_ms: None,
+                    byte_offset,
+                });
+            }
+        }
+    }
+
+    Some(SemanticHeatmap {
+        path: path.to_path_buf(),
+        spans: out,
+        peak_index,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1041,5 +1156,69 @@ mod tests {
         let t_a: f32 = text_steered.iter().zip(&axis_a).map(|(x, y)| x * y).sum();
         let t_b: f32 = text_steered.iter().zip(&axis_b).map(|(x, y)| x * y).sum();
         assert!(t_a > t_b + 0.8);
+    }
+
+    #[test]
+    fn score_segments_to_heatmap_maps_media_timestamps_and_text_passages() {
+        let mut q = vec![0.0_f32; WIDTH];
+        q[0] = 1.0;
+
+        let make_seg = |cos: f32| -> Vec<f16> {
+            let mut v = vec![0.0_f32; WIDTH];
+            v[0] = cos;
+            v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+            let mut out = vec![f16::ZERO; WIDTH];
+            out.convert_from_f32_slice(&v);
+            out
+        };
+
+        assert!(
+            score_segments_to_heatmap(
+                Path::new("short.wav"),
+                &make_seg(0.9),
+                &[SegmentSpan {
+                    start_ms: 0,
+                    end_ms: 5_000,
+                }],
+                &q,
+                None,
+            )
+            .is_none()
+        );
+
+        let mut media_vecs = Vec::new();
+        media_vecs.extend(make_seg(0.20));
+        media_vecs.extend(make_seg(0.95));
+        media_vecs.extend(make_seg(0.55));
+        let spans = vec![
+            SegmentSpan {
+                start_ms: 0,
+                end_ms: 10_000,
+            },
+            SegmentSpan {
+                start_ms: 10_000,
+                end_ms: 20_000,
+            },
+            SegmentSpan {
+                start_ms: 20_000,
+                end_ms: 30_000,
+            },
+        ];
+        let hm = score_segments_to_heatmap(Path::new("mix.wav"), &media_vecs, &spans, &q, None)
+            .expect("multi-segment audio produces heatmap");
+        assert_eq!(hm.peak_index, 1);
+        assert_eq!(hm.spans.len(), 3);
+        assert_eq!(hm.spans[1].start_ms, Some(10_000));
+        assert!((hm.spans[1].intensity - 1.0).abs() < 1e-4);
+        assert!(hm.spans[0].intensity < hm.spans[2].intensity);
+        assert!(hm.spans[2].intensity < hm.spans[1].intensity);
+
+        let text = "line one\nline two\nline three\nline four\n";
+        let text_hm =
+            score_segments_to_heatmap(Path::new("notes.txt"), &media_vecs, &[], &q, Some(text))
+                .expect("multi-passage text produces heatmap");
+        assert_eq!(text_hm.peak_index, 1);
+        assert_eq!(text_hm.spans[0].byte_offset, Some(0));
+        assert!(text_hm.spans[1].byte_offset.unwrap() > 0);
     }
 }

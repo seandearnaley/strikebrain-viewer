@@ -871,7 +871,7 @@ impl StorageView {
 
     fn open_file(&mut self, abs: &std::path::Path, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
-            state.open_search_hit(abs, None, None, false, cx);
+            state.open_search_hit(abs, None, None, None, false, cx);
         });
     }
 

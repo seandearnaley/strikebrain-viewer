@@ -6,10 +6,11 @@ use std::path::Path;
 use explorer::format_size;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, Hsla, IntoElement, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, prelude::*,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, prelude::*, px,
 };
 
 use crate::keys::{
@@ -32,14 +33,16 @@ impl Stage {
             Content::Image(file, len) => self.render_image(file, *len, window, cx),
             Content::Audio(_) => self.audio.clone().into_any_element(),
             Content::Video(_) => self.video.clone().into_any_element(),
-            Content::Markdown(file) => self
-                .text_views
-                .render_markdown(file.name.clone(), cx.weak_entity())
-                .into_any_element(),
-            Content::Code(file) => self
-                .text_views
-                .render_code(file.name.clone())
-                .into_any_element(),
+            Content::Markdown(file) => {
+                let inner = self
+                    .text_views
+                    .render_markdown(file.name.clone(), cx.weak_entity());
+                self.wrap_with_text_heatmap(inner, cx)
+            }
+            Content::Code(file) => {
+                let inner = self.text_views.render_code(file.name.clone());
+                self.wrap_with_text_heatmap(inner, cx)
+            }
             Content::Unsupported { name, size } => {
                 unsupported(name.clone(), *size, cx.theme().muted_foreground)
             }
@@ -100,6 +103,86 @@ impl Stage {
     fn gallery_key(&mut self, motion: TileMotion, cx: &mut Context<Self>) {
         self.gallery
             .update(cx, |gallery, cx| gallery.move_focus(motion, cx));
+    }
+
+    fn wrap_with_text_heatmap(&self, inner: impl IntoElement, cx: &Context<Self>) -> AnyElement {
+        let Some(heatmap) = self.heatmap.as_ref() else {
+            return inner.into_any_element();
+        };
+        let theme = cx.theme();
+        let accent = theme.warning;
+        let aria: SharedString = format!("{} semantic passages", heatmap.spans.len()).into();
+        let strip = div()
+            .id("text-semantic-heatmap")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(aria)
+            .absolute()
+            .top_2()
+            .bottom_2()
+            .right_3()
+            .w(px(10.))
+            .rounded_full()
+            .bg(theme
+                .secondary
+                .opacity(if theme.is_dark() { 0.35 } else { 0.45 }))
+            .overflow_hidden()
+            .children(heatmap.spans.iter().enumerate().map(|(ix, span)| {
+                let height_frac = (span.end_frac - span.start_frac).max(0.025);
+                let opacity = (0.14 + 0.82 * span.intensity).clamp(0.14, 0.96);
+                let byte_offset = span.byte_offset;
+                let start_frac = span.start_frac;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "cosine score clamped to 0..=1 maps to percentage"
+                )]
+                let pct = (span.score.clamp(0.0, 1.0) * 100.0).round() as u8;
+                let tip: SharedString = format!("Passage {} · {pct}%", ix + 1).into();
+                div()
+                    .id(("text-heatmap-span", ix))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(tip.clone())
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(gpui_kit::relative(span.start_frac))
+                    .h(gpui_kit::relative(height_frac))
+                    .rounded_sm()
+                    .bg(accent.opacity(opacity))
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_to_text_span(byte_offset, start_frac, cx);
+                    }))
+            }));
+        div()
+            .relative()
+            .size_full()
+            .child(inner)
+            .child(strip)
+            .into_any_element()
+    }
+
+    fn jump_to_text_span(
+        &mut self,
+        byte_offset: Option<usize>,
+        start_frac: f32,
+        cx: &mut Context<Self>,
+    ) {
+        match &self.content {
+            Content::Code(_) => {
+                if let Some(offset) = byte_offset {
+                    self.text_views.jump_to_code_byte(offset, cx);
+                }
+            }
+            Content::Markdown(_) => {
+                self.text_views.scroll_markdown_fraction(start_frac, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 }
 
