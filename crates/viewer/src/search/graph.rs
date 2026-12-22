@@ -124,28 +124,21 @@ pub(crate) struct TopicCluster {
 /// per-file L2-normalized centroids, top-k semantic neighbor graph, and any
 /// persisted 2D Atlas projection coordinates from SQLite `atlas_coords`.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Phase 3 Semantic Atlas data-load seam ready for STR-70+"
-    )
-)]
 pub(crate) struct AtlasSeedData {
     pub items: Vec<CentroidItem>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "precomputed single-root kNN graph retained for multi-root merge optimization"
+        )
+    )]
     pub neighbors: NeighborGraph,
     pub coords: Vec<index::AtlasCoord>,
 }
 
 /// Loads centroids, builds the deterministic top-k kNN graph, and reads any
 /// persisted 2D Atlas coordinates for `root` in a single Phase 3 entry point.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Phase 3 Semantic Atlas data-load seam ready for STR-70+"
-    )
-)]
 pub(crate) fn load_atlas_seed_data(
     store: &Path,
     profile: ModelProfile,
@@ -165,13 +158,6 @@ pub(crate) fn load_atlas_seed_data(
 
 /// Persists computed 2D Semantic Atlas coordinates and cluster IDs into
 /// `root`'s SQLite `atlas_coords` table (`STR-69` Phase 3 write seam).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Phase 3 Semantic Atlas persistence seam ready for STR-70+"
-    )
-)]
 pub(crate) fn save_atlas_coords(
     store: &Path,
     profile: ModelProfile,

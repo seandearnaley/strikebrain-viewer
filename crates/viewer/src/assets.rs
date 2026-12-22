@@ -38,7 +38,8 @@ icon_assets!(
         ChartBarDecreasing,
         HardDrive,
         Database,
-        Sparkles
+        Sparkles,
+        Orbit
     ]
 );
 
@@ -100,6 +101,7 @@ mod tests {
             IconName::HardDrive,
             IconName::Database,
             IconName::Sparkles,
+            IconName::Orbit,
         ] {
             assert!(AppAssets.load(&icon.path()).unwrap().is_some());
         }

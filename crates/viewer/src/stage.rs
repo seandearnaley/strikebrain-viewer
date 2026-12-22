@@ -40,6 +40,7 @@
 //! it declares the [`PRESENTATION`] key context, where Space moves on and
 //! Esc leaves, shows no position, and gives an image the whole window.
 
+mod atlas;
 mod audio;
 mod cache;
 mod find;
@@ -75,6 +76,7 @@ use crate::keys::{
 };
 use crate::state::{AppState, StateEvent};
 
+use atlas::AtlasView;
 use audio::AudioView;
 use cache::Lru;
 use find::StageFind;
@@ -419,6 +421,7 @@ pub(crate) struct Stage {
     find: StageFind,
     gallery: Entity<Gallery>,
     storage: Entity<StorageView>,
+    atlas: Entity<AtlasView>,
     search: Entity<StageSearch>,
     related: Entity<RelatedRail>,
     search_store: Option<std::path::PathBuf>,
@@ -497,6 +500,15 @@ impl Stage {
             );
             cx.new(|cx| StorageView::new(state, focus, store, search_profile, cache, cx))
         };
+        let atlas = {
+            let (state, store, cache, eng) = (
+                state.clone(),
+                search_store.clone(),
+                disk_cache.clone(),
+                audio_engine.clone(),
+            );
+            cx.new(|cx| AtlasView::new(state, store, search_profile, cache, eng, cx))
+        };
         let search = {
             let (state, eng, cache) = (state.clone(), audio_engine.clone(), disk_cache.clone());
             cx.new(|cx| StageSearch::new(state, session, cache, eng, window, cx))
@@ -536,6 +548,7 @@ impl Stage {
             _state_events: state_events,
             gallery,
             storage,
+            atlas,
             search,
             related,
             search_store,
@@ -596,6 +609,11 @@ impl Stage {
         &self.gallery
     }
 
+    #[cfg(test)]
+    pub(crate) fn atlas(&self) -> &Entity<AtlasView> {
+        &self.atlas
+    }
+
     pub(crate) fn forward_index_event(
         &mut self,
         event: &crate::explorer_panel::IndexEvent,
@@ -608,6 +626,8 @@ impl Stage {
             .update(cx, |gallery, cx| gallery.handle_index_event(event, cx));
         self.storage
             .update(cx, |storage, cx| storage.handle_index_event(event, cx));
+        self.atlas
+            .update(cx, |atlas, cx| atlas.handle_index_event(event, cx));
         self.search
             .update(cx, |search, cx| search.handle_index_event(event, cx));
     }

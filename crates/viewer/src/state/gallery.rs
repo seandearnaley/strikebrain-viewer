@@ -47,6 +47,8 @@ pub enum FolderLayout {
     List,
     /// Disk usage charts, hidden-space breakdown, extensions, and largest files.
     Storage,
+    /// GPU-native 2D Semantic Atlas and Concept Compass canvas.
+    Atlas,
 }
 
 /// How gallery and folder tile thumbnails fit inside their 4:3 frame.

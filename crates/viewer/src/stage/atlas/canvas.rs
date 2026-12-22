@@ -1,0 +1,728 @@
+//! GPU-native Semantic Atlas canvas renderer (`gpui_kit::canvas`) and
+//! interactive pan/zoom/hover/select/HUD controls (`STR-71`).
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use explorer::HiddenFlags;
+use gpui_kit::assets::IconName as Icons;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::{
+    AnyElement, App, BorderStyle, Bounds, Context, Corners, CursorStyle, Edges, FontWeight, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    PathBuilder, Pixels, Point, RenderImage, Role, ScrollEvent, SharedString, Styled as _,
+    TestSupportExt as _, Window, canvas, div, point, prelude::*, px, quad, size,
+};
+
+use super::{AtlasCamera, AtlasView, DragState, THUMB_DETAIL_ZOOM};
+use crate::search::MediaKind;
+use crate::search::atlas::{AtlasLayout, ClusterHull, Point2D};
+use crate::stage::gallery::thumbs::Look;
+use crate::theme::{StoragePalette, TABULAR_FIGURES};
+
+/// Snapshot passed into the GPU `canvas` paint closure for one frame.
+struct PaintFrame {
+    camera: AtlasCamera,
+    layout: AtlasLayout,
+    active_matches: Vec<bool>,
+    thumbs: Vec<Option<Arc<RenderImage>>>,
+    hovered: Option<usize>,
+    selected: Option<usize>,
+    palette: StoragePalette,
+    primary: Hsla,
+    foreground: Hsla,
+    muted: Hsla,
+    card_bg: Hsla,
+    is_dark: bool,
+    bounds_slot: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl AtlasView {
+    pub(super) fn render_canvas(&mut self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let entity = cx.entity();
+        let active_matches: Vec<bool> = self
+            .layout
+            .nodes
+            .iter()
+            .map(|n| self.matches_active_filter(n, cx))
+            .collect();
+        let thumbs: Vec<Option<Arc<RenderImage>>> = if self.camera.zoom >= THUMB_DETAIL_ZOOM {
+            let paths: Vec<Arc<Path>> = self
+                .layout
+                .nodes
+                .iter()
+                .map(|n| n.path.as_path().into())
+                .collect();
+            paths
+                .iter()
+                .map(|p| preview_image(self.thumbs.get(p)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let frame = PaintFrame {
+            camera: self.camera,
+            layout: self.layout.clone(),
+            active_matches,
+            thumbs,
+            hovered: self.hovered,
+            selected: self.selected,
+            palette: StoragePalette::of(cx),
+            primary: theme.primary,
+            foreground: theme.foreground,
+            muted: theme.muted_foreground,
+            card_bg: theme.popover,
+            is_dark: theme.is_dark(),
+            bounds_slot: Rc::clone(&self.last_bounds),
+        };
+
+        let prepaint_slot = Rc::clone(&self.last_bounds);
+        let gpu_canvas = canvas(
+            move |bounds, _, _| {
+                prepaint_slot.set(bounds);
+                bounds
+            },
+            move |bounds, _, window, _| {
+                paint_atlas(bounds, &frame, window);
+            },
+        )
+        .size_full();
+
+        let cluster_labels = self.render_cluster_labels(cx);
+        let controls = self.render_hud_controls(cx);
+        let dragging = self.drag.is_some_and(|d| d.moved);
+        let node_count = self.layout.nodes.len();
+        let aria: SharedString = format!("Semantic Atlas ({node_count} files)").into();
+
+        div()
+            .id("atlas-canvas")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(aria)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .cursor(if dragging {
+                CursorStyle::ClosedHand
+            } else if self.hovered.is_some() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                window.listener_for(&entity, Self::handle_mouse_down),
+            )
+            .on_mouse_move(window.listener_for(&entity, Self::handle_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                window.listener_for(&entity, Self::handle_mouse_up),
+            )
+            .on_scroll(window.listener_for(&entity, Self::handle_scroll))
+            .child(gpu_canvas)
+            .children(cluster_labels)
+            .child(controls)
+            .into_any_element()
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count == 2
+            && let Some(hit) = self.hit_test(event.position)
+        {
+            self.drag = None;
+            self.selected = Some(hit);
+            self.open_node(hit, cx);
+            return;
+        }
+        self.drag = Some(DragState {
+            start: event.position,
+            last: event.position,
+            moved: false,
+        });
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button == Some(MouseButton::Left)
+            && let Some(mut drag) = self.drag
+        {
+            let delta = event.position - drag.last;
+            let total = event.position - drag.start;
+            if total.x.as_f32().hypot(total.y.as_f32()) >= 4.0 {
+                drag.moved = true;
+            }
+            if drag.moved {
+                self.camera.pan_by(delta, self.last_bounds.get());
+                drag.last = event.position;
+                self.drag = Some(drag);
+                cx.notify();
+                return;
+            }
+            self.drag = Some(drag);
+            return;
+        }
+        self.drag = None;
+        let hit = self.hit_test(event.position);
+        self.set_hovered(hit, cx);
+    }
+
+    fn handle_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let was_drag = self.drag.take().is_some_and(|d| d.moved);
+        if !was_drag {
+            let hit = self.hit_test(event.position);
+            self.select_node(hit, false, cx);
+        }
+    }
+
+    fn handle_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(px(32.)).y;
+        if delta == px(0.) {
+            return;
+        }
+        let factor = 2_f32.powf(delta / px(128.));
+        let bounds = self.last_bounds.get();
+        self.camera.zoom_at(factor, event.position, bounds);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn hit_test(&self, screen_pt: Point<Pixels>) -> Option<usize> {
+        let bounds = self.last_bounds.get();
+        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
+            return None;
+        }
+        let world = self.camera.screen_to_world(screen_pt, bounds);
+        let hit_px = if self.camera.zoom >= THUMB_DETAIL_ZOOM {
+            thumb_half_size(self.camera.zoom) + 4.0
+        } else {
+            node_radius(self.camera.zoom) + 7.0
+        };
+        let radius_world = hit_px / self.camera.scale_px(bounds).max(1e-3);
+        self.layout
+            .quadtree
+            .nearest(world, radius_world)
+            .map(|(idx, _)| idx)
+    }
+
+    fn render_cluster_labels(&self, cx: &App) -> Vec<AnyElement> {
+        // Hide cluster pills when deeply zoomed in so decoded thumbnails shine unobscured.
+        if self.camera.zoom >= 5.0 || self.layout.clusters.len() <= 1 {
+            return Vec::new();
+        }
+        let bounds = self.last_bounds.get();
+        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
+            return Vec::new();
+        }
+        let theme = cx.theme();
+        let palette = StoragePalette::of(cx);
+        self.layout
+            .clusters
+            .iter()
+            .filter_map(|cluster| {
+                let pt = self.camera.world_to_screen(cluster.centroid, bounds);
+                let local_x = pt.x - bounds.origin.x;
+                let local_y = pt.y - bounds.origin.y;
+                if local_x < px(16.)
+                    || local_x > bounds.size.width - px(16.)
+                    || local_y < px(16.)
+                    || local_y > bounds.size.height - px(44.)
+                {
+                    return None;
+                }
+                let color = palette.item_color(HiddenFlags::NONE, cluster.id);
+                let text: SharedString = format!("{} · {}", cluster.label, cluster.count).into();
+                Some(
+                    div()
+                        .id(("atlas-cluster-label", cluster.id))
+                        .test_support()
+                        .absolute()
+                        .left((local_x - px(52.)).max(px(8.)))
+                        .top((local_y - px(12.)).max(px(8.)))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(theme
+                            .popover
+                            .opacity(if theme.is_dark() { 0.78 } else { 0.86 }))
+                        .border_1()
+                        .border_color(color.opacity(0.45))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground.opacity(0.88))
+                        .whitespace_nowrap()
+                        .child(text)
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    fn render_hud_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped positive camera zoom maps to percentage integer"
+        )]
+        let zoom_pct: SharedString =
+            format!("{}%", (self.camera.zoom * 100.0).round() as u32).into();
+        let divider = || div().w(px(1.)).h_3p5().mx_1().bg(theme.border);
+        let audition_icon = if self.hover_audition {
+            Icons::Volume2
+        } else {
+            Icons::VolumeX
+        };
+        let audition_tip = if self.hover_audition {
+            "Hover Audio Scrub: On"
+        } else {
+            "Hover Audio Scrub: Off"
+        };
+
+        let pill =
+            h_flex()
+                .id("atlas-controls")
+                .test_support()
+                .items_center()
+                .gap_0p5()
+                .px_2()
+                .py_1()
+                .rounded_full()
+                .bg(theme
+                    .popover
+                    .opacity(if theme.is_dark() { 0.86 } else { 0.92 }))
+                .border_1()
+                .border_color(theme.border)
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new("atlas-zoom-out")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(Icons::Minus)
+                        .tooltip("Zoom out")
+                        .accessibility_label("Zoom out")
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom_out(cx))),
+                )
+                .child(
+                    div()
+                        .id("atlas-zoom-label")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(zoom_pct.clone())
+                        .px_1()
+                        .font_family(theme.mono_font_family.clone())
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(zoom_pct),
+                )
+                .child(
+                    Button::new("atlas-zoom-in")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(Icons::Plus)
+                        .tooltip("Zoom in")
+                        .accessibility_label("Zoom in")
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom_in(cx))),
+                )
+                .child(
+                    Button::new("atlas-fit")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label("Fit")
+                        .tooltip("Fit Atlas to viewport")
+                        .accessibility_label("Fit Atlas to viewport")
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom_reset(cx))),
+                )
+                .child(divider())
+                .child(
+                    Button::new("atlas-hover-audition")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .selected(self.hover_audition)
+                        .icon(Icon::new(audition_icon).size_3p5().text_color(
+                            if self.hover_audition {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ))
+                        .label("Audition")
+                        .tooltip(audition_tip)
+                        .accessibility_label(audition_tip)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_hover_audition(cx))),
+                );
+
+        div().absolute().bottom_3().left_3().child(pill)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct GPU Paint Routines
+// ---------------------------------------------------------------------------
+
+fn paint_atlas(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    frame.bounds_slot.set(bounds);
+    if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
+        return;
+    }
+
+    paint_dot_grid(bounds, frame, window);
+    paint_cluster_hulls(bounds, frame, window);
+    paint_nodes(bounds, frame, window);
+}
+
+fn paint_dot_grid(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    let step = (44.0 * frame.camera.zoom.clamp(0.75, 2.5)).clamp(28.0, 96.0);
+    let scale = frame.camera.scale_px(bounds);
+    let offset_x = (-frame.camera.center.x * scale).rem_euclid(step);
+    let offset_y = (frame.camera.center.y * scale).rem_euclid(step);
+    let dot_color = frame.muted.opacity(if frame.is_dark { 0.14 } else { 0.18 });
+    let x0 = bounds.origin.x.as_f32() + offset_x;
+    let y0 = bounds.origin.y.as_f32() + offset_y;
+    let x_end = bounds.origin.x.as_f32() + bounds.size.width.as_f32();
+    let y_end = bounds.origin.y.as_f32() + bounds.size.height.as_f32();
+
+    let mut y = y0;
+    while y < y_end {
+        let mut x = x0;
+        while x < x_end {
+            window.paint_quad(quad(
+                Bounds::new(point(px(x - 1.0), px(y - 1.0)), size(px(2.0), px(2.0))),
+                Corners::all(px(1.0)),
+                dot_color,
+                Edges::all(px(0.0)),
+                gpui_kit::transparent_black(),
+                BorderStyle::Solid,
+            ));
+            x += step;
+        }
+        y += step;
+    }
+}
+
+fn paint_cluster_hulls(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    if frame.layout.clusters.len() <= 1 {
+        return;
+    }
+    for hull in &frame.layout.clusters {
+        paint_one_hull(bounds, frame, hull, window);
+    }
+}
+
+fn paint_one_hull(
+    bounds: Bounds<Pixels>,
+    frame: &PaintFrame,
+    hull: &ClusterHull,
+    window: &mut Window,
+) {
+    if hull.polygon.len() < 3 {
+        return;
+    }
+    let color = frame.palette.item_color(HiddenFlags::NONE, hull.id);
+    let pad = 22.0 / frame.camera.scale_px(bounds).max(1e-3);
+    let screen_pts: Vec<Point<Pixels>> = hull
+        .polygon
+        .iter()
+        .map(|&v| {
+            let dx = v.x - hull.centroid.x;
+            let dy = v.y - hull.centroid.y;
+            let len = dx.hypot(dy).max(1e-4);
+            let expanded = Point2D::new(v.x + (dx / len) * pad, v.y + (dy / len) * pad);
+            frame.camera.world_to_screen(expanded, bounds)
+        })
+        .collect();
+
+    let mut fill_builder = PathBuilder::fill();
+    fill_builder.add_polygon(&screen_pts, true);
+    if let Ok(path) = fill_builder.build() {
+        window.paint_path(path, color.opacity(if frame.is_dark { 0.09 } else { 0.08 }));
+    }
+
+    let mut stroke_builder = PathBuilder::stroke(px(1.2));
+    stroke_builder.add_polygon(&screen_pts, true);
+    if let Ok(path) = stroke_builder.build() {
+        window.paint_path(path, color.opacity(0.28));
+    }
+}
+
+fn paint_nodes(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    let pad_px = if frame.camera.zoom >= THUMB_DETAIL_ZOOM {
+        thumb_half_size(frame.camera.zoom) + 12.0
+    } else {
+        node_radius(frame.camera.zoom) + 12.0
+    };
+    let (min_x, min_y, max_x, max_y) = frame.camera.visible_world_rect(bounds, pad_px);
+    let mut visible = Vec::new();
+    frame
+        .layout
+        .quadtree
+        .query_rect(min_x, min_y, max_x, max_y, &mut visible);
+
+    // Paint normal nodes first, then selected, then hovered so active focus stays crisp on top.
+    for &idx in &visible {
+        if Some(idx) == frame.selected || Some(idx) == frame.hovered {
+            continue;
+        }
+        paint_single_node(bounds, frame, idx, false, false, window);
+    }
+    if let Some(sel) = frame.selected
+        && Some(sel) != frame.hovered
+        && sel < frame.layout.nodes.len()
+    {
+        paint_single_node(bounds, frame, sel, true, false, window);
+    }
+    if let Some(hov) = frame.hovered
+        && hov < frame.layout.nodes.len()
+    {
+        paint_single_node(
+            bounds,
+            frame,
+            hov,
+            Some(hov) == frame.selected,
+            true,
+            window,
+        );
+    }
+}
+
+fn paint_single_node(
+    bounds: Bounds<Pixels>,
+    frame: &PaintFrame,
+    idx: usize,
+    selected: bool,
+    hovered: bool,
+    window: &mut Window,
+) {
+    let node = &frame.layout.nodes[idx];
+    let matched = frame.active_matches.get(idx).copied().unwrap_or(true);
+    let alpha = if matched { 1.0 } else { 0.15 };
+    let center = frame.camera.world_to_screen(node.pos, bounds);
+    let cluster_color = frame.palette.item_color(HiddenFlags::NONE, node.cluster_id);
+
+    // Level-of-detail: paint decoded GPU thumbnail card when zoomed in past detail threshold.
+    if frame.camera.zoom >= THUMB_DETAIL_ZOOM
+        && let Some(Some(image)) = frame.thumbs.get(idx)
+    {
+        paint_thumb_card(
+            center,
+            thumb_half_size(frame.camera.zoom),
+            Arc::clone(image),
+            cluster_color,
+            frame,
+            selected,
+            hovered,
+            alpha,
+            window,
+        );
+        return;
+    }
+
+    let radius = node_radius(frame.camera.zoom)
+        * if hovered {
+            1.32
+        } else if selected {
+            1.2
+        } else {
+            1.0
+        };
+    let fill = cluster_color.opacity(0.92 * alpha);
+    let border = if hovered || selected {
+        frame.primary
+    } else {
+        frame.foreground.opacity(0.28 * alpha)
+    };
+    let border_w = if hovered || selected {
+        px(2.0)
+    } else {
+        px(1.0)
+    };
+
+    if hovered || selected {
+        let halo_r = radius + 4.5;
+        window.paint_quad(quad(
+            Bounds::new(
+                point(center.x - px(halo_r), center.y - px(halo_r)),
+                size(px(halo_r * 2.0), px(halo_r * 2.0)),
+            ),
+            Corners::all(px(halo_r)),
+            frame.primary.opacity(if hovered { 0.24 } else { 0.16 }),
+            Edges::all(px(1.5)),
+            frame.primary.opacity(0.85),
+            BorderStyle::Solid,
+        ));
+    }
+
+    paint_modality_glyph(node.kind, center, radius, fill, border, border_w, window);
+}
+
+fn paint_modality_glyph(
+    kind: MediaKind,
+    center: Point<Pixels>,
+    radius: f32,
+    fill: Hsla,
+    border: Hsla,
+    border_w: Pixels,
+    window: &mut Window,
+) {
+    match kind {
+        MediaKind::Image => {
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(center.x - px(radius), center.y - px(radius)),
+                    size(px(radius * 2.0), px(radius * 2.0)),
+                ),
+                Corners::all(px(radius)),
+                fill,
+                Edges::all(border_w),
+                border,
+                BorderStyle::Solid,
+            ));
+        }
+        MediaKind::Audio => {
+            let r = radius * 1.18;
+            let diamond = [
+                point(center.x, center.y - px(r)),
+                point(center.x + px(r), center.y),
+                point(center.x, center.y + px(r)),
+                point(center.x - px(r), center.y),
+            ];
+            let mut pb = PathBuilder::fill();
+            pb.add_polygon(&diamond, true);
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, fill);
+            }
+            let mut sb = PathBuilder::stroke(border_w);
+            sb.add_polygon(&diamond, true);
+            if let Ok(path) = sb.build() {
+                window.paint_path(path, border);
+            }
+        }
+        MediaKind::Video => {
+            let half_w = radius * 1.4;
+            let half_h = radius * 0.88;
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(center.x - px(half_w), center.y - px(half_h)),
+                    size(px(half_w * 2.0), px(half_h * 2.0)),
+                ),
+                Corners::all(px(half_h * 0.7)),
+                fill,
+                Edges::all(border_w),
+                border,
+                BorderStyle::Solid,
+            ));
+        }
+        MediaKind::Text => {
+            let side = radius * 1.75;
+            let half = side * 0.5;
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(center.x - px(half), center.y - px(half)),
+                    size(px(side), px(side)),
+                ),
+                Corners::all(px(radius * 0.35)),
+                fill,
+                Edges::all(border_w),
+                border,
+                BorderStyle::Solid,
+            ));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GPU paint helper receives pre-resolved card metrics and frame palette"
+)]
+fn paint_thumb_card(
+    center: Point<Pixels>,
+    half: f32,
+    image: Arc<RenderImage>,
+    cluster_color: Hsla,
+    frame: &PaintFrame,
+    selected: bool,
+    hovered: bool,
+    alpha: f32,
+    window: &mut Window,
+) {
+    let scale = if hovered {
+        1.12
+    } else if selected {
+        1.06
+    } else {
+        1.0
+    };
+    let h = half * scale;
+    let card_bounds = Bounds::new(
+        point(center.x - px(h), center.y - px(h)),
+        size(px(h * 2.0), px(h * 2.0)),
+    );
+    let border_color = if hovered || selected {
+        frame.primary
+    } else {
+        cluster_color.opacity(0.75 * alpha)
+    };
+    let border_w = if hovered || selected {
+        px(2.2)
+    } else {
+        px(1.2)
+    };
+    window.paint_quad(quad(
+        card_bounds,
+        Corners::all(px(6.0)),
+        frame.card_bg.opacity(0.95 * alpha),
+        Edges::all(border_w),
+        border_color,
+        BorderStyle::Solid,
+    ));
+
+    let pad = 2.5;
+    let inner = Bounds::new(
+        point(
+            card_bounds.origin.x + px(pad),
+            card_bounds.origin.y + px(pad),
+        ),
+        size(
+            (card_bounds.size.width - px(pad * 2.0)).max(px(1.0)),
+            (card_bounds.size.height - px(pad * 2.0)).max(px(1.0)),
+        ),
+    );
+    let _painted = window.paint_image(inner, inner, Corners::all(px(4.0)), image, 0, alpha < 0.5);
+}
+
+fn node_radius(zoom: f32) -> f32 {
+    (5.5 + zoom.ln_1p() * 2.4).clamp(5.0, 12.0)
+}
+
+fn thumb_half_size(zoom: f32) -> f32 {
+    (16.0 + (zoom - THUMB_DETAIL_ZOOM).max(0.0) * 5.2).clamp(16.0, 44.0)
+}
+
+fn preview_image(look: Option<Look>) -> Option<Arc<RenderImage>> {
+    match look {
+        Some(Look::Picture(img) | Look::Audio { image: img, .. }) => Some(img),
+        Some(Look::Video { frames, .. }) => frames.into_iter().next(),
+        _ => None,
+    }
+}
