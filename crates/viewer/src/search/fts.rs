@@ -446,6 +446,7 @@ fn disk_inventory(
         return Ok(HashMap::new());
     }
     let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(std::time::Duration::from_secs(5));
     if !db.table_exists(None, "text_docs")?
         || !db.table_exists(None, "text_fts")?
         || !has_media_kind(&db)?
@@ -550,6 +551,7 @@ fn query_root_filtered(
         return Ok(Vec::new());
     }
     let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(std::time::Duration::from_secs(5));
     if !db.table_exists(None, "text_fts")? || !db.table_exists(None, "text_docs")? {
         return Ok(Vec::new());
     }
@@ -918,7 +920,7 @@ mod tests {
         fs::create_dir_all(root.join("docs")).unwrap();
 
         // Simulate a legacy pre-FTS5 index database with only `files` and `source`.
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let db_path = index_path(&store, profile, &root);
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         {
@@ -1007,7 +1009,7 @@ mod tests {
         fs::write(&edited, "obsolete manuscript draft").unwrap();
         fs::write(&deleted, "vanished chronicle archive").unwrap();
 
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut index = Index::open(&store, profile, &root).unwrap();
         for (file, body) in [
             (&kept, "steady harbor beacon"),

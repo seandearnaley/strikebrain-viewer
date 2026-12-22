@@ -81,6 +81,9 @@ fn full(root: &Path) -> Saved {
         }),
         indexing_paused: true,
         model_profile: Some(crate::ModelProfile::FullBf16),
+        compute_mode: crate::ComputeMode::Cpu,
+        media_indexing: crate::MediaIndexing::Disabled,
+        vision_detail: crate::VisionDetail::Detailed,
         check_updates: false,
         last_update_check: Some(1_764_158_400),
         appearance: crate::Appearance::Dark,
@@ -115,6 +118,9 @@ fn a_state_survives_the_trip_through_json() {
     assert!(text.contains("\"last_update_check\": 1764158400"), "{text}");
     assert!(text.contains("\"tile_size\": 240.0"), "{text}");
     assert!(text.contains("\"tile_crop\": \"fill\""), "{text}");
+    assert!(text.contains("\"compute_mode\": \"cpu\""), "{text}");
+    assert!(text.contains("\"media_indexing\": \"disabled\""), "{text}");
+    assert!(text.contains("\"vision_detail\": \"detailed\""), "{text}");
 }
 
 #[test]
@@ -124,12 +130,18 @@ fn a_state_with_no_update_settings_checks_for_updates() {
     for before in [&br#"{"version": 2}"#[..], br#"{"version": 1}"#] {
         let saved = decode(before).unwrap();
         assert!(!saved.indexing_paused);
+        assert_eq!(saved.compute_mode, crate::ComputeMode::Auto);
+        assert_eq!(saved.media_indexing, crate::MediaIndexing::Enabled);
+        assert_eq!(saved.vision_detail, crate::VisionDetail::Balanced);
         assert!(saved.check_updates, "{}", String::from_utf8_lossy(before));
         assert_eq!(saved.last_update_check, None);
     }
     let off = Saved {
         indexing_paused: false,
         model_profile: None,
+        compute_mode: crate::ComputeMode::Auto,
+        media_indexing: crate::MediaIndexing::Enabled,
+        vision_detail: crate::VisionDetail::Balanced,
         check_updates: false,
         ..Saved::default()
     };
@@ -498,6 +510,9 @@ fn a_snapshot_names_each_folder_in_order() {
         window: None,
         indexing_paused: false,
         model_profile: None,
+        compute_mode: crate::ComputeMode::Auto,
+        media_indexing: crate::MediaIndexing::Enabled,
+        vision_detail: crate::VisionDetail::Balanced,
         check_updates: false,
         last_update_check: Some(7),
         appearance: crate::Appearance::Light,
@@ -575,6 +590,9 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             window: None,
             indexing_paused: false,
             model_profile: None,
+            compute_mode: crate::ComputeMode::Auto,
+            media_indexing: crate::MediaIndexing::Enabled,
+            vision_detail: crate::VisionDetail::Balanced,
             check_updates: true,
             last_update_check: None,
             appearance: crate::Appearance::System,

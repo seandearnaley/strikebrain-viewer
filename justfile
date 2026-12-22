@@ -32,10 +32,10 @@ cov:
 bench *args:
     cargo bench -p explorer --bench engine -- {{args}}
 
-# Paired BF16 vs. Compact (Q8) retrieval quality, latency, throughput, and
-# isolated Peak RSS gate (ENG-14). Requires both model packs in `store`.
+# Paired retrieval quality, latency, throughput, and isolated Peak RSS gate
+# across EmbeddingGemma 2 GGUF profiles. Requires model packs in `store`.
 [unix]
-bench-models store: fetch-ort
+bench-models store: fetch-llama
     #!/usr/bin/env bash
     set -euo pipefail
     bin="$(cargo test --release -p viewer --lib --no-run --message-format=json \
@@ -47,34 +47,15 @@ bench-models store: fetch-ort
             if exe: print(exe)
     ' | tail -n1)"
     export STRIKEBRAIN_VIEWER_SEARCH_DIR="{{store}}"
-    "$bin" search::parity_bench::paired_bf16_vs_q8_benchmark_gate --exact --ignored --nocapture
-    measure_rss_mb() {
-        local test_name="$1"
-        if [ "$(uname -s)" = "Darwin" ]; then
-            /usr/bin/time -l "$bin" "search::parity_bench::$test_name" --exact --ignored 2>&1 \
-                | awk '/maximum resident set size/ { printf "%.1f", $1 / (1024*1024) }'
-        else
-            /usr/bin/time -v "$bin" "search::parity_bench::$test_name" --exact --ignored 2>&1 \
-                | awk -F': ' '/Maximum resident set size/ { printf "%.1f", $2 / 1024 }'
-        fi
-    }
-    bf16_rss="$(measure_rss_mb rss_probe_bf16)"
-    q8_rss="$(measure_rss_mb rss_probe_q8)"
-    python3 - "$bf16_rss" "$q8_rss" <<'PY'
-    import sys
-    bf16, q8 = float(sys.argv[1]), float(sys.argv[2])
-    ratio = bf16 / q8 if q8 > 0 else 0.0
-    print(f"Isolated Peak RSS: BF16={bf16:.1f} MB vs Compact (Q8, all 3 towers)={q8:.1f} MB ({ratio:.2f}x reduction)")
-    assert ratio >= 1.5, f"Peak RSS reduction {ratio:.2f}x missed 1.5x gate"
-    PY
+    "$bin" search::parity_bench::paired_profile_benchmark_gate --exact --ignored --nocapture
 
 [windows]
 [extension(".ps1")]
-bench-models store: fetch-ort
+bench-models store: fetch-llama
     #!pwsh
     $ErrorActionPreference = 'Stop'
     $env:STRIKEBRAIN_VIEWER_SEARCH_DIR = '{{store}}'
-    cargo test --release -p viewer --lib search::parity_bench::paired_bf16_vs_q8_benchmark_gate -- --exact --ignored --nocapture
+    cargo test --release -p viewer --lib search::parity_bench::paired_profile_benchmark_gate -- --exact --ignored --nocapture
 
 # Unused dependencies or source files, then advisories, licenses, bans, sources.
 deps:
@@ -103,67 +84,97 @@ shot:
 brand:
     brand/build.sh
 
-# Fetch and SHA-256-verify the pinned official Microsoft ONNX Runtime shared
-# library (v1.32.0) into target/ort/v1.32.0/ for Compact (Q8) multimodal search.
+# Fetch and SHA-256-verify the pinned official `llama.cpp` server runtime
+# (`b13591`) into `target/llama/b13591/` for Metal/Vulkan/CPU multimodal search.
 [macos]
-fetch-ort:
+fetch-llama:
     #!/usr/bin/env bash
     set -euo pipefail
-    out="target/ort/v1.32.0"
-    lib="$out/libonnxruntime.dylib"
-    if [ -f "$lib" ]; then
+    out="target/llama/b13591"
+    if [ -x "$out/llama-server" ] && [ -e "$out/libggml-metal.1.dylib" ]; then
         exit 0
     fi
-    url="https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz"
-    sha="8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043"
+    url="https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-macos-arm64.tar.gz"
+    sha="a601cdc1a29b63eb321b0fe9dc24ea736e42a80c1e891141defb6865ddf1e9aa"
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
-    curl -fsSL "$url" -o "$work/ort.tgz"
-    echo "$sha  $work/ort.tgz" | shasum -a 256 -c -
-    tar -xzf "$work/ort.tgz" -C "$work" "onnxruntime-osx-arm64-1.32.0/lib/libonnxruntime.1.32.0.dylib"
+    curl -fsSL "$url" -o "$work/llama.tgz"
+    echo "$sha  $work/llama.tgz" | shasum -a 256 -c -
+    tar -xzf "$work/llama.tgz" -C "$work"
+    src="$work/llama-b13591"
+    rm -rf "$out"
     mkdir -p "$out"
-    install -m755 "$work/onnxruntime-osx-arm64-1.32.0/lib/libonnxruntime.1.32.0.dylib" "$lib"
+    cp -a \
+        "$src/llama-server" \
+        "$src/libllama-server-impl.dylib" \
+        "$src"/libllama-common*.dylib \
+        "$src"/libmtmd*.dylib \
+        "$src/libllama.dylib" "$src"/libllama.1*.dylib \
+        "$src"/libggml*.dylib \
+        "$src/LICENSE" \
+        "$out/"
 
 [linux]
-fetch-ort:
+fetch-llama:
     #!/usr/bin/env bash
     set -euo pipefail
-    out="target/ort/v1.32.0"
-    lib="$out/libonnxruntime.so"
-    if [ -f "$lib" ]; then
+    out="target/llama/b13591"
+    if [ -x "$out/llama-server" ] && [ -e "$out/libggml-vulkan.so" ]; then
         exit 0
     fi
-    url="https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz"
-    sha="bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"
+    url="https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-ubuntu-vulkan-x64.tar.gz"
+    sha="84394a60a65caa1761ef53f328adc457a116b7f5a259d8f42150e57ee7b68306"
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
-    curl -fsSL "$url" -o "$work/ort.tgz"
-    echo "$sha  $work/ort.tgz" | sha256sum -c -
-    tar -xzf "$work/ort.tgz" -C "$work" "onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so.1.32.0"
+    curl -fsSL "$url" -o "$work/llama.tgz"
+    echo "$sha  $work/llama.tgz" | sha256sum -c -
+    tar -xzf "$work/llama.tgz" -C "$work"
+    src="$work/llama-b13591"
+    rm -rf "$out"
     mkdir -p "$out"
-    install -m644 "$work/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so.1.32.0" "$lib"
+    cp -a \
+        "$src/llama-server" \
+        "$src/libllama-server-impl.so" \
+        "$src"/libllama-common.so* \
+        "$src"/libmtmd.so* \
+        "$src/libllama.so" "$src"/libllama.so.* \
+        "$src"/libggml*.so* \
+        "$src/LICENSE" \
+        "$out/"
 
 [windows]
 [extension(".ps1")]
-fetch-ort:
+fetch-llama:
     #!pwsh
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $true
-    $out = Join-Path (Get-Location) 'target\ort\v1.32.0'
-    $lib = Join-Path $out 'onnxruntime.dll'
-    if (Test-Path $lib) { exit 0 }
-    $url = 'https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip'
-    $expected = 'aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127'
-    $work = Join-Path ([System.IO.Path]::GetTempPath()) ("ort-" + [System.Guid]::NewGuid().ToString('N'))
+    $out = Join-Path (Get-Location) 'target\llama\b13591'
+    if ((Test-Path (Join-Path $out 'llama-server.exe')) -and (Test-Path (Join-Path $out 'ggml-vulkan.dll'))) { exit 0 }
+    $url = 'https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-win-vulkan-x64.zip'
+    $expected = 'ee319ee4347f85de82fd573bd95b830d840bad110103da71d184f7e4807e0440'
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ("llama-" + [System.Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force $work | Out-Null
     try {
-        $zip = Join-Path $work 'ort.zip'
+        $zip = Join-Path $work 'llama.zip'
         Invoke-WebRequest -Uri $url -OutFile $zip
         $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
-        if ($actual -ne $expected) { throw "ONNX Runtime SHA-256 mismatch: got $actual, expected $expected" }
+        if ($actual -ne $expected) { throw "llama.cpp SHA-256 mismatch: got $actual, expected $expected" }
         Expand-Archive -Path $zip -DestinationPath $work -Force
+        Remove-Item -Recurse -Force $out -ErrorAction Ignore
         New-Item -ItemType Directory -Force $out | Out-Null
-        Copy-Item (Join-Path $work 'onnxruntime-win-x64-1.32.0\lib\onnxruntime.dll') $lib
+        $patterns = @(
+            'llama-server.exe',
+            'llama-server-impl.dll',
+            'llama-common.dll',
+            'mtmd.dll',
+            'llama.dll',
+            'ggml*.dll',
+            'libomp.dll',
+            'LICENSE*'
+        )
+        foreach ($pattern in $patterns) {
+            Get-ChildItem -Path $work -Filter $pattern -File | Copy-Item -Destination $out
+        }
     } finally {
         Remove-Item -Recurse -Force $work -ErrorAction Ignore
     }
@@ -173,11 +184,13 @@ fetch-ort:
 # and macOS 11 to 15 flattened, and an .icns beside it. The version comes
 # from Cargo. Signed ad hoc, for this Mac only, unless
 # CODESIGN_IDENTITY names a Developer ID Application certificate in the
-# keychain; either way with the hardened runtime, which notarization
-# requires.
+# keychain. Developer ID builds sign with the hardened runtime and a secure
+# timestamp, which notarization requires; ad-hoc builds omit the hardened
+# runtime so macOS Library Validation does not reject bundled dylibs that
+# have no Team ID.
 # Build the macOS app: target/release/bundle/osx/Strikebrain Viewer.app.
 [macos]
-bundle: fetch-ort
+bundle: fetch-llama
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release --locked -p viewer
@@ -186,16 +199,29 @@ bundle: fetch-ort
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
     cp target/release/strikebrain-viewer "$app/Contents/MacOS/"
-    install -m755 target/ort/v1.32.0/libonnxruntime.dylib "$app/Contents/Frameworks/libonnxruntime.dylib"
+    install -m755 target/llama/b13591/llama-server "$app/Contents/MacOS/llama-server"
+    install_name_tool -add_rpath @loader_path/../Frameworks "$app/Contents/MacOS/llama-server"
+    cp -a target/llama/b13591/*.dylib "$app/Contents/Frameworks/"
+    cp target/llama/b13591/LICENSE "$app/Contents/Resources/LICENSE-llama.cpp"
     sed "s/@VERSION@/$version/g" crates/viewer/bundle/Info.plist > "$app/Contents/Info.plist"
     plutil -lint -s "$app/Contents/Info.plist"
     cp brand/Strikebrain-Production-Pack/platform/apple/{Assets.car,AppIcon.icns} "$app/Contents/Resources/"
     identity="${CODESIGN_IDENTITY:--}"
-    # A secure timestamp needs Apple's server and a real certificate.
-    timestamp=$([ "$identity" = "-" ] && echo --timestamp=none || echo --timestamp)
-    codesign --force --options runtime "$timestamp" -s "$identity" "$app/Contents/Frameworks/libonnxruntime.dylib"
-    codesign --force --options runtime "$timestamp" -s "$identity" "$app"
+    # A secure timestamp and hardened runtime need a real Developer ID certificate
+    # so every bundled dylib carries the same Team ID under Library Validation.
+    sign_args=(--force -s "$identity")
+    if [ "$identity" = "-" ]; then
+        sign_args+=(--timestamp=none)
+    else
+        sign_args+=(--options runtime --timestamp)
+    fi
+    while IFS= read -r dylib; do
+        codesign "${sign_args[@]}" "$dylib"
+    done < <(find "$app/Contents/Frameworks" -type f -name '*.dylib' | sort)
+    codesign "${sign_args[@]}" "$app/Contents/MacOS/llama-server"
+    codesign "${sign_args[@]}" "$app"
     codesign --verify --deep --strict "$app"
+    "$app/Contents/MacOS/llama-server" --version > /dev/null
     echo "$app ($version)"
 
 # The image holds the app beside a link to /Applications, and is signed
@@ -251,7 +277,7 @@ dmg: bundle
 # The icons are the brand pack's hicolor set. Needs dpkg-dev.
 # Build the Linux packages, a .tar.gz and a .deb, in target/release/bundle.
 [linux]
-linux-packages: fetch-ort
+linux-packages: fetch-llama
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release --locked -p viewer
@@ -260,11 +286,13 @@ linux-packages: fetch-ort
     id=ai.brainstrike.viewer
     stage() {
         install -Dm755 target/release/strikebrain-viewer "$1/bin/strikebrain-viewer"
-        install -Dm644 target/ort/v1.32.0/libonnxruntime.so "$1/lib/strikebrain-viewer/libonnxruntime.so"
+        mkdir -p "$1/lib/strikebrain-viewer/llama"
+        cp -a target/llama/b13591/. "$1/lib/strikebrain-viewer/llama/"
         install -Dm644 "crates/viewer/bundle/$id.desktop" "$1/share/applications/$id.desktop"
         mkdir -p "$1/share/icons"
         cp -R brand/Strikebrain-Production-Pack/platform/linux/hicolor "$1/share/icons/"
         install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$1/share/doc/strikebrain-viewer"
+        install -Dm644 target/llama/b13591/LICENSE "$1/share/doc/strikebrain-viewer/LICENSE-llama.cpp"
     }
     name="strikebrain-viewer-$version-linux-$(uname -m)"
     rm -rf "$out/$name" "$out/deb"
@@ -278,7 +306,18 @@ linux-packages: fetch-ort
     # Wayland client library and the Vulkan loader are opened at run time,
     # so they are named by hand.
     depends=$(cd "$out" && mkdir -p debian && touch debian/control \
-        && dpkg-shlibdeps -O deb/usr/bin/strikebrain-viewer deb/usr/lib/strikebrain-viewer/libonnxruntime.so | sed 's/^shlibs:Depends=//')
+        && dpkg-shlibdeps -l deb/usr/lib/strikebrain-viewer/llama -O \
+            deb/usr/bin/strikebrain-viewer \
+            deb/usr/lib/strikebrain-viewer/llama/llama-server \
+            deb/usr/lib/strikebrain-viewer/llama/libllama-server-impl.so \
+            deb/usr/lib/strikebrain-viewer/llama/libllama-common.so.1.2.0 \
+            deb/usr/lib/strikebrain-viewer/llama/libmtmd.so.1.2.0 \
+            deb/usr/lib/strikebrain-viewer/llama/libllama.so.1.2.0 \
+            deb/usr/lib/strikebrain-viewer/llama/libggml.so.1.3.0 \
+            deb/usr/lib/strikebrain-viewer/llama/libggml-base.so.1.3.0 \
+            deb/usr/lib/strikebrain-viewer/llama/libggml-vulkan.so \
+            deb/usr/lib/strikebrain-viewer/llama/libggml-cpu-x64.so \
+        | sed 's/^shlibs:Depends=//')
     rm -r "$out/debian"
     cat > "$out/deb/DEBIAN/control" <<CONTROL
     Package: strikebrain-viewer
@@ -301,7 +340,7 @@ linux-packages: fetch-ort
     echo "$out/$name.tar.gz"
     echo "$deb"
 
-# The .zip holds the executable, ONNX Runtime and the licenses; the installer, made with
+# The .zip holds the executable, llama-server runtime and the licenses; the installer, made with
 # Inno Setup 6 from crates/viewer/bundle/windows.iss, puts them in the
 # user's Programs folder with a Start menu entry. Unsigned unless SIGNTOOL
 # holds a whole signing command, to which the file is added; the release
@@ -312,7 +351,7 @@ linux-packages: fetch-ort
 # Build the Windows packages, a .zip and an installer, in target\release\bundle.
 [windows]
 [extension(".ps1")]
-windows-packages: fetch-ort
+windows-packages: fetch-llama
     #!pwsh
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $true
@@ -323,7 +362,8 @@ windows-packages: fetch-ort
     $stage = Join-Path $out $name
     Remove-Item -Recurse -Force $stage -ErrorAction Ignore
     New-Item -ItemType Directory -Force $stage | Out-Null
-    Copy-Item target\release\strikebrain-viewer.exe, target\ort\v1.32.0\onnxruntime.dll, LICENSE-MIT, LICENSE-APACHE $stage
+    Copy-Item target\release\strikebrain-viewer.exe, LICENSE-MIT, LICENSE-APACHE $stage
+    Copy-Item -Recurse target\llama\b13591 (Join-Path $stage 'llama')
     $sign = @()
     if ($env:SIGNTOOL) {
         # Inno Setup writes a quote in a sign tool's command as $q, and the

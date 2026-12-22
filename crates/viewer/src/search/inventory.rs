@@ -5,6 +5,7 @@ use explorer::{Kind, KindFilter, NodeId, Tree, Viewer, is_binary_extension};
 use std::collections::VecDeque;
 use std::io::Read as _;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::Results;
 use super::results::{MediaKind, Query};
@@ -35,19 +36,82 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
+    /// Classifies every file under `top` for background indexing.
+    ///
+    /// Files with an explicit extension are classified in memory with zero
+    /// filesystem opens, avoiding thousands of sequential round-trips on SMB
+    /// and network mounts. Only extensionless files (such as `untitled` or
+    /// `README`) open 12 header bytes to detect magic signatures, reporting
+    /// progress via `on_scan` at most every 100 ms.
     pub(super) fn for_source(
         tree: &Tree,
         top: NodeId,
         store: &Path,
         log: &super::Journal,
         cancel: &std::sync::atomic::AtomicBool,
+        mut on_scan: impl FnMut(usize, usize),
     ) -> anyhow::Result<Self> {
-        Self::within(tree, top, &explorer::canonical(store)?, |path| {
-            anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Paused");
-            log.processing(path, || sniff(path))
-        })
+        let excluded = explorer::canonical(store)?;
+        if tree.abs_path(top).starts_with(&excluded) {
+            return Ok(Self::default());
+        }
+        let skip = tree.find_abs(&excluded).map(|id| tree.subtree(id));
+        let mut inventory = Self::default();
+        let range = tree.subtree(top);
+        let total_nodes = range.len();
+        let mut visited = 0usize;
+        let mut last_report = Instant::now();
+        for id in tree.ids().skip(range.start).take(range.len()).filter(|id| {
+            !skip
+                .as_ref()
+                .is_some_and(|range| range.contains(&id.index()))
+        }) {
+            visited += 1;
+            if visited.is_multiple_of(256) {
+                anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Paused");
+                if last_report.elapsed() >= Duration::from_millis(100) {
+                    on_scan(visited, total_nodes);
+                    last_report = Instant::now();
+                }
+            }
+            let kind = tree.kind(id);
+            if kind != Kind::File {
+                inventory.unreadable |= kind == Kind::Unreadable;
+                continue;
+            }
+            let ext = tree.extension(id);
+            if ext.eq_ignore_ascii_case("svg") || is_binary_extension(ext) {
+                continue;
+            }
+            let media = if ext.is_empty() {
+                anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Paused");
+                if last_report.elapsed() >= Duration::from_millis(100) {
+                    on_scan(visited, total_nodes);
+                    last_report = Instant::now();
+                }
+                let path = tree.abs_path(id);
+                if path.is_absolute() {
+                    match log.processing(&path, || sniff(&path))? {
+                        Ok(media) => media,
+                        Err(error) => {
+                            inventory.record_file::<()>(MediaKind::Text, Err(error), || {
+                                tree.path_from(top, id)
+                            })?;
+                            continue;
+                        }
+                    }
+                } else {
+                    MediaKind::Text
+                }
+            } else {
+                MediaKind::from_ext(ext)
+            };
+            inventory.group(media).pending.push_back(id);
+        }
+        Ok(inventory)
     }
 
+    #[cfg(test)]
     fn within(
         tree: &Tree,
         top: NodeId,
@@ -141,18 +205,70 @@ impl Inventory {
             KindFilter::Audio => MediaKind::Audio,
             KindFilter::Video => MediaKind::Video,
             KindFilter::All => {
-                if !self.images.pending.is_empty() {
-                    MediaKind::Image
+                if !self.text.pending.is_empty() {
+                    MediaKind::Text
                 } else if !self.audio.pending.is_empty() {
                     MediaKind::Audio
-                } else if !self.videos.pending.is_empty() {
-                    MediaKind::Video
+                } else if !self.images.pending.is_empty() {
+                    MediaKind::Image
                 } else {
-                    MediaKind::Text
+                    MediaKind::Video
                 }
             }
         };
         self.group(media).pending.pop_front().map(|id| (id, media))
+    }
+
+    /// Returns the highest-priority remaining media kind without removing any item.
+    pub(super) fn peek_kind(&self, kind: KindFilter) -> Option<MediaKind> {
+        let media = match kind {
+            KindFilter::Text => MediaKind::Text,
+            KindFilter::Images => MediaKind::Image,
+            KindFilter::Audio => MediaKind::Audio,
+            KindFilter::Video => MediaKind::Video,
+            KindFilter::All => {
+                if !self.text.pending.is_empty() {
+                    MediaKind::Text
+                } else if !self.audio.pending.is_empty() {
+                    MediaKind::Audio
+                } else if !self.images.pending.is_empty() {
+                    MediaKind::Image
+                } else if !self.videos.pending.is_empty() {
+                    MediaKind::Video
+                } else {
+                    return None;
+                }
+            }
+        };
+        let empty = match media {
+            MediaKind::Image => self.images.pending.is_empty(),
+            MediaKind::Audio => self.audio.pending.is_empty(),
+            MediaKind::Video => self.videos.pending.is_empty(),
+            MediaKind::Text => self.text.pending.is_empty(),
+        };
+        (!empty).then_some(media)
+    }
+
+    /// Pops up to `limit` pending files of the highest-priority remaining kind
+    /// so bulk indexing can batch homogeneous items across files.
+    pub(super) fn next_batch(
+        &mut self,
+        kind: KindFilter,
+        limit: usize,
+    ) -> Vec<(NodeId, MediaKind)> {
+        let Some((first_id, media)) = self.next(kind) else {
+            return Vec::new();
+        };
+        let mut batch = Vec::with_capacity(limit.max(1));
+        batch.push((first_id, media));
+        let group = self.group(media);
+        while batch.len() < limit {
+            let Some(id) = group.pending.pop_front() else {
+                break;
+            };
+            batch.push((id, media));
+        }
+        batch
     }
 
     pub(super) fn processing(
@@ -321,9 +437,46 @@ mod tests {
         let text = inventory.results(&Query {
             text: String::new(),
             kind: KindFilter::Text,
-            seed: None,
+            ..Query::default()
         });
         assert_eq!((text.total, text.failed), (1, 1));
         assert_eq!(text.details, ["notes.md · unreadable text"]);
+    }
+
+    #[test]
+    fn for_source_classifies_extensioned_files_without_disk_opens_and_sniffs_extensionless() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let photo = tmp.path().join("photo.jpg");
+        let missing_after_scan = tmp.path().join("gone_after_scan.png");
+        let extensionless = tmp.path().join("untitled");
+        let binary = tmp.path().join("archive.zip");
+        std::fs::write(&photo, b"not-even-opened").unwrap();
+        std::fs::write(&missing_after_scan, b"will-be-removed").unwrap();
+        std::fs::write(&extensionless, b"\xff\xd8\xff\xe0").unwrap();
+        std::fs::write(&binary, b"PK\x03\x04").unwrap();
+
+        let tree =
+            explorer::scan(tmp.path(), explorer::ScanOptions::default(), &false.into()).unwrap();
+        // Remove the extensioned PNG before Inventory::for_source runs; if it
+        // touched disk during inventory it would record a failure instead of
+        // queueing the image.
+        std::fs::remove_file(&missing_after_scan).unwrap();
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let inventory = super::super::Journal::run(&store, "test", None, &cancel, |log| {
+            Inventory::for_source(&tree, NodeId::ROOT, &store, log, &cancel, |_, _| {})
+        })
+        .unwrap();
+        let results = inventory.results(&Query::default());
+        assert_eq!(results.failed, 0);
+        assert_eq!(results.total, 3);
+        let images = inventory.results(&Query {
+            text: String::new(),
+            kind: KindFilter::Images,
+            ..Query::default()
+        });
+        assert_eq!(images.total, 3);
     }
 }

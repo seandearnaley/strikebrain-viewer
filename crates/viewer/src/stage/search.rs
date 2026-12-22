@@ -13,7 +13,7 @@ mod render;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use explorer::{KindFilter, NodeId};
@@ -31,7 +31,10 @@ use crate::keys::{
     CancelFilter, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, OpenTile, Present,
 };
-use crate::search::{self, Hit, HybridRequest, ModelProfile, Order, Query, Results, SearchScope};
+use crate::search::{
+    self, Hit, HybridRequest, ModifiedFilter, Order, Query, ResultLimit, Results, SearchMode,
+    SearchOptions, SearchScope, SearchSettings, Sensitivity, SizeFilter,
+};
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::grid::Grid;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
@@ -49,11 +52,15 @@ pub(crate) enum SearchLayout {
     List,
 }
 
+/// Maximum recent searches retained in memory for quick re-entry.
+const MAX_RECENT_QUERIES: usize = 6;
+
 /// Actions emitted by [`StageSearch`] up to [`crate::AppView`].
 pub(crate) enum StageSearchEvent {
     DownloadModel,
-    DownloadAudio,
+    DownloadMedia,
     CancelDownload,
+    OpenIndexSettings,
 }
 
 struct ThumbWant {
@@ -66,6 +73,7 @@ struct ThumbWant {
 
 struct SearchJob {
     stop: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
     done: Arc<WorkerDone>,
     commands: mpsc::Sender<search::library::Read>,
     query: Query,
@@ -80,10 +88,14 @@ impl SearchJob {
         self.query == results.query
     }
 
-    fn request(&mut self, query: &Query) -> bool {
+    fn request(&mut self, query: &Query, immediate: bool) -> bool {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
         if self
             .commands
-            .send(search::library::Read::Query(query.clone()))
+            .send(search::library::Read::Query {
+                query: query.clone(),
+                immediate,
+            })
             .is_err()
         {
             return false;
@@ -91,10 +103,24 @@ impl SearchJob {
         self.query.clone_from(query);
         true
     }
+
+    fn flush(&self) {
+        let _alive = self.commands.send(search::library::Read::Flush);
+    }
+
+    fn cancel_active(&mut self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.query = Query::default();
+        let _alive = self.commands.send(search::library::Read::Query {
+            query: Query::default(),
+            immediate: true,
+        });
+    }
 }
 
 impl Drop for SearchJob {
     fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
     }
 }
@@ -116,13 +142,13 @@ enum BannerState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActiveDownload {
-    for_audio: bool,
+    for_media: bool,
     state: ModelDownloadState,
 }
 
 struct ModelBanner {
     core: BannerState,
-    audio: BannerState,
+    media: BannerState,
     download: Option<ActiveDownload>,
 }
 
@@ -130,7 +156,7 @@ struct ModelBanner {
 pub(crate) struct StageSearch {
     state: Entity<AppState>,
     store: Option<PathBuf>,
-    profile: ModelProfile,
+    settings: SearchSettings,
     audio_engine: AudioEngine,
     audition_path: Option<Arc<Path>>,
     audition_task: Option<Task<()>>,
@@ -143,8 +169,10 @@ pub(crate) struct StageSearch {
     /// quick scope option alongside `All Folders` and each open root.
     browsed_folder: Option<PathBuf>,
     kind: KindFilter,
+    options: SearchOptions,
     order: Order,
     layout: SearchLayout,
+    recent_queries: Vec<String>,
     scroll: UniformListScrollHandle,
     grid: Option<Grid>,
     drawn: Range<usize>,
@@ -204,17 +232,25 @@ impl StageSearch {
     ) -> Self {
         let store = session.search_dir.clone();
         let profile = search::resolve_profile(store.as_deref(), session.model_profile);
+        let settings = SearchSettings {
+            profile,
+            compute: session.compute_mode,
+            media_enabled: session.media_indexing.is_enabled(),
+            vision_detail: session.vision_detail,
+        };
         let model_installed = store
             .as_deref()
             .is_some_and(|dir| search::installed(dir, profile));
-        let audio_installed = store.as_deref().is_some_and(search::audio_installed);
+        let media_installed = store
+            .as_deref()
+            .is_some_and(|dir| search::media_installed(dir, profile));
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files and contents"));
         let subscriptions =
             [
                 cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
-                        InputEvent::Change => this.run_search(cx),
+                        InputEvent::Change => this.run_search_with(false, false, cx),
                         InputEvent::PressEnter { .. } => this.submit_from_input(window, cx),
                         _ => {}
                     }
@@ -236,7 +272,7 @@ impl StageSearch {
         Self {
             state,
             store,
-            profile,
+            settings,
             audio_engine,
             audition_path: None,
             audition_task: None,
@@ -246,8 +282,10 @@ impl StageSearch {
             scope: SearchScope::AllFolders,
             browsed_folder: None,
             kind: KindFilter::All,
+            options: SearchOptions::default(),
             order: Order::Relevance,
             layout: SearchLayout::Grid,
+            recent_queries: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             grid: None,
             drawn: 0..0,
@@ -262,7 +300,7 @@ impl StageSearch {
                 } else {
                     BannerState::Missing
                 },
-                audio: if audio_installed {
+                media: if media_installed {
                     BannerState::Installed
                 } else {
                     BannerState::Missing
@@ -328,7 +366,7 @@ impl StageSearch {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
-        self.run_search(cx);
+        self.run_search_with(true, true, cx);
         cx.notify();
     }
 
@@ -338,7 +376,7 @@ impl StageSearch {
         if self.seed != seed {
             self.seed = seed;
             self.scroll = UniformListScrollHandle::new();
-            self.run_search(cx);
+            self.run_search_with(true, true, cx);
             cx.notify();
         }
     }
@@ -348,13 +386,118 @@ impl StageSearch {
         if self.seed.take().is_some() {
             self.state.update(cx, AppState::clear_search_seed);
             self.scroll = UniformListScrollHandle::new();
-            self.run_search(cx);
+            self.run_search_with(true, true, cx);
             cx.notify();
         }
     }
 
+    /// Clears both the query text and any active similarity seed, cancels
+    /// in-flight work while keeping the warm vector cache alive, and focuses
+    /// the search input for an immediate new query.
+    pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.query_text(cx);
+        self.record_recent(&previous);
+        let had_text = !self.input.read(cx).value().is_empty();
+        if had_text {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if self.seed.take().is_some() {
+            self.state.update(cx, AppState::clear_search_seed);
+        }
+        self.cancel_active_search();
+        self.error = None;
+        self.results = Results::default();
+        self.visible.clear();
+        self.selected = None;
+        self.hovered = None;
+        self.scrub = None;
+        self.scroll = UniformListScrollHandle::new();
+        self.stop_thumbs();
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Resets match mode, sensitivity, metadata filters, and result limit only.
+    pub(super) fn reset_options(&mut self, cx: &mut Context<Self>) {
+        if self.options.is_default() {
+            return;
+        }
+        self.options = SearchOptions::default();
+        self.scroll = UniformListScrollHandle::new();
+        self.run_search_with(true, true, cx);
+        cx.notify();
+    }
+
+    /// Resets scope, modality, match options, and sort order back to defaults.
+    pub(super) fn reset_filters(&mut self, cx: &mut Context<Self>) {
+        if !self.has_active_filters() {
+            return;
+        }
+        self.scope = SearchScope::AllFolders;
+        self.kind = KindFilter::All;
+        self.options = SearchOptions::default();
+        self.order = Order::Relevance;
+        self.scroll = UniformListScrollHandle::new();
+        self.run_search_with(true, true, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, AppState::close_search);
+    }
+
+    pub(super) fn apply_recent(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |input, cx| {
+            input.set_value(query, window, cx);
+            input.focus(window, cx);
+        });
+        self.run_search_with(true, true, cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_recent(&mut self, cx: &mut Context<Self>) {
+        if !self.recent_queries.is_empty() {
+            self.recent_queries.clear();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn pivot_similar(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.find_similar(path, cx);
+        });
+    }
+
+    fn record_recent(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.chars().count() < 2 {
+            return;
+        }
+        self.recent_queries
+            .retain(|q| !q.eq_ignore_ascii_case(trimmed));
+        self.recent_queries.insert(0, trimmed.to_owned());
+        self.recent_queries.truncate(MAX_RECENT_QUERIES);
+    }
+
     pub(super) fn has_active_query(&self, cx: &App) -> bool {
         !self.query_text(cx).is_empty() || self.seed.is_some()
+    }
+
+    pub(super) fn has_active_filters(&self) -> bool {
+        self.scope != SearchScope::AllFolders
+            || self.kind != KindFilter::All
+            || !self.options.is_default()
+            || self.order != Order::Relevance
+    }
+
+    pub(super) const fn is_searching(&self) -> bool {
+        self.phase1_task.is_some() || self.results.semantic_pending
     }
 
     /// Stops background thumbnail reads and any inline hover audition when
@@ -436,19 +579,20 @@ impl StageSearch {
                 cx.notify();
             }
             IndexEvent::ModelState {
-                profile,
+                settings,
                 installed,
-                audio_installed,
-                downloading_audio,
+                media_installed,
+                downloading_media,
                 downloading,
             } => {
-                let profile_changed = self.profile != *profile;
+                let settings_changed = self.settings != *settings;
+                let profile_changed = self.settings.profile != settings.profile;
                 let was_installed = self.banner.core == BannerState::Installed;
-                let was_audio = self.banner.audio == BannerState::Installed;
+                let was_media = self.banner.media == BannerState::Installed;
                 let became_installed = !was_installed && *installed;
                 let removed = was_installed && !*installed;
-                let audio_changed = was_audio != *audio_installed;
-                self.profile = *profile;
+                let media_changed = was_media != *media_installed;
+                self.settings = *settings;
                 self.banner.core = if *installed {
                     BannerState::Installed
                 } else if profile_changed || was_installed {
@@ -456,21 +600,21 @@ impl StageSearch {
                 } else {
                     self.banner.core
                 };
-                self.banner.audio = if *audio_installed {
+                self.banner.media = if *media_installed {
                     BannerState::Installed
-                } else if profile_changed || was_audio {
+                } else if profile_changed || was_media {
                     BannerState::Missing
                 } else {
-                    self.banner.audio
+                    self.banner.media
                 };
                 self.banner.download = downloading.as_ref().map(|state| ActiveDownload {
-                    for_audio: *downloading_audio,
+                    for_media: *downloading_media,
                     state: state.clone(),
                 });
                 if profile_changed {
                     self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 }
-                if profile_changed || became_installed || removed || audio_changed {
+                if settings_changed || became_installed || removed || media_changed {
                     self.stop_job();
                     if self.state.read(cx).shows_search() && self.has_active_query(cx) {
                         self.run_search(cx);
@@ -480,6 +624,16 @@ impl StageSearch {
                 }
                 cx.notify();
             }
+        }
+    }
+
+    /// Cancels in-flight query execution while keeping the persistent hybrid
+    /// worker thread and in-RAM vector cache warm for the next search.
+    fn cancel_active_search(&mut self) {
+        self.phase1_cancel.store(true, Ordering::Relaxed);
+        self.phase1_task = None;
+        if let Some(job) = &mut self.job {
+            job.cancel_active();
         }
     }
 
@@ -578,6 +732,10 @@ impl StageSearch {
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.run_search_with(true, false, cx);
+    }
+
+    fn run_search_with(&mut self, immediate: bool, clear_stale: bool, cx: &mut Context<Self>) {
         let text = self.query_text(cx);
         let seed = self.seed.clone();
         self.error = None;
@@ -585,9 +743,10 @@ impl StageSearch {
             text,
             kind: self.kind,
             seed,
+            options: self.options,
         };
         if query.is_empty() {
-            self.stop_job();
+            self.cancel_active_search();
             self.results = Results::default();
             self.visible.clear();
             self.selected = None;
@@ -596,6 +755,12 @@ impl StageSearch {
             self.stop_thumbs();
             cx.notify();
             return;
+        }
+        if clear_stale {
+            self.visible.clear();
+            self.selected = None;
+            self.hovered = None;
+            self.scrub = None;
         }
 
         let (roots, tree, tree_generation) = {
@@ -608,7 +773,11 @@ impl StageSearch {
         };
         self.reconcile_scope(&roots);
 
-        if self.banner.core != BannerState::Installed {
+        if self.banner.core != BannerState::Installed
+            || (query.options.mode == SearchMode::Exact
+                && query.seed.is_none()
+                && self.job.is_none())
+        {
             self.run_phase1_only(roots, tree, query, cx);
             return;
         }
@@ -619,10 +788,13 @@ impl StageSearch {
             && job.tree_generation == tree_generation
         {
             if job.query == query {
+                if immediate {
+                    job.flush();
+                }
                 return;
             }
-            if job.request(&query) {
-                self.results.semantic_pending = true;
+            if job.request(&query, immediate) {
+                self.results.semantic_pending = query.options.mode.includes_semantic();
                 cx.notify();
                 return;
             }
@@ -646,7 +818,7 @@ impl StageSearch {
         self.phase1_cancel = Arc::clone(&cancel);
         let generation = self.search_generation;
         let store = self.store.clone();
-        let profile = self.profile;
+        let profile = self.settings.profile;
         let scope = self.scope.clone();
         let memory_fts = Arc::clone(&self.memory_fts);
         self.phase1_task = Some(cx.spawn(async move |this, cx| {
@@ -711,6 +883,8 @@ impl StageSearch {
         let generation = self.search_generation;
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let worker_epoch = Arc::clone(&epoch);
         let done = Arc::new(WorkerDone::default());
         let done_signal = Arc::clone(&done);
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -718,11 +892,12 @@ impl StageSearch {
         let updates = tx.clone();
         let request = HybridRequest {
             store: self.store.clone(),
-            profile: self.profile,
+            settings: self.settings,
             roots: roots.clone(),
             scope: self.scope.clone(),
             tree,
             query: query.clone(),
+            epoch: Some(worker_epoch),
         };
         let spawned = std::thread::Builder::new()
             .name("hybrid-search".into())
@@ -738,8 +913,10 @@ impl StageSearch {
             cx.notify();
             return;
         }
+        let expects_semantic = query.options.mode.includes_semantic();
         self.job = Some(SearchJob {
             stop,
+            epoch,
             done,
             commands: cmd_tx,
             query,
@@ -747,7 +924,7 @@ impl StageSearch {
             scope: self.scope.clone(),
             tree_generation,
         });
-        self.results.semantic_pending = true;
+        self.results.semantic_pending = expects_semantic;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -811,7 +988,7 @@ impl StageSearch {
         if self.scope != scope {
             self.scope = scope;
             self.scroll = UniformListScrollHandle::new();
-            self.run_search(cx);
+            self.run_search_with(true, true, cx);
             cx.notify();
         }
     }
@@ -820,7 +997,52 @@ impl StageSearch {
         if self.kind != kind {
             self.kind = kind;
             self.scroll = UniformListScrollHandle::new();
-            self.run_search(cx);
+            self.run_search_with(true, true, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_mode(&mut self, mode: SearchMode, cx: &mut Context<Self>) {
+        if self.options.mode != mode {
+            self.options.mode = mode;
+            self.scroll = UniformListScrollHandle::new();
+            self.run_search_with(true, true, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_sensitivity(&mut self, sensitivity: Sensitivity, cx: &mut Context<Self>) {
+        if self.options.sensitivity != sensitivity {
+            self.options.sensitivity = sensitivity;
+            self.scroll = UniformListScrollHandle::new();
+            self.run_search_with(true, false, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_size_filter(&mut self, size: SizeFilter, cx: &mut Context<Self>) {
+        if self.options.size != size {
+            self.options.size = size;
+            self.scroll = UniformListScrollHandle::new();
+            self.run_search_with(true, false, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_modified_filter(&mut self, modified: ModifiedFilter, cx: &mut Context<Self>) {
+        if self.options.modified != modified {
+            self.options.modified = modified;
+            self.scroll = UniformListScrollHandle::new();
+            self.run_search_with(true, false, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_result_limit(&mut self, limit: ResultLimit, cx: &mut Context<Self>) {
+        if self.options.limit != limit {
+            self.options.limit = limit;
+            self.scroll = UniformListScrollHandle::new();
+            self.run_search_with(true, false, cx);
             cx.notify();
         }
     }
@@ -858,6 +1080,8 @@ impl StageSearch {
         let path = hit.path.clone();
         let snippet = hit.snippet.clone();
         let timestamp_ms = hit.span.map(|s| s.start_ms);
+        let query_text = self.query_text(cx);
+        self.record_recent(&query_text);
         self.selected = Some(index);
         self.state.update(cx, |state, cx| {
             state.open_search_hit(&path, snippet, timestamp_ms, present, cx);
@@ -869,6 +1093,10 @@ impl StageSearch {
         if query.is_empty() && self.seed.is_none() {
             return;
         }
+        self.record_recent(&query);
+        if let Some(job) = &self.job {
+            job.flush();
+        }
         if self.results.query.text == query
             && self.results.query.seed == self.seed
             && !self.visible.is_empty()
@@ -876,7 +1104,7 @@ impl StageSearch {
             let ix = self.selected.unwrap_or(0).min(self.visible.len() - 1);
             self.open_hit(ix, false, cx);
         } else {
-            self.run_search(cx);
+            self.run_search_with(true, false, cx);
             if !self.visible.is_empty() {
                 self.focus_results(window, cx);
             }
@@ -915,6 +1143,8 @@ impl StageSearch {
 
     fn cancel_input(&mut self, _: &CancelFilter, window: &mut Window, cx: &mut Context<Self>) {
         if !self.input.read(cx).value().is_empty() {
+            let previous = self.query_text(cx);
+            self.record_recent(&previous);
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.run_search(cx);
@@ -971,7 +1201,14 @@ impl StageSearch {
         self.move_selection(TileMotion::Next, cx);
     }
 
-    fn focus_above(&mut self, _: &FocusTileAbove, _: &mut Window, cx: &mut Context<Self>) {
+    fn focus_above(&mut self, _: &FocusTileAbove, window: &mut Window, cx: &mut Context<Self>) {
+        let columns = self.grid.map_or(1, |g| g.columns);
+        if self.selected.unwrap_or(0) < columns {
+            self.ring = false;
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+            return;
+        }
         self.move_selection(TileMotion::Up, cx);
     }
 
@@ -1183,6 +1420,7 @@ mod tests {
         let mut job = SearchJob {
             commands,
             stop: super::Arc::default(),
+            epoch: super::Arc::default(),
             done: super::Arc::default(),
             query: Query {
                 text: "drums".into(),
@@ -1199,11 +1437,11 @@ mod tests {
         assert!(job.accepts(&reply));
         let mut next = job.query.clone();
         next.text = "drums 128".into();
-        assert!(job.request(&next));
+        assert!(job.request(&next, false));
         assert!(!job.accepts(&reply));
         reply.query.clone_from(&next);
         next.kind = KindFilter::Audio;
-        assert!(job.request(&next));
+        assert!(job.request(&next, true));
         assert!(!job.accepts(&reply));
         reply.query = next;
         assert!(job.accepts(&reply));

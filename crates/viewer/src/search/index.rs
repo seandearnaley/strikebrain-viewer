@@ -1,11 +1,12 @@
 //! One local SQLite database per source and encoder revision. A file's
 //! vectors and identifying metadata commit together, including on pause.
 mod related;
+use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
 use explorer::KindFilter;
@@ -16,12 +17,13 @@ use sha2::{Digest as _, Sha256};
 
 use super::encoder::{EncodedFile, Soundtrack, WIDTH};
 use super::fts;
-use super::pack::ModelProfile;
+use super::pack::{ModelProfile, SearchSettings, VisionDetail};
 use super::results::{MatchProvenance, MediaKind, SegmentSpan};
 use super::{Entry, Hit};
 use crate::stage::load::open_regular;
 
 const SCHEMA_VERSION: &str = "2";
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Storage encoding of vector blobs in SQLite (`NULL`/`0` = legacy `f32`, `1` = compact `f16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +54,134 @@ pub(super) struct StoredVectors {
     pub spans: Option<Vec<u8>>,
     pub soundtrack: Soundtrack,
     pub media_kind: Option<i64>,
+    pub vision_tokens: Option<i64>,
+}
+
+/// Cache validation policy for a background indexing pass or checkpoint lookup.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CheckPolicy {
+    pub media_vectors_enabled: bool,
+    pub image_vision_tokens: usize,
+    pub video_vision_tokens: usize,
+}
+
+impl CheckPolicy {
+    pub(super) const fn from_settings(
+        settings: SearchSettings,
+        media_vectors_enabled: bool,
+    ) -> Self {
+        Self {
+            media_vectors_enabled,
+            image_vision_tokens: settings.vision_detail.max_tokens(),
+            video_vision_tokens: settings.vision_detail.video_max_tokens(),
+        }
+    }
+
+    pub(super) const fn vision_tokens_for(self, kind: MediaKind) -> Option<usize> {
+        match kind {
+            MediaKind::Image => Some(self.image_vision_tokens),
+            MediaKind::Video => Some(self.video_vision_tokens),
+            MediaKind::Text | MediaKind::Audio => None,
+        }
+    }
+
+    fn matches_stored(self, kind: MediaKind, stored: &StoredVectors) -> bool {
+        let require_audio_vec = kind == MediaKind::Video && self.media_vectors_enabled;
+        if stored.media_kind.is_some_and(|k| k != kind as i64) {
+            return false;
+        }
+        if require_audio_vec && stored.soundtrack == Soundtrack::Pending {
+            return false;
+        }
+        if let Some(expected) = self.vision_tokens_for(kind)
+            && let Some(actual) = stored.vision_tokens
+            && usize::try_from(actual).ok() != Some(expected)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+impl Default for CheckPolicy {
+    fn default() -> Self {
+        Self {
+            media_vectors_enabled: false,
+            image_vision_tokens: VisionDetail::default().max_tokens(),
+            video_vision_tokens: VisionDetail::default().video_max_tokens(),
+        }
+    }
+}
+
+struct WarmFile {
+    size: i64,
+    mtime: i64,
+    media_kind: Option<i64>,
+    soundtrack: Soundtrack,
+    vision_tokens: Option<i64>,
+}
+
+/// Preloaded in-memory inventory of cached `files` and `text_docs` rows so warm
+/// re-index passes skip per-file SQLite `SELECT` round-trips.
+pub(super) struct WarmSnapshot {
+    files: HashMap<String, WarmFile>,
+    text_docs: HashMap<String, (i64, i64, Option<i64>)>,
+}
+
+impl WarmSnapshot {
+    fn matches_file(
+        &self,
+        key: &str,
+        size: i64,
+        stamp: i64,
+        kind: MediaKind,
+        policy: CheckPolicy,
+    ) -> bool {
+        let Some(row) = self.files.get(key) else {
+            return false;
+        };
+        if row.size != size || row.mtime != stamp {
+            return false;
+        }
+        if row.media_kind.is_some_and(|k| k != kind as i64) {
+            return false;
+        }
+        if kind == MediaKind::Video
+            && policy.media_vectors_enabled
+            && row.soundtrack == Soundtrack::Pending
+        {
+            return false;
+        }
+        if let Some(expected) = policy.vision_tokens_for(kind)
+            && let Some(actual) = row.vision_tokens
+            && usize::try_from(actual).ok() != Some(expected)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn has_lexical(&self, key: &str, size: i64, stamp: i64, kind: MediaKind) -> bool {
+        self.text_docs
+            .get(key)
+            .is_some_and(|&(s, m, k)| s == size && m == stamp && k == Some(kind as i64))
+    }
+}
+
+/// Metadata captured when probing an uncached file prior to batch encoding.
+pub(super) struct PreparedFile {
+    pub path: PathBuf,
+    pub key: String,
+    pub kind: MediaKind,
+    pub size: i64,
+    pub stamp: i64,
+}
+
+/// Outcome of probing a file against the current index and related ancestor indexes.
+pub(super) enum ProbeOutcome {
+    CachedHit,
+    ReusedRelated(Entry),
+    NeedsEncode(PreparedFile),
 }
 
 fn encode_f16_bytes(vectors: &[f16]) -> Vec<u8> {
@@ -104,6 +234,16 @@ pub(super) struct Index {
     _lock: File,
     related: related::Related,
     cancel: Arc<AtomicBool>,
+    in_batch: bool,
+}
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        if self.in_batch {
+            let _committed = self.db.execute_batch("COMMIT");
+            self.in_batch = false;
+        }
+    }
 }
 
 fn index_dir(base: &Path, profile: ModelProfile) -> PathBuf {
@@ -122,6 +262,12 @@ pub(crate) struct StoredIndex {
     pub bytes: u64,
 }
 
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 pub(crate) fn catalog(base: &Path, profile: ModelProfile) -> Result<Vec<StoredIndex>> {
     let dir = index_dir(base, profile);
     if !dir.try_exists()? {
@@ -134,9 +280,11 @@ pub(crate) fn catalog(base: &Path, profile: ModelProfile) -> Result<Vec<StoredIn
             continue;
         }
         let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
         let label = db.query_row("SELECT name FROM source LIMIT 1", [], |row| row.get(0))?;
+        let wal_bytes = fs::metadata(sqlite_sidecar_path(&path, "-wal")).map_or(0, |m| m.len());
         list.push(StoredIndex {
-            bytes: path.metadata()?.len(),
+            bytes: path.metadata()?.len().saturating_add(wal_bytes),
             path,
             label,
         });
@@ -157,7 +305,14 @@ pub(crate) fn delete_index(path: &Path) -> Result<()> {
     let lock = index_lock(path)?;
     lock.try_lock()
         .context("Pause indexing this folder before deleting its index")?;
-    Ok(fs::remove_file(path)?)
+    fs::remove_file(path)?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = sqlite_sidecar_path(path, suffix);
+        if sidecar.exists() {
+            let _removed = fs::remove_file(sidecar);
+        }
+    }
+    Ok(())
 }
 
 impl Index {
@@ -167,6 +322,13 @@ impl Index {
         let lock = index_lock(&path)?;
         lock.lock_shared()?;
         let mut db = Connection::open(path)?;
+        db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, vectors BLOB NOT NULL) WITHOUT ROWID;
@@ -214,6 +376,13 @@ impl Index {
             tx.execute_batch("ALTER TABLE files ADD COLUMN audio_vec INTEGER")?;
         }
         if tx
+            .prepare("SELECT * FROM files")?
+            .column_index("vision_tokens")
+            .is_err()
+        {
+            tx.execute_batch("ALTER TABLE files ADD COLUMN vision_tokens INTEGER")?;
+        }
+        if tx
             .prepare("SELECT * FROM partial_text")?
             .column_index("vec_fmt")
             .is_err()
@@ -232,7 +401,63 @@ impl Index {
             _lock: lock,
             related: related::Related::new(base, profile, root),
             cancel: Arc::default(),
+            in_batch: false,
         })
+    }
+
+    /// Starts a batched WAL write transaction if one is not already open.
+    pub(super) fn begin_batch(&mut self) -> Result<()> {
+        if !self.in_batch {
+            self.db.execute_batch("BEGIN IMMEDIATE")?;
+            self.in_batch = true;
+        }
+        Ok(())
+    }
+
+    /// Commits any open batched WAL write transaction.
+    pub(super) fn commit_batch(&mut self) -> Result<()> {
+        if self.in_batch {
+            self.db.execute_batch("COMMIT")?;
+            self.in_batch = false;
+        }
+        Ok(())
+    }
+
+    /// Preloads all cached file stamps and lexical metadata rows into RAM in
+    /// one sequential scan so warm re-index passes avoid per-file SQLite queries.
+    pub(super) fn preload_warm(&self) -> Result<WarmSnapshot> {
+        let mut files = HashMap::new();
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT path, size, mtime, media_kind, audio_vec, vision_tokens FROM files",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                files.insert(
+                    key,
+                    WarmFile {
+                        size: row.get(1)?,
+                        mtime: row.get(2)?,
+                        media_kind: row.get(3)?,
+                        soundtrack: Soundtrack::from_db(row.get(4)?),
+                        vision_tokens: row.get(5)?,
+                    },
+                );
+            }
+        }
+        let mut text_docs = HashMap::new();
+        {
+            let mut stmt = self
+                .db
+                .prepare("SELECT path, size, mtime, media_kind FROM text_docs")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                text_docs.insert(key, (row.get(1)?, row.get(2)?, row.get(3)?));
+            }
+        }
+        Ok(WarmSnapshot { files, text_docs })
     }
 
     pub(super) fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
@@ -257,6 +482,7 @@ impl Index {
         scope: &Path,
         kind: KindFilter,
     ) -> Result<Vec<PathBuf>> {
+        self.commit_batch()?;
         let relative = scope
             .strip_prefix(&self.root)?
             .to_str()
@@ -360,17 +586,21 @@ impl Index {
         encode: impl FnOnce(File) -> Result<Vec<f32>>,
     ) -> Result<Entry> {
         Ok(self
-            .checkpoint(path, MediaKind::from_path(path), true, false, |source| {
-                encode(source.file).map(EncodedFile::vectors_only)
-            })?
+            .checkpoint(
+                path,
+                MediaKind::from_path(path),
+                true,
+                CheckPolicy::default(),
+                |source| encode(source.file).map(EncodedFile::vectors_only),
+            )?
             .expect("search requests the vectors on a cache hit"))
     }
 
-    /// Indexes an audio file's header metadata/tags into SQLite FTS5 without
-    /// writing a vector row, used when the optional Audio encoder module is not
-    /// installed yet so filename/BPM/key/tag search still works and downloading
-    /// the Audio module later immediately encodes its vectors.
-    pub(super) fn index_audio_metadata_only(&mut self, path: &Path) -> Result<()> {
+    /// Indexes a media file's header metadata/tags into SQLite FTS5 without
+    /// writing a new vector row, used when media indexing is disabled or the
+    /// multimodal projector is not installed yet. Existing vectors for
+    /// unchanged files are kept; modified files retire stale vectors on reconcile.
+    pub(super) fn index_media_metadata_only(&mut self, path: &Path, kind: MediaKind) -> Result<()> {
         let key = path
             .strip_prefix(&self.root)?
             .to_str()
@@ -379,17 +609,7 @@ impl Index {
         ensure!(meta.is_file(), "File is no longer a regular file");
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
-        backfill_lexical(
-            &self.db,
-            &self.cancel,
-            MediaKind::Audio,
-            path,
-            key,
-            size,
-            stamp,
-        )?;
-        // The metadata is current, but a previous installation of the audio
-        // encoder may have left vectors for a different recording at this path.
+        backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
         self.db
             .prepare_cached(
                 "INSERT OR IGNORE INTO seen(path, keep_vectors)
@@ -399,14 +619,222 @@ impl Index {
         Ok(())
     }
 
+    /// Probes one file against the warm in-memory snapshot (or SQLite) and any
+    /// overlapping ancestor index, returning [`ProbeOutcome::NeedsEncode`] only
+    /// when fresh model inference is required.
+    pub(super) fn probe_file(
+        &mut self,
+        path: &Path,
+        kind: MediaKind,
+        policy: CheckPolicy,
+        warm: Option<&WarmSnapshot>,
+    ) -> Result<ProbeOutcome> {
+        let key = path
+            .strip_prefix(&self.root)?
+            .to_str()
+            .context("Invalid search path")?;
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(meta.is_file(), "File is no longer a regular file");
+        let stamp = stamp(&meta)?;
+        let size = i64::try_from(meta.len())?;
+
+        if let Some(snapshot) = warm {
+            if snapshot.matches_file(key, size, stamp, kind, policy) {
+                self.db
+                    .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
+                    .execute([key])?;
+                if kind != MediaKind::Image && !snapshot.has_lexical(key, size, stamp, kind) {
+                    backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+                }
+                return Ok(ProbeOutcome::CachedHit);
+            }
+        } else if self.mark_fast_hit(key, size, stamp, kind, policy)? {
+            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+            return Ok(ProbeOutcome::CachedHit);
+        }
+
+        if let Some(stored) = self
+            .related
+            .find(path, size, stamp)?
+            .filter(|s| policy.matches_stored(kind, s))
+        {
+            let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
+            let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
+            let compact = if stored.fmt == VecFormat::F16 {
+                stored.bytes
+            } else {
+                encode_f16_bytes(&vectors)
+            };
+            self.store(
+                key,
+                size,
+                stamp,
+                &compact,
+                kind,
+                stored.spans.as_deref(),
+                stored.soundtrack,
+                stored.vision_tokens,
+            )?;
+            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+            self.db
+                .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
+                .execute([key])?;
+            return Ok(ProbeOutcome::ReusedRelated(Entry {
+                hit: Hit {
+                    path: path.to_owned(),
+                    size: meta.len(),
+                    modified: stamp,
+                    kind,
+                    provenance: MatchProvenance::default(),
+                    snippet: None,
+                    span: None,
+                },
+                vectors,
+                spans,
+            }));
+        }
+
+        Ok(ProbeOutcome::NeedsEncode(PreparedFile {
+            path: path.to_owned(),
+            key: key.to_owned(),
+            kind,
+            size,
+            stamp,
+        }))
+    }
+
+    /// Verifies that `prepared` did not change on disk while batch-encoding and
+    /// writes its vectors, segment spans, and lexical text into SQLite.
+    pub(super) fn commit_encoded(
+        &mut self,
+        prepared: &PreparedFile,
+        opened: &Metadata,
+        encoded: EncodedFile,
+        policy: CheckPolicy,
+    ) -> Result<Entry> {
+        let after = fs::symlink_metadata(&prepared.path)?;
+        let expected_len = u64::try_from(prepared.size)?;
+        ensure!(
+            after.is_file()
+                && opened.len() == expected_len
+                && after.len() == expected_len
+                && stamp(&after)? == prepared.stamp
+                && stamp(opened)? == prepared.stamp,
+            "File changed during indexing"
+        );
+        let vectors = f32_to_f16(&encoded.vectors);
+        ensure!(
+            !vectors.is_empty() && vectors.len().is_multiple_of(WIDTH),
+            "Encoder returned invalid vector length"
+        );
+        ensure!(
+            encoded.spans.is_empty() || encoded.spans.len() == vectors.len() / WIDTH,
+            "Encoder returned mismatched segment span count"
+        );
+        let bytes = encode_f16_bytes(&vectors);
+        let span_bytes = encode_spans(&encoded.spans);
+        let vision_tokens = policy
+            .vision_tokens_for(prepared.kind)
+            .and_then(|v| i64::try_from(v).ok());
+        self.store(
+            &prepared.key,
+            prepared.size,
+            prepared.stamp,
+            &bytes,
+            prepared.kind,
+            span_bytes.as_deref(),
+            encoded.soundtrack,
+            vision_tokens,
+        )?;
+        if let Some(text) = encoded.text {
+            if text.trim().is_empty() {
+                fts::delete_text(&self.db, &prepared.key)?;
+            } else {
+                fts::upsert_text(
+                    &self.db,
+                    &prepared.key,
+                    prepared.size,
+                    prepared.stamp,
+                    prepared.kind,
+                    &text,
+                )?;
+            }
+        } else {
+            backfill_lexical(
+                &self.db,
+                &self.cancel,
+                prepared.kind,
+                &prepared.path,
+                &prepared.key,
+                prepared.size,
+                prepared.stamp,
+            )?;
+        }
+        if (prepared.kind == MediaKind::Text && expected_len > PASSAGE_CACHE_MIN)
+            || (matches!(prepared.kind, MediaKind::Audio | MediaKind::Video)
+                && encoded.spans.len() > 1)
+        {
+            self.db
+                .prepare_cached("DELETE FROM partial_text WHERE path=?")?
+                .execute([&prepared.key])?;
+        }
+        self.db
+            .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
+            .execute([&prepared.key])?;
+        Ok(Entry {
+            hit: Hit {
+                path: prepared.path.clone(),
+                size: expected_len,
+                modified: prepared.stamp,
+                kind: prepared.kind,
+                provenance: MatchProvenance::default(),
+                snippet: None,
+                span: None,
+            },
+            vectors,
+            spans: encoded.spans,
+        })
+    }
+
+    fn mark_fast_hit(
+        &self,
+        key: &str,
+        size: i64,
+        stamp: i64,
+        kind: MediaKind,
+        policy: CheckPolicy,
+    ) -> Result<bool> {
+        let require_audio_vec = kind == MediaKind::Video && policy.media_vectors_enabled;
+        let expected_vision = policy
+            .vision_tokens_for(kind)
+            .and_then(|v| i64::try_from(v).ok());
+        let fast_hit_sql = "INSERT OR IGNORE INTO seen(path) SELECT path FROM files
+             WHERE path=?1 AND size=?2 AND mtime=?3 AND (media_kind IS NULL OR media_kind=?4)
+             AND (NOT ?5 OR audio_vec IN (?6, ?7, ?8))
+             AND (?9 IS NULL OR vision_tokens IS NULL OR vision_tokens=?9)";
+        let matched = self.db.prepare_cached(fast_hit_sql)?.execute(params![
+            key,
+            size,
+            stamp,
+            kind as i64,
+            require_audio_vec,
+            Soundtrack::Indexed as i64,
+            Soundtrack::Silent as i64,
+            Soundtrack::OverLimit as i64,
+            expected_vision,
+        ])?;
+        Ok(matched != 0)
+    }
+
     /// A background cache hit marks the row seen without reading its vector blob.
-    /// An audio-enabled video pass retries missing or unverified soundtracks.
+    /// An audio-enabled video pass retries missing or unverified soundtracks, and
+    /// image/video rows validate their stored `vision_tokens` budget.
     pub(super) fn checkpoint(
         &mut self,
         path: &Path,
         kind: MediaKind,
         read_cached: bool,
-        audio_vectors_enabled: bool,
+        policy: CheckPolicy,
         encode: impl FnOnce(SourceFile) -> Result<EncodedFile>,
     ) -> Result<Option<Entry>> {
         let key = path
@@ -417,7 +845,6 @@ impl Index {
         ensure!(meta.is_file(), "File is no longer a regular file");
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
-        let require_audio_vec = kind == MediaKind::Video && audio_vectors_enabled;
         let hit = Hit {
             path: path.to_owned(),
             size: meta.len(),
@@ -427,28 +854,11 @@ impl Index {
             snippet: None,
             span: None,
         };
-        let fast_hit_sql = "INSERT OR IGNORE INTO seen(path) SELECT path FROM files
-             WHERE path=?1 AND size=?2 AND mtime=?3 AND (media_kind IS NULL OR media_kind=?4)
-             AND (NOT ?5 OR audio_vec IN (?6, ?7, ?8))";
-        if !read_cached
-            && self.db.prepare_cached(fast_hit_sql)?.execute(params![
-                key,
-                size,
-                stamp,
-                kind as i64,
-                require_audio_vec,
-                Soundtrack::Indexed as i64,
-                Soundtrack::Silent as i64,
-                Soundtrack::OverLimit as i64,
-            ])? != 0
-        {
+        if !read_cached && self.mark_fast_hit(key, size, stamp, kind, policy)? {
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             return Ok(None);
         }
-        let reusable = |stored: &StoredVectors| {
-            stored.media_kind.is_none_or(|k| k == kind as i64)
-                && (!require_audio_vec || stored.soundtrack != Soundtrack::Pending)
-        };
+        let reusable = |stored: &StoredVectors| policy.matches_stored(kind, stored);
         let own = if read_cached {
             lookup(&self.db, key, size, stamp)?.filter(reusable)
         } else {
@@ -475,11 +885,12 @@ impl Index {
                 kind,
                 stored.spans.as_deref(),
                 stored.soundtrack,
+                stored.vision_tokens,
             )?;
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             (vectors, spans)
         } else {
-            self.encode_and_store(path, key, &meta, size, stamp, kind, encode)?
+            self.encode_and_store(path, key, &meta, size, stamp, kind, policy, encode)?
         };
         if (kind == MediaKind::Text && meta.len() > PASSAGE_CACHE_MIN)
             || (matches!(kind, MediaKind::Audio | MediaKind::Video) && spans.len() > 1)
@@ -510,6 +921,7 @@ impl Index {
         size: i64,
         stamp: i64,
         kind: MediaKind,
+        policy: CheckPolicy,
         encode: impl FnOnce(SourceFile) -> Result<EncodedFile>,
     ) -> Result<(Vec<f16>, Vec<SegmentSpan>)> {
         let (file, opened) = open_regular(path)?.context("File is no longer readable")?;
@@ -538,6 +950,9 @@ impl Index {
         );
         let bytes = encode_f16_bytes(&vectors);
         let span_bytes = encode_spans(&encoded.spans);
+        let vision_tokens = policy
+            .vision_tokens_for(kind)
+            .and_then(|v| i64::try_from(v).ok());
         self.store(
             key,
             size,
@@ -546,6 +961,7 @@ impl Index {
             kind,
             span_bytes.as_deref(),
             encoded.soundtrack,
+            vision_tokens,
         )?;
         if let Some(text) = encoded.text {
             if text.trim().is_empty() {
@@ -572,6 +988,7 @@ impl Index {
         kind: MediaKind,
         spans_ms: Option<&[u8]>,
         soundtrack: Soundtrack,
+        vision_tokens: Option<i64>,
     ) -> Result<()> {
         let is_image = kind == MediaKind::Image;
         // Only a replacement can leave old text behind. Cached pictures
@@ -581,7 +998,7 @@ impl Index {
         }
         self.db
             .prepare_cached(
-                "INSERT OR REPLACE INTO files(path,size,mtime,vectors,image,vec_fmt,media_kind,spans_ms,audio_vec) VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO files(path,size,mtime,vectors,image,vec_fmt,media_kind,spans_ms,audio_vec,vision_tokens) VALUES(?,?,?,?,?,?,?,?,?,?)",
             )?
             .execute(params![
                 key,
@@ -593,6 +1010,7 @@ impl Index {
                 kind as i64,
                 spans_ms,
                 soundtrack as i64,
+                vision_tokens,
             ])?;
         Ok(())
     }
@@ -715,6 +1133,7 @@ pub(super) fn library_entries(
         return Ok(Vec::new());
     }
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
     // The first reader may arrive between SQLite creating the file and committing its schema.
     if !db.table_exists(None, "files")? {
         return Ok(Vec::new());
@@ -745,6 +1164,7 @@ pub(super) fn read_file_vectors(
         return Ok(None);
     }
     let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
     if !db.table_exists(None, "files")? {
         return Ok(None);
     }
@@ -917,11 +1337,12 @@ fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<St
     // Only fixed schema column names enter SQL. Older indexes may lack any
     // of these fields, including those opened read-only for a related root.
     let sql = format!(
-        "SELECT vectors, {}, {}, {}, {} FROM files WHERE path=? AND size=? AND mtime=?",
+        "SELECT vectors, {}, {}, {}, {}, {} FROM files WHERE path=? AND size=? AND mtime=?",
         optional("vec_fmt"),
         optional("spans_ms"),
         optional("audio_vec"),
         optional("media_kind"),
+        optional("vision_tokens"),
     );
     drop(columns);
     let mut stmt = db.prepare_cached(&sql)?;
@@ -935,6 +1356,7 @@ fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<St
         spans: row.get(2)?,
         soundtrack: Soundtrack::from_db(row.get(3)?),
         media_kind: row.get(4)?,
+        vision_tokens: row.get(5)?,
     }))
 }
 
@@ -1010,10 +1432,10 @@ mod tests {
             .unwrap()
             .set_len(PASSAGE_CACHE_MIN + 1)
             .unwrap();
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut index = Index::open(tmp.path(), profile, &root).unwrap();
         index
-            .checkpoint(&path, MediaKind::Text, true, false, |s| {
+            .checkpoint(&path, MediaKind::Text, true, CheckPolicy::default(), |s| {
                 s.passage("first", || Ok(vec![1.; WIDTH]))?;
                 anyhow::bail!("Interrupted")
             })
@@ -1026,7 +1448,7 @@ mod tests {
         );
         let mut index = Index::open(tmp.path(), profile, &root).unwrap();
         let full = index
-            .checkpoint(&path, MediaKind::Text, true, false, |s| {
+            .checkpoint(&path, MediaKind::Text, true, CheckPolicy::default(), |s| {
                 let (mut v, reused) =
                     s.passage("first", || panic!("completed passage re-encoded"))?;
                 assert!(reused);
@@ -1056,9 +1478,9 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("letter.md");
         let file = File::create(&path).unwrap();
-        file.set_modified(UNIX_EPOCH - std::time::Duration::from_secs(10))
+        file.set_modified(UNIX_EPOCH - Duration::from_secs(10))
             .unwrap();
-        let mut index = Index::open(tmp.path(), ModelProfile::CompactQ8, &root).unwrap();
+        let mut index = Index::open(tmp.path(), ModelProfile::BalancedQ8, &root).unwrap();
         let saved = index.vectors(&path, |_| Ok(vec![1.; WIDTH])).unwrap();
         assert_eq!(saved.hit.modified, -10_000_000_000);
         assert_eq!(
@@ -1081,7 +1503,7 @@ mod tests {
         fs::write(&file, "one").unwrap();
         for (n, (from, to)) in [(&child, &root), (&root, &child)].into_iter().enumerate() {
             let store = tmp.path().join(format!("store-{n}"));
-            let profile = ModelProfile::CompactQ8;
+            let profile = ModelProfile::BalancedQ8;
             Index::open(&store, profile, from)
                 .unwrap()
                 .vectors(&file, |_| Ok(vec![0.1; WIDTH]))
@@ -1118,7 +1540,7 @@ mod tests {
         for path in [&first, &second] {
             fs::write(path, "sea").unwrap();
         }
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut index = Index::open(&store, profile, &root).unwrap();
         for path in [&first, &second] {
             index.vectors(path, |_| Ok(vec![0.25; WIDTH])).unwrap();
@@ -1147,7 +1569,7 @@ mod tests {
         let store = tmp.path().join("indexes");
         let picture = root.join("sea.png");
         let text = root.join("sea.md");
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut index = Index::open(&store, profile, &root).unwrap();
         for file in [&picture, &text] {
             fs::write(file, "waves").unwrap();
@@ -1170,7 +1592,7 @@ mod tests {
         let store = tmp.path().join("data");
         let path = root.join("file.md");
         fs::write(&path, "sea").unwrap();
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut index = Index::open(&store, profile, &root).unwrap();
         let first = vec![0.25_f32; WIDTH];
         let first_f16 = f32_to_f16(&first);
@@ -1262,7 +1684,7 @@ mod library_tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         let store = tmp.path().join("store");
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let folders = [root.join("album"), root.join("album-2")];
         let mut db = Index::open(&store, profile, &root).unwrap();
         for folder in &folders {
@@ -1294,15 +1716,19 @@ mod library_tests {
         for p in [&sibling, &photo] {
             fs::write(p, "fixture").unwrap();
         }
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let store = tmp.path().join("store");
         let mut db = Index::open(&store, profile, &root).unwrap();
         db.vectors(&sibling, |_| Ok(vec![1.; WIDTH])).unwrap();
         drop(db);
         let mut db = Index::open(&store, profile, &root).unwrap();
-        db.checkpoint(&photo, MediaKind::Image, false, false, |_| {
-            Ok(EncodedFile::vectors_only(vec![1.; WIDTH]))
-        })
+        db.checkpoint(
+            &photo,
+            MediaKind::Image,
+            false,
+            CheckPolicy::default(),
+            |_| Ok(EncodedFile::vectors_only(vec![1.; WIDTH])),
+        )
         .unwrap();
         db.reconcile_scope(&album, KindFilter::All).unwrap();
         drop(db);
@@ -1322,7 +1748,7 @@ mod library_tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         let scope = root.join("art");
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let store = tmp.path().join("store");
         for dir in [&scope, &root.join("artwork")] {
             fs::create_dir_all(dir).unwrap();
@@ -1351,7 +1777,7 @@ mod library_tests {
         fs::write(&keep, "keep me").unwrap();
         fs::write(&drop_file, "drop me").unwrap();
 
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut db = Index::open(&store, profile, &root).unwrap();
         db.vectors(&keep, |_| Ok(vec![0.5; WIDTH])).unwrap();
         db.vectors(&drop_file, |_| Ok(vec![0.25; WIDTH])).unwrap();
@@ -1385,11 +1811,11 @@ mod library_tests {
         let file = root.join("note.md");
         fs::write(&file, "quantized isolation check").unwrap();
 
-        let q8_path = index_path(&store, ModelProfile::CompactQ8, &root);
+        let q8_path = index_path(&store, ModelProfile::BalancedQ8, &root);
         let bf16_path = index_path(&store, ModelProfile::FullBf16, &root);
         assert_ne!(q8_path, bf16_path);
 
-        let mut q8 = Index::open(&store, ModelProfile::CompactQ8, &root).unwrap();
+        let mut q8 = Index::open(&store, ModelProfile::BalancedQ8, &root).unwrap();
         q8.vectors(&file, |_| Ok(vec![0.25; WIDTH])).unwrap();
         drop(q8);
 
@@ -1397,7 +1823,7 @@ mod library_tests {
         bf16.vectors(&file, |_| Ok(vec![0.75; WIDTH])).unwrap();
         drop(bf16);
 
-        let q8_entries = library_entries(&store, ModelProfile::CompactQ8, &root, &root).unwrap();
+        let q8_entries = library_entries(&store, ModelProfile::BalancedQ8, &root, &root).unwrap();
         let bf16_entries = library_entries(&store, ModelProfile::FullBf16, &root, &root).unwrap();
         assert_eq!(q8_entries[0].vectors, vec![f16::from_f32(0.25); WIDTH]);
         assert_eq!(bf16_entries[0].vectors, vec![f16::from_f32(0.75); WIDTH]);
@@ -1410,9 +1836,9 @@ mod library_tests {
         )
         .unwrap();
         drop(raw);
-        assert!(Index::open(&store, ModelProfile::CompactQ8, &root).is_err());
+        assert!(Index::open(&store, ModelProfile::BalancedQ8, &root).is_err());
         assert!(
-            library_entries(&store, ModelProfile::CompactQ8, &root, &root)
+            library_entries(&store, ModelProfile::BalancedQ8, &root, &root)
                 .unwrap()
                 .is_empty()
         );
@@ -1435,7 +1861,7 @@ mod library_tests {
         )
         .unwrap();
 
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let spans = vec![
             SegmentSpan {
                 start_ms: 0,
@@ -1455,8 +1881,12 @@ mod library_tests {
         let digest_2 = Sha256::digest(b"audio-seg-2");
 
         // Pass 1: checkpoint segment 0 and fail mid-file.
+        let policy = CheckPolicy {
+            media_vectors_enabled: true,
+            ..CheckPolicy::default()
+        };
         let mut db = Index::open(&store, profile, &root).unwrap();
-        db.checkpoint(&audio_path, MediaKind::Audio, true, true, |source| {
+        db.checkpoint(&audio_path, MediaKind::Audio, true, policy, |source| {
             let (_file, cache) = source.into_parts();
             cache.store_digest(&digest_0[..], &vec![0.25; WIDTH])?;
             anyhow::bail!("Paused")
@@ -1473,7 +1903,7 @@ mod library_tests {
         // Pass 2: segment 0 is reused from SQLite checkpoint; segments 1..2 complete and commit.
         let mut db = Index::open(&store, profile, &root).unwrap();
         let entry = db
-            .checkpoint(&audio_path, MediaKind::Audio, true, true, |source| {
+            .checkpoint(&audio_path, MediaKind::Audio, true, policy, |source| {
                 let (_file, cache) = source.into_parts();
                 let seg0 = cache
                     .cached_digest(&digest_0[..])?
@@ -1524,7 +1954,7 @@ mod library_tests {
         let store = tmp.path().join("store");
         let changed = root.join("changed.wav");
         let kept = root.join("kept.wav");
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut db = Index::open(&store, profile, &root).unwrap();
         for path in [&changed, &kept] {
             crate::audio::decode::write_test_wav(path, 16_000, 1, &[0; 800], Some(120.0), None)
@@ -1536,7 +1966,8 @@ mod library_tests {
             .unwrap();
         let mut db = Index::open(&store, profile, &root).unwrap();
         for path in [&changed, &kept] {
-            db.index_audio_metadata_only(path).unwrap();
+            db.index_media_metadata_only(path, MediaKind::Audio)
+                .unwrap();
         }
         assert_eq!(
             db.reconcile(KindFilter::All).unwrap(),
@@ -1569,15 +2000,19 @@ mod library_tests {
         let path = root.join("scene.mkv");
         crate::video::decode::write_test_mkv(&path, &[(0, image::RgbImage::new(160, 90))], None)
             .unwrap();
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut db = Index::open(&store, profile, &root).unwrap();
         db.vectors(&path, |_| Ok(vec![0.5; WIDTH])).unwrap();
         fts::delete_text(&db.db, "scene.mkv").unwrap();
         drop(db);
         let mut db = Index::open(&store, profile, &root).unwrap();
-        db.checkpoint(&path, MediaKind::Video, false, false, |_| {
-            panic!("cache miss")
-        })
+        db.checkpoint(
+            &path,
+            MediaKind::Video,
+            false,
+            CheckPolicy::default(),
+            |_| panic!("cache miss"),
+        )
         .unwrap();
         drop(db);
         let hits = fts::query_root(
@@ -1601,12 +2036,12 @@ mod library_tests {
         fs::create_dir(&root).unwrap();
         let store = tmp.path().join("store");
         let path = root.join("doc.txt");
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut db = Index::open(&store, profile, &root).unwrap();
         fs::write(&path, "obsolete").unwrap();
         db.vectors(&path, |_| Ok(vec![0.5; WIDTH])).unwrap();
         fs::write(&path, " ").unwrap();
-        db.checkpoint(&path, MediaKind::Text, true, false, |_| {
+        db.checkpoint(&path, MediaKind::Text, true, CheckPolicy::default(), |_| {
             Ok(EncodedFile {
                 vectors: vec![0.2; WIDTH],
                 text: Some(" ".into()),
@@ -1642,9 +2077,10 @@ mod library_tests {
         crate::audio::decode::write_test_wav(&wav, 16_000, 1, &[0i16; 800], Some(128.0), None)
             .unwrap();
 
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut db = Index::open(&store, profile, &root).unwrap();
-        db.index_audio_metadata_only(&wav).unwrap();
+        db.index_media_metadata_only(&wav, MediaKind::Audio)
+            .unwrap();
         db.reconcile(KindFilter::All).unwrap();
         drop(db);
 
@@ -1679,12 +2115,16 @@ mod library_tests {
         let store = tmp.path().join("store");
         let clip = root.join("unreadable-track.mkv");
         fs::write(&clip, b"clip").unwrap();
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
+        let policy = CheckPolicy {
+            media_vectors_enabled: true,
+            ..CheckPolicy::default()
+        };
         for read_cached in [false, true, false] {
             let mut index = Index::open(&store, profile, &root).unwrap();
             let mut encoded = false;
             let entry = index
-                .checkpoint(&clip, MediaKind::Video, read_cached, true, |_| {
+                .checkpoint(&clip, MediaKind::Video, read_cached, policy, |_| {
                     encoded = true;
                     Ok(EncodedFile::vectors_only(vec![0.25; WIDTH]))
                 })
@@ -1700,7 +2140,11 @@ mod library_tests {
         let root = tmp.path().join("clips");
         fs::create_dir(&root).unwrap();
         let store = tmp.path().join("store");
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
+        let policy = CheckPolicy {
+            media_vectors_enabled: true,
+            ..CheckPolicy::default()
+        };
         for (name, soundtrack) in [
             ("silent.mp4", Soundtrack::Silent),
             ("large.mp4", Soundtrack::OverLimit),
@@ -1710,7 +2154,7 @@ mod library_tests {
             {
                 let mut index = Index::open(&store, profile, &root).unwrap();
                 index
-                    .checkpoint(&path, MediaKind::Video, true, true, |_| {
+                    .checkpoint(&path, MediaKind::Video, true, policy, |_| {
                         Ok(EncodedFile {
                             soundtrack,
                             ..EncodedFile::vectors_only(vec![0.25; WIDTH])
@@ -1721,7 +2165,7 @@ mod library_tests {
             for read_cached in [false, true] {
                 let mut index = Index::open(&store, profile, &root).unwrap();
                 let hit = index
-                    .checkpoint(&path, MediaKind::Video, read_cached, true, |_| {
+                    .checkpoint(&path, MediaKind::Video, read_cached, policy, |_| {
                         panic!("unexpected rebuild for {name}")
                     })
                     .unwrap();
@@ -1741,19 +2185,24 @@ mod library_tests {
         fs::write(&clip, b"fake-mp4-payload").unwrap();
         fs::write(&img, b"fake-png-payload").unwrap();
 
-        let profile = ModelProfile::CompactQ8;
+        let profile = ModelProfile::BalancedQ8;
         let mut clip_encodes = 0usize;
         let mut img_encodes = 0usize;
+        let without_media = CheckPolicy::default();
+        let with_media = CheckPolicy {
+            media_vectors_enabled: true,
+            ..CheckPolicy::default()
+        };
 
-        // Pass 1: index without Audio module -> stores visual-only video (`audio_vec = 0`).
+        // Pass 1: index without Media module -> stores visual-only video (`audio_vec = 0`).
         {
             let mut db = Index::open(&store, profile, &root).unwrap();
-            db.checkpoint(&clip, MediaKind::Video, false, false, |_| {
+            db.checkpoint(&clip, MediaKind::Video, false, without_media, |_| {
                 clip_encodes += 1;
                 Ok(EncodedFile::vectors_only(vec![0.25; WIDTH]))
             })
             .unwrap();
-            db.checkpoint(&img, MediaKind::Image, false, false, |_| {
+            db.checkpoint(&img, MediaKind::Image, false, without_media, |_| {
                 img_encodes += 1;
                 Ok(EncodedFile::vectors_only(vec![0.5; WIDTH]))
             })
@@ -1761,10 +2210,10 @@ mod library_tests {
         }
         assert_eq!((clip_encodes, img_encodes), (1, 1));
 
-        // Pass 2: fresh build pass still without Audio module -> hits cache (0 encodes).
+        // Pass 2: fresh build pass still without Media module -> hits cache (0 encodes).
         {
             let mut db = Index::open(&store, profile, &root).unwrap();
-            db.checkpoint(&clip, MediaKind::Video, false, false, |_| {
+            db.checkpoint(&clip, MediaKind::Video, false, without_media, |_| {
                 clip_encodes += 1;
                 Ok(EncodedFile::vectors_only(vec![0.25; WIDTH]))
             })
@@ -1772,13 +2221,13 @@ mod library_tests {
         }
         assert_eq!(clip_encodes, 1);
 
-        // Pass 3: Audio module installed (`audio_vectors_enabled = true`) ->
+        // Pass 3: Media module installed (`media_vectors_enabled = true`) ->
         // unchanged video misses cache and upgrades to visual + audio vectors,
         // while unchanged image remains a cache hit.
         {
             let mut db = Index::open(&store, profile, &root).unwrap();
             let upgraded = db
-                .checkpoint(&clip, MediaKind::Video, false, true, |_| {
+                .checkpoint(&clip, MediaKind::Video, false, with_media, |_| {
                     clip_encodes += 1;
                     Ok(EncodedFile {
                         soundtrack: Soundtrack::Indexed,
@@ -1787,7 +2236,7 @@ mod library_tests {
                 })
                 .unwrap();
             assert!(upgraded.is_some());
-            db.checkpoint(&img, MediaKind::Image, false, true, |_| {
+            db.checkpoint(&img, MediaKind::Image, false, with_media, |_| {
                 img_encodes += 1;
                 Ok(EncodedFile::vectors_only(vec![0.5; WIDTH]))
             })
@@ -1796,11 +2245,11 @@ mod library_tests {
         assert_eq!(clip_encodes, 2);
         assert_eq!(img_encodes, 1, "unchanged image must stay cached");
 
-        // Pass 4: subsequent build pass with Audio module enabled hits cache for upgraded video.
+        // Pass 4: subsequent build pass with Media module enabled hits cache for upgraded video.
         {
             let mut db = Index::open(&store, profile, &root).unwrap();
             let cached = db
-                .checkpoint(&clip, MediaKind::Video, false, true, |_| {
+                .checkpoint(&clip, MediaKind::Video, false, with_media, |_| {
                     clip_encodes += 1;
                     Ok(EncodedFile::vectors_only(vec![0.9; WIDTH]))
                 })
@@ -1812,5 +2261,97 @@ mod library_tests {
         let entries = library_entries(&store, profile, &root, &root).unwrap();
         let clip_entry = entries.iter().find(|e| e.hit.path == clip).unwrap();
         assert_eq!(clip_entry.vectors.len(), 2 * WIDTH);
+    }
+
+    #[test]
+    fn wal_mode_and_vision_detail_invalidation_only_reencode_affected_media() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        fs::create_dir(&root).unwrap();
+        let store = tmp.path().join("store");
+        let note = root.join("note.md");
+        let photo = root.join("photo.png");
+        let clip = root.join("clip.mp4");
+        fs::write(&note, "hello").unwrap();
+        fs::write(&photo, b"png").unwrap();
+        fs::write(&clip, b"mp4").unwrap();
+
+        let profile = ModelProfile::BalancedQ8;
+        let balanced = CheckPolicy {
+            media_vectors_enabled: true,
+            image_vision_tokens: VisionDetail::Balanced.max_tokens(),
+            video_vision_tokens: VisionDetail::Balanced.video_max_tokens(),
+        };
+        let detailed = CheckPolicy {
+            media_vectors_enabled: true,
+            image_vision_tokens: VisionDetail::Detailed.max_tokens(),
+            video_vision_tokens: VisionDetail::Detailed.video_max_tokens(),
+        };
+        let fast = CheckPolicy {
+            media_vectors_enabled: true,
+            image_vision_tokens: VisionDetail::Fast.max_tokens(),
+            video_vision_tokens: VisionDetail::Fast.video_max_tokens(),
+        };
+
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        let journal_mode: String = db
+            .db
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+        db.begin_batch().unwrap();
+        for (path, kind) in [
+            (&note, MediaKind::Text),
+            (&photo, MediaKind::Image),
+            (&clip, MediaKind::Video),
+        ] {
+            db.checkpoint(path, kind, false, balanced, |_| {
+                Ok(EncodedFile {
+                    soundtrack: Soundtrack::Silent,
+                    ..EncodedFile::vectors_only(vec![0.25; WIDTH])
+                })
+            })
+            .unwrap();
+        }
+        db.commit_batch().unwrap();
+        drop(db);
+
+        // Switching Balanced (140t) -> Detailed (280t) invalidates ONLY photos;
+        // text and video (which stays at 140t) remain warm cache hits.
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        let warm = db.preload_warm().unwrap();
+        assert!(matches!(
+            db.probe_file(&note, MediaKind::Text, detailed, Some(&warm))
+                .unwrap(),
+            ProbeOutcome::CachedHit
+        ));
+        assert!(matches!(
+            db.probe_file(&clip, MediaKind::Video, detailed, Some(&warm))
+                .unwrap(),
+            ProbeOutcome::CachedHit
+        ));
+        assert!(matches!(
+            db.probe_file(&photo, MediaKind::Image, detailed, Some(&warm))
+                .unwrap(),
+            ProbeOutcome::NeedsEncode(_)
+        ));
+
+        // Switching to Fast (70t) invalidates both photos and videos, while text stays warm.
+        assert!(matches!(
+            db.probe_file(&note, MediaKind::Text, fast, Some(&warm))
+                .unwrap(),
+            ProbeOutcome::CachedHit
+        ));
+        assert!(matches!(
+            db.probe_file(&photo, MediaKind::Image, fast, Some(&warm))
+                .unwrap(),
+            ProbeOutcome::NeedsEncode(_)
+        ));
+        assert!(matches!(
+            db.probe_file(&clip, MediaKind::Video, fast, Some(&warm))
+                .unwrap(),
+            ProbeOutcome::NeedsEncode(_)
+        ));
     }
 }

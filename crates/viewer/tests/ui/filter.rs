@@ -563,16 +563,16 @@ fn damaged_model_surfaces_repair_and_destructive_removals_confirm_in_alert_dialo
 ) {
     let root = crate::folder(&[("album/photo.txt", "waves")]);
     let storage = tempfile::tempdir().unwrap();
-    let revision = storage
-        .path()
-        .join("f9972ac22e696a105c482202646979e33e4b5a1e");
-    let partial = storage
-        .path()
-        .join("f9972ac22e696a105c482202646979e33e4b5a1e.partial");
+    let revision = storage.path().join("gguf-q8-6ea3e3a3");
+    let partial = storage.path().join("gguf-q8-6ea3e3a3.partial");
     std::fs::create_dir(&revision).unwrap();
-    std::fs::write(revision.join("config.json"), b"short").unwrap();
+    std::fs::write(revision.join("embeddinggemma-2-Q8_0.gguf"), b"short").unwrap();
     std::fs::create_dir(&partial).unwrap();
-    std::fs::write(partial.join("config.part"), b"0123456789").unwrap();
+    std::fs::write(
+        partial.join("embeddinggemma-2-Q8_0.gguf.part"),
+        b"0123456789",
+    )
+    .unwrap();
 
     let (window, _) = crate::open_app_with_session(
         cx,
@@ -631,9 +631,7 @@ fn damaged_model_surfaces_repair_and_destructive_removals_confirm_in_alert_dialo
 }
 
 #[gpui_kit::test]
-fn model_profile_defaults_to_compact_q8_switches_persists_and_manages_audio_module(
-    cx: &mut TestAppContext,
-) {
+fn index_settings_switches_profiles_compute_vision_media_and_persists(cx: &mut TestAppContext) {
     let root = crate::folder(&[("album/photo.txt", "waves")]);
     let storage = tempfile::tempdir().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
@@ -646,66 +644,74 @@ fn model_profile_defaults_to_compact_q8_switches_persists_and_manages_audio_modu
         viewer::Session {
             search_dir: Some(storage.path().to_owned()),
             store: Some(store),
+            indexing_paused: true,
             ..Default::default()
         },
     );
 
-    // Fresh installs open Index Settings on Compact (Q8) with the profile switcher visible.
+    // Fresh installs open Index Settings on Balanced (Q8) with profile, compute,
+    // image detail, and media controls visible.
     crate::click(cx, window, "index-settings");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert!(w.find("search-storage").visible());
-        assert!(w.find("profile-compact-q8").visible());
+        assert!(w.find("profile-compact-q4").visible());
+        assert!(w.find("profile-balanced-q8").visible());
         assert!(w.find("profile-full-bf16").visible());
+        assert!(w.find("compute-auto").visible());
+        assert!(w.find("compute-cpu").visible());
+        assert!(w.find("vision-fast").visible());
+        assert!(w.find("vision-balanced").visible());
+        assert!(w.find("vision-detailed").visible());
+        assert!(w.find("media-indexing-toggle").visible());
         assert!(w.find("search-start").visible());
-        // Optional audio module row only appears once Compact (Q8) core is installed.
-        assert!(w.try_find("download-audio").is_none());
+        // Media encoder row only appears once the core model is installed.
+        assert!(w.try_find("download-media").is_none());
     })
     .unwrap();
 
-    // Switching to Full (BF16) updates the dialog and persists the chosen profile.
+    // Switching profile, compute mode, image detail, and media toggle persists to state.json.
     crate::click(cx, window, "profile-full-bf16");
+    crate::click(cx, window, "compute-cpu");
+    crate::click(cx, window, "vision-detailed");
+    crate::click(cx, window, "media-indexing-toggle");
     cx.executor().advance_clock(viewer::SAVE_DELAY);
     cx.run_until_parked();
     let saved = viewer::StateStore::at(state_path).load().unwrap();
     assert_eq!(saved.model_profile, Some(viewer::ModelProfile::FullBf16));
+    assert_eq!(saved.compute_mode, viewer::ComputeMode::Cpu);
+    assert_eq!(saved.vision_detail, viewer::VisionDetail::Detailed);
+    assert_eq!(saved.media_indexing, viewer::MediaIndexing::Disabled);
 
-    // Populate a sparse Compact (Q8) + Audio module pack and switch back to Compact (Q8).
-    let q8_dir = storage
-        .path()
-        .join("compact-q8-daa72c51243991dfcaf9f9137d2c573d8f7790c0");
-    std::fs::create_dir_all(q8_dir.join("onnx")).unwrap();
-    std::fs::create_dir_all(q8_dir.join("audio")).unwrap();
-    for (rel, size) in [
-        ("config.json", 5031_u64),
-        ("tokenizer.json", 32_170_510_u64),
-        ("onnx/model_quantized.onnx", 495_165_u64),
-        ("onnx/model_quantized.onnx_data", 313_724_928_u64),
-        ("onnx/vision_encoder_quantized.onnx", 162_495_u64),
-        ("onnx/vision_encoder_quantized.onnx_data", 195_228_672_u64),
-        ("audio/audio_encoder_quantized.onnx", 249_330_u64),
-        ("audio/audio_encoder_quantized.onnx_data", 340_058_624_u64),
-    ] {
-        let f = std::fs::File::create(q8_dir.join(rel)).unwrap();
-        f.set_len(size).unwrap();
-    }
+    // Re-enable media indexing, populate a sparse Balanced (Q8) + shared Q8 media
+    // projector pack, and switch back to Balanced (Q8).
+    crate::click(cx, window, "media-indexing-toggle");
+    let q8_dir = storage.path().join("gguf-q8-6ea3e3a3");
+    let mmproj_dir = storage.path().join("gguf-mmproj-q8-6ea3e3a3");
+    std::fs::create_dir_all(&q8_dir).unwrap();
+    std::fs::create_dir_all(&mmproj_dir).unwrap();
+    let core_file = std::fs::File::create(q8_dir.join("embeddinggemma-2-Q8_0.gguf")).unwrap();
+    core_file.set_len(309_855_456).unwrap();
+    let mm_file =
+        std::fs::File::create(mmproj_dir.join("mmproj-embeddinggemma-2-Q8_0.gguf")).unwrap();
+    mm_file.set_len(554_821_056).unwrap();
 
-    crate::click(cx, window, "profile-compact-q8");
+    crate::click(cx, window, "profile-balanced-q8");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert!(w.find("remove-model").visible());
-        assert!(w.find("remove-audio").visible());
+        assert!(w.find("remove-media").visible());
     })
     .unwrap();
 
-    // Removing the optional Audio encoder confirms via AlertDialog and keeps Compact (Q8) core installed.
-    crate::click(cx, window, "remove-audio");
+    // Removing the media encoder confirms via AlertDialog and keeps the core text model installed.
+    crate::click(cx, window, "remove-media");
     crate::click(cx, window, "ok");
-    assert!(!q8_dir.join("audio").exists());
+    assert!(!mmproj_dir.exists());
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert!(w.find("remove-model").visible());
-        assert!(w.find("download-audio").visible());
+        assert!(w.find("download-media").visible());
     })
     .unwrap();
 }

@@ -1,7 +1,6 @@
 //! Local hybrid search (filename + SQLite FTS5 + semantic embeddings).
 //! Workers own inference and storage; GPUI receives bounded result lists.
 mod actor;
-pub(crate) mod audio_features;
 pub(crate) mod backend;
 mod diagnostics;
 use diagnostics::Journal;
@@ -21,13 +20,20 @@ mod results;
 pub(crate) use hybrid::{HybridRequest, SearchScope};
 pub(crate) use index::{StoredIndex, catalog, delete_index, index_path};
 use inventory::Inventory;
-pub use pack::ModelProfile;
+pub(crate) use library::IndexPhase;
+pub use pack::{ComputeMode, MediaIndexing, ModelProfile, SearchSettings, VisionDetail};
 pub(crate) use pack::{
-    ModelStatus, audio_installed, audio_partial_bytes, audio_status, audio_total, discard_audio,
-    discard_for as discard, installed_for as installed, partial_bytes_for as partial_bytes,
-    resolve_profile, status_for as model_status, total_for as total,
+    ModelStatus, core_total_for as core_total, discard_for as discard,
+    discard_media_for as discard_media, installed_for as installed,
+    media_installed_for as media_installed, media_partial_bytes_for as media_partial_bytes,
+    media_status_for as media_status, media_total_for as media_total,
+    partial_bytes_for as partial_bytes, resolve_profile, status_for as model_status,
+    total_for as total,
 };
-pub(crate) use results::{Hit, MediaKind, Order, Query, SegmentSpan, Snippet};
+pub(crate) use results::{
+    Hit, MediaKind, ModifiedFilter, Order, Query, ResultLimit, SearchMode, SearchOptions,
+    SegmentSpan, Sensitivity, SizeFilter, Snippet,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -41,16 +47,21 @@ pub(crate) fn remove_model(store: &Path, profile: ModelProfile) -> Result<()> {
     pack::remove_model_for(store, profile)
 }
 
-/// Unloads any resident shared encoders for `store` and removes the optional
-/// Compact (Q8) audio encoder module.
-pub(crate) fn remove_audio(store: &Path) -> Result<()> {
+/// Unloads any resident shared encoders for `store` and removes the multimodal
+/// projector (`mmproj`) paired with `profile`.
+pub(crate) fn remove_media(store: &Path, profile: ModelProfile) -> Result<()> {
     actor::unload_store(store);
-    pack::remove_audio(store)
+    pack::remove_media_for(store, profile)
 }
 
-/// Unloads any resident shared encoders for `store` (used when switching profiles).
+/// Unloads any resident shared encoders for `store` (used when switching settings).
 pub(crate) fn unload_store(store: &Path) {
     actor::unload_store(store);
+}
+
+/// Unloads every resident `llama-server` worker across all stores (called on quit).
+pub(crate) fn unload_all() {
+    actor::unload_all();
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,10 +91,12 @@ pub(crate) struct Entry {
 }
 
 /// Downloads and verifies the pinned semantic model pack for `profile` into
-/// `store`, reporting byte progress and verification status.
+/// `store` (and its paired media projector when `include_media` is set),
+/// reporting combined byte progress and verification status.
 pub(crate) fn install_model(
     store: &Path,
     profile: ModelProfile,
+    include_media: bool,
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
@@ -91,9 +104,9 @@ pub(crate) fn install_model(
     Journal::run(store, "model_install", None, cancel, |log| {
         log.event(
             "model_setup",
-            json!({"download": true, "profile": profile.id()}),
+            json!({"download": true, "profile": profile.id(), "include_media": include_media}),
         )?;
-        pack::install_for(store, profile, cancel, |p| {
+        pack::install_for(store, profile, include_media, cancel, |p| {
             emit(match p {
                 pack::Progress::Download(bytes) => DownloadEvent::Progress(bytes),
                 pack::Progress::Verify => DownloadEvent::Status("Verifying model…".into()),
@@ -102,20 +115,24 @@ pub(crate) fn install_model(
     })
 }
 
-/// Downloads and verifies the optional Compact (Q8) audio encoder module into
-/// `store`, reporting byte progress and verification status.
-pub(crate) fn install_audio(
+/// Downloads and verifies the multimodal projector (`mmproj`) paired with
+/// `profile` into `store`, reporting byte progress and verification status.
+pub(crate) fn install_media(
     store: &Path,
+    profile: ModelProfile,
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
     actor::unload_store(store);
-    Journal::run(store, "audio_model_install", None, cancel, |log| {
-        log.event("audio_model_setup", json!({"download": true}))?;
-        pack::install_audio(store, cancel, |p| {
+    Journal::run(store, "media_model_install", None, cancel, |log| {
+        log.event(
+            "media_model_setup",
+            json!({"download": true, "profile": profile.id()}),
+        )?;
+        pack::install_media(store, profile, cancel, |p| {
             emit(match p {
                 pack::Progress::Download(bytes) => DownloadEvent::Progress(bytes),
-                pack::Progress::Verify => DownloadEvent::Status("Verifying audio encoder…".into()),
+                pack::Progress::Verify => DownloadEvent::Status("Verifying media encoder…".into()),
             });
         })
     })
@@ -153,9 +170,10 @@ pub(crate) fn seed_vectors_for_test(
 ) -> Result<()> {
     let profile = resolve_profile(Some(store), None);
     let mut db = index::Index::open(store, profile, root)?;
+    let policy = index::CheckPolicy::default();
     for (path, vecs, spans) in entries {
         let kind = MediaKind::from_path(path);
-        db.checkpoint(path, kind, false, false, |_| {
+        db.checkpoint(path, kind, false, policy, |_| {
             Ok(encoder::EncodedFile {
                 vectors: vecs.clone(),
                 text: None,
@@ -178,7 +196,8 @@ mod tests {
             std::env::var_os("STRIKEBRAIN_VIEWER_SEARCH_DIR").expect("set an isolated model store");
         pack::install_for(
             Path::new(&base),
-            ModelProfile::CompactQ8,
+            ModelProfile::BalancedQ8,
+            true,
             &AtomicBool::new(false),
             |_| {},
         )
