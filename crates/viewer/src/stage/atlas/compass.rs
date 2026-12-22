@@ -16,7 +16,7 @@ use gpui_kit::{
     Window, div, prelude::*, px,
 };
 
-use super::{AtlasView, file_name};
+use super::{AtlasTool, AtlasView, file_name};
 use crate::search::atlas::{Point2D, QuadTree, project_compass_centroids, resolve_concept_pole};
 use crate::search::backend::WIDTH;
 
@@ -431,10 +431,19 @@ impl AtlasView {
         self.layout.quadtree = QuadTree::build(positions);
     }
 
-    /// Compact sub-bar housing the `Atlas ↔ Compass` mode switch and live axis inputs.
+    /// Compact sub-bar housing the `Atlas ↔ Compass` mode switch, Pan/Lasso tools,
+    /// Cross-Modal Bridges toggle, and live Compass axis inputs.
     pub(super) fn render_subbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let mode = self.compass.mode;
+        let tool = self.tool;
+        let bridge_count = self.layout.bridges.len();
+        let bridges_label: SharedString = if bridge_count > 0 {
+            format!("Bridges ({bridge_count})").into()
+        } else {
+            "Bridges".into()
+        };
+
         let mode_switch = ButtonGroup::new("atlas-mode-switch")
             .xsmall()
             .compact()
@@ -457,6 +466,50 @@ impl AtlasView {
                     })),
             );
 
+        let tool_switch = ButtonGroup::new("atlas-tool-switch")
+            .xsmall()
+            .compact()
+            .child(
+                Button::new("atlas-tool-pan")
+                    .icon(Icons::Hand)
+                    .label("Pan")
+                    .tooltip("Pan and inspect")
+                    .selected(tool == AtlasTool::Pan)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_tool(AtlasTool::Pan, cx);
+                    })),
+            )
+            .child(
+                Button::new("atlas-tool-lasso")
+                    .icon(Icons::Lasso)
+                    .label("Lasso")
+                    .tooltip("Lasso select (or Shift-drag)")
+                    .selected(tool == AtlasTool::Lasso)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_tool(AtlasTool::Lasso, cx);
+                    })),
+            );
+
+        let bridges_btn = Button::new("atlas-bridges-toggle")
+            .xsmall()
+            .outline()
+            .compact()
+            .selected(self.show_bridges)
+            .icon(
+                Icon::new(Icons::Waypoints)
+                    .size_3p5()
+                    .text_color(if self.show_bridges {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    }),
+            )
+            .label(bridges_label)
+            .tooltip("Toggle Cross-Modal Bridges overlay")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_bridges(cx);
+            }));
+
         h_flex()
             .id("atlas-subbar")
             .test_support()
@@ -473,6 +526,8 @@ impl AtlasView {
                 .sidebar
                 .opacity(if theme.is_dark() { 0.25 } else { 0.35 }))
             .child(mode_switch)
+            .child(tool_switch)
+            .child(bridges_btn)
             .when(mode == AtlasMode::Compass, |row| {
                 row.child(self.render_compass_controls(cx))
             })

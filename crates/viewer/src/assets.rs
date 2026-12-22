@@ -40,7 +40,11 @@ icon_assets!(
         Database,
         Sparkles,
         Orbit,
-        Compass
+        Compass,
+        Lasso,
+        Waypoints,
+        Hand,
+        Pin
     ]
 );
 
@@ -104,6 +108,10 @@ mod tests {
             IconName::Sparkles,
             IconName::Orbit,
             IconName::Compass,
+            IconName::Lasso,
+            IconName::Waypoints,
+            IconName::Hand,
+            IconName::Pin,
         ] {
             assert!(AppAssets.load(&icon.path()).unwrap().is_some());
         }
