@@ -25,17 +25,18 @@ use explorer::{KindFilter, Query};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::assets::IconName as Icons;
+use gpui_kit::base::{Presence, PresencePhase, PresenceSample, Transition};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Point, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, SvgRenderer, Task,
-    TestSupportExt as _, Window, div, point, px,
+    AnyElement, App, AppContext as _, Bounds, BoxShadow, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, SvgRenderer, Task,
+    TestSupportExt as _, Window, div, hsla, point, px,
 };
 
 use crate::audio::AudioEngine;
@@ -66,6 +67,16 @@ const ZOOM_STEP: f32 = 1.35;
 const ATLAS_THUMB_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum concurrent background thumbnail decodes pumped per frame.
 const MAX_ATLAS_THUMB_LOADS: usize = 6;
+/// Width of the floating right-side Inspector overlay card in logical pixels.
+pub(super) const INSPECTOR_WIDTH_PX: f32 = 284.0;
+/// Outer viewport margin for floating Atlas HUD cards and the Inspector.
+pub(super) const OVERLAY_INSET_PX: f32 = 12.0;
+/// Total right-edge horizontal span covered while the floating Inspector is open.
+pub(super) const INSPECTOR_OCCUPIED_PX: f32 = INSPECTOR_WIDTH_PX + OVERLAY_INSET_PX;
+/// Enter/exit motion duration for floating Atlas overlay panels (`Inspector`, `Compass`, `Lasso`).
+pub(super) const OVERLAY_MOTION_MS: u64 = 160;
+/// Snappy enter/exit motion duration for the non-occluding near-node Hover Peek card.
+pub(super) const HOVER_MOTION_MS: u64 = 110;
 
 /// 2D pan/zoom camera mapping normalized Atlas coordinates (`[-1, 1]^2`) to viewport pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,10 +168,23 @@ impl AtlasCamera {
         self.center.y += delta.y.as_f32() / scale;
     }
 
-    /// Centers the camera on `pt`, zooming in to at least `min_zoom` if currently further out.
-    pub(super) fn focus_world(&mut self, pt: Point2D, min_zoom: f32) {
-        self.center = pt;
+    /// Centers `pt` in the unobstructed viewport left of an overlaid right panel,
+    /// zooming in to at least `min_zoom` if currently further out.
+    pub(super) fn focus_world_with_right_inset(
+        &mut self,
+        pt: Point2D,
+        min_zoom: f32,
+        bounds: Bounds<Pixels>,
+        right_inset_px: f32,
+    ) {
         self.zoom = self.zoom.max(min_zoom).clamp(MIN_ZOOM, MAX_ZOOM);
+        let width = bounds.size.width.as_f32();
+        let offset_x = if width > right_inset_px + 120.0 {
+            (right_inset_px * 0.5) / self.scale_px(bounds).max(1e-3)
+        } else {
+            0.0
+        };
+        self.center = Point2D::new(pt.x + offset_x, pt.y);
     }
 
     /// Resets camera to fit the entire normalized `[-1, 1]^2` Atlas.
@@ -219,13 +243,17 @@ pub(crate) struct AtlasView {
     pub(super) camera: AtlasCamera,
     compass: CompassState,
     pub(super) last_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(super) canvas_focus: FocusHandle,
     pub(super) hovered: Option<usize>,
+    pub(super) last_hover_node: Option<usize>,
     pub(super) selected: Option<usize>,
+    pub(super) last_inspector_node: Option<usize>,
     pub(super) drag: Option<DragState>,
     pub(super) tool: AtlasTool,
     pub(super) show_bridges: bool,
     pub(super) lasso_draft: Vec<Point2D>,
     pub(super) lasso_selected: HashSet<usize>,
+    pub(super) last_lasso_count: usize,
     pub(super) hover_audition: bool,
     pub(super) audition_path: Option<Arc<Path>>,
     audition_task: Option<Task<()>>,
@@ -306,13 +334,17 @@ impl AtlasView {
             camera: AtlasCamera::default(),
             compass,
             last_bounds: Rc::new(Cell::new(Bounds::default())),
+            canvas_focus: cx.focus_handle(),
             hovered: None,
+            last_hover_node: None,
             selected: None,
+            last_inspector_node: None,
             drag: None,
             tool: AtlasTool::default(),
             show_bridges: false,
             lasso_draft: Vec::new(),
             lasso_selected: HashSet::new(),
+            last_lasso_count: 0,
             hover_audition: false,
             audition_path: None,
             audition_task: None,
@@ -326,9 +358,9 @@ impl AtlasView {
         this
     }
 
-    /// Whether any Concept Compass text input inside the Atlas currently holds focus.
+    /// Whether the Atlas canvas or any Concept Compass text input currently holds focus.
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        self.compass.contains_focused(window, cx)
+        self.canvas_focus.contains_focused(window, cx) || self.compass.contains_focused(window, cx)
     }
 
     /// Synchronizes scope and triggers progressive Atlas layout when active.
@@ -356,10 +388,13 @@ impl AtlasView {
         if scope_changed {
             self.scope.clone_from(&scope);
             self.hovered = None;
+            self.last_hover_node = None;
             self.selected = None;
+            self.last_inspector_node = None;
             self.drag = None;
             self.lasso_draft.clear();
             self.lasso_selected.clear();
+            self.last_lasso_count = 0;
             self.camera.reset();
             self.compass.clear_for_new_scope();
             self.stop_audition();
@@ -380,6 +415,7 @@ impl AtlasView {
         self.drag = None;
         self.lasso_draft.clear();
         self.hovered = None;
+        self.last_hover_node = None;
         if self.loading {
             self.loading = false;
             self.loaded_key = None;
@@ -480,6 +516,9 @@ impl AtlasView {
                     .is_some_and(|node| self.matches_active_filter(node, cx))
             })
             .collect();
+        if !self.lasso_selected.is_empty() {
+            self.last_lasso_count = self.lasso_selected.len();
+        }
         cx.notify();
     }
 
@@ -490,6 +529,20 @@ impl AtlasView {
             self.lasso_draft.clear();
             cx.notify();
         }
+    }
+
+    /// Dismisses transient Atlas state on `Esc`: lasso first, then the floating inspector.
+    /// Returns `false` when nothing remained to dismiss so the caller can focus the Explorer.
+    pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.lasso_selected.is_empty() || !self.lasso_draft.is_empty() {
+            self.clear_lasso(cx);
+            return true;
+        }
+        if self.selected.is_some() {
+            self.select_node(None, false, cx);
+            return true;
+        }
+        false
     }
 
     /// Sends all lassoed files directly into Checked Gallery for rapid review / presentation.
@@ -581,7 +634,7 @@ impl AtlasView {
         cx.notify();
     }
 
-    /// Selects `idx` and optionally centers the camera on it.
+    /// Selects `idx` and optionally centers the camera on it in the unobstructed canvas area.
     pub(super) fn select_node(
         &mut self,
         idx: Option<usize>,
@@ -589,11 +642,17 @@ impl AtlasView {
         cx: &mut Context<Self>,
     ) {
         self.selected = idx;
-        if focus_camera
-            && let Some(i) = idx
-            && let Some(node) = self.layout.nodes.get(i)
-        {
-            self.camera.focus_world(node.pos, THUMB_DETAIL_ZOOM);
+        if let Some(i) = idx {
+            self.last_inspector_node = Some(i);
+            if focus_camera && let Some(node) = self.layout.nodes.get(i) {
+                let bounds = self.last_bounds.get();
+                self.camera.focus_world_with_right_inset(
+                    node.pos,
+                    THUMB_DETAIL_ZOOM,
+                    bounds,
+                    INSPECTOR_OCCUPIED_PX,
+                );
+            }
         }
         cx.notify();
     }
@@ -624,6 +683,9 @@ impl AtlasView {
             return;
         }
         self.hovered = next;
+        if let Some(i) = next {
+            self.last_hover_node = Some(i);
+        }
         if self.hover_audition {
             match next.and_then(|idx| self.layout.nodes.get(idx)) {
                 Some(node) if node.kind == MediaKind::Audio => {
@@ -636,11 +698,21 @@ impl AtlasView {
         cx.notify();
     }
 
-    /// Returns the node index currently displayed in the side inspector.
+    /// Returns the committed node index displayed in the floating side inspector.
+    ///
+    /// Transient hover drives the non-occluding near-node Hover Peek card instead of
+    /// mounting the inspector, keeping the canvas layout 100% invariant.
     pub(super) fn active_inspector_index(&self) -> Option<usize> {
+        self.selected.filter(|&idx| idx < self.layout.nodes.len())
+    }
+
+    /// Returns the hovered node index eligible for the near-node Hover Peek card.
+    pub(super) fn hover_peek_index(&self) -> Option<usize> {
+        if self.drag.is_some_and(|d| d.moved) || !self.lasso_draft.is_empty() {
+            return None;
+        }
         self.hovered
-            .or(self.selected)
-            .filter(|&idx| idx < self.layout.nodes.len())
+            .filter(|&idx| idx < self.layout.nodes.len() && Some(idx) != self.selected)
     }
 
     /// Whether `node` matches the active sidebar kind and filename query filters.
@@ -798,8 +870,20 @@ impl AtlasView {
                             if view.selected.is_some_and(|i| i >= view.layout.nodes.len()) {
                                 view.selected = None;
                             }
+                            if view
+                                .last_inspector_node
+                                .is_some_and(|i| i >= view.layout.nodes.len())
+                            {
+                                view.last_inspector_node = None;
+                            }
                             if view.hovered.is_some_and(|i| i >= view.layout.nodes.len()) {
                                 view.hovered = None;
+                            }
+                            if view
+                                .last_hover_node
+                                .is_some_and(|i| i >= view.layout.nodes.len())
+                            {
+                                view.last_hover_node = None;
                             }
                             view.lasso_selected.retain(|&i| i < view.layout.nodes.len());
                             if view.compass.mode == AtlasMode::Compass {
@@ -817,12 +901,15 @@ impl AtlasView {
         }));
     }
 
-    /// Schedules background thumbnail decodes for the inspector and zoomed-in visible tiles.
+    /// Schedules background thumbnail decodes for the inspector, hover peek, and zoomed tiles.
     pub(super) fn pump_thumbnails(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(idx) = self.active_inspector_index()
-            && let Some(path) = self.layout.nodes.get(idx).map(|n| n.path.clone())
+        for idx in [self.active_inspector_index(), self.hover_peek_index()]
+            .into_iter()
+            .flatten()
         {
-            self.pump_thumb(&path, 280, window, cx);
+            if let Some(path) = self.layout.nodes.get(idx).map(|n| n.path.clone()) {
+                self.pump_thumb(&path, 280, window, cx);
+            }
         }
         if self.camera.zoom < THUMB_DETAIL_ZOOM || self.layout.nodes.is_empty() {
             return;
@@ -971,31 +1058,40 @@ impl AtlasView {
 impl Render for AtlasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.pump_thumbnails(window, cx);
-        let theme = cx.theme();
         let body: AnyElement = if self.loading && self.layout.nodes.is_empty() {
             render_loading(self.progress, cx)
         } else if self.layout.nodes.is_empty() {
             render_empty(cx)
         } else {
-            let canvas = self.render_canvas(window, cx);
-            let inspector = self
-                .active_inspector_index()
-                .map(|idx| self.render_inspector(idx, cx));
-            v_flex()
+            let inspector_presence = Presence::new(
+                "atlas-inspector-presence",
+                self.active_inspector_index().is_some(),
+            )
+            .transition(Transition::new(Duration::from_millis(OVERLAY_MOTION_MS)))
+            .sample(window, cx);
+            let canvas = self.render_canvas(inspector_presence.progress, window, cx);
+            let top_overlay = self.render_top_overlay(window, cx);
+            let controls = self.render_hud_controls(cx);
+            let lasso_bar = self.render_lasso_bar(window, cx);
+            let inspector = self.render_inspector_overlay(inspector_presence, cx);
+            let hover_peek = self.render_hover_peek_overlay(window, cx);
+
+            div()
+                .id("atlas-viewport")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(self.render_subbar(cx))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(canvas)
-                        .children(inspector),
-                )
+                .overflow_hidden()
+                .child(canvas)
+                .child(top_overlay)
+                .child(controls)
+                .children(lasso_bar)
+                .children(inspector)
+                .children(hover_peek)
                 .into_any_element()
         };
+        let theme = cx.theme();
 
         v_flex()
             .id("folder-atlas")
@@ -1083,14 +1179,51 @@ pub(super) fn file_name(path: &Path) -> String {
         .map_or_else(|| path.display().to_string(), str::to_owned)
 }
 
+/// Maps a [`PresenceSample`] to visual opacity while keeping frame 0 of an enter
+/// transition observable/clickable (`> 0.0`) and fading smoothly from near-zero.
+pub(super) fn presence_opacity(sample: PresenceSample) -> f32 {
+    match sample.phase {
+        PresencePhase::Present => 1.0,
+        PresencePhase::Entering => sample.progress.max(0.02),
+        PresencePhase::Exiting => sample.progress.clamp(0.0, 1.0),
+        PresencePhase::Absent => 0.0,
+    }
+}
+
+/// Canonical GPUI Kit popover elevation shadow scaled by `strength` (`0.0..=1.0`).
+///
+/// Mirrors `gpui-component`'s `popover_shadow` (1px translucent foreground ring plus
+/// halved-sigma Tailwind `shadow-md`) so mid-fade panels ramp shadow ink cubically
+/// and avoid bleeding a dark slab through translucent surfaces.
+pub(super) fn scaled_popover_shadow(strength: f32, cx: &App) -> Vec<BoxShadow> {
+    let s = strength.clamp(0.0, 1.0);
+    let ring = cx.theme().foreground.alpha(0.10 * s);
+    let ink = hsla(0.0, 0.0, 0.0, 0.10 * s);
+    vec![
+        BoxShadow::new(px(0.), px(0.), ring)
+            .blur_radius(px(0.))
+            .spread_radius(px(1.)),
+        BoxShadow::new(px(0.), px(4.), ink)
+            .blur_radius(px(3.))
+            .spread_radius(px(-1.)),
+        BoxShadow::new(px(0.), px(2.), ink)
+            .blur_radius(px(2.))
+            .spread_radius(px(-2.)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::Duration;
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, Bounds, TestAppContext, point, px, size};
+    use gpui_kit::{
+        AppContext as _, Bounds, InputEvent as _, Modifiers, MouseMoveEvent, TestAppContext, point,
+        px, size,
+    };
 
-    use super::{AtlasCamera, MAX_ZOOM, MIN_ZOOM};
+    use super::{AtlasCamera, INSPECTOR_OCCUPIED_PX, MAX_ZOOM, MIN_ZOOM, THUMB_DETAIL_ZOOM};
     use crate::search::atlas::Point2D;
     use crate::search::backend::WIDTH;
     use crate::{AppView, FolderLayout, Launch, Session, StageView};
@@ -1130,6 +1263,22 @@ mod tests {
         assert!((cam.zoom - MAX_ZOOM).abs() < 1e-4);
         cam.zoom_at(0.0001, cursor, bounds);
         assert!((cam.zoom - MIN_ZOOM).abs() < 1e-4);
+    }
+
+    #[test]
+    fn camera_focus_with_right_inset_centers_in_unobstructed_viewport() {
+        let bounds = Bounds::new(point(px(240.), px(60.)), size(px(860.), px(640.)));
+        let mut cam = AtlasCamera::default();
+        let target = Point2D::new(0.35, -0.2);
+        cam.focus_world_with_right_inset(target, THUMB_DETAIL_ZOOM, bounds, INSPECTOR_OCCUPIED_PX);
+
+        let landed = cam.world_to_screen(target, bounds);
+        let unobstructed_mid_x =
+            bounds.origin.x.as_f32() + (bounds.size.width.as_f32() - INSPECTOR_OCCUPIED_PX) * 0.5;
+        let mid_y = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+        assert!((landed.x.as_f32() - unobstructed_mid_x).abs() < 0.5);
+        assert!((landed.y.as_f32() - mid_y).abs() < 0.5);
+        assert!((cam.zoom - THUMB_DETAIL_ZOOM).abs() < 1e-4);
     }
 
     fn setup_seeded_atlas_window(
@@ -1511,5 +1660,243 @@ mod tests {
             cx.read_entity(&view, |v, cx| v.state().read(cx).selected_count()),
             2
         );
+    }
+
+    fn settle_atlas(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+        cx.executor().advance_clock(Duration::from_millis(240));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    fn hover_point(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        cx.update_window(handle, |_, w, cx| {
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+        })
+        .unwrap();
+        settle_atlas(cx, handle);
+    }
+
+    struct SeededAtlas {
+        _dir: tempfile::TempDir,
+        _store: tempfile::TempDir,
+        view: gpui_kit::Entity<AppView>,
+        handle: gpui_kit::AnyWindowHandle,
+        bounds: Bounds<gpui_kit::Pixels>,
+        nodes: Vec<(gpui_kit::Point<gpui_kit::Pixels>, String)>,
+    }
+
+    fn open_seeded_atlas(cx: &mut TestAppContext) -> SeededAtlas {
+        let (dir, store, view, handle) = setup_seeded_atlas_window(cx, FolderLayout::Atlas);
+        let root_row = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0].index()
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("row", root_row), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (bounds, nodes) = cx
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                let bounds = w.find("atlas-canvas").bounds();
+                let atlas = view.read(cx).stage().read(cx).atlas().read(cx);
+                assert_eq!(atlas.layout.nodes.len(), 4);
+                let nodes = atlas
+                    .layout
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        (
+                            atlas.camera.world_to_screen(n.pos, bounds),
+                            super::file_name(&n.path),
+                        )
+                    })
+                    .collect();
+                (bounds, nodes)
+            })
+            .unwrap();
+        SeededAtlas {
+            _dir: dir,
+            _store: store,
+            view,
+            handle,
+            bounds,
+            nodes,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn atlas_hover_peek_and_inspector_overlay_cause_zero_canvas_layout_shift(
+        cx: &mut TestAppContext,
+    ) {
+        let atlas = open_seeded_atlas(cx);
+        let (view, handle, baseline_bounds) = (&atlas.view, atlas.handle, atlas.bounds);
+        let (node0_screen, node0_name) = (&atlas.nodes[0].0, &atlas.nodes[0].1);
+        let (node2_screen, node2_name) = (&atlas.nodes[2].0, &atlas.nodes[2].1);
+
+        // 1. Hover node 0: Hover Peek appears beside node, Inspector stays closed, 0px shift.
+        hover_point(cx, handle, *node0_screen);
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("atlas-canvas").bounds(), baseline_bounds);
+            let hover_card = w.find("atlas-hover-card");
+            assert!(hover_card.visible());
+            assert_eq!(hover_card.label(), Some(node0_name.as_str()));
+            assert!(!hover_card.bounds().contains(node0_screen));
+            assert!(w.try_find("atlas-inspector").is_none());
+            let atlas = view.read(cx).stage().read(cx).atlas().read(cx);
+            assert_eq!(
+                atlas
+                    .camera
+                    .world_to_screen(atlas.layout.nodes[0].pos, baseline_bounds),
+                *node0_screen
+            );
+        })
+        .unwrap();
+
+        // 2. Click node 0: floating Inspector overlays the right edge with 0px canvas shift.
+        cx.update_window(handle, |_, w, cx| {
+            w.click_at("atlas-canvas", *node0_screen - baseline_bounds.origin, cx);
+        })
+        .unwrap();
+        settle_atlas(cx, handle);
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("atlas-canvas").bounds(), baseline_bounds);
+            let inspector = w.find("atlas-inspector");
+            assert!(inspector.visible());
+            assert_eq!(
+                w.find("atlas-inspector-name").label(),
+                Some(node0_name.as_str())
+            );
+            assert!(
+                inspector.bounds().left() >= baseline_bounds.left()
+                    && inspector.bounds().right() <= baseline_bounds.right()
+                    && inspector.bounds().top() >= baseline_bounds.top()
+                    && inspector.bounds().bottom() <= baseline_bounds.bottom()
+            );
+            assert!(w.try_find("atlas-hover-card").is_none());
+        })
+        .unwrap();
+
+        // 3. Cross-hover node 2 while Inspector is open on node 0: Hover Peek previews node 2
+        //    without replacing node 0 in the Inspector or shifting canvas geometry.
+        hover_point(cx, handle, *node2_screen);
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("atlas-canvas").bounds(), baseline_bounds);
+            assert!(w.find("atlas-hover-card").visible());
+            assert_eq!(
+                w.find("atlas-hover-card").label(),
+                Some(node2_name.as_str())
+            );
+            assert_eq!(
+                w.find("atlas-inspector-name").label(),
+                Some(node0_name.as_str())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn atlas_compass_overlay_pole_clearance_and_dismiss_cause_zero_layout_shift(
+        cx: &mut TestAppContext,
+    ) {
+        let atlas = open_seeded_atlas(cx);
+        let (handle, baseline_bounds) = (atlas.handle, atlas.bounds);
+        let node0_local = atlas.nodes[0].0 - baseline_bounds.origin;
+
+        // Open floating Inspector on node 0, then toggle Atlas -> Compass.
+        cx.update_window(handle, |_, w, cx| {
+            w.click_at("atlas-canvas", node0_local, cx);
+        })
+        .unwrap();
+        settle_atlas(cx, handle);
+
+        cx.update_window(handle, |_, w, cx| {
+            w.click("atlas-mode-compass", cx);
+        })
+        .unwrap();
+        settle_atlas(cx, handle);
+
+        let east_pole_with_inspector = cx
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find("atlas-canvas").bounds(), baseline_bounds);
+                assert!(w.find("compass-controls").visible());
+                let inspector = w.find("atlas-inspector");
+                let east = w.find("compass-pole-x-pos");
+                assert!(east.visible());
+                assert!(east.bounds().right() < inspector.bounds().left());
+                east.bounds()
+            })
+            .unwrap();
+
+        // Close Inspector via close button: unmounts cleanly and East pole glides back right.
+        cx.update_window(handle, |_, w, cx| {
+            w.click("atlas-inspector-close", cx);
+        })
+        .unwrap();
+        settle_atlas(cx, handle);
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("atlas-canvas").bounds(), baseline_bounds);
+            assert!(w.try_find("atlas-inspector").is_none());
+            assert!(
+                w.find("compass-pole-x-pos").bounds().right() > east_pole_with_inspector.right()
+            );
+        })
+        .unwrap();
+
+        // Switch back to Atlas, re-select node 0, and dismiss Inspector with Esc.
+        cx.update_window(handle, |_, w, cx| {
+            w.click("atlas-mode-atlas", cx);
+        })
+        .unwrap();
+        settle_atlas(cx, handle);
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("atlas-canvas").bounds(), baseline_bounds);
+            w.click_at("atlas-canvas", node0_local, cx);
+        })
+        .unwrap();
+        settle_atlas(cx, handle);
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("atlas-inspector").visible());
+            w.press("escape", cx);
+        })
+        .unwrap();
+        settle_atlas(cx, handle);
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("atlas-canvas").bounds(), baseline_bounds);
+            assert!(w.try_find("atlas-inspector").is_none());
+        })
+        .unwrap();
     }
 }

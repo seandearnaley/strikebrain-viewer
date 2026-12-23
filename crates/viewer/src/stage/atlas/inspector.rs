@@ -1,32 +1,54 @@
-//! Live side inspector for the hovered or selected Semantic Atlas node (`STR-71`).
+//! Floating overlaid Semantic Atlas inspector card and non-occluding
+//! near-node Hover Peek popover (`STR-71`, `STR-81`).
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use explorer::format_storage_size;
 use gpui_kit::assets::IconName as Icons;
+use gpui_kit::base::{
+    Align, POPUP_PRIORITY, Placement, Positioner, Presence, PresenceSample, Transition,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, IntoElement, ObjectFit, ParentElement as _, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    TestSupportExt as _, div, img, prelude::*, px,
+    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, TestSupportExt as _, Window, deferred, div, img, prelude::*, px,
 };
 
 use super::compass::CompassPole;
-use super::{AtlasView, file_name};
+use super::{
+    AtlasView, HOVER_MOTION_MS, INSPECTOR_WIDTH_PX, OVERLAY_INSET_PX, file_name, presence_opacity,
+    scaled_popover_shadow,
+};
 use crate::menus::REVEAL;
 use crate::row::file_icon;
 use crate::search::MediaKind;
 use crate::stage::gallery::thumbs::Look;
 use crate::theme::TABULAR_FIGURES;
 
+/// Width of the non-occluding near-node Hover Peek card in logical pixels.
+const HOVER_PEEK_WIDTH_PX: f32 = 216.0;
+
 impl AtlasView {
-    pub(super) fn render_inspector(&mut self, idx: usize, cx: &Context<Self>) -> AnyElement {
-        let Some(node) = self.layout.nodes.get(idx).cloned() else {
-            return div().into_any_element();
-        };
+    /// Floating right-side Inspector card overlaid over the canvas with zero layout shift.
+    pub(super) fn render_inspector_overlay(
+        &mut self,
+        sample: PresenceSample,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !sample.should_render() {
+            return None;
+        }
+        let is_open = self.active_inspector_index().is_some();
+        let idx = self
+            .active_inspector_index()
+            .or(self.last_inspector_node)
+            .filter(|&i| i < self.layout.nodes.len())?;
+        let node = self.layout.nodes.get(idx)?.clone();
         let theme = cx.theme();
         let name: SharedString = file_name(&node.path).into();
         let rel = self.relative_label(&node.path);
@@ -59,32 +81,105 @@ impl AtlasView {
         let compass_pins = render_compass_pole_pins(idx, cx);
         let neighbors = self.render_neighbors_list(idx, cx);
 
-        div()
-            .id("atlas-inspector")
-            .test_support()
-            .role(Role::Region)
-            .aria_label(name.clone())
-            .w(px(268.))
-            .flex_shrink_0()
-            .h_full()
-            .border_l_1()
-            .border_color(theme.border.opacity(0.6))
-            .bg(theme
-                .sidebar
-                .opacity(if theme.is_dark() { 0.35 } else { 0.5 }))
-            .child(
-                v_flex()
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .p_3()
-                    .gap_3()
-                    .child(render_preview(look, &ext, cx))
-                    .child(render_inspector_meta(name, rel, meta, cluster_name, cx))
-                    .child(actions)
-                    .child(compass_pins)
-                    .children(neighbors),
+        let slide_x = 16.0 * (1.0 - sample.progress);
+        let header = render_inspector_header(&ext, meta, cx);
+
+        Some(
+            v_flex()
+                .id("atlas-inspector")
+                .test_support()
+                .role(Role::Region)
+                .aria_label(name.clone())
+                .when(is_open, InteractiveElement::occlude)
+                .absolute()
+                .top(px(OVERLAY_INSET_PX))
+                .bottom(px(OVERLAY_INSET_PX))
+                .right(px(OVERLAY_INSET_PX - slide_x))
+                .w(px(INSPECTOR_WIDTH_PX))
+                .popover_style(cx)
+                .rounded(theme.radius_lg)
+                .overflow_hidden()
+                .when(sample.progress < 0.999, |el| {
+                    el.opacity(presence_opacity(sample))
+                        .shadow(scaled_popover_shadow(sample.progress.powi(3), cx))
+                })
+                .child(header)
+                .child(
+                    div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                        v_flex()
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .p_3()
+                            .gap_3()
+                            .child(render_preview(look, &ext, cx))
+                            .child(render_inspector_meta(name, rel, cluster_name, cx))
+                            .child(actions)
+                            .child(compass_pins)
+                            .children(neighbors),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Lightweight, non-occluding Hover Peek card anchored cleanly beside the hovered node
+    /// via GPUI Kit's canonical [`Positioner::side`].
+    pub(super) fn render_hover_peek_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_hover = self.hover_peek_index();
+        let sample = Presence::new("atlas-hover-peek-presence", active_hover.is_some())
+            .transition(Transition::new(Duration::from_millis(HOVER_MOTION_MS)))
+            .sample(window, cx);
+        if !sample.should_render() {
+            return None;
+        }
+        let idx = active_hover
+            .or(self.last_hover_node)
+            .filter(|&i| i < self.layout.nodes.len())?;
+        let node_bounds = self.node_screen_bounds(idx)?;
+        let node = self.layout.nodes.get(idx)?;
+        let name: SharedString = file_name(&node.path).into();
+        let ext = node
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let meta: SharedString = format!(
+            "{} · {}",
+            kind_label(node.kind),
+            format_storage_size(node.size),
+        )
+        .into();
+        let cluster_name: Option<SharedString> = self
+            .layout
+            .clusters
+            .iter()
+            .find(|c| c.id == node.cluster_id)
+            .map(|c| c.label.clone().into());
+        let path_arc: Arc<Path> = node.path.as_path().into();
+        let look = self.thumbs.get(&path_arc);
+        let playing =
+            node.kind == MediaKind::Audio && self.audio_engine.is_playing_path(&node.path);
+
+        let card =
+            render_hover_peek_card(sample, look, &ext, name, meta, cluster_name, playing, cx);
+
+        Some(
+            deferred(
+                Positioner::side(node_bounds)
+                    .placement(Placement::Top)
+                    .align(Align::Center)
+                    .offset(px(14.))
+                    .margin(px(OVERLAY_INSET_PX))
+                    .child(card),
             )
-            .into_any_element()
+            .with_priority(POPUP_PRIORITY)
+            .into_any_element(),
+        )
     }
 
     fn render_neighbors_list(&self, idx: usize, cx: &Context<Self>) -> Option<AnyElement> {
@@ -186,10 +281,156 @@ impl AtlasView {
     }
 }
 
+fn render_inspector_header(
+    ext: &str,
+    meta: SharedString,
+    cx: &Context<AtlasView>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(theme.border.opacity(0.6))
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    Icon::new(file_icon(ext))
+                        .size_3p5()
+                        .flex_shrink_0()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_size(px(10.))
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(meta),
+                ),
+        )
+        .child(
+            Button::new("atlas-inspector-close")
+                .ghost()
+                .xsmall()
+                .compact()
+                .icon(Icons::Close)
+                .tooltip("Close inspector (Esc)")
+                .accessibility_label("Close inspector")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_node(None, false, cx);
+                })),
+        )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stateless Hover Peek card builder takes pre-resolved node metadata"
+)]
+fn render_hover_peek_card(
+    sample: PresenceSample,
+    look: Option<Look>,
+    ext: &str,
+    name: SharedString,
+    meta: SharedString,
+    cluster_name: Option<SharedString>,
+    playing: bool,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let preview = render_hover_peek_preview(look, cx);
+    let lift_y = px(4.0 * (1.0 - sample.progress));
+
+    v_flex()
+        .id("atlas-hover-card")
+        .test_support()
+        .role(Role::Tooltip)
+        .aria_label(name.clone())
+        .relative()
+        .top(lift_y)
+        .w(px(HOVER_PEEK_WIDTH_PX))
+        .popover_style(cx)
+        .rounded(theme.radius_lg)
+        .overflow_hidden()
+        .when(sample.progress < 0.999, |el| {
+            el.opacity(presence_opacity(sample))
+                .shadow(scaled_popover_shadow(sample.progress.powi(3), cx))
+        })
+        .children(preview)
+        .child(
+            v_flex()
+                .px_2p5()
+                .py_2()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(file_icon(ext))
+                                .size_3p5()
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(name),
+                        )
+                        .when(playing, |row| {
+                            row.child(
+                                Icon::new(Icons::Volume2)
+                                    .size_3p5()
+                                    .flex_shrink_0()
+                                    .text_color(theme.primary),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .font_features(TABULAR_FIGURES.clone())
+                                .text_size(px(10.))
+                                .text_color(theme.muted_foreground)
+                                .child(meta),
+                        )
+                        .when_some(cluster_name, |row, label| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full_style(cx)
+                                    .bg(theme.secondary)
+                                    .text_size(px(10.))
+                                    .text_color(theme.secondary_foreground)
+                                    .truncate()
+                                    .child(label),
+                            )
+                        }),
+                ),
+        )
+}
+
 fn render_inspector_meta(
     name: SharedString,
     rel: SharedString,
-    meta: SharedString,
     cluster_name: Option<SharedString>,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -215,32 +456,21 @@ fn render_inspector_meta(
                 .text_color(theme.muted_foreground)
                 .child(rel),
         )
-        .child(
-            h_flex()
-                .items_center()
-                .gap_1p5()
-                .child(
+        .when_some(cluster_name, |col, cluster_label| {
+            col.child(
+                h_flex().child(
                     div()
-                        .font_family(theme.mono_font_family.clone())
-                        .font_features(TABULAR_FIGURES.clone())
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full_style(cx)
+                        .bg(theme.secondary)
                         .text_size(px(10.))
-                        .text_color(theme.muted_foreground)
-                        .child(meta),
-                )
-                .when_some(cluster_name, |row, cluster_label| {
-                    row.child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(theme.secondary)
-                            .text_size(px(10.))
-                            .text_color(theme.secondary_foreground)
-                            .truncate()
-                            .child(cluster_label),
-                    )
-                }),
-        )
+                        .text_color(theme.secondary_foreground)
+                        .truncate()
+                        .child(cluster_label),
+                ),
+            )
+        })
 }
 
 fn render_inspector_actions(
@@ -381,6 +611,59 @@ fn render_preview(look: Option<Look>, ext: &str, cx: &App) -> AnyElement {
         .border_color(theme.border.opacity(0.6))
         .child(inner)
         .into_any_element()
+}
+
+fn render_hover_peek_preview(look: Option<Look>, cx: &App) -> Option<AnyElement> {
+    let theme = cx.theme();
+    match look {
+        Some(Look::Picture(image) | Look::Audio { image, .. }) => Some(
+            div()
+                .w_full()
+                .h(px(108.))
+                .bg(theme.background)
+                .border_b_1()
+                .border_color(theme.border.opacity(0.6))
+                .p_1p5()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
+                .into_any_element(),
+        ),
+        Some(Look::Video { frames, .. }) if !frames.is_empty() => Some(
+            div()
+                .w_full()
+                .h(px(108.))
+                .bg(gpui_kit::black().opacity(0.85))
+                .border_b_1()
+                .border_color(theme.border.opacity(0.6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(Arc::clone(&frames[0]))
+                        .size_full()
+                        .object_fit(ObjectFit::ScaleDown),
+                )
+                .into_any_element(),
+        ),
+        Some(Look::Text(head)) => Some(
+            div()
+                .w_full()
+                .h(px(58.))
+                .p_2()
+                .overflow_hidden()
+                .bg(theme.background)
+                .border_b_1()
+                .border_color(theme.border.opacity(0.6))
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(9.))
+                .text_color(theme.muted_foreground)
+                .child(head)
+                .into_any_element(),
+        ),
+        _ => None,
+    }
 }
 
 const fn kind_label(kind: MediaKind) -> &'static str {

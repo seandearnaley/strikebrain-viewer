@@ -4,19 +4,26 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as Icons;
+use gpui_kit::base::{Presence, Transition};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, ThemeStyled as _, h_flex, v_flex,
+};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement,
-    ParentElement as _, Role, SharedString, Styled as _, Subscription, Task, TestSupportExt as _,
-    Window, div, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, prelude::*, px,
 };
 
-use super::{AtlasTool, AtlasView, file_name};
+use super::{
+    AtlasTool, AtlasView, INSPECTOR_OCCUPIED_PX, OVERLAY_INSET_PX, OVERLAY_MOTION_MS, file_name,
+    presence_opacity, scaled_popover_shadow,
+};
 use crate::search::atlas::{Point2D, QuadTree, project_compass_centroids, resolve_concept_pole};
 use crate::search::backend::WIDTH;
 
@@ -431,9 +438,13 @@ impl AtlasView {
         self.layout.quadtree = QuadTree::build(positions);
     }
 
-    /// Compact sub-bar housing the `Atlas ↔ Compass` mode switch, Pan/Lasso tools,
-    /// Cross-Modal Bridges toggle, and live Compass axis inputs.
-    pub(super) fn render_subbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// Floating top-left Command Island (`Atlas ↔ Compass`, `Pan / Lasso`, `Bridges`)
+    /// plus an overlaid Concept Compass dock beneath it — zero vertical shift to the canvas.
+    pub(super) fn render_top_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let mode = self.compass.mode;
         let tool = self.tool;
@@ -510,30 +521,48 @@ impl AtlasView {
                 this.toggle_bridges(cx);
             }));
 
-        h_flex()
+        let divider = div().w(px(1.)).h_3p5().bg(theme.border);
+        let radius_lg = theme.radius_lg;
+        let command_island = h_flex()
             .id("atlas-subbar")
             .test_support()
-            .w_full()
-            .flex_shrink_0()
-            .flex_wrap()
+            .occlude()
             .items_center()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme.border.opacity(0.6))
-            .bg(theme
-                .sidebar
-                .opacity(if theme.is_dark() { 0.25 } else { 0.35 }))
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .popover_style(cx)
+            .rounded(radius_lg)
             .child(mode_switch)
+            .child(divider)
             .child(tool_switch)
-            .child(bridges_btn)
-            .when(mode == AtlasMode::Compass, |row| {
-                row.child(self.render_compass_controls(cx))
-            })
+            .child(bridges_btn);
+
+        let compass_panel = self.render_compass_controls(window, cx);
+
+        v_flex()
+            .absolute()
+            .top(px(OVERLAY_INSET_PX))
+            .left(px(OVERLAY_INSET_PX))
+            .items_start()
+            .gap_2()
+            .child(command_island)
+            .children(compass_panel)
+            .into_any_element()
     }
 
-    fn render_compass_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_compass_controls(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let is_compass = self.compass.mode == AtlasMode::Compass;
+        let sample = Presence::new("atlas-compass-presence", is_compass)
+            .transition(Transition::new(Duration::from_millis(OVERLAY_MOTION_MS)))
+            .sample(window, cx);
+        if !sample.should_render() {
+            return None;
+        }
         let theme = cx.theme();
         let mut presets = ButtonGroup::new("compass-presets").xsmall().compact();
         for preset in COMPASS_PRESETS {
@@ -547,67 +576,85 @@ impl AtlasView {
             );
         }
 
-        h_flex()
-            .id("compass-controls")
-            .test_support()
-            .flex_1()
-            .min_w_0()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(presets)
-            .child(axis_pair_inputs(
-                "X",
-                ("compass-x-neg", &self.compass.inputs[0]),
-                ("compass-x-pos", &self.compass.inputs[1]),
-                cx,
-            ))
-            .child(axis_pair_inputs(
-                "Y",
-                ("compass-y-neg", &self.compass.inputs[2]),
-                ("compass-y-pos", &self.compass.inputs[3]),
-                cx,
-            ))
-            .child(
-                Button::new("compass-apply")
-                    .xsmall()
-                    .primary()
-                    .label("Project")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.compass.active_preset = None;
-                        this.apply_compass_projection(cx);
-                    })),
-            )
-            .when(self.compass.projecting, |row| {
-                row.child(Spinner::new().xsmall())
-            })
-            .when_some(self.compass.error.clone(), |row, err| {
-                row.child(
-                    div()
-                        .id("compass-error")
-                        .test_support()
-                        .role(Role::Status)
-                        .aria_label(err.clone())
-                        .text_xs()
-                        .text_color(theme.warning)
-                        .truncate()
-                        .child(err),
+        let slide_y = px(-6.0 * (1.0 - sample.progress));
+        Some(
+            v_flex()
+                .id("compass-controls")
+                .test_support()
+                .when(is_compass, InteractiveElement::occlude)
+                .relative()
+                .top(slide_y)
+                .w(px(260.))
+                .p_2()
+                .gap_1p5()
+                .popover_style(cx)
+                .rounded(theme.radius_lg)
+                .when(sample.progress < 0.999, |el| {
+                    el.opacity(presence_opacity(sample))
+                        .shadow(scaled_popover_shadow(sample.progress.powi(3), cx))
+                })
+                .child(presets)
+                .child(axis_pair_inputs(
+                    "X",
+                    ("compass-x-neg", &self.compass.inputs[0]),
+                    ("compass-x-pos", &self.compass.inputs[1]),
+                    cx,
+                ))
+                .child(axis_pair_inputs(
+                    "Y",
+                    ("compass-y-neg", &self.compass.inputs[2]),
+                    ("compass-y-pos", &self.compass.inputs[3]),
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("compass-apply")
+                                .xsmall()
+                                .primary()
+                                .label("Project")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.compass.active_preset = None;
+                                    this.apply_compass_projection(cx);
+                                })),
+                        )
+                        .when(self.compass.projecting, |row| {
+                            row.child(Spinner::new().xsmall())
+                        })
+                        .when_some(self.compass.error.clone(), |row, err| {
+                            row.child(
+                                div()
+                                    .id("compass-error")
+                                    .test_support()
+                                    .role(Role::Status)
+                                    .aria_label(err.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .truncate()
+                                    .child(err),
+                            )
+                        }),
                 )
-            })
+                .into_any_element(),
+        )
     }
 
     /// Four floating semantic pole pills pinned to West, East, South, and North edges.
-    pub(super) fn render_compass_pole_labels(&self, cx: &App) -> Vec<AnyElement> {
+    ///
+    /// The East pole glides left in lockstep with the floating right Inspector, and
+    /// the South pole lifts above the Lasso action pill when active.
+    pub(super) fn render_compass_pole_labels(
+        &self,
+        inspector_progress: f32,
+        cx: &App,
+    ) -> Vec<AnyElement> {
         if self.compass.mode != AtlasMode::Compass {
             return Vec::new();
         }
-        let theme = cx.theme();
-        let bg = theme
-            .popover
-            .opacity(if theme.is_dark() { 0.84 } else { 0.90 });
-        let border = theme.border;
-        let fg = theme.foreground;
-
         let pill = |id: &'static str, text: SharedString| {
             div()
                 .id(id)
@@ -616,13 +663,10 @@ impl AtlasView {
                 .aria_label(text.clone())
                 .px_2p5()
                 .py_1()
-                .rounded_full()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
+                .popover_style(cx)
+                .rounded_full_style(cx)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(fg)
                 .whitespace_nowrap()
                 .child(text)
         };
@@ -631,11 +675,17 @@ impl AtlasView {
         let x_pos: SharedString = format!("{} →", self.compass.labels[1]).into();
         let y_neg: SharedString = format!("↓ {}", self.compass.labels[2]).into();
         let y_pos: SharedString = format!("↑ {}", self.compass.labels[3]).into();
+        let east_right = px(OVERLAY_INSET_PX + INSPECTOR_OCCUPIED_PX * inspector_progress);
+        let south_bottom = if self.lasso_selected.is_empty() {
+            px(OVERLAY_INSET_PX)
+        } else {
+            px(56.0)
+        };
 
         vec![
             div()
                 .absolute()
-                .top_3()
+                .top(px(OVERLAY_INSET_PX))
                 .left_0()
                 .right_0()
                 .flex()
@@ -644,7 +694,7 @@ impl AtlasView {
                 .into_any_element(),
             div()
                 .absolute()
-                .bottom_12()
+                .bottom(south_bottom)
                 .left_0()
                 .right_0()
                 .flex()
@@ -653,7 +703,7 @@ impl AtlasView {
                 .into_any_element(),
             div()
                 .absolute()
-                .left_3()
+                .left(px(OVERLAY_INSET_PX))
                 .top_0()
                 .bottom_0()
                 .flex()
@@ -662,7 +712,7 @@ impl AtlasView {
                 .into_any_element(),
             div()
                 .absolute()
-                .right_3()
+                .right(east_right)
                 .top_0()
                 .bottom_0()
                 .flex()
@@ -681,10 +731,13 @@ fn axis_pair_inputs(
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
     h_flex()
+        .w_full()
         .items_center()
         .gap_1()
         .child(
             div()
+                .w(px(12.))
+                .flex_shrink_0()
                 .text_size(px(10.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
@@ -692,17 +745,20 @@ fn axis_pair_inputs(
         )
         .child(
             div()
-                .w(px(92.))
+                .flex_1()
+                .min_w_0()
                 .child(Input::new(neg.1).id(neg.0).xsmall().cleanable(false)),
         )
         .child(
             Icon::new(Icons::ArrowRight)
                 .size_3()
+                .flex_shrink_0()
                 .text_color(theme.muted_foreground),
         )
         .child(
             div()
-                .w(px(92.))
+                .flex_1()
+                .min_w_0()
                 .child(Input::new(pos.1).id(pos.0).xsmall().cleanable(false)),
         )
 }

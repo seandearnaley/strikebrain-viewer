@@ -71,8 +71,8 @@ use gpui_kit::{
 
 use crate::audio::AudioEngine;
 use crate::keys::{
-    LeavePresentation, NextFile, Present, PreviousFile, ToggleAudioLoop, ToggleAudioMute,
-    ToggleAudioPlay, ToggleAutoAudition,
+    AtlasDismiss, LeavePresentation, NextFile, Present, PreviousFile, ToggleAudioLoop,
+    ToggleAudioMute, ToggleAudioPlay, ToggleAutoAudition,
 };
 use crate::state::{AppState, StateEvent};
 
@@ -759,6 +759,13 @@ impl Stage {
         // Back in the gallery by a key: its focus ring shows.
         if self.state.read(cx).shows_gallery() {
             self.gallery.update(cx, Gallery::key_pressed);
+        }
+    }
+
+    fn atlas_dismiss(&mut self, _: &AtlasDismiss, window: &mut Window, cx: &mut Context<Self>) {
+        let handled = self.atlas.update(cx, AtlasView::dismiss);
+        if !handled {
+            window.dispatch_action(Box::new(crate::keys::FocusExplorer), cx);
         }
     }
 
