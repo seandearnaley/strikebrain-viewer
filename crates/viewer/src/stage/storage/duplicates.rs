@@ -104,22 +104,15 @@ impl DuplicatesState {
         let mut redundant = 0usize;
         let mut reclaimable = 0u64;
         for group in &self.groups {
-            redundant = redundant.saturating_add(group.members.len().saturating_sub(1));
+            redundant = redundant.saturating_add(group.redundant().count());
             reclaimable = reclaimable.saturating_add(group.reclaimable_bytes);
         }
         (self.groups.len(), redundant, reclaimable)
     }
 
     pub(super) fn all_redundant_paths(&self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for group in &self.groups {
-            for m in &group.members {
-                if !m.is_keeper {
-                    out.push(m.path.clone());
-                }
-            }
-        }
-        out
+        let redundant = self.groups.iter().flat_map(DuplicateGroup::redundant);
+        redundant.map(|member| member.path.clone()).collect()
     }
 }
 
@@ -470,12 +463,7 @@ impl StorageView {
                 }))
         });
 
-        let redundant_paths: Vec<PathBuf> = group
-            .members
-            .iter()
-            .filter(|m| !m.is_keeper)
-            .map(|m| m.path.clone())
-            .collect();
+        let redundant_paths: Vec<PathBuf> = group.redundant().map(|m| m.path.clone()).collect();
 
         let keeper_card =
             Self::render_loupe_card("loupe-keeper", &group.keeper, keeper_look, root, None, cx);
@@ -917,7 +905,49 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 
+    use crate::testing::{Indexed, along, node_at};
     use crate::{FolderLayout, Session, StageView};
+
+    #[gpui_kit::test]
+    fn only_files_that_match_the_keeper_are_ticked_as_redundant(cx: &mut TestAppContext) {
+        // Each shot is 94% like the one before; the last is 77% like the first.
+        let shots = [
+            ("shot_0.png", along(0, 1, 1.0)),
+            ("shot_1.jpg", along(0, 1, 19.9_f32.to_radians().cos())),
+            ("shot_2.jpg", along(0, 1, 39.8_f32.to_radians().cos())),
+        ];
+        for button in ["duplicates-check-all", "loupe-check-redundant"] {
+            let files = Indexed::new(&shots);
+            let (handle, view) = files.open(cx, FolderLayout::Storage);
+            cx.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.within("storage-tabs-wrap")
+                    .click(ElementId::from(3_usize), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find("loupe-keeper").label(), Some("shot_0.png"));
+                // The last shot is still there to compare.
+                assert!(w.find(("dup-candidate", 2usize)).visible());
+                let summary = w.find("duplicates-summary");
+                let summary = summary.label().unwrap();
+                assert!(summary.starts_with("1 group · 1 redundant"), "{summary}");
+                w.click(button, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let ticked = ["shot_0.png", "shot_1.jpg", "shot_2.jpg"].map(|name| {
+                let node = node_at(cx, &view, &files.root.join(name));
+                cx.read_entity(&view, |v, cx| {
+                    let state = v.state().read(cx);
+                    state.explorer().unwrap().is_selected(node)
+                })
+            });
+            assert_eq!(ticked, [false, true, false], "{button}");
+        }
+    }
 
     #[gpui_kit::test]
     fn storage_duplicates_tab_loupe_sensitivity_and_check_redundant(cx: &mut TestAppContext) {

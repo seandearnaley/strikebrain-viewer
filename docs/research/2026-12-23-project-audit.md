@@ -20,6 +20,7 @@ December 23, 2026. Baseline `48c764f`, the published 0.5.2 release. The review r
 | STR-97 | Dead code | Unused engine functions, fields nothing read, and branches nothing reached are gone. |
 | STR-98 | Documentation | The README, `AGENTS.md`, the design and module comments describe `llama-server`, GPUI Kit 1.0.0 and the interface as they are. |
 | STR-99 | Windows installer | An update removes the `onnxruntime.dll` that 0.2.0 to 0.3.0 installed. |
+| STR-100 | Duplicates | Check All Redundant and Check Redundant tick only files that reach the threshold against the one kept. A file that is like another copy, and not like the keeper, stays in the group unticked and out of the reclaimable total. |
 
 ## For review
 
@@ -29,7 +30,6 @@ Each was traced in the source and checked again on the final tree. Sizes and tim
 
 | Finding | Decision |
 | --- | --- |
-| **"Check All Redundant" can tick files unlike the one it keeps.** Near-duplicate groups chain: A matches B and B matches C, so C is ticked though it falls short of the threshold against A. At 94% two steps can leave about 77%. [Groups](../../crates/viewer/src/search/graph.rs) · [Duplicates](../../crates/viewer/src/stage/storage/duplicates.rs) | Tick only the files that match the keeper, a figure each already carries, or split the group. The first of these to settle: people delete what it ticks. |
 | **An unreadable state file is replaced at the next save.** An older build does not know newer layouts or model names, so running one drops folders and Smart Views. [State](../../crates/viewer/src/persist.rs) | Keep the old file as `state.json.bak`, and read unknown values as their defaults. |
 | **Two running copies overwrite each other's state.** Open With starts a second process on Windows and Linux. [Launch](../../crates/viewer/src/main.rs) | Hand the paths to the running copy, or merge on write. |
 | **Size and date filters run after each signal is cut to its best 200.** With more matches than that, "Past day" can show nothing though a file from today matches. [Search](../../crates/viewer/src/search/hybrid.rs) | Filter inside the ranking. For names on a network share that costs one stat a file. |
@@ -80,11 +80,10 @@ Each was traced in the source and checked again on the final tree. Sizes and tim
 - **Two byte formatters** differ at 1 TB: the Size column says 2048.0 GB, Storage 2.0 TB.
 - **`llama-server` is looked for in three places** nothing installs it to.
 
-### Packaging and tools
+### Packaging
 
 - `llama-server.exe` and its DLLs ship unsigned in the Windows packages. The release check requires signatures of the app and the installers alone.
 - An update writes over `{app}\llama` but removes nothing there. If a llama.cpp upgrade renames a DLL, the old one stays.
-- Locally, nextest is 0.9.152 and `just` 1.59.0 on the Mac this ran on, below the pins. nextest refuses to run below its pin, so `just check` as a whole runs in CI alone until `just setup` has run.
 
 ## Validation
 

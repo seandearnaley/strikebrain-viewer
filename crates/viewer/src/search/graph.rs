@@ -81,10 +81,13 @@ pub(crate) struct DuplicateMember {
     pub size: u64,
     pub similarity_to_keeper: f32,
     pub is_keeper: bool,
+    /// Near enough to the keeper itself to go in its favour. A file can be in
+    /// the group without: it is like another member, not like the keeper.
+    pub is_redundant: bool,
 }
 
 /// One perceptual near-duplicate cluster with an automatically recommended
-/// keeper and exact reclaimable byte count.
+/// keeper, and the bytes its redundant members take.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DuplicateGroup {
     pub id: usize,
@@ -92,6 +95,13 @@ pub(crate) struct DuplicateGroup {
     pub members: Vec<DuplicateMember>,
     pub avg_similarity: f32,
     pub reclaimable_bytes: u64,
+}
+
+impl DuplicateGroup {
+    /// The members the keeper stands for, which can be deleted.
+    pub(crate) fn redundant(&self) -> impl Iterator<Item = &DuplicateMember> {
+        self.members.iter().filter(|member| member.is_redundant)
+    }
 }
 
 /// One file assigned to a semantic topic cluster.
@@ -379,6 +389,7 @@ fn collect_kind_duplicates(
                     size: item.size,
                     similarity_to_keeper: sim,
                     is_keeper,
+                    is_redundant: !is_keeper && sim >= threshold,
                 }
             })
             .collect();
@@ -394,8 +405,10 @@ fn collect_kind_duplicates(
         let mut sim_sum = 0.0_f32;
         let mut non_keepers = 0_usize;
         for m in &members {
-            if !m.is_keeper {
+            if m.is_redundant {
                 reclaimable = reclaimable.saturating_add(m.size);
+            }
+            if !m.is_keeper {
                 sim_sum += m.similarity_to_keeper;
                 non_keepers += 1;
             }
@@ -1067,6 +1080,29 @@ mod tests {
         assert_eq!(groups[0].members.len(), 3);
         assert_eq!(groups[0].reclaimable_bytes, 1_500_000);
         assert!(groups[0].avg_similarity > 0.94);
+    }
+
+    #[test]
+    fn a_file_like_another_copy_but_not_like_the_keeper_is_not_redundant() {
+        // Each a step of 19.9° from the one before, which is 94% alike.
+        let shots = [
+            ("/burst/0.png", 0.0_f32, 900),
+            ("/burst/1.jpg", 19.9, 70),
+            ("/burst/2.jpg", 39.8, 5),
+        ];
+        let items = shots.map(|(path, degrees, size)| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let mut vector = [0.0; WIDTH];
+            (vector[0], vector[1]) = (cos, sin);
+            make_item(path, MediaKind::Image, size, &vector)
+        });
+        let groups = detect_near_duplicates(&items, DuplicateSensitivity::Balanced.threshold());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].keeper.path, Path::new("/burst/0.png"));
+        assert_eq!(groups[0].members.len(), 3);
+        let redundant: Vec<_> = groups[0].redundant().map(|m| m.path.as_path()).collect();
+        assert_eq!(redundant, [Path::new("/burst/1.jpg")]);
+        assert_eq!(groups[0].reclaimable_bytes, 70);
     }
 
     #[test]
