@@ -19,9 +19,12 @@ use super::pack::{self, ComputeMode, SearchSettings};
 use super::results::MediaKind;
 use super::{Entry, Inventory, Query, Results};
 
-const COMMIT_BATCH_FILES: usize = 32;
+const COMMIT_BATCH_FILES: usize = 16;
 const COMMIT_BATCH_MAX_AGE: Duration = Duration::from_millis(500);
-const TEXT_PULL_BATCH: usize = 32;
+const TEXT_PULL_BATCH: usize = 16;
+/// Byte cap per cross-file text batch so large 30–64 KB documents commit and
+/// increment progress every ~0.5–1.0 s instead of stalling on 2 MB megabatches.
+const TEXT_BATCH_MAX_BYTES: u64 = 96 * 1024;
 /// Match `media_batch_size(Auto)` so the first batch hits GPU/CPU promptly,
 /// SMB read latency stays bounded, and UI progress updates twice as often.
 const MEDIA_PULL_BATCH: usize = 4;
@@ -270,6 +273,7 @@ impl BuildCtx<'_> {
         }
 
         let mut to_batch: Vec<(NodeId, PreparedFile)> = Vec::new();
+        let mut batch_bytes = 0_u64;
         let mut singles: Vec<NodeId> = Vec::new();
 
         for (id, _) in batch {
@@ -290,21 +294,26 @@ impl BuildCtx<'_> {
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::NeedsEncode(prepared)) => {
+                    let file_bytes = u64::try_from(prepared.size).unwrap_or(u64::MAX);
                     let is_resumable = match media {
                         MediaKind::Video => true,
-                        MediaKind::Text => {
-                            u64::try_from(prepared.size).unwrap_or(u64::MAX)
-                                > index::PASSAGE_CACHE_MIN
-                        }
-                        MediaKind::Audio => {
-                            u64::try_from(prepared.size).unwrap_or(u64::MAX)
-                                > AUDIO_RESUMABLE_MIN_BYTES
-                        }
+                        MediaKind::Text => file_bytes > index::PASSAGE_CACHE_MIN,
+                        MediaKind::Audio => file_bytes > AUDIO_RESUMABLE_MIN_BYTES,
                         MediaKind::Image => false,
                     };
                     if is_resumable {
                         singles.push(id);
                     } else {
+                        if media == MediaKind::Text
+                            && !to_batch.is_empty()
+                            && batch_bytes.saturating_add(file_bytes) > TEXT_BATCH_MAX_BYTES
+                        {
+                            let ready = std::mem::take(&mut to_batch);
+                            batch_bytes = 0;
+                            self.encode_and_commit_batch(db, inventory, media, ready, publish)?;
+                            self.maybe_publish(inventory, publish);
+                        }
+                        batch_bytes = batch_bytes.saturating_add(file_bytes);
                         to_batch.push((id, prepared));
                     }
                 }
@@ -325,6 +334,59 @@ impl BuildCtx<'_> {
         Ok(())
     }
 
+    fn publish_batch_stage(
+        &mut self,
+        inventory: &Inventory,
+        media: MediaKind,
+        first_name: &str,
+        emitted_reading: &mut bool,
+        stage: BatchStage<'_>,
+        publish: &mut impl FnMut(Progress),
+    ) {
+        match stage {
+            BatchStage::Reading(file_name) => {
+                if !*emitted_reading || self.last_publish.elapsed() >= Duration::from_millis(100) {
+                    *emitted_reading = true;
+                    let mut counts = inventory.results(&self.query);
+                    counts.complete = false;
+                    counts.active_file = Some(file_name.to_owned());
+                    self.emit_phase(
+                        IndexPhase::Reading {
+                            kind: media,
+                            file: Some(file_name.to_owned()),
+                        },
+                        counts,
+                        true,
+                        publish,
+                    );
+                }
+            }
+            BatchStage::Embedding => {
+                let mut counts = inventory.results(&self.query);
+                counts.complete = false;
+                if !first_name.is_empty() {
+                    counts.active_file = Some(first_name.to_owned());
+                }
+                let phase = self.inference_phase(media);
+                self.emit_phase(phase, counts, true, publish);
+            }
+            BatchStage::EmbeddingProgress { done, total } => {
+                if self.last_publish.elapsed() >= Duration::from_millis(100) {
+                    let mut counts = inventory.results(&self.query);
+                    counts.complete = false;
+                    let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                    counts.active_file = if first_name.is_empty() {
+                        Some(format!("{pct}%"))
+                    } else {
+                        Some(format!("{first_name} · {pct}%"))
+                    };
+                    let phase = self.inference_phase(media);
+                    self.emit_phase(phase, counts, true, publish);
+                }
+            }
+        }
+    }
+
     fn encode_and_commit_batch(
         &mut self,
         db: &mut Index,
@@ -334,6 +396,12 @@ impl BuildCtx<'_> {
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+        // Release SQLite's `BEGIN IMMEDIATE` write lock before performing disk
+        // decoding and HTTP inference so Atlas / Search never contend on SQLite.
+        db.commit_batch()?;
+        self.pending_writes = 0;
+        self.last_commit = Instant::now();
+
         self.encoded_any = true;
         let inputs: Vec<BatchInput<'_>> = items
             .iter()
@@ -352,30 +420,18 @@ impl BuildCtx<'_> {
         let cancel = self.cancel;
         let vision_tokens = self.policy.image_vision_tokens;
         let mut emitted_reading = false;
-        let mut on_stage = |stage: BatchStage<'_>| match stage {
-            BatchStage::Reading(file_name) => {
-                if !emitted_reading || self.last_publish.elapsed() >= Duration::from_millis(100) {
-                    emitted_reading = true;
-                    let mut counts = inventory.results(&self.query);
-                    counts.complete = false;
-                    counts.active_file = Some(file_name.to_owned());
-                    self.emit_phase(
-                        IndexPhase::Reading {
-                            kind: media,
-                            file: Some(file_name.to_owned()),
-                        },
-                        counts,
-                        true,
-                        publish,
-                    );
-                }
-            }
-            BatchStage::Embedding => {
-                let mut counts = inventory.results(&self.query);
-                counts.complete = false;
-                let phase = self.inference_phase(media);
-                self.emit_phase(phase, counts, true, publish);
-            }
+        let first_name = items
+            .first()
+            .map_or_default(|(id, _)| self.tree.name(*id).to_owned());
+        let mut on_stage = |stage: BatchStage<'_>| {
+            self.publish_batch_stage(
+                inventory,
+                media,
+                &first_name,
+                &mut emitted_reading,
+                stage,
+                publish,
+            );
         };
         let encoded_batch: Result<Vec<Result<BatchEncoded>>> = match media {
             MediaKind::Text => {
@@ -396,10 +452,22 @@ impl BuildCtx<'_> {
         let encoded_results = match encoded_batch {
             Ok(results) => results,
             Err(error) => {
-                let _committed = db.commit_batch();
-                return Err(error);
+                if error.downcast_ref::<ModelLoadError>().is_some()
+                    || self.cancel.load(Ordering::Relaxed)
+                {
+                    db.begin_batch()?;
+                    return Err(error);
+                }
+                // Non-fatal batch failure: record each file as skipped and continue
+                // indexing the rest of the library.
+                let msg = format!("{error:#}");
+                items
+                    .iter()
+                    .map(|_| Err(anyhow::anyhow!("{msg}")))
+                    .collect()
             }
         };
+        db.begin_batch()?;
         for ((id, prepared), encoded_res) in items.into_iter().zip(encoded_results) {
             let relative = Path::new(&prepared.key);
             let outcome = self.log.processing(relative, || {
@@ -419,6 +487,10 @@ impl BuildCtx<'_> {
                 self.pending_writes += 1;
             }
         }
+        db.commit_batch()?;
+        db.begin_batch()?;
+        self.pending_writes = 0;
+        self.last_commit = Instant::now();
         Ok(())
     }
 
@@ -537,7 +609,8 @@ pub(crate) fn build(
         };
         drop(db);
         if (ctx.encoded_any || !removed.is_empty()) && !cancel.load(Ordering::Relaxed) {
-            let _refreshed = super::graph::refresh_root_neighbors(store, settings.profile, root);
+            let _refreshed =
+                super::graph::refresh_root_neighbors(store, settings.profile, root, cancel);
         }
         let counts = inventory.results(&query);
         log.event(

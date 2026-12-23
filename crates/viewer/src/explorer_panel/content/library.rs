@@ -1,6 +1,7 @@
 //! One background writer per viewer window. Folder listings come from the same
 //! scan that populated the explorer, including refresh and watcher-driven scans.
 mod controls;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,13 @@ enum QueueState {
     Excluded,
 }
 
+/// Rolling window used to compute live indexing throughput.
+const RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// If no file has finished within this window (e.g., while embedding a large
+/// document or video), hide the stale rate and show live active-file progress.
+const RATE_STALE_AFTER: Duration = Duration::from_secs(4);
+
 struct Source {
     root: PathBuf,
     offline: bool,
@@ -35,24 +43,54 @@ struct Source {
     encoding: bool,
     queue: QueueState,
     phase: Option<IndexPhase>,
-    encode_started: Option<Instant>,
-    encoded_files: usize,
+    recent_completions: VecDeque<(Instant, usize)>,
     counts: Option<Results>,
     error: Option<String>,
 }
 
 impl Source {
+    fn record_completions(&mut self, now: Instant, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.recent_completions.push_back((now, delta));
+        while self
+            .recent_completions
+            .front()
+            .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > RATE_WINDOW)
+        {
+            self.recent_completions.pop_front();
+        }
+    }
+
+    fn files_per_sec_at(&self, now: Instant) -> Option<f64> {
+        let &(last_ts, _) = self.recent_completions.back()?;
+        if now.saturating_duration_since(last_ts) > RATE_STALE_AFTER {
+            return None;
+        }
+        let mut window_files = 0usize;
+        let mut oldest = last_ts;
+        for &(ts, delta) in &self.recent_completions {
+            if now.saturating_duration_since(ts) <= RATE_WINDOW {
+                if window_files == 0 {
+                    oldest = ts;
+                }
+                window_files += delta;
+            }
+        }
+        if window_files < 3 {
+            return None;
+        }
+        let span = now
+            .saturating_duration_since(oldest)
+            .max(Duration::from_millis(1000));
+        let encoded = f64::from(u32::try_from(window_files).unwrap_or(u32::MAX));
+        let rate = encoded / span.as_secs_f64();
+        (rate >= 0.1).then_some(rate)
+    }
+
     fn files_per_sec(&self) -> Option<f64> {
-        if self.encoded_files < 4 {
-            return None;
-        }
-        let elapsed = self.encode_started?.elapsed();
-        if elapsed < Duration::from_millis(1500) {
-            return None;
-        }
-        let encoded = f64::from(u32::try_from(self.encoded_files).unwrap_or(u32::MAX));
-        let rate = encoded / elapsed.as_secs_f64();
-        (rate >= 0.05).then_some(rate)
+        self.files_per_sec_at(Instant::now())
     }
 
     fn eta_text(&self) -> Option<String> {
@@ -263,7 +301,14 @@ impl Library {
                     grouped(done),
                     grouped(counts.total)
                 );
-                if let Some(rate) = source.files_per_sec() {
+                let has_intra_pct = counts
+                    .active_file
+                    .as_deref()
+                    .is_some_and(|f| f.ends_with('%'));
+                if has_intra_pct && let Some(file) = counts.active_file.as_deref() {
+                    text.push_str(" · ");
+                    text.push_str(file);
+                } else if let Some(rate) = source.files_per_sec() {
                     text.push_str(" · ");
                     text.push_str(&format_rate(rate));
                 } else if let Some(file) = counts.active_file.as_deref() {
@@ -389,8 +434,7 @@ impl ExplorerPanel {
                         encoding: false,
                         queue: QueueState::Pending,
                         phase: None,
-                        encode_started: None,
-                        encoded_files: 0,
+                        recent_completions: VecDeque::new(),
                         counts: None,
                         error: None,
                     });
@@ -443,8 +487,7 @@ impl ExplorerPanel {
         let source = &mut library.sources[i];
         source.queue = QueueState::Current;
         source.phase = None;
-        source.encode_started = None;
-        source.encoded_files = 0;
+        source.recent_completions.clear();
         source.counts = None;
         source.error = None;
         let Some(explorer) = self.state.read(cx).explorer() else {
@@ -523,8 +566,7 @@ impl ExplorerPanel {
             source.encoding = update.encoding;
             source.phase = Some(update.phase);
             if update.encoded_delta > 0 {
-                source.encode_started.get_or_insert_with(Instant::now);
-                source.encoded_files += update.encoded_delta;
+                source.record_completions(Instant::now(), update.encoded_delta);
             }
             source.counts = Some(update.counts);
         }
@@ -540,8 +582,7 @@ impl ExplorerPanel {
             .is_some_and(|a| a.stop.load(Ordering::Relaxed));
         if let Some(source) = self.content.library.source(root) {
             source.phase = None;
-            source.encode_started = None;
-            source.encoded_files = 0;
+            source.recent_completions.clear();
             if cancelled {
                 if source.queue != QueueState::Excluded {
                     source.queue = QueueState::Pending;
@@ -592,8 +633,7 @@ impl ExplorerPanel {
                 source.queue = QueueState::Pending;
             }
             source.phase = None;
-            source.encode_started = None;
-            source.encoded_files = 0;
+            source.recent_completions.clear();
             source.counts = None;
             source.error = None;
         }
@@ -661,5 +701,32 @@ mod tests {
         assert_eq!(format_eta(3660.0), "1h 1m");
         assert_eq!(format_rate(14.6), "15/s");
         assert_eq!(format_rate(3.25), "3.2/s");
+    }
+
+    #[test]
+    fn rolling_rate_reports_live_speed_and_clears_when_stalled() {
+        let mut src = Source {
+            root: PathBuf::from("/tmp/lib"),
+            offline: false,
+            dismissed: false,
+            encoding: true,
+            queue: QueueState::Current,
+            phase: None,
+            recent_completions: VecDeque::new(),
+            counts: None,
+            error: None,
+        };
+        let t0 = Instant::now();
+        src.record_completions(t0, 5);
+        src.record_completions(t0 + Duration::from_secs(2), 15);
+        let live = src
+            .files_per_sec_at(t0 + Duration::from_secs(2))
+            .expect("active burst reports rolling throughput");
+        assert!((live - 10.0).abs() < 0.1, "got {live}");
+        // Once > 4s pass with no completions, stale rate clears so active filename shows instead.
+        assert!(
+            src.files_per_sec_at(t0 + Duration::from_secs(7)).is_none(),
+            "stale window must hide misleading throughput"
+        );
     }
 }
