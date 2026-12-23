@@ -1,6 +1,7 @@
 //! One background writer per viewer window. Folder listings come from the same
 //! scan that populated the explorer, including refresh and watcher-driven scans.
 mod controls;
+mod monitor;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,9 +98,84 @@ impl Source {
         Some(now.saturating_duration_since(started))
     }
 
-    fn elapsed_text(&self) -> Option<String> {
-        let secs = self.elapsed_at(Instant::now())?.as_secs_f64();
-        (secs >= 1.0).then(|| format_eta(secs))
+    fn percent_done(&self) -> Option<f32> {
+        match self.phase.as_ref() {
+            Some(IndexPhase::Scanning { scanned, total }) if *total > 0 => {
+                Some(percent(*scanned, *total))
+            }
+            Some(
+                IndexPhase::Checking | IndexPhase::Reading { .. } | IndexPhase::Embedding { .. },
+            ) => {
+                let counts = self.counts.as_ref()?;
+                (counts.total > 0).then(|| percent(counts.indexed + counts.failed, counts.total))
+            }
+            _ => None,
+        }
+    }
+
+    fn active_file_label(&self) -> Option<String> {
+        match self.phase.as_ref() {
+            Some(IndexPhase::Reading { file: Some(f), .. }) => Some(f.clone()),
+            _ => self.counts.as_ref().and_then(|c| c.active_file.clone()),
+        }
+    }
+
+    fn phase_summary(&self) -> String {
+        match self.phase.as_ref() {
+            None => "Preparing index".into(),
+            Some(IndexPhase::Scanning { .. }) => "Scanning files".into(),
+            Some(IndexPhase::Checking) => "Checking cached files".into(),
+            Some(IndexPhase::LoadingModel { label, gpu }) => {
+                let device = if *gpu { "GPU" } else { "CPU" };
+                format!("Loading {label} · {device}")
+            }
+            Some(IndexPhase::Reading { kind, .. }) => format!("Reading {}", kind.plural()),
+            Some(IndexPhase::Embedding { kind, gpu }) => {
+                let device = if *gpu { "GPU" } else { "CPU" };
+                format!("Embedding {} · {device}", kind.plural())
+            }
+            Some(IndexPhase::Finalizing) => "Finalizing index".into(),
+        }
+    }
+
+    /// Compact live telemetry line shown on row 2 of the sidebar activity footer.
+    fn telemetry_line(&self, now: Instant) -> Option<String> {
+        let elapsed = self
+            .elapsed_at(now)
+            .map(|d| d.as_secs_f64())
+            .filter(|&s| s >= 1.0)
+            .map(format_duration);
+        let intra_file = self
+            .counts
+            .as_ref()
+            .and_then(|c| c.active_file.as_deref())
+            .filter(|f| f.ends_with('%'));
+
+        if let Some(active) = intra_file {
+            return Some(match elapsed {
+                Some(el) => format!("{active} · {el} elapsed"),
+                None => active.to_owned(),
+            });
+        }
+
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if let Some(rate) = self.files_per_sec_at(now) {
+            parts.push(format_rate(rate));
+            if let Some(el) = elapsed {
+                parts.push(format!("{el} elapsed"));
+            }
+            if let Some(eta) = self.eta_at(now) {
+                parts.push(format!("~{eta} left"));
+            }
+        } else {
+            if let Some(el) = elapsed {
+                parts.push(format!("{el} elapsed"));
+            }
+            if let Some(file) = self.active_file_label() {
+                parts.push(file);
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     /// Average I/O and inference milliseconds per encoded file over the rolling window.
@@ -148,8 +224,8 @@ impl Source {
         self.files_per_sec_at(Instant::now())
     }
 
-    fn eta_text(&self) -> Option<String> {
-        let rate = self.files_per_sec()?;
+    fn eta_at(&self, now: Instant) -> Option<String> {
+        let rate = self.files_per_sec_at(now)?;
         let counts = self.counts.as_ref()?;
         let done = counts.indexed + counts.failed;
         let remaining = counts.total.saturating_sub(done);
@@ -157,7 +233,7 @@ impl Source {
             return None;
         }
         let secs = f64::from(u32::try_from(remaining).unwrap_or(u32::MAX)) / rate;
-        Some(format_eta(secs))
+        Some(format_duration(secs))
     }
 }
 
@@ -179,8 +255,8 @@ pub(in crate::explorer_panel) fn percent(done: usize, total: usize) -> f32 {
     clippy::cast_sign_loss,
     reason = "seconds is clamped to a finite non-negative ceiling"
 )]
-fn format_eta(seconds: f64) -> String {
-    let total_secs = seconds.clamp(1.0, 86_400.0 * 7.0).round() as u64;
+fn format_duration(seconds: f64) -> String {
+    let total_secs = seconds.clamp(1.0, 86_400.0 * 30.0).round() as u64;
     if total_secs < 60 {
         format!("{total_secs}s")
     } else if total_secs < 3600 {
@@ -189,15 +265,23 @@ fn format_eta(seconds: f64) -> String {
         if secs == 0 {
             format!("{mins}m")
         } else {
-            format!("{mins}m {secs}s")
+            format!("{mins}m {secs:02}s")
         }
-    } else {
+    } else if total_secs < 86_400 {
         let hours = total_secs / 3600;
         let mins = (total_secs % 3600) / 60;
         if mins == 0 {
             format!("{hours}h")
         } else {
-            format!("{hours}h {mins}m")
+            format!("{hours}h {mins:02}m")
+        }
+    } else {
+        let days = total_secs / 86_400;
+        let hours = (total_secs % 86_400) / 3600;
+        if hours == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d {hours}h")
         }
     }
 }
@@ -214,6 +298,7 @@ struct Active {
     root: PathBuf,
     stop: Arc<AtomicBool>,
     listening: Arc<AtomicBool>,
+    _ticker: Option<gpui_kit::Task<()>>,
 }
 
 impl Drop for Active {
@@ -272,38 +357,21 @@ impl Library {
         Some((active, source))
     }
 
-    pub(super) fn progress_bar(&self) -> Option<ActivityBar> {
-        if self.paused {
-            return None;
-        }
-        let (_, source) = self.active_source()?;
-        match source.phase.as_ref() {
-            None
-            | Some(
-                IndexPhase::LoadingModel { .. }
-                | IndexPhase::Finalizing
-                | IndexPhase::Scanning { total: 0, .. },
-            ) => Some(ActivityBar::Indeterminate),
-            Some(IndexPhase::Scanning { scanned, total }) => {
-                Some(ActivityBar::Determinate(percent(*scanned, *total)))
-            }
-            Some(
-                IndexPhase::Checking | IndexPhase::Reading { .. } | IndexPhase::Embedding { .. },
-            ) => {
-                let counts = source.counts.as_ref()?;
-                if counts.total == 0 {
-                    Some(ActivityBar::Indeterminate)
-                } else {
-                    Some(ActivityBar::Determinate(percent(
-                        counts.indexed + counts.failed,
-                        counts.total,
-                    )))
-                }
-            }
-        }
+    pub(super) fn is_actively_indexing(&self) -> bool {
+        !self.paused && self.active_source().is_some()
     }
 
-    fn status(&self) -> Option<String> {
+    fn has_unfinished_sources(&self) -> bool {
+        self.sources.iter().any(|s| {
+            !s.offline
+                && s.queue != QueueState::Excluded
+                && s.counts.as_ref().is_none_or(|c| !c.complete)
+        })
+    }
+
+    /// Concise primary status line shown on row 1 of the sidebar activity footer
+    /// (paired with row 2's live rate/elapsed/ETA telemetry strip).
+    fn primary_status(&self) -> Option<String> {
         let (active, source) = self.active_source()?;
         let name = active
             .root
@@ -334,117 +402,58 @@ impl Library {
                     grouped(counts.total)
                 ))
             }
-            IndexPhase::Reading { kind, file } => {
+            IndexPhase::Reading { kind, .. } => {
                 let counts = source.counts.as_ref()?;
                 let done = counts.indexed + counts.failed;
-                let mut text = format!(
+                Some(format!(
                     "Reading {} · {} / {}",
                     kind.plural(),
                     grouped(done),
                     grouped(counts.total)
-                );
-                if let Some(file) = file.as_deref().or(counts.active_file.as_deref()) {
-                    text.push_str(" · ");
-                    text.push_str(file);
-                }
-                Some(text)
+                ))
             }
             IndexPhase::Embedding { kind, .. } => {
                 let counts = source.counts.as_ref()?;
                 let done = counts.indexed + counts.failed;
-                let mut text = format!(
+                Some(format!(
                     "Indexing {} · {} / {}",
                     kind.plural(),
                     grouped(done),
                     grouped(counts.total)
-                );
-                let has_intra_pct = counts
-                    .active_file
-                    .as_deref()
-                    .is_some_and(|f| f.ends_with('%'));
-                if has_intra_pct && let Some(file) = counts.active_file.as_deref() {
-                    text.push_str(" · ");
-                    text.push_str(file);
-                } else if let Some(rate) = source.files_per_sec() {
-                    text.push_str(" · ");
-                    text.push_str(&format_rate(rate));
-                } else if let Some(file) = counts.active_file.as_deref() {
-                    text.push_str(" · ");
-                    text.push_str(file);
-                }
-                Some(text)
+                ))
             }
         }
     }
 
-    fn detail_tooltip(&self) -> Option<String> {
-        let (active, source) = self.active_source()?;
-        let name = active
-            .root
-            .file_name()
-            .unwrap_or(active.root.as_os_str())
-            .to_string_lossy();
-        let phase_line = match source.phase.as_ref() {
-            None => format!("{name} — Preparing index"),
-            Some(IndexPhase::Scanning { scanned, total }) if *total > 0 => format!(
-                "{name} — Scanning files ({} of {})",
-                grouped(*scanned),
-                grouped(*total)
-            ),
-            Some(IndexPhase::Scanning { .. }) => format!("{name} — Scanning files"),
-            Some(IndexPhase::Checking) => format!("{name} — Checking cached files"),
-            Some(IndexPhase::LoadingModel { label, gpu }) => {
-                let device = if *gpu { "GPU" } else { "CPU" };
-                format!("{name} — Starting {label} on {device}")
+    pub(super) fn progress_bar(&self) -> Option<ActivityBar> {
+        if self.paused {
+            return None;
+        }
+        let (_, source) = self.active_source()?;
+        match source.phase.as_ref() {
+            None
+            | Some(
+                IndexPhase::LoadingModel { .. }
+                | IndexPhase::Finalizing
+                | IndexPhase::Scanning { total: 0, .. },
+            ) => Some(ActivityBar::Indeterminate),
+            Some(IndexPhase::Scanning { scanned, total }) => {
+                Some(ActivityBar::Determinate(percent(*scanned, *total)))
             }
-            Some(IndexPhase::Reading { kind, .. }) => {
-                format!("{name} — Reading & decoding {}", kind.plural())
-            }
-            Some(IndexPhase::Embedding { kind, gpu }) => {
-                let device = if *gpu { "GPU" } else { "CPU" };
-                format!("{name} — Embedding {} on {device}", kind.plural())
-            }
-            Some(IndexPhase::Finalizing) => format!("{name} — Finalizing index"),
-        };
-        let mut lines = vec![phase_line];
-        if let Some(counts) = source.counts.as_ref()
-            && counts.total > 0
-        {
-            let done = counts.indexed + counts.failed;
-            let pct = percent(done, counts.total);
-            let mut progress =
-                format!("{} of {} ({pct:.0}%)", grouped(done), grouped(counts.total));
-            if let Some(rate) = source.files_per_sec() {
-                progress.push_str(" · ");
-                progress.push_str(&format_rate(rate));
-            }
-            if let Some(eta) = source.eta_text() {
-                progress.push_str(" · ~");
-                progress.push_str(&eta);
-                progress.push_str(" left");
-            }
-            if let Some(elapsed) = source.elapsed_text() {
-                progress.push_str(" · ");
-                progress.push_str(&elapsed);
-                progress.push_str(" elapsed");
-            }
-            lines.push(progress);
-            if let Some((io_ms, infer_ms)) = source.stage_ms_per_file(Instant::now())
-                && (io_ms > 0 || infer_ms > 0)
-            {
-                lines.push(format!(
-                    "Pipeline: I/O {io_ms} ms/file · Model {infer_ms} ms/file"
-                ));
-            }
-            let active_file = match source.phase.as_ref() {
-                Some(IndexPhase::Reading { file: Some(f), .. }) => Some(f.as_str()),
-                _ => counts.active_file.as_deref(),
-            };
-            if let Some(file) = active_file {
-                lines.push(format!("Current: {file}"));
+            Some(
+                IndexPhase::Checking | IndexPhase::Reading { .. } | IndexPhase::Embedding { .. },
+            ) => {
+                let counts = source.counts.as_ref()?;
+                if counts.total == 0 {
+                    Some(ActivityBar::Indeterminate)
+                } else {
+                    Some(ActivityBar::Determinate(percent(
+                        counts.indexed + counts.failed,
+                        counts.total,
+                    )))
+                }
             }
         }
-        Some(lines.join("\n"))
     }
 }
 
@@ -477,6 +486,31 @@ impl ExplorerPanel {
             self.schedule_library(cx);
             cx.notify();
         }
+    }
+
+    /// Moves `root` to the front of the indexing queue (and switches immediately
+    /// if another folder is currently running).
+    pub(super) fn prioritize_folder(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if let Some(source) = self.content.library.source(root)
+            && source.queue != QueueState::Excluded
+        {
+            source.queue = QueueState::Pending;
+            source.error = None;
+            source.dismissed = false;
+        }
+        self.content.library.preferred = Some(root.to_path_buf());
+        if self
+            .content
+            .library
+            .active
+            .as_ref()
+            .is_some_and(|a| a.root.as_path() != root)
+        {
+            self.content.library.stop();
+        } else {
+            self.schedule_library(cx);
+        }
+        cx.notify();
     }
 
     /// Points the background indexer at the folder currently open in the viewer
@@ -587,12 +621,9 @@ impl ExplorerPanel {
         let owner = root.clone();
         let listening = Arc::new(AtomicBool::new(self.content.search_listening));
         let stop = Arc::new(AtomicBool::new(false));
+        let worker_listening = Arc::clone(&listening);
+        let worker_stop = Arc::clone(&stop);
         let priority = library.priority_focus.clone();
-        library.active = Some(Active {
-            root: root.clone(),
-            stop: Arc::clone(&stop),
-            listening: Arc::clone(&listening),
-        });
         let settings = self.content.search_settings;
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         library
@@ -603,8 +634,8 @@ impl ExplorerPanel {
                     settings,
                     &tree,
                     &owner,
-                    &stop,
-                    &listening,
+                    &worker_stop,
+                    &worker_listening,
                     Some(&priority),
                     |progress| {
                         let _alive = tx.unbounded_send(Ok(Some(progress)));
@@ -613,6 +644,13 @@ impl ExplorerPanel {
                 let _done = tx.unbounded_send(result.map(|()| None).map_err(|e| format!("{e:#}")));
             })
             .detach();
+        let ticker = Self::spawn_elapsed_ticker(cx);
+        self.content.library.active = Some(Active {
+            root: root.clone(),
+            stop: Arc::clone(&stop),
+            listening: Arc::clone(&listening),
+            _ticker: Some(ticker),
+        });
         self.sync_priority_focus(cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -635,6 +673,27 @@ impl ExplorerPanel {
         })
         .detach();
         cx.notify();
+    }
+
+    fn spawn_elapsed_ticker(cx: &mut Context<Self>) -> gpui_kit::Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.content.library.active.is_some() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
     }
 
     fn library_progress(&mut self, root: &Path, update: Progress, cx: &mut Context<Self>) {
@@ -795,31 +854,39 @@ mod tests {
         assert!((percent(0, 0) - 0.0).abs() < f32::EPSILON);
         assert!((percent(50, 200) - 25.0).abs() < 0.01);
         assert!((percent(250, 200) - 100.0).abs() < f32::EPSILON);
-        assert_eq!(format_eta(14.4), "14s");
-        assert_eq!(format_eta(120.0), "2m");
-        assert_eq!(format_eta(125.0), "2m 5s");
-        assert_eq!(format_eta(3660.0), "1h 1m");
+        assert_eq!(format_duration(14.4), "14s");
+        assert_eq!(format_duration(120.0), "2m");
+        assert_eq!(format_duration(125.0), "2m 05s");
+        assert_eq!(format_duration(3660.0), "1h 01m");
+        assert_eq!(format_duration(93_600.0), "1d 2h");
         assert_eq!(format_rate(14.6), "15/s");
         assert_eq!(format_rate(3.25), "3.2/s");
     }
 
     #[test]
     fn rolling_rate_reports_live_speed_and_clears_when_stalled() {
+        let t0 = Instant::now();
         let mut src = Source {
             root: PathBuf::from("/tmp/lib"),
             offline: false,
             dismissed: false,
             encoding: true,
             queue: QueueState::Current,
-            phase: None,
-            run_started: Some(Instant::now()),
+            phase: Some(IndexPhase::Embedding {
+                kind: crate::search::MediaKind::Image,
+                gpu: true,
+            }),
+            run_started: Some(t0),
             recent_completions: VecDeque::new(),
             recent_timings: VecDeque::new(),
-            counts: None,
+            counts: Some(Results {
+                indexed: 20,
+                total: 120,
+                active_file: Some("IMG_0020.png".into()),
+                ..Results::default()
+            }),
             error: None,
         };
-        let t0 = Instant::now();
-        src.run_started = Some(t0);
         src.record_completions(t0, 5);
         src.record_completions(t0 + Duration::from_secs(2), 15);
         src.record_timing(
@@ -843,10 +910,18 @@ mod tests {
             src.elapsed_at(t0 + Duration::from_secs(12)),
             Some(Duration::from_secs(12))
         );
-        // Once > 4s pass with no completions, stale rate clears so active filename shows instead.
+        assert_eq!(
+            src.telemetry_line(t0 + Duration::from_secs(2)).as_deref(),
+            Some("10/s · 2s elapsed · ~10s left")
+        );
+        // Once > 4s pass with no completions, stale rate clears so active filename + elapsed show instead.
         assert!(
             src.files_per_sec_at(t0 + Duration::from_secs(7)).is_none(),
             "stale window must hide misleading throughput"
+        );
+        assert_eq!(
+            src.telemetry_line(t0 + Duration::from_secs(7)).as_deref(),
+            Some("7s elapsed · IMG_0020.png")
         );
     }
 }

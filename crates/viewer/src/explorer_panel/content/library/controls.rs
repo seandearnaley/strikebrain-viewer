@@ -4,13 +4,12 @@ use crate::explorer_panel::content::storage::Remove;
 use crate::explorer_panel::grouped;
 use crate::search::{IndexPhase, StoredIndex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, prelude::FluentBuilder as _,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -32,6 +31,10 @@ impl ExplorerPanel {
 
     pub(in crate::explorer_panel) fn library_progress_bar(&self) -> Option<ActivityBar> {
         self.content.library.progress_bar()
+    }
+
+    pub(in crate::explorer_panel) fn library_is_active(&self) -> bool {
+        self.content.library.is_actively_indexing()
     }
 
     fn issue_summary(source: &super::Source) -> (String, String) {
@@ -76,7 +79,10 @@ impl ExplorerPanel {
     ) -> Option<AnyElement> {
         let library = &self.content.library;
         if library.paused {
-            return None;
+            return self.paused_indexing_strip(cx);
+        }
+        if let Some(active_strip) = self.active_indexing_strip(cx) {
+            return Some(active_strip);
         }
         let issue = library.sources.iter().find(|s| {
             !s.dismissed
@@ -84,22 +90,10 @@ impl ExplorerPanel {
                     || s.counts
                         .as_ref()
                         .is_some_and(|r| r.complete && r.failed > 0))
-        });
-        let activity = library.status();
-        let active_running = activity.is_some();
-        let retry_root = activity
-            .is_none()
-            .then(|| issue.filter(|s| s.error.is_some()).map(|s| s.root.clone()))
-            .flatten();
-        let dismiss = activity
-            .is_none()
-            .then(|| issue.map(|s| s.root.clone()))
-            .flatten();
-        let issue_text = issue.map(Self::issue_summary);
-        let detail_tooltip = library
-            .detail_tooltip()
-            .or_else(|| issue_text.as_ref().map(|(_, tip)| tip.clone()));
-        let label = activity.or_else(|| issue_text.map(|(text, _)| text))?;
+        })?;
+        let retry_root = issue.error.as_ref().map(|_| issue.root.clone());
+        let dismiss = issue.root.clone();
+        let (label, tip) = Self::issue_summary(issue);
         Some(
             h_flex()
                 .id("library-activity-row")
@@ -107,19 +101,14 @@ impl ExplorerPanel {
                 .flex_1()
                 .items_center()
                 .gap_1p5()
-                .when(active_running, |row| {
-                    row.child(Spinner::new().xsmall().color(cx.theme().muted_foreground))
-                })
                 .child(crate::title_bar::activity_label(
                     "library-activity",
                     label.into(),
                     cx,
                 ))
-                .when_some(detail_tooltip, |row, tip| {
-                    row.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .children(retry_root.map(|root| Self::footer_retry_button(root, cx)))
-                .children(dismiss.map(|root| {
+                .child(
                     Button::new("dismiss-library-notice")
                         .xsmall()
                         .ghost()
@@ -127,12 +116,12 @@ impl ExplorerPanel {
                         .accessibility_label("Dismiss indexing notice")
                         .tooltip("Dismiss notice")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(source) = this.content.library.source(&root) {
+                            if let Some(source) = this.content.library.source(&dismiss) {
                                 source.dismissed = true;
                             }
                             cx.notify();
-                        }))
-                }))
+                        })),
+                )
                 .into_any_element(),
         )
     }
@@ -323,7 +312,7 @@ impl ExplorerPanel {
 }
 
 impl super::Source {
-    fn status(&self, paused: bool) -> String {
+    pub(super) fn status(&self, paused: bool) -> String {
         if self.offline {
             "Unavailable".into()
         } else if self.queue == QueueState::Excluded {

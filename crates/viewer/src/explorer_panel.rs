@@ -680,12 +680,14 @@ impl ExplorerPanel {
         let progress_bar = self
             .library_progress_bar()
             .or_else(|| self.download_progress_bar());
+        let multi_row = self.library_is_active();
         h_flex()
             .id("sidebar-footer")
             .test_support()
             .relative()
             .flex_shrink_0()
-            .h_7()
+            .when(multi_row, |f| f.min_h(px(44.)).py_1())
+            .when(!multi_row, Styled::h_7)
             .px_2()
             .gap_1()
             .items_center()
