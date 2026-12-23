@@ -59,3 +59,23 @@ fn the_engine_has_no_ui_dependency() {
          return plain data for it to draw."
     );
 }
+
+#[test]
+fn gpui_comes_only_through_the_kit() {
+    let locked = locked();
+    let direct: Vec<_> = locked
+        .iter()
+        .filter(|(package, _)| !is_gpui(package))
+        .flat_map(|(package, dependencies)| {
+            dependencies
+                .iter()
+                .filter(|dependency| is_gpui(dependency) && *dependency != "gpui-kit")
+                .map(move |dependency| format!("{package} depends on {dependency}"))
+        })
+        .collect();
+    assert!(
+        direct.is_empty(),
+        "{direct:?}. Depend on gpui-kit alone, which pins the GPUI it is built on: GPUI's items \
+         are at `gpui_kit::`, and its other crates at `gpui_kit::{{base, component, platform, assets}}`."
+    );
+}

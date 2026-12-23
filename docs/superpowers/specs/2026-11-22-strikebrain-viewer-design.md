@@ -44,7 +44,6 @@ Rules for every dependency:
 
 - "Latest" means the newest stable release on crates.io on the day the crate is added. `Cargo.lock` is committed.
 - Check the current docs and source before using an API. GPUI is pre-1.0 and both release often. Never translate an API from memory, from React, or from an older GPUI example.
-- Application code depends on `gpui-kit` alone for UI. It never lists a GPUI crate directly.
 - Add a crate only when the standard library or an existing dependency does not cover the need.
 
 ## Repository layout
