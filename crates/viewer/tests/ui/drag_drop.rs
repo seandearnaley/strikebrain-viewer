@@ -14,7 +14,7 @@ use viewer::{AppState, ExternalDragProbe, Launch, SAVE_DELAY, Session, StateStor
 
 use crate::{
     click, dispatch, folder, labels, name_of, node, node_at, open_app, open_app_with_session,
-    press, read, row, rows_now, type_query, under,
+    press, read, row, rows_now, type_query,
 };
 
 fn drop_paths_at(
@@ -339,7 +339,7 @@ fn a_dropped_finder_alias_opens_its_target_and_a_broken_alias_reports_error(
     // Dropping the Finder alias adds the resolved folder, not the alias file itself (STR-60).
     assert_eq!(
         rows_now(cx, handle),
-        under(target_dir.path(), &["inside.txt"])
+        crate::under(target_dir.path(), &["inside.txt"])
     );
 
     // A broken Finder alias whose target was deleted shows an unreadable warning row
