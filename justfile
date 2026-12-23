@@ -14,11 +14,12 @@ check: lint && cov deps
     cargo test --workspace --doc
     cargo doc --workspace --no-deps
 
-# Format, spelling and lints. The pre-commit hook runs this.
+# Format, spelling, workflows and lints. The pre-commit hook runs this.
 [env("CARGO_BUILD_WARNINGS", "deny")]
 lint:
     cargo fmt --all --check
     typos
+    zizmor --offline .github
     cargo clippy --workspace --all-targets
 
 # Explorer line coverage with uncovered lines listed; fails under 90%.
@@ -204,7 +205,7 @@ fetch-llama:
 bundle: fetch-llama
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build --release --locked -p viewer
+    cargo auditable build --release --locked -p viewer
     version=$(cargo pkgid -p viewer | sed 's/.*[#@]//')
     app="target/release/bundle/osx/Strikebrain Viewer.app"
     rm -rf "$app"
@@ -291,7 +292,7 @@ dmg: bundle
 linux-packages: fetch-llama
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build --release --locked -p viewer
+    cargo auditable build --release --locked -p viewer
     version=$(cargo pkgid -p viewer | sed 's/.*[#@]//')
     out=target/release/bundle
     id=ai.brainstrike.viewer
@@ -360,7 +361,7 @@ windows-packages: fetch-llama
     #!pwsh
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $true
-    cargo build --release --locked -p viewer
+    cargo auditable build --release --locked -p viewer
     $version = (cargo pkgid -p viewer) -replace '.*[#@]'
     $out = Join-Path (Get-Location) 'target\release\bundle'
     $name = "strikebrain-viewer-$version-windows-x64"
@@ -383,5 +384,5 @@ windows-packages: fetch-llama
 
 # Install the pinned tools and the pre-commit hook. Needs cargo-binstall.
 setup:
-    cargo binstall --no-confirm --locked just@1.59.0 typos-cli@1.52.2 cargo-nextest@0.9.152 cargo-llvm-cov@0.9.2 cargo-deny@0.22.0 cargo-shear@1.14.1 bacon@3.26.0
+    cargo binstall --no-confirm --locked just@1.59.0 typos-cli@1.52.2 cargo-nextest@0.9.152 cargo-llvm-cov@0.9.2 cargo-deny@0.22.0 cargo-shear@1.14.1 cargo-auditable@0.7.8 zizmor@1.33.1 bacon@3.26.0
     git config core.hooksPath .githooks

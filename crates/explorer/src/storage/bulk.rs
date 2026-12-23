@@ -58,6 +58,13 @@ pub(super) struct SeenHardlinks {
 impl SeenHardlinks {
     /// Returns the deduplicated [`SizePair`]: for a hardlink whose `(dev, ino)`
     /// was already counted, `allocated` is zeroed while `logical` is preserved.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "hardlink deduplication tracks (dev, ino) state on Unix only"
+        )
+    )]
     pub(super) fn deduplicate(&self, measured: MeasuredFile) -> SizePair {
         #[cfg(unix)]
         if let Some(key) = measured.hardlink {

@@ -1,4 +1,4 @@
-//! Cross-platform volume/partition space stats using `fs2`.
+//! Cross-platform volume/partition space stats using `fs4`.
 
 use std::path::Path;
 
@@ -18,7 +18,7 @@ pub(super) struct VolumeInfo {
 impl VolumeInfo {
     /// Queries the volume holding `path`. Returns `None` if unavailable or zero-sized.
     pub(super) fn query(path: &Path) -> Option<Self> {
-        let stats = fs2::statvfs(path).ok()?;
+        let stats = fs4::statvfs(path).ok()?;
         let total = stats.total_space();
         if total == 0 {
             return None;

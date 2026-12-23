@@ -39,7 +39,7 @@ Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
 | Watch: Clippy on save; `n` nextest, ctrl-j other jobs | `bacon` |
 | Tools and git hook in a fresh clone | `just setup` |
 
-CI (`.github/workflows/ci.yml`) runs `just check` on macOS for every pull request and push to `main`, and builds and tests on Linux and Windows.
+CI (`.github/workflows/ci.yml`) runs `just check` on macOS for every pull request and push to `main`, and runs Clippy, builds and tests on Linux and Windows. `.github/dependabot.yml` opens grouped weekly dependency PRs (respecting the 7-day publish-age cooldown in `.cargo/config.toml` and leaving pinned `gpui-kit` alone).
 
 ## Releasing
 
@@ -68,7 +68,7 @@ To renew: a new Developer ID certificate means a new `MACOS_APPLICATION_P12`, `M
 
 Iterate on the narrowest check. Engine work needs only the engine tests.
 
-`just check` stops at the first failure. In order: `cargo fmt --check`, `typos`, Clippy on all targets, Clippy on the production feature set (`-p viewer --lib --bins`, without test-support), nextest with the `ci` profile, doc-tests (nextest skips them), `cargo doc` (broken doc links), engine coverage, `cargo shear` (unused dependencies and source files no module includes), `cargo deny check` (advisories, licenses, bans, sources; fetches the RustSec database). It sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it; plain `cargo` commands only warn, so you can iterate.
+`just check` stops at the first failure. In order: `cargo fmt --check`, `typos`, `zizmor --offline .github`, Clippy on all targets, Clippy on the production feature set (`-p viewer --lib --bins`, without test-support), nextest with the `ci` profile, doc-tests (nextest skips them), `cargo doc` (broken doc links), engine coverage, `cargo shear` (unused dependencies and source files no module includes), `cargo deny check` (advisories, licenses, bans, sources; fetches the RustSec database). It sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it; plain `cargo` commands only warn, so you can iterate. Release recipes build through `cargo auditable build` so shipped binaries embed their dependency tree.
 
 Lints live in the root `Cargo.toml` (`[workspace.lints]`, one comment per non-obvious choice) and `clippy.toml`. Tests may `unwrap` and `panic`; elsewhere return errors or use `expect("why it cannot fail")`. `std::thread::sleep` is banned: in tests, drive time with the GPUI executor's timer and clock.
 
@@ -119,6 +119,8 @@ Pinned like the toolchain; upgrading one is its own change. `just setup` install
 | cargo-llvm-cov | 0.9.2 | `justfile` (`cov`) |
 | cargo-shear | 1.14.1 | none |
 | cargo-deny | 0.22.0 | `deny.toml` |
+| cargo-auditable | 0.7.8 | `justfile` (release builds) |
+| zizmor | 1.33.1 | `justfile` (`lint`) |
 | bacon | 3.26.0 | `bacon.toml` |
 
 ## Build times
