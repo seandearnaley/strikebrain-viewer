@@ -27,6 +27,17 @@ lint:
 cov:
     cargo llvm-cov nextest -p explorer --fail-under-lines 90 --show-missing-lines
 
+# Line coverage report for viewer's non-UI logic (audio, persist, search, update, video);
+# informational, not part of `check`.
+[env("CARGO_BUILD_WARNINGS", "deny")]
+cov-viewer:
+    cargo llvm-cov nextest -p viewer --lib --ignore-filename-regex 'crates[\\/]viewer[\\/]src[\\/]((app|assets|columns|context_menu|explorer_panel|keys|launch|lib|main|menus|row|stage|state|theme|title_bar)(\.rs|[\\/])|search[\\/]parity_bench\.rs|update[\\/]test_server\.rs|.*[\\/]tests\.rs)'
+
+# Mutation testing over pure engine and non-UI viewer logic (`.cargo/mutants.toml`);
+# not part of `check`. Pass flags such as `-p explorer` or `--in-diff <file>`.
+mutants *args:
+    cargo mutants {{args}}
+
 # Engine benchmarks against the design's budgets; not part of `check`. Pass a
 # filter such as `filter` to run one group. Set EXPLORER_SCAN_ROOT to a large
 # folder (a brainstrike checkout) to bench real scans.
@@ -384,5 +395,5 @@ windows-packages: fetch-llama
 
 # Install the pinned tools and the pre-commit hook. Needs cargo-binstall.
 setup:
-    cargo binstall --no-confirm --locked just@1.60.0 typos-cli@1.53.0 cargo-nextest@0.9.154 cargo-llvm-cov@0.9.4 cargo-deny@0.22.3 cargo-shear@1.14.1 cargo-auditable@0.7.8 zizmor@1.33.1 bacon@3.27.0
+    cargo binstall --no-confirm --locked just@1.60.0 typos-cli@1.53.0 cargo-nextest@0.9.154 cargo-llvm-cov@0.9.4 cargo-deny@0.22.3 cargo-shear@1.14.1 cargo-auditable@0.7.8 zizmor@1.33.1 cargo-mutants@27.1.0 bacon@3.27.0
     git config core.hooksPath .githooks
