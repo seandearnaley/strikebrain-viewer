@@ -249,13 +249,20 @@ pub(crate) fn plan_launch_resolved(
     let mut resolved_files = Vec::new();
     let mut resolved_folders = Vec::new();
     for path in paths {
-        let resolved = resolve(&path);
-        if resolved.is_file() {
-            resolved_files.push((resolved, true));
-            files.push(path);
-        } else {
-            resolved_folders.push((resolved, false));
-            folders.push(path);
+        match resolve_open_path(&path) {
+            ResolvedOpen::Path(resolved) => {
+                if resolved.is_file() {
+                    resolved_files.push((resolved, true));
+                    files.push(path);
+                } else {
+                    resolved_folders.push((resolved, false));
+                    folders.push(path);
+                }
+            }
+            ResolvedOpen::BrokenAlias { path: alias, .. } => {
+                resolved_folders.push((alias, false));
+                folders.push(path);
+            }
         }
     }
     let (mut open, mut resolved_open): (Vec<PathBuf>, Vec<(PathBuf, bool)>) = if folders.is_empty()
@@ -302,6 +309,64 @@ pub(crate) fn plan_launch_resolved(
         smart_views: saved.smart_views,
     };
     (plan, resolved_open)
+}
+
+/// Result of resolving an externally opened or dropped path (including macOS
+/// Finder aliases).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedOpen {
+    /// Canonical (or best-effort absolute) target path ready to open.
+    Path(PathBuf),
+    /// A macOS Finder alias whose target could not be resolved without UI or
+    /// mounting volumes; keeps the alias's path and the OS error message.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "Finder aliases exist on macOS only")
+    )]
+    BrokenAlias { path: PathBuf, error: String },
+}
+
+/// Resolves an externally opened or dropped path (drop, Dock icon, Open With,
+/// or command line), following macOS Finder aliases without showing UI or
+/// mounting remote volumes (`STR-60`).
+pub(crate) fn resolve_open_path(path: &Path) -> ResolvedOpen {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(alias_result) = resolve_macos_alias(path) {
+            return match alias_result {
+                Ok(target) => ResolvedOpen::Path(resolve(&target)),
+                Err(error) => ResolvedOpen::BrokenAlias {
+                    path: resolve(path),
+                    error,
+                },
+            };
+        }
+    }
+    ResolvedOpen::Path(resolve(path))
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_alias(path: &Path) -> Option<Result<PathBuf, String>> {
+    use objc2_foundation::{NSString, NSURL, NSURLBookmarkResolutionOptions};
+
+    // Only regular files can be Finder aliases; directories and symlinks are
+    // handled directly by `resolve` / `explorer::canonical`.
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let path_str = path.to_str()?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+    let options =
+        NSURLBookmarkResolutionOptions::WithoutUI | NSURLBookmarkResolutionOptions::WithoutMounting;
+    match NSURL::URLByResolvingAliasFileAtURL_options_error(&url, options) {
+        Ok(resolved_url) => {
+            let resolved_str = resolved_url.path()?.to_string();
+            let resolved_path = PathBuf::from(resolved_str);
+            (resolved_path != path).then_some(Ok(resolved_path))
+        }
+        Err(err) => Some(Err(err.localizedDescription().to_string())),
+    }
 }
 
 /// `path` made absolute and canonical as far as it exists: a folder that is

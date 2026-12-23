@@ -466,6 +466,8 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     };
     let muted = cx.theme().muted_foreground;
     let hover = cx.theme().muted;
+    let drag = (tree.is_joined() || tree.root_path().is_absolute())
+        .then(|| crate::drag::DraggedItems::for_node(state.clone(), generation, id, false));
     columns::line()
         .id(("folder-entry", id.index()))
         .test_support()
@@ -506,6 +508,10 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
             )
         })
         .on_click(open)
+        .when_some(drag, |row, drag| {
+            row.on_drag(drag, crate::drag::preview)
+                .external_drag_payload(crate::drag::external_payload)
+        })
         .context_menu(move |menu, _, cx| {
             crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
         })

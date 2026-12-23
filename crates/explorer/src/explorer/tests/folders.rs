@@ -608,3 +608,83 @@ fn a_folder_added_takes_in_a_file_opened_on_its_own_with_its_check() {
     assert!(explorer.is_selected(b));
     assert_eq!(map.get(top), Some(b));
 }
+
+#[test]
+fn move_folder_reorders_top_level_folders_and_preserves_checks_and_current() {
+    let a_root = PathBuf::from(abs("/alpha"));
+    let b_root = PathBuf::from(abs("/beta"));
+    let c_root = PathBuf::from(abs("/gamma"));
+    let mut explorer = Explorer::empty();
+    explorer
+        .add_folder(
+            &Tree::from_paths_at(&a_root, &[("a.txt", 1)]).unwrap(),
+            0,
+            None,
+        )
+        .unwrap();
+    explorer
+        .add_folder(
+            &Tree::from_paths_at(&b_root, &[("b.txt", 1)]).unwrap(),
+            1,
+            None,
+        )
+        .unwrap();
+    explorer
+        .add_folder(
+            &Tree::from_paths_at(&c_root, &[("c.txt", 1)]).unwrap(),
+            2,
+            None,
+        )
+        .unwrap();
+
+    let a_file = explorer.tree().find_abs(&a_root.join("a.txt")).unwrap();
+    let c_file = explorer.tree().find_abs(&c_root.join("c.txt")).unwrap();
+    explorer.toggle_check(a_file);
+    explorer.toggle_check(c_file);
+    let top_c = explorer.tree().find_abs(&c_root).unwrap();
+    // Moving a non-top-level node or moving to the same index is a no-op.
+    assert!(explorer.move_folder(a_file, 0, Some(a_file)).is_none());
+    assert!(explorer.move_folder(top_c, 2, Some(a_file)).is_none());
+    assert!(explorer.move_folder(top_c, 99, Some(a_file)).is_none());
+
+    // Move gamma to the front (index 0): order becomes gamma, alpha, beta.
+    let (map, current) = explorer.move_folder(top_c, 0, Some(a_file)).unwrap();
+    let order: Vec<&str> = explorer
+        .tree()
+        .folders()
+        .map(|id| explorer.tree().name(id))
+        .collect();
+    assert_eq!(order, vec!["gamma", "alpha", "beta"]);
+    let new_a = explorer.tree().find_abs(&a_root.join("a.txt")).unwrap();
+    let new_c = explorer.tree().find_abs(&c_root.join("c.txt")).unwrap();
+    assert_eq!(current, Some(new_a));
+    assert_eq!(map.get(a_file), Some(new_a));
+    assert!(explorer.is_selected(new_a));
+    assert!(explorer.is_selected(new_c));
+
+    // Moving gamma to slot 0 or slot 1 is a no-op (both keep it at the front).
+    let top_c_moved = explorer.tree().find_abs(&c_root).unwrap();
+    assert!(explorer.move_folder(top_c_moved, 0, current).is_none());
+    assert!(explorer.move_folder(top_c_moved, 1, current).is_none());
+
+    // Move gamma before beta (slot 2): order becomes alpha, gamma, beta.
+    let (_, current) = explorer.move_folder(top_c_moved, 2, current).unwrap();
+    let order: Vec<&str> = explorer
+        .tree()
+        .folders()
+        .map(|id| explorer.tree().name(id))
+        .collect();
+    assert_eq!(order, vec!["alpha", "gamma", "beta"]);
+
+    // Move gamma to the end (slot 3): order becomes alpha, beta, gamma.
+    let top_c_middle = explorer.tree().find_abs(&c_root).unwrap();
+    let (_, current) = explorer.move_folder(top_c_middle, 3, current).unwrap();
+    let order: Vec<&str> = explorer
+        .tree()
+        .folders()
+        .map(|id| explorer.tree().name(id))
+        .collect();
+    assert_eq!(order, vec!["alpha", "beta", "gamma"]);
+    let final_a = explorer.tree().find_abs(&a_root.join("a.txt")).unwrap();
+    assert_eq!(current, Some(final_a));
+}

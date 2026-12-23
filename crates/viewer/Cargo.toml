@@ -82,6 +82,14 @@ ureq = { version = "3.6.0", default-features = false, features = ["platform-veri
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+# Resolves macOS Finder aliases via NSURL without UI or volume mounting.
+# GPUI's macOS backend already builds this crate.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString", "NSURL"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL"] }
+
 # The resource compiler, for the executable's icon and version details.
 # GPUI already builds this crate for its own manifest.
 [target.'cfg(windows)'.build-dependencies]

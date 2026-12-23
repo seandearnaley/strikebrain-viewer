@@ -9,6 +9,7 @@ mod bar;
 mod checks;
 mod commands;
 mod context_menu;
+mod drag_drop;
 mod files;
 mod filter;
 mod find;

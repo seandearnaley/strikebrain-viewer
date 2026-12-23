@@ -112,6 +112,33 @@ impl Explorer {
         self.keep_only(&plan, current)
     }
 
+    /// Moves the top-level folder `top` before the top-level folder at slot
+    /// `to` (`0..=folders.len()`), carrying checks, open folders, and `current`
+    /// without rescanning. Returns `None` if `top` is not a top-level folder or
+    /// already sits in that slot.
+    pub fn move_folder(
+        &mut self,
+        top: NodeId,
+        to: usize,
+        current: Option<NodeId>,
+    ) -> Option<(IdMap, Option<NodeId>)> {
+        let mut tops = self.tops();
+        let from = tops.iter().position(|&each| each == top)?;
+        let clamped = to.min(tops.len());
+        let insert_at = if from < clamped {
+            clamped.saturating_sub(1)
+        } else {
+            clamped
+        };
+        if insert_at == from {
+            return None;
+        }
+        let moved = tops.remove(from);
+        tops.insert(insert_at, moved);
+        let plan: Vec<Source> = tops.into_iter().map(Source::Kept).collect();
+        Some(self.keep_only(&plan, current))
+    }
+
     /// [`Explorer::rejoin`] for a plan that only keeps folders: the tree
     /// can only shrink, so it always fits.
     fn keep_only(&mut self, plan: &[Source], current: Option<NodeId>) -> (IdMap, Option<NodeId>) {

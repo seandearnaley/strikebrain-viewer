@@ -26,13 +26,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_flex,
+    ActiveTheme as _, ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Bounds, ClipboardItem, Context, Entity, ExternalPaths, Focusable as _,
-    IntoElement, MouseButton, NavigationDirection, ParentElement as _, Pixels, Render,
-    SharedString, StyleRefinement, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    WindowBounds, div, prelude::*, px,
+    App, AppContext as _, Bounds, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
+    FileDropEvent, Focusable as _, IntoElement, MouseButton, MouseUpEvent, NavigationDirection,
+    ParentElement as _, Pixels, Render, SharedString, StyleRefinement, Styled as _, Subscription,
+    Task, TestSupportExt as _, Window, WindowBounds, div, prelude::*, px,
 };
 
 use crate::explorer_panel::{ExplorerFocus, ExplorerPanel, IndexEvent};
@@ -160,6 +160,12 @@ enum Pane {
     Stage,
 }
 
+/// Active platform file drag hovering over the window (`STR-56`, `STR-59`, `STR-61`).
+#[derive(Clone, Debug)]
+struct ExternalDrag {
+    paths: Vec<PathBuf>,
+}
+
 /// The root view: the title bar on top, explorer on the left, stage on the
 /// right. Owns the [`AppState`] all three show, keeps the window title on
 /// the stage's or the app's, handles ⌘O, ⌘F, moving between panes and the
@@ -207,6 +213,8 @@ pub struct AppView {
     /// The update settings to save: the session's, then the updater's as
     /// last seen. A change is saved.
     update_settings: UpdateSettings,
+    /// Active platform file drag over the window (cleared on exit, drop, or presentation).
+    external_drag: Option<ExternalDrag>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -316,6 +324,7 @@ impl AppView {
             appearance,
             updater,
             update_settings,
+            external_drag: None,
             _subscriptions: subscriptions,
         };
         view.window = Some(view.place(window, cx));
@@ -504,9 +513,112 @@ impl AppView {
     /// on the stage, in a folder that lists it or as a row of its own;
     /// several files show as the gallery.
     pub fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.open_paths_at(paths, None, cx);
+    }
+
+    fn open_paths_at(
+        &mut self,
+        paths: Vec<PathBuf>,
+        insert_at: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         self.state.update(cx, |state, cx| {
-            state.open_paths(paths, Vec::new(), cx);
+            state.open_paths_at(paths, insert_at, cx);
         });
+    }
+
+    fn external_drag_move(
+        &mut self,
+        event: &DragMoveEvent<ExternalPaths>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.presenting {
+            return;
+        }
+        let paths = event.drag(cx).paths().to_vec();
+        let changed = self
+            .external_drag
+            .as_ref()
+            .is_none_or(|active| active.paths != paths);
+        self.external_drag = Some(ExternalDrag { paths });
+        if !self.explorer_hidden {
+            let position = event.event.position;
+            self.explorer.update(cx, |explorer, cx| {
+                explorer.update_external_drop(position, cx);
+            });
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn external_drag_exit(&mut self, _: &FileDropEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.external_drag.take().is_some() {
+            self.explorer.update(cx, ExplorerPanel::clear_external_drop);
+            cx.notify();
+        }
+    }
+
+    fn external_drag_drop(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.presenting {
+            if self.external_drag.take().is_some() {
+                self.explorer.update(cx, ExplorerPanel::clear_external_drop);
+                cx.notify();
+            }
+            return;
+        }
+        if event.button != MouseButton::Left || !cx.has_active_drag() {
+            return;
+        }
+        let Some(drag) = self.external_drag.take() else {
+            return;
+        };
+        let _stopped = cx.stop_active_drag(window);
+        cx.stop_propagation();
+        let insert_at = if self.explorer_hidden {
+            None
+        } else {
+            self.explorer.update(cx, |explorer, cx| {
+                explorer.take_external_drop_slot(event.position, cx)
+            })
+        };
+        self.open_paths_at(drag.paths, insert_at, cx);
+        cx.notify();
+    }
+
+    fn render_drop_overlay(&self, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if self.presenting || self.external_drag.is_none() {
+            return None;
+        }
+        let theme = cx.theme();
+        let tint = theme
+            .primary
+            .opacity(if theme.is_dark() { 0.08 } else { 0.06 });
+        let border = theme.primary.opacity(0.75);
+        Some(
+            div()
+                .id("drop-overlay")
+                .test_support()
+                .absolute()
+                .inset_0()
+                .bg(tint)
+                .p(px(2.))
+                .on_file_drop_exit(cx.listener(Self::external_drag_exit))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(theme.radius_lg)
+                        .border_2()
+                        .border_color(border),
+                )
+                .into_any_element(),
+        )
     }
 
     fn sync_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1057,8 +1169,13 @@ fn pane() -> StyleRefinement {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.external_drag.is_some() && (self.presenting || !cx.has_active_drag()) {
+            self.external_drag = None;
+            self.explorer.update(cx, ExplorerPanel::clear_external_drop);
+        }
         let root = self
             .folder_actions(cx)
+            .relative()
             .on_action(cx.listener(Self::next_pane))
             .on_action(cx.listener(Self::previous_pane))
             .on_action(cx.listener(Self::focus_filter))
@@ -1117,40 +1234,49 @@ impl Render for AppView {
         );
         let panes = self.render_panes();
         // Folders and files dropped on the window open as those dropped on
-        // the Dock icon do.
-        root.on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
-            this.open_paths(dropped.paths().to_vec(), cx);
-        }))
-        .on_action(cx.listener(Self::add_folder_picker))
-        .on_action(cx.listener(Self::expand_all))
-        .on_action(cx.listener(Self::collapse_all))
-        .on_action(cx.listener(Self::select_all_files))
-        .on_action(cx.listener(Self::deselect_all))
-        .on_action(cx.listener(Self::toggle_sidebar))
-        .on_action(cx.listener(|this, _: &ToggleRelated, _, cx| {
-            this.state.update(cx, AppState::toggle_related);
-        }))
-        .on_action(cx.listener(Self::go_back))
-        .on_action(cx.listener(Self::go_forward))
-        // The mouse's back and forward buttons, anywhere over the window.
-        .on_mouse_down(
-            MouseButton::Navigate(NavigationDirection::Back),
-            cx.listener(|this, _, _, cx| this.state.update(cx, AppState::go_back)),
-        )
-        .on_mouse_down(
-            MouseButton::Navigate(NavigationDirection::Forward),
-            cx.listener(|this, _, _, cx| this.state.update(cx, AppState::go_forward)),
-        )
-        // A press on the bar hides the tree's focus ring, as one in the
-        // explorer does: the bar holds the explorer's commands.
-        .child(
-            div()
-                .flex_shrink_0()
-                .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
-                    this.explorer.update(cx, ExplorerPanel::pointer_down);
-                }))
-                .child(bar),
-        )
-        .child(panes)
+        // the Dock icon do, even after a key press (`STR-56`) or over the
+        // selection bar (`STR-61`).
+        let drop_overlay = self.render_drop_overlay(cx);
+        root.on_drag_move::<ExternalPaths>(cx.listener(Self::external_drag_move))
+            .on_file_drop_exit(cx.listener(Self::external_drag_exit))
+            .capture_any_mouse_up(cx.listener(Self::external_drag_drop))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::external_drag_drop))
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
+                this.external_drag = None;
+                this.explorer.update(cx, ExplorerPanel::clear_external_drop);
+                this.open_paths(dropped.paths().to_vec(), cx);
+            }))
+            .on_action(cx.listener(Self::add_folder_picker))
+            .on_action(cx.listener(Self::expand_all))
+            .on_action(cx.listener(Self::collapse_all))
+            .on_action(cx.listener(Self::select_all_files))
+            .on_action(cx.listener(Self::deselect_all))
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(|this, _: &ToggleRelated, _, cx| {
+                this.state.update(cx, AppState::toggle_related);
+            }))
+            .on_action(cx.listener(Self::go_back))
+            .on_action(cx.listener(Self::go_forward))
+            // The mouse's back and forward buttons, anywhere over the window.
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| this.state.update(cx, AppState::go_back)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| this.state.update(cx, AppState::go_forward)),
+            )
+            // A press on the bar hides the tree's focus ring, as one in the
+            // explorer does: the bar holds the explorer's commands.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                        this.explorer.update(cx, ExplorerPanel::pointer_down);
+                    }))
+                    .child(bar),
+            )
+            .child(panes)
+            .children(drop_overlay)
     }
 }

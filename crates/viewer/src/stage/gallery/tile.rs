@@ -26,6 +26,7 @@ use gpui_kit::{
 
 use super::grid::{NAME_GAP, NAME_LINE};
 use super::thumbs::Look;
+use crate::drag::DraggedItems;
 use crate::row::file_icon;
 use crate::state::TileCrop;
 use crate::theme::TABULAR_FIGURES;
@@ -101,6 +102,7 @@ pub(crate) struct Tile {
     scrub_index: Option<usize>,
     on_scrub: Option<ScrubHandler>,
     context_menu: Option<MenuBuilder>,
+    drag: Option<DraggedItems>,
 }
 
 impl Tile {
@@ -134,7 +136,14 @@ impl Tile {
             scrub_index: None,
             on_scrub: None,
             context_menu: None,
+            drag: None,
         }
+    }
+
+    /// Attaches an outbound OS drag payload to the tile (`STR-52`).
+    pub(crate) fn drag(mut self, drag: Option<DraggedItems>) -> Self {
+        self.drag = drag;
+        self
     }
 
     /// Attaches horizontal hover-scrubbing state for video contact-strip tiles.
@@ -761,6 +770,7 @@ impl RenderOnce for Tile {
         let on_click = Rc::clone(&self.on_click);
         let on_hover = self.on_hover.clone();
         let context_menu = self.context_menu.clone();
+        let drag = self.drag.clone();
 
         let tile = v_flex()
             .id((
@@ -785,6 +795,10 @@ impl RenderOnce for Tile {
             .w(self.size.width)
             .gap(NAME_GAP)
             .on_click(move |event, window, cx| on_click(event, window, cx))
+            .when_some(drag, |tile, drag| {
+                tile.on_drag(drag, crate::drag::preview)
+                    .external_drag_payload(crate::drag::external_payload)
+            })
             .when_some(on_hover, |tile, on_hover| {
                 tile.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
             })

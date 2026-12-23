@@ -1705,6 +1705,14 @@ impl StageSearch {
         let menu_search = cx.entity();
         let menu_node = ctx.node_info.map(|(id, _)| (id, ctx.generation));
         let menu_path = ctx.hit.path;
+        let drag = menu_path.is_absolute().then(|| {
+            crate::drag::DraggedItems::for_search_hit(
+                menu_state.clone(),
+                ctx.generation,
+                menu_path.clone(),
+                ctx.node_info.map(|(id, _)| id),
+            )
+        });
 
         v_flex()
             .id(("search-hit", ix))
@@ -1722,6 +1730,10 @@ impl StageSearch {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_hit(ix, false, cx);
             }))
+            .when_some(drag, |card, drag| {
+                card.on_drag(drag, crate::drag::preview)
+                    .external_drag_payload(crate::drag::external_payload)
+            })
             .context_menu(move |menu, _, cx| {
                 build_hit_context_menu(menu, &menu_state, &menu_search, menu_node, &menu_path, cx)
             })
@@ -1736,7 +1748,7 @@ impl StageSearch {
         let ext = file_ext(&ctx.hit.path);
         let parent = relative_parent(&ctx.hit.path, ctx.roots);
         let badge = provenance_label(&ctx.hit);
-        let size_text: SharedString = format_size(ctx.hit.size).into();
+        let size_el = render_list_size(ctx.hit.size, cx);
         let ix = ctx.index;
         let check = ctx.node_info.map(|(id, state)| {
             render_hit_checkbox(
@@ -1764,6 +1776,14 @@ impl StageSearch {
         let menu_search = cx.entity();
         let menu_node = ctx.node_info.map(|(id, _)| (id, ctx.generation));
         let menu_path = ctx.hit.path;
+        let drag = menu_path.is_absolute().then(|| {
+            crate::drag::DraggedItems::for_search_hit(
+                menu_state.clone(),
+                ctx.generation,
+                menu_path.clone(),
+                ctx.node_info.map(|(id, _)| id),
+            )
+        });
         let hover = theme
             .accent
             .opacity(if theme.is_dark() { 0.5 } else { 0.6 });
@@ -1794,6 +1814,10 @@ impl StageSearch {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_hit(ix, false, cx);
             }))
+            .when_some(drag, |row, drag| {
+                row.on_drag(drag, crate::drag::preview)
+                    .external_drag_payload(crate::drag::external_payload)
+            })
             .context_menu(move |menu, _, cx| {
                 build_hit_context_menu(menu, &menu_state, &menu_search, menu_node, &menu_path, cx)
             })
@@ -1818,17 +1842,21 @@ impl StageSearch {
             })
             .children(similar_btns)
             .children(audition_btn)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(theme.mono_font_family.clone())
-                    .font_features(TABULAR_FIGURES.clone())
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(size_text),
-            )
+            .child(size_el)
             .into_any_element()
     }
+}
+
+fn render_list_size(size: u64, cx: &Context<StageSearch>) -> impl IntoElement {
+    let theme = cx.theme();
+    let size_text: SharedString = format_size(size).into();
+    div()
+        .flex_shrink_0()
+        .font_family(theme.mono_font_family.clone())
+        .font_features(TABULAR_FIGURES.clone())
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(size_text)
 }
 
 #[derive(Clone, Copy)]

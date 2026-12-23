@@ -6,7 +6,7 @@ use std::path::Path;
 
 use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, InputEvent as _, TestAppContext};
 use viewer::keys::{FocusNext, ToggleAudioLoop, ToggleAudioMute};
 use viewer::{AppState, Launch, Session};
 
@@ -470,6 +470,102 @@ fn returning_from_search_and_gallery_reloads_unchanged_audio_player(cx: &mut Tes
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn file_drag_across_waveform_does_not_seek_while_press_and_drag_scrubs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("808_Kick.wav");
+    write_sample_wav(&wav, 44_100, 800, 110.0, None, None);
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let wav_id = node(cx, &view, "808_Kick.wav");
+    click(cx, handle, row(wav_id));
+    // Pause at midpoint (~400 ms) so playback drift never shifts the playhead.
+    click(cx, handle, "stage");
+    press(cx, handle, "space");
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_playing()
+    );
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let bounds = w.find("audio-waveform").bounds();
+        let mid = gpui_kit::point(bounds.size.width * 0.5, bounds.size.height * 0.5);
+        w.click_at("audio-waveform", mid, cx);
+    })
+    .unwrap();
+    let before = cx
+        .read_entity(&view, viewer::AppView::stage_probe)
+        .audio_position_ms();
+    assert!((340..=460).contains(&before));
+
+    // Drag a file from Finder across 25% and 75% of the waveform without dropping:
+    // position must stay untouched (STR-58).
+    let dragged = crate::folder(&[("other.txt", "hi")]);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let bounds = w.find("audio-waveform").bounds();
+        let p25 = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * 0.25,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        let p75 = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * 0.75,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        let paths = gpui_kit::ExternalPaths([dragged.path().to_owned()].into_iter().collect());
+        w.dispatch_event(
+            gpui_kit::FileDropEvent::Entered {
+                position: p25,
+                paths,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+        w.dispatch_event(
+            gpui_kit::FileDropEvent::Pending { position: p75 }.to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+        w.dispatch_event(gpui_kit::FileDropEvent::Exited.to_platform_input(), cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_position_ms(),
+        before,
+        "dragging a file across the audio waveform must not seek playback"
+    );
+
+    // A direct press-and-drag on the waveform still scrubs cleanly to ~75% (~600 ms).
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let bounds = w.find("audio-waveform").bounds();
+        let p25 = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * 0.25,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        let p75 = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * 0.75,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        w.drag(p25, p75, cx);
+    })
+    .unwrap();
+    let scrubbed = cx
+        .read_entity(&view, viewer::AppView::stage_probe)
+        .audio_position_ms();
+    assert!(
+        (530..=670).contains(&scrubbed),
+        "press and drag on waveform should scrub near 600 ms, got {scrubbed} ms"
+    );
 }
 
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {

@@ -14,8 +14,9 @@ use explorer::{NodeId, Tree};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, HeadlessAppContext, Pixels,
-    ScrollDelta, Size, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, ExternalPaths, FileDropEvent,
+    HeadlessAppContext, InputEvent as _, Pixels, ScrollDelta, Size, WindowBounds, WindowOptions,
+    point, px, size,
 };
 use viewer::keys::{CheckForUpdates, SelectAllFiles, ToggleShowIgnored, ToggleSidebar};
 use viewer::{
@@ -1546,6 +1547,31 @@ fn main() {
                 "storage-top-files-light",
             ));
         }
+
+        // STR-59: active external file drag overlay highlight in light & dark mode.
+        let mut dcx = context();
+        let (dhandle, _) = open(&mut dcx, fixture());
+        let drop_pos = point(px(120.), px(120.));
+        dcx.update_window(dhandle, |_, window, cx| {
+            let paths = ExternalPaths([PathBuf::from("/tmp/dropped")].into_iter().collect());
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: drop_pos,
+                    paths,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("enter drag overlay shot");
+        written.push(capture(
+            &mut dcx,
+            dhandle,
+            mode,
+            &dir,
+            &format!("drop-overlay-{suffix}"),
+        ));
     }
 
     for path in written {

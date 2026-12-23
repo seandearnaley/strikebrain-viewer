@@ -335,6 +335,9 @@ fn the_state_lives_in_the_config_folder_named_for_the_app() {
 fn the_bundle_names_the_same_identifier() {
     let plist = include_str!("../../bundle/Info.plist");
     assert!(plist.contains(&format!("<string>{APP_ID}</string>")));
+    // STR-51: accept mounted volumes and network shares via Dock and Open With.
+    assert!(plist.contains("<string>public.folder</string>"));
+    assert!(plist.contains("<string>public.volume</string>"));
 }
 
 /// The folders a plan opens.

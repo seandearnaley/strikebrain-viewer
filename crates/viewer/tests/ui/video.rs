@@ -6,7 +6,7 @@ use std::path::Path;
 
 use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, TestAppContext};
+use gpui_kit::{AppContext as _, ElementId, InputEvent as _, TestAppContext};
 use image::{Rgb, RgbImage};
 use viewer::keys::ToggleAudioMute;
 use viewer::{AppState, Launch, Session};
@@ -545,6 +545,105 @@ fn switching_from_playing_audio_video_to_silent_video_stops_previous_soundtrack(
         "previous video soundtrack must stop when switching to a silent video"
     );
     assert!(!probe.video_playing());
+}
+
+#[gpui_kit::test]
+fn file_drag_across_timeline_does_not_seek_while_press_and_drag_scrubs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mkv");
+    write_sample_mkv(
+        &clip,
+        &[
+            (0, [200, 60, 60]),
+            (1_000, [60, 200, 80]),
+            (2_000, [60, 90, 220]),
+            (3_000, [220, 200, 60]),
+        ],
+        false,
+    );
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let clip_id = node(cx, &view, "clip.mkv");
+    click(cx, handle, row(clip_id));
+
+    // Seek to midpoint (~2,000 ms).
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let bounds = w.find("video-timeline").bounds();
+        let mid = gpui_kit::point(bounds.size.width * 0.5, bounds.size.height * 0.5);
+        w.click_at("video-timeline", mid, cx);
+    })
+    .unwrap();
+    let before = cx
+        .read_entity(&view, viewer::AppView::stage_probe)
+        .video_position_ms();
+    assert!((1_600..=2_400).contains(&before));
+
+    // Drag a file across 25% and 75% of the video timeline: position must stay untouched (STR-58).
+    let dragged = crate::folder(&[("other.txt", "hi")]);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let bounds = w.find("video-timeline").bounds();
+        let p25 = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * 0.25,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        let p75 = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * 0.75,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        let paths = gpui_kit::ExternalPaths([dragged.path().to_owned()].into_iter().collect());
+        w.dispatch_event(
+            gpui_kit::FileDropEvent::Entered {
+                position: p25,
+                paths,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+        w.dispatch_event(
+            gpui_kit::FileDropEvent::Pending { position: p75 }.to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+        w.dispatch_event(gpui_kit::FileDropEvent::Exited.to_platform_input(), cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .video_position_ms(),
+        before,
+        "dragging a file across the video timeline must not seek playback"
+    );
+
+    // Direct press-and-drag on the timeline still scrubs to ~75% (~3,000 ms).
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let bounds = w.find("video-timeline").bounds();
+        let p25 = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * 0.25,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        let p75 = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * 0.75,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        w.drag(p25, p75, cx);
+    })
+    .unwrap();
+    let scrubbed = cx
+        .read_entity(&view, viewer::AppView::stage_probe)
+        .video_position_ms();
+    assert!(
+        (2_600..=3_400).contains(&scrubbed),
+        "press and drag on timeline should scrub near 3000 ms, got {scrubbed} ms"
+    );
 }
 
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
