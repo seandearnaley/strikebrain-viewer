@@ -9,6 +9,24 @@ use gpui_kit::{
 };
 use viewer::{AppState, AppView, Launch, Session};
 
+/// Drives the test scheduler just until `task` resolves (for example, an
+/// async `open_window` request) without parking unrelated background work.
+pub(crate) fn finish_open<T: 'static>(cx: &TestAppContext, task: gpui_kit::Task<T>) -> T {
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+    let mut task = std::pin::pin!(task);
+    let mut waker_cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = task.as_mut().poll(&mut waker_cx) {
+            return value;
+        }
+        assert!(
+            cx.executor().tick(),
+            "open_window task did not finish before scheduler parked"
+        );
+    }
+}
+
 /// Opens the app as `open_app` does, with `session`.
 pub(crate) fn open_app_with_session(
     cx: &mut TestAppContext,
@@ -19,7 +37,7 @@ pub(crate) fn open_app_with_session(
         gpui_kit::init(cx);
         viewer::init(cx);
     });
-    let opened = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -31,8 +49,8 @@ pub(crate) fn open_app_with_session(
             cx,
             |window, cx| cx.new(|cx| AppView::with_session(launch, session, window, cx)),
         )
-        .expect("open test window")
     });
+    let opened = finish_open(cx, opening).expect("open test window");
     cx.run_until_parked();
     opened
 }

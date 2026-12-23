@@ -349,7 +349,7 @@ mod tests {
         let light = config(ThemeMode::Light);
         let dark = config(ThemeMode::Dark);
 
-        assert_eq!(light.colors.background.as_deref(), Some("#FDFCFB"));
+        assert_eq!(light.colors.background.as_deref(), Some("#FDFCFC"));
         assert_eq!(
             dark.colors.background,
             Some(hsl(30., 8., 9.).to_hex().into())

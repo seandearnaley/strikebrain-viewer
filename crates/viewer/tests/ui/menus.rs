@@ -236,9 +236,9 @@ fn appearance_switches_between_system_light_and_dark_and_persists(cx: &mut TestA
     });
     let dir = tempfile::tempdir().unwrap();
     let store = StateStore::at(dir.path().join("state.json"));
-    let (handle, view) = cx
-        .update(|cx| open_main_window(Vec::new(), Some(store.clone()), false, false, cx))
-        .unwrap();
+    let opening =
+        cx.update(|cx| open_main_window(Vec::new(), Some(store.clone()), false, false, cx));
+    let (handle, view) = crate::finish_open(cx, opening).unwrap();
     cx.run_until_parked();
 
     assert_eq!(
@@ -271,9 +271,9 @@ fn appearance_switches_between_system_light_and_dark_and_persists(cx: &mut TestA
     assert_eq!(store.load().unwrap().appearance, Appearance::Dark);
 
     // Reopening from the same store restores Dark appearance immediately.
-    let (reopened, view2) = cx
-        .update(|cx| open_main_window(Vec::new(), Some(store.clone()), false, false, cx))
-        .unwrap();
+    let opening2 =
+        cx.update(|cx| open_main_window(Vec::new(), Some(store.clone()), false, false, cx));
+    let (reopened, view2) = crate::finish_open(cx, opening2).unwrap();
     cx.run_until_parked();
     assert_eq!(
         cx.update(|cx| view2.read(cx).appearance()),

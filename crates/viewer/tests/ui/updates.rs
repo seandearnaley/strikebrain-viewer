@@ -220,14 +220,14 @@ fn wait(cx: &mut TestAppContext, by: Duration) {
 /// The calendar's time on GPUI's clock, which the test scheduler keeps, in
 /// seconds since the Unix epoch, as the saved state counts them.
 fn now(cx: &TestAppContext) -> u64 {
-    let seconds = cx
-        .executor()
+    cx.executor()
         .scheduler_executor()
         .scheduler()
         .clock()
         .utc_now()
-        .timestamp();
-    u64::try_from(seconds).expect("the test clock is past 1970")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the test clock is past 1970")
+        .as_secs()
 }
 
 /// Moves the calendar on by `asleep`, as a computer asleep that long finds
@@ -935,7 +935,6 @@ fn more_ends_with_the_update_commands_where_there_is_no_menu_bar(cx: &mut TestAp
     let items = cx
         .update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            // The Kit draws its separators as menu items with no name.
             window
                 .within("popup-menu")
                 .find_all_by_role(Role::MenuItem)
@@ -964,19 +963,9 @@ fn more_ends_with_the_update_commands_where_there_is_no_menu_bar(cx: &mut TestAp
         assert_eq!(names, explorers);
         return;
     }
-    assert_eq!(names[..explorers.len()], explorers);
-    let last: Vec<_> = items[items.len() - 3..]
-        .iter()
-        .map(|(label, _)| label.as_deref())
-        .collect();
-    assert_eq!(
-        last,
-        [
-            None,
-            Some("Check for Updates…"),
-            Some("Check Automatically")
-        ]
-    );
+    let mut expected = explorers.to_vec();
+    expected.extend(["Check for Updates…", "Check Automatically"]);
+    assert_eq!(names, expected);
     assert_eq!(items[items.len() - 1].1, Some(true));
 }
 
@@ -994,8 +983,8 @@ fn a_window_without_an_updater_keeps_the_saved_update_settings(cx: &mut TestAppC
         viewer::init(cx);
     });
     let store = StateStore::at(&state_file);
-    cx.update(|cx| open_main_window(Vec::new(), Some(store), false, false, cx))
-        .unwrap();
+    let opening = cx.update(|cx| open_main_window(Vec::new(), Some(store), false, false, cx));
+    crate::finish_open(cx, opening).unwrap();
     cx.run_until_parked();
     // The quit saves the whole state.
     cx.quit();

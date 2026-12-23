@@ -34,7 +34,7 @@ fn open_watching_all(
         viewer::init(cx);
     });
     let launch = Launch::Folders(dirs.iter().map(|dir| dir.to_path_buf()).collect());
-    let opened = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -52,8 +52,8 @@ fn open_watching_all(
                 cx.new(|cx| AppView::with_session(launch, session, window, cx))
             },
         )
-        .expect("open test window")
     });
+    let opened = crate::finish_open(cx, opening).expect("open test window");
     cx.run_until_parked();
     opened
 }

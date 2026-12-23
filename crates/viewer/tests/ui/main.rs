@@ -33,7 +33,7 @@ mod search;
 #[path = "../support/search.rs"]
 mod search_support;
 use search_support::{
-    click, current, dispatch, open_app_with_session, press, read, row, search_scope,
+    click, current, dispatch, finish_open, open_app_with_session, press, read, row, search_scope,
     type_stage_search,
 };
 mod search_bench;

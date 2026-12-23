@@ -592,7 +592,9 @@ mod tests {
             gpui_kit::init(cx);
             crate::init(cx);
         });
-        let (window, view) = cx.update(|cx| {
+        let root_clone = root.clone();
+        let search_dir = store.path().to_owned();
+        let opening = cx.update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -602,12 +604,12 @@ mod tests {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     cx.new(|cx| {
                         crate::AppView::with_session(
-                            crate::Launch::Folders(vec![root.clone()]),
+                            crate::Launch::Folders(vec![root_clone]),
                             crate::Session {
-                                search_dir: Some(store.path().to_owned()),
+                                search_dir: Some(search_dir),
                                 ..Default::default()
                             },
                             window,
@@ -616,10 +618,26 @@ mod tests {
                     })
                 },
             )
-            .unwrap()
         });
+        let (window, view) = finish_open(cx, opening).unwrap();
         cx.run_until_parked();
         (dir, store, window, view)
+    }
+
+    fn finish_open<T: 'static>(cx: &gpui_kit::TestAppContext, task: gpui_kit::Task<T>) -> T {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+        let mut task = std::pin::pin!(task);
+        let mut waker_cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(value) = task.as_mut().poll(&mut waker_cx) {
+                return value;
+            }
+            assert!(
+                cx.executor().tick(),
+                "open_window task did not finish before scheduler parked"
+            );
+        }
     }
 
     fn search_and_open_first_hit(
@@ -734,7 +752,8 @@ mod tests {
             gpui_kit::init(cx);
             crate::init(cx);
         });
-        let (window, view) = cx.update(|cx| {
+        let root_clone = root.clone();
+        let opening = cx.update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -744,10 +763,10 @@ mod tests {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     cx.new(|cx| {
                         crate::AppView::with_session(
-                            crate::Launch::Folders(vec![root.clone()]),
+                            crate::Launch::Folders(vec![root_clone]),
                             crate::Session::default(),
                             window,
                             cx,
@@ -755,8 +774,8 @@ mod tests {
                     })
                 },
             )
-            .unwrap()
         });
+        let (window, view) = finish_open(cx, opening).unwrap();
         cx.run_until_parked();
 
         // Simulate clicking a timestamped audio search hit matching @ 0:02.5 (2,500 ms).
@@ -820,7 +839,8 @@ mod tests {
             gpui_kit::init(cx);
             crate::init(cx);
         });
-        let (window, view) = cx.update(|cx| {
+        let root_clone = root.clone();
+        let opening = cx.update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -830,10 +850,10 @@ mod tests {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     cx.new(|cx| {
                         crate::AppView::with_session(
-                            crate::Launch::Folders(vec![root.clone()]),
+                            crate::Launch::Folders(vec![root_clone]),
                             crate::Session::default(),
                             window,
                             cx,
@@ -841,8 +861,8 @@ mod tests {
                     })
                 },
             )
-            .unwrap()
         });
+        let (window, view) = finish_open(cx, opening).unwrap();
         cx.run_until_parked();
 
         // Simulate opening a timestamped video search hit matched @ 0:02 (2,000 ms).
@@ -957,7 +977,7 @@ mod tests {
             search_dir: Some(store.path().to_owned()),
             ..crate::Session::default()
         };
-        let (window, view) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -978,8 +998,8 @@ mod tests {
                     })
                 },
             )
-            .unwrap()
         });
+        let (window, view) = finish_open(cx, opening).unwrap();
         cx.run_until_parked();
         (dir, store, [wav, mkv, txt, plain], window, view)
     }

@@ -41,11 +41,11 @@ fn launch_unsettled(
         gpui_kit::init(cx);
         viewer::init(cx);
     });
-    cx.update(|cx| {
+    let opening = cx.update(|cx| {
         let folders = folders.iter().map(|folder| folder.to_path_buf()).collect();
         open_main_window(folders, Some(store.clone()), false, false, cx)
-            .expect("open the main window")
-    })
+    });
+    crate::finish_open(cx, opening).expect("open the main window")
 }
 
 /// What the state file at `path` holds.
@@ -440,14 +440,14 @@ fn a_view_is_restored_over_a_tree_built_in_memory(cx: &mut TestAppContext) {
         gpui_kit::init(cx);
         viewer::init(cx);
     });
-    let (handle, view) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
             gpui_kit::AppContext::new(cx, |cx| {
                 AppView::with_session(Launch::Tree(tree), session, window, cx)
             })
         })
-        .unwrap()
     });
+    let (handle, view) = crate::finish_open(cx, opening).unwrap();
     cx.run_until_parked();
     // Text only: the picture is hidden; docs and src show open.
     assert_eq!(rows_now(cx, handle), ["docs", "a.md", "src", "main.rs"]);

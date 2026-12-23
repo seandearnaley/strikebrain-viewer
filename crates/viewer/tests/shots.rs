@@ -70,30 +70,39 @@ fn open_sized(
     open_with(cx, launch, window_size, Session::default())
 }
 
+fn ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+    let mut task = std::pin::pin!(task);
+    match task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("open_window task did not finish before run_until_parked returned"),
+    }
+}
+
 fn open_with(
     cx: &mut HeadlessAppContext,
     launch: Launch,
     window_size: Size<Pixels>,
     session: Session,
 ) -> (AnyWindowHandle, Entity<AppView>) {
-    let opened = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Default::default(),
-                        size: window_size,
-                    })),
-                    focus: true,
-                    show: false,
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| AppView::with_session(launch, session, window, cx)),
-            )
-        })
-        .expect("open the window");
+    let opening = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: window_size,
+                })),
+                focus: true,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| AppView::with_session(launch, session, window, cx)),
+        )
+    });
     cx.run_until_parked();
+    let opened = ready(opening).expect("open the window");
     cx.update_window(opened.0, |_, window, cx| window.render_frame(cx))
         .expect("draw the first frame");
     opened
@@ -1012,36 +1021,31 @@ fn main() {
         // Refresh takes the warning colour.
         let mut cx = context();
         let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/no-such-folder");
-        let opened = cx
-            .update(|cx| {
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin: Default::default(),
-                            size: size(px(900.), px(560.)),
-                        })),
-                        focus: true,
-                        show: false,
-                        ..Default::default()
-                    },
-                    cx,
-                    |window, cx| {
-                        let session = Session {
-                            watch: true,
-                            ..Session::default()
-                        };
-                        cx.new(|cx| {
-                            AppView::with_session(
-                                Launch::Folders(vec![missing]),
-                                session,
-                                window,
-                                cx,
-                            )
-                        })
-                    },
-                )
-            })
-            .expect("open the window");
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(900.), px(560.)),
+                    })),
+                    focus: true,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let session = Session {
+                        watch: true,
+                        ..Session::default()
+                    };
+                    cx.new(|cx| {
+                        AppView::with_session(Launch::Folders(vec![missing]), session, window, cx)
+                    })
+                },
+            )
+        });
+        cx.run_until_parked();
+        let opened = ready(opening).expect("open the window");
         written.push(save(
             &mut cx,
             opened.0,
