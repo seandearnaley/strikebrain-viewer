@@ -175,14 +175,13 @@ impl Thumbs {
     /// together. Reading for more tiles than that would push out one on
     /// screen, which would be read again, and so on without end. Content not
     /// read yet counts for the most it can take in a box of `fit`.
-    pub(crate) fn affordable<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a Arc<Path>>,
-        fit: (u32, u32),
-    ) -> usize {
+    ///
+    /// Marks what is held of those as just used, the first of them last, so
+    /// that room is made by tiles past them, drawn this frame or not.
+    pub(crate) fn affordable(&mut self, paths: &[Arc<Path>], fit: (u32, u32)) -> usize {
         let mut room = self.budget();
-        paths
-            .into_iter()
+        let count = paths
+            .iter()
             .map_while(|path| {
                 let cost = match self.cache.peek(path) {
                     Some(entry) if !entry.is_small_for(fit) => self.cache.cost(path),
@@ -191,7 +190,11 @@ impl Thumbs {
                 room = room.checked_sub(cost.unwrap_or_else(|| most_bytes(path, fit)))?;
                 Some(())
             })
-            .count()
+            .count();
+        for path in paths[..count].iter().rev() {
+            let _used = self.cache.get(path);
+        }
+        count
     }
 
     /// Keeps what was read of `path` for the tree `tree`, for a box of
@@ -382,6 +385,33 @@ mod tests {
             thumbs.affordable(&pictures, FIT),
             1 + (3 * picture - small) / picture
         );
+    }
+
+    #[test]
+    fn more_tiles_on_screen_than_the_budget_holds_settle() {
+        const FIT: (u32, u32) = (10, 10);
+        let picture = 10 * 10 * 4 + ENTRY_BYTES;
+        let mut thumbs = Thumbs::with_budget(5 * picture);
+        let tiles: Vec<_> = (0..12).map(|n| path(&format!("{n:02}.png"))).collect();
+        // A frame draws all of `shown`, then reads for one it can afford.
+        let mut frame = |shown: &[Arc<Path>]| {
+            for path in shown {
+                let _look = thumbs.get(path);
+            }
+            let count = thumbs.affordable(shown, FIT);
+            let mut lacking = shown[..count].iter();
+            let next = lacking.find(|path| thumbs.wants(path, 1, FIT).is_some());
+            if let Some(path) = next {
+                thumbs.insert(Arc::clone(path), image(10, false), FIT, 1);
+            }
+            next.is_some()
+        };
+        // Down one tile, then up two: the tiles held are the ones drawn last.
+        for first in [2, 3, 1] {
+            let shown = &tiles[first..first + 8];
+            let reads = (0..40).take_while(|_| frame(shown)).count();
+            assert!(reads <= 5, "{reads} reads from tile {first} on");
+        }
     }
 
     #[test]

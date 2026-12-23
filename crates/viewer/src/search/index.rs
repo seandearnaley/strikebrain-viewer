@@ -563,6 +563,9 @@ impl Index {
             }
             stale
         };
+        if !removed_keys.is_empty() {
+            forget_graph(&tx)?;
+        }
         for key in &removed_keys {
             tx.prepare_cached("DELETE FROM neighbors WHERE src = ?1 OR dst = ?1")?
                 .execute([key])?;
@@ -829,6 +832,10 @@ impl Index {
         };
         match fs::symlink_metadata(path) {
             Ok(meta) => {
+                // One whose date cannot be stored has nothing stored of it.
+                let (Ok(size), Ok(stamp)) = (i64::try_from(meta.len()), stamp(&meta)) else {
+                    return Ok(());
+                };
                 self.db
                     .prepare_cached(
                         "INSERT OR IGNORE INTO seen(path, keep_vectors)
@@ -840,9 +847,10 @@ impl Index {
                                  WHERE path=?1 AND size=?2 AND mtime=?3)
                          GROUP BY path",
                     )?
-                    .execute(params![key, i64::try_from(meta.len())?, stamp(&meta)?])?;
+                    .execute(params![key, size, stamp])?;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Gone, unless it is the drive that is.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && self.root.exists() => {}
             Err(_) => {
                 self.db
                     .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
@@ -852,19 +860,19 @@ impl Index {
         Ok(())
     }
 
-    /// Whether the neighbour graph is to be found again: files left the
-    /// index (`pruned`), or it has nothing in it since others came. Never for
-    /// more than `most` files, nor for one alone.
-    pub(super) fn wants_graph(&self, pruned: bool, most: usize) -> Result<bool> {
+    /// Whether the neighbour graph is to be found again: files came, changed
+    /// or left since it was. Never for more than `most` files, nor for one
+    /// alone.
+    pub(super) fn wants_graph(&self, most: usize) -> Result<bool> {
         let files: i64 = self
             .db
             .query_row("SELECT count(*) FROM files", [], |row| row.get(0))?;
-        let has_graph: bool =
-            self.db
-                .query_row("SELECT EXISTS(SELECT 1 FROM neighbors)", [], |row| {
-                    row.get(0)
-                })?;
-        Ok((pruned || !has_graph) && (2..=most).contains(&usize::try_from(files)?))
+        let is_current: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_meta WHERE key = ?1)",
+            [GRAPH_IS_CURRENT],
+            |row| row.get(0),
+        )?;
+        Ok(!is_current && (2..=most).contains(&usize::try_from(files)?))
     }
 
     fn mark_fast_hit(
@@ -1087,6 +1095,7 @@ impl Index {
         // that leave this file out.
         if !self.stored.replace(true) {
             self.db.execute("DELETE FROM neighbors", [])?;
+            forget_graph(&self.db)?;
         }
         // Its place in the Atlas was for what the file held before.
         self.db
@@ -1393,6 +1402,10 @@ pub(crate) fn write_neighbors(
             .execute(params![src_key, dst_key, f64::from(*score)])?;
         }
     }
+    tx.execute(
+        "INSERT OR IGNORE INTO index_meta(key, value) VALUES(?1, '')",
+        [GRAPH_IS_CURRENT],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1510,6 +1523,15 @@ fn expected_meta(profile: ModelProfile) -> [(&'static str, String); 4] {
         ("dim", WIDTH.to_string()),
         ("schema_version", SCHEMA_VERSION.to_owned()),
     ]
+}
+
+/// In `index_meta` while the neighbour graph is of the files as they are
+/// stored. Whether it has rows says nothing: files may have no neighbours.
+const GRAPH_IS_CURRENT: &str = "graph_is_current";
+
+fn forget_graph(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM index_meta WHERE key = ?1", [GRAPH_IS_CURRENT])?;
+    Ok(())
 }
 
 fn verify_or_seed_meta(tx: &rusqlite::Transaction<'_>, profile: ModelProfile) -> Result<()> {
@@ -2011,29 +2033,57 @@ mod library_tests {
     }
 
     #[test]
-    fn a_new_file_makes_the_neighbour_graph_wanted_again() {
+    fn the_neighbour_graph_is_wanted_when_files_change_and_only_then() {
         let tmp = tempfile::tempdir().unwrap();
+        let (store, profile) = (tmp.path().join("store"), ModelProfile::BalancedQ8);
         let (root, index) = indexed(tmp.path(), &["a.txt", "b.txt"]);
-        assert!(index.wants_graph(false, 8).unwrap());
-        let graph = [(root.join("a.txt"), vec![(root.join("b.txt"), 0.9)])];
-        let profile = ModelProfile::BalancedQ8;
-        write_neighbors(&tmp.path().join("store"), profile, &root, &graph).unwrap();
+        assert!(index.wants_graph(8).unwrap());
+        assert!(!index.wants_graph(1).unwrap(), "too many files");
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        write_neighbors(&store, profile, &root, &[(a.clone(), vec![(b, 0.9)])]).unwrap();
         let index = reopened(index, tmp.path(), &root);
-        assert!(!index.wants_graph(false, 8).unwrap(), "nothing new");
-        assert!(index.wants_graph(true, 8).unwrap(), "a file left");
-        assert!(!index.wants_graph(true, 1).unwrap(), "too many files");
+        assert!(!index.wants_graph(8).unwrap(), "nothing new");
         drop(index);
-        let (root, index) = indexed(tmp.path(), &["c.txt"]);
-        assert!(index.wants_graph(false, 8).unwrap());
-        drop(index);
-        let stale = read_neighbors(
-            &tmp.path().join("store"),
-            profile,
-            &root,
-            &root.join("a.txt"),
-            8,
-        );
-        assert_eq!(stale.unwrap(), Vec::new(), "none rather than old ones");
+
+        let (_, index) = indexed(tmp.path(), &["c.txt"]);
+        assert!(index.wants_graph(8).unwrap());
+        let stale = read_neighbors(&store, profile, &root, &a, 8).unwrap();
+        assert_eq!(stale, Vec::new(), "none rather than old ones");
+        // Files nothing like one another have a graph with nothing in it.
+        write_neighbors(&store, profile, &root, &[(a.clone(), Vec::new())]).unwrap();
+        let mut index = reopened(index, tmp.path(), &root);
+        assert!(!index.wants_graph(8).unwrap());
+
+        // Two of the three are gone when the next pass ends.
+        index.keep_unread(&a).unwrap();
+        index.keep_unread(&root.join("b.txt")).unwrap();
+        assert_eq!(index.reconcile(KindFilter::All).unwrap().len(), 1);
+        assert!(index.wants_graph(8).unwrap());
+    }
+
+    // macOS gives such a date back as the last one that is stored.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_with_a_date_past_what_is_stored_fails_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, index) = indexed(tmp.path(), &["a.txt"]);
+        let path = root.join("a.txt");
+        let year_2300 = UNIX_EPOCH + Duration::from_hours(331 * 365 * 24);
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(year_2300).unwrap();
+        stamp(&path.metadata().unwrap()).unwrap_err();
+        index.keep_unread(&path).unwrap();
+    }
+
+    #[test]
+    fn a_drive_that_is_away_takes_nothing_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, index) = indexed(tmp.path(), &["a.txt"]);
+        let mut index = reopened(index, tmp.path(), &root);
+        fs::rename(&root, tmp.path().join("away")).unwrap();
+        index.keep_unread(&root.join("a.txt")).unwrap();
+        let removed = index.reconcile(KindFilter::All).unwrap();
+        assert_eq!(removed, Vec::<PathBuf>::new());
     }
 
     #[test]

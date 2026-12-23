@@ -332,9 +332,13 @@ impl StorageView {
             self.scan_task = None;
             self.stream_task = None;
             self.progress_task = None;
-            // What it had found so far is not the folder's: coming back scans.
-            self.scan_root = None;
-            self.last_explorer_target = None;
+            // What it had found so far is not the folder's: coming back scans
+            // again, and goes to the folder that was in view, if any was.
+            self.stale = true;
+            if self.report.is_none() {
+                self.scan_root = None;
+                self.last_explorer_target = None;
+            }
             cx.notify();
         }
     }
@@ -389,9 +393,18 @@ impl StorageView {
             return;
         };
 
-        let changed_while_hidden = self.stale && !self.scan_phase.is_scanning();
-        if self.scan_root.as_deref() == Some(root_abs.as_path()) && !changed_while_hidden {
+        if self.scan_root.as_deref() == Some(root_abs.as_path()) {
             let explorer_moved = self.last_explorer_target.as_deref() != Some(folder_abs.as_path());
+            if self.stale && !self.scan_phase.is_scanning() {
+                // It changed while Storage was hidden.
+                if explorer_moved {
+                    self.last_explorer_target = Some(folder_abs.clone());
+                    self.start_scan(root_abs, Some(folder_abs), None, cx);
+                } else {
+                    self.rescan(cx);
+                }
+                return;
+            }
             if explorer_moved {
                 self.last_explorer_target = Some(folder_abs.clone());
                 if let Some(report) = &self.report
@@ -419,32 +432,44 @@ impl StorageView {
 
         self.last_explorer_target = Some(folder_abs.clone());
         if let Some(cached) = self.take_cached(&root_abs) {
-            self.cancel.store(true, Ordering::Relaxed);
-            self.scan_id += 1;
-            self.scan_task = None;
-            self.stream_task = None;
-            self.progress_task = None;
-            self.scan_phase = ScanPhase::Idle;
-            self.error = None;
-            self.root_label = label_for_path(&root_abs);
-            self.scan_root = Some(root_abs);
-            self.selected = cached
-                .report
-                .node_for_abs(&folder_abs)
-                .unwrap_or(StorageId::ROOT);
-            self.report = Some(cached.report);
-            self.rebuild_slice();
-            self.volume = cached.volume;
-            self.hovered = None;
-            self.hovered_row = None;
-            self.focused_index = None;
-            self.target_path = None;
-            self.target_rel = None;
-            self.store_cached();
-            cx.notify();
-            return;
+            return self.show_cached(cached, root_abs, &folder_abs, cx);
         }
         self.start_scan(root_abs, Some(folder_abs), None, cx);
+    }
+
+    /// Shows a report kept from before, at the folder `folder_abs`.
+    fn show_cached(
+        &mut self,
+        cached: CachedReport,
+        root_abs: PathBuf,
+        folder_abs: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.scan_id += 1;
+        self.scan_task = None;
+        self.stream_task = None;
+        self.progress_task = None;
+        self.scan_phase = ScanPhase::Idle;
+        self.error = None;
+        self.root_label = label_for_path(&root_abs);
+        self.scan_root = Some(root_abs);
+        // A folder that changed has no report in the cache.
+        self.stale = false;
+        self.selected = cached
+            .report
+            .node_for_abs(folder_abs)
+            .unwrap_or(StorageId::ROOT);
+        self.report = Some(cached.report);
+        self.rebuild_slice();
+        self.volume = cached.volume;
+        self.hovered = None;
+        self.hovered_row = None;
+        self.focused_index = None;
+        self.target_path = None;
+        self.target_rel = None;
+        self.store_cached();
+        cx.notify();
     }
 
     fn handle_library_change(&mut self, event: &LibraryChange, cx: &mut Context<Self>) {
@@ -459,6 +484,7 @@ impl StorageView {
                     self.stream_task = None;
                     self.progress_task = None;
                     self.scan_root = None;
+                    self.stale = false;
                     self.last_explorer_target = None;
                     self.report = None;
                     self.slice = None;
@@ -2633,6 +2659,14 @@ mod tests {
             self.storage.update(cx, act)
         }
 
+        fn drill_into(&self, cx: &mut TestAppContext, folder: &str) {
+            let abs = self.files.root.join(folder);
+            self.update(cx, |storage, cx| {
+                storage.select_node(StorageKind::Dir, &abs, cx);
+            });
+            assert_eq!(self.folder(cx), folder);
+        }
+
         fn set_layout(&self, cx: &mut TestAppContext, layout: FolderLayout) {
             self.view.update(cx, |view, cx| {
                 let state = view.state().clone();
@@ -2661,6 +2695,7 @@ mod tests {
     #[gpui_kit::test]
     fn leaving_mid_scan_scans_again_on_the_way_back(cx: &mut TestAppContext) {
         let dashboard = Dashboard::open(cx, &text_files());
+        dashboard.drill_into(cx, "notes");
         dashboard.update(cx, |storage, cx| {
             storage.rescan(cx);
             storage.on_hidden(cx);
@@ -2669,6 +2704,7 @@ mod tests {
             assert!(storage.scan_phase.is_scanning());
         });
         cx.run_until_parked();
+        assert_eq!(dashboard.folder(cx), "notes");
         dashboard.update(cx, |storage, _| {
             assert!(!storage.scan_phase.is_scanning());
             assert_eq!(
@@ -2687,6 +2723,7 @@ mod tests {
             })
         };
         let changed = LibraryChange::Listed(dashboard.files.root.clone());
+        dashboard.drill_into(cx, "notes");
         dashboard.set_layout(cx, FolderLayout::List);
         std::fs::write(dashboard.files.root.join("new.txt"), "new").unwrap();
         dashboard.update(cx, |storage, cx| {
@@ -2696,6 +2733,7 @@ mod tests {
         assert_eq!(files(cx), 3, "not while it is hidden");
         dashboard.set_layout(cx, FolderLayout::Storage);
         assert_eq!(files(cx), 4);
+        assert_eq!(dashboard.folder(cx), "notes", "where it was");
 
         // The scan under way may have passed the folder already.
         let scans = dashboard.update(cx, |storage, cx| {
@@ -2708,6 +2746,38 @@ mod tests {
         cx.run_until_parked();
         dashboard.update(cx, |storage, _| {
             assert_eq!((storage.scan_id, storage.stale), (scans + 1, false));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_change_to_one_folder_says_nothing_of_the_next_ones_report(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let (first, second) = (dashboard.files.root.clone(), tempfile::tempdir().unwrap());
+        let second = explorer::canonical(second.path()).unwrap();
+        std::fs::create_dir(second.join("inside")).unwrap();
+        std::fs::write(second.join("inside/x.txt"), "x").unwrap();
+        dashboard.view.update(cx, |view, cx| {
+            let state = view.state().clone();
+            state.update(cx, |state, cx| {
+                state.open_paths(vec![second.clone()], Vec::new(), cx);
+            });
+        });
+        cx.run_until_parked();
+        for root in [&second, &first] {
+            click_row(cx, dashboard.handle, &dashboard.view, root);
+            cx.run_until_parked();
+        }
+        // The first folder changes while hidden; the second has a report.
+        dashboard.set_layout(cx, FolderLayout::List);
+        let scans = dashboard.update(cx, |storage, cx| {
+            storage.handle_library_change(&LibraryChange::Listed(first.clone()), cx);
+            storage.scan_id
+        });
+        click_row(cx, dashboard.handle, &dashboard.view, &second);
+        dashboard.set_layout(cx, FolderLayout::Storage);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.scan_root, Some(second));
+            assert_eq!(storage.scan_id, scans + 1, "shown, not scanned again");
         });
     }
 

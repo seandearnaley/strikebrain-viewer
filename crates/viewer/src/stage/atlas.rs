@@ -925,7 +925,7 @@ impl AtlasView {
 
     /// The nodes drawn with their pictures, nearest the middle first: those
     /// on screen once zoomed in, as far as the thumbnails' budget goes.
-    fn detailed(&self, window: &Window) -> Vec<(usize, Arc<Path>)> {
+    fn detailed(&mut self, window: &Window) -> Vec<(usize, Arc<Path>)> {
         let bounds = self.last_bounds.get();
         if self.camera.zoom < THUMB_DETAIL_ZOOM
             || bounds.size.width <= px(1.)
@@ -947,12 +947,13 @@ impl AtlasView {
             .map(|(ix, node)| (ix, node.path.as_path().into()))
             .collect();
         // The cards' pictures come out of the same budget.
-        let cards = self.card_paths();
-        let paths = cards.iter().chain(detailed.iter().map(|(_, path)| path));
+        let mut paths = self.card_paths();
+        let cards = paths.len();
+        paths.extend(detailed.iter().map(|(_, path)| Arc::clone(path)));
         let count = self
             .thumbs
-            .affordable(paths, thumb_box(DETAIL_THUMB_PX, window));
-        detailed.truncate(count.saturating_sub(cards.len()));
+            .affordable(&paths, thumb_box(DETAIL_THUMB_PX, window));
+        detailed.truncate(count.saturating_sub(cards));
         detailed
     }
 

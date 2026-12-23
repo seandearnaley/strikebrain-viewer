@@ -20,7 +20,7 @@ use explorer::{
 use gpui_kit::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
 
 use super::AppState;
-use super::folders::{ScanActivity, ScanPhase};
+use super::folders::{Reveal, ScanActivity, ScanPhase};
 use super::history::Record;
 
 /// A scan that takes longer than this shows the progress bar.
@@ -383,17 +383,17 @@ impl AppState {
             }
             landed => {
                 self.landed_keeping(before, &map, cx);
-                // Added while the app runs and browsed while it was read:
-                // the whole tree now says whether the filter hides it.
-                if let Some(top) = landed.filter(|_| unseen && !settling)
-                    && self
-                        .explorer
-                        .as_ref()
-                        .is_some_and(|e| e.row_of(top).is_none())
-                {
+                // Added while the app runs, and hidden by the filter in what
+                // was listed so far: the whole tree has a match, or shows
+                // that the filter hides it.
+                let due = self.folder(key).is_some_and(|f| f.reveal == Reveal::Due);
+                if let Some(top) = landed.filter(|_| due) {
                     self.reveal(top, cx);
                 }
             }
+        }
+        if let Some(folder) = self.folder_mut(key) {
+            folder.reveal = Reveal::Done;
         }
         let asked = self
             .folder_mut(key)

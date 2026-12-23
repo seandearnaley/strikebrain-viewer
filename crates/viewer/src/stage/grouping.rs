@@ -21,7 +21,8 @@ use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::{ActiveTheme as _, Icon, VirtualListScrollHandle, h_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, ParentElement as _, Pixels,
-    Role, SharedString, Size, Styled as _, TestSupportExt as _, Window, div, prelude::*, px, size,
+    Role, SharedString, Size, Styled as _, TestSupportExt as _, Window, div, point, prelude::*, px,
+    size,
 };
 
 use crate::search::graph::{cluster_topics, detect_near_duplicates};
@@ -273,6 +274,33 @@ impl GroupLayout {
         self
     }
 
+    /// The row at this height down the list, and how far into it that is, as
+    /// a share of the row.
+    fn row_at(&self, down: Pixels) -> (usize, f32) {
+        let mut top = px(0.);
+        for (row, size) in self.sizes.iter().enumerate() {
+            if down < top + size.height {
+                return (row, (down - top) / size.height);
+            }
+            top += size.height;
+        }
+        (self.rows.len().saturating_sub(1), 0.)
+    }
+
+    /// How far down this list shows at its top what `was` shows at `down`:
+    /// the same groups, in rows of other sizes.
+    fn same_place(&self, was: &Self, down: Pixels) -> Pixels {
+        let (row, into) = was.row_at(down);
+        let now = match was.rows.get(row) {
+            Some(GroupRow::Tiles(slots)) => self.row_of(slots.start),
+            Some(header) => self.rows.iter().position(|row| row == header).unwrap_or(0),
+            None => return px(0.),
+        };
+        let above = self.sizes.iter().take(now).map(|size| size.height);
+        let height = self.sizes.get(now).map_or(px(0.), |size| size.height);
+        above.sum::<Pixels>() + height * into
+    }
+
     /// Where the item is drawn, or the stack it is folded behind.
     pub(crate) fn slot_of(&self, item: usize) -> Option<usize> {
         self.places.get(item).copied().flatten()
@@ -407,6 +435,21 @@ impl Groups {
         self.scroll.get_or_insert_with(VirtualListScrollHandle::new)
     }
 
+    pub(crate) fn scroll_to_top(&mut self) {
+        self.scroll = None;
+    }
+
+    /// The first slot in view, wholly or in part.
+    #[cfg(test)]
+    pub(crate) fn first_in_view(&self) -> Option<usize> {
+        let (_, layout) = self.layout.as_ref()?;
+        let (row, _) = layout.row_at(-self.scroll.as_ref()?.offset().y);
+        match &layout.rows[row] {
+            GroupRow::Tiles(slots) => Some(slots.start),
+            GroupRow::Topic(_) => None,
+        }
+    }
+
     /// Opens the stack at this index, or closes it.
     pub(crate) fn toggle_stack(&mut self, stack: usize) {
         if let Some(Arrangement::Stacks(stacks)) = &self.found
@@ -446,6 +489,8 @@ impl Groups {
     }
 
     /// Lays the groups out for rows of these sizes; `None` with none found.
+    /// When the rows alone changed, as when the window is resized, the row at
+    /// the top of the view stays there.
     pub(crate) fn lay_out(&mut self, metrics: RowMetrics) -> Option<Rc<GroupLayout>> {
         if let Some((was, layout)) = &self.layout
             && *was == metrics
@@ -475,6 +520,13 @@ impl Groups {
             }
         }
         let layout = Rc::new(layout.sized(metrics));
+        if let Some((_, was)) = &self.layout
+            && let Some(scroll) = &self.scroll
+        {
+            let offset = scroll.offset();
+            let scrolled = layout.same_place(was, (-offset.y).max(px(0.)));
+            scroll.set_offset(point(offset.x, -scrolled));
+        }
         self.layout = Some((metrics, Rc::clone(&layout)));
         Some(layout)
     }
@@ -801,6 +853,32 @@ mod tests {
         assert_eq!(around(3..7), [3, 4, 5, 6, 7, 2]);
         assert_eq!(around(8..20), [8, 6, 7]);
         assert_eq!(around(40..50), [8]);
+    }
+
+    #[test]
+    fn rows_of_other_sizes_keep_the_place_in_the_list() {
+        let mut groups = topics(&[5, 6]);
+        let narrow = groups.lay_out(ROWS).unwrap();
+        // Rows: header, 0-1, 2-3, 4, header, 5-6, 7-8, 9-10.
+        let wide = RowMetrics {
+            columns: 3,
+            tiles_height: px(200.),
+            ..ROWS
+        };
+        let wide = groups.lay_out(wide).unwrap();
+        // Rows: header, 0-2, 3-4, header, 5-7, 8-10.
+        let header = HEADER_HEIGHT;
+        let place = |down| wide.same_place(&narrow, down);
+        assert_eq!(place(px(0.)), px(0.));
+        assert_eq!(place(header + px(50.)), header + px(100.), "half of slot 0");
+        assert_eq!(
+            place(header + px(300.)),
+            header + px(400.),
+            "the second header"
+        );
+        let (seven, down) = (header + header + px(400.), header + header + px(400.));
+        assert_eq!(place(down), seven, "slots 7-8, in the row of 5-7");
+        assert_eq!(place(px(10_000.)), header + header + px(600.));
     }
 
     #[test]

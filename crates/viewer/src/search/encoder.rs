@@ -1757,9 +1757,10 @@ fn flush_passage_batch(
                 return Err(batch_err);
             }
             let texts = batch.iter().map(|(text, _)| text.as_str());
-            let single = encode_one_by_one(texts, cancel, batch_err, |text| {
-                Ok(actor.encode_passages(vec![text.to_owned()], cancel)?.pop())
-            })?;
+            let single =
+                encode_one_by_one(texts, cancel, !vectors.is_empty(), batch_err, |text| {
+                    Ok(actor.encode_passages(vec![text.to_owned()], cancel)?.pop())
+                })?;
             let missing = single.iter().filter(|vector| vector.is_none()).count();
             if missing > 0 {
                 log.event(
@@ -1792,12 +1793,14 @@ fn flush_passage_batch(
 }
 
 /// Encodes each passage of a batch that failed whole, so that one malformed
-/// passage does not cost the file. When none can be encoded it is the encoder
-/// that failed, not they: the file fails with `batch_error`, to be tried again,
-/// rather than being kept as finished with a gap in it.
+/// passage does not cost the file. When none of several can be encoded it is
+/// the encoder that failed, not they: the file fails with `batch_error`, to be
+/// tried again, rather than being kept as finished with a gap in it. One alone
+/// is taken to be malformed if others of the file were encoded (`begun`).
 fn encode_one_by_one<'a>(
     texts: impl Iterator<Item = &'a str>,
     cancel: &AtomicBool,
+    begun: bool,
     batch_error: anyhow::Error,
     mut encode: impl FnMut(&str) -> Result<Option<Vec<f32>>>,
 ) -> Result<Vec<Option<Vec<f32>>>> {
@@ -1810,7 +1813,7 @@ fn encode_one_by_one<'a>(
             Err(_) => None,
         });
     }
-    if vectors.iter().all(Option::is_none) {
+    if vectors.iter().all(Option::is_none) && (vectors.len() > 1 || !begun) {
         return Err(batch_error);
     }
     Ok(vectors)
@@ -1882,18 +1885,21 @@ mod tests {
     #[test]
     fn a_document_loses_a_malformed_passage_and_not_a_whole_batch() {
         let cancel = AtomicBool::new(false);
-        let passages = ["one", "bad", "three"];
-        let encode = |answers: fn(&str) -> bool| {
+        let encode = |passages: &[&str], begun, answers: fn(&str) -> bool| {
             let failed = anyhow::anyhow!("The server went away");
-            encode_one_by_one(passages.into_iter(), &cancel, failed, |text| {
+            encode_one_by_one(passages.iter().copied(), &cancel, begun, failed, |text| {
                 ensure!(answers(text), "no");
                 Ok(Some(vec![1.0]))
             })
         };
-        let some = encode(|text| text != "bad").unwrap();
+        let several = ["one", "bad", "three"];
+        let some = encode(&several, false, |text| text != "bad").unwrap();
         assert_eq!(some, [Some(vec![1.0]), None, Some(vec![1.0])]);
-        let none = encode(|_| false).unwrap_err();
+        let none = encode(&several, true, |_| false).unwrap_err();
         assert_eq!(none.to_string(), "The server went away");
+        // The last passage of a file, left over from its full batches.
+        assert_eq!(encode(&["bad"], true, |_| false).unwrap(), [None]);
+        encode(&["bad"], false, |_| false).unwrap_err();
     }
 
     #[test]

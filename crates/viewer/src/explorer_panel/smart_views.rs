@@ -160,6 +160,7 @@ impl ExplorerPanel {
             .aria_label(label.clone())
             .w_full()
             .h_7()
+            .flex_shrink_0()
             .px_2()
             .gap_1p5()
             .items_center()
@@ -277,6 +278,7 @@ fn render_smart_view_rename_row(
         .id(("smart-view-rename-row", ix))
         .test_support()
         .w_full()
+        .flex_shrink_0()
         .px_2()
         .py_0p5()
         .items_center()
@@ -346,6 +348,8 @@ mod tests {
                 w.find("smart-view-rows").bounds(),
             );
             assert!(rows.bottom() <= section.bottom());
+            let first = w.find(("smart-view", 0usize)).bounds();
+            assert_eq!(first.size.height, px(28.), "rows scroll, not shrink");
             let last = ("smart-view", 11usize);
             assert!(!w.find(last).visible());
             w.scroll(

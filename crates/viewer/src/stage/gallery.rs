@@ -288,7 +288,8 @@ impl Gallery {
                 let seen = Seen::of(state.read(cx));
                 if seen != this.seen {
                     // Focus that moved, by whatever means, is kept on screen.
-                    if seen.tile != this.seen.tile {
+                    // A folder has a focus of its own.
+                    if seen.tile != this.seen.tile && seen.folder_layout.is_none() {
                         this.reveal = true;
                     }
                     if !seen.shows && seen.folder_layout != Some(FolderLayout::Gallery) {
@@ -444,8 +445,10 @@ impl Gallery {
         let Some(explorer) = state.explorer() else {
             return;
         };
+        let (tree, checks) = state.gallery_version();
         let from = GroupedFrom {
-            items: state.gallery_version(),
+            // What is checked is not a matter of what a folder holds.
+            items: (tree, if self.folder.is_some() { 0 } else { checks }),
             folder: self
                 .folder
                 .as_ref()
@@ -478,9 +481,11 @@ impl Gallery {
                 .await;
             let _alive = this.update(cx, |this, cx| {
                 if this.grouped_from.as_ref() == Some(&from) {
+                    // Where nothing was grouped before, the tile with focus
+                    // is looked for; found again, the groups stay put.
+                    this.reveal |= this.groups.found().is_none();
                     this.grouped_items = items;
                     this.groups.set_found(found);
-                    this.reveal = true;
                     cx.notify();
                 }
             });
@@ -493,8 +498,18 @@ impl Gallery {
         self.groups.layout().filter(|_| !list)
     }
 
-    /// The ungrouped place of the tile with focus.
+    /// The place, among the items grouped, of the tile with focus. The items
+    /// may have changed since: it goes by the file.
     fn focused_item(&self, state: &AppState) -> Option<usize> {
+        let id = match &self.folder {
+            Some(folder) => *folder.entries(state.explorer()?).get(folder.focused()?)?,
+            None => state.tile()?,
+        };
+        self.grouped_items.iter().position(|&item| item == id)
+    }
+
+    /// The tile with focus, by its place in the ungrouped order.
+    fn focused_place(&self, state: &AppState) -> Option<usize> {
         match &self.folder {
             Some(folder) => folder.focused(),
             None => state
@@ -672,13 +687,18 @@ impl Gallery {
         }
     }
 
-    /// Gives focus to the item at this ungrouped place.
+    /// Gives focus to this one of the items grouped, if it is still there.
     fn focus_item(&mut self, item: usize, cx: &mut Context<Self>) {
+        let Some(&id) = self.grouped_items.get(item) else {
+            return;
+        };
         if let Some(folder) = &mut self.folder {
-            if let Some(e) = self.state.read(cx).explorer() {
-                folder.focus(item, e);
+            if let Some(e) = self.state.read(cx).explorer()
+                && let Some(place) = folder.entries(e).iter().position(|&entry| entry == id)
+            {
+                folder.focus(place, e);
             }
-        } else if let Some(&id) = self.grouped_items.get(item) {
+        } else {
             self.state.update(cx, |state, cx| state.focus_tile(id, cx));
         }
     }
@@ -778,7 +798,7 @@ impl Gallery {
     /// held on what was on screen when the tiles' size or the columns
     /// changed, and the focused tile scrolled into view when asked.
     fn laid_out(&mut self, grid: Grid, cx: &mut Context<Self>) {
-        let focused = self.focused_item(self.state.read(cx));
+        let focused = self.focused_place(self.state.read(cx));
         if let Some(was) = self.grid
             && (was.row_height != grid.row_height || was.columns != grid.columns)
         {
@@ -1233,7 +1253,7 @@ impl Gallery {
 
     /// The tiles to read, nearest the viewport first: those drawn, then
     /// the row below, then the row above.
-    fn wanted(&self, cx: &App) -> Vec<Want> {
+    fn wanted(&mut self, cx: &App) -> Vec<Want> {
         let state = self.state.read(cx);
         let (Some(grid), Some(explorer)) = (self.grid, state.explorer()) else {
             return Vec::new();
@@ -1264,18 +1284,16 @@ impl Gallery {
         let tree = explorer.tree();
         let generation = state.gallery_version().0;
         let fit = grid.thumbnail_box();
-        let mut files: Vec<(NodeId, Arc<Path>)> = ids
+        let (ids, paths): (Vec<NodeId>, Vec<Arc<Path>>) = ids
             .into_iter()
             .filter(|&id| self.folder.is_none() || tree.kind(id) == Kind::File)
             .map(|id| (id, tree.abs_path(id).into()))
             .filter(|(_, path): &(NodeId, Arc<Path>)| path.is_absolute())
-            .collect();
-        files.truncate(
-            self.thumbs
-                .affordable(files.iter().map(|(_, path)| path), fit),
-        );
-        files
-            .into_iter()
+            .unzip();
+        let count = self.thumbs.affordable(&paths, fit);
+        ids.into_iter()
+            .zip(paths)
+            .take(count)
             .filter_map(|(id, path)| {
                 let Reading { held } = self.thumbs.wants(&path, generation, fit)?;
                 Some(Want {
@@ -1742,6 +1760,97 @@ mod tests {
         assert_eq!(name_in(cx, &gallery, slots[1]), "studio_mix.txt");
         assert_eq!(step(cx, TileMotion::Previous), Some(0));
         assert_eq!(step(cx, TileMotion::Last), Some(2));
+    }
+
+    #[gpui_kit::test]
+    fn groups_found_again_leave_the_view_and_the_focus_where_they_are(cx: &mut TestAppContext) {
+        let seeded = seed(1);
+        let names: Vec<String> = (0..60).map(|n| format!("walk_{n:02}.txt")).collect();
+        let more: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| (name.as_str(), along(10 + n, 80, 1.0)))
+            .collect();
+        seeded.add(&more);
+        let (handle, view, gallery) = open_grouped(cx, &seeded, ResultGrouping::Stacks);
+        assert_eq!(drawn_slots(cx, handle, &gallery).len(), 63);
+        gallery.update(cx, |g, cx| g.move_focus(TileMotion::First, cx));
+        drawn_slots(cx, handle, &gallery);
+        let scrolled = |cx: &mut TestAppContext| {
+            drawn_slots(cx, handle, &gallery);
+            gallery.update(cx, |g, _| g.groups.scroll().offset().y)
+        };
+        assert_eq!(scrolled(cx), px(0.));
+        gallery.update(cx, |g, cx| {
+            g.groups.scroll().set_offset(point(px(0.), px(-900.)));
+            cx.notify();
+        });
+        assert_eq!(scrolled(cx), px(-900.));
+
+        // The index changes, and a file is checked.
+        let loads = cx.read_entity(&gallery, |g, _| g.centroid_loads);
+        gallery.update(cx, Gallery::invalidate_centroids);
+        cx.run_until_parked();
+        assert!(cx.read_entity(&gallery, |g, _| g.centroid_loads) > loads);
+        let walk = node_at(cx, &view, &seeded.root.join("walk_30.txt"));
+        view.update(cx, |view, cx| {
+            let state = view.state().clone();
+            state.update(cx, |state, cx| {
+                state.toggle_tile_check(state.staged().0, walk, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(scrolled(cx), px(-900.));
+
+        // Wider tiles: the file at the top stays there.
+        let top = |cx: &mut TestAppContext| {
+            drawn_slots(cx, handle, &gallery);
+            let slot = gallery.update(cx, |g, _| g.groups.first_in_view());
+            let slots = drawn_slots(cx, handle, &gallery);
+            name_in(cx, &gallery, slots[slot.unwrap()])
+        };
+        let before = top(cx);
+        view.update(cx, |view, cx| {
+            let state = view.state().clone();
+            state.update(cx, |state, cx| state.set_tile_size(320., cx));
+        });
+        cx.run_until_parked();
+        let (row, after) = (4, top(cx));
+        let place = |name: &str| names.iter().position(|n| n == name).unwrap();
+        assert!(
+            place(&before).abs_diff(place(&after)) < row,
+            "{before}, then {after}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn keys_go_by_the_files_while_the_groups_are_found_again(cx: &mut TestAppContext) {
+        let seeded = seed(3);
+        let (handle, view, gallery) = open_grouped(cx, &seeded, ResultGrouping::Stacks);
+        drawn_slots(cx, handle, &gallery);
+        let mix = node_at(cx, &view, &seeded.root.join("studio_mix.txt"));
+        gallery.update(cx, |g, cx| {
+            g.move_focus(TileMotion::First, cx);
+            g.move_focus(TileMotion::Next, cx);
+        });
+        // Sorted the other way, with the old groups still on screen.
+        view.update(cx, |view, cx| {
+            let state = view.state().clone();
+            state.update(cx, |state, cx| {
+                state.set_sort(
+                    Sort {
+                        direction: explorer::Direction::Descending,
+                        ..state.sort()
+                    },
+                    cx,
+                );
+            });
+        });
+        gallery.update(cx, Gallery::open_focused);
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, cx| {
+            assert_eq!(v.state().read(cx).current(), Some(mix));
+        });
     }
 
     #[gpui_kit::test]

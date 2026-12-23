@@ -384,7 +384,7 @@ impl StageSearch {
         self.seeds = seeds;
         self.kind = KindFilter::All;
         self.order = Order::Relevance;
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -398,7 +398,7 @@ impl StageSearch {
     pub(crate) fn sync_seeds_from_history(&mut self, seeds: Vec<SeedTerm>, cx: &mut Context<Self>) {
         if self.seeds != seeds {
             self.seeds = seeds;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -509,7 +509,7 @@ impl StageSearch {
         let synced = self.seeds.clone();
         self.state
             .update(cx, |state, cx| state.sync_search_seeds(synced, cx));
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
     }
@@ -544,7 +544,7 @@ impl StageSearch {
         self.selected = None;
         self.hovered = None;
         self.scrub = None;
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.stop_thumbs();
         self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -556,7 +556,7 @@ impl StageSearch {
             return;
         }
         self.options = SearchOptions::default();
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
     }
@@ -571,7 +571,7 @@ impl StageSearch {
         self.options = SearchOptions::default();
         self.order = Order::Relevance;
         self.groups.set_mode(ResultGrouping::None);
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
     }
@@ -691,7 +691,7 @@ impl StageSearch {
             .map_or(SearchScope::AllFolders, SearchScope::Folder);
         self.options.mode = view.mode;
         self.options.sensitivity = view.sensitivity;
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
     }
@@ -1219,10 +1219,17 @@ impl StageSearch {
         cx.notify();
     }
 
+    /// The results start at the top, grouped or not.
+    fn scroll_to_top(&mut self) {
+        self.scroll = UniformListScrollHandle::new();
+        self.groups.scroll_to_top();
+    }
+
     fn set_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
         if self.scope != scope {
             self.scope = scope;
-            self.scroll = UniformListScrollHandle::new();
+            self.groups.forget();
+            self.scroll_to_top();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -1231,7 +1238,7 @@ impl StageSearch {
     fn set_kind(&mut self, kind: KindFilter, cx: &mut Context<Self>) {
         if self.kind != kind {
             self.kind = kind;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -1240,7 +1247,7 @@ impl StageSearch {
     pub(super) fn set_mode(&mut self, mode: SearchMode, cx: &mut Context<Self>) {
         if self.options.mode != mode {
             self.options.mode = mode;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -1249,7 +1256,7 @@ impl StageSearch {
     pub(super) fn set_sensitivity(&mut self, sensitivity: Sensitivity, cx: &mut Context<Self>) {
         if self.options.sensitivity != sensitivity {
             self.options.sensitivity = sensitivity;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, false, cx);
             cx.notify();
         }
@@ -1258,7 +1265,7 @@ impl StageSearch {
     pub(super) fn set_size_filter(&mut self, size: SizeFilter, cx: &mut Context<Self>) {
         if self.options.size != size {
             self.options.size = size;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, false, cx);
             cx.notify();
         }
@@ -1267,7 +1274,7 @@ impl StageSearch {
     pub(super) fn set_modified_filter(&mut self, modified: ModifiedFilter, cx: &mut Context<Self>) {
         if self.options.modified != modified {
             self.options.modified = modified;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, false, cx);
             cx.notify();
         }
@@ -1276,7 +1283,7 @@ impl StageSearch {
     pub(super) fn set_result_limit(&mut self, limit: ResultLimit, cx: &mut Context<Self>) {
         if self.options.limit != limit {
             self.options.limit = limit;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, false, cx);
             cx.notify();
         }
@@ -1293,7 +1300,7 @@ impl StageSearch {
             self.selected = current_path
                 .and_then(|path| self.visible.iter().position(|h| h.path == path))
                 .or_else(|| (!self.visible.is_empty()).then_some(0));
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.find_groups();
             cx.notify();
         }
@@ -1301,7 +1308,7 @@ impl StageSearch {
 
     pub(super) fn set_grouping(&mut self, grouping: ResultGrouping, cx: &mut Context<Self>) {
         if self.groups.set_mode(grouping) {
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             if grouping != ResultGrouping::None {
                 self.ensure_centroids_loaded(cx);
             }
@@ -1372,7 +1379,7 @@ impl StageSearch {
             self.layout = layout;
             self.grid = None;
             self.drawn = 0..0;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             cx.notify();
         }
     }
@@ -1654,7 +1661,7 @@ impl StageSearch {
         }
     }
 
-    fn wanted(&self, window: &Window, cx: &App) -> Vec<ThumbWant> {
+    fn wanted(&mut self, window: &Window, cx: &App) -> Vec<ThumbWant> {
         let state = self.state.read(cx);
         let Some(grid) = self.grid else {
             return Vec::new();
@@ -2254,9 +2261,15 @@ mod tests {
         (dir, store, root)
     }
 
-    #[gpui_kit::test]
-    fn stage_search_similarity_stacks_and_topic_grouping(cx: &mut TestAppContext) {
-        let (_dir, store, root) = seed_grouped_search_dir();
+    /// The seeded files, found: a search for "beach" on the stage.
+    fn beach_search(
+        cx: &mut TestAppContext,
+    ) -> (
+        [tempfile::TempDir; 2],
+        AnyWindowHandle,
+        Entity<super::StageSearch>,
+    ) {
+        let (dir, store, root) = seed_grouped_search_dir();
 
         let session = Session {
             search_dir: Some(store.path().to_owned()),
@@ -2282,6 +2295,40 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(cx.read_entity(&search_entity, |s, _| s.visible.len()), 5);
+        ([dir, store], handle, search_entity)
+    }
+
+    #[gpui_kit::test]
+    fn another_order_or_layout_shows_the_groups_from_the_top(cx: &mut TestAppContext) {
+        let (_dirs, handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| s.set_grouping(ResultGrouping::Stacks, cx));
+        // Too low for the results: there is somewhere to scroll to.
+        let low = gpui_kit::size(gpui_kit::px(700.), gpui_kit::px(260.));
+        cx.simulate_window_resize(handle, low);
+        cx.run_until_parked();
+        let scrolled = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            search.update(cx, |s, _| s.groups.scroll().offset().y)
+        };
+        let scroll_down = |cx: &mut TestAppContext| {
+            search.update(cx, |s, _| {
+                let down = gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-40.));
+                s.groups.scroll().set_offset(down);
+            });
+            assert_eq!(scrolled(cx), gpui_kit::px(-40.));
+        };
+        scroll_down(cx);
+        search.update(cx, |s, cx| s.set_order(super::Order::Name, cx));
+        assert_eq!(scrolled(cx), gpui_kit::px(0.));
+        scroll_down(cx);
+        search.update(cx, |s, cx| s.set_layout(super::SearchLayout::List, cx));
+        assert_eq!(scrolled(cx), gpui_kit::px(0.));
+    }
+
+    #[gpui_kit::test]
+    fn stage_search_similarity_stacks_and_topic_grouping(cx: &mut TestAppContext) {
+        let (_dirs, handle, search_entity) = beach_search(cx);
 
         // The same search asked for again, of a worker that has answered it,
         // keeps its results on screen.

@@ -966,7 +966,7 @@ fn finalize_build(
     } else {
         db.reconcile(KindFilter::All)?
     };
-    let refresh = db.wants_graph(!removed.is_empty(), graph::MAX_EAGER_GRAPH_FILES)?;
+    let refresh = db.wants_graph(graph::MAX_EAGER_GRAPH_FILES)?;
     drop(db);
     if refresh
         && !ctx.cancel.load(Ordering::Relaxed)

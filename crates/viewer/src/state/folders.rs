@@ -48,6 +48,14 @@ pub(super) struct ScanActivity {
     pub(super) found: usize,
 }
 
+/// Whether a folder asked for while the app runs has yet to become the
+/// focus row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reveal {
+    Due,
+    Done,
+}
+
 /// One folder asked for, or a file opened on its own: where it is, its
 /// latest scan, its watcher, and the saved view waiting for it.
 pub(super) struct Folder {
@@ -94,6 +102,9 @@ pub(super) struct Folder {
     /// Metadata for a newly added path whose canonical path and file/folder
     /// kind are being resolved inside its first background scan.
     pub(super) pending_resolve: Option<PendingResolve>,
+    /// Asked for while the app runs, and its row not shown yet: it becomes
+    /// the focus row, on screen, as soon as the tree has it.
+    pub(super) reveal: Reveal,
 }
 
 /// Resolution metadata carried by a folder until its first background scan
@@ -191,6 +202,7 @@ impl Folder {
             asked_inside: Vec::new(),
             file: false,
             pending_resolve: None,
+            reveal: Reveal::Done,
         }
     }
 
@@ -506,6 +518,9 @@ impl AppState {
                 .position(|view| view.path == raw_path)
                 .map(|at| self.pending_opens.pending_waiting.swap_remove(at));
             let mut folder = Folder::new(key, raw_path.clone(), saved);
+            if announce {
+                folder.reveal = Reveal::Due;
+            }
             folder.pending_resolve = Some(PendingResolve {
                 raw_path,
                 announce,
@@ -689,11 +704,17 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Option<PathBuf> {
         let key = self.folders[pos].key;
-        // Its place, for the first of its call to give up its row.
-        let slot = match pos.checked_sub(1) {
-            Some(before) => Slot::After(self.folders[before].key),
-            None => Slot::First,
+        // Its place, for the first of its call to give up its row: after a
+        // row that stays, not one of this call that may go too.
+        let of_this_call = |folder: &&Folder| {
+            let resolving = folder.pending_resolve.as_ref();
+            resolving.is_some_and(|other| other.batch.0 == pending.batch.0)
         };
+        let before = self.folders[..pos]
+            .iter()
+            .rev()
+            .find(|folder| !of_this_call(folder));
+        let slot = before.map_or(Slot::First, |folder| Slot::After(folder.key));
         if let Some(batch) = self.pending_opens.batches.get_mut(&pending.batch.0) {
             batch.slot.get_or_insert(slot);
         }
@@ -1244,6 +1265,7 @@ mod tests {
     use explorer::ScanError;
     use gpui_kit::{AppContext as _, TestAppContext};
 
+    use super::Slot;
     use crate::state::{AppState, Launch};
 
     #[gpui_kit::test]
@@ -1405,6 +1427,26 @@ mod tests {
                 assert_eq!(state.selected_count(), 3);
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_place_among_the_rows_is_never_beside_one_that_goes_too(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = loose_files(dir.path(), &["top.txt", "a.txt", "b.txt"]);
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        state.update(cx, |state, cx| {
+            state.open_paths(vec![files[0].clone()], Vec::new(), cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            let top = state.folders[0].key;
+            state.open_paths(files[1..].to_vec(), Vec::new(), cx);
+            // The second resolves first, just after the first one's row.
+            let pending = state.folders[2].pending_resolve.take().unwrap();
+            state.reconcile_resolved_file(2, &pending, files[2].clone(), cx);
+            let batch = &state.pending_opens.batches[&pending.batch.0];
+            assert!(matches!(batch.slot, Some(Slot::After(key)) if key == top));
+        });
     }
 
     #[gpui_kit::test]
