@@ -21,6 +21,7 @@ use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -108,10 +109,16 @@ pub(crate) fn agent() -> Agent {
 }
 
 fn config() -> ConfigBuilder<AgentScope> {
+    #[expect(
+        deprecated,
+        reason = "ring is already in the GPUI graph; aws-lc-rs adds native build deps and licenses excluded by deny.toml"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     Agent::config_builder()
         .tls_config(
             TlsConfig::builder()
                 .root_certs(RootCerts::PlatformVerifier)
+                .unversioned_rustls_crypto_provider(provider)
                 .build(),
         )
         .user_agent(USER_AGENT)

@@ -12,6 +12,10 @@ publish = false
 
 [workspace.dependencies]
 gpui-kit = { version = "=0.10.0", features = ["syntect"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = { version = "0.11.3", default-features = false }
+tempfile = "3.27.0"
 
 # Lints warn while you iterate; `just check` makes every warning an error
 # (CARGO_BUILD_WARNINGS=deny). Suppress one only with
