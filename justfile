@@ -25,7 +25,7 @@ lint: comments
     {{ if os() == "macos" { "cargo clippy -p viewer --test shots" } else { "" } }}
 
 # Lines of Rust that hold a comment. It only goes down.
-comment_budget := "8472"
+comment_budget := "8471"
 
 # Fails when the Rust sources hold more comments than `comment_budget`, or fewer until it is lowered.
 comments:

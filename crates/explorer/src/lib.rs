@@ -1,6 +1,5 @@
 //! The explorer engine: tree, scan, selection, filter, sort, rows and
 //! content kinds.
-//! This crate has no UI dependency.
 
 mod bits;
 mod content;
