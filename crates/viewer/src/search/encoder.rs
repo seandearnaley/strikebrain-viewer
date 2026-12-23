@@ -11,6 +11,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
 use image::metadata::Orientation;
@@ -99,9 +100,22 @@ fn is_fatal_batch_error(error: &anyhow::Error, cancel: &AtomicBool) -> bool {
 
 fn decode_worker_count(item_count: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(2, NonZeroUsize::get);
-    // Keep background pre-decoding to at most 2 workers so the UI thread,
-    // gallery thumbnails, WindowServer, and SMB VFS stay completely responsive.
-    item_count.min(cores.clamp(1, 2))
+    // Use up to 4 parallel decode workers on 6+ core machines so SMB reads and
+    // large PNG decodes stay well ahead of Metal/Vulkan inference while leaving
+    // ample headroom for the UI thread and WindowServer.
+    let workers = cores.saturating_sub(2).clamp(1, 4);
+    item_count.min(workers)
+}
+
+/// Wall-clock stage breakdown for one encoded batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StageTiming {
+    pub io_ms: u64,
+    pub infer_ms: u64,
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Live sub-stage events emitted while encoding a cross-file batch.
@@ -662,13 +676,14 @@ pub(super) fn encode_text_files_batch(
     inputs: &[BatchInput<'_>],
     cancel: &Arc<AtomicBool>,
     mut on_stage: impl FnMut(BatchStage<'_>),
-) -> Result<Vec<Result<BatchEncoded>>> {
+) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
     struct ReadText {
         opened: Metadata,
         text: String,
         passages: Vec<String>,
     }
 
+    let io_started = Instant::now();
     let read_results: Vec<Option<Result<ReadText>>> = parallel_map_streaming(
         inputs,
         cancel,
@@ -691,6 +706,7 @@ pub(super) fn encode_text_files_batch(
         },
     );
     ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let io_ms = elapsed_ms(io_started);
 
     // Flatten `(file_idx, passage_idx, formatted_text)` and sort by length.
     let mut work: Vec<(usize, usize, String)> = Vec::new();
@@ -719,6 +735,7 @@ pub(super) fn encode_text_files_batch(
 
     work.sort_by_key(|(_, _, formatted)| formatted.len());
     let total_passages = work.len();
+    let infer_started = Instant::now();
     if total_passages > 0 {
         on_stage(BatchStage::Embedding);
     }
@@ -746,9 +763,21 @@ pub(super) fn encode_text_files_batch(
         }
         start = end;
     }
+    let infer_ms = if total_passages > 0 {
+        elapsed_ms(infer_started)
+    } else {
+        0
+    };
 
-    Ok(out
-        .into_iter()
+    let encoded = assemble_text_batch(out, file_slots);
+    Ok((encoded, StageTiming { io_ms, infer_ms }))
+}
+
+fn assemble_text_batch(
+    out: Vec<Option<Result<BatchEncoded>>>,
+    file_slots: Vec<Option<TextSlot>>,
+) -> Vec<Result<BatchEncoded>> {
+    out.into_iter()
         .zip(file_slots)
         .map(|(err_slot, ok_slot)| {
             if let Some(err) = err_slot {
@@ -767,7 +796,7 @@ pub(super) fn encode_text_files_batch(
                 },
             })
         })
-        .collect())
+        .collect()
 }
 
 fn encode_image_chunk(
@@ -814,26 +843,33 @@ fn encode_image_chunk(
     }
 }
 
-/// Cross-file parallel DCT/SIMD image pre-decoder + in-batch SHA-256 content
-/// deduplication + batched vision inference.
-pub(super) fn encode_image_files_batch(
-    actor: &Actor<LiveBackend>,
+/// Pre-decoded, EXIF-oriented, SIMD-downscaled, and SHA-256 deduplicated image
+/// batch ready to submit to `llama-server` without touching the filesystem.
+pub(super) struct DecodedImageBatch {
+    unique_images: Vec<RgbImage>,
+    file_map: Vec<Result<(Metadata, usize)>>,
+}
+
+/// Reads, hashes, decodes, EXIF-orients, and SIMD-downscales an image batch on
+/// parallel workers so it can be overlapped ahead of GPU/CPU inference.
+pub(super) fn decode_image_files_batch(
     inputs: &[BatchInput<'_>],
     max_soft_tokens: usize,
     cancel: &Arc<AtomicBool>,
-    mut on_stage: impl FnMut(BatchStage<'_>),
-) -> Result<Vec<Result<BatchEncoded>>> {
+    mut on_reading: impl FnMut(&str),
+) -> Result<(DecodedImageBatch, u64)> {
     struct DecodedImg {
         opened: Metadata,
         digest: [u8; 32],
         rgb: RgbImage,
     }
 
+    let io_started = Instant::now();
     let decoded_results: Vec<Option<Result<DecodedImg>>> = parallel_map_streaming(
         inputs,
         cancel,
         batch_input_name,
-        |name| on_stage(BatchStage::Reading(name)),
+        |name| on_reading(name),
         |input| {
             let (file, opened) =
                 open_regular(&input.prepared.path)?.context("File is no longer readable")?;
@@ -848,6 +884,7 @@ pub(super) fn encode_image_files_batch(
         },
     );
     ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let io_ms = elapsed_ms(io_started);
 
     let mut unique_index: HashMap<[u8; 32], usize> = HashMap::new();
     let mut unique_images: Vec<RgbImage> = Vec::new();
@@ -870,13 +907,31 @@ pub(super) fn encode_image_files_batch(
         }
     }
 
-    let unique_total = unique_images.len();
+    Ok((
+        DecodedImageBatch {
+            unique_images,
+            file_map,
+        },
+        io_ms,
+    ))
+}
+
+/// Runs batched vision inference over a pre-decoded [`DecodedImageBatch`].
+pub(super) fn embed_decoded_image_batch(
+    actor: &Actor<LiveBackend>,
+    decoded: DecodedImageBatch,
+    max_soft_tokens: usize,
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<(Vec<Result<BatchEncoded>>, u64)> {
+    let unique_total = decoded.unique_images.len();
     let mut unique_vectors: Vec<Result<Vec<f32>>> = Vec::with_capacity(unique_total);
+    let infer_started = Instant::now();
     if unique_total > 0 {
         on_stage(BatchStage::Embedding);
     }
     let batch_size = media_batch_size(actor.settings());
-    let mut iter = unique_images.into_iter();
+    let mut iter = decoded.unique_images.into_iter();
     loop {
         let chunk: Vec<RgbImage> = iter.by_ref().take(batch_size).collect();
         if chunk.is_empty() {
@@ -890,8 +945,14 @@ pub(super) fn encode_image_files_batch(
             });
         }
     }
+    let infer_ms = if unique_total > 0 {
+        elapsed_ms(infer_started)
+    } else {
+        0
+    };
 
-    Ok(file_map
+    let results = decoded
+        .file_map
         .into_iter()
         .map(|entry| {
             let (opened, idx) = entry?;
@@ -905,7 +966,25 @@ pub(super) fn encode_image_files_batch(
                 encoded: EncodedFile::vectors_only(vec),
             })
         })
-        .collect())
+        .collect();
+    Ok((results, infer_ms))
+}
+
+/// Cross-file parallel DCT/SIMD image pre-decoder + in-batch SHA-256 content
+/// deduplication + batched vision inference.
+pub(super) fn encode_image_files_batch(
+    actor: &Actor<LiveBackend>,
+    inputs: &[BatchInput<'_>],
+    max_soft_tokens: usize,
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
+    let (decoded, io_ms) = decode_image_files_batch(inputs, max_soft_tokens, cancel, |name| {
+        on_stage(BatchStage::Reading(name));
+    })?;
+    let (results, infer_ms) =
+        embed_decoded_image_batch(actor, decoded, max_soft_tokens, cancel, on_stage)?;
+    Ok((results, StageTiming { io_ms, infer_ms }))
 }
 
 struct DecodedAudioFile {
@@ -996,7 +1075,8 @@ pub(super) fn encode_audio_files_batch(
     inputs: &[BatchInput<'_>],
     cancel: &Arc<AtomicBool>,
     mut on_stage: impl FnMut(BatchStage<'_>),
-) -> Result<Vec<Result<BatchEncoded>>> {
+) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
+    let io_started = Instant::now();
     let decoded_results: Vec<Option<Result<DecodedAudioFile>>> = parallel_map_streaming(
         inputs,
         cancel,
@@ -1005,6 +1085,7 @@ pub(super) fn encode_audio_files_batch(
         decode_audio_input,
     );
     ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let io_ms = elapsed_ms(io_started);
 
     let mut work: Vec<(usize, usize, Vec<f32>)> = Vec::new();
     let mut file_slots: Vec<Option<AudioSlot>> = Vec::with_capacity(inputs.len());
@@ -1037,6 +1118,7 @@ pub(super) fn encode_audio_files_batch(
     }
 
     let total_windows = work.len();
+    let infer_started = Instant::now();
     if total_windows > 0 {
         on_stage(BatchStage::Embedding);
     }
@@ -1058,8 +1140,13 @@ pub(super) fn encode_audio_files_batch(
             });
         }
     }
+    let infer_ms = if total_windows > 0 {
+        elapsed_ms(infer_started)
+    } else {
+        0
+    };
 
-    Ok(out
+    let encoded = out
         .into_iter()
         .zip(file_slots)
         .map(|(err_slot, ok_slot)| {
@@ -1077,7 +1164,8 @@ pub(super) fn encode_audio_files_batch(
                 },
             })
         })
-        .collect())
+        .collect();
+    Ok((encoded, StageTiming { io_ms, infer_ms }))
 }
 
 fn batch_input_name(input: &BatchInput<'_>) -> String {
