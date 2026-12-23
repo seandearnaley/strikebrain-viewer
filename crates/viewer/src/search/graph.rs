@@ -187,21 +187,33 @@ pub(crate) fn load_scope_centroids(
     Ok(slab.centroid_items())
 }
 
+/// Maximum indexed files in a root for eager all-pairs SQLite `neighbors` table
+/// precomputation at the end of background indexing. Larger libraries (e.g.
+/// 100K+ media archives) compute Related neighbors dynamically on `VectorSlab`.
+const MAX_EAGER_GRAPH_FILES: usize = 8_000;
+
 /// Rebuilds and persists the top-`DEFAULT_KNN_K` kNN neighbor graph for `root`
 /// into its SQLite `neighbors` table, returning how many source nodes were
-/// written.
+/// written. Skips cleanly on cancellation or huge roots above [`MAX_EAGER_GRAPH_FILES`].
 pub(crate) fn refresh_root_neighbors(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<usize> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(0);
+    }
     let entries = index::library_entries(store, profile, root, root)?;
-    if entries.is_empty() {
+    if entries.is_empty() || entries.len() > MAX_EAGER_GRAPH_FILES {
         return Ok(0);
     }
     let slab = VectorSlab::from_entries(entries);
     let items = slab.centroid_items();
-    let graph = build_knn_graph(&items, DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE);
+    let graph = build_knn_graph_with_cancel(&items, DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE, cancel);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(0);
+    }
     let rows: Vec<(PathBuf, Vec<(PathBuf, f32)>)> = graph
         .edges
         .into_iter()
@@ -219,6 +231,20 @@ pub(crate) fn refresh_root_neighbors(
 /// self-loops and edges below `min_score`). Uses a 256-bit binary Hamming
 /// shortlist when `items.len() >= BINARY_FUNNEL_THRESHOLD`.
 pub(crate) fn build_knn_graph(items: &[CentroidItem], k: usize, min_score: f32) -> NeighborGraph {
+    build_knn_graph_with_cancel(
+        items,
+        k,
+        min_score,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+fn build_knn_graph_with_cancel(
+    items: &[CentroidItem],
+    k: usize,
+    min_score: f32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> NeighborGraph {
     let n = items.len();
     if n < 2 || k == 0 {
         return NeighborGraph::default();
@@ -236,6 +262,9 @@ pub(crate) fn build_knn_graph(items: &[CentroidItem], k: usize, min_score: f32) 
     let mut edges = HashMap::with_capacity(n);
 
     for (i, src) in items.iter().enumerate() {
+        if i % 64 == 0 && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return NeighborGraph::default();
+        }
         let mut scored: Vec<(f32, usize)> = if use_funnel {
             let q_code = codes[i];
             let mut hamming: Vec<(u32, usize)> = codes
@@ -885,7 +914,13 @@ mod tests {
         )
         .unwrap();
 
-        let written = refresh_root_neighbors(store, profile, &root).unwrap();
+        let written = refresh_root_neighbors(
+            store,
+            profile,
+            &root,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(written, 3);
 
         let neighbors = index::read_neighbors(store, profile, &root, &a, 8).unwrap();

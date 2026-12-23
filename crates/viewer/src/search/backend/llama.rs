@@ -46,17 +46,71 @@ const PATCH_SIZE: usize = 16;
 const POOL_KERNEL: usize = 3;
 const SIDE_MULT: usize = PATCH_SIZE * POOL_KERNEL;
 
-const GPU_TEXT_BATCH: usize = 32;
-const CPU_TEXT_BATCH: usize = 8;
+const GPU_TEXT_BATCH: usize = 16;
+const CPU_TEXT_BATCH: usize = 4;
 const GPU_MEDIA_BATCH: usize = 4;
 const CPU_MEDIA_BATCH: usize = 2;
 
+/// Maximum estimated tokens submitted in a single `/v1/embeddings` HTTP call.
+/// Keeps every request under ~0.2–1.2 s so pause/cancel and interactive search
+/// preemption respond immediately and dense numeric/XML/JSONL text never stalls.
+const MAX_TEXT_BATCH_TOKENS: usize = 3_072;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_TAIL_LIMIT: usize = 8 * 1024;
 const SAMPLE_RATE_HZ: u32 = 16_000;
+
+/// Fast Gemma-calibrated token estimator for text passages.
+///
+/// Gemma's `SentencePiece` vocabulary splits every digit (`0`–`9`) into its own
+/// token and expands dense punctuation/JSON/XML/TSV markup near 1 token/byte,
+/// whereas English prose averages ~0.28 tokens/byte.
+pub(crate) fn estimate_text_tokens(text: &str) -> usize {
+    let mut quarter_tokens = 0usize;
+    for b in text.bytes() {
+        quarter_tokens += match b {
+            // Digits tokenize 1:1 in Gemma; non-ASCII UTF-8 bytes expand near 1:1.
+            b'0'..=b'9' | 0x80..=0xFF => 4,
+            // Punctuation, delimiters, tabs, and markup tags tokenize heavily.
+            b'\t' | b'\n' | b'\r' | b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~' => 3,
+            // Normal ASCII letters and spaces average ~0.28 tokens per byte.
+            _ => 1,
+        };
+    }
+    quarter_tokens.div_ceil(4).max(1)
+}
+
+/// Partitions `passages` into contiguous sub-batches bounded by BOTH `max_items`
+/// and `max_tokens` (using [`estimate_text_tokens`]). Every single passage is
+/// always admitted into a sub-batch of length >= 1.
+fn partition_text_subbatches(
+    passages: &[String],
+    max_items: usize,
+    max_tokens: usize,
+) -> Vec<&[String]> {
+    let max_items = max_items.max(1);
+    let max_tokens = max_tokens.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < passages.len() {
+        let mut end = start;
+        let mut tokens = 0usize;
+        while end < passages.len() && (end - start) < max_items {
+            let est = estimate_text_tokens(&passages[end]);
+            if end > start && tokens.saturating_add(est) > max_tokens {
+                break;
+            }
+            tokens = tokens.saturating_add(est);
+            end += 1;
+        }
+        chunks.push(&passages[start..end]);
+        start = end;
+    }
+    chunks
+}
 
 static KEY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -242,37 +296,25 @@ struct SpawnSpec<'a> {
     use_gpu: bool,
 }
 
-fn spawn_server(spec: &SpawnSpec<'_>) -> Result<(ManagedProcess, String, String)> {
-    let port = pick_ephemeral_port()?;
-    let api_key = generate_api_key();
-    let key_file = write_key_file(spec.key_dir, &api_key)?;
-
+fn build_server_command(spec: &SpawnSpec<'_>, port: u16, key_file: &Path) -> Command {
     let mut cmd = Command::new(spec.server_bin);
-    cmd.arg("-m")
-        .arg(spec.model_path)
-        .arg("--embeddings")
-        .arg("--pooling")
-        .arg("mean")
-        .arg("--embd-normalize")
-        .arg("2")
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--api-key-file")
-        .arg(&key_file)
-        .arg("--no-webui")
-        .arg("--no-warmup")
-        .arg("-c")
-        .arg("8192")
-        .arg("-b")
-        .arg("8192")
-        .arg("-ub")
-        .arg("8192")
-        .arg("-np")
-        .arg("1")
-        .arg("--prio")
-        .arg("-1");
+    cmd.args([
+        "-m",
+        &spec.model_path.to_string_lossy(),
+        "--embeddings",
+        "--pooling",
+        "mean",
+        "--embd-normalize",
+        "2",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "--api-key-file",
+        &key_file.to_string_lossy(),
+        "--no-webui",
+        "--no-warmup",
+    ]);
 
     if let Some(mmproj) = spec.mmproj_path {
         cmd.arg("-mm")
@@ -282,7 +324,13 @@ fn spawn_server(spec: &SpawnSpec<'_>) -> Result<(ManagedProcess, String, String)
     }
 
     if spec.use_gpu {
-        cmd.arg("-ngl").arg("99").arg("-fa").arg("on");
+        // 4 parallel slots x 4096 tokens/slot = 16384 total context unlocks
+        // concurrent Metal/Vulkan batching without sacrificing per-slot context
+        // for long text, 280-token images, or 30s audio windows. Omit `--prio -1`
+        // because background QoS pins macOS Apple Silicon work to E-cores (3x slower).
+        cmd.args([
+            "-c", "16384", "-b", "8192", "-ub", "8192", "-np", "4", "-ngl", "99", "-fa", "on",
+        ]);
         if spec.mmproj_path.is_some() {
             cmd.arg("--mmproj-offload");
         }
@@ -290,14 +338,10 @@ fn spawn_server(spec: &SpawnSpec<'_>) -> Result<(ManagedProcess, String, String)
         let threads = optimal_cpu_threads().to_string();
         // Explicit `-fa off` avoids the slow scalar CPU flash-attention path
         // and uses Accelerate/BLAS GEMM kernels on CPU.
-        cmd.arg("-ngl")
-            .arg("0")
-            .arg("-fa")
-            .arg("off")
-            .arg("-t")
-            .arg(&threads)
-            .arg("-tb")
-            .arg(&threads);
+        cmd.args([
+            "-c", "8192", "-b", "4096", "-ub", "4096", "-np", "2", "-ngl", "0", "-fa", "off", "-t",
+            &threads, "-tb", &threads,
+        ]);
         if spec.mmproj_path.is_some() {
             cmd.arg("--no-mmproj-offload");
         }
@@ -325,6 +369,14 @@ fn spawn_server(spec: &SpawnSpec<'_>) -> Result<(ManagedProcess, String, String)
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    cmd
+}
+
+fn spawn_server(spec: &SpawnSpec<'_>) -> Result<(ManagedProcess, String, String)> {
+    let port = pick_ephemeral_port()?;
+    let api_key = generate_api_key();
+    let key_file = write_key_file(spec.key_dir, &api_key)?;
+    let mut cmd = build_server_command(spec, port, &key_file);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -438,6 +490,10 @@ enum PostError {
         max_ctx: Option<usize>,
         message: String,
     },
+    /// Transient transport, timeout, or 5xx error on a multi-item batch that
+    /// should bisect / fall back to smaller requests instead of retrying the
+    /// same oversized batch unchanged.
+    BatchRetryable(anyhow::Error),
     Other(anyhow::Error),
 }
 
@@ -445,7 +501,7 @@ impl From<PostError> for anyhow::Error {
     fn from(value: PostError) -> Self {
         match value {
             PostError::ExceedContext { message, .. } => anyhow!(message),
-            PostError::Other(err) => err,
+            PostError::BatchRetryable(err) | PostError::Other(err) => err,
         }
     }
 }
@@ -598,6 +654,12 @@ impl LlamaBackend {
         Ok((proc, base_url, api_key))
     }
 
+    fn child_has_exited(&mut self) -> bool {
+        self.process
+            .as_mut()
+            .is_some_and(|proc| matches!(proc.child.try_wait(), Ok(Some(_))))
+    }
+
     fn try_restart(&mut self) -> Result<bool> {
         let Some(restart) = &self.restart else {
             return Ok(false);
@@ -650,6 +712,16 @@ impl LlamaBackend {
             let mut response = match send_res {
                 Ok(resp) => resp,
                 Err(err) => {
+                    let crashed = self.child_has_exited();
+                    if expected > 1 && !crashed {
+                        // A multi-item request timed out or dropped while the
+                        // server is still alive: restart to cancel in-flight GPU
+                        // work and let the caller split/isolate the batch.
+                        let _restarted = self.try_restart();
+                        return Err(PostError::BatchRetryable(anyhow!(
+                            "Embedding batch request failed: {err}"
+                        )));
+                    }
                     if attempt == 0 && matches!(self.try_restart(), Ok(true)) {
                         continue;
                     }
@@ -659,36 +731,14 @@ impl LlamaBackend {
             let status = response.status().as_u16();
             if status >= 400 {
                 let raw = response.body_mut().read_to_string().unwrap_or_default();
-                if let Ok(env) = serde_json::from_str::<ServerErrorEnvelope>(&raw)
-                    && let Some(err) = env.error
-                {
-                    let msg = err
-                        .message
-                        .unwrap_or_else(|| format!("Embedding server HTTP {status}"));
-                    if err.kind.as_deref() == Some("exceed_context_size_error")
-                        || (status == 400 && msg.contains("max context size"))
-                    {
-                        return Err(PostError::ExceedContext {
-                            prompt_tokens: err.n_prompt_tokens,
-                            max_ctx: err.n_ctx,
-                            message: msg,
-                        });
-                    }
-                    return Err(PostError::Other(anyhow!(
-                        "Embedding server HTTP {status}: {msg}"
-                    )));
+                if let Some(err) = classify_http_error(status, &raw, expected) {
+                    return Err(err);
                 }
-                if status >= 500 && attempt == 0 && matches!(self.try_restart(), Ok(true)) {
+                if attempt == 0 && matches!(self.try_restart(), Ok(true)) {
                     continue;
                 }
-                let excerpt = raw.trim();
-                if excerpt.is_empty() {
-                    return Err(PostError::Other(anyhow!(
-                        "Embedding request failed: HTTP {status}"
-                    )));
-                }
                 return Err(PostError::Other(anyhow!(
-                    "Embedding server HTTP {status}: {excerpt}"
+                    "Embedding request failed: HTTP {status}"
                 )));
             }
             let mut parsed: EmbeddingResponse =
@@ -740,10 +790,57 @@ impl LlamaBackend {
                     }
                     slice = slice.get(..cut).unwrap_or(slice);
                 }
-                Err(PostError::Other(err)) => return Err(err),
+                Err(PostError::Other(err) | PostError::BatchRetryable(err)) => return Err(err),
             }
         }
         bail!("Text passage still exceeds model context after truncation")
+    }
+}
+
+/// Classifies an HTTP `>= 400` error from `llama-server`. Returns `None` when
+/// an empty/plain 5xx on a single-item request should trigger a server restart.
+fn classify_http_error(status: u16, raw: &str, expected: usize) -> Option<PostError> {
+    if let Ok(env) = serde_json::from_str::<ServerErrorEnvelope>(raw)
+        && let Some(err) = env.error
+    {
+        let msg = err
+            .message
+            .unwrap_or_else(|| format!("Embedding server HTTP {status}"));
+        if err.kind.as_deref() == Some("exceed_context_size_error")
+            || (status == 400 && msg.contains("max context size"))
+        {
+            return Some(PostError::ExceedContext {
+                prompt_tokens: err.n_prompt_tokens,
+                max_ctx: err.n_ctx,
+                message: msg,
+            });
+        }
+        if status >= 500 && expected > 1 {
+            return Some(PostError::BatchRetryable(anyhow!(
+                "Embedding server HTTP {status}: {msg}"
+            )));
+        }
+        return Some(PostError::Other(anyhow!(
+            "Embedding server HTTP {status}: {msg}"
+        )));
+    }
+    if status >= 500 {
+        if expected > 1 {
+            return Some(PostError::BatchRetryable(anyhow!(
+                "Embedding server HTTP {status}"
+            )));
+        }
+        return None;
+    }
+    let excerpt = raw.trim();
+    if excerpt.is_empty() {
+        Some(PostError::Other(anyhow!(
+            "Embedding request failed: HTTP {status}"
+        )))
+    } else {
+        Some(PostError::Other(anyhow!(
+            "Embedding server HTTP {status}: {excerpt}"
+        )))
     }
 }
 
@@ -781,13 +878,15 @@ impl SearchBackend for LlamaBackend {
         if formatted_passages.is_empty() {
             return Ok(Vec::new());
         }
-        let chunk_size = self.caps.text_batch_size.max(1);
+        let max_items = self.caps.text_batch_size.max(1);
+        let subbatches =
+            partition_text_subbatches(formatted_passages, max_items, MAX_TEXT_BATCH_TOKENS);
         let mut out = Vec::with_capacity(formatted_passages.len());
-        for chunk in formatted_passages.chunks(chunk_size) {
+        for chunk in subbatches {
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
             match self.post_embeddings_checked(&json!(chunk), chunk.len()) {
                 Ok(vecs) => out.extend(vecs),
-                Err(PostError::ExceedContext { .. }) => {
+                Err(PostError::ExceedContext { .. } | PostError::BatchRetryable(_)) => {
                     for passage in chunk {
                         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
                         out.push(self.encode_single_text_with_truncation(passage)?);
@@ -1302,5 +1401,27 @@ mod tests {
         assert_eq!(seen[1], vec![5]);
         assert_eq!(seen[2], vec![3000]);
         assert!(seen[3][0] < 2000);
+    }
+
+    #[test]
+    fn token_budgeted_subbatches_keep_dense_numeric_requests_small_and_group_short_ones() {
+        let short_items: Vec<String> = (0..12).map(|i| format!("short item {i}")).collect();
+        let short_chunks = partition_text_subbatches(&short_items, 16, MAX_TEXT_BATCH_TOKENS);
+        assert_eq!(short_chunks.len(), 1);
+        assert_eq!(short_chunks[0].len(), 12);
+
+        // Dense numeric TSV passages (~1000 estimated tokens each) split cleanly to <= 3 per HTTP call.
+        let dense = "2026-01-15\t12.4\tmg/dL\t[10.0-15.0]\tREF#991283\n".repeat(25);
+        assert!(estimate_text_tokens(&dense) >= 850);
+        let dense_items: Vec<String> = vec![dense; 10];
+        let dense_chunks = partition_text_subbatches(&dense_items, 16, MAX_TEXT_BATCH_TOKENS);
+        assert!(
+            dense_chunks.len() >= 3,
+            "dense numeric passages must split into small bounded HTTP sub-batches"
+        );
+        for chunk in &dense_chunks {
+            let total_tokens: usize = chunk.iter().map(|s| estimate_text_tokens(s)).sum();
+            assert!(chunk.len() == 1 || total_tokens <= MAX_TEXT_BATCH_TOKENS);
+        }
     }
 }

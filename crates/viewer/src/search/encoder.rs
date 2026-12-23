@@ -19,32 +19,50 @@ use sha2::{Digest as _, Sha256};
 
 use super::actor::{Actor, LiveBackend, ModelLoadError};
 pub(super) use super::backend::WIDTH;
-use super::backend::llama::{downscale_size_for_budget, resize_rgb_pixels};
+use super::backend::llama::{downscale_size_for_budget, estimate_text_tokens, resize_rgb_pixels};
 use super::index::PreparedFile;
 use super::pack::{ComputeMode, SearchSettings};
 use super::results::{MediaKind, SegmentSpan};
 use crate::audio::resample::{AudioWindow, decode_mono_16k_from_file, window_pcm_16k};
 use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT, open_regular};
 
-/// Target window size per text passage (~750–900 tokens, cleanly inside
-/// `EmbeddingGemma` 2's 8K context while cutting dispatches 3× vs. 1 KB).
-pub(super) const PASSAGE_TARGET_BYTES: usize = 3072;
+/// Maximum raw byte window per text passage for normal English/code prose.
+pub(super) const PASSAGE_TARGET_BYTES: usize = 2048;
+
+/// Target Gemma-estimated token window per text passage (~512 tokens sits in
+/// `EmbeddingGemma` 2's highest-precision / fastest linear-throughput sweet spot
+/// and prevents dense numeric TSV/XML/JSONL from ballooning past 2K tokens).
+const PASSAGE_TARGET_TOKENS: usize = 512;
 
 /// Minimum offset inside a window where we prefer a natural paragraph, line,
 /// or whitespace break over a hard UTF-8 char boundary split.
-const PASSAGE_MIN_SPLIT_BYTES: usize = 1536;
+const PASSAGE_MIN_SPLIT_BYTES: usize = 512;
 
-/// Maximum passages encoded per normal text document (~192 KB dense semantic
+/// Maximum passages encoded per normal text document (~64 KB dense semantic
 /// coverage; FTS5 still indexes the full UTF-8 document up to `TEXT_LIMIT`).
-pub(super) const MAX_PASSAGES_PER_FILE: usize = 64;
+pub(super) const MAX_PASSAGES_PER_FILE: usize = 32;
 
-/// Average line length threshold above which a large text file (> 6 KB) is
+/// Average line length threshold above which a large text file (> 4 KB) is
 /// treated as a minified or generated single-line bundle.
 const MINIFIED_AVG_LINE_BYTES: usize = 500;
 
 /// Maximum passages encoded for a minified/generated bundle so a 2.5 MB JS
 /// bundle cannot stall background indexing for minutes.
 pub(super) const MINIFIED_MAX_PASSAGES: usize = 4;
+
+/// Byte threshold above which high-digit/symbol structured data dumps (JSONL,
+/// XML, TSV, HTML exports) use evenly spaced representative passage sampling
+/// instead of burning 30+ seconds embedding repetitive table rows (FTS5 still
+/// indexes 100% of the document).
+const STRUCTURED_DUMP_MIN_BYTES: usize = 24 * 1024;
+
+/// Representative passages sampled evenly across start, middle, and end of a
+/// large dense structured dump.
+pub(super) const STRUCTURED_MAX_PASSAGES: usize = 12;
+
+/// Maximum estimated tokens submitted per single `flush_passage_batch` call so
+/// intra-file progress updates smoothly every ~0.5–1.0 s.
+const FLUSH_BATCH_MAX_TOKENS: usize = 3_072;
 
 /// Cap on raw decoded buffer bytes inside `jpeg-decoder` so malformed headers
 /// cannot allocate unbounded memory.
@@ -62,8 +80,8 @@ const MAX_SEED_TEXT_PASSAGES: usize = 8;
 /// Preferred text passage batch size per `llama-server` request.
 pub(super) const fn passage_batch_size(settings: SearchSettings) -> usize {
     match settings.compute {
-        ComputeMode::Auto => 32,
-        ComputeMode::Cpu => 8,
+        ComputeMode::Auto => 16,
+        ComputeMode::Cpu => 4,
     }
 }
 
@@ -87,11 +105,14 @@ fn decode_worker_count(item_count: usize) -> usize {
 }
 
 /// Live sub-stage events emitted while encoding a cross-file batch.
+#[derive(Clone, Copy)]
 pub(super) enum BatchStage<'a> {
     /// Reading and decoding a specific file prior to model inference.
     Reading(&'a str),
     /// Submitting the prepared batch to `llama-server` for embedding inference.
     Embedding,
+    /// Progress after completing one sub-batch inside a larger file batch.
+    EmbeddingProgress { done: usize, total: usize },
 }
 
 /// Persistent values in `files.audio_vec`. Old value 1 only meant that the
@@ -272,24 +293,62 @@ pub(super) fn is_minified_text(text: &str) -> bool {
     (text.len() / lines) >= MINIFIED_AVG_LINE_BYTES
 }
 
-/// Splits `text` into natural-boundary passages targeting [`PASSAGE_TARGET_BYTES`],
-/// preferring paragraph (`\n\n`), line (`\n`), and whitespace breaks, and capping
-/// total passages (tightly for minified/generated bundles).
+/// Returns whether a large (`> 24 KB`) text file is a dense structured dump
+/// (numeric TSV/CSV tables, JSONL records, XML/HTML exports) whose token
+/// density far exceeds natural prose.
+pub(super) fn is_structured_dump(text: &str) -> bool {
+    if text.len() < STRUCTURED_DUMP_MIN_BYTES {
+        return false;
+    }
+    let sample_len = text.floor_char_boundary(text.len().min(16 * 1024));
+    let sample = &text.as_bytes()[..sample_len];
+    if sample.is_empty() {
+        return false;
+    }
+    let dense_bytes = sample
+        .iter()
+        .filter(|&&b| {
+            b.is_ascii_digit()
+                || matches!(
+                    b,
+                    b'\t'
+                        | b'{'
+                        | b'}'
+                        | b'['
+                        | b']'
+                        | b'<'
+                        | b'>'
+                        | b'"'
+                        | b':'
+                        | b';'
+                        | b','
+                        | b'='
+                )
+        })
+        .count();
+    dense_bytes * 100 >= sample.len() * 28
+}
+
+/// Splits `text` into token-budgeted natural-boundary passages targeting
+/// [`PASSAGE_TARGET_TOKENS`] (~512 Gemma tokens, capped at [`PASSAGE_TARGET_BYTES`]).
+/// Large structured dumps sample evenly across the whole document so dense
+/// JSONL/XML/TSV/HTML exports get full-file semantic coverage without stalling.
 pub(super) fn split_passages(text: &str) -> Vec<(&str, usize)> {
-    let max_passages = if is_minified_text(text) {
-        MINIFIED_MAX_PASSAGES
-    } else {
-        MAX_PASSAGES_PER_FILE
-    };
+    if is_minified_text(text) {
+        return split_sequential_passages(text, MINIFIED_MAX_PASSAGES);
+    }
+    if is_structured_dump(text) {
+        return sample_structured_passages(text, STRUCTURED_MAX_PASSAGES);
+    }
+    split_sequential_passages(text, MAX_PASSAGES_PER_FILE)
+}
+
+fn split_sequential_passages(text: &str, max_passages: usize) -> Vec<(&str, usize)> {
     let mut passages = Vec::new();
     let mut rest = text;
     let mut offset = 0;
     while !rest.is_empty() && passages.len() < max_passages {
-        let cut = if rest.len() <= PASSAGE_TARGET_BYTES {
-            rest.len()
-        } else {
-            choose_split_offset(rest)
-        };
+        let cut = choose_split_offset(rest);
         let (passage, tail) = rest.split_at(cut);
         offset += cut;
         rest = tail;
@@ -300,9 +359,78 @@ pub(super) fn split_passages(text: &str) -> Vec<(&str, usize)> {
     passages
 }
 
+/// Evenly samples up to `max_passages` non-overlapping token-budgeted windows
+/// spanning the beginning, middle, and end of a large structured dump.
+fn sample_structured_passages(text: &str, max_passages: usize) -> Vec<(&str, usize)> {
+    if max_passages == 0 || text.is_empty() {
+        return Vec::new();
+    }
+    let total = text.len();
+    let stride = (total / max_passages).max(1);
+    let mut passages = Vec::with_capacity(max_passages);
+    let mut last_end = 0usize;
+    for slot in 0..max_passages {
+        let raw_start = (slot * stride).max(last_end);
+        if raw_start >= total {
+            break;
+        }
+        let start = if slot == 0 {
+            0
+        } else {
+            let aligned = text.ceil_char_boundary(raw_start);
+            // Snap forward to the next newline when nearby so JSONL/TSV rows stay intact.
+            let lookahead_end = text.floor_char_boundary((aligned + 256).min(total));
+            text.get(aligned..lookahead_end)
+                .and_then(|s| s.find('\n'))
+                .map_or(aligned, |nl| aligned + nl + 1)
+        };
+        if start >= total {
+            break;
+        }
+        let Some(tail) = text.get(start..) else {
+            break;
+        };
+        let cut = choose_split_offset(tail);
+        let end = start + cut;
+        last_end = end;
+        let Some(slice) = text.get(start..end) else {
+            break;
+        };
+        if !slice.trim().is_empty() {
+            passages.push((slice, end));
+        }
+    }
+    passages
+}
+
+fn token_budget_byte_limit(rest: &str) -> usize {
+    let max_bytes = rest.len().min(PASSAGE_TARGET_BYTES);
+    let mut quarter_tokens = 0usize;
+    let target_quarters = PASSAGE_TARGET_TOKENS * 4;
+    let bytes = rest.as_bytes();
+    let mut byte_limit = max_bytes;
+    for (ix, &b) in bytes.iter().take(max_bytes).enumerate() {
+        quarter_tokens += match b {
+            b'0'..=b'9' | 0x80..=0xFF => 4,
+            b'\t' | b'\n' | b'\r' | b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~' => 3,
+            _ => 1,
+        };
+        if quarter_tokens >= target_quarters {
+            byte_limit = (ix + 1).max(256).min(max_bytes);
+            break;
+        }
+    }
+    rest.floor_char_boundary(byte_limit)
+        .max(rest.chars().next().map_or(0, char::len_utf8))
+}
+
 fn choose_split_offset(rest: &str) -> usize {
-    let limit = rest.floor_char_boundary(PASSAGE_TARGET_BYTES);
-    let min_split = rest.ceil_char_boundary(PASSAGE_MIN_SPLIT_BYTES.min(limit));
+    let limit = token_budget_byte_limit(rest);
+    if limit >= rest.len() {
+        return rest.len();
+    }
+    let min_target = (limit / 2).min(PASSAGE_MIN_SPLIT_BYTES);
+    let min_split = rest.ceil_char_boundary(min_target.min(limit));
     let Some(search) = rest.get(min_split..limit) else {
         return limit;
     };
@@ -590,12 +718,33 @@ pub(super) fn encode_text_files_batch(
     }
 
     work.sort_by_key(|(_, _, formatted)| formatted.len());
-    if !work.is_empty() {
+    let total_passages = work.len();
+    if total_passages > 0 {
         on_stage(BatchStage::Embedding);
     }
     let batch_size = passage_batch_size(actor.settings());
-    for chunk in work.chunks(batch_size) {
-        encode_text_chunk(actor, chunk, &mut file_slots, &mut out, cancel)?;
+    let mut done_passages = 0usize;
+    let mut start = 0usize;
+    while start < total_passages {
+        let mut end = start;
+        let mut est_tokens = 0usize;
+        while end < total_passages && (end - start) < batch_size {
+            let tok = estimate_text_tokens(&work[end].2);
+            if end > start && est_tokens.saturating_add(tok) > FLUSH_BATCH_MAX_TOKENS {
+                break;
+            }
+            est_tokens = est_tokens.saturating_add(tok);
+            end += 1;
+        }
+        encode_text_chunk(actor, &work[start..end], &mut file_slots, &mut out, cancel)?;
+        done_passages += end - start;
+        if done_passages < total_passages {
+            on_stage(BatchStage::EmbeddingProgress {
+                done: done_passages,
+                total: total_passages,
+            });
+        }
+        start = end;
     }
 
     Ok(out
@@ -721,8 +870,9 @@ pub(super) fn encode_image_files_batch(
         }
     }
 
-    let mut unique_vectors: Vec<Result<Vec<f32>>> = Vec::with_capacity(unique_images.len());
-    if !unique_images.is_empty() {
+    let unique_total = unique_images.len();
+    let mut unique_vectors: Vec<Result<Vec<f32>>> = Vec::with_capacity(unique_total);
+    if unique_total > 0 {
         on_stage(BatchStage::Embedding);
     }
     let batch_size = media_batch_size(actor.settings());
@@ -733,6 +883,12 @@ pub(super) fn encode_image_files_batch(
             break;
         }
         encode_image_chunk(actor, chunk, max_soft_tokens, cancel, &mut unique_vectors)?;
+        if unique_vectors.len() < unique_total {
+            on_stage(BatchStage::EmbeddingProgress {
+                done: unique_vectors.len(),
+                total: unique_total,
+            });
+        }
     }
 
     Ok(file_map
@@ -880,17 +1036,27 @@ pub(super) fn encode_audio_files_batch(
         }
     }
 
-    if !work.is_empty() {
+    let total_windows = work.len();
+    if total_windows > 0 {
         on_stage(BatchStage::Embedding);
     }
     let batch_size = media_batch_size(actor.settings());
+    let mut done_windows = 0usize;
     let mut iter = work.into_iter();
     loop {
         let chunk: Vec<(usize, usize, Vec<f32>)> = iter.by_ref().take(batch_size).collect();
         if chunk.is_empty() {
             break;
         }
+        let count = chunk.len();
         encode_audio_chunk(actor, chunk, &mut file_slots, &mut out, cancel)?;
+        done_windows += count;
+        if done_windows < total_windows {
+            on_stage(BatchStage::EmbeddingProgress {
+                done: done_windows,
+                total: total_windows,
+            });
+        }
     }
 
     Ok(out
@@ -1049,8 +1215,9 @@ fn encode_text_file(
     let mut displayed = None;
     let total_bytes = passages.last().map_or(text.len(), |&(_, end)| end).max(1);
 
-    let batch_size = passage_batch_size(actor.settings());
+    let batch_size = passage_batch_size(actor.settings()).min(8);
     let mut pending: Vec<(String, usize)> = Vec::with_capacity(batch_size);
+    let mut pending_tokens = 0usize;
     for (passage, end_offset) in passages {
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
         let formatted = format_passage(relative_path, passage);
@@ -1069,6 +1236,7 @@ fn encode_text_file(
                 &mut displayed,
                 &mut progress,
             )?;
+            pending_tokens = 0;
             vectors.extend(cached);
             reused += 1;
             report_text_progress(
@@ -1083,8 +1251,11 @@ fn encode_text_file(
             )?;
             continue;
         }
-        pending.push((formatted, end_offset));
-        if pending.len() >= batch_size {
+        let est_tokens = estimate_text_tokens(&formatted);
+        if !pending.is_empty()
+            && (pending.len() >= batch_size
+                || pending_tokens.saturating_add(est_tokens) > FLUSH_BATCH_MAX_TOKENS)
+        {
             flush_passage_batch(
                 actor,
                 &source,
@@ -1099,7 +1270,10 @@ fn encode_text_file(
                 &mut displayed,
                 &mut progress,
             )?;
+            pending_tokens = 0;
         }
+        pending_tokens = pending_tokens.saturating_add(est_tokens);
+        pending.push((formatted, end_offset));
     }
     flush_passage_batch(
         actor,
@@ -1471,16 +1645,42 @@ fn flush_passage_batch(
     }
     let batch = std::mem::take(pending);
     let formatted: Vec<String> = batch.iter().map(|(text, _)| text.clone()).collect();
-    let encoded = actor.encode_passages(formatted, cancel)?;
-    ensure!(
-        encoded.len() == batch.len(),
-        "Encoder returned mismatched passage count"
-    );
-    for ((formatted_text, end_offset), vector) in batch.into_iter().zip(encoded) {
-        if cache_passages {
-            source.store_passage(&formatted_text, &vector)?;
+    let encoded: Vec<Option<Vec<f32>>> = match actor.encode_passages(formatted, cancel) {
+        Ok(vecs) => {
+            ensure!(
+                vecs.len() == batch.len(),
+                "Encoder returned mismatched passage count"
+            );
+            vecs.into_iter().map(Some).collect()
         }
-        vectors.extend(vector);
+        Err(batch_err) => {
+            if is_fatal_batch_error(&batch_err, cancel) {
+                return Err(batch_err);
+            }
+            // Isolate passage-by-passage so one malformed passage never aborts the entire file.
+            let mut single_results = Vec::with_capacity(batch.len());
+            for (text, _) in &batch {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                match actor.encode_passages(vec![text.clone()], cancel) {
+                    Ok(mut one) => single_results.push(one.pop()),
+                    Err(item_err) => {
+                        if is_fatal_batch_error(&item_err, cancel) {
+                            return Err(item_err);
+                        }
+                        single_results.push(None);
+                    }
+                }
+            }
+            single_results
+        }
+    };
+    for ((formatted_text, end_offset), maybe_vector) in batch.into_iter().zip(encoded) {
+        if let Some(vector) = maybe_vector {
+            if cache_passages {
+                source.store_passage(&formatted_text, &vector)?;
+            }
+            vectors.extend(vector);
+        }
         report_text_progress(
             end_offset,
             total_bytes,
@@ -1583,11 +1783,30 @@ mod tests {
     fn split_passages_respects_utf8_boundaries_without_spaces() {
         let text = "é".repeat(3000);
         let passages = split_passages(&text);
-        assert_eq!(passages.len(), 2);
+        assert!(passages.len() >= 2);
         for (chunk, _) in &passages {
             assert!(chunk.len() <= PASSAGE_TARGET_BYTES);
             assert!(chunk.chars().all(|c| c == 'é'));
         }
+    }
+
+    #[test]
+    fn dense_structured_dump_uses_bounded_even_sampling_and_token_sized_windows() {
+        let row = "2026-01-15\t12.4\tmg/dL\t[10.0-15.0]\tOK\tREF#991283\n";
+        let dump = row.repeat(2_000);
+        assert!(dump.len() > 80_000);
+        assert!(is_structured_dump(&dump));
+        let passages = split_passages(&dump);
+        assert_eq!(passages.len(), STRUCTURED_MAX_PASSAGES);
+        for &(chunk, _) in &passages {
+            assert!(
+                estimate_text_tokens(chunk) <= PASSAGE_TARGET_TOKENS + 64,
+                "dense passage must stay near 512 estimated tokens"
+            );
+        }
+        // First passage starts near the beginning and last reaches near the end of the file.
+        assert!(passages.first().unwrap().1 < 2_000);
+        assert!(passages.last().unwrap().1 > dump.len() * 3 / 4);
     }
 
     #[test]
