@@ -52,7 +52,6 @@ pub(crate) struct AtlasNode {
     pub path: PathBuf,
     pub kind: MediaKind,
     pub size: u64,
-    pub modified: i64,
     pub cluster_id: usize,
     pub pos: Point2D,
 }
@@ -62,7 +61,6 @@ pub(crate) struct AtlasNode {
 pub(crate) struct ClusterHull {
     pub id: usize,
     pub label: String,
-    pub dominant_kind: MediaKind,
     pub count: usize,
     pub centroid: Point2D,
     pub polygon: Vec<Point2D>,
@@ -922,7 +920,6 @@ pub(crate) fn assemble_atlas_layout(
             path: item.path.clone(),
             kind: item.kind,
             size: item.size,
-            modified: item.modified,
             cluster_id: cluster_of[i],
             pos: positions[i],
         })
@@ -1049,7 +1046,6 @@ fn build_cluster_hulls(
             Some(ClusterHull {
                 id: cluster.id,
                 label: cluster.label.clone(),
-                dominant_kind: cluster.dominant_kind,
                 count: pts.len(),
                 centroid,
                 polygon,
@@ -1098,31 +1094,11 @@ fn cross(o: Point2D, a: Point2D, b: Point2D) -> f32 {
 // 2D Concept Compass Linear Projection (< 2 ms for 100k vectors)
 // ---------------------------------------------------------------------------
 
-/// Projects `items` linearly onto two opposing semantic pole axes:
-/// `x_axis = norm(x_pos - x_neg)` and `y_axis = norm(y_pos - y_neg)`.
+/// Projects raw 256d `centroids` linearly onto two opposing semantic pole axes
+/// (`x_axis = norm(x_pos - x_neg)` and `y_axis = norm(y_pos - y_neg)`).
 ///
 /// Positive pole matches land toward `+NORMALIZED_EXTENT`, negative pole matches
 /// toward `-NORMALIZED_EXTENT`, and neutral/orthogonal items stay centered at `0`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "convenience wrapper over project_compass_centroids used by unit tests"
-    )
-)]
-pub(crate) fn project_concept_compass(
-    items: &[CentroidItem],
-    x_neg: &[f32; WIDTH],
-    x_pos: &[f32; WIDTH],
-    y_neg: &[f32; WIDTH],
-    y_pos: &[f32; WIDTH],
-) -> Vec<Point2D> {
-    let centroids: Vec<[f32; WIDTH]> = items.iter().map(|item| item.centroid).collect();
-    project_compass_centroids(&centroids, x_neg, x_pos, y_neg, y_pos)
-}
-
-/// Projects raw 256d `centroids` linearly onto two opposing semantic pole axes
-/// (`x_axis = norm(x_pos - x_neg)` and `y_axis = norm(y_pos - y_neg)`).
 pub(crate) fn project_compass_centroids(
     centroids: &[[f32; WIDTH]],
     x_neg: &[f32; WIDTH],
@@ -1347,7 +1323,7 @@ mod tests {
 
     use super::{
         AtlasNode, Point2D, QuadTree, assemble_atlas_layout, build_or_load_atlas, convex_hull,
-        lexical_centroid_pole, project_concept_compass,
+        lexical_centroid_pole, project_compass_centroids,
     };
     use crate::search::backend::WIDTH;
     use crate::search::pack::ModelProfile;
@@ -1371,7 +1347,6 @@ mod tests {
             path: PathBuf::from(path),
             kind: MediaKind::Text,
             size: 1,
-            modified: 1,
             cluster_id: 0,
             pos: Point2D::new(0., 0.),
         };
@@ -1660,14 +1635,9 @@ mod tests {
         let mut neutral = [0.0_f32; WIDTH];
         neutral[4] = 1.0;
 
-        let items = vec![
-            make_item("/a/calm.wav", MediaKind::Audio, &calm),
-            make_item("/a/energetic.wav", MediaKind::Audio, &energetic),
-            make_item("/a/organic.jpg", MediaKind::Image, &organic),
-            make_item("/a/technical.rs", MediaKind::Text, &technical),
-            make_item("/a/neutral.txt", MediaKind::Text, &neutral),
-        ];
-        let projected = project_concept_compass(&items, &calm, &energetic, &organic, &technical);
+        let centroids = [calm, energetic, organic, technical, neutral];
+        let projected =
+            project_compass_centroids(&centroids, &calm, &energetic, &organic, &technical);
         assert!(projected[0].x < -0.8, "calm sits at negative X");
         assert!(projected[1].x > 0.8, "energetic sits at positive X");
         assert!(projected[2].y < -0.8, "organic sits at negative Y");

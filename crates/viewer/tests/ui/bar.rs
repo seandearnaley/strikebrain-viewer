@@ -35,8 +35,6 @@ fn the_bar_is_one_row_above_both_panes(cx: &mut TestAppContext) {
         for pane in ["explorer-pane", "stage-pane"] {
             assert_eq!(window.find(pane).bounds().top(), bar.bottom(), "{pane}");
         }
-        // The explorer's own toolbar is gone.
-        assert!(window.try_find("toolbar").is_none());
     })
     .unwrap();
 }

@@ -72,13 +72,9 @@ fn open_sized(
 }
 
 fn ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
-    use std::future::Future as _;
-    use std::task::{Context, Poll, Waker};
-    let mut task = std::pin::pin!(task);
-    match task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("open_window task did not finish before run_until_parked returned"),
-    }
+    use futures::FutureExt as _;
+    task.now_or_never()
+        .expect("the window opened before the app settled")
 }
 
 fn open_with(
@@ -91,7 +87,7 @@ fn open_with(
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Default::default(),
+                    origin: point(px(0.), px(0.)),
                     size: window_size,
                 })),
                 focus: true,
@@ -207,7 +203,7 @@ fn folder_row(cx: &mut HeadlessAppContext, view: &Entity<AppView>, path: &Path) 
     let id = cx.update(|cx| {
         let state = view.read(cx).state().read(cx);
         let explorer = state.explorer().expect("a tree is on screen");
-        let path = explorer::canonical(&path).expect("the folder exists");
+        let path = explorer::canonical(path).expect("the folder exists");
         explorer.folder_at(&path).expect("the folder is open")
     });
     ("row", id.index()).into()
@@ -308,6 +304,12 @@ fn stage_folder() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// A calm test picture: a dusk gradient with soft bands and a sun.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "small picture sizes, and colours clamped to a byte"
+)]
 fn picture(width: u32, height: u32) -> image::RgbImage {
     image::RgbImage::from_fn(width, height, |x, y| {
         let (fx, fy) = (x as f32 / width as f32, y as f32 / height as f32);
@@ -336,19 +338,20 @@ fn picture(width: u32, height: u32) -> image::RgbImage {
 
 fn photo(width: u32, height: u32) -> Vec<u8> {
     encode(
-        image::DynamicImage::ImageRgb8(picture(width, height)),
+        &image::DynamicImage::ImageRgb8(picture(width, height)),
         image::ImageFormat::Png,
     )
 }
 
 fn photo_jpeg(width: u32, height: u32) -> Vec<u8> {
     encode(
-        image::DynamicImage::ImageRgb8(picture(width, height)),
+        &image::DynamicImage::ImageRgb8(picture(width, height)),
         image::ImageFormat::Jpeg,
     )
 }
 
 /// A small app icon: a rounded square with a mark in it.
+#[expect(clippy::cast_precision_loss, reason = "a small icon's sides")]
 fn icon(side: u32) -> Vec<u8> {
     let image = image::RgbaImage::from_fn(side, side, |x, y| {
         let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -370,12 +373,12 @@ fn icon(side: u32) -> Vec<u8> {
         }
     });
     encode(
-        image::DynamicImage::ImageRgba8(image),
+        &image::DynamicImage::ImageRgba8(image),
         image::ImageFormat::Png,
     )
 }
 
-fn encode(image: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+fn encode(image: &image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
     let mut bytes = Vec::new();
     image
         .write_to(&mut std::io::Cursor::new(&mut bytes), format)
@@ -523,6 +526,10 @@ fn exercise(cx: &mut HeadlessAppContext, handle: AnyWindowHandle) {
     clippy::print_stdout,
     reason = "the harness reports where it wrote each shot"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one picture after another, in the order they are written"
+)]
 fn main() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
     std::fs::create_dir_all(&dir).expect("create target/shots");
@@ -574,7 +581,7 @@ fn main() {
         });
         folders
             .update_window(folder_window, |_, window, cx| {
-                window.double_click(("folder-entry", icons.index()), cx)
+                window.double_click(("folder-entry", icons.index()), cx);
             })
             .expect("browse into icons");
         written.push(save(
@@ -622,7 +629,7 @@ fn main() {
             &format!("filter-{suffix}"),
         ));
 
-        // A query with no match: the tree is blank.
+        // A query with no match.
         type_query(&mut cx, handle, " zzz");
         written.push(save(
             &mut cx,
@@ -1022,31 +1029,16 @@ fn main() {
         // Refresh takes the warning colour.
         let mut cx = context();
         let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/no-such-folder");
-        let opening = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Default::default(),
-                        size: size(px(900.), px(560.)),
-                    })),
-                    focus: true,
-                    show: false,
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    let session = Session {
-                        watch: true,
-                        ..Session::default()
-                    };
-                    cx.new(|cx| {
-                        AppView::with_session(Launch::Folders(vec![missing]), session, window, cx)
-                    })
-                },
-            )
-        });
-        cx.run_until_parked();
-        let opened = ready(opening).expect("open the window");
+        let session = Session {
+            watch: true,
+            ..Session::default()
+        };
+        let opened = open_with(
+            &mut cx,
+            Launch::Folders(vec![missing]),
+            size(px(900.), px(560.)),
+            session,
+        );
         written.push(save(
             &mut cx,
             opened.0,
@@ -1191,7 +1183,6 @@ fn main() {
         ));
 
         // Deeply nested breadcrumbs collapsed to `root > … > parent > file`
-        // plus Fill-cropped gallery view.
         let (_deep_dir, deep_root) = folder(
             "workspace",
             &[
@@ -1278,10 +1269,14 @@ fn main() {
             size(px(960.), px(580.)),
         );
         let root_node = cx.read_entity(&view, |v, cx| {
-            v.state().read(cx).explorer().unwrap().rows()[0]
+            v.state()
+                .read(cx)
+                .explorer()
+                .expect("a folder is open")
+                .rows()[0]
         });
         cx.update_window(handle, |_, window, cx| {
-            window.click(("row", root_node.index()), cx)
+            window.click(("row", root_node.index()), cx);
         })
         .expect("open audio folder gallery");
         cx.run_until_parked();
@@ -1397,7 +1392,11 @@ fn main() {
             size(px(960.), px(580.)),
         );
         let root_node = cx.read_entity(&view, |v, cx| {
-            v.state().read(cx).explorer().unwrap().rows()[0]
+            v.state()
+                .read(cx)
+                .explorer()
+                .expect("a folder is open")
+                .rows()[0]
         });
         cx.update_window(handle, |_, window, cx| {
             window.click(("row", root_node.index()), cx);
@@ -1470,7 +1469,11 @@ fn main() {
             size(px(1100.), px(680.)),
         );
         let sroot = scx.read_entity(&sview, |v, cx| {
-            v.state().read(cx).explorer().unwrap().rows()[0]
+            v.state()
+                .read(cx)
+                .explorer()
+                .expect("a folder is open")
+                .rows()[0]
         });
         scx.update_window(shandle, |_, window, cx| {
             window.click(("row", sroot.index()), cx);
@@ -1654,6 +1657,7 @@ fn write_shot_wav(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
+    clippy::too_many_lines,
     reason = "synthetic gradient Matroska fixture for offscreen video screenshots"
 )]
 fn write_shot_mkv(path: &Path, frames: &[(u64, [u8; 3], [u8; 3])], with_audio: bool) {
@@ -1711,23 +1715,23 @@ fn write_shot_mkv(path: &Path, frames: &[(u64, [u8; 3], [u8; 3])], with_audio: b
         vint(out, payload.len());
         out.extend_from_slice(payload);
     };
-    let uint = |out: &mut Vec<u8>, id: &[u8], val: u64| {
+    let number = |out: &mut Vec<u8>, id: &[u8], val: u64| {
         let raw = val.to_be_bytes();
         let nz = raw.iter().position(|&b| b != 0).unwrap_or(7);
         elem(out, id, &raw[nz..]);
     };
 
     let mut ebml = Vec::new();
-    uint(&mut ebml, &[0x42, 0x86], 1);
-    uint(&mut ebml, &[0x42, 0xF7], 1);
-    uint(&mut ebml, &[0x42, 0xF2], 4);
-    uint(&mut ebml, &[0x42, 0xF3], 8);
+    number(&mut ebml, &[0x42, 0x86], 1);
+    number(&mut ebml, &[0x42, 0xF7], 1);
+    number(&mut ebml, &[0x42, 0xF2], 4);
+    number(&mut ebml, &[0x42, 0xF3], 8);
     elem(&mut ebml, &[0x42, 0x82], b"matroska");
-    uint(&mut ebml, &[0x42, 0x87], 4);
-    uint(&mut ebml, &[0x42, 0x85], 2);
+    number(&mut ebml, &[0x42, 0x87], 4);
+    number(&mut ebml, &[0x42, 0x85], 2);
 
     let mut info = Vec::new();
-    uint(&mut info, &[0x2A, 0xD7, 0xB1], 1_000_000);
+    number(&mut info, &[0x2A, 0xD7, 0xB1], 1_000_000);
     elem(
         &mut info,
         &[0x44, 0x89],
@@ -1737,12 +1741,12 @@ fn write_shot_mkv(path: &Path, frames: &[(u64, [u8; 3], [u8; 3])], with_audio: b
     elem(&mut info, &[0x57, 0x41], b"strikebrain");
 
     let mut vs = Vec::new();
-    uint(&mut vs, &[0xB0], u64::from(w));
-    uint(&mut vs, &[0xBA], u64::from(h));
+    number(&mut vs, &[0xB0], u64::from(w));
+    number(&mut vs, &[0xBA], u64::from(h));
     let mut vt = Vec::new();
-    uint(&mut vt, &[0xD7], 1);
-    uint(&mut vt, &[0x73, 0xC5], 1);
-    uint(&mut vt, &[0x83], 1);
+    number(&mut vt, &[0xD7], 1);
+    number(&mut vt, &[0x73, 0xC5], 1);
+    number(&mut vt, &[0x83], 1);
     elem(&mut vt, &[0x86], b"V_MJPEG");
     elem(&mut vt, &[0xE0], &vs);
     let mut tracks = Vec::new();
@@ -1751,19 +1755,19 @@ fn write_shot_mkv(path: &Path, frames: &[(u64, [u8; 3], [u8; 3])], with_audio: b
     if with_audio {
         let mut as_ = Vec::new();
         elem(&mut as_, &[0xB5], &16_000.0_f64.to_be_bytes());
-        uint(&mut as_, &[0x9F], 1);
-        uint(&mut as_, &[0x62, 0x64], 16);
+        number(&mut as_, &[0x9F], 1);
+        number(&mut as_, &[0x62, 0x64], 16);
         let mut at = Vec::new();
-        uint(&mut at, &[0xD7], 2);
-        uint(&mut at, &[0x73, 0xC5], 2);
-        uint(&mut at, &[0x83], 2);
+        number(&mut at, &[0xD7], 2);
+        number(&mut at, &[0x73, 0xC5], 2);
+        number(&mut at, &[0x83], 2);
         elem(&mut at, &[0x86], b"A_PCM/INT/LIT");
         elem(&mut at, &[0xE1], &as_);
         elem(&mut tracks, &[0xAE], &at);
     }
 
     let mut cluster = Vec::new();
-    uint(&mut cluster, &[0xE7], 0);
+    number(&mut cluster, &[0xE7], 0);
     for (ts, jpeg) in &jpegs {
         let mut block = Vec::with_capacity(4 + jpeg.len());
         block.push(0x81);

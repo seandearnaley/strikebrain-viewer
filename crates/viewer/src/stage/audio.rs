@@ -55,16 +55,9 @@ impl AudioView {
     pub(crate) fn new(
         state: Entity<AppState>,
         engine: AudioEngine,
+        volume: Entity<SliderState>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_vol = engine.snapshot().volume;
-        let volume = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(1.0)
-                .step(0.05)
-                .default_value(initial_vol)
-        });
         let volume_sub = cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
             if let SliderEvent::Change(val) = *event {
                 this.engine.set_volume(val.end());
@@ -120,10 +113,8 @@ impl AudioView {
     /// Clears the Stage player and stops playback if this view's file was
     /// playing.
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = &self.path
-            && self.engine.is_playing_path(path)
-        {
-            self.engine.stop();
+        if let Some(path) = &self.path {
+            self.engine.unload(path);
         }
         self.path = None;
         self.decoded = None;

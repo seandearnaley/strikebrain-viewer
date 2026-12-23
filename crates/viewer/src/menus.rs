@@ -1,7 +1,6 @@
 //! The menu bar: the application menu, File, Edit, View, Go and Window, each
-//! item an action the app handles, and the handlers of those that need no
-//! window's state: About, Hide, Hide Others and Show All. Items whose action nothing on
-//! the focused path handles show disabled, as macOS asks GPUI before it
+//! item an action the app handles, and About's handler. Items whose action
+//! nothing on the focused path handles show disabled, as macOS asks GPUI before it
 //! draws a menu: Check for Updates… and Check Automatically while the
 //! window has no updater.
 //!

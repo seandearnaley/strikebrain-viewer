@@ -22,12 +22,14 @@ Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
 | Task | Command |
 | --- | --- |
 | Every gate; run before each commit | `just check` |
-| Format, spelling and Clippy (the pre-commit hook) | `just lint` |
+| Format, spelling, workflows and Clippy (the pre-commit hook) | `just lint` |
 | Apply rustfmt and Clippy fixes | `just fix` |
 | Engine coverage; fails under 90% of lines | `just cov` |
 | Line coverage report for viewer's non-UI logic (`audio`, `persist`, `search`, `update`, `video`); not part of `check` | `just cov-viewer` |
 | Mutation testing over engine and non-UI viewer logic (`.cargo/mutants.toml`); not part of `check` | `just mutants [args]` |
 | Engine benchmarks against the budgets; not part of `check` (`EXPLORER_SCAN_ROOT=<large folder>` adds real scans) | `just bench [group]` |
+| Balanced (Q8) against Full (BF16) in retrieval quality and speed, on a store holding both; not part of `check` | `just bench-models <store>` |
+| Fetch the pinned `llama-server`, which semantic search runs, into `target/llama`; the bundle and package recipes run it | `just fetch-llama` |
 | Run the app | `just run` |
 | See the app without a window: key states as PNG images in `target/shots/` | `just shot` |
 | Release build wrapped as `target/release/bundle/osx/Strikebrain Viewer.app`, signed ad hoc | `just bundle` |
@@ -58,7 +60,7 @@ Publishing makes the release live for every installed app at its next check, and
 - The macOS Team ID and bundle identifier, and the subject of the Windows signing certificate, stay as they are, or installed apps refuse the update.
 - `deny.toml`'s `[graph] targets` lists every release target: `cargo deny check` covers those alone, the three today.
 
-A pull request that touches the workflow, the `justfile`, `crates/viewer/bundle` or `crates/viewer/build.rs` runs it as a rehearsal: unsigned, unpublished, its files kept as artifacts.
+A pull request that touches the workflow, the `justfile`, `crates/viewer/bundle`, `crates/viewer/build.rs` or `brand` runs it as a rehearsal: unsigned, unpublished, its files kept as artifacts.
 
 Signing runs in the repository's `release` environment, which only `main` can use; its secrets and variables are named in the workflow's header. macOS imports the Developer ID Application certificate into a keychain made for the job, signs with the hardened runtime, and `just dmg` notarizes the app with an App Store Connect API key (`strikebrain-viewer-notarize`) and staples its ticket to it, then builds, notarizes and staples the disk image. The app needs its own stapled ticket: the image's ticket stays with the image, so without it Gatekeeper fetches the app's ticket online on its first launch, and refuses an offline one. The workflow checks both tickets and Gatekeeper. Locally, `just bundle` and `just dmg` sign ad hoc, or with `CODESIGN_IDENTITY` when it is set, and notarize when `NOTARY_KEY`, `NOTARY_KEY_ID` and `NOTARY_ISSUER_ID` are set.
 
@@ -70,7 +72,7 @@ To renew: a new Developer ID certificate means a new `MACOS_APPLICATION_P12`, `M
 
 Iterate on the narrowest check. Engine work needs only the engine tests.
 
-`just check` stops at the first failure. In order: `cargo fmt --check`, `typos`, `zizmor --offline .github`, Clippy on all targets, Clippy on the production feature set (`-p viewer --lib --bins`, without test-support), nextest with the `ci` profile, doc-tests (nextest skips them), `cargo doc` (broken doc links), engine coverage, `cargo shear` (unused dependencies and source files no module includes), `cargo deny check` (advisories, licenses, bans, sources; fetches the RustSec database). It sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it; plain `cargo` commands only warn, so you can iterate. Release recipes build through `cargo auditable build` so shipped binaries embed their dependency tree.
+`just check` stops at the first failure. In order: `cargo fmt --check`, `typos`, `zizmor --offline .github`, Clippy on all targets (and, on a Mac, on `tests/shots.rs`, which `--all-targets` leaves out), Clippy on the production feature set (`-p viewer --lib --bins`, without test-support), nextest with the `ci` profile, doc-tests (nextest skips them), `cargo doc` (broken doc links), engine coverage, `cargo shear` (unused dependencies and source files no module includes), `cargo deny check` (advisories, licenses, bans, sources; fetches the RustSec database). It sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it; plain `cargo` commands only warn, so you can iterate. Release recipes build through `cargo auditable build` so shipped binaries embed their dependency tree.
 
 Lints live in the root `Cargo.toml` (`[workspace.lints]`, one comment per non-obvious choice) and `clippy.toml`. Tests may `unwrap` and `panic`; elsewhere return errors or use `expect("why it cannot fail")`. `std::thread::sleep` is banned: in tests, drive time with the GPUI executor's timer and clock.
 
@@ -83,7 +85,9 @@ nextest reports a test as slow after 10 s and kills it after 30 s (`.config/next
 - Saves are timed on GPUI's clock: in a test, `cx.executor().advance_clock(SAVE_DELAY)` then `run_until_parked` writes a pending save; `cx.quit()` runs the quit save.
 - The file holds a list of folders (`"version": 2`, `persist/format.rs`) and `explorer_hidden` beside `explorer_width`; a version 1 file, from before several folders, still loads as one folder. Files opened on their own are never saved. Read it back in a test with `StateStore::at(path).load()` rather than matching its text.
 - The file also keeps the update settings: `check_updates`, and `last_update_check`, the last check that found the app up to date (none once a check finds an update). `Session::update_settings` starts the updater with them, and `Session::updates` (`UpdateOptions`) turns it on; `open_main_window(folders, store, watch, updates, cx)` turns it on with `updates`, against GitHub or `STRIKEBRAIN_VIEWER_UPDATE_FEED`. UI tests build an updater only with `UpdateOptions` naming a feed that a `TcpListener` in the test serves and a temporary `updates_dir`, and move the calendar on the scheduler's clock (`advance_clock`; `set_utc_now` for a sleep), as `tests/ui/updates.rs` does. The `update` module's unit tests build one with an empty feed and automatic checks off, and set its offer themselves.
-- Every folder is a top-level row, even alone, and so is a file opened on its own that no folder lists. UI tests open real folders and files with `Launch::Folders(vec![...])`; `tests/ui/main.rs` has `node` (a path inside the first folder), `node_at` (a path on disk), `under(dir, rows)` (the rows of one folder, its own row first), `checked` (checks by path inside their folder), `open_app_with_session` (a window over a `Session`: a saved view, a state store, the explorer hidden) and `dispatch` (an action, as a key, a menu item or a button sends it). `Launch::Tree` shows a `Tree::from_paths` fixture as it is, with no folder rows.
+- Every folder is a top-level row, even alone, and so is a file opened on its own that no folder lists. UI tests open real folders and files with `Launch::Folders(vec![...])`; `tests/ui/main.rs` has `node` (a path inside the first folder), `node_at` (a path on disk), `under(dir, rows)` (the rows of one folder, its own row first), `checked` (checks by path inside their folder), `open_app_with_session` (a window over a `Session`: a saved view, a state store, the explorer hidden), `refresh`, `clipboard`, `until` (waits in real time) and `dispatch` (an action, as a key, a menu item or a button sends it). `Launch::Tree` shows a `Tree::from_paths` fixture as it is, with no folder rows.
+- Unit tests of a view that need the window use `crates/viewer/src/testing.rs`: `open_app` opens the app on a folder, and `Indexed` is a folder of files indexed with vectors the test makes up, so what search, the Atlas and the groups find is known without a model.
+- Tests are silent: `Session::audio_output` is `AudioOutput::Silent` unless set, and silent playback runs on GPUI's clock, so `advance_clock` moves it. `open_main_window` sets `AudioOutput::System`.
 - Tests run the bar's and the More menu's commands by dispatching their actions from `viewer::keys` (public for this), not by clicking inside the More menu; only the menu's own tests in `tests/ui/bar.rs` click its items. Tests click the bar's buttons but never press and drag on the bar: the test platform does not implement moving a window.
 - Live refresh (`state/watch.rs`) is off unless `Session::watch` is set. Tests with a real watcher (`tests/ui/watch.rs`) call `cx.executor().allow_parking()`, since its thread wakes the app, and wait in real time with `until`. In such a test every executor timer costs up to 100 ms of real time (the test scheduler parks in 100 ms slices), so wait in few, long steps.
 
@@ -144,12 +148,7 @@ On this machine, a step that takes several times longer than these is a defect. 
 
 ## Hot reload
 
-Not available. The trial on 2026-11-22 stopped before a live run:
-
-- `gpui-pre` 0.3.12 has a `hot-reload` feature, but it only applies patches when the app is launched by the Dioxus CLI with `dx serve --hot-patch`. Without `dx` it logs a warning and does nothing. It is compiled in for debug builds only.
-- `gpui-kit` 0.10.0 does not re-export that feature. Enabling it needs the Dioxus CLI and a direct `gpui-pre` dependency. The Rules forbid the direct dependency.
-
-Neither was added. Rebuild and restart instead.
+Not available. `gpui` 0.3.0 has a `hot-reload` feature, but it only applies patches when the app is launched by the Dioxus CLI with `dx serve --hot-patch`; without `dx` it logs a warning and does nothing. `gpui-kit` 1.0.0 does not re-export the feature, and the Rules forbid the direct `gpui` dependency that would turn it on. Rebuild and restart instead.
 
 ## Known gaps
 
@@ -169,7 +168,6 @@ Neither was added. Rebuild and restart instead.
 - "Open With" lists the app only for the types `crates/viewer/bundle/Info.plist` names: macOS ignores a catch-all claim there. A source format macOS has no text type for needs its extension in the Source Code entry. To see what macOS offers after a change, `just bundle`, then ask `NSWorkspace.shared.urlsForApplications(toOpen:)` for a sample file. Windows and Linux hand the file over as an argument, which works; the Linux desktop entry registers the app, and the Windows installer registers nothing, so there it is Open With > Choose another app.
 - `just shot` draws offscreen. To see the real window, `just bundle`, launch the app, find its window id with `CGWindowListCopyWindowInfo` and run `screencapture -x -o -l <id> out.png`. While the screen is locked `screencapture` captures nothing.
 - Run the bundled binary with `STRIKEBRAIN_VIEWER_STATE=<temp file>` when trying it; without it the run writes your own saved state.
-- GPUI Base 0.10.0 draws the code view's caret line number in the foreground colour whatever the theme says; line 1 stands out when a file opens.
 - Space then Esc within the fullscreen animation can leave the window fullscreen: GPUI exposes no transition state.
 - The live-refresh tests wait on real file-system events, about 2 to 5 s each; they are the slowest in the suite.
 - Updates (the spec's Risks has the detail):

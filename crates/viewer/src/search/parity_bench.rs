@@ -1,4 +1,4 @@
-//! Paired BF16 vs. Compact (Q8) retrieval quality, latency, and throughput
+//! Paired BF16 vs. Balanced (Q8) retrieval quality, latency, and throughput
 //! benchmark gate (`ENG-14`).
 //!
 //! Normal `just check` runs the deterministic metric unit tests only.
@@ -712,11 +712,11 @@ struct EvalSummary {
     hyb_top1: Vec<Option<String>>,
 }
 
-/// Runs the paired BF16 vs. Compact (Q8) retrieval quality, latency, and
+/// Runs the paired BF16 vs. Balanced (Q8) retrieval quality, latency, and
 /// throughput benchmark gate against real pinned models installed in
 /// `STRIKEBRAIN_VIEWER_SEARCH_DIR`.
 #[test]
-#[ignore = "requires both BF16 and Compact (Q8) models installed in STRIKEBRAIN_VIEWER_SEARCH_DIR"]
+#[ignore = "requires both BF16 and Balanced (Q8) models installed in STRIKEBRAIN_VIEWER_SEARCH_DIR"]
 #[expect(
     clippy::print_stdout,
     clippy::cast_precision_loss,
@@ -726,7 +726,7 @@ struct EvalSummary {
 fn paired_bf16_vs_q8_benchmark_gate() {
     let store = PathBuf::from(
         std::env::var_os("STRIKEBRAIN_VIEWER_SEARCH_DIR")
-            .expect("set STRIKEBRAIN_VIEWER_SEARCH_DIR containing both BF16 and Compact Q8 packs"),
+            .expect("set STRIKEBRAIN_VIEWER_SEARCH_DIR containing both BF16 and Balanced Q8 packs"),
     );
     assert!(
         pack::installed_for(&store, ModelProfile::FullBf16),
@@ -791,7 +791,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
         &audio_probes,
     );
 
-    // 1. Embedding Cosine Parity (BF16 vs. Compact Q8)
+    // 1. Embedding Cosine Parity (BF16 vs. Balanced Q8)
     let mut text_cos = Vec::new();
     for (k, v_bf16) in &bf16.query_vecs {
         text_cos.push(cosine(v_bf16, &q8.query_vecs[k]));
@@ -991,7 +991,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
         Some(eval_nn(&q8.audio_probe_vecs, &q8.audio_vecs))
     };
 
-    // 4. Audio Modality Evaluation (Compact Q8 + Audio encoder)
+    // 4. Audio Modality Evaluation (Balanced Q8 + Audio encoder)
     let mut audio_ndcg = None;
     let mut audio_rec = None;
     if !q8.audio_vecs.is_empty() {
@@ -1022,7 +1022,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
     let bf_kb_s = (bf16.doc_bytes as f64 / 1024.0) / (bf16.doc_batch_ms / 1000.0);
     let q8_kb_s = (q8.doc_bytes as f64 / 1024.0) / (q8.doc_batch_ms / 1000.0);
 
-    println!("\n=== ENG-14 Paired BF16 vs. Compact (Q8) Benchmark Gate ===");
+    println!("\n=== ENG-14 Paired BF16 vs. Balanced (Q8) Benchmark Gate ===");
     println!(
         "Cosine parity: text mean={mean_text_cos:.5} (min={min_text_cos:.5}), image mean={mean_img_cos:.5} (min={min_img_cos:.5})"
     );

@@ -7,8 +7,8 @@ use gpui_kit::{Action, AnyWindowHandle, AppContext as _, OwnedMenuItem, TestAppC
 use viewer::{AppState, Appearance, Launch, SAVE_DELAY, StateStore, open_main_window};
 
 use crate::{
-    click, dispatch, fixture_folder, folder, node, node_at, press, read, row, rows_now, state,
-    under, write,
+    click, clipboard, dispatch, fixture_folder, folder, node, node_at, press, read, row, rows_now,
+    state, under, write,
 };
 
 /// The action a menu item named `name` sends.
@@ -148,11 +148,6 @@ fn the_title_names_the_file_on_the_stage_and_otherwise_the_app(cx: &mut TestAppC
     let b = node_at(cx, &view, &second.path().join("b.txt"));
     click(cx, handle, row(b));
     assert_eq!(title(cx), "b.txt");
-}
-
-/// The text on the clipboard.
-fn clipboard(cx: &TestAppContext) -> Option<String> {
-    cx.read_from_clipboard().and_then(|item| item.text())
 }
 
 #[gpui_kit::test]

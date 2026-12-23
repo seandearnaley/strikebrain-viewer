@@ -80,6 +80,19 @@ fn command_f_in_code_view_finds_navigates_case_toggles_and_dismisses(cx: &mut Te
     })
     .unwrap();
 
+    // With the box cleared there is nothing left to step through.
+    let scroll = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).stage_probe(cx).scroll());
+    let before = scroll(cx);
+    press(cx, handle, "secondary-a");
+    press(cx, handle, "backspace");
+    press(cx, handle, "enter");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("stage-find-count").is_none());
+    })
+    .unwrap();
+    assert!((scroll(cx) - before).abs() < f32::EPSILON);
+
     // Esc closes the floating find bar and returns focus to Stage.
     press(cx, handle, "escape");
     cx.update_window(handle, |_, w, cx| {

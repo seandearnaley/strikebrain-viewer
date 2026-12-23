@@ -11,8 +11,9 @@ use gpui_kit::{App, ClipboardItem, Entity};
 use crate::menus::REVEAL;
 use crate::state::AppState;
 
-/// Optional callback invoked when the person chooses "Re-index Folder".
-pub(crate) type ReindexHandler = Rc<dyn Fn(&mut App)>;
+/// What an item does when chosen, for the menu's owner to say: "Re-index
+/// Folder", or "Open" where the row is not one of the tree's.
+pub(crate) type MenuHandler = Rc<dyn Fn(&mut App)>;
 
 /// Builds the context menu for a tree node (file, subfolder, or top-level
 /// sidebar row), respecting active multi-selection when triggered on a checked
@@ -22,7 +23,7 @@ pub(crate) fn build_node_menu(
     state: &Entity<AppState>,
     generation: u64,
     id: NodeId,
-    on_reindex: Option<ReindexHandler>,
+    on_reindex: Option<MenuHandler>,
     cx: &App,
 ) -> PopupMenu {
     let model = state.read(cx);
@@ -225,7 +226,7 @@ pub(crate) fn build_storage_menu(
     state: &Entity<AppState>,
     kind: explorer::StorageKind,
     path: PathBuf,
-    on_open: Option<ReindexHandler>,
+    on_open: Option<MenuHandler>,
 ) -> PopupMenu {
     let on_disk = path.is_absolute();
     if let Some(open) = on_open {

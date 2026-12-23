@@ -296,6 +296,19 @@ impl AudioEngine {
         self.seek_ms(0);
     }
 
+    /// Lets go of the track of `path`, and of its samples, if it is loaded.
+    pub(crate) fn unload(&self, path: &Path) {
+        let Ok(mut slot) = self.state.slot.lock() else {
+            return;
+        };
+        if slot.as_ref().is_some_and(|slot| *slot.path == *path) {
+            *slot = None;
+            drop(slot);
+            self.stop();
+            self.state.duration_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Toggles between playing and paused.
     pub(crate) fn toggle_play(&self) {
         if self.is_playing() {
@@ -607,7 +620,6 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
                 slot.cursor_frames = loop_start as f64;
             } else {
                 slot.cursor_frames = slot.total_frames as f64;
-                state.position_ms.store(slot.duration_ms, Ordering::Relaxed);
                 state.playing.store(false, Ordering::Release);
                 break;
             }
@@ -815,6 +827,22 @@ mod tests {
         assert_eq!(engine.snapshot().position_ms, 500);
         engine.seek_ms(100);
         assert_eq!(engine.snapshot().position_ms, 100);
+    }
+
+    #[gpui_kit::test]
+    fn a_track_let_go_is_not_kept_in_memory(cx: &mut TestAppContext) {
+        let engine = silent(cx);
+        let decoded = sample_decoded(1000);
+        engine.load(Path::new("/a.wav").into(), &decoded, 0, true);
+        engine.unload(Path::new("/other.wav"));
+        assert!(engine.is_playing());
+        engine.unload(Path::new("/a.wav"));
+        let left = engine.snapshot();
+        assert_eq!(
+            (left.playing, left.path, left.duration_ms),
+            (false, None, 0)
+        );
+        assert_eq!(Arc::strong_count(&decoded.samples), 1);
     }
 
     #[gpui_kit::test]

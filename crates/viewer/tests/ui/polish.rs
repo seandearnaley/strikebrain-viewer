@@ -174,8 +174,8 @@ fn gallery_density_slider_crop_toggle_and_persistence(cx: &mut TestAppContext) {
     );
     let larger_cols = cx.update(|cx| view.read(cx).gallery_probe(cx).columns());
     assert!(
-        larger_cols <= initial_cols,
-        "larger tile size should not add columns ({larger_cols} vs {initial_cols})"
+        larger_cols < initial_cols,
+        "larger tiles leave room for fewer columns ({larger_cols} vs {initial_cols})"
     );
 
     // Toggle Fit -> Fill.
@@ -380,7 +380,15 @@ fn thumbnail_disk_cache_persists_across_reopen_and_clears_from_index_settings(
         "disk thumbnail cache must hold .sbt files after browsing gallery"
     );
 
-    // Second window (simulated restart with empty RAM cache) populates from the same disk cache.
+    // Second window (simulated restart with empty RAM cache) populates from the
+    // same disk cache: nothing else can, with the pictures themselves damaged.
+    for i in 0..8 {
+        let path = dir.path().join(format!("pic-{i:02}.png"));
+        let was = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, vec![0; usize::try_from(was.len()).unwrap()]).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(was.modified().unwrap()).unwrap();
+    }
     let (handle2, view2) = open_app_with_session(
         cx,
         Launch::Folders(vec![dir.path().to_owned()]),

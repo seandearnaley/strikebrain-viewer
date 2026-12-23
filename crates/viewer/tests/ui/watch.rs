@@ -7,16 +7,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
-    WindowOptions, px, size,
-};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use viewer::keys::SelectAllFiles;
 use viewer::{AppState, AppView, Launch, ScanStatus, Session};
 
 use crate::races::click_when_the_tree_swaps;
 use crate::stage::code_view;
-use crate::{folder, node, not_found, read, row, write};
+use crate::{folder, node, not_found, open_app_with_session, read, row, until, write};
 
 /// Opens the app over `dir`, following it on disk, in a 1000 x 700 window.
 fn open_watching(cx: &mut TestAppContext, dir: &Path) -> (AnyWindowHandle, Entity<AppView>) {
@@ -29,52 +26,12 @@ fn open_watching_all(
     dirs: &[&Path],
 ) -> (AnyWindowHandle, Entity<AppView>) {
     cx.executor().allow_parking();
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        viewer::init(cx);
-    });
     let launch = Launch::Folders(dirs.iter().map(|dir| dir.to_path_buf()).collect());
-    let opening = cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Point::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let session = Session {
-                    watch: true,
-                    ..Session::default()
-                };
-                cx.new(|cx| AppView::with_session(launch, session, window, cx))
-            },
-        )
-    });
-    let opened = crate::finish_open(cx, opening).expect("open test window");
-    cx.run_until_parked();
-    opened
-}
-
-/// Waits, in real time, until `done` holds; fails after ten seconds.
-async fn until(
-    cx: &mut TestAppContext,
-    what: &str,
-    mut done: impl FnMut(&mut TestAppContext) -> bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        cx.background_executor
-            .timer(Duration::from_millis(20))
-            .await;
-    }
+    let session = Session {
+        watch: true,
+        ..Session::default()
+    };
+    open_app_with_session(cx, launch, session)
 }
 
 /// Lets `duration` of real time pass, with the app running.
@@ -313,18 +270,22 @@ async fn rapid_changes_while_clicking_rows_never_panic(cx: &mut TestAppContext) 
     let (handle, view) = open_watching(cx, dir.path());
     settled(cx, &view).await;
     for round in 0..12 {
-        // Clicks aimed at every row and checkbox of this frame, delivered
+        // Clicks aimed at every row and its checkbox of this frame, delivered
         // the moment a rescan swaps the tree, before a frame is drawn for
         // the new one; the disk changes under them.
         let spots: Vec<_> = cx
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                window
+                let rows: Vec<_> = window
                     .find_all_by_role(gpui_kit::Role::TreeItem)
                     .iter()
-                    .flat_map(|row| {
-                        let check = row.bounds().origin + gpui_kit::point(px(48.), px(14.));
-                        [row.bounds().center(), check]
+                    .map(|row| (row.path().last().cloned(), row.bounds().center()))
+                    .collect();
+                rows.into_iter()
+                    .flat_map(|(id, center)| {
+                        let id = id.expect("a row has an id");
+                        let check = window.within(id).find("check").bounds().center();
+                        [center, check]
                     })
                     .collect()
             })

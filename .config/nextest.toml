@@ -14,3 +14,9 @@ retries = 0
 [profile.ci]
 fail-fast = false
 failure-output = "immediate-final"
+
+# The few tests that take seconds start first, so that none is left running
+# alone at the end.
+[[profile.default.overrides]]
+filter = 'binary(ui) & test(/^(watch|flick|stage::text_stays)/) | test(subsampled_24mp_jpeg)'
+priority = 100

@@ -113,8 +113,8 @@ fn timing_a_keystroke_over_a_million_names(cx: &mut TestAppContext) {
 /// The spec's reference corpus: 1,650,231 entries. A flat folder makes
 /// every entry a row: f0000000 to f1650230.
 const CORPUS: usize = 1_650_231;
-/// The height of one row, rule included.
-const ROW: f64 = 29.;
+/// The height of one row.
+const ROW: f64 = 28.;
 
 /// Where the list is scrolled, read from the frame: the first row drawn,
 /// whose name is its index, and how far its top sits above the list's.
@@ -158,6 +158,7 @@ fn time_frames(
     frames: usize,
 ) -> Vec<Duration> {
     cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         let position = window.find(over).bounds().center();
         (0..frames)
             .map(|_| {
@@ -214,7 +215,7 @@ impl Place {
             Self::Middle => {
                 press(cx, handle, "home");
                 // Half the corpus' height.
-                scroll_by(cx, handle, -23_925_000.);
+                scroll_by(cx, handle, -23_103_000.);
             }
             Self::End => press(cx, handle, "end"),
         }
@@ -345,37 +346,6 @@ fn generated_markdown(sections: usize) -> String {
     text
 }
 
-/// One frame per scroll event of `dy` over the element `id`.
-fn time_scroll_frames(
-    cx: &mut TestAppContext,
-    handle: AnyWindowHandle,
-    id: &'static str,
-    dy: f32,
-    frames: usize,
-) -> Vec<Duration> {
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let position = window.find(id).bounds().center();
-        (0..frames)
-            .map(|_| {
-                let start = Instant::now();
-                window.dispatch_event(
-                    ScrollEvent {
-                        position,
-                        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
-                        ..Default::default()
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-                window.draw(cx).clear(cx);
-                start.elapsed()
-            })
-            .collect()
-    })
-    .expect("scroll")
-}
-
 /// The code view on large files: from a click on the row to the code on
 /// screen, the highlighter's background parse, scrolling frames at the top
 /// and the end, and the process's memory. The test build copies the whole
@@ -417,10 +387,10 @@ fn timing_the_code_view_on_large_files(cx: &mut TestAppContext) {
         cx.run_until_parked();
         let highlighted = start.elapsed();
         let after_highlight = resident_mb().unwrap_or(f64::NAN);
-        let top = time_scroll_frames(cx, handle, "stage-code", -40., 120);
+        let top = time_frames(cx, handle, "stage-code", -40., 120);
         press(cx, handle, "tab");
         press(cx, handle, "end");
-        let end = time_scroll_frames(cx, handle, "stage-code", 40., 120);
+        let end = time_frames(cx, handle, "stage-code", 40., 120);
         press(cx, handle, "escape");
         eprintln!(
             "{name}: {:.1} MB: click to first frame {shown:.2?}; highlight {highlighted:.2?}; \
@@ -453,9 +423,6 @@ fn noisy_jpeg(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
-/// An 8000 x 6000 photo, 48 megapixels, as PNG and as JPEG: from a click
-/// on its row to the decoded picture drawn, again from the cache, and the
-/// process's memory. GPUI decodes at full resolution.
 /// The Markdown view on large documents: from a click to the parsed
 /// document on screen, and scrolling frames. The reading column lays out
 /// every block on each frame, so frame time grows with the document.
@@ -481,7 +448,7 @@ fn timing_the_markdown_view_on_large_documents(cx: &mut TestAppContext) {
             cx.update_window(handle, |_, window, cx| window.click(crate::row(id), cx))
                 .expect("click the row");
         });
-        let frames = time_scroll_frames(cx, handle, "stage-markdown", -40., 60);
+        let frames = time_frames(cx, handle, "stage-markdown", -40., 60);
         eprintln!(
             "{name}: {:.0} KB, {sections} sections: click to first frame {shown:.2?}; scroll frames {}",
             megabytes(bytes) * 1024.,
@@ -525,7 +492,7 @@ fn timing_markdown_around_its_size_limit(cx: &mut TestAppContext) {
             cx.update_window(handle, |_, window, cx| window.click(crate::row(id), cx))
                 .expect("click the row");
         });
-        let frames = time_scroll_frames(cx, handle, "stage-pane", -40., 30);
+        let frames = time_frames(cx, handle, "stage-pane", -40., 30);
         let viewer = crate::stage::shown(cx, handle);
         eprintln!(
             "{name}: click to first frame {shown:.2?}; scroll frames {}; {viewer:?}",
@@ -569,6 +536,9 @@ fn timing_flicking_through_large_photos(cx: &mut TestAppContext) {
     );
 }
 
+/// An 8000 x 6000 photo, 48 megapixels, as PNG and as JPEG: from a click
+/// on its row to the decoded picture drawn, again from the cache, and the
+/// process's memory. GPUI decodes at full resolution.
 #[gpui_kit::test]
 #[ignore = "probe; run in release with --ignored --nocapture"]
 #[expect(clippy::print_stderr, reason = "the probe reports its measurements")]

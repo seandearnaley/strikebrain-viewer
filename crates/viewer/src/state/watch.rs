@@ -42,8 +42,9 @@ const WINDOW: Duration = Duration::from_millis(150);
 /// How an [`AppState`] follows its folders.
 #[derive(Clone, Debug)]
 pub(super) struct Watching {
-    /// Changes to these files never matter: the app's own state file and
-    /// its temporary name, should an open folder hold them.
+    /// Changes to these never matter, should an open folder hold them: the
+    /// app's own state file and its temporary name, and the folders of its
+    /// search indexes and thumbnails.
     pub(super) quiet: Vec<PathBuf>,
 }
 

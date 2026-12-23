@@ -48,6 +48,7 @@ mod watch;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use explorer::{NodeId, Tree};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -173,6 +174,54 @@ fn write(root: &Path, path: &str, bytes: impl AsRef<[u8]>) {
 /// Opens the app in a 1000 x 700 window with the app's key bindings.
 fn open_app(cx: &mut TestAppContext, launch: Launch) -> (AnyWindowHandle, Entity<AppView>) {
     open_app_with_session(cx, launch, Session::default())
+}
+
+/// Rescans the folders, as a refresh does, and lets it land.
+fn refresh(cx: &mut TestAppContext, view: &Entity<AppView>) {
+    let state = state(cx, view);
+    cx.update(|cx| state.update(cx, AppState::refresh));
+    cx.run_until_parked();
+}
+
+/// The text on the clipboard.
+fn clipboard(cx: &TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+/// Waits, in real time, until `done` holds; fails after ten seconds.
+async fn until(
+    cx: &mut TestAppContext,
+    what: &str,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        cx.background_executor
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+}
+
+/// The files anywhere in `dir`.
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// The application state entity.

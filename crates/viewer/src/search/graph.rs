@@ -44,9 +44,6 @@ pub(crate) enum DuplicateSensitivity {
 }
 
 impl DuplicateSensitivity {
-    #[cfg(test)]
-    pub(crate) const ALL: [Self; 3] = [Self::Strict, Self::Balanced, Self::Broad];
-
     pub(crate) const fn threshold(self) -> f32 {
         match self {
             Self::Strict => 0.97,
@@ -81,9 +78,7 @@ pub(crate) struct NeighborGraph {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DuplicateMember {
     pub path: PathBuf,
-    pub kind: MediaKind,
     pub size: u64,
-    pub modified: i64,
     pub similarity_to_keeper: f32,
     pub is_keeper: bool,
 }
@@ -93,7 +88,6 @@ pub(crate) struct DuplicateMember {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DuplicateGroup {
     pub id: usize,
-    pub kind: MediaKind,
     pub keeper: DuplicateMember,
     pub members: Vec<DuplicateMember>,
     pub avg_similarity: f32,
@@ -104,9 +98,7 @@ pub(crate) struct DuplicateGroup {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TopicFile {
     pub path: PathBuf,
-    pub kind: MediaKind,
     pub size: u64,
-    pub modified: i64,
     pub similarity: f32,
 }
 
@@ -115,10 +107,8 @@ pub(crate) struct TopicFile {
 pub(crate) struct TopicCluster {
     pub id: usize,
     pub label: String,
-    pub dominant_kind: MediaKind,
     pub total_bytes: u64,
     pub files: Vec<TopicFile>,
-    pub centroid: [f32; WIDTH],
 }
 
 /// Complete Phase 3 Semantic Atlas data snapshot for one root (`STR-69`):
@@ -386,9 +376,7 @@ fn collect_kind_duplicates(
                 };
                 DuplicateMember {
                     path: item.path.clone(),
-                    kind: item.kind,
                     size: item.size,
-                    modified: item.modified,
                     similarity_to_keeper: sim,
                     is_keeper,
                 }
@@ -421,7 +409,6 @@ fn collect_kind_duplicates(
         let keeper = members[0].clone();
         out.push(DuplicateGroup {
             id: 0,
-            kind: keeper.kind,
             keeper,
             members,
             avg_similarity,
@@ -599,9 +586,7 @@ fn finalize_cluster(
         paths.push(item.path.as_path());
         files.push(TopicFile {
             path: item.path.clone(),
-            kind: item.kind,
             size: item.size,
-            modified: item.modified,
             similarity: dot_f32(&item.centroid, centroid).clamp(0.0, 1.0),
         });
     }
@@ -625,10 +610,8 @@ fn finalize_cluster(
     TopicCluster {
         id,
         label,
-        dominant_kind,
         total_bytes,
         files,
-        centroid: *centroid,
     }
 }
 
@@ -1041,7 +1024,6 @@ mod tests {
 
     #[test]
     fn near_duplicate_detector_prefers_lossless_keeper_and_computes_reclaimable_bytes() {
-        assert_eq!(DuplicateSensitivity::ALL.len(), 3);
         assert_eq!(DuplicateSensitivity::Strict.label(), "Strict 97%");
         assert_eq!(DuplicateSensitivity::Broad.label(), "Broad 90%");
         let items = vec![
@@ -1132,10 +1114,8 @@ mod tests {
         assert_eq!(clusters.len(), 2);
         // Sorted by total_bytes descending: Sunset images (12,000 B) first, Drums audio (1,800 B) second.
         assert_eq!(clusters[0].total_bytes, 12_000);
-        assert_eq!(clusters[0].dominant_kind, MediaKind::Image);
         assert!(clusters[0].label.contains("Sunset"));
         assert_eq!(clusters[1].total_bytes, 1_800);
-        assert_eq!(clusters[1].dominant_kind, MediaKind::Audio);
         assert!(clusters[1].label.contains("Drums"));
 
         // Second call produces byte-for-byte identical deterministic results.

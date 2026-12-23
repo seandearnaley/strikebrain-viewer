@@ -50,7 +50,8 @@ const MAX_REORDER_GOP: usize = 32;
 /// Maximum H.264 packets scanned after a coarse seek to locate the next picture.
 const MAX_PACKETS_PER_SEEK: usize = 90;
 
-/// Maximum sequential packets decoded for a short video clip.
+/// Maximum sequential packets decoded for a short video clip: 15 s at 30
+/// frames a second. A clip with more is sampled by seeking.
 const MAX_SEQUENTIAL_PACKETS: usize = 450;
 
 /// Technical metadata extracted from a video container.
@@ -240,18 +241,9 @@ fn read_container_info(
         .or(audio_dur_ms)
         .unwrap_or(0);
 
-    let fps = match (track.num_frames, duration_ms) {
-        (Some(frames), dur) if frames > 0 && dur > 0 => {
-            #[expect(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                reason = "frame rate ratio for display metadata"
-            )]
-            let rate = (frames as f64 / (dur as f64 / 1000.0)) as f32;
-            (1.0..=240.0).contains(&rate).then_some(rate)
-        }
-        _ => None,
-    };
+    let fps = track
+        .num_frames
+        .and_then(|frames| frame_rate(usize::try_from(frames).unwrap_or(usize::MAX), duration_ms));
 
     let mut title = None;
     if let Some(rev) = format.metadata().current() {
@@ -283,6 +275,20 @@ fn read_container_info(
     Ok((meta, track_id, params, time_base))
 }
 
+/// The frames a second of a clip, or part of one, that holds this many.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "frame rate ratio for display metadata"
+)]
+fn frame_rate(frames: usize, over_ms: u64) -> Option<f32> {
+    if frames < 2 || over_ms == 0 {
+        return None;
+    }
+    let rate = (frames as f64 / (over_ms as f64 / 1000.0)) as f32;
+    (1.0..=240.0).contains(&rate).then_some(rate)
+}
+
 /// Fast header-only probe reading video container metadata without decoding frames.
 pub(crate) fn probe_video_metadata(path: &Path, cancel: &AtomicBool) -> Result<VideoMetadata> {
     if let Ok(mut format) = open_container(path, open_video(path)?)
@@ -303,8 +309,13 @@ pub(crate) fn extract_sampled_frames(
 ) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
     ensure!(!cancel.load(Ordering::Relaxed), "Media request cancelled");
     let target = max_frames.max(1);
-    let mut format = match open_container(path, open_video(path)?) {
-        Ok(fmt) => fmt,
+    let native = open_container(path, open_video(path)?).and_then(|mut format| {
+        let info = read_container_info(format.as_mut())?;
+        Ok((format, info))
+    });
+    let (mut format, (mut meta, track_id, params, time_base)) = match native {
+        Ok(native) => native,
+        // A container, or a codec in one, that is not read here.
         Err(err) => {
             let tools = external::Request::new(cancel, target);
             let meta = tools.probe(path).with_context(|| err.to_string())?;
@@ -312,8 +323,6 @@ pub(crate) fn extract_sampled_frames(
             return Ok((meta, frames));
         }
     };
-    let (mut meta, track_id, params, time_base) = read_container_info(format.as_mut())?;
-
     let request = Sampling {
         path,
         max_frames: target,
@@ -650,16 +659,11 @@ fn decode_mjpeg_sampled(
     if meta.duration_ms == 0 && last_end_ms > 0 {
         meta.duration_ms = last_end_ms;
     }
-    if meta.fps.is_none() && packet_idx > 1 && meta.duration_ms > 0 {
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "estimated fps from decoded packet count"
-        )]
-        let est = (packet_idx as f64 / (meta.duration_ms as f64 / 1000.0)) as f32;
-        if (1.0..=240.0).contains(&est) {
-            meta.fps = Some(est);
-        }
+    if meta.fps.is_none() {
+        meta.fps = frame_rate(
+            usize::try_from(packet_idx).unwrap_or(usize::MAX),
+            last_end_ms,
+        );
     }
 
     let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
@@ -695,10 +699,7 @@ fn decode_h264_sampled(
     meta: &mut VideoMetadata,
 ) -> Vec<DecodedVideoFrame> {
     let Sampling {
-        max_frames,
-        max_dim,
-        cancel,
-        ..
+        max_frames, cancel, ..
     } = request;
     let avcc_bytes = params
         .extra_data
@@ -707,40 +708,32 @@ fn decode_h264_sampled(
         .or_else(|| params.extra_data.first())
         .map(|e| e.data.as_ref());
 
-    // For long or high-fps videos where sequential decoding would truncate
-    // before the end, seek directly across the full container duration for
-    // thumbnails, indexing, and Stage previews alike.
+    let covers = |frames: &[DecodedVideoFrame]| largest_gap(frames, meta.duration_ms);
+    // For long videos, where sequential decoding would stop before the end,
+    // seek directly across the full container duration for thumbnails,
+    // indexing, and Stage previews alike.
     if should_use_seek_sampling(meta) {
-        let seek_targets = seek_targets_for_request(meta.duration_ms, max_frames);
-        let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
-        let mut last_ts = None;
-        for ts_ms in seek_targets {
-            if cancel.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            if let Some(frame) =
-                decode_h264_at_seek(format, track_id, avcc_bytes, time_base, ts_ms, max_dim)
-            {
-                if last_ts == Some(frame.timestamp_ms) {
-                    continue;
-                }
-                last_ts = Some(frame.timestamp_ms);
-                collector.push(frame);
-            }
-        }
-        let seek_frames = collector.finish();
-        if !seek_frames.is_empty()
-            && (max_frames != MAX_STAGE_FRAMES
-                || largest_gap(&seek_frames, meta.duration_ms) <= meta.duration_ms / 4)
+        let sought = h264_by_seeking(
+            format,
+            track_id,
+            avcc_bytes,
+            time_base,
+            request,
+            meta.duration_ms,
+        );
+        if cancel.load(Ordering::Relaxed)
+            || !sought.is_empty()
+                && (max_frames != MAX_STAGE_FRAMES || covers(&sought) <= meta.duration_ms / 4)
         {
-            return seek_frames;
+            return sought;
         }
         // After a seek reaches EOF the MP4 reader can report a successful
         // rewind and still yield no packets. Start a fresh bounded pass.
         if let Ok(mut fresh) =
             open_video(request.path).and_then(|file| open_container(request.path, file))
         {
-            let sequential = decode_h264_sequential(
+            let gap = covers(&sought);
+            let (sequential, _) = decode_h264_sequential(
                 fresh.as_mut(),
                 track_id,
                 avcc_bytes,
@@ -748,17 +741,67 @@ fn decode_h264_sampled(
                 request,
                 meta,
             );
-            if seek_frames.is_empty()
-                || largest_gap(&sequential, meta.duration_ms)
-                    < largest_gap(&seek_frames, meta.duration_ms)
-            {
+            if sought.is_empty() || largest_gap(&sequential, meta.duration_ms) < gap {
                 return sequential;
             }
         }
-        return seek_frames;
+        return sought;
     }
 
-    decode_h264_sequential(format, track_id, avcc_bytes, time_base, request, meta)
+    let (sequential, whole) =
+        decode_h264_sequential(format, track_id, avcc_bytes, time_base, request, meta);
+    if whole || cancel.load(Ordering::Relaxed) {
+        return sequential;
+    }
+    // A short clip of many frames, as at 60 a second and more: the pass
+    // stopped partway, and only seeking reaches the rest.
+    let sought = h264_by_seeking(
+        format,
+        track_id,
+        avcc_bytes,
+        time_base,
+        request,
+        meta.duration_ms,
+    );
+    if largest_gap(&sought, meta.duration_ms) < largest_gap(&sequential, meta.duration_ms) {
+        sought
+    } else {
+        sequential
+    }
+}
+
+/// Frames from all over the clip, each reached by a seek of its own.
+fn h264_by_seeking(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    avcc_bytes: Option<&[u8]>,
+    time_base: Option<TimeBase>,
+    request: Sampling<'_>,
+    duration_ms: u64,
+) -> Vec<DecodedVideoFrame> {
+    let Sampling {
+        max_frames,
+        max_dim,
+        cancel,
+        ..
+    } = request;
+    let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+    let mut last_ts = None;
+    for ts_ms in seek_targets_for_request(duration_ms, max_frames) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if let Some(frame) =
+            decode_h264_at_seek(format, track_id, avcc_bytes, time_base, ts_ms, max_dim)
+        {
+            if last_ts == Some(frame.timestamp_ms) {
+                continue;
+            }
+            last_ts = Some(frame.timestamp_ms);
+            collector.push(frame);
+        }
+    }
+    collector.finish()
 }
 
 fn make_h264_decoder(avcc_bytes: Option<&[u8]>) -> (H264Decoder, Option<usize>) {
@@ -846,6 +889,8 @@ fn decode_h264_at_seek(
     })
 }
 
+/// Frames from the start on, as far as [`MAX_SEQUENTIAL_PACKETS`] go, and
+/// whether that was to the end.
 fn decode_h264_sequential(
     format: &mut dyn FormatReader,
     track_id: u32,
@@ -853,7 +898,7 @@ fn decode_h264_sequential(
     time_base: Option<TimeBase>,
     request: Sampling<'_>,
     meta: &mut VideoMetadata,
-) -> Vec<DecodedVideoFrame> {
+) -> (Vec<DecodedVideoFrame>, bool) {
     let Sampling {
         max_frames,
         max_dim,
@@ -880,7 +925,7 @@ fn decode_h264_sequential(
 
     while packets_read < MAX_SEQUENTIAL_PACKETS {
         if cancel.load(Ordering::Relaxed) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let Ok(Some(packet)) = format.next_packet() else {
             break;
@@ -929,19 +974,11 @@ fn decode_h264_sequential(
     if meta.duration_ms == 0 && last_end_ms > 0 {
         meta.duration_ms = last_end_ms;
     }
-    if meta.fps.is_none() && decoded_count > 1 && meta.duration_ms > 0 {
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "estimated fps from decoded frame count"
-        )]
-        let est = (decoded_count as f64 / (meta.duration_ms as f64 / 1000.0)) as f32;
-        if (1.0..=240.0).contains(&est) {
-            meta.fps = Some(est);
-        }
+    if meta.fps.is_none() {
+        meta.fps = frame_rate(decoded_count, last_end_ms);
     }
 
-    collector.finish()
+    (collector.finish(), packets_read < MAX_SEQUENTIAL_PACKETS)
 }
 
 /// Converts a decoded `rust_h264` YUV frame directly into a display-sized
@@ -1591,6 +1628,59 @@ mod tests {
         assert_eq!(targets.len(), MAX_STAGE_SEEK_FRAMES);
         assert_eq!(targets[0], 0);
         assert!(*targets.last().unwrap() >= 58_000);
+    }
+
+    /// Makes a clip with ffmpeg; `false` where there is none to make it.
+    fn generate(path: &Path, args: &[&str]) -> bool {
+        let mut command = Command::new("ffmpeg");
+        command.args(["-nostdin", "-y"]).args(args).arg(path);
+        let cancel = AtomicBool::new(false);
+        external::Request::new(&cancel, 96)
+            .run(&mut command, 0)
+            .is_ok()
+    }
+
+    #[test]
+    fn a_short_clip_of_many_frames_plays_to_its_end_when_ffmpeg_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("sixty.mp4");
+        let source = "testsrc2=size=96x64:rate=60:duration=12";
+        let codec = ["-c:v", "libx264", "-preset", "ultrafast", "-g", "60"];
+        if !generate(&mp4, &[&["-f", "lavfi", "-i", source][..], &codec].concat()) {
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        // A strip's last frame stands for the last sixth.
+        for (count, end) in [(6, 9_000), (MAX_STAGE_FRAMES, 11_000)] {
+            let (meta, frames) = extract_sampled_frames(&mp4, count, 96, &cancel).unwrap();
+            let last = frames.last().unwrap().timestamp_ms;
+            assert!(last >= end, "{count} frames end at {last} ms");
+            let fps = meta.fps.unwrap();
+            assert!((59.0..=61.0).contains(&fps), "{fps}");
+        }
+    }
+
+    #[test]
+    fn a_codec_the_container_reader_does_not_know_goes_to_ffmpeg_when_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mov = dir.path().join("master.mov");
+        let source = "testsrc2=size=96x64:rate=10:duration=2";
+        let args = ["-f", "lavfi", "-i", source, "-c:v", "prores_ks"];
+        if !generate(&mov, &args) {
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        let (meta, frames) = extract_sampled_frames(&mov, 4, 96, &cancel).unwrap();
+        assert_eq!((meta.width, meta.height), (96, 64));
+        assert!(!frames.is_empty());
+    }
+
+    #[test]
+    fn a_frame_rate_is_of_the_part_that_was_read() {
+        assert_eq!(frame_rate(450, 7_500), Some(60.0));
+        assert_eq!(frame_rate(1, 7_500), None);
+        assert_eq!(frame_rate(450, 0), None);
+        assert_eq!(frame_rate(450, 10), None, "faster than any clip");
     }
 
     #[test]

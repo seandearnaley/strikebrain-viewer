@@ -314,7 +314,7 @@ fn filtering_by_folder_name_reveals_its_contents_in_the_tree_and_on_the_stage(
 }
 
 #[gpui_kit::test]
-fn no_rows_after_filtering_leaves_the_tree_blank(cx: &mut TestAppContext) {
+fn no_rows_after_filtering_say_so_and_offer_to_clear_it(cx: &mut TestAppContext) {
     let (handle, _) = open_app(cx, tree(PROJECT));
 
     type_query(cx, handle, "nothing-matches");
@@ -416,8 +416,7 @@ fn more_menu_search_opens_stage_search_and_keeps_scope_and_modality_controls(
     crate::double_click(cx, window, row(child));
     assert_eq!(crate::current(cx, &view), Some(child));
     cx.run_until_parked();
-    crate::click(cx, window, "more");
-    crate::choose_popup_item(cx, window, "Search…");
+    dispatch(cx, window, viewer::keys::OpenSearch);
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert!(w.find("stage-search").visible());

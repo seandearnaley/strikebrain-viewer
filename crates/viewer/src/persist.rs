@@ -1,8 +1,7 @@
 //! The saved state: which folders were open and how they were seen, the
 //! explorer's width, whether it was hidden, the window's bounds, and the
-//! update settings: whether to check automatically, and when the last
-//! check was. One
-//! JSON file in the platform's config folder (on macOS
+//! update settings: whether to check automatically, and when a check last
+//! found the app up to date. One JSON file in the platform's config folder (on macOS
 //! `~/Library/Application Support/ai.brainstrike.viewer/state.json`), read
 //! once at launch and written in the background as the view changes.
 //!
@@ -153,7 +152,8 @@ pub struct Saved {
     pub media_indexing: MediaIndexing,
     /// Vision soft-token budget for still images.
     pub vision_detail: VisionDetail,
-    /// When updates were last checked for, in seconds since the Unix epoch.
+    /// When a check last found the app up to date, in seconds since the Unix
+    /// epoch; none once one finds an update.
     pub last_update_check: Option<u64>,
     /// The window's colour appearance preference.
     pub appearance: Appearance,
@@ -213,7 +213,8 @@ pub struct Plan {
     pub media_indexing: MediaIndexing,
     /// Vision soft-token budget for still images.
     pub vision_detail: VisionDetail,
-    /// When updates were last checked for, in seconds since the Unix epoch.
+    /// When a check last found the app up to date, in seconds since the Unix
+    /// epoch; none once one finds an update.
     pub last_update_check: Option<u64>,
     /// The window's colour appearance preference.
     pub appearance: Appearance,

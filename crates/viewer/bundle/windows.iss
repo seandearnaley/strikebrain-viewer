@@ -25,6 +25,11 @@ OutputBaseFilename=Strikebrain-Viewer-{#Version}-windows-x64-setup
 SignTool=sign
 #endif
 
+[InstallDelete]
+; Installed by versions 0.2.0 to 0.3.0, and used by none since. An update
+; removes only what it is told to.
+Type: files; Name: "{app}\onnxruntime.dll"
+
 [Files]
 ; signonce: with a sign tool, the executable is signed where it lies before
 ; it is packed; without one the flag does nothing.

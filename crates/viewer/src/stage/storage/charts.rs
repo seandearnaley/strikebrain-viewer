@@ -995,11 +995,11 @@ fn storage_open_handler(
     on_select: &SelectFn,
     kind: StorageKind,
     abs: &Path,
-) -> Option<crate::context_menu::ReindexHandler> {
+) -> Option<crate::context_menu::MenuHandler> {
     can_open.then(|| {
         let select = Rc::clone(on_select);
         let abs = abs.to_path_buf();
-        Rc::new(move |cx: &mut App| select(kind, &abs, cx)) as crate::context_menu::ReindexHandler
+        Rc::new(move |cx: &mut App| select(kind, &abs, cx)) as crate::context_menu::MenuHandler
     })
 }
 

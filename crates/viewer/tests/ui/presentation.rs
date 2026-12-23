@@ -12,7 +12,7 @@ use viewer::{AppState, AppView, Launch};
 
 use crate::stage::{Shown, numbered, open_checked, png, position, probe, show, shown};
 use crate::{
-    click, current, dispatch, drag_divider, is_focused, node, open_app, press, read, row, state,
+    click, current, dispatch, drag_divider, is_focused, node, open_app, press, read, refresh, row,
     write,
 };
 
@@ -72,13 +72,6 @@ fn fullscreen(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
 fn toggle_fullscreen(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     cx.update_window(handle, |_, window, _| window.toggle_fullscreen())
         .expect("toggle fullscreen");
-    cx.run_until_parked();
-}
-
-/// Rescans the folder, as a refresh does, and lets it land.
-fn refresh(cx: &mut TestAppContext, view: &Entity<AppView>) {
-    let state = state(cx, view);
-    cx.update(|cx| state.update(cx, AppState::refresh));
     cx.run_until_parked();
 }
 

@@ -71,16 +71,9 @@ impl VideoView {
     pub(crate) fn new(
         state: Entity<AppState>,
         engine: AudioEngine,
+        volume: Entity<SliderState>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_vol = engine.snapshot().volume;
-        let volume = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(1.0)
-                .step(0.05)
-                .default_value(initial_vol)
-        });
         let volume_sub = cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
             if let SliderEvent::Change(val) = *event {
                 this.engine.set_volume(val.end());
@@ -125,10 +118,8 @@ impl VideoView {
         start_ms: u64,
         cx: &mut Context<Self>,
     ) {
-        if let Some(prev) = &self.path
-            && self.engine.is_playing_path(prev)
-        {
-            self.engine.stop();
+        if let Some(prev) = &self.path {
+            self.engine.unload(prev);
         }
         self.release_frames(cx);
         let duration_ms = effective_duration_ms(&preview);
@@ -157,10 +148,8 @@ impl VideoView {
     /// Clears the video player, stopping playback and releasing decoded frame
     /// GPU textures.
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = &self.path
-            && self.engine.is_playing_path(path)
-        {
-            self.engine.stop();
+        if let Some(path) = &self.path {
+            self.engine.unload(path);
         }
         self.release_frames(cx);
         self.path = None;

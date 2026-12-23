@@ -1,8 +1,10 @@
 //! The explorer pane: the folder tree and the controls above it.
 //!
 //! Top to bottom, the spec's regions: filter input and kind control
-//! (`filter_bar.rs`), column header (`header.rs`), the tree, and a
-//! selection bar floating over the tree (`selection_bar.rs`). The pane
+//! (`filter_bar.rs`), Smart Views (`smart_views.rs`), column header
+//! (`columns/header.rs`), the tree, a selection bar floating over the tree
+//! (`selection_bar.rs`), and a footer with what is being indexed and the
+//! way to Index Settings (`content/`). The pane
 //! starts at the filter: its commands are in the window's title bar
 //! (`title_bar.rs`). With no folder the pane shows only "Add Folder".
 
@@ -570,7 +572,7 @@ impl ExplorerPanel {
                 let is_hovered = hovered == Some(id);
                 // Focused as the ring shows it: after a key press.
                 let shown = is_hovered || (ring && focus == Some(id));
-                let reindex: Option<crate::context_menu::ReindexHandler> = row
+                let reindex: Option<crate::context_menu::MenuHandler> = row
                     .kind
                     .is_folder()
                     .then(|| explorer.tree().abs_path(id))
@@ -580,7 +582,7 @@ impl ExplorerPanel {
                         Rc::new(move |cx: &mut App| {
                             let _alive =
                                 panel.update(cx, |this, cx| this.reindex_folder(&path, cx));
-                        }) as crate::context_menu::ReindexHandler
+                        }) as crate::context_menu::MenuHandler
                     });
                 let menu_state = state_entity.clone();
                 TreeRow::new(

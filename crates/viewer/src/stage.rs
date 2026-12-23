@@ -1,11 +1,14 @@
-//! The stage: the right pane. It shows a directory listing, the gallery of
-//! checked files (`stage/gallery.rs`), and the file view, which shows one
-//! file at a time and is described here. The state says which shows.
+//! The stage: the right pane. It shows a folder, as a gallery or a list
+//! (`stage/gallery.rs`, `stage/folder.rs`), as Storage (`stage/storage.rs`)
+//! or as the Atlas (`stage/atlas.rs`); the gallery of checked files; Stage
+//! Search (`stage/search.rs`); and the file view, which shows one file at a
+//! time and is described here. The state says which shows.
 //!
 //! The file is the state's `current`. The stage reads its first 8 KB off
 //! the UI thread and shows it in the viewer the engine picks: an image
-//! (`stage/images.rs`), Markdown or code (`stage/text.rs`), or, for
-//! anything else, its name and size. Below the file, the file's place in
+//! (`stage/images.rs`), audio (`stage/audio.rs`), video (`stage/video.rs`),
+//! Markdown or code (`stage/text.rs`), or, for anything else, its name and
+//! size. Below the file, the file's place in
 //! the gallery ("2 / 3") while it is in the gallery, and with two or more
 //! files checked a grid button left of it that goes back to the gallery.
 //! With no file the stage draws nothing. While the gallery shows, the file
@@ -64,6 +67,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use explorer::{NodeId, Viewer};
+use gpui_kit::component::slider::SliderState;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, Result, SharedString,
     Subscription, Task, Window, px,
@@ -453,6 +457,17 @@ impl Focusable for Stage {
     }
 }
 
+/// The volume of the engine, whichever player shows it.
+fn volume_slider(engine: &AudioEngine, cx: &mut App) -> Entity<SliderState> {
+    cx.new(|_| {
+        SliderState::new()
+            .min(0.0)
+            .max(1.0)
+            .step(0.05)
+            .default_value(engine.snapshot().volume)
+    })
+}
+
 impl Stage {
     pub(crate) fn new(
         state: Entity<AppState>,
@@ -470,13 +485,14 @@ impl Stage {
             .clone()
             .map(|dir| Arc::new(gallery::disk_cache::DiskCache::new(dir)));
         let audio_engine = AudioEngine::new(session.audio_output, cx.background_executor().clone());
+        let volume = volume_slider(&audio_engine, cx);
         let audio = {
-            let (state, eng) = (state.clone(), audio_engine.clone());
-            cx.new(|cx| AudioView::new(state, eng, cx))
+            let (state, eng, volume) = (state.clone(), audio_engine.clone(), volume.clone());
+            cx.new(|cx| AudioView::new(state, eng, volume, cx))
         };
         let video = {
             let (state, eng) = (state.clone(), audio_engine.clone());
-            cx.new(|cx| VideoView::new(state, eng, cx))
+            cx.new(|cx| VideoView::new(state, eng, volume, cx))
         };
         let search_store = session.search_dir.clone();
         let search_profile =

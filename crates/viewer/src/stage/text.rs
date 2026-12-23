@@ -27,7 +27,7 @@
 //! column of readable width, so its scrollbar sits at the column's edge;
 //! the wheel over the margins either side scrolls the column too.
 
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Copy, Editor, EditorState, GutterStyle, SelectAll};
@@ -259,6 +259,10 @@ impl TextViews {
 
     pub(super) fn step_code_search<T: 'static>(&self, forward: bool, cx: &mut Context<T>) {
         self.code.update(cx, |editor, cx| {
+            // The editor keeps the last query after its search is closed.
+            if !editor.search_session().is_active() {
+                return;
+            }
             if forward {
                 let _ = editor.next_search_match(cx);
             } else {
@@ -272,8 +276,11 @@ impl TextViews {
     }
 
     pub(super) fn code_search_counts(&self, cx: &App) -> (usize, usize) {
-        let editor = self.code.read(cx);
-        let matcher = &editor.search_session().matcher;
+        let session = self.code.read(cx).search_session();
+        if !session.is_active() {
+            return (0, 0);
+        }
+        let matcher = &session.matcher;
         let total = matcher.len();
         let current = matcher.current().map_or(0, |ix| ix + 1);
         (current, total)
@@ -503,10 +510,20 @@ fn image_source(folder: Option<&Path>, url: &SharedUri) -> ImageSource {
 /// (a code host reads that from the repository's root, which a file does
 /// not know), and something before any `?query` or `#fragment`. The path is
 /// taken as written: `%20` is not turned into a space.
+///
+/// Nor a leading `\`: on Windows `\\host\share` names another computer, and
+/// opening a file there signs in to it.
 fn relative_path(url: &str) -> Option<&str> {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let first = path.split('/').next().unwrap_or(path);
-    (!path.is_empty() && !path.starts_with('/') && !first.contains(':')).then_some(path)
+    let stays_below = Path::new(path).components().all(|part| {
+        matches!(
+            part,
+            Component::Normal(_) | Component::CurDir | Component::ParentDir
+        )
+    });
+    (!path.is_empty() && !path.starts_with(['/', '\\']) && !first.contains(':') && stays_below)
+        .then_some(path)
 }
 
 /// The image a `data:` URL carries, as the Kit decodes one when no image
@@ -554,6 +571,9 @@ mod tests {
             "file:///etc/a.png",
             "data:image/png;base64,iVBORw0KGgo=",
             "/assets/a.png",
+            r"\\host\share\a.png",
+            r"\a.png",
+            "//host/share/a.png",
             "#heading",
             "?raw=true",
             "",
