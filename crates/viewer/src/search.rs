@@ -23,7 +23,7 @@ pub(crate) mod slab;
 pub(crate) use hybrid::{HybridRequest, SearchScope};
 pub(crate) use index::{StoredIndex, catalog, delete_index, index_path, score_file_heatmap};
 use inventory::Inventory;
-pub(crate) use library::IndexPhase;
+pub(crate) use library::{BatchTiming, IndexPhase, PriorityFocus};
 pub use pack::{ComputeMode, MediaIndexing, ModelProfile, SearchSettings, VisionDetail};
 pub(crate) use pack::{
     ModelStatus, core_total_for as core_total, discard_for as discard,

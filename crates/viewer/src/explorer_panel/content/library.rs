@@ -12,7 +12,7 @@ use gpui_kit::Context;
 
 use super::{ExplorerPanel, IndexEvent, storage::Remove};
 use crate::explorer_panel::grouped;
-use crate::search::{IndexPhase, Results, library::Progress};
+use crate::search::{BatchTiming, IndexPhase, PriorityFocus, Results, library::Progress};
 use crate::state::LibraryChange;
 
 /// Linear progress bar state for sidebar footer background activity.
@@ -29,12 +29,20 @@ enum QueueState {
     Excluded,
 }
 
-/// Rolling window used to compute live indexing throughput.
-const RATE_WINDOW: Duration = Duration::from_secs(10);
+/// Rolling window used to compute live indexing throughput and pipeline split.
+const RATE_WINDOW: Duration = Duration::from_secs(30);
 
 /// If no file has finished within this window (e.g., while embedding a large
 /// document or video), hide the stale rate and show live active-file progress.
 const RATE_STALE_AFTER: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy)]
+struct TimingSample {
+    at: Instant,
+    files: usize,
+    io_ms: u64,
+    infer_ms: u64,
+}
 
 struct Source {
     root: PathBuf,
@@ -43,7 +51,9 @@ struct Source {
     encoding: bool,
     queue: QueueState,
     phase: Option<IndexPhase>,
+    run_started: Option<Instant>,
     recent_completions: VecDeque<(Instant, usize)>,
+    recent_timings: VecDeque<TimingSample>,
     counts: Option<Results>,
     error: Option<String>,
 }
@@ -61,6 +71,51 @@ impl Source {
         {
             self.recent_completions.pop_front();
         }
+    }
+
+    fn record_timing(&mut self, now: Instant, sample: BatchTiming) {
+        if sample.files == 0 && sample.io_ms == 0 && sample.infer_ms == 0 {
+            return;
+        }
+        self.recent_timings.push_back(TimingSample {
+            at: now,
+            files: sample.files,
+            io_ms: sample.io_ms,
+            infer_ms: sample.infer_ms,
+        });
+        while self
+            .recent_timings
+            .front()
+            .is_some_and(|s| now.saturating_duration_since(s.at) > RATE_WINDOW)
+        {
+            self.recent_timings.pop_front();
+        }
+    }
+
+    fn elapsed_at(&self, now: Instant) -> Option<Duration> {
+        let started = self.run_started?;
+        Some(now.saturating_duration_since(started))
+    }
+
+    fn elapsed_text(&self) -> Option<String> {
+        let secs = self.elapsed_at(Instant::now())?.as_secs_f64();
+        (secs >= 1.0).then(|| format_eta(secs))
+    }
+
+    /// Average I/O and inference milliseconds per encoded file over the rolling window.
+    fn stage_ms_per_file(&self, now: Instant) -> Option<(u64, u64)> {
+        let mut files = 0usize;
+        let mut io_ms = 0u64;
+        let mut infer_ms = 0u64;
+        for sample in &self.recent_timings {
+            if now.saturating_duration_since(sample.at) <= RATE_WINDOW {
+                files = files.saturating_add(sample.files);
+                io_ms = io_ms.saturating_add(sample.io_ms);
+                infer_ms = infer_ms.saturating_add(sample.infer_ms);
+            }
+        }
+        let denom = u64::try_from(files).ok().filter(|&n| n > 0)?;
+        Some((io_ms / denom, infer_ms / denom))
     }
 
     fn files_per_sec_at(&self, now: Instant) -> Option<f64> {
@@ -171,6 +226,7 @@ pub(super) struct Library {
     executor: gpui_kit::BackgroundExecutor,
     sources: Vec<Source>,
     active: Option<Active>,
+    priority_focus: PriorityFocus,
     pub(super) paused: bool,
     removing: bool,
     preferred: Option<PathBuf>,
@@ -178,7 +234,7 @@ pub(super) struct Library {
     deferred: Option<Remove>,
 }
 impl Library {
-    pub(super) const fn new(paused: bool, executor: gpui_kit::BackgroundExecutor) -> Self {
+    pub(super) fn new(paused: bool, executor: gpui_kit::BackgroundExecutor) -> Self {
         Self {
             executor,
             paused,
@@ -188,6 +244,7 @@ impl Library {
             deferred: None,
             sources: Vec::new(),
             active: None,
+            priority_focus: PriorityFocus::default(),
         }
     }
     pub(super) fn roots(&self) -> impl Iterator<Item = &PathBuf> {
@@ -366,7 +423,19 @@ impl Library {
                 progress.push_str(&eta);
                 progress.push_str(" left");
             }
+            if let Some(elapsed) = source.elapsed_text() {
+                progress.push_str(" · ");
+                progress.push_str(&elapsed);
+                progress.push_str(" elapsed");
+            }
             lines.push(progress);
+            if let Some((io_ms, infer_ms)) = source.stage_ms_per_file(Instant::now())
+                && (io_ms > 0 || infer_ms > 0)
+            {
+                lines.push(format!(
+                    "Pipeline: I/O {io_ms} ms/file · Model {infer_ms} ms/file"
+                ));
+            }
             let active_file = match source.phase.as_ref() {
                 Some(IndexPhase::Reading { file: Some(f), .. }) => Some(f.as_str()),
                 _ => counts.active_file.as_deref(),
@@ -410,6 +479,22 @@ impl ExplorerPanel {
         }
     }
 
+    /// Points the background indexer at the folder currently open in the viewer
+    /// so its files are indexed ahead of deeper background queues.
+    pub(in crate::explorer_panel) fn sync_priority_focus(&self, cx: &gpui_kit::App) {
+        let state = self.state.read(cx);
+        let dir = state.explorer().and_then(|explorer| {
+            let id = state.current().or_else(|| state.focus())?;
+            let tree = explorer.tree();
+            if tree.kind(id).is_folder() {
+                Some(tree.abs_path(id))
+            } else {
+                tree.abs_path(id).parent().map(Path::to_path_buf)
+            }
+        });
+        self.content.library.priority_focus.set(dir);
+    }
+
     pub(in crate::explorer_panel) fn library_changed(
         &mut self,
         event: &LibraryChange,
@@ -434,7 +519,9 @@ impl ExplorerPanel {
                         encoding: false,
                         queue: QueueState::Pending,
                         phase: None,
+                        run_started: None,
                         recent_completions: VecDeque::new(),
+                        recent_timings: VecDeque::new(),
                         counts: None,
                         error: None,
                     });
@@ -487,7 +574,9 @@ impl ExplorerPanel {
         let source = &mut library.sources[i];
         source.queue = QueueState::Current;
         source.phase = None;
+        source.run_started = Some(Instant::now());
         source.recent_completions.clear();
+        source.recent_timings.clear();
         source.counts = None;
         source.error = None;
         let Some(explorer) = self.state.read(cx).explorer() else {
@@ -498,6 +587,7 @@ impl ExplorerPanel {
         let owner = root.clone();
         let listening = Arc::new(AtomicBool::new(self.content.search_listening));
         let stop = Arc::new(AtomicBool::new(false));
+        let priority = library.priority_focus.clone();
         library.active = Some(Active {
             root: root.clone(),
             stop: Arc::clone(&stop),
@@ -515,6 +605,7 @@ impl ExplorerPanel {
                     &owner,
                     &stop,
                     &listening,
+                    Some(&priority),
                     |progress| {
                         let _alive = tx.unbounded_send(Ok(Some(progress)));
                     },
@@ -522,6 +613,7 @@ impl ExplorerPanel {
                 let _done = tx.unbounded_send(result.map(|()| None).map_err(|e| format!("{e:#}")));
             })
             .detach();
+        self.sync_priority_focus(cx);
         cx.spawn(async move |this, cx| {
             loop {
                 let event = rx
@@ -563,10 +655,14 @@ impl ExplorerPanel {
             cx.emit(IndexEvent::Committed(update.changes));
         }
         if let Some(source) = self.content.library.source(root) {
+            let now = Instant::now();
             source.encoding = update.encoding;
             source.phase = Some(update.phase);
             if update.encoded_delta > 0 {
-                source.record_completions(Instant::now(), update.encoded_delta);
+                source.record_completions(now, update.encoded_delta);
+            }
+            if let Some(timing) = update.timing {
+                source.record_timing(now, timing);
             }
             source.counts = Some(update.counts);
         }
@@ -582,7 +678,9 @@ impl ExplorerPanel {
             .is_some_and(|a| a.stop.load(Ordering::Relaxed));
         if let Some(source) = self.content.library.source(root) {
             source.phase = None;
+            source.run_started = None;
             source.recent_completions.clear();
+            source.recent_timings.clear();
             if cancelled {
                 if source.queue != QueueState::Excluded {
                     source.queue = QueueState::Pending;
@@ -633,7 +731,9 @@ impl ExplorerPanel {
                 source.queue = QueueState::Pending;
             }
             source.phase = None;
+            source.run_started = None;
             source.recent_completions.clear();
+            source.recent_timings.clear();
             source.counts = None;
             source.error = None;
         }
@@ -712,17 +812,37 @@ mod tests {
             encoding: true,
             queue: QueueState::Current,
             phase: None,
+            run_started: Some(Instant::now()),
             recent_completions: VecDeque::new(),
+            recent_timings: VecDeque::new(),
             counts: None,
             error: None,
         };
         let t0 = Instant::now();
+        src.run_started = Some(t0);
         src.record_completions(t0, 5);
         src.record_completions(t0 + Duration::from_secs(2), 15);
+        src.record_timing(
+            t0 + Duration::from_secs(2),
+            BatchTiming {
+                kind: Some(crate::search::MediaKind::Image),
+                files: 4,
+                io_ms: 200,
+                infer_ms: 840,
+            },
+        );
         let live = src
             .files_per_sec_at(t0 + Duration::from_secs(2))
             .expect("active burst reports rolling throughput");
         assert!((live - 10.0).abs() < 0.1, "got {live}");
+        assert_eq!(
+            src.stage_ms_per_file(t0 + Duration::from_secs(2)),
+            Some((50, 210))
+        );
+        assert_eq!(
+            src.elapsed_at(t0 + Duration::from_secs(12)),
+            Some(Duration::from_secs(12))
+        );
         // Once > 4s pass with no completions, stale rate clears so active filename shows instead.
         assert!(
             src.files_per_sec_at(t0 + Duration::from_secs(7)).is_none(),

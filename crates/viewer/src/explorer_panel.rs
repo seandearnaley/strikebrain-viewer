@@ -122,8 +122,14 @@ impl ExplorerPanel {
                 &state,
                 window,
                 |this, _, event: &StateEvent, window, cx| match event {
-                    StateEvent::RowsReplaced => this.reveal_focus(cx),
-                    StateEvent::CurrentMoved => this.reveal_current(cx),
+                    StateEvent::RowsReplaced => {
+                        this.reveal_focus(cx);
+                        this.sync_priority_focus(cx);
+                    }
+                    StateEvent::CurrentMoved => {
+                        this.reveal_current(cx);
+                        this.sync_priority_focus(cx);
+                    }
                     StateEvent::TopRow(row) => {
                         // Strict: at the top even when it is already on screen.
                         this.scroll.scroll_to_item_strict(*row, ScrollStrategy::Top);

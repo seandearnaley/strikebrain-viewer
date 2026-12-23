@@ -1,9 +1,9 @@
 //! Maintain the local index from the explorer's authoritative listing. A reader
 //! starts with a SQLite snapshot and receives newly committed entries as it runs.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::Journal;
 use super::actor::{self, Actor, LiveBackend, ModelLoadError};
-use super::encoder::{self, BatchEncoded, BatchInput, BatchStage};
+use super::encoder::{self, BatchEncoded, BatchInput, BatchStage, DecodedImageBatch, StageTiming};
 use super::hybrid::{self, HybridRequest};
 use super::index::{self, CheckPolicy, Index, PreparedFile, ProbeOutcome, WarmSnapshot};
 use super::pack::{self, ComputeMode, SearchSettings};
@@ -28,9 +28,53 @@ const TEXT_BATCH_MAX_BYTES: u64 = 96 * 1024;
 /// Match `media_batch_size(Auto)` so the first batch hits GPU/CPU promptly,
 /// SMB read latency stays bounded, and UI progress updates twice as often.
 const MEDIA_PULL_BATCH: usize = 4;
+/// Images probed per overlapped prefetch window (6 × 4-image GPU micro-batches)
+/// so background SMB/disk decoding stays continuously ahead of Metal/Vulkan.
+const IMAGE_PIPELINE_WINDOW: usize = 24;
+/// Bounded in-flight pre-decoded image batches between I/O workers and GPU.
+const IMAGE_PREFETCH_SLOTS: usize = 2;
 /// Audio files above this size (~60 s uncompressed WAV or long compressed tracks)
 /// run through single-file checkpointing so partial windows survive pause/resume.
 const AUDIO_RESUMABLE_MIN_BYTES: u64 = 12 * 1024 * 1024;
+
+/// Thread-safe handle pointing at the folder the user is actively viewing so
+/// background indexing prioritizes that subtree ahead of deep queues.
+#[derive(Clone, Default)]
+pub(crate) struct PriorityFocus(Arc<Mutex<Option<PathBuf>>>);
+
+impl PriorityFocus {
+    pub(crate) fn set(&self, dir: Option<PathBuf>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = dir;
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<PathBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Measured wall-clock breakdown for the files completed in one batch or file
+/// encoding step, powering live throughput, smoothed ETA, and I/O vs. GPU telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BatchTiming {
+    pub kind: Option<MediaKind>,
+    pub files: usize,
+    pub io_ms: u64,
+    pub infer_ms: u64,
+}
+
+impl BatchTiming {
+    fn accumulate(&mut self, other: Self) {
+        if self.kind.is_none() {
+            self.kind = other.kind;
+        }
+        self.files = self.files.saturating_add(other.files);
+        self.io_ms = self.io_ms.saturating_add(other.io_ms);
+        self.infer_ms = self.infer_ms.saturating_add(other.infer_ms);
+    }
+}
 
 /// Fine-grained phase of an active background indexing pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +99,7 @@ pub(crate) enum IndexPhase {
 pub(crate) struct Progress {
     pub encoding: bool,
     pub encoded_delta: usize,
+    pub timing: Option<BatchTiming>,
     pub phase: IndexPhase,
     pub counts: Results,
     pub changes: Vec<Entry>,
@@ -79,10 +124,13 @@ struct BuildCtx<'a> {
     actor: Arc<Actor<LiveBackend>>,
     cancel: &'a Arc<AtomicBool>,
     listening: &'a AtomicBool,
+    priority: Option<&'a PriorityFocus>,
+    last_priority_dir: Option<PathBuf>,
     log: &'a Journal,
     query: Query,
     encoded_any: bool,
     encoded_since_publish: usize,
+    pending_timing: Option<BatchTiming>,
     last_phase: IndexPhase,
     changes: Vec<Entry>,
     pending_writes: usize,
@@ -93,6 +141,38 @@ struct BuildCtx<'a> {
 impl BuildCtx<'_> {
     const fn use_gpu(&self) -> bool {
         matches!(self.settings.compute, ComputeMode::Auto)
+    }
+
+    fn record_timing(&mut self, sample: BatchTiming) {
+        if sample.files == 0 && sample.io_ms == 0 && sample.infer_ms == 0 {
+            return;
+        }
+        match &mut self.pending_timing {
+            Some(existing) if existing.kind == sample.kind => existing.accumulate(sample),
+            slot => *slot = Some(sample),
+        }
+    }
+
+    fn is_priority_stale(&self) -> bool {
+        self.priority
+            .is_some_and(|focus| focus.snapshot() != self.last_priority_dir)
+    }
+
+    fn sync_priority(&mut self, inventory: &mut Inventory) {
+        let Some(focus) = self.priority else {
+            return;
+        };
+        let next_dir = focus.snapshot();
+        if next_dir == self.last_priority_dir {
+            return;
+        }
+        let range = next_dir
+            .as_deref()
+            .filter(|dir| *dir != self.root && dir.starts_with(self.root))
+            .and_then(|dir| self.tree.find_abs(dir))
+            .map(|id| self.tree.subtree(id));
+        inventory.prioritize_subtree(range);
+        self.last_priority_dir = next_dir;
     }
 
     fn inference_phase(&self, kind: MediaKind) -> IndexPhase {
@@ -118,6 +198,7 @@ impl BuildCtx<'_> {
         publish(Progress {
             encoding,
             encoded_delta: std::mem::take(&mut self.encoded_since_publish),
+            timing: self.pending_timing.take(),
             phase,
             counts,
             changes: std::mem::take(&mut self.changes),
@@ -182,6 +263,7 @@ impl BuildCtx<'_> {
         let use_gpu = self.use_gpu();
         let profile_label = self.settings.profile.label();
         let file_name = self.tree.name(id);
+        let single_started = Instant::now();
         let outcome = log.processing(relative, || {
             db.checkpoint(&path, media, false, self.policy, |file| {
                 self.encoded_any = true;
@@ -223,6 +305,7 @@ impl BuildCtx<'_> {
                             changes: std::mem::take(&mut self.changes),
                             encoding: true,
                             encoded_delta: std::mem::take(&mut self.encoded_since_publish),
+                            timing: self.pending_timing.take(),
                             phase,
                             removed: Vec::new(),
                         });
@@ -242,6 +325,13 @@ impl BuildCtx<'_> {
             inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?
         {
             self.encoded_since_publish += 1;
+            let elapsed = u64::try_from(single_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.record_timing(BatchTiming {
+                kind: Some(media),
+                files: 1,
+                io_ms: 0,
+                infer_ms: elapsed,
+            });
             self.record_entry(entry);
         }
         Ok(())
@@ -433,7 +523,7 @@ impl BuildCtx<'_> {
                 publish,
             );
         };
-        let encoded_batch: Result<Vec<Result<BatchEncoded>>> = match media {
+        let encoded_batch: Result<(Vec<Result<BatchEncoded>>, StageTiming)> = match media {
             MediaKind::Text => {
                 encoder::encode_text_files_batch(&actor, &inputs, cancel, &mut on_stage)
             }
@@ -449,8 +539,8 @@ impl BuildCtx<'_> {
             }
             MediaKind::Video => unreachable!("videos route through resumable single-file encoding"),
         };
-        let encoded_results = match encoded_batch {
-            Ok(results) => results,
+        let (encoded_results, timing) = match encoded_batch {
+            Ok(pair) => pair,
             Err(error) => {
                 if error.downcast_ref::<ModelLoadError>().is_some()
                     || self.cancel.load(Ordering::Relaxed)
@@ -461,12 +551,33 @@ impl BuildCtx<'_> {
                 // Non-fatal batch failure: record each file as skipped and continue
                 // indexing the rest of the library.
                 let msg = format!("{error:#}");
-                items
+                let errs = items
                     .iter()
                     .map(|_| Err(anyhow::anyhow!("{msg}")))
-                    .collect()
+                    .collect();
+                (errs, StageTiming::default())
             }
         };
+        let committed = self.commit_encoded_items(db, inventory, media, items, encoded_results)?;
+        self.record_timing(BatchTiming {
+            kind: Some(media),
+            files: committed,
+            io_ms: timing.io_ms,
+            infer_ms: timing.infer_ms,
+        });
+        db.begin_batch()?;
+        Ok(())
+    }
+
+    fn commit_encoded_items(
+        &mut self,
+        db: &mut Index,
+        inventory: &mut Inventory,
+        media: MediaKind,
+        items: Vec<(NodeId, PreparedFile)>,
+        encoded_results: Vec<Result<BatchEncoded>>,
+    ) -> Result<usize> {
+        let mut committed = 0usize;
         db.begin_batch()?;
         for ((id, prepared), encoded_res) in items.into_iter().zip(encoded_results) {
             let relative = Path::new(&prepared.key);
@@ -483,14 +594,254 @@ impl BuildCtx<'_> {
                 inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?
             {
                 self.encoded_since_publish += 1;
+                committed += 1;
                 self.record_entry(entry);
                 self.pending_writes += 1;
             }
         }
         db.commit_batch()?;
-        db.begin_batch()?;
         self.pending_writes = 0;
         self.last_commit = Instant::now();
+        Ok(committed)
+    }
+
+    /// Probes up to [`IMAGE_PIPELINE_WINDOW`] pending images against the warm
+    /// SQLite index and groups uncached images into GPU-sized micro-batches.
+    fn probe_image_window(
+        &mut self,
+        db: &mut Index,
+        warm: &WarmSnapshot,
+        inventory: &mut Inventory,
+    ) -> Result<Vec<Vec<(NodeId, PreparedFile)>>> {
+        let pulled = inventory.next_batch(KindFilter::Images, IMAGE_PIPELINE_WINDOW);
+        let mut batches: Vec<Vec<(NodeId, PreparedFile)>> = Vec::new();
+        let mut current: Vec<(NodeId, PreparedFile)> = Vec::with_capacity(MEDIA_PULL_BATCH);
+        for (id, _) in pulled {
+            ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+            let path = self.tree.abs_path(id);
+            let relative = path.strip_prefix(self.root)?;
+            let probe = self.log.processing(relative, || {
+                db.probe_file(&path, MediaKind::Image, self.policy, Some(warm))
+            })?;
+            match probe {
+                Ok(ProbeOutcome::CachedHit) => {
+                    inventory.record_file(MediaKind::Image, Ok(()), || {
+                        self.tree.path_from(self.top, id)
+                    })?;
+                    self.pending_writes += 1;
+                }
+                Ok(ProbeOutcome::ReusedRelated(entry)) => {
+                    inventory.record_file(MediaKind::Image, Ok(()), || {
+                        self.tree.path_from(self.top, id)
+                    })?;
+                    self.record_entry(entry);
+                    self.pending_writes += 1;
+                }
+                Ok(ProbeOutcome::NeedsEncode(prepared)) => {
+                    current.push((id, prepared));
+                    if current.len() >= MEDIA_PULL_BATCH {
+                        batches.push(std::mem::replace(
+                            &mut current,
+                            Vec::with_capacity(MEDIA_PULL_BATCH),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    inventory.record_file::<()>(MediaKind::Image, Err(error), || {
+                        self.tree.path_from(self.top, id)
+                    })?;
+                }
+            }
+        }
+        if !current.is_empty() {
+            batches.push(current);
+        }
+        Ok(batches)
+    }
+
+    /// Overlaps SMB/disk image reading and SIMD downscaling on background
+    /// workers ahead of GPU/CPU vision inference through a bounded 2-slot
+    /// channel, eliminating idle GPU gaps between batches.
+    fn run_pipelined_image_batches(
+        &mut self,
+        db: &mut Index,
+        inventory: &mut Inventory,
+        batches: Vec<Vec<(NodeId, PreparedFile)>>,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        type Prefetched = (
+            Vec<(NodeId, PreparedFile)>,
+            Result<(DecodedImageBatch, u64)>,
+        );
+
+        ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+        db.commit_batch()?;
+        self.pending_writes = 0;
+        self.last_commit = Instant::now();
+
+        let (tx, rx) = mpsc::sync_channel::<Prefetched>(IMAGE_PREFETCH_SLOTS);
+        let stop_prefetch = AtomicBool::new(false);
+        let cancel_ref = self.cancel;
+        let vision_tokens = self.policy.image_vision_tokens;
+        let mut requeue_ids: Vec<NodeId> = Vec::new();
+        let mut consumer_err: Option<anyhow::Error> = None;
+
+        std::thread::scope(|scope| {
+            let stop_ref = &stop_prefetch;
+            let producer = scope.spawn(move || {
+                let mut unstarted = Vec::new();
+                let mut iter = batches.into_iter();
+                while let Some(items) = iter.next() {
+                    if stop_ref.load(Ordering::Relaxed) || cancel_ref.load(Ordering::Relaxed) {
+                        unstarted.extend(items.into_iter().map(|(id, _)| id));
+                        for rest in iter {
+                            unstarted.extend(rest.into_iter().map(|(id, _)| id));
+                        }
+                        break;
+                    }
+                    let inputs: Vec<BatchInput<'_>> = items
+                        .iter()
+                        .map(|(_, prepared)| BatchInput {
+                            prepared,
+                            relative: Path::new(&prepared.key),
+                        })
+                        .collect();
+                    let decoded = encoder::decode_image_files_batch(
+                        &inputs,
+                        vision_tokens,
+                        cancel_ref,
+                        |_| {},
+                    );
+                    if let Err(mpsc::SendError((returned, _))) = tx.send((items, decoded)) {
+                        unstarted.extend(returned.into_iter().map(|(id, _)| id));
+                        for rest in iter {
+                            unstarted.extend(rest.into_iter().map(|(id, _)| id));
+                        }
+                        break;
+                    }
+                }
+                drop(tx);
+                unstarted
+            });
+
+            for (items, decoded_res) in &rx {
+                if cancel_ref.load(Ordering::Relaxed) {
+                    stop_prefetch.store(true, Ordering::Relaxed);
+                    consumer_err = Some(anyhow::anyhow!("Paused"));
+                    break;
+                }
+                let step = self.consume_prefetched_image_batch(
+                    db,
+                    inventory,
+                    items,
+                    decoded_res,
+                    vision_tokens,
+                    publish,
+                );
+                if let Err(err) = step {
+                    stop_prefetch.store(true, Ordering::Relaxed);
+                    consumer_err = Some(err);
+                    break;
+                }
+                if self.is_priority_stale() {
+                    stop_prefetch.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+
+            if consumer_err.is_none() {
+                while let Ok((items, _)) = rx.try_recv() {
+                    requeue_ids.extend(items.into_iter().map(|(id, _)| id));
+                }
+            }
+            drop(rx);
+            if let Ok(unstarted) = producer.join()
+                && consumer_err.is_none()
+            {
+                requeue_ids.extend(unstarted);
+            }
+        });
+
+        if !requeue_ids.is_empty() {
+            inventory.push_front_batch(MediaKind::Image, requeue_ids.into_iter());
+        }
+        db.begin_batch()?;
+        if let Some(err) = consumer_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn consume_prefetched_image_batch(
+        &mut self,
+        db: &mut Index,
+        inventory: &mut Inventory,
+        items: Vec<(NodeId, PreparedFile)>,
+        decoded_res: Result<(DecodedImageBatch, u64)>,
+        vision_tokens: usize,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        self.encoded_any = true;
+        for (_, prepared) in &items {
+            self.log.event(
+                "encoding",
+                json!({"path": prepared.key, "kind": MediaKind::Image as u8}),
+            )?;
+        }
+        let first_name = items
+            .first()
+            .map_or_default(|(id, _)| self.tree.name(*id).to_owned());
+        let (decoded, io_ms) = decoded_res?;
+        let actor = Arc::clone(&self.actor);
+        let cancel = self.cancel;
+        let mut emitted_reading = false;
+        let mut on_stage = |stage: BatchStage<'_>| {
+            self.publish_batch_stage(
+                inventory,
+                MediaKind::Image,
+                &first_name,
+                &mut emitted_reading,
+                stage,
+                publish,
+            );
+        };
+        let (encoded_results, infer_ms) = match encoder::embed_decoded_image_batch(
+            &actor,
+            decoded,
+            vision_tokens,
+            cancel,
+            &mut on_stage,
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                if error.downcast_ref::<ModelLoadError>().is_some()
+                    || self.cancel.load(Ordering::Relaxed)
+                {
+                    return Err(error);
+                }
+                let msg = format!("{error:#}");
+                let errs = items
+                    .iter()
+                    .map(|_| Err(anyhow::anyhow!("{msg}")))
+                    .collect();
+                (errs, 0)
+            }
+        };
+        let committed =
+            self.commit_encoded_items(db, inventory, MediaKind::Image, items, encoded_results)?;
+        self.record_timing(BatchTiming {
+            kind: Some(MediaKind::Image),
+            files: committed,
+            io_ms,
+            infer_ms,
+        });
+        let mut counts = inventory.results(&self.query);
+        counts.complete = false;
+        if !first_name.is_empty() {
+            counts.active_file = Some(first_name);
+        }
+        let phase = self.inference_phase(MediaKind::Image);
+        self.emit_phase(phase, counts, true, publish);
         Ok(())
     }
 
@@ -501,8 +852,25 @@ impl BuildCtx<'_> {
         inventory: &mut Inventory,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
-        while let Some(next_kind) = inventory.peek_kind(KindFilter::All) {
+        loop {
+            self.sync_priority(inventory);
+            let Some(next_kind) = inventory.peek_kind(KindFilter::All) else {
+                break;
+            };
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+            if next_kind == MediaKind::Image && self.policy.media_vectors_enabled {
+                let mut batches = self.probe_image_window(db, warm, inventory)?;
+                if batches.len() == 1
+                    && let Some(single) = batches.pop()
+                {
+                    self.encode_and_commit_batch(db, inventory, MediaKind::Image, single, publish)?;
+                } else if batches.len() > 1 {
+                    self.run_pipelined_image_batches(db, inventory, batches, publish)?;
+                }
+                self.maybe_commit(db)?;
+                self.maybe_publish(inventory, publish);
+                continue;
+            }
             let pull_limit = match next_kind {
                 MediaKind::Text => TEXT_PULL_BATCH,
                 MediaKind::Image | MediaKind::Audio => MEDIA_PULL_BATCH,
@@ -517,6 +885,10 @@ impl BuildCtx<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "build accepts the store, settings, listing, cancellation, search listener, optional active-folder focus, and progress sink"
+)]
 pub(crate) fn build(
     store: &Path,
     settings: SearchSettings,
@@ -524,6 +896,7 @@ pub(crate) fn build(
     root: &Path,
     cancel: &Arc<AtomicBool>,
     listening: &AtomicBool,
+    priority: Option<&PriorityFocus>,
     mut publish: impl FnMut(Progress),
 ) -> Result<()> {
     Journal::run(store, "background_index", Some(root), cancel, |log| {
@@ -546,6 +919,7 @@ pub(crate) fn build(
                 publish(Progress {
                     encoding: false,
                     encoded_delta: 0,
+                    timing: None,
                     phase: IndexPhase::Scanning { scanned, total },
                     counts: Results {
                         complete: false,
@@ -561,6 +935,7 @@ pub(crate) fn build(
         publish(Progress {
             encoding: false,
             encoded_delta: 0,
+            timing: None,
             phase: IndexPhase::Checking,
             counts,
             changes: Vec::new(),
@@ -577,10 +952,13 @@ pub(crate) fn build(
             actor,
             cancel,
             listening,
+            priority,
+            last_priority_dir: None,
             log,
             query: query.clone(),
             encoded_any: false,
             encoded_since_publish: 0,
+            pending_timing: None,
             last_phase: IndexPhase::Checking,
             changes: Vec::new(),
             pending_writes: 0,
@@ -591,42 +969,49 @@ pub(crate) fn build(
         db.commit_batch()?;
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
         std::fs::read_dir(root)?;
-        let pre_counts = inventory.results(&query);
-        if pre_counts.total >= 250 {
-            let mut finalizing = pre_counts;
-            finalizing.complete = false;
-            ctx.emit_phase(
-                IndexPhase::Finalizing,
-                finalizing,
-                ctx.encoded_any,
-                &mut publish,
-            );
-        }
-        let removed = if inventory.unreadable {
-            Vec::new()
-        } else {
-            db.reconcile(KindFilter::All)?
-        };
-        drop(db);
-        if (ctx.encoded_any || !removed.is_empty()) && !cancel.load(Ordering::Relaxed) {
-            let _refreshed =
-                super::graph::refresh_root_neighbors(store, settings.profile, root, cancel);
-        }
-        let counts = inventory.results(&query);
-        log.event(
-            "index_summary",
-            json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
-        )?;
-        publish(Progress {
-            encoding: ctx.encoded_any,
-            encoded_delta: ctx.encoded_since_publish,
-            phase: IndexPhase::Finalizing,
-            counts,
-            changes: ctx.changes,
-            removed,
-        });
-        Ok(())
+        finalize_build(store, root, db, &inventory, ctx, &mut publish)
     })
+}
+
+fn finalize_build(
+    store: &Path,
+    root: &Path,
+    mut db: Index,
+    inventory: &Inventory,
+    mut ctx: BuildCtx<'_>,
+    publish: &mut impl FnMut(Progress),
+) -> Result<()> {
+    let pre_counts = inventory.results(&ctx.query);
+    if pre_counts.total >= 250 {
+        let mut finalizing = pre_counts;
+        finalizing.complete = false;
+        ctx.emit_phase(IndexPhase::Finalizing, finalizing, ctx.encoded_any, publish);
+    }
+    let removed = if inventory.unreadable {
+        Vec::new()
+    } else {
+        db.reconcile(KindFilter::All)?
+    };
+    drop(db);
+    if (ctx.encoded_any || !removed.is_empty()) && !ctx.cancel.load(Ordering::Relaxed) {
+        let _refreshed =
+            super::graph::refresh_root_neighbors(store, ctx.settings.profile, root, ctx.cancel);
+    }
+    let counts = inventory.results(&ctx.query);
+    ctx.log.event(
+        "index_summary",
+        json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
+    )?;
+    publish(Progress {
+        encoding: ctx.encoded_any,
+        encoded_delta: ctx.encoded_since_publish,
+        timing: ctx.pending_timing.take(),
+        phase: IndexPhase::Finalizing,
+        counts,
+        changes: ctx.changes,
+        removed,
+    });
+    Ok(())
 }
 
 pub(crate) enum Read {
@@ -695,6 +1080,7 @@ mod tests {
             &root,
             &cancel,
             &false.into(),
+            None,
             |p| {
                 intra_file_updates += usize::from(p.counts.active_file.is_some());
                 if p.counts.complete {
@@ -752,6 +1138,7 @@ mod tests {
             &root,
             &cancel,
             &AtomicBool::new(true),
+            None,
             |p| {
                 assert!(
                     p.changes.is_empty(),
@@ -797,9 +1184,18 @@ mod tests {
         std::fs::write(root.join("new.txt"), "new").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
-        let paused = build(&store, settings, &tree, &root, &cancel, &cancel, |_| {
-            cancel.store(true, Ordering::Relaxed);
-        })
+        let paused = build(
+            &store,
+            settings,
+            &tree,
+            &root,
+            &cancel,
+            &cancel,
+            None,
+            |_| {
+                cancel.store(true, Ordering::Relaxed);
+            },
+        )
         .unwrap_err();
         assert_eq!(paused.to_string(), "Paused");
         cancel.store(false, Ordering::Relaxed);
@@ -811,6 +1207,7 @@ mod tests {
                 &root,
                 &cancel,
                 &cancel,
+                None,
                 |p| assert!(!p.counts.complete)
             )
             .is_err()
@@ -821,5 +1218,37 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn batch_timing_accumulates_and_priority_focus_updates_cleanly() {
+        let mut t = BatchTiming {
+            kind: Some(MediaKind::Image),
+            files: 4,
+            io_ms: 180,
+            infer_ms: 820,
+        };
+        t.accumulate(BatchTiming {
+            kind: Some(MediaKind::Image),
+            files: 4,
+            io_ms: 220,
+            infer_ms: 840,
+        });
+        assert_eq!(
+            t,
+            BatchTiming {
+                kind: Some(MediaKind::Image),
+                files: 8,
+                io_ms: 400,
+                infer_ms: 1660,
+            }
+        );
+
+        let focus = PriorityFocus::default();
+        assert_eq!(focus.snapshot(), None);
+        focus.set(Some(PathBuf::from("/tmp/art/cover_art")));
+        assert_eq!(focus.snapshot(), Some(PathBuf::from("/tmp/art/cover_art")));
+        focus.set(None);
+        assert_eq!(focus.snapshot(), None);
     }
 }

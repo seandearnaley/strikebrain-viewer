@@ -4,6 +4,7 @@ use anyhow::Context as _;
 use explorer::{Kind, KindFilter, NodeId, Tree, Viewer, is_binary_extension};
 use std::collections::VecDeque;
 use std::io::Read as _;
+use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,7 @@ pub(super) struct Inventory {
     audio: Group,
     videos: Group,
     text: Group,
+    priority_range: Option<Range<usize>>,
     pub(super) unreadable: bool,
 }
 
@@ -170,6 +172,99 @@ impl Inventory {
         }
     }
 
+    fn group_ref(&self, media: MediaKind) -> &Group {
+        match media {
+            MediaKind::Image => &self.images,
+            MediaKind::Audio => &self.audio,
+            MediaKind::Video => &self.videos,
+            MediaKind::Text => &self.text,
+        }
+    }
+
+    /// Promotes pending files inside `range` (e.g., the folder currently open
+    /// in the viewer) to the front of each media queue while preserving
+    /// relative order, so browsing a subfolder makes it searchable first.
+    pub(super) fn prioritize_subtree(&mut self, range: Option<Range<usize>>) {
+        self.priority_range.clone_from(&range);
+        let Some(range) = range else {
+            return;
+        };
+        for group in [
+            &mut self.text,
+            &mut self.images,
+            &mut self.audio,
+            &mut self.videos,
+        ] {
+            if group.pending.is_empty() {
+                continue;
+            }
+            let mut front = Vec::new();
+            let mut rest = Vec::with_capacity(group.pending.len());
+            for id in group.pending.drain(..) {
+                if range.contains(&id.index()) {
+                    front.push(id);
+                } else {
+                    rest.push(id);
+                }
+            }
+            group.pending.extend(front);
+            group.pending.extend(rest);
+        }
+    }
+
+    /// Returns un-consumed `ids` to the front of `media`'s queue in original
+    /// order (used when an in-flight prefetch window yields to a new folder).
+    pub(super) fn push_front_batch(
+        &mut self,
+        media: MediaKind,
+        ids: impl DoubleEndedIterator<Item = NodeId>,
+    ) {
+        let queue = &mut self.group(media).pending;
+        for id in ids.rev() {
+            queue.push_front(id);
+        }
+    }
+
+    fn next_media_kind(&self, kind: KindFilter) -> Option<MediaKind> {
+        let chosen = match kind {
+            KindFilter::Text => MediaKind::Text,
+            KindFilter::Images => MediaKind::Image,
+            KindFilter::Audio => MediaKind::Audio,
+            KindFilter::Video => MediaKind::Video,
+            KindFilter::All => {
+                if let Some(range) = &self.priority_range {
+                    for media in [
+                        MediaKind::Text,
+                        MediaKind::Image,
+                        MediaKind::Audio,
+                        MediaKind::Video,
+                    ] {
+                        if self
+                            .group_ref(media)
+                            .pending
+                            .front()
+                            .is_some_and(|id| range.contains(&id.index()))
+                        {
+                            return Some(media);
+                        }
+                    }
+                }
+                if !self.text.pending.is_empty() {
+                    MediaKind::Text
+                } else if !self.audio.pending.is_empty() {
+                    MediaKind::Audio
+                } else if !self.images.pending.is_empty() {
+                    MediaKind::Image
+                } else if !self.videos.pending.is_empty() {
+                    MediaKind::Video
+                } else {
+                    return None;
+                }
+            }
+        };
+        (!self.group_ref(chosen).pending.is_empty()).then_some(chosen)
+    }
+
     pub(super) fn record_file<T>(
         &mut self,
         media: MediaKind,
@@ -199,54 +294,13 @@ impl Inventory {
     }
 
     pub(super) fn next(&mut self, kind: KindFilter) -> Option<(NodeId, MediaKind)> {
-        let media = match kind {
-            KindFilter::Text => MediaKind::Text,
-            KindFilter::Images => MediaKind::Image,
-            KindFilter::Audio => MediaKind::Audio,
-            KindFilter::Video => MediaKind::Video,
-            KindFilter::All => {
-                if !self.text.pending.is_empty() {
-                    MediaKind::Text
-                } else if !self.audio.pending.is_empty() {
-                    MediaKind::Audio
-                } else if !self.images.pending.is_empty() {
-                    MediaKind::Image
-                } else {
-                    MediaKind::Video
-                }
-            }
-        };
+        let media = self.next_media_kind(kind)?;
         self.group(media).pending.pop_front().map(|id| (id, media))
     }
 
     /// Returns the highest-priority remaining media kind without removing any item.
     pub(super) fn peek_kind(&self, kind: KindFilter) -> Option<MediaKind> {
-        let media = match kind {
-            KindFilter::Text => MediaKind::Text,
-            KindFilter::Images => MediaKind::Image,
-            KindFilter::Audio => MediaKind::Audio,
-            KindFilter::Video => MediaKind::Video,
-            KindFilter::All => {
-                if !self.text.pending.is_empty() {
-                    MediaKind::Text
-                } else if !self.audio.pending.is_empty() {
-                    MediaKind::Audio
-                } else if !self.images.pending.is_empty() {
-                    MediaKind::Image
-                } else if !self.videos.pending.is_empty() {
-                    MediaKind::Video
-                } else {
-                    return None;
-                }
-            }
-        };
-        let empty = match media {
-            MediaKind::Image => self.images.pending.is_empty(),
-            MediaKind::Audio => self.audio.pending.is_empty(),
-            MediaKind::Video => self.videos.pending.is_empty(),
-            MediaKind::Text => self.text.pending.is_empty(),
-        };
-        (!empty).then_some(media)
+        self.next_media_kind(kind)
     }
 
     /// Pops up to `limit` pending files of the highest-priority remaining kind
@@ -478,5 +532,51 @@ mod tests {
             ..Query::default()
         });
         assert_eq!(images.total, 3);
+    }
+
+    #[test]
+    fn prioritize_subtree_promotes_active_folder_ahead_of_other_queues_and_restores_normal_order() {
+        let tree = Tree::from_paths(&[
+            "a_notes/readme.md",
+            "b_bulk/img1.png",
+            "b_bulk/img2.png",
+            "c_active/hero1.png",
+            "c_active/hero2.png",
+        ])
+        .unwrap();
+        let mut inventory =
+            Inventory::within(&tree, NodeId::ROOT, Path::new("search-store"), |_| {
+                Ok(Ok(MediaKind::Text))
+            })
+            .unwrap();
+        let active_dir = tree
+            .ids()
+            .find(|id| tree.name(*id) == "c_active")
+            .expect("c_active folder");
+        inventory.prioritize_subtree(Some(tree.subtree(active_dir)));
+
+        // Even though `a_notes/readme.md` is in the text queue, the active
+        // subfolder's images are drained first.
+        let (first, kind1) = inventory.next(KindFilter::All).unwrap();
+        let (second, kind2) = inventory.next(KindFilter::All).unwrap();
+        assert_eq!((tree.name(first), kind1), ("hero1.png", MediaKind::Image));
+        assert_eq!((tree.name(second), kind2), ("hero2.png", MediaKind::Image));
+
+        // Returning an item to the front preserves order.
+        inventory.push_front_batch(MediaKind::Image, [first, second].into_iter());
+        assert_eq!(
+            tree.name(inventory.next(KindFilter::All).unwrap().0),
+            "hero1.png"
+        );
+        assert_eq!(
+            tree.name(inventory.next(KindFilter::All).unwrap().0),
+            "hero2.png"
+        );
+
+        // Once the active subtree is drained, normal text -> image order resumes.
+        let (third, kind3) = inventory.next(KindFilter::All).unwrap();
+        assert_eq!((tree.name(third), kind3), ("readme.md", MediaKind::Text));
+        let (fourth, kind4) = inventory.next(KindFilter::All).unwrap();
+        assert_eq!((tree.name(fourth), kind4), ("img1.png", MediaKind::Image));
     }
 }
