@@ -935,7 +935,6 @@ fn more_ends_with_the_update_commands_where_there_is_no_menu_bar(cx: &mut TestAp
     let items = cx
         .update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            // The Kit draws its separators as menu items with no name.
             window
                 .within("popup-menu")
                 .find_all_by_role(Role::MenuItem)
@@ -964,19 +963,9 @@ fn more_ends_with_the_update_commands_where_there_is_no_menu_bar(cx: &mut TestAp
         assert_eq!(names, explorers);
         return;
     }
-    assert_eq!(names[..explorers.len()], explorers);
-    let last: Vec<_> = items[items.len() - 3..]
-        .iter()
-        .map(|(label, _)| label.as_deref())
-        .collect();
-    assert_eq!(
-        last,
-        [
-            None,
-            Some("Check for Updates…"),
-            Some("Check Automatically")
-        ]
-    );
+    let mut expected = explorers.to_vec();
+    expected.extend(["Check for Updates…", "Check Automatically"]);
+    assert_eq!(names, expected);
     assert_eq!(items[items.len() - 1].1, Some(true));
 }
 
