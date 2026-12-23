@@ -147,7 +147,7 @@ impl ExplorerPanel {
             .w(px(340.))
             .trigger_style(StyleRefinement::default().w_full().min_w_0())
             .trigger(trigger)
-            .content(move |state, window, cx| render_monitor_body(&panel, state, window, cx));
+            .content(move |_, _, cx| render_monitor_body(&panel, cx));
 
         let pause_btn = Button::new("pause-library-footer")
             .xsmall()
@@ -216,16 +216,11 @@ fn format_percent(pct: f32) -> String {
     }
 }
 
-fn render_monitor_body(
-    panel: &Entity<ExplorerPanel>,
-    popover: &mut PopoverState,
-    _window: &mut Window,
-    cx: &mut Context<PopoverState>,
-) -> AnyElement {
+/// Drawn from the strip of the folder being indexed, so never while paused.
+fn render_monitor_body(panel: &Entity<ExplorerPanel>, cx: &Context<PopoverState>) -> AnyElement {
     let this = panel.read(cx);
     let theme = cx.theme();
     let now = Instant::now();
-    let paused = this.content.library.paused;
     let settings = this.content.search_settings;
 
     let mut root = v_flex()
@@ -236,7 +231,7 @@ fn render_monitor_body(
 
     if let Some((_, source)) = this.content.library.active_source() {
         root = root
-            .child(render_active_header(panel, source, paused, cx))
+            .child(render_active_header(panel, source, cx))
             .child(render_progress_block(&this.content.library, source, cx))
             .child(render_metrics_grid(source, now, cx));
         if let Some(current) = source.active_file_label() {
@@ -265,18 +260,6 @@ fn render_monitor_body(
                     ),
             );
         }
-    } else {
-        root = root.child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .child(if paused {
-                    "Indexing paused"
-                } else {
-                    "Indexing idle"
-                }),
-        );
     }
 
     if settings.media_enabled {
@@ -287,7 +270,6 @@ fn render_monitor_body(
         root = root.child(render_folder_queue(
             panel,
             &this.content.library.sources,
-            paused,
             cx,
         ));
     }
@@ -312,16 +294,10 @@ fn render_monitor_body(
                     }),
             ),
     );
-    let _ = popover;
     root.into_any_element()
 }
 
-fn render_active_header(
-    panel: &Entity<ExplorerPanel>,
-    source: &Source,
-    paused: bool,
-    cx: &App,
-) -> AnyElement {
+fn render_active_header(panel: &Entity<ExplorerPanel>, source: &Source, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let folder_name = source
         .root
@@ -331,7 +307,6 @@ fn render_active_header(
         .into_owned();
     let phase_label = source.phase_summary();
     let toggle_panel = panel.clone();
-    let next_auto = paused;
     h_flex()
         .w_full()
         .min_w_0()
@@ -375,10 +350,10 @@ fn render_active_header(
             Button::new("monitor-toggle-pause")
                 .xsmall()
                 .outline()
-                .icon(Icon::new(if paused { Icons::Play } else { Icons::Pause }).size_3())
-                .label(if paused { "Resume" } else { "Pause" })
+                .icon(Icon::new(Icons::Pause).size_3())
+                .label("Pause")
                 .on_click(move |_, _, cx| {
-                    toggle_panel.update(cx, |this, cx| this.set_automatic(next_auto, cx));
+                    toggle_panel.update(cx, |this, cx| this.set_automatic(false, cx));
                 }),
         )
         .into_any_element()
@@ -582,12 +557,7 @@ fn render_vision_quick_row(
         .into_any_element()
 }
 
-fn render_folder_queue(
-    panel: &Entity<ExplorerPanel>,
-    sources: &[Source],
-    paused: bool,
-    cx: &App,
-) -> AnyElement {
+fn render_folder_queue(panel: &Entity<ExplorerPanel>, sources: &[Source], cx: &App) -> AnyElement {
     let theme = cx.theme();
     let mut list = v_flex()
         .w_full()
@@ -610,9 +580,8 @@ fn render_folder_queue(
             .unwrap_or(source.root.as_os_str())
             .to_string_lossy()
             .into_owned();
-        let status = source.status(paused);
-        let can_prioritize = !paused
-            && !source.offline
+        let status = source.status(false);
+        let can_prioritize = !source.offline
             && source.queue != QueueState::Excluded
             && (source.queue == QueueState::Pending || source.error.is_some());
         let root_path: PathBuf = source.root.clone();

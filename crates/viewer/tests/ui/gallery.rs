@@ -14,7 +14,7 @@ use viewer::{AppState, AppView, GalleryProbe, Launch, StageView};
 
 use crate::stage::{Shown, numbered, png, position, shown, turned_jpeg};
 use crate::{
-    click, current, dispatch, drag_divider, is_focused, node, open_app, press, read, row, state,
+    click, current, dispatch, drag_divider, is_focused, node, open_app, press, read, refresh, row,
     tree, write,
 };
 
@@ -119,13 +119,6 @@ fn gallery_of(cx: &mut TestAppContext, dir: &Path) -> (AnyWindowHandle, Entity<A
     (handle, view)
 }
 
-/// Rescans the folders, as a refresh does, and lets it land.
-fn refresh(cx: &mut TestAppContext, view: &Entity<AppView>) {
-    let state = state(cx, view);
-    cx.update(|cx| state.update(cx, AppState::refresh));
-    cx.run_until_parked();
-}
-
 #[gpui_kit::test]
 fn two_checked_files_show_the_gallery_one_shows_the_file_none_a_blank_stage(
     cx: &mut TestAppContext,
@@ -176,14 +169,32 @@ fn a_file_row_opens_its_file_in_the_file_view_checked_or_not(cx: &mut TestAppCon
     assert_eq!(view_of(cx, handle), code("f001.rs"));
     assert_eq!(position(cx, handle).as_deref(), Some("2 / 3"));
 
-    // Enter on a row that is not checked.
-    let c = node(cx, &view, "f002.rs");
-    click(cx, handle, row(c));
-    assert_eq!(view_of(cx, handle), code("f002.rs"));
+    // On to a row that is not checked.
     press(cx, handle, "down");
-    press(cx, handle, "enter");
+    press(cx, handle, "down");
     assert_eq!(view_of(cx, handle), code("f003.rs"));
     assert_eq!(position(cx, handle), None);
+    // A file opened from its row goes back to its folder.
+    press(cx, handle, "tab");
+    press(cx, handle, "escape");
+    let shown = read(cx, &view, AppState::stage_view);
+    assert_eq!(shown, StageView::Folder);
+}
+
+#[gpui_kit::test]
+fn enter_on_a_file_row_opens_it_over_the_gallery(cx: &mut TestAppContext) {
+    let dir = files(3);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    for path in ["f000.rs", "f001.rs"] {
+        check(cx, handle, &view, path);
+    }
+    assert_eq!(view_of(cx, handle), View::Gallery);
+    let focus = read(cx, &view, |state| {
+        let tree = state.explorer()?.tree();
+        Some(tree.name(state.focus()?).to_owned())
+    });
+    press(cx, handle, "enter");
+    assert_eq!(view_of(cx, handle), code(&focus.expect("a row has focus")));
 }
 
 #[gpui_kit::test]
@@ -909,15 +920,7 @@ fn a_folder_keeps_keyboard_focus_across_layouts_and_an_empty_filter_clears(
     click(cx, handle, row(docs));
     press(cx, handle, "tab");
     press(cx, handle, "end");
-    press(
-        cx,
-        handle,
-        if cfg!(target_os = "macos") {
-            "cmd-2"
-        } else {
-            "ctrl-2"
-        },
-    );
+    press(cx, handle, "secondary-2");
     assert_eq!(
         read(cx, &view, AppState::folder_layout),
         viewer::FolderLayout::List

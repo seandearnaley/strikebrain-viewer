@@ -7,8 +7,8 @@ use viewer::keys::FolderListView;
 use viewer::{AppState, Launch};
 
 use crate::{
-    PROJECT, choose_popup_item, click, dispatch, folder, node, node_at, open_app, press, read, row,
-    rows_now, tree, under,
+    PROJECT, choose_popup_item, click, clipboard, dispatch, folder, node, node_at, open_app, press,
+    read, row, rows_now, tree, under,
 };
 
 const REVEAL: &str = if cfg!(target_os = "macos") {
@@ -38,10 +38,6 @@ fn menu_items(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
             .collect()
     })
     .expect("read context menu items")
-}
-
-fn clipboard(cx: &TestAppContext) -> Option<String> {
-    cx.read_from_clipboard().and_then(|item| item.text())
 }
 
 #[gpui_kit::test]

@@ -86,15 +86,7 @@ fn hiding_moves_focus_to_the_stage_and_command_f_shows_it_again(cx: &mut TestApp
     press(cx, handle, "tab");
     assert!(is_focused(cx, handle, "stage"));
 
-    press(
-        cx,
-        handle,
-        if cfg!(target_os = "macos") {
-            "cmd-f"
-        } else {
-            "ctrl-f"
-        },
-    );
+    press(cx, handle, "secondary-f");
     assert!(!cx.update(|cx| view.read(cx).explorer_hidden()));
     assert!(is_focused(cx, handle, "filter"));
 }

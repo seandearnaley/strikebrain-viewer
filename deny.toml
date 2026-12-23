@@ -42,7 +42,7 @@ allow = [
 unused-allowed-license = "deny"
 
 [licenses.private]
-# Our crates are unpublished and carry no license field.
+# Our own crates are unpublished: they need no entry in the list above.
 ignore = true
 
 [sources]

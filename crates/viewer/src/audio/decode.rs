@@ -243,12 +243,18 @@ pub(crate) fn probe_audio_metadata(path: &Path) -> Result<AudioMetadata> {
     if let Some(rev) = format.metadata().current() {
         apply_metadata_revision(&mut meta, rev);
     }
-    meta.bpm = meta.bpm.or(riff_meta.bpm);
-    meta.loop_frames = riff_meta.loop_frames;
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        apply_filename_fallbacks(name, &mut meta);
-    }
+    complete_metadata(&mut meta, &riff_meta, path);
     Ok(meta)
+}
+
+/// Fills in what the tags leave out: from the RIFF chunks, then from the
+/// file's name.
+fn complete_metadata(meta: &mut AudioMetadata, riff: &AudioMetadata, path: &Path) {
+    meta.bpm = meta.bpm.or(riff.bpm);
+    meta.loop_frames = riff.loop_frames;
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        apply_filename_fallbacks(name, meta);
+    }
 }
 
 /// Decodes an audio file into interleaved `f32` PCM samples, technical +
@@ -317,11 +323,7 @@ fn decode_bounded(path: &Path, bins: usize, sample_limit: usize) -> Result<Decod
     if let Some(rev) = format.metadata().current() {
         apply_metadata_revision(&mut meta, rev);
     }
-    meta.bpm = meta.bpm.or(riff_meta.bpm);
-    meta.loop_frames = riff_meta.loop_frames;
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        apply_filename_fallbacks(name, &mut meta);
-    }
+    complete_metadata(&mut meta, &riff_meta, path);
 
     let final_frames = if total_frames > 0 {
         total_frames
@@ -391,8 +393,6 @@ pub(crate) fn decode_mono_from_file(
             .map_or(0, |c| u16::try_from(c.count()).unwrap_or(u16::MAX)),
         bits_per_sample: params.bits_per_sample.or(params.bits_per_coded_sample),
         codec: codec_label(params.codec).to_owned(),
-        bpm: riff_meta.bpm,
-        loop_frames: riff_meta.loop_frames,
         ..AudioMetadata::default()
     };
     if let Some(rev) = format.metadata().current() {
@@ -415,9 +415,7 @@ pub(crate) fn decode_mono_from_file(
     if let Some(rev) = format.metadata().current() {
         apply_metadata_revision(&mut meta, rev);
     }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        apply_filename_fallbacks(name, &mut meta);
-    }
+    complete_metadata(&mut meta, &riff_meta, path);
     let final_frames = if total_frames > 0 {
         total_frames
     } else {
@@ -881,7 +879,8 @@ fn normalize_key_text(raw: &str) -> Option<String> {
 
 /// Strict filename-token key parser: requires either an accidental (`#`/`b`) or
 /// an explicit quality suffix (`m`/`min`/`maj`/`minor`/`major`) so ordinary
-/// words like `"a"`, `"am"`, or `"c"` never false-positive.
+/// words like `"a"`, `"am"`, or `"c"` never false-positive. The lone `m` is
+/// lowercase: `AM` is the time of day.
 fn parse_filename_key_token(tok: &str, next: Option<&str>) -> Option<String> {
     let mut chars = tok.chars();
     let note = chars.next()?;
@@ -898,6 +897,8 @@ fn parse_filename_key_token(tok: &str, next: Option<&str>) -> Option<String> {
     };
     let q = qual.to_ascii_lowercase();
     match q.as_str() {
+        // As in "AM", the time of day.
+        "m" if qual == "M" && acc.is_empty() => None,
         "m" | "min" | "minor" => Some(format!("{note}{acc}m")),
         "maj" | "major" => Some(format!("{note}{acc}")),
         "" if !acc.is_empty() => {
@@ -1060,6 +1061,35 @@ mod tests {
         apply_filename_fallbacks("drum_loop_am_clean_take.wav", &mut clean);
         assert_eq!(clean.bpm, None);
         assert_eq!(clean.musical_key, None);
+
+        let key = |name: &str| {
+            let mut meta = AudioMetadata::default();
+            apply_filename_fallbacks(name, &mut meta);
+            meta.musical_key
+        };
+        assert_eq!(key("Recording at 9.41 AM.m4a"), None);
+        assert_eq!(key("Pad Am.wav").as_deref(), Some("Am"));
+        assert_eq!(key("Pad_AMIN.wav").as_deref(), Some("Am"));
+        assert_eq!(key("BASS_F#M_128BPM.WAV").as_deref(), Some("F#m"));
+    }
+
+    #[test]
+    fn tags_come_before_riff_chunks_and_those_before_the_name() {
+        let bpm = |tag, riff| {
+            let mut meta = AudioMetadata {
+                bpm: tag,
+                ..AudioMetadata::default()
+            };
+            let riff = AudioMetadata {
+                bpm: riff,
+                ..AudioMetadata::default()
+            };
+            complete_metadata(&mut meta, &riff, Path::new("/x/loop_90bpm.wav"));
+            meta.bpm
+        };
+        assert_eq!(bpm(Some(120), Some(128)), Some(120));
+        assert_eq!(bpm(None, Some(128)), Some(128));
+        assert_eq!(bpm(None, None), Some(90));
     }
 
     #[test]

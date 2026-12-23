@@ -553,20 +553,6 @@ impl StorageReport {
         path
     }
 
-    /// Extension totals sorted largest-first by `metric`.
-    #[must_use]
-    pub fn extensions_sorted(&self, metric: SizeMetric) -> Vec<&ExtensionStat> {
-        let mut list: Vec<&ExtensionStat> = self.extensions.iter().collect();
-        list.sort_by(|a, b| {
-            b.size
-                .get(metric)
-                .cmp(&a.size.get(metric))
-                .then_with(|| b.files.cmp(&a.files))
-                .then_with(|| compare_names(&a.ext, &b.ext))
-        });
-        list
-    }
-
     /// Largest files across the scanned root ranked by `metric`.
     #[must_use]
     pub fn top_files(&self, metric: SizeMetric) -> &[TopFile] {
@@ -1965,10 +1951,10 @@ mod tests {
             3
         );
 
-        let exts = report.extensions_sorted(SizeMetric::Logical);
-        assert_eq!(exts[0].ext.as_ref(), "bin");
-        assert_eq!(exts[0].hidden.logical, 500);
-        assert_eq!(exts[0].buckets.ignored.logical, 500);
+        let bin = report.extensions.iter().find(|e| &*e.ext == "bin");
+        let bin = bin.unwrap();
+        assert_eq!(bin.hidden.logical, 500);
+        assert_eq!(bin.buckets.ignored.logical, 500);
 
         let top = report.top_files(SizeMetric::Logical);
         assert_eq!(top[0].name.as_ref(), "out.bin");

@@ -14,13 +14,15 @@ check: lint && cov deps
     cargo test --workspace --doc
     cargo doc --workspace --no-deps
 
-# Format, spelling, workflows and lints. The pre-commit hook runs this.
+# Format, spelling, workflows and lints. The pre-commit hook runs this. On a Mac it
+# also lints what `shot` runs, which `--all-targets` leaves out (`test = false`).
 [env("CARGO_BUILD_WARNINGS", "deny")]
 lint:
     cargo fmt --all --check
     typos
     zizmor --offline .github
     cargo clippy --workspace --all-targets
+    {{ if os() == "macos" { "cargo clippy -p viewer --test shots" } else { "" } }}
 
 # Explorer line coverage with uncovered lines listed; fails under 90%.
 [env("CARGO_BUILD_WARNINGS", "deny")]

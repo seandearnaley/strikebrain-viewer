@@ -1,4 +1,5 @@
-//! Background activity and per-folder status in the Content Search panel.
+//! Background activity in the explorer's footer, and per-folder status in
+//! Index Settings.
 use super::{ActivityBar, ExplorerPanel, QueueState, format_rate, percent};
 use crate::explorer_panel::content::storage::Remove;
 use crate::explorer_panel::grouped;

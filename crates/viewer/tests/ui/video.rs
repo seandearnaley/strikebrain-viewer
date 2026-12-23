@@ -12,7 +12,7 @@ use image::{Rgb, RgbImage};
 use viewer::keys::ToggleAudioMute;
 use viewer::{AppState, Launch, Session};
 
-use crate::{click, dispatch, node, open_app_with_session, press, read, row};
+use crate::{click, dispatch, node, open_app_with_session, press, read, row, walk_files};
 
 /// Writes a valid pure-Rust Matroska (`.mkv`) fixture with JPEG-encoded video
 /// frames and an optional 16 kHz mono PCM audio track so tests run cleanly on
@@ -628,20 +628,4 @@ fn file_drag_across_timeline_does_not_seek_while_press_and_drag_scrubs(cx: &mut 
         (2_600..=3_400).contains(&scrubbed),
         "press and drag on timeline should scrub near 3000 ms, got {scrubbed} ms"
     );
-}
-
-fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            out.extend(walk_files(&p));
-        } else {
-            out.push(p);
-        }
-    }
-    out
 }

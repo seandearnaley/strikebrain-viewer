@@ -1,7 +1,7 @@
 # ADR: Quantized Multimodal Runtime for EmbeddingGemma 2 (ENG-12)
 
 - **Date:** 2026-12-08
-- **Status:** Accepted
+- **Status:** Superseded in 0.4.0 (2026-12-22): every profile now runs in llama.cpp's `llama-server`, a program of its own beside the app, from GGUF weights. See `crates/viewer/src/search/backend/llama.rs` and `search/pack.rs`.
 - **Linear:** ENG-12 (Milestone 4 — Quantized Multimodal Runtime)
 - **Hardware:** Apple M4 Max (16 cores, macOS arm64), Rust `1.100.0`
 

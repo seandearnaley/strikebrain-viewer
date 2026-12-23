@@ -54,6 +54,8 @@ GPUI dispatches indexing at low priority. The worker saves each completed file a
 
 ## Reproduce
 
+> Since 0.4.0 the models are GGUF packs that run in `llama-server` (see `crates/viewer/src/search/pack.rs`), so the `model.safetensors` files below are gone, as is the `time_scoped_index` test. The ignored tests of `search_bench.rs` and the `library_index` benchmark still build, but wait for wording the interface no longer shows, so they do not pass as they stand.
+
 Choose a folder with at least five directly listed images and enough files to keep indexing active for a full preview sample. Use a fresh local store per run. These commands fetch the model before the timers start and write the observations to JSON.
 
 ```sh

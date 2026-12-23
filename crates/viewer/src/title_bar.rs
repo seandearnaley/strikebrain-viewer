@@ -8,11 +8,12 @@
 //! and the scan's progress along its bottom edge. While the explorer is
 //! hidden the part holds only the lights' room and the sidebar button, and
 //! no rule is drawn. Its part over the stage holds Back and Forward, the
-//! stage's title and Present, and left of Present an update ready to
+//! stage's title, Search, Related and Present, and an update ready to
 //! install. Its buttons dispatch the window's actions, which the root view
 //! handles, so a button, a menu item and a key run the same code. Windows
-//! and Linux draw no menu bar, so there More ends with the update commands,
-//! and shows with nothing open too, holding only them.
+//! and Linux draw no menu bar, so there More ends with the update commands.
+//! More always shows; with nothing open it leaves out the explorer's
+//! commands.
 //!
 //! The Kit pads its bar 80 px on macOS (12 px elsewhere) for the traffic
 //! lights; this bar zeroes that padding and keeps the room inside its
@@ -132,8 +133,7 @@ pub(crate) fn window_bar(
 
 /// The part over the explorer: `width` wide, or only the lights' room and
 /// the sidebar button while the explorer is hidden. With `automatic`, More
-/// ends with the update commands, and shows with nothing open, holding only
-/// them.
+/// ends with the update commands.
 fn explorer_part(
     state: &AppState,
     width: Option<Pixels>,
@@ -176,8 +176,6 @@ fn explorer_part(
                 AddFolder,
             ))
         })
-        // Where More holds the update commands it shows with nothing open
-        // too, holding only them: the explorer's would act on nothing.
         .child(more(state, open, appearance, automatic))
         .when(slow, |part| {
             part.child(
@@ -192,7 +190,7 @@ fn explorer_part(
 }
 
 /// Hides or shows the explorer: the Kit's panel icons. A Kit `Button`, not
-/// the Kit's `SidebarToggleButton`, which in 0.10.0 takes no tooltip.
+/// the Kit's `SidebarToggleButton`, which takes no tooltip.
 fn sidebar_button(hidden: bool) -> Button {
     let (icon, label) = if hidden {
         (Icons::PanelLeftOpen, "Show Sidebar")
@@ -216,10 +214,10 @@ fn warning_refresh(message: &SharedString, cx: &App) -> Button {
         .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx))
 }
 
-/// More (…): with something `open`, the explorer's commands, each showing
-/// its key. With `automatic`, Check for Updates… and Check Automatically,
-/// checked as `automatic` says, after a separator when the explorer's
-/// commands come first.
+/// More (…): Search…, Manage Indexes… and Appearance, and with something
+/// `open` the explorer's commands, each showing its key. With `automatic`,
+/// it ends with Check for Updates… and Check Automatically, checked as
+/// `automatic` says.
 fn more(
     state: &AppState,
     open: bool,

@@ -6,7 +6,8 @@
 //! only through its methods, each of which notifies once.
 //!
 //! The folders and their order live in `state/folders.rs`, scanning them
-//! in `state/scan.rs`, following them on disk in `state/watch.rs`, moving
+//! in `state/scan.rs`, browsing one whose first scan is slow in
+//! `state/browse.rs`, following them on disk in `state/watch.rs`, moving
 //! over the rows in `state/rows.rs`, checks and the stage in
 //! `state/checks.rs`, the gallery and which of the stage's views shows in
 //! `state/gallery.rs`, the stage's history for Back and Forward in

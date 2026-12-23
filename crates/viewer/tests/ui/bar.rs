@@ -8,8 +8,8 @@ use viewer::keys::{SelectAllFiles, ToggleShowIgnored};
 use viewer::{AppState, Launch};
 
 use crate::{
-    PROJECT, click, dispatch, drag_divider, folder, node, open_app, press, read, row, rows_now,
-    tree,
+    PROJECT, choose_popup_item, click, dispatch, drag_divider, folder, node, open_app, press, read,
+    row, rows_now, tree,
 };
 
 /// The stage's title in the bar after a fresh frame; `None` when it shows
@@ -35,8 +35,6 @@ fn the_bar_is_one_row_above_both_panes(cx: &mut TestAppContext) {
         for pane in ["explorer-pane", "stage-pane"] {
             assert_eq!(window.find(pane).bounds().top(), bar.bottom(), "{pane}");
         }
-        // The explorer's own toolbar is gone.
-        assert!(window.try_find("toolbar").is_none());
     })
     .unwrap();
 }
@@ -172,22 +170,9 @@ fn more_checks_show_ignored_while_it_is_on(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn an_item_chosen_in_more_runs_its_command(cx: &mut TestAppContext) {
-    let (handle, _) = open_app(cx, tree(PROJECT));
+    let (handle, view) = open_app(cx, tree(PROJECT));
     click(cx, handle, "more");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let mut menu = window.within("popup-menu");
-        // An item's id is its place in the menu; find it by its name.
-        let id = menu
-            .find_by_label("Expand All")
-            .path()
-            .last()
-            .cloned()
-            .expect("an item has an id");
-        menu.click(id, cx);
-    })
-    .expect("choose Expand All");
-    cx.run_until_parked();
+    choose_popup_item(cx, handle, "Expand All");
 
     assert_eq!(
         rows_now(cx, handle),
@@ -211,6 +196,10 @@ fn an_item_chosen_in_more_runs_its_command(cx: &mut TestAppContext) {
         assert!(window.try_find("popup-menu").is_none());
     })
     .unwrap();
+
+    click(cx, handle, "more");
+    choose_popup_item(cx, handle, "Search…");
+    assert!(read(cx, &view, AppState::shows_search));
 }
 
 #[gpui_kit::test]

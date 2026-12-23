@@ -170,9 +170,9 @@ impl ComputeMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VisionDetail {
-    /// 70 soft tokens per image (~48x faster than CPU ONNX; compact thumbnails).
+    /// 70 soft tokens per image, the fastest.
     Fast,
-    /// 140 soft tokens per image (default; ~30x faster, 0.989 cosine vs. 280t).
+    /// 140 soft tokens per image (default; 0.989 cosine vs. 280).
     #[default]
     Balanced,
     /// 280 soft tokens per image (maximum detail for screenshots and documents).

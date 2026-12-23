@@ -142,6 +142,8 @@ fn the_keys_the_mouse_and_the_bar_go_back(cx: &mut TestAppContext) {
 
     click(cx, handle, "forward");
     assert_eq!(current(cx, &view), Some(ten));
+    click(cx, handle, "back");
+    assert_eq!(current(cx, &view), Some(two));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find("back").label(), Some("Back"));

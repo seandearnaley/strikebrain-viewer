@@ -2,7 +2,9 @@
 //!
 //! Each pane declares a key context while it holds focus: the explorer's
 //! tree `EXPLORER`, its filter input `FILTER` and the stage `STAGE`,
-//! or `GALLERY` while the stage shows its grid of checked files.
+//! or `GALLERY`, `STORAGE`, `ATLAS` or `SEARCH_RESULTS` while the stage
+//! shows one of those. The inputs of Stage Search and of Find in File have
+//! contexts of their own.
 //! Before a tree is on screen (no folder, or the first scans still
 //! running) the explorer's body holds focus in the tree's place, in
 //! `EXPLORER_BODY`; a folder that cannot be read is a row of the tree.

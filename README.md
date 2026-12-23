@@ -26,7 +26,7 @@ The app checks GitHub's latest release about 5 seconds after launch and then onc
 
 Needs the toolchain in `rust-toolchain.toml` (rustup installs it). It is developed on macOS on Apple silicon; CI builds and tests it on Linux and Windows. On Linux, install the libraries `.github/workflows/ci.yml` lists.
 
-For Compact semantic search in a source build, run `just fetch-ort` from the repository root before launching. It downloads the pinned ONNX Runtime for Apple silicon macOS or x64 Linux or Windows. You can also point `ORT_DYLIB_PATH` at an existing runtime library. Packaged builds include the library. Filename and full-text search work without it.
+For semantic search in a source build, run `just fetch-llama` from the repository root before launching. It downloads the pinned `llama-server` of llama.cpp for Apple silicon macOS or x64 Linux or Windows. You can also point `LLAMA_SERVER_PATH` at one you have. Packaged builds include it. Filename and full-text search work without it.
 
 ```sh
 cargo run -p viewer -- ~/some/folder ~/another   # open these folders
@@ -36,7 +36,7 @@ cargo run -p viewer                              # reopen the last folders as yo
 
 Add Folder (⌘O, the bar's folder button, or File > Add Folder…) adds more, as does a folder dropped on the window; each folder is a top-level row, removed with the button that shows on its row when you point at it, or ⌘⌫. A file opened on its own (named on the command line, dropped on the window, or sent by Open With) shows in an open folder that holds it, or else as a row of its own, without reading its folder, until the app quits. The explorer hides with ⌃⌘S, the bar's sidebar button or View > Hide Sidebar, and the stage takes the window. Back and Forward (⌘[ and ⌘], the bar's arrows, the Go menu or the mouse's side buttons) go through what the stage showed. The app remembers the folders, their open folders and checks, the filter, sort, scroll, the file on the stage and whether the gallery showed, the explorer's width and whether it was hidden, and the window, in `~/Library/Application Support/ai.brainstrike.viewer/state.json`. It follows each folder on disk and refreshes it when it changes; a file row is not followed, and Refresh (⌘R), or opening the file again, reads it again.
 
-Click a folder in the sidebar to preview its contents. Up and Down preview each highlighted row. Double-click a folder or press Enter to move into it. In the folder pane, click once to select an item and double-click or press Enter to open it. Switch between **Gallery**, **List**, and **Storage** in the folder toolbar (⌘1, ⌘2, and ⌘3 on macOS; Ctrl+1, Ctrl+2, and Ctrl+3 elsewhere). The viewer remembers the layout. Gallery and List share the sidebar’s filter and sort order; in List, click **Name**, **Type**, or **Size** to sort, and click again to reverse the order. **Storage** scans full disk usage progressively (including `.gitignore`d folders, `.git`, and dotfiles) with logical and allocated sizing, volume free space, interactive Treemap, Pie, and Bar charts, a resizable breakdown, sortable Extensions and Top Files tables, and live sidebar filter slicing.
+Click a folder in the sidebar to preview its contents. Up and Down preview each highlighted row. Double-click a folder or press Enter to move into it. In the folder pane, click once to select an item and double-click or press Enter to open it. Switch between **Gallery**, **List**, **Storage**, and **Atlas** in the folder toolbar (⌘1 to ⌘4 on macOS; Ctrl+1 to Ctrl+4 elsewhere). The viewer remembers the layout. Gallery and List share the sidebar’s filter and sort order; in List, click **Name**, **Type**, or **Size** to sort, and click again to reverse the order. **Storage** scans full disk usage progressively (including `.gitignore`d folders, `.git`, and dotfiles) with logical and allocated sizing, volume free space, interactive Treemap, Pie, and Bar charts, a resizable breakdown, sortable Extensions and Top Files tables, and live sidebar filter slicing. **Atlas** maps the folder’s indexed files by what they hold, like beside like: scroll to zoom, drag to pan.
 
 ## Search file contents
 
@@ -44,7 +44,7 @@ Press **⌘K** (Ctrl+K on Windows and Linux) or click **Search** in the title ba
 
 Search and previews recognize supported media from file signatures even when a name has no extension or has the wrong one. Full-text search follows SQLite’s Unicode matching rules. For example, searching for **cafe** can open the line containing **café**. In-file Find keeps accents distinct.
 
-On first use, **Download Model** installs the default **Compact (Q8)** EmbeddingGemma 2 profile (ONNX Runtime, about 542 MB) with an optional 340 MB audio encoder for semantic audio and soundtrack search. **Full (BF16)** remains available in **Indexes**. Right-click any file (or click **Similar** in the image, audio, or video viewer) for cross-modal **Find Similar** search with optional text refinement. Files and queries stay on your device.
+On first use, **Download Model** installs the default **Balanced (Q8)** EmbeddingGemma 2 profile, about 865 MB: 310 MB for text, and a 555 MB media encoder for images, audio, and video, which you can turn off in **Indexes** first. **Compact (Q4)** (176 MB for text) and **Full (BF16)** (558 MB, with a 982 MB media encoder) are there too. The models run on this computer in a `llama-server` the app starts. Right-click any file (or click **Similar** in the image, audio, or video viewer) for cross-modal **Find Similar** search with optional text refinement. Files and queries stay on your device.
 
 With a model installed and automatic indexing enabled, adding a top-level folder prepares its media and text in the background. Reopening the viewer checks for changes incrementally and saves per-segment checkpoints so interrupted passes resume without redoing finished work. **Indexes** in the sidebar (or **More → Manage Indexes…**) opens the Index Settings overlay for model profiles, folder progress, skipped files, pause/resume, and index cleanup. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
 
@@ -54,7 +54,7 @@ With a model installed and automatic indexing enabled, adding a top-level folder
 
 Audio files (WAV, AIFF, FLAC, MP3, OGG Vorbis/Opus, M4A/AAC, ALAC) render waveform thumbnails with inline hover audition in folder grids and open in the **Stage Waveform Player** with scrubbing, **Space** play/pause, **L** loop, **M** mute, Auto-Audition, and BPM/key/loop-marker badges. Video files (MP4, MOV, MKV, WebM, M4V) show a strip of frames you can scrub by hovering. The stage plays a sampled preview with synchronized audio when available. H.264 and MJPEG decoding are built in. For other codecs such as HEVC, VP9 and AV1, the viewer can use `ffmpeg` and `ffprobe` on its `PATH`.
 
-The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks use the same 256 MiB file limit as standalone audio, so larger videos preview silently. For long tracks the preview buffers up to 33,554,432 interleaved samples, about 5 minutes 50 seconds of stereo audio at 48 kHz. The player shows where a limited buffer ends and continues silently beyond it. Seeking back into the buffered section restores sound.
+The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks use the same 256 MiB file limit as standalone audio, so larger videos preview silently. For long tracks the preview buffers up to 33,554,432 interleaved samples, about 5 minutes 50 seconds of stereo audio at 48 kHz. The video player shows where a limited buffer ends and continues silently beyond it. Seeking back into the buffered section restores sound.
 
 ## Keys
 
@@ -75,6 +75,9 @@ The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks
 | ⌘[ ⌘] | Back, Forward | Back, Forward | Back, Forward | |
 | ⌃⌘S | Hide the explorer | Hide or show the explorer | Hide or show the explorer | |
 | ⌘R | Refresh | Refresh | Refresh | Refresh |
+| ⌥⌘F | Filter the tree | The same | The same | |
+| ⇧⌘L | The same as on the stage | | Show or hide related files | |
+| ⌘= ⌘- ⌘0 | The same as on the stage | | Zoom an image or the Atlas in, out, or to fit | Zoom an image in, out, or to fit |
 | ⇧⌘. | Show ignored files, or hide them | The same | The same | The same |
 | ⇧⌘R | Reveal the focused row in Finder | Reveal the file | Reveal the file | Reveal the file |
 | ⌥⌘C | Copy the focused row's path | Copy the file's path | Copy the file's path | Copy the file's path |
@@ -107,7 +110,7 @@ On macOS this builds the release binary and wraps it in an `.app`, signed ad hoc
 ```
 crates/explorer   the engine: scan, tree, filter, sort, checks, rows; no UI
 crates/viewer     the app: GPUI views, state, saved state, live refresh, menus, updates
-  bundle/         Info.plist template, icon source and Linux desktop entry for the packages
+  bundle/         Info.plist, Linux desktop entry, and Windows installer script and resources
   tests/ui/       headless UI tests on the real views
 docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md   the design
 ```

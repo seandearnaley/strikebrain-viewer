@@ -2,8 +2,8 @@
 //! the app at `/usr/bin/strikebrain-viewer`, is the package manager's: the
 //! `.deb`, checked against the release's size and digest as it downloaded
 //! and again as it opens, opens with the system. That is GPUI's
-//! `open_with_system`, which runs `xdg-open` on it (`gpui-pre-linux`
-//! 0.3.12, `platform.rs`): what opens is the desktop's default for a
+//! `open_with_system`, which runs `xdg-open` on it (`gpui_platform_linux`
+//! 0.3.0, `platform.rs`): what opens is the desktop's default for a
 //! `.deb`, a software installer that installs it through the package
 //! manager, or an archive manager, or nothing; and GPUI only logs a failure
 //! to start `xdg-open` and never reads its exit status, so the app cannot

@@ -438,7 +438,8 @@ impl Tree {
             .collect()
     }
 
-    /// Every node's size in id order, 0 where not yet known. A caller that
+    /// Every node's size in id order: until a folder's are read, those last
+    /// measured, and 0 where none was. A caller that
     /// needs many sizes takes this one copy, so it never mixes sizes read
     /// at different times.
     pub(crate) fn size_list(&self) -> Vec<u64> {

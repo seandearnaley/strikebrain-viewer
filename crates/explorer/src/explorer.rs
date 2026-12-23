@@ -386,19 +386,6 @@ impl Explorer {
         &self.visibility
     }
 
-    /// The filter text last asked for, by [`Explorer::filter_job`] or
-    /// [`Explorer::set_filter`], exactly as typed. It may not be shown yet.
-    #[must_use]
-    pub fn filter_text(&self) -> &str {
-        &self.requested.0
-    }
-
-    /// The kind last asked for, alongside [`Explorer::filter_text`].
-    #[must_use]
-    pub fn filter_kind(&self) -> KindFilter {
-        self.requested.1
-    }
-
     /// How many files the filter applied shows, in closed folders too: every
     /// file with none. In constant time.
     #[must_use]

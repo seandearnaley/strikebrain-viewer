@@ -2,7 +2,7 @@ use std::fs;
 
 use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Role, TestAppContext};
 use viewer::keys::{
     ExpandAll, FolderGalleryView, FolderListView, FolderStorageView, NextPane, Refresh,
     StorageFocusNext, StorageOpenFocused, StorageParentFolder,
@@ -26,8 +26,29 @@ fn make_storage_fixture() -> tempfile::TempDir {
     dir
 }
 
+/// The labels of a table's rows, top to bottom.
+fn rows_of(cx: &mut TestAppContext, handle: AnyWindowHandle, table: &'static str) -> Vec<String> {
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let mut rows: Vec<_> = w
+            .within(table)
+            .find_all_by_role(Role::ListItem)
+            .iter()
+            .map(|row| {
+                (
+                    row.bounds().top(),
+                    row.label().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("rows have places"));
+        rows.into_iter().map(|(_, label)| label).collect()
+    })
+    .expect("the window is open")
+}
+
 #[gpui_kit::test]
-fn storage_view_switches_charts_tables_drills_down_and_persists(cx: &mut TestAppContext) {
+fn storage_view_switches_charts_and_tables_and_persists(cx: &mut TestAppContext) {
     let fixture = make_storage_fixture();
     let state_dir = tempfile::tempdir().unwrap();
     let store = StateStore::at(state_dir.path().join("state.json"));
@@ -99,7 +120,7 @@ fn storage_view_switches_charts_tables_drills_down_and_persists(cx: &mut TestApp
     })
     .unwrap();
 
-    // Drill down back to Charts tab and Treemap.
+    // Back to the Charts tab and its treemap.
     cx.update_window(handle, |_, w, cx| {
         w.within("storage-tabs-wrap")
             .click(ElementId::from(0_usize), cx);
@@ -270,8 +291,8 @@ fn drill_down_survives_unrelated_state_changes(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    // Unrelated AppState notifications (ExpandAll, toggling sort) must NOT snap
-    // Storage back to the sidebar folder.
+    // An unrelated AppState notification must NOT snap Storage back to the
+    // sidebar folder.
     dispatch(cx, handle, ExpandAll);
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
@@ -321,6 +342,11 @@ fn dense_folder_shows_others_treemap_tile_and_virtualized_breakdown(cx: &mut Tes
                 .visible(),
             "area-conserving Others tile renders past the 28-tile cap"
         );
+        let built = w
+            .within("storage-breakdown")
+            .find_all_by_role(Role::ListItem)
+            .len();
+        assert!((10..40).contains(&built), "{built} of 40 rows built");
     })
     .unwrap();
 }
@@ -428,12 +454,17 @@ fn storage_tables_sort_headers_context_menus_and_keyboard_navigation(cx: &mut Te
     .unwrap();
     cx.run_until_parked();
     click(cx, handle, "storage-ext-sort-files");
+    assert_eq!(
+        rows_of(cx, handle, "storage-extensions")[..2],
+        ["(no ext)", ".rs"]
+    );
     click(cx, handle, "storage-ext-sort-name");
-    cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        assert!(w.find("storage-extensions").visible());
-    })
-    .unwrap();
+    let by_name = ["(no ext)", ".bin", ".md", ".rs"];
+    assert_eq!(rows_of(cx, handle, "storage-extensions"), by_name);
+    click(cx, handle, "storage-ext-sort-name");
+    let mut back = rows_of(cx, handle, "storage-extensions");
+    back.reverse();
+    assert_eq!(back, by_name);
 
     // Sortable Top Files headers work and right-clicking a top file includes Find Similar.
     cx.update_window(handle, |_, w, cx| {
@@ -442,8 +473,15 @@ fn storage_tables_sort_headers_context_menus_and_keyboard_navigation(cx: &mut Te
     })
     .unwrap();
     cx.run_until_parked();
+    let largest = ["app.bin", "pack", "main.rs", "lib.rs", ".env"];
     click(cx, handle, "storage-top-sort-logical");
+    assert_eq!(rows_of(cx, handle, "storage-top-files")[..5], largest);
+    click(cx, handle, "storage-top-sort-logical");
+    let mut smallest_first = rows_of(cx, handle, "storage-top-files");
+    smallest_first.reverse();
+    assert_eq!(smallest_first[..5], largest);
     click(cx, handle, "storage-top-sort-allocated");
+    assert_eq!(rows_of(cx, handle, "storage-top-files")[0], "app.bin");
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         let app_abs = explorer::canonical(fixture.path())

@@ -252,20 +252,15 @@ fn reveal_under_a_filter_reopens_closed_folders_and_skips_hidden_nodes() {
 }
 
 #[test]
-fn the_filter_asked_for_and_whether_one_is_shown() {
+fn a_filter_is_active_once_its_result_is_applied() {
     let mut explorer = explorer(&SAMPLE);
-    assert_eq!(explorer.filter_text(), "");
-    assert_eq!(explorer.filter_kind(), KindFilter::All);
     assert!(!explorer.is_filter_active());
     let job = explorer.filter_job("md ", KindFilter::Text);
     // Asked for, not shown yet.
-    assert_eq!(explorer.filter_text(), "md ");
-    assert_eq!(explorer.filter_kind(), KindFilter::Text);
     assert!(!explorer.is_filter_active());
     assert!(explorer.apply_filter(job.run().unwrap()));
     assert!(explorer.is_filter_active());
     explorer.set_filter("", KindFilter::All);
-    assert_eq!(explorer.filter_text(), "");
     assert!(!explorer.is_filter_active());
 }
 

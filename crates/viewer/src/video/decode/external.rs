@@ -20,6 +20,8 @@ const PROBE_BYTES: usize = 256 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_BATCH_MS: u64 = 15_000;
 const FRAME_HEADER_BYTES: usize = 32;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(super) struct Request<'a> {
     cancel: &'a AtomicBool,
@@ -51,6 +53,9 @@ impl<'a> Request<'a> {
 
     pub(super) fn run(&self, command: &mut Command, limit: usize) -> Result<Vec<u8>> {
         self.remaining()?;
+        // Without this each tool opens a console window over the app.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW);
         let mut child = command
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -133,7 +138,8 @@ impl<'a> Request<'a> {
     ) -> Result<Vec<DecodedVideoFrame>> {
         // Bound the entire RGB batch, including the output buffer, to under
         // 96 MiB at the largest 960 × 960 preview resolution.
-        let targets = if count > 24 {
+        let preview = count > 24;
+        let targets = if preview {
             stage_target_timestamps(duration_ms, 16)
         } else {
             target_timestamps(duration_ms, count.min(16))
@@ -146,8 +152,7 @@ impl<'a> Request<'a> {
         } else {
             1
         };
-        let mut frames = Vec::new();
-        for times in targets.chunks(batch.max(1)) {
+        self.gather(targets.chunks(batch.max(1)), max_dim, preview, |times| {
             let mut cmd = Command::new("ffmpeg");
             cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
             let mut filter = String::new();
@@ -178,11 +183,37 @@ impl<'a> Request<'a> {
                 "image2pipe",
                 "-c:v",
                 "ppm",
+                // Of a 10-bit clip the encoder would write 16-bit samples.
+                "-pix_fmt",
+                "rgb24",
                 "pipe:1",
             ]);
             let frame_bytes = (max_dim as usize).pow(2) * 3 + FRAME_HEADER_BYTES;
-            let output = self.run(&mut cmd, frame_bytes * times.len())?;
-            append_frames(&output, times, max_dim, &mut frames)?;
+            self.run(&mut cmd, frame_bytes * times.len())
+        })
+    }
+
+    /// The frames `extract` gets for each group of times. When a tool fails or
+    /// runs out of time, a `preview` makes do with those had by then, which
+    /// show more of the clip than nothing does. What is kept, a thumbnail or
+    /// an index, does not: it would never be made whole.
+    fn gather<'t>(
+        &self,
+        groups: impl Iterator<Item = &'t [u64]>,
+        max_dim: u32,
+        preview: bool,
+        mut extract: impl FnMut(&[u64]) -> Result<Vec<u8>>,
+    ) -> Result<Vec<DecodedVideoFrame>> {
+        let mut frames = Vec::new();
+        for times in groups {
+            let extracted = extract(times)
+                .and_then(|output| append_frames(&output, times, max_dim, &mut frames));
+            if let Err(error) = extracted {
+                if !preview || frames.is_empty() || self.cancel.load(Ordering::Relaxed) {
+                    return Err(error);
+                }
+                break;
+            }
         }
         ensure!(!frames.is_empty(), "No decodable video frames");
         Ok(frames)
@@ -375,6 +406,28 @@ mod tests {
             assert!(err.to_string().contains(expected), "{err}");
             assert!(child.try_wait().unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn a_tool_that_runs_out_of_time_leaves_a_preview_the_frames_it_gave() {
+        let gather = |preview: bool, cancelled: bool, works: usize| {
+            let stop = AtomicBool::new(cancelled);
+            let mut calls = 0;
+            let targets = [0, 100, 200, 300];
+            let frames = Request::new(&stop, 6).gather(targets.chunks(1), 1, preview, |_| {
+                calls += 1;
+                ensure!(calls <= works, "Media tool timed out");
+                Ok(b"P6\n1 1\n255\nabc".to_vec())
+            });
+            frames.map(|frames| frames.iter().map(|f| f.timestamp_ms).collect::<Vec<_>>())
+        };
+        assert_eq!(gather(true, false, 9).unwrap(), [0, 100, 200, 300]);
+        assert_eq!(gather(true, false, 2).unwrap(), [0, 100]);
+        gather(true, false, 0).unwrap_err();
+        gather(true, true, 2).unwrap_err();
+        // A thumbnail or an index would keep a part as if it were the whole.
+        assert_eq!(gather(false, false, 9).unwrap(), [0, 100, 200, 300]);
+        gather(false, false, 2).unwrap_err();
     }
 
     #[test]

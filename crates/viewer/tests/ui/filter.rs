@@ -314,7 +314,7 @@ fn filtering_by_folder_name_reveals_its_contents_in_the_tree_and_on_the_stage(
 }
 
 #[gpui_kit::test]
-fn no_rows_after_filtering_leaves_the_tree_blank(cx: &mut TestAppContext) {
+fn no_rows_after_filtering_say_so_and_offer_to_clear_it(cx: &mut TestAppContext) {
     let (handle, _) = open_app(cx, tree(PROJECT));
 
     type_query(cx, handle, "nothing-matches");
@@ -399,9 +399,7 @@ fn stage_search_keeps_sidebar_filter_independent_and_never_touches_storage_until
 }
 
 #[gpui_kit::test]
-fn more_menu_search_opens_stage_search_and_keeps_scope_and_modality_controls(
-    cx: &mut TestAppContext,
-) {
+fn search_opens_on_the_stage_with_its_scope_and_modality_controls(cx: &mut TestAppContext) {
     let root = crate::folder(&[("album/photo.txt", "waves")]);
     let store = tempfile::tempdir().unwrap();
     let (window, view) = crate::open_app_with_session(
@@ -416,8 +414,7 @@ fn more_menu_search_opens_stage_search_and_keeps_scope_and_modality_controls(
     crate::double_click(cx, window, row(child));
     assert_eq!(crate::current(cx, &view), Some(child));
     cx.run_until_parked();
-    crate::click(cx, window, "more");
-    crate::choose_popup_item(cx, window, "Search…");
+    dispatch(cx, window, viewer::keys::OpenSearch);
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert!(w.find("stage-search").visible());

@@ -2,7 +2,6 @@
 //! Markdown views, plus jump-to-match plumbing from Stage Search results.
 
 use std::ops::Range;
-use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -33,7 +32,7 @@ pub(super) struct StageFind {
     markdown_current: usize,
     /// Temporary match highlight placed by a Search jump in Markdown (cleared
     /// when starting a new find or switching files).
-    jump_highlight: Option<Arc<Path>>,
+    jump_highlight: bool,
     /// The Markdown source already scanned by the active Find query, preventing
     /// the `TextViewState` observer from re-notifying in a feedback loop.
     markdown_synced: Option<SharedString>,
@@ -64,7 +63,7 @@ impl StageFind {
             case_sensitive: false,
             markdown_matches: Vec::new(),
             markdown_current: 0,
-            jump_highlight: None,
+            jump_highlight: false,
             markdown_synced: None,
             _subscription: subscription,
         }
@@ -95,7 +94,7 @@ impl Stage {
             return;
         }
         self.find.open = true;
-        self.find.jump_highlight = None;
+        self.find.jump_highlight = false;
         self.find.input.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
@@ -112,7 +111,7 @@ impl Stage {
         cx: &mut Context<Self>,
     ) {
         let was_open = self.find.open;
-        let had_jump = self.find.jump_highlight.take().is_some();
+        let had_jump = std::mem::take(&mut self.find.jump_highlight);
         self.find.open = false;
         self.find.markdown_matches.clear();
         self.find.markdown_current = 0;
@@ -329,7 +328,7 @@ impl Stage {
                         cx.theme()
                             .warning
                             .opacity(if cx.theme().is_dark() { 0.42 } else { 0.48 });
-                    self.find.jump_highlight = Some(Arc::clone(&file.path));
+                    self.find.jump_highlight = true;
                     self.text_views.markdown.update(cx, |view, cx| {
                         let _applied =
                             view.set_range_highlights([RangeHighlight::new(range.clone(), bg)], cx);
@@ -474,6 +473,12 @@ fn markdown_match_range(
     None
 }
 
+/// `ch` in lowercase, one letter at a time whatever is around it: a sigma
+/// that ends a word is written `ς`, and is the same letter as `σ`.
+fn folded(ch: char) -> impl Iterator<Item = char> {
+    ch.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
+}
+
 /// Finds all non-overlapping UTF-8 byte ranges matching `needle` inside
 /// `haystack`, safely preserving UTF-8 character boundaries under Unicode
 /// case-folding.
@@ -509,7 +514,7 @@ pub(super) fn find_ranges(
         }
         return ranges;
     }
-    let lower_needle = needle.to_lowercase();
+    let lower_needle: String = needle.chars().flat_map(folded).collect();
     if lower_needle.is_empty() {
         return Vec::new();
     }
@@ -518,7 +523,7 @@ pub(super) fn find_ranges(
     let mut ends = Vec::with_capacity(haystack.len());
     for (orig_start, ch) in haystack.char_indices() {
         let orig_end = orig_start + ch.len_utf8();
-        for lc in ch.to_lowercase() {
+        for lc in folded(ch) {
             let len = lc.len_utf8();
             lower.push(lc);
             starts.extend(std::iter::repeat_n(orig_start, len));
@@ -563,6 +568,16 @@ mod tests {
         assert_eq!(ranges.len(), 3);
         for range in ranges {
             assert!(unicode.get(range).is_some());
+        }
+        let word = 0.."ΟΔΟΣ".len();
+        for (text, needle) in [("ΟΔΟΣ", "ΟΔΟΣ"), ("οδός ΟΔΟΣ", "οδος"), ("οδος", "ΟΔΟΣ")]
+        {
+            let found = find_ranges(text, needle, true);
+            assert_eq!(
+                found.last().unwrap().len(),
+                word.len(),
+                "{needle} in {text}"
+            );
         }
         assert_eq!(
             find_ranges("abc", "", true),

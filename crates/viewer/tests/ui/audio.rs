@@ -10,7 +10,7 @@ use gpui_kit::{AppContext as _, InputEvent as _, TestAppContext};
 use viewer::keys::{FocusNext, ToggleAudioLoop, ToggleAudioMute};
 use viewer::{AppState, FolderLayout, Launch, Session};
 
-use crate::{click, dispatch, node, open_app_with_session, press, read, row};
+use crate::{click, dispatch, node, open_app_with_session, press, read, row, walk_files};
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -571,20 +571,4 @@ fn file_drag_across_waveform_does_not_seek_while_press_and_drag_scrubs(cx: &mut 
         (530..=670).contains(&scrubbed),
         "press and drag on waveform should scrub near 600 ms, got {scrubbed} ms"
     );
-}
-
-fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            out.extend(walk_files(&p));
-        } else {
-            out.push(p);
-        }
-    }
-    out
 }

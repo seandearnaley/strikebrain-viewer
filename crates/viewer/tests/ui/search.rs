@@ -3,15 +3,13 @@
 //! List toggle, keyboard navigation, Back history restoration, multi-select
 //! checkboxes, and context menus.
 
-use std::time::{Duration, Instant};
-
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 use viewer::{AppState, Launch, Session, StageView};
 
 use crate::{
     choose_popup_item, click, current, dispatch, folder, node, open_app_with_session, press, read,
-    row, type_stage_search, write,
+    row, type_stage_search, until, write,
 };
 
 #[gpui_kit::test]
@@ -397,24 +395,6 @@ fn stage_search_invalidates_cached_results_when_hidden_workspace_changes(cx: &mu
     .unwrap();
 }
 
-async fn wait_until(
-    cx: &mut TestAppContext,
-    what: &str,
-    mut done: impl FnMut(&mut TestAppContext) -> bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        cx.background_executor
-            .timer(Duration::from_millis(20))
-            .await;
-    }
-}
-
 fn create_sparse_model_pack(store: &std::path::Path) -> std::path::PathBuf {
     let revision = store.join("gguf-q8-6ea3e3a3");
     std::fs::create_dir_all(&revision).expect("create test model revision directory");
@@ -448,7 +428,7 @@ async fn removing_model_stops_hidden_stage_search_worker_before_deleting(cx: &mu
     // Wait for the persistent hybrid-search worker thread to acquire `use.lock`
     // and publish its Phase 2 completion.
     let use_lock = store.path().join("use.lock");
-    wait_until(cx, "hybrid worker acquires use.lock", |cx| {
+    until(cx, "hybrid worker acquires use.lock", |cx| {
         let locked = use_lock.exists()
             && std::fs::OpenOptions::new()
                 .write(true)
@@ -474,7 +454,7 @@ async fn removing_model_stops_hidden_stage_search_worker_before_deleting(cx: &mu
     click(cx, handle, "remove-model");
     click(cx, handle, "ok");
 
-    wait_until(cx, "model directory is removed", |cx| {
+    until(cx, "model directory is removed", |cx| {
         if revision.exists() {
             return false;
         }

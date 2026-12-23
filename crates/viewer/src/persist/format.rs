@@ -24,7 +24,7 @@ const VERSION: u32 = 2;
 /// stage's views showed, `file` in a file saved before the gallery;
 /// whether the explorer was hidden, `false` in a file saved before it
 /// could hide; whether to check for updates automatically, `true` in a
-/// file saved before updates, and when the last check was.
+/// file saved before updates, and when a check last found the app up to date.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct StateFile {
@@ -249,13 +249,7 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
             StageView::Gallery => ViewFile::Gallery,
         },
         query: view.query.clone(),
-        kind: match view.kind {
-            KindFilter::All => KindFile::All,
-            KindFilter::Images => KindFile::Images,
-            KindFilter::Audio => KindFile::Audio,
-            KindFilter::Video => KindFile::Video,
-            KindFilter::Text => KindFile::Text,
-        },
+        kind: kind_file(view.kind),
         sort: SortFile {
             key: match view.sort.key {
                 SortKey::Name => KeyFile::Name,
@@ -370,13 +364,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         show_ignored: file.show_ignored,
         current: folder.or_else(|| absolute(file.current)),
         query: file.query,
-        kind: match file.kind {
-            KindFile::All => KindFilter::All,
-            KindFile::Images => KindFilter::Images,
-            KindFile::Audio => KindFilter::Audio,
-            KindFile::Video => KindFilter::Video,
-            KindFile::Text => KindFilter::Text,
-        },
+        kind: kind_filter(file.kind),
         sort: Sort {
             key: match file.sort.key {
                 KeyFile::Name => SortKey::Name,

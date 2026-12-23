@@ -13,8 +13,12 @@ use url::Url;
 use super::{Content, Stage};
 
 fn destination(source: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
-    let url = Url::from_file_path(source).ok()?.join(href).ok()?;
-    if url.scheme() != "file" || url.host_str().is_some_and(|host| host != "localhost") {
+    let document = Url::from_file_path(source).ok()?;
+    let url = document.join(href).ok()?;
+    // On a Windows share the document's own address has a host: its server.
+    // A link never leads to another one.
+    let elsewhere = |host| host != "localhost" && Some(host) != document.host_str();
+    if url.scheme() != "file" || url.host_str().is_some_and(elsewhere) {
         return None;
     }
     let path = url.to_file_path().ok()?;
@@ -189,4 +193,36 @@ fn heading(source: &str, fragment: &str) -> Option<Range<usize>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_leads_to_a_file_here_and_to_no_other_computer() {
+        let source = Path::new("/notes/a.md");
+        let to = |href| destination(source, href).map(|(path, _)| path);
+        assert_eq!(to("b.md"), Some("/notes/b.md".into()));
+        assert_eq!(to("../c%20d.md"), Some("/c d.md".into()));
+        for href in ["//host/share/b.md", "file://host/b.md", "https://a.b/c.md"] {
+            assert_eq!(to(href), None, "{href}");
+        }
+        let (_, section) = destination(source, "b.md#Two%20words").unwrap();
+        assert_eq!(section.as_deref(), Some("Two words"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_in_a_file_on_a_share_stays_on_its_server() {
+        let source = Path::new(r"\\nas\docs\a.md");
+        let to = |href| destination(source, href).map(|(path, _)| path);
+        assert_eq!(to("b.md"), Some(r"\\nas\docs\b.md".into()));
+        for href in ["//other/share/b.md", "file://other/share/b.md"] {
+            assert_eq!(to(href), None, "{href}");
+        }
+        let local = destination(Path::new(r"C:\docs\a.md"), "//other/share/b.md");
+        assert_eq!(local, None);
+    }
 }

@@ -1,23 +1,23 @@
 //! One row of the explorer tree.
 //!
 //! Brainstrike's measurements, on the rem scale so they follow the theme's
-//! base font (16 px, where every value below is exact): 28 px tall plus a
-//! 1 px rule, the panel's 8 px inset, a 24 px chevron target, then 6 px
-//! gaps around a 16 px checkbox and a 16 px icon, and the name at 14/16 px.
+//! base font (16 px, where every value below is exact): 28 px tall with no
+//! rule between rows, the panel's 8 px inset, a 16 px checkbox in a rail
+//! that does not indent, then a 20 px chevron target and a 16 px icon with
+//! 4 px gaps, and the name at 14/16 px.
 //! The Type and Size cells follow as the tree widens; see
 //! [`crate::columns`]. A top-level row, a folder's or a file's opened on
 //! its own, shows a remove button over the Size cell while it is hovered
 //! or focused, and its full path as a tooltip.
 //!
-//! The indent is not brainstrike's: 12 px per level, half the chevron's
-//! target, where brainstrike has 20 px. At the default 300 px width a name
+//! The indent is not brainstrike's: 12 px per level, where brainstrike has
+//! 20 px. At the default 300 px width a name
 //! five levels down keeps about 80 px, where 20 px left it 50 px: too few
 //! characters to tell files apart.
 //!
-//! In light mode hover is the muted background at full strength, not the
-//! spec's half, which does not show on the light background. The focus ring is the theme's ring colour (brainstrike's
-//! foreground at half strength), 2 px with a 4 px radius, kept 2 px in from
-//! the pane's edge and the divider.
+//! Hover is the sidebar's accent, faded. The focus ring is the theme's ring
+//! colour (brainstrike's foreground at half strength), kept 4 px in from the
+//! pane's edge and the divider.
 
 use std::rc::Rc;
 

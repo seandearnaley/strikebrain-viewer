@@ -675,7 +675,7 @@ fn render_top_file_row(
     let menu_open = Rc::clone(on_open);
     let hover = Rc::clone(on_hover);
     let menu_abs = abs.clone();
-    let open_handler: crate::context_menu::ReindexHandler =
+    let open_handler: crate::context_menu::MenuHandler =
         Rc::new(move |cx: &mut App| menu_open(menu_abs.clone(), cx));
     let ctx_abs = abs.clone();
     let menu_state = state.clone();

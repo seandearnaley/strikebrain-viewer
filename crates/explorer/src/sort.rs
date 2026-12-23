@@ -22,7 +22,7 @@ pub enum SortKey {
     /// Extension (natural order), then name.
     Type,
     /// Bytes, then name. Folders compare by the sum of their files. Before
-    /// a scanned tree has sizes, every size counts as 0.
+    /// a scanned tree has sizes, those last measured count, or else 0.
     Size,
 }
 
@@ -111,7 +111,7 @@ pub(crate) struct DisplayOrder {
     /// `None` for the tree's own order, which needs no copy.
     permuted: Option<Permuted>,
     /// For a Size order built before every folder of the tree had sizes
-    /// (missing sizes count as 0): how many had them. It is stale once
+    /// (the last measured count, or else 0): how many had them. It is stale once
     /// more do.
     awaiting_sizes: Option<usize>,
 }
@@ -211,7 +211,8 @@ impl DisplayOrder {
     }
 }
 
-/// Each node's sort key: see [`Rank::key`]. A size not yet read is 0.
+/// Each node's sort key: see [`Rank::key`]. A size not yet read is the one
+/// last measured, or 0.
 fn keys(tree: &Tree, key: SortKey) -> Vec<u64> {
     match key {
         SortKey::Name => (0..tree.node_count()).map(|i| i as u64).collect(),

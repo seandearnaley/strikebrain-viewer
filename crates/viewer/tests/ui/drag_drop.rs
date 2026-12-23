@@ -639,7 +639,7 @@ fn reordering_top_level_folders_persists_and_external_drop_inserts_at_line(
         folder_names(cx, &view),
         vec![name_c, name_d, name_a, name_b, name_e]
     );
-    // Smoke check that rendered labels start with C then D.
+    // The first row drawn is C.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let rendered = labels(window);
