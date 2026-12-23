@@ -1,0 +1,25 @@
+# cargo-mutants: https://mutants.rs/config.html
+# Scope default mutation runs to pure engine and non-UI viewer logic; pass
+# `--file` or `--in-diff` to narrow further (for example `just mutants -p explorer`).
+test_tool = "nextest"
+examine_globs = [
+    "crates/explorer/src/**/*.rs",
+    "crates/viewer/src/audio.rs",
+    "crates/viewer/src/audio/**/*.rs",
+    "crates/viewer/src/persist.rs",
+    "crates/viewer/src/persist/**/*.rs",
+    "crates/viewer/src/search.rs",
+    "crates/viewer/src/search/**/*.rs",
+    "crates/viewer/src/update.rs",
+    "crates/viewer/src/update/**/*.rs",
+    "crates/viewer/src/video.rs",
+    "crates/viewer/src/video/**/*.rs",
+]
+exclude_globs = [
+    "**/tests.rs",
+    "**/tests/**",
+    "crates/viewer/src/search/parity_bench.rs",
+    "crates/viewer/src/update/test_server.rs",
+]
+timeout_multiplier = 3.0
+minimum_test_timeout = 30

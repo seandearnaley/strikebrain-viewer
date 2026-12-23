@@ -25,6 +25,8 @@ Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
 | Format, spelling and Clippy (the pre-commit hook) | `just lint` |
 | Apply rustfmt and Clippy fixes | `just fix` |
 | Engine coverage; fails under 90% of lines | `just cov` |
+| Line coverage report for viewer's non-UI logic (`audio`, `persist`, `search`, `update`, `video`); not part of `check` | `just cov-viewer` |
+| Mutation testing over engine and non-UI viewer logic (`.cargo/mutants.toml`); not part of `check` | `just mutants [args]` |
 | Engine benchmarks against the budgets; not part of `check` (`EXPLORER_SCAN_ROOT=<large folder>` adds real scans) | `just bench [group]` |
 | Run the app | `just run` |
 | See the app without a window: key states as PNG images in `target/shots/` | `just shot` |
@@ -121,6 +123,7 @@ Pinned like the toolchain; upgrading one is its own change. `just setup` install
 | cargo-deny | 0.22.3 | `deny.toml` |
 | cargo-auditable | 0.7.8 | `justfile` (release builds) |
 | zizmor | 1.33.1 | `justfile` (`lint`) |
+| cargo-mutants | 27.1.0 | `.cargo/mutants.toml`, `justfile` (`mutants`) |
 | bacon | 3.27.0 | `bacon.toml` |
 
 ## Build times
