@@ -12,8 +12,9 @@
 //! is one entry. The file carries a schema version: version 1, from before
 //! several folders, still loads, as one folder; a file that is missing,
 //! unreadable, malformed or of another version is ignored and the app
-//! starts fresh. Writes go to a temporary file, synced to disk, that is
-//! renamed over the old one, so a reader never sees half a file.
+//! starts fresh, keeping that file beside the one that replaces it. Writes
+//! go to a temporary file, synced to disk, that is renamed over the old
+//! one, so a reader never sees half a file.
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
@@ -517,6 +518,9 @@ struct Written {
     next: u64,
     /// A hash of the bytes last written or read.
     hash: Option<u64>,
+    /// The file there holds something the last load could not use: a newer
+    /// build's state, or a damaged one. It is kept, not written over.
+    unusable: bool,
 }
 
 impl StateStore {
@@ -561,19 +565,34 @@ impl StateStore {
         folder.join(format!(".state.json.{}.tmp", std::process::id()))
     }
 
-    /// The files this store writes: the state file and its temporary name.
+    /// Where a state file that could not be used goes: beside it, in place
+    /// of one kept earlier.
+    fn backup(&self) -> PathBuf {
+        self.path.with_added_extension("bak")
+    }
+
+    /// The files this store writes: the state file, its temporary name and
+    /// its backup.
     pub(crate) fn own_files(&self) -> Vec<PathBuf> {
-        vec![self.path.clone(), self.temporary()]
+        vec![self.path.clone(), self.temporary(), self.backup()]
     }
 
     /// The saved state, or `None` if there is none usable: missing,
-    /// unreadable, malformed, or of another version.
+    /// unreadable, malformed, or of another version. The next write keeps
+    /// a file that is there and could not be used.
     #[must_use]
     pub fn load(&self) -> Option<Saved> {
-        let bytes = fs::read(&self.path).ok()?;
-        let saved = decode(&bytes)?;
-        self.lock().hash = Some(hash(&bytes));
-        Some(saved)
+        let bytes = fs::read(&self.path).ok();
+        let saved = bytes.as_deref().and_then(decode);
+        let mut written = self.lock();
+        if saved.is_some() {
+            written.hash = bytes.as_deref().map(hash);
+        }
+        // A folder named by mistake is not moved, and an empty file has
+        // nothing to keep.
+        written.unusable = saved.is_none()
+            && fs::metadata(&self.path).is_ok_and(|file| file.is_file() && file.len() > 0);
+        saved
     }
 
     /// A ticket for a save about to be taken: saves are written only in
@@ -591,7 +610,8 @@ impl StateStore {
     ///
     /// # Errors
     ///
-    /// If the folder cannot be made or the file cannot be written.
+    /// If the folder cannot be made, the file cannot be written, or one that
+    /// could not be used cannot be kept: it then stays where it is.
     pub(crate) fn write(&self, ticket: u64, saved: &Saved) -> io::Result<bool> {
         // Held while writing, so two saves never interleave on disk.
         let mut written = self.lock();
@@ -609,14 +629,28 @@ impl StateStore {
         let temporary = self.temporary();
         // On disk before the rename, so a crash leaves the old file or the
         // new one, never an empty one; on failure, no stray temporary file.
-        let replaced =
-            write_synced(&temporary, &bytes).and_then(|()| fs::rename(&temporary, &self.path));
+        let replaced = write_synced(&temporary, &bytes)
+            .and_then(|()| self.keep_unusable(&mut written))
+            .and_then(|()| fs::rename(&temporary, &self.path));
         if let Err(err) = replaced {
             let _removed = fs::remove_file(&temporary);
             return Err(err);
         }
         written.hash = Some(hash);
         Ok(true)
+    }
+
+    /// Moves the state file aside if it could not be used.
+    fn keep_unusable(&self, written: &mut Written) -> io::Result<()> {
+        if written.unusable {
+            match fs::rename(&self.path, self.backup()) {
+                // Removed since: nothing to keep.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                moved => moved?,
+            }
+            written.unusable = false;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Written> {

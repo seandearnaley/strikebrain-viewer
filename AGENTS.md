@@ -80,7 +80,7 @@ nextest reports a test as slow after 10 s and kills it after 30 s (`.config/next
 
 ## Saved state and live refresh
 
-- The app saves its state to `~/Library/Application Support/ai.brainstrike.viewer/state.json` (the platform config folder, through `directories`; `crates/viewer/src/persist.rs`). `STRIKEBRAIN_VIEWER_STATE=<file>` points a run elsewhere, for example `STRIKEBRAIN_VIEWER_STATE=/tmp/s.json just run`, so trying a build never touches your own state.
+- The app saves its state to `~/Library/Application Support/ai.brainstrike.viewer/state.json` (the platform config folder, through `directories`; `crates/viewer/src/persist.rs`). `STRIKEBRAIN_VIEWER_STATE=<file>` points a run elsewhere, for example `STRIKEBRAIN_VIEWER_STATE=/tmp/s.json just run`, so trying a build never touches your own state. A file the app cannot read, such as a newer build's, moves to `state.json.bak` at the first save.
 - Tests never touch it: `AppView::new` saves nothing and follows nothing. Tests that save pass `Session { store: Some(StateStore::at(<temp>/state.json)), .. }` to `AppView::with_session`, or a store to `open_main_window`. The bundle identifier lives in `persist::APP_ID` and in `crates/viewer/bundle/Info.plist`; a unit test keeps them equal.
 - Saves are timed on GPUI's clock: in a test, `cx.executor().advance_clock(SAVE_DELAY)` then `run_until_parked` writes a pending save; `cx.quit()` runs the quit save.
 - The file holds a list of folders (`"version": 2`, `persist/format.rs`) and `explorer_hidden` beside `explorer_width`; a version 1 file, from before several folders, still loads as one folder. Files opened on their own are never saved. Read it back in a test with `StateStore::at(path).load()` rather than matching its text.

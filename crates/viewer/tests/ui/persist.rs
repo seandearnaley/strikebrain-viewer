@@ -437,7 +437,8 @@ fn a_saved_folder_that_is_gone_or_a_broken_file_opens_empty(cx: &mut TestAppCont
     // It was dropped: nothing of it is saved.
     assert_eq!(saved(&path).view.folders, []);
 
-    // A file that is not a state: the same, and it is replaced on quit.
+    // A file that is not a state: the same, and it is replaced on quit, but
+    // kept beside the new one.
     write(state_dir.path(), "state.json", "{ not json");
     let mut cx = cx.new_app();
     let (_, view) = launch(&mut cx, &[], &StateStore::at(&path));
@@ -445,6 +446,8 @@ fn a_saved_folder_that_is_gone_or_a_broken_file_opens_empty(cx: &mut TestAppCont
     cx.quit();
     let replaced = std::fs::read_to_string(&path).unwrap();
     assert!(replaced.contains("\"version\": 2"), "{replaced}");
+    let kept = std::fs::read_to_string(state_dir.path().join("state.json.bak"));
+    assert_eq!(kept.unwrap(), "{ not json");
 }
 
 #[gpui_kit::test]
