@@ -873,6 +873,11 @@ impl Gallery {
             (true, true) => Focus::Ringed,
         })
         .at(at.0, at.1)
+        .drag(
+            (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute()).then(|| {
+                crate::drag::DraggedItems::for_node(self.state.clone(), generation, id, false)
+            }),
+        )
         .context_menu(move |menu, _, cx| {
             crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
         });

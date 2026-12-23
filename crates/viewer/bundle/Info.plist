@@ -44,6 +44,7 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.folder</string>
+				<string>public.volume</string>
 			</array>
 		</dict>
 		<dict>

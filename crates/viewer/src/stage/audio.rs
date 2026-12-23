@@ -45,6 +45,7 @@ pub(crate) struct AudioView {
     decoded: Option<DecodedAudio>,
     heatmap: Option<SemanticHeatmap>,
     waveform_bounds: Rc<Cell<Bounds<Pixels>>>,
+    scrubbing: bool,
     volume: Entity<SliderState>,
     _volume_sub: Subscription,
     playhead_task: Option<Task<()>>,
@@ -79,6 +80,7 @@ impl AudioView {
             decoded: None,
             heatmap: None,
             waveform_bounds: Rc::new(Cell::new(Bounds::default())),
+            scrubbing: false,
             volume,
             _volume_sub: volume_sub,
             playhead_task: None,
@@ -106,6 +108,7 @@ impl AudioView {
         self.name = name;
         self.file_size = file_size;
         self.decoded = Some(decoded);
+        self.scrubbing = false;
         if should_play {
             self.start_playhead_ticker(cx);
         } else {
@@ -125,6 +128,7 @@ impl AudioView {
         self.path = None;
         self.decoded = None;
         self.heatmap = None;
+        self.scrubbing = false;
         self.playhead_task = None;
         cx.notify();
     }
@@ -389,14 +393,32 @@ impl Render for AudioView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.scrubbing = true;
                     this.seek_at_x(ev.position.x, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if !this.scrubbing {
+                    return;
+                }
                 if ev.pressed_button == Some(MouseButton::Left) {
                     this.seek_at_x(ev.position.x, cx);
+                } else {
+                    this.scrubbing = false;
                 }
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.scrubbing = false;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.scrubbing = false;
+                }),
+            )
             .child(waveform_canvas);
 
         let play_icon = if playing {

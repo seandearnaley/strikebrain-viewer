@@ -8511,6 +8511,7 @@ dependencies = [
  "libc",
  "markdown",
  "notify",
+ "objc2-foundation 0.3.2",
  "percent-encoding",
  "rubato",
  "rusqlite",

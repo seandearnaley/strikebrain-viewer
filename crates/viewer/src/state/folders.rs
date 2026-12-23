@@ -344,7 +344,7 @@ impl AppState {
         waiting: Vec<SavedFolder>,
         cx: &mut Context<Self>,
     ) {
-        self.open_asked(paths, waiting, false, cx);
+        self.open_asked(paths, waiting, false, None, cx);
     }
 
     pub fn open_paths(
@@ -353,7 +353,32 @@ impl AppState {
         waiting: Vec<SavedFolder>,
         cx: &mut Context<Self>,
     ) {
-        self.open_asked(paths, waiting, true, cx);
+        self.open_asked(paths, waiting, true, None, cx);
+    }
+
+    /// Opens `paths`, inserting any newly added top-level folders before
+    /// top-level slot `insert_at` when dropped onto the explorer tree (`STR-53`).
+    pub fn open_paths_at(
+        &mut self,
+        paths: Vec<PathBuf>,
+        insert_at: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_asked(paths, Vec::new(), true, insert_at, cx);
+    }
+
+    fn folders_insert_index(&self, slot: usize) -> usize {
+        let Some(explorer) = self.explorer.as_ref() else {
+            return self.folders.len();
+        };
+        let Some(target) = explorer.tree().folders().nth(slot) else {
+            return self.folders.len();
+        };
+        let target_path = explorer.tree().abs_path(target);
+        self.folders
+            .iter()
+            .position(|f| f.path == target_path)
+            .unwrap_or(self.folders.len())
     }
 
     /// Queues `paths` for off-UI-thread canonicalization and file/folder classification
@@ -365,6 +390,7 @@ impl AppState {
         paths: Vec<PathBuf>,
         waiting: Vec<SavedFolder>,
         announce: bool,
+        insert_at: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         if paths.is_empty() {
@@ -391,6 +417,8 @@ impl AppState {
                 reveals,
             },
         );
+
+        let mut insert_cursor = insert_at.map(|slot| self.folders_insert_index(slot));
 
         for (index, raw_path) in paths.into_iter().enumerate() {
             // Fast path with zero fs I/O: exact match against an already-open folder.
@@ -435,7 +463,13 @@ impl AppState {
                 announce,
                 batch: Some((batch_id, index)),
             });
-            self.folders.push(folder);
+            if let Some(pos) = insert_cursor.as_mut() {
+                let clamped = (*pos).min(self.folders.len());
+                self.folders.insert(clamped, folder);
+                *pos = clamped + 1;
+            } else {
+                self.folders.push(folder);
+            }
             self.start_scan(key, mode, cx);
             if rescan && let Some(folder) = self.folder_mut(key) {
                 folder.rescan_pending = true;
@@ -877,15 +911,61 @@ impl AppState {
         explorer.tree().find_from(top, &names.join("/"))
     }
 
-    /// Opens the folders above `id` and makes it the focus row.
+    /// Opens the folders above `id` and makes it the focus row. If an active
+    /// filter hides `id`, clears the filter first so the requested folder or
+    /// file is always shown (`STR-57`).
     pub(super) fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        let Some(explorer) = self.explorer.as_mut() else {
-            return;
+        let row = if let Some(row) = self.explorer.as_mut().and_then(|e| e.reveal(id)) {
+            Some(row)
+        } else if self.filter_asked()
+            || self
+                .explorer
+                .as_ref()
+                .is_some_and(Explorer::is_filter_active)
+        {
+            self.clear_filter_now(cx);
+            self.explorer.as_mut().and_then(|e| e.reveal(id))
+        } else {
+            None
         };
-        if let Some(row) = explorer.reveal(id) {
+        if let Some(row) = row {
             self.set_focus(id, row);
             self.rows_replaced(cx);
         }
+    }
+
+    /// Reorders top-level folder `top` before slot `to_slot` (`0..=folders.len()`),
+    /// preserving checks, open folders, selection, and saving the new order (`STR-53`).
+    pub fn move_folder(&mut self, top: NodeId, to_slot: usize, cx: &mut Context<Self>) -> bool {
+        if !self.is_folder_row(top) {
+            return false;
+        }
+        let (current, before) = (self.current, self.before());
+        let Some(explorer) = self.explorer.as_mut() else {
+            return false;
+        };
+        let Some((map, next_current)) = explorer.move_folder(top, to_slot, current) else {
+            return false;
+        };
+        let ordered_paths: Vec<PathBuf> = explorer
+            .tree()
+            .folders()
+            .map(|id| explorer.tree().abs_path(id))
+            .collect();
+        let mut remaining = std::mem::take(&mut self.folders);
+        for path in &ordered_paths {
+            if let Some(pos) = remaining.iter().position(|f| &f.path == path) {
+                self.folders.push(remaining.remove(pos));
+            }
+        }
+        self.folders.extend(remaining);
+        self.current = next_current;
+        self.focus = self.focus.and_then(|focus| map.get(focus));
+        self.tile = self.tile.and_then(|tile| map.get(tile));
+        self.tree_replaced();
+        self.selection_changed();
+        self.landed_keeping(before, &map, cx);
+        true
     }
 
     /// After the folder at `path` landed: each folder asked for inside it
@@ -898,7 +978,7 @@ impl AppState {
     ) {
         for (path, saved) in asked {
             // Announced when it was asked for, unless the launch asked.
-            self.open_asked(vec![path], saved.into_iter().collect(), false, cx);
+            self.open_asked(vec![path], saved.into_iter().collect(), false, None, cx);
         }
     }
 

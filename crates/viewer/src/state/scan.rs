@@ -17,7 +17,7 @@ use explorer::{
     CacheMode, Explorer, IdMap, Kind, NodeId, SavedFolder, ScanError, ScanOptions, SortKey, Tree,
     TreeError, read_sizes,
 };
-use gpui_kit::{AppContext as _, Context, SharedString};
+use gpui_kit::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
 
 use super::AppState;
 use super::folders::{ScanActivity, ScanPhase};
@@ -171,23 +171,10 @@ impl AppState {
         // Each task ends early with an error only when the state is gone.
         folder.slow_task = Some(Self::spawn_slow_monitor(key, generation, reported, cx));
         folder.scan_task = Some(cx.spawn(async move |this, cx| {
-            let scan_root = if needs_resolve {
-                let (resolved, is_file) = cx
-                    .background_spawn(async move {
-                        let resolved = crate::persist::resolve(&root);
-                        let is_file = resolved.is_file();
-                        (resolved, is_file)
-                    })
-                    .await;
-                let proceed = this.update(cx, |this, cx| {
-                    this.reconcile_resolved_path(key, generation, resolved, is_file, cx)
-                })?;
-                let Some(resolved) = proceed else {
-                    return Ok(());
-                };
-                resolved
-            } else {
-                root
+            let Some(scan_root) =
+                resolve_scan_root(&this, key, generation, root, needs_resolve, cx).await?
+            else {
+                return Ok(());
             };
             let worker_cancel = Arc::clone(&cancel);
             let scanned = cx
@@ -390,6 +377,15 @@ impl AppState {
             // Checks saved for it can put a file on a blank stage, a change
             // the person did not make.
             Some(top) if first && !settling => {
+                if self.explorer.as_ref().and_then(|e| e.row_of(top)).is_none()
+                    && (self.filter_asked()
+                        || self
+                            .explorer
+                            .as_ref()
+                            .is_some_and(Explorer::is_filter_active))
+                {
+                    self.clear_filter_now(cx);
+                }
                 let row = self.explorer.as_ref().and_then(|e| e.row_of(top));
                 if let Some(row) = row {
                     self.set_focus(top, row);
@@ -590,6 +586,67 @@ impl AppState {
         self.current = None;
         self.selected = 0;
     }
+}
+
+/// Resolves `root` off the UI thread (including macOS Finder aliases without UI
+/// or mounting, `STR-60`) and reconciles newly added folders before scanning.
+/// Returns `Ok(None)` if the scan was cancelled, deduplicated, or reported a
+/// broken alias error.
+async fn resolve_scan_root(
+    this: &WeakEntity<AppState>,
+    key: u64,
+    generation: u64,
+    root: PathBuf,
+    needs_resolve: bool,
+    cx: &mut AsyncApp,
+) -> gpui_kit::Result<Option<PathBuf>> {
+    let mut alias_error: Option<String> = None;
+    let scan_root = if needs_resolve {
+        let resolved_open = cx
+            .background_spawn(async move {
+                match crate::persist::resolve_open_path(&root) {
+                    crate::persist::ResolvedOpen::Path(resolved) => {
+                        let is_file = resolved.is_file();
+                        Ok((resolved, is_file))
+                    }
+                    crate::persist::ResolvedOpen::BrokenAlias { path, error } => Err((path, error)),
+                }
+            })
+            .await;
+        let (resolved, is_file) = match resolved_open {
+            Ok((resolved, is_file)) => (resolved, is_file),
+            Err((path, error)) => {
+                alias_error = Some(error);
+                (path, false)
+            }
+        };
+        let proceed = this.update(cx, |this, cx| {
+            this.reconcile_resolved_path(key, generation, resolved, is_file, cx)
+        })?;
+        let Some(resolved) = proceed else {
+            return Ok(None);
+        };
+        resolved
+    } else {
+        let resolved_open = cx
+            .background_spawn(async move { crate::persist::resolve_open_path(&root) })
+            .await;
+        match resolved_open {
+            crate::persist::ResolvedOpen::Path(resolved) => resolved,
+            crate::persist::ResolvedOpen::BrokenAlias { path, error } => {
+                alias_error = Some(error);
+                path
+            }
+        }
+    };
+    if let Some(error) = alias_error {
+        let err = ScanError::Root(std::io::Error::other(error));
+        this.update(cx, |this, cx| {
+            this.finish_scan(key, generation, Err(err), cx);
+        })?;
+        return Ok(None);
+    }
+    Ok(Some(scan_root))
 }
 
 /// The operating system's message alone: Rust's `io::Error` ends it with

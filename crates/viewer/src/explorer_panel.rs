@@ -11,6 +11,7 @@ mod filter_bar;
 mod selection_bar;
 mod smart_views;
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -25,11 +26,14 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    UniformListScrollHandle, Window, div, point, prelude::*, px, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px,
+    uniform_list,
 };
+
+use crate::drag::DraggedItems;
 
 use crate::keys::{
     AddFolder, ClearFilter, Collapse, EXPLORER, EXPLORER_BODY, Expand, FocusFirst, FocusLast,
@@ -55,6 +59,15 @@ pub(crate) enum ExplorerFocus {
     Tree,
 }
 
+/// Target top-level folder insertion line during a folder reorder or external drop (`STR-53`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DropIndicator {
+    /// Top-level folder insertion slot (`0..=folders.len()`).
+    slot: usize,
+    /// Visible row boundary where the horizontal indicator line draws (`0..=rows.len()`).
+    row_index: usize,
+}
+
 /// The explorer pane. Owns keyboard focus for the tree, the filter input's
 /// state and the tree's scroll position; everything else lives in
 /// [`AppState`].
@@ -64,6 +77,10 @@ pub(crate) struct ExplorerPanel {
     stage_focus: FocusHandle,
     filter: Entity<InputState>,
     scroll: UniformListScrollHandle,
+    /// Rendered bounds of `#tree`, used to map drop coordinates to folder slots (`STR-53`).
+    tree_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Active top-level insertion line while dragging a folder or external drop over `#tree`.
+    drop_indicator: Option<DropIndicator>,
     /// Whether the focus ring shows: set by a key press that moves or lands
     /// focus in the tree, cleared by any pointer press in the pane.
     ring: bool,
@@ -170,6 +187,8 @@ impl ExplorerPanel {
             stage_focus,
             filter,
             scroll,
+            tree_bounds: Rc::new(Cell::new(Bounds::default())),
+            drop_indicator: None,
             ring: false,
             hovered: None,
             content,
@@ -429,6 +448,97 @@ impl ExplorerPanel {
         }
     }
 
+    /// Updates the top-level folder insertion indicator while an external file
+    /// drag hovers over the window (`STR-53`).
+    pub(crate) fn update_external_drop(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let next = self.drop_indicator_at(position, None, cx);
+        if next != self.drop_indicator {
+            self.drop_indicator = next;
+            cx.notify();
+        }
+    }
+
+    /// Clears any active folder drop indicator.
+    pub(crate) fn clear_external_drop(&mut self, cx: &mut Context<Self>) {
+        if self.drop_indicator.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Returns the top-level folder insertion slot for an external drop at
+    /// `position` (if inside `#tree`), clearing the indicator.
+    pub(crate) fn take_external_drop_slot(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let slot = self
+            .drop_indicator_at(position, None, cx)
+            .or(self.drop_indicator)
+            .map(|indicator| indicator.slot);
+        if self.drop_indicator.take().is_some() {
+            cx.notify();
+        }
+        slot
+    }
+
+    fn drop_indicator_at(
+        &self,
+        position: Point<Pixels>,
+        moving_folder: Option<NodeId>,
+        cx: &App,
+    ) -> Option<DropIndicator> {
+        let explorer = self.state.read(cx).explorer()?;
+        drop_indicator_for(
+            position,
+            self.tree_bounds.get(),
+            &self.scroll,
+            explorer,
+            moving_folder,
+        )
+    }
+
+    fn render_drop_indicator(&self, rows: usize, cx: &App) -> Option<AnyElement> {
+        let indicator = self.drop_indicator?;
+        let bounds = self.tree_bounds.get();
+        if bounds.size.height <= px(1.) {
+            return None;
+        }
+        let h = row_height(&self.scroll, rows).unwrap_or(px(28.));
+        let scroll_y = self.scroll.0.borrow().base_handle.offset().y;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "visible row index converts cleanly to pixel offset"
+        )]
+        let raw_y = h * (indicator.row_index as f32) + scroll_y;
+        let max_y = (bounds.size.height - px(2.)).max(px(0.));
+        let y = raw_y.clamp(px(0.), max_y);
+        let color = cx.theme().primary;
+
+        Some(
+            div()
+                .id("drop-indicator")
+                .test_support()
+                .absolute()
+                .left_2()
+                .right_2()
+                .top(y)
+                .h(px(2.))
+                .rounded_full()
+                .bg(color)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-3.))
+                        .top(px(-2.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(color),
+                )
+                .into_any_element(),
+        )
+    }
+
     // Rendering
 
     fn render_rows(
@@ -485,6 +595,12 @@ impl ExplorerPanel {
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     this.hover(id, *hovered, cx);
                 }))
+                .drag(
+                    (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute())
+                        .then(|| {
+                            DraggedItems::for_node(state_entity.clone(), generation, id, folder)
+                        }),
+                )
                 .context_menu(move |menu, _, cx| {
                     crate::context_menu::build_node_menu(
                         menu,
@@ -512,7 +628,19 @@ impl ExplorerPanel {
         selected: usize,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let empty_filter = explorer.rows().is_empty() && explorer.is_filter_active();
+        let rows_len = explorer.rows().len();
+        let empty_filter = rows_len == 0 && explorer.is_filter_active();
+        let bounds_slot = Rc::clone(&self.tree_bounds);
+        let bounds_probe = canvas(
+            move |bounds, _, _| {
+                bounds_slot.set(bounds);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0();
+        let indicator = self.render_drop_indicator(rows_len, cx);
+
         let tree = div()
             .id("tree")
             .test_support()
@@ -534,6 +662,7 @@ impl ExplorerPanel {
             .on_action(cx.listener(Self::remove_folder))
             .relative()
             .size_full()
+            .child(bounds_probe)
             .map(|tree| {
                 if empty_filter {
                     tree.child(Self::render_filter_empty(cx))
@@ -541,7 +670,7 @@ impl ExplorerPanel {
                     tree.child(
                         uniform_list(
                             "rows",
-                            explorer.rows().len(),
+                            rows_len,
                             cx.processor(|this, range, window, cx| {
                                 this.render_rows(range, window, cx)
                             }),
@@ -552,13 +681,35 @@ impl ExplorerPanel {
                     )
                     .vertical_scrollbar(&self.scroll)
                 }
-            });
+            })
+            .children(indicator);
 
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
+            .on_drag_move::<DraggedItems>(cx.listener(
+                |this, event: &DragMoveEvent<DraggedItems>, _, cx| {
+                    let Some(top_id) = event.drag(cx).reorder_folder else {
+                        return;
+                    };
+                    let next = this.drop_indicator_at(event.event.position, Some(top_id), cx);
+                    if next != this.drop_indicator {
+                        this.drop_indicator = next;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop::<DraggedItems>(cx.listener(|this, dragged: &DraggedItems, _, cx| {
+                let indicator = this.drop_indicator.take();
+                if let (Some(top_id), Some(indicator)) = (dragged.reorder_folder, indicator) {
+                    this.state.update(cx, |state, cx| {
+                        let _moved = state.move_folder(top_id, indicator.slot, cx);
+                    });
+                }
+                cx.notify();
+            }))
             .child(tree)
             .when(selected > 0, |area| {
                 area.child(SelectionBar::new(
@@ -781,13 +932,98 @@ fn rows_between(from: usize, to: usize) -> f32 {
     clippy::cast_precision_loss,
     reason = "a row count past 2^24 only blurs a fraction of a row"
 )]
-fn row_height(scroll: &UniformListScrollHandle, rows: usize) -> Option<gpui_kit::Pixels> {
+fn row_height(scroll: &UniformListScrollHandle, rows: usize) -> Option<Pixels> {
     let size = scroll.0.borrow().last_item_size?;
     (rows > 0).then(|| size.contents.height / rows as f32)
 }
 
+/// Maps a window-space pointer `position` inside `tree_bounds` to the nearest
+/// top-level folder insertion slot and visible row boundary (`STR-53`).
+fn drop_indicator_for(
+    position: Point<Pixels>,
+    tree_bounds: Bounds<Pixels>,
+    scroll: &UniformListScrollHandle,
+    explorer: &Explorer,
+    moving_folder: Option<NodeId>,
+) -> Option<DropIndicator> {
+    if tree_bounds.size.width <= px(1.)
+        || tree_bounds.size.height <= px(1.)
+        || !tree_bounds.contains(&position)
+    {
+        return None;
+    }
+    let tree = explorer.tree();
+    let tops: Vec<NodeId> = tree.folders().collect();
+    let rows = explorer.rows();
+    if tops.is_empty() || rows.is_empty() {
+        return None;
+    }
+
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for (row_ix, &id) in rows.iter().enumerate() {
+        if tree.parent(id) == Some(NodeId::ROOT)
+            && let Some(slot) = tops.iter().position(|&top| top == id)
+        {
+            if let Some(prev) = spans.last_mut() {
+                prev.2 = row_ix;
+            }
+            spans.push((slot, row_ix, rows.len()));
+        }
+    }
+    let first = *spans.first()?;
+
+    let h = row_height(scroll, rows.len()).unwrap_or(px(28.));
+    let scroll_y = scroll.0.borrow().base_handle.offset().y;
+    let y_content = (position.y - tree_bounds.origin.y) - scroll_y;
+    let row_pos = y_content.as_f32() / h.as_f32().max(1.0);
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "visible row index converts cleanly to f32 for midpoint comparison"
+    )]
+    let candidate = if row_pos <= first.1 as f32 + 0.5 {
+        DropIndicator {
+            slot: first.0,
+            row_index: first.1,
+        }
+    } else {
+        let mut chosen = DropIndicator {
+            slot: tops.len(),
+            row_index: rows.len(),
+        };
+        for &(slot, start, end) in &spans {
+            if row_pos < start as f32 + 0.5 {
+                chosen = DropIndicator {
+                    slot,
+                    row_index: start,
+                };
+                break;
+            }
+            if row_pos < end as f32 {
+                chosen = DropIndicator {
+                    slot: slot + 1,
+                    row_index: end,
+                };
+                break;
+            }
+        }
+        chosen
+    };
+
+    if let Some(moving) = moving_folder
+        && let Some(from) = tops.iter().position(|&top| top == moving)
+        && (candidate.slot == from || candidate.slot == from + 1)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
 impl Render for ExplorerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.drop_indicator.is_some() && !cx.has_active_drag() {
+            self.drop_indicator = None;
+        }
         let panel = v_flex()
             .size_full()
             .bg(cx.theme().sidebar)

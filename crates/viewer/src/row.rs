@@ -32,13 +32,14 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    AccessibleAction, AnyView, App, AppContext as _, Context, Empty, Font, FontWeight, IntoElement,
-    MouseButton, ParentElement as _, Pixels, Rems, Render, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement, Styled as _, TestSupportExt as _, Toggled, Window, container_query,
-    div, font, prelude::*, px, rems,
+    AccessibleAction, AnyView, App, AppContext as _, Context, Empty, Font, FontWeight, Hsla,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Rems, Render, RenderOnce, Role,
+    SharedString, StatefulInteractiveElement, Styled as _, TestSupportExt as _, Toggled, Window,
+    container_query, div, font, prelude::*, px, rems,
 };
 
 use crate::columns::{self, Columns};
+use crate::drag::DraggedItems;
 use crate::state::RowAction;
 use crate::theme::TABULAR_FIGURES;
 
@@ -113,6 +114,7 @@ pub(crate) struct TreeRow {
     on_event: RowHandler,
     on_hover: Option<HoverHandler>,
     context_menu: Option<MenuBuilder>,
+    drag: Option<DraggedItems>,
 }
 
 impl TreeRow {
@@ -145,7 +147,14 @@ impl TreeRow {
             on_event: Rc::new(on_event),
             on_hover: None,
             context_menu: None,
+            drag: None,
         }
+    }
+
+    /// Attaches drag-out and (for top-level folders) drag-reorder payload to the row.
+    pub(crate) fn drag(mut self, drag: Option<DraggedItems>) -> Self {
+        self.drag = drag;
+        self
     }
 
     /// Attaches a right-click context menu builder to the row.
@@ -236,6 +245,7 @@ impl RenderOnce for TreeRow {
         let tooltip = self.tooltip.clone();
         let on_hover = self.on_hover.clone();
         let context_menu = self.context_menu.clone();
+        let drag = self.drag.clone();
 
         let row = div()
             .id(("row", self.id.index()))
@@ -269,6 +279,10 @@ impl RenderOnce for TreeRow {
             .on_click(move |event, window, cx| {
                 on_click(&row_click_action(event, cx), window, cx);
             })
+            .when_some(drag, |row, drag| {
+                row.on_drag(drag, crate::drag::preview)
+                    .external_drag_payload(crate::drag::external_payload)
+            })
             .when_some(on_hover, |row, on_hover| {
                 row.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
             })
@@ -276,37 +290,7 @@ impl RenderOnce for TreeRow {
                 row.aria_description(tooltip.clone())
                     .tooltip(move |window, cx| build_tooltip(tooltip.clone(), window, cx))
             })
-            .child(
-                div()
-                    .size_full()
-                    .child(container_query(move |size, window, cx| {
-                        let columns = Columns::for_width(size.width, window.rem_size());
-                        let shifts = BaselineShifts::new(window, cx);
-                        div().size_full().px_1().py(px(1.)).child(
-                            div()
-                                .relative()
-                                .size_full()
-                                .rounded(radius)
-                                .overflow_hidden()
-                                .map(|pill| {
-                                    if current {
-                                        pill.bg(accent)
-                                    } else {
-                                        pill.hover(|style| style.bg(hover))
-                                    }
-                                })
-                                .when_some(
-                                    columns
-                                        .size
-                                        .then_some(self.size_bps)
-                                        .flatten()
-                                        .filter(|&bps| bps >= 50 && !current),
-                                    |pill, bps| pill.child(size_bar(self.kind, bps, cx)),
-                                )
-                                .child(self.body(columns, shifts, cx)),
-                        )
-                    })),
-            )
+            .child(self.render_pill(current, accent, hover, radius))
             .when(focus == Focus::Ringed, |row| {
                 row.child(focus_ring(ring, radius))
             });
@@ -317,6 +301,46 @@ impl RenderOnce for TreeRow {
         } else {
             row.into_any_element()
         }
+    }
+}
+
+impl TreeRow {
+    fn render_pill(
+        self,
+        current: bool,
+        accent: Hsla,
+        hover: Hsla,
+        radius: Pixels,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(container_query(move |size, window, cx| {
+                let columns = Columns::for_width(size.width, window.rem_size());
+                let shifts = BaselineShifts::new(window, cx);
+                div().size_full().px_1().py(px(1.)).child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .rounded(radius)
+                        .overflow_hidden()
+                        .map(|pill| {
+                            if current {
+                                pill.bg(accent)
+                            } else {
+                                pill.hover(|style| style.bg(hover))
+                            }
+                        })
+                        .when_some(
+                            columns
+                                .size
+                                .then_some(self.size_bps)
+                                .flatten()
+                                .filter(|&bps| bps >= 50 && !current),
+                            |pill, bps| pill.child(size_bar(self.kind, bps, cx)),
+                        )
+                        .child(self.body(columns, shifts, cx)),
+                )
+            }))
     }
 }
 
@@ -353,7 +377,7 @@ fn size_bar(kind: Kind, bps: u16, cx: &App) -> impl IntoElement + use<> {
         .bg(bar_color)
 }
 
-fn focus_ring(ring: gpui_kit::Hsla, radius: Pixels) -> impl IntoElement {
+fn focus_ring(ring: Hsla, radius: Pixels) -> impl IntoElement {
     div()
         .id("ring")
         .test_support()

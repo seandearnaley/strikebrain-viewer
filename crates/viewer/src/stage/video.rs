@@ -61,6 +61,7 @@ pub(crate) struct VideoView {
     /// Anchor `(wall_time, start_position_ms)` while playing a silent video.
     silent_anchor: Option<(Instant, u64)>,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    scrubbing: bool,
     volume: Entity<SliderState>,
     _volume_sub: Subscription,
     playhead_task: Option<Task<()>>,
@@ -106,6 +107,7 @@ impl VideoView {
             silent_playing: false,
             silent_anchor: None,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
+            scrubbing: false,
             volume,
             _volume_sub: volume_sub,
             playhead_task: None,
@@ -147,6 +149,7 @@ impl VideoView {
         self.position_ms = clamped_ms;
         self.silent_playing = false;
         self.silent_anchor = None;
+        self.scrubbing = false;
         self.playhead_task = None;
         cx.notify();
     }
@@ -165,6 +168,7 @@ impl VideoView {
         self.position_ms = 0;
         self.silent_playing = false;
         self.silent_anchor = None;
+        self.scrubbing = false;
         self.playhead_task = None;
         cx.notify();
     }
@@ -574,14 +578,32 @@ impl Render for VideoView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.scrubbing = true;
                     this.seek_at_x(ev.position.x, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if !this.scrubbing {
+                    return;
+                }
                 if ev.pressed_button == Some(MouseButton::Left) {
                     this.seek_at_x(ev.position.x, cx);
+                } else {
+                    this.scrubbing = false;
                 }
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.scrubbing = false;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.scrubbing = false;
+                }),
+            )
             .child(timeline_canvas);
 
         let play_icon = if playing {

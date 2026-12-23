@@ -67,6 +67,27 @@ impl AppState {
         cx.notify();
     }
 
+    /// Clears the active filter synchronously so a newly opened or dropped folder
+    /// or file hidden by the filter becomes visible and focusable immediately.
+    pub(super) fn clear_filter_now(&mut self, cx: &mut Context<Self>) {
+        if !self.filter_asked()
+            && !self
+                .explorer
+                .as_ref()
+                .is_some_and(explorer::Explorer::is_filter_active)
+        {
+            return;
+        }
+        self.query.clear();
+        self.kind = KindFilter::All;
+        self.filter_task = None;
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_filter("", KindFilter::All);
+        }
+        cx.emit(StateEvent::FilterSynced);
+        cx.notify();
+    }
+
     /// Whether the filter asked for is not the inactive one.
     pub(super) fn filter_asked(&self) -> bool {
         !self.query.is_empty() || self.kind != KindFilter::All
