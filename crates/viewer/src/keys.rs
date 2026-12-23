@@ -259,6 +259,8 @@ actions!(
         ToggleAudioMute,
         /// Toggles Auto-Audition mode for sample library navigation.
         ToggleAutoAudition,
+        /// Esc in the Semantic Atlas: clears lasso, closes inspector, or focuses explorer.
+        AtlasDismiss,
     ]
 );
 
@@ -388,6 +390,18 @@ fn storage_bindings() -> [KeyBinding; 13] {
         KeyBinding::new(secondary!("f"), FocusFilter, storage),
         KeyBinding::new("tab", NextPane, storage),
         KeyBinding::new("shift-tab", PreviousPane, storage),
+    ]
+}
+
+/// Keyboard navigation in the Semantic Atlas: Esc dismisses lasso or inspector
+/// before returning focus to the explorer, while Tab and Cmd/Ctrl+F match other views.
+fn atlas_bindings() -> [KeyBinding; 4] {
+    let atlas = Some(ATLAS);
+    [
+        KeyBinding::new("escape", AtlasDismiss, atlas),
+        KeyBinding::new(secondary!("f"), FocusFilter, atlas),
+        KeyBinding::new("tab", NextPane, atlas),
+        KeyBinding::new("shift-tab", PreviousPane, atlas),
     ]
 }
 
@@ -551,6 +565,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
     bindings.extend(stage_bindings());
     bindings.extend(gallery_bindings());
     bindings.extend(storage_bindings());
+    bindings.extend(atlas_bindings());
     bindings.extend(search_results_bindings());
     bindings.extend(presentation_bindings());
     bindings
@@ -706,11 +721,14 @@ mod tests {
             STAGE,
             STAGE_EDITOR,
             GALLERY,
+            ATLAS,
             EXPLORER_BODY,
         ] {
             assert_bound("tab", Some(context), &NextPane);
             assert_bound("shift-tab", Some(context), &PreviousPane);
         }
+        assert_bound("escape", Some(ATLAS), &AtlasDismiss);
+        assert_bound(secondary!("f"), Some(ATLAS), &FocusFilter);
     }
 
     #[test]

@@ -246,6 +246,7 @@ impl Stage {
             .on_action(cx.listener(Self::previous_file))
             .on_action(cx.listener(Self::present))
             .on_action(cx.listener(Self::leave_presentation))
+            .on_action(cx.listener(Self::atlas_dismiss))
             .on_action(cx.listener(Self::toggle_audio_play))
             .on_action(cx.listener(Self::toggle_audio_loop))
             .on_action(cx.listener(Self::toggle_audio_mute))

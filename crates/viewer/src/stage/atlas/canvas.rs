@@ -6,11 +6,15 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use explorer::HiddenFlags;
 use gpui_kit::assets::IconName as Icons;
+use gpui_kit::base::{Presence, Transition};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, ThemeStyled as _, h_flex,
+};
 use gpui_kit::{
     AnyElement, App, BorderStyle, Bounds, Context, Corners, CursorStyle, Edges, FontWeight, Hsla,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
@@ -19,7 +23,10 @@ use gpui_kit::{
 };
 
 use super::compass::AtlasMode;
-use super::{AtlasCamera, AtlasTool, AtlasView, DragState, THUMB_DETAIL_ZOOM};
+use super::{
+    AtlasCamera, AtlasTool, AtlasView, DragState, OVERLAY_MOTION_MS, THUMB_DETAIL_ZOOM,
+    presence_opacity, scaled_popover_shadow,
+};
 use crate::search::MediaKind;
 use crate::search::atlas::{AtlasLayout, ClusterHull, Point2D};
 use crate::stage::gallery::thumbs::Look;
@@ -48,9 +55,8 @@ struct PaintFrame {
 }
 
 impl AtlasView {
-    pub(super) fn render_canvas(&mut self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn build_paint_frame(&mut self, cx: &Context<Self>) -> PaintFrame {
         let theme = cx.theme();
-        let entity = cx.entity();
         let active_matches: Vec<bool> = self
             .layout
             .nodes
@@ -72,7 +78,7 @@ impl AtlasView {
             Vec::new()
         };
 
-        let frame = PaintFrame {
+        PaintFrame {
             camera: self.camera,
             mode: self.compass.mode,
             layout: self.layout.clone(),
@@ -91,7 +97,17 @@ impl AtlasView {
             card_bg: theme.popover,
             is_dark: theme.is_dark(),
             bounds_slot: Rc::clone(&self.last_bounds),
-        };
+        }
+    }
+
+    pub(super) fn render_canvas(
+        &mut self,
+        inspector_progress: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let frame = self.build_paint_frame(cx);
 
         let prepaint_slot = Rc::clone(&self.last_bounds);
         let gpu_canvas = canvas(
@@ -106,9 +122,7 @@ impl AtlasView {
         .size_full();
 
         let cluster_labels = self.render_cluster_labels(cx);
-        let compass_poles = self.render_compass_pole_labels(cx);
-        let controls = self.render_hud_controls(cx);
-        let lasso_bar = self.render_lasso_bar(cx);
+        let compass_poles = self.render_compass_pole_labels(inspector_progress, cx);
         let dragging = self.drag.is_some_and(|d| d.moved);
         let node_count = self.layout.nodes.len();
         let aria: SharedString = format!("Semantic Atlas ({node_count} files)").into();
@@ -116,12 +130,11 @@ impl AtlasView {
         div()
             .id("atlas-canvas")
             .test_support()
+            .track_focus(&self.canvas_focus)
             .role(Role::Group)
             .aria_label(aria)
             .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+            .size_full()
             .overflow_hidden()
             .cursor(
                 if self.tool == AtlasTool::Lasso || !self.lasso_draft.is_empty() {
@@ -134,6 +147,11 @@ impl AtlasView {
                     CursorStyle::OpenHand
                 },
             )
+            .on_hover(window.listener_for(&entity, |this, entered, _, cx| {
+                if !entered {
+                    this.set_hovered(None, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 window.listener_for(&entity, Self::handle_mouse_down),
@@ -143,21 +161,43 @@ impl AtlasView {
                 MouseButton::Left,
                 window.listener_for(&entity, Self::handle_mouse_up),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                window.listener_for(&entity, Self::handle_mouse_up_out),
+            )
             .on_scroll(window.listener_for(&entity, Self::handle_scroll))
             .child(gpu_canvas)
             .children(cluster_labels)
             .children(compass_poles)
-            .child(controls)
-            .children(lasso_bar)
             .into_any_element()
+    }
+
+    /// Window-space bounding box of the rendered glyph or thumbnail card for node `idx`.
+    pub(super) fn node_screen_bounds(&self, idx: usize) -> Option<Bounds<Pixels>> {
+        let bounds = self.last_bounds.get();
+        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
+            return None;
+        }
+        let node = self.layout.nodes.get(idx)?;
+        let center = self.camera.world_to_screen(node.pos, bounds);
+        let half = if self.camera.zoom >= THUMB_DETAIL_ZOOM {
+            thumb_half_size(self.camera.zoom) * 1.12
+        } else {
+            node_radius(self.camera.zoom) * 1.32 + 4.5
+        };
+        Some(Bounds::new(
+            point(center.x - px(half), center.y - px(half)),
+            size(px(half * 2.0), px(half * 2.0)),
+        ))
     }
 
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.focus(&self.canvas_focus, cx);
         if self.tool == AtlasTool::Lasso || event.modifiers.shift {
             self.drag = None;
             let bounds = self.last_bounds.get();
@@ -238,6 +278,20 @@ impl AtlasView {
         if !was_drag {
             let hit = self.hit_test(event.position);
             self.select_node(hit, false, cx);
+        }
+    }
+
+    fn handle_mouse_up_out(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.lasso_draft.is_empty() {
+            let poly = std::mem::take(&mut self.lasso_draft);
+            if poly.len() >= 3 {
+                self.apply_lasso_polygon(&poly, cx);
+            } else {
+                cx.notify();
+            }
+        }
+        if self.drag.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -327,7 +381,7 @@ impl AtlasView {
             .collect()
     }
 
-    fn render_hud_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_hud_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         #[expect(
             clippy::cast_possible_truncation,
@@ -352,18 +406,13 @@ impl AtlasView {
             h_flex()
                 .id("atlas-controls")
                 .test_support()
+                .occlude()
                 .items_center()
                 .gap_0p5()
                 .px_2()
                 .py_1()
-                .rounded_full()
-                .bg(theme
-                    .popover
-                    .opacity(if theme.is_dark() { 0.86 } else { 0.92 }))
-                .border_1()
-                .border_color(theme.border)
-                .shadow_md()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .popover_style(cx)
+                .rounded_full_style(cx)
                 .child(
                     Button::new("atlas-zoom-out")
                         .ghost()
@@ -430,28 +479,45 @@ impl AtlasView {
         div().absolute().bottom_3().left_3().child(pill)
     }
 
-    fn render_lasso_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let count = self.lasso_selected.len();
+    pub(super) fn render_lasso_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active = !self.lasso_selected.is_empty();
+        let sample = Presence::new("atlas-lasso-presence", active)
+            .transition(Transition::new(Duration::from_millis(OVERLAY_MOTION_MS)))
+            .sample(window, cx);
+        if !sample.should_render() {
+            return None;
+        }
+        let count = if active {
+            self.lasso_selected.len()
+        } else {
+            self.last_lasso_count
+        };
         if count == 0 {
             return None;
         }
         let theme = cx.theme();
         let count_text: SharedString = format!("{count} selected").into();
+        let slide_y = px(8.0 * (1.0 - sample.progress));
         let pill = h_flex()
             .id("atlas-lasso-bar")
             .test_support()
+            .when(active, InteractiveElement::occlude)
+            .relative()
+            .top(slide_y)
             .items_center()
             .gap_1p5()
             .px_2p5()
             .py_1()
-            .rounded_full()
-            .bg(theme
-                .popover
-                .opacity(if theme.is_dark() { 0.90 } else { 0.95 }))
-            .border_1()
-            .border_color(theme.primary.opacity(0.55))
-            .shadow_md()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .popover_style(cx)
+            .rounded_full_style(cx)
+            .when(sample.progress < 0.999, |el| {
+                el.opacity(presence_opacity(sample))
+                    .shadow(scaled_popover_shadow(sample.progress.powi(3), cx))
+            })
             .child(
                 div()
                     .id("atlas-lasso-count")
@@ -528,9 +594,40 @@ fn paint_atlas(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) 
     if frame.show_bridges {
         paint_cross_modal_bridges(bounds, frame, window);
     }
+    paint_focus_neighbors(bounds, frame, window);
     paint_nodes(bounds, frame, window);
     if !frame.lasso_draft.is_empty() {
         paint_lasso_draft(bounds, frame, window);
+    }
+}
+
+/// Paints gossamer semantic constellation rays from the hovered or selected node
+/// to its top nearest neighbors directly on the GPU canvas.
+fn paint_focus_neighbors(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    let Some(src) = frame.hovered.or(frame.selected) else {
+        return;
+    };
+    let (Some(src_node), Some(neighbors)) =
+        (frame.layout.nodes.get(src), frame.layout.neighbors.get(src))
+    else {
+        return;
+    };
+    let from = frame.camera.world_to_screen(src_node.pos, bounds);
+    let alphas = [0.34_f32, 0.24, 0.16, 0.10];
+    for (rank, &(dst, score)) in neighbors.iter().take(alphas.len()).enumerate() {
+        if score < 0.35 {
+            continue;
+        }
+        let Some(dst_node) = frame.layout.nodes.get(dst) else {
+            continue;
+        };
+        let to = frame.camera.world_to_screen(dst_node.pos, bounds);
+        let mut pb = PathBuilder::stroke(px(1.0));
+        pb.move_to(from);
+        pb.line_to(to);
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, frame.primary.opacity(alphas[rank]));
+        }
     }
 }
 
