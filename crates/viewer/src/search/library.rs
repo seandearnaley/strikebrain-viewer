@@ -13,6 +13,7 @@ use serde_json::json;
 use super::Journal;
 use super::actor::{self, Actor, LiveBackend, ModelLoadError};
 use super::encoder::{self, BatchEncoded, BatchInput, BatchStage, DecodedImageBatch, StageTiming};
+use super::graph;
 use super::hybrid::{self, HybridRequest};
 use super::index::{self, CheckPolicy, Index, PreparedFile, ProbeOutcome, WarmSnapshot};
 use super::pack::{self, ComputeMode, SearchSettings};
@@ -97,7 +98,6 @@ pub(crate) enum IndexPhase {
 }
 
 pub(crate) struct Progress {
-    pub encoding: bool,
     pub encoded_delta: usize,
     pub timing: Option<BatchTiming>,
     pub phase: IndexPhase,
@@ -128,7 +128,6 @@ struct BuildCtx<'a> {
     last_priority_dir: Option<PathBuf>,
     log: &'a Journal,
     query: Query,
-    encoded_any: bool,
     encoded_since_publish: usize,
     pending_timing: Option<BatchTiming>,
     last_phase: IndexPhase,
@@ -191,12 +190,10 @@ impl BuildCtx<'_> {
         &mut self,
         phase: IndexPhase,
         counts: Results,
-        encoding: bool,
         publish: &mut impl FnMut(Progress),
     ) {
         self.last_phase = phase.clone();
         publish(Progress {
-            encoding,
             encoded_delta: std::mem::take(&mut self.encoded_since_publish),
             timing: self.pending_timing.take(),
             phase,
@@ -224,9 +221,27 @@ impl BuildCtx<'_> {
             let mut counts = inventory.results(&self.query);
             counts.complete = false;
             let phase = self.last_phase.clone();
-            let encoding = self.encoded_any;
-            self.emit_phase(phase, counts, encoding, publish);
+            self.emit_phase(phase, counts, publish);
         }
+    }
+
+    /// Counts how `id` went. Whatever kept it from being read or encoded
+    /// this time, what is stored of it stays while it is still that file's.
+    fn record<T>(
+        &self,
+        db: &Index,
+        inventory: &mut Inventory,
+        id: NodeId,
+        media: MediaKind,
+        outcome: Result<T>,
+    ) -> Result<Option<T>> {
+        let failed = outcome.is_err();
+        let recorded =
+            inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?;
+        if failed {
+            db.keep_unread(&self.tree.abs_path(id))?;
+        }
+        Ok(recorded)
     }
 
     fn record_entry(&mut self, entry: Entry) {
@@ -266,7 +281,6 @@ impl BuildCtx<'_> {
         let single_started = Instant::now();
         let outcome = log.processing(relative, || {
             db.checkpoint(&path, media, false, self.policy, |file| {
-                self.encoded_any = true;
                 let initial_phase = if self.actor.is_loaded() {
                     IndexPhase::Reading {
                         kind: media,
@@ -281,7 +295,6 @@ impl BuildCtx<'_> {
                 self.emit_phase(
                     initial_phase,
                     inventory.processing(&self.query, file_name, 0, 0),
-                    true,
                     publish,
                 );
                 let actor = Arc::clone(&self.actor);
@@ -303,7 +316,6 @@ impl BuildCtx<'_> {
                         publish(Progress {
                             counts: inventory.processing(&self.query, file_name, d, t),
                             changes: std::mem::take(&mut self.changes),
-                            encoding: true,
                             encoded_delta: std::mem::take(&mut self.encoded_since_publish),
                             timing: self.pending_timing.take(),
                             phase,
@@ -321,9 +333,7 @@ impl BuildCtx<'_> {
         {
             return Err(anyhow::anyhow!("{error:#}"));
         }
-        if let Some(Some(entry)) =
-            inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?
-        {
+        if let Some(Some(entry)) = self.record(db, inventory, id, media, outcome)? {
             self.encoded_since_publish += 1;
             let elapsed = u64::try_from(single_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.record_timing(BatchTiming {
@@ -356,7 +366,7 @@ impl BuildCtx<'_> {
                 let outcome = self
                     .log
                     .processing(relative, || db.index_media_metadata_only(&path, media))?;
-                inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?;
+                self.record(db, inventory, id, media, outcome)?;
                 self.pending_writes += 1;
             }
             return Ok(());
@@ -375,11 +385,11 @@ impl BuildCtx<'_> {
             })?;
             match probe {
                 Ok(ProbeOutcome::CachedHit) => {
-                    inventory.record_file(media, Ok(()), || self.tree.path_from(self.top, id))?;
+                    self.record(db, inventory, id, media, Ok(()))?;
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::ReusedRelated(entry)) => {
-                    inventory.record_file(media, Ok(()), || self.tree.path_from(self.top, id))?;
+                    self.record(db, inventory, id, media, Ok(()))?;
                     self.record_entry(entry);
                     self.pending_writes += 1;
                 }
@@ -408,9 +418,7 @@ impl BuildCtx<'_> {
                     }
                 }
                 Err(error) => {
-                    inventory.record_file::<()>(media, Err(error), || {
-                        self.tree.path_from(self.top, id)
-                    })?;
+                    self.record::<()>(db, inventory, id, media, Err(error))?;
                 }
             }
         }
@@ -446,7 +454,6 @@ impl BuildCtx<'_> {
                             file: Some(file_name.to_owned()),
                         },
                         counts,
-                        true,
                         publish,
                     );
                 }
@@ -458,7 +465,7 @@ impl BuildCtx<'_> {
                     counts.active_file = Some(first_name.to_owned());
                 }
                 let phase = self.inference_phase(media);
-                self.emit_phase(phase, counts, true, publish);
+                self.emit_phase(phase, counts, publish);
             }
             BatchStage::EmbeddingProgress { done, total } => {
                 if self.last_publish.elapsed() >= Duration::from_millis(100) {
@@ -471,7 +478,7 @@ impl BuildCtx<'_> {
                         Some(format!("{first_name} · {pct}%"))
                     };
                     let phase = self.inference_phase(media);
-                    self.emit_phase(phase, counts, true, publish);
+                    self.emit_phase(phase, counts, publish);
                 }
             }
         }
@@ -492,7 +499,6 @@ impl BuildCtx<'_> {
         self.pending_writes = 0;
         self.last_commit = Instant::now();
 
-        self.encoded_any = true;
         let inputs: Vec<BatchInput<'_>> = items
             .iter()
             .map(|(_, prepared)| BatchInput {
@@ -590,9 +596,7 @@ impl BuildCtx<'_> {
                     self.policy,
                 )
             })?;
-            if let Some(entry) =
-                inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?
-            {
+            if let Some(entry) = self.record(db, inventory, id, media, outcome)? {
                 self.encoded_since_publish += 1;
                 committed += 1;
                 self.record_entry(entry);
@@ -625,15 +629,11 @@ impl BuildCtx<'_> {
             })?;
             match probe {
                 Ok(ProbeOutcome::CachedHit) => {
-                    inventory.record_file(MediaKind::Image, Ok(()), || {
-                        self.tree.path_from(self.top, id)
-                    })?;
+                    self.record(db, inventory, id, MediaKind::Image, Ok(()))?;
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::ReusedRelated(entry)) => {
-                    inventory.record_file(MediaKind::Image, Ok(()), || {
-                        self.tree.path_from(self.top, id)
-                    })?;
+                    self.record(db, inventory, id, MediaKind::Image, Ok(()))?;
                     self.record_entry(entry);
                     self.pending_writes += 1;
                 }
@@ -647,9 +647,7 @@ impl BuildCtx<'_> {
                     }
                 }
                 Err(error) => {
-                    inventory.record_file::<()>(MediaKind::Image, Err(error), || {
-                        self.tree.path_from(self.top, id)
-                    })?;
+                    self.record::<()>(db, inventory, id, MediaKind::Image, Err(error))?;
                 }
             }
         }
@@ -669,107 +667,39 @@ impl BuildCtx<'_> {
         batches: Vec<Vec<(NodeId, PreparedFile)>>,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
-        type Prefetched = (
-            Vec<(NodeId, PreparedFile)>,
-            Result<(DecodedImageBatch, u64)>,
-        );
-
         ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
         db.commit_batch()?;
         self.pending_writes = 0;
         self.last_commit = Instant::now();
 
-        let (tx, rx) = mpsc::sync_channel::<Prefetched>(IMAGE_PREFETCH_SLOTS);
-        let stop_prefetch = AtomicBool::new(false);
-        let cancel_ref = self.cancel;
+        let cancel = self.cancel;
         let vision_tokens = self.policy.image_vision_tokens;
-        let mut requeue_ids: Vec<NodeId> = Vec::new();
-        let mut consumer_err: Option<anyhow::Error> = None;
-
-        std::thread::scope(|scope| {
-            let stop_ref = &stop_prefetch;
-            let producer = scope.spawn(move || {
-                let mut unstarted = Vec::new();
-                let mut iter = batches.into_iter();
-                while let Some(items) = iter.next() {
-                    if stop_ref.load(Ordering::Relaxed) || cancel_ref.load(Ordering::Relaxed) {
-                        unstarted.extend(items.into_iter().map(|(id, _)| id));
-                        for rest in iter {
-                            unstarted.extend(rest.into_iter().map(|(id, _)| id));
-                        }
-                        break;
-                    }
-                    let inputs: Vec<BatchInput<'_>> = items
-                        .iter()
-                        .map(|(_, prepared)| BatchInput {
-                            prepared,
-                            relative: Path::new(&prepared.key),
-                        })
-                        .collect();
-                    let decoded = encoder::decode_image_files_batch(
-                        &inputs,
-                        vision_tokens,
-                        cancel_ref,
-                        |_| {},
-                    );
-                    if let Err(mpsc::SendError((returned, _))) = tx.send((items, decoded)) {
-                        unstarted.extend(returned.into_iter().map(|(id, _)| id));
-                        for rest in iter {
-                            unstarted.extend(rest.into_iter().map(|(id, _)| id));
-                        }
-                        break;
-                    }
-                }
-                drop(tx);
-                unstarted
-            });
-
-            for (items, decoded_res) in &rx {
-                if cancel_ref.load(Ordering::Relaxed) {
-                    stop_prefetch.store(true, Ordering::Relaxed);
-                    consumer_err = Some(anyhow::anyhow!("Paused"));
-                    break;
-                }
-                let step = self.consume_prefetched_image_batch(
-                    db,
-                    inventory,
-                    items,
-                    decoded_res,
-                    vision_tokens,
-                    publish,
-                );
-                if let Err(err) = step {
-                    stop_prefetch.store(true, Ordering::Relaxed);
-                    consumer_err = Some(err);
-                    break;
-                }
-                if self.is_priority_stale() {
-                    stop_prefetch.store(true, Ordering::Relaxed);
-                    break;
-                }
-            }
-
-            if consumer_err.is_none() {
-                while let Ok((items, _)) = rx.try_recv() {
-                    requeue_ids.extend(items.into_iter().map(|(id, _)| id));
-                }
-            }
-            drop(rx);
-            if let Ok(unstarted) = producer.join()
-                && consumer_err.is_none()
-            {
-                requeue_ids.extend(unstarted);
-            }
+        let decode = |items: &Vec<(NodeId, PreparedFile)>| {
+            let inputs: Vec<BatchInput<'_>> = items
+                .iter()
+                .map(|(_, prepared)| BatchInput {
+                    prepared,
+                    relative: Path::new(&prepared.key),
+                })
+                .collect();
+            encoder::decode_image_files_batch(&inputs, vision_tokens, cancel, |_| {})
+        };
+        let (left, outcome) = prefetched(batches, decode, |items, decoded| {
+            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+            self.consume_prefetched_image_batch(
+                db,
+                inventory,
+                items,
+                decoded,
+                vision_tokens,
+                publish,
+            )?;
+            Ok(!self.is_priority_stale())
         });
-
-        if !requeue_ids.is_empty() {
-            inventory.push_front_batch(MediaKind::Image, requeue_ids.into_iter());
-        }
-        db.begin_batch()?;
-        if let Some(err) = consumer_err {
-            return Err(err);
-        }
-        Ok(())
+        outcome?;
+        let left = left.into_iter().flatten().map(|(id, _)| id);
+        inventory.push_front_batch(MediaKind::Image, left.collect::<Vec<_>>().into_iter());
+        db.begin_batch()
     }
 
     fn consume_prefetched_image_batch(
@@ -781,7 +711,6 @@ impl BuildCtx<'_> {
         vision_tokens: usize,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
-        self.encoded_any = true;
         for (_, prepared) in &items {
             self.log.event(
                 "encoding",
@@ -841,7 +770,7 @@ impl BuildCtx<'_> {
             counts.active_file = Some(first_name);
         }
         let phase = self.inference_phase(MediaKind::Image);
-        self.emit_phase(phase, counts, true, publish);
+        self.emit_phase(phase, counts, publish);
         Ok(())
     }
 
@@ -885,6 +814,54 @@ impl BuildCtx<'_> {
     }
 }
 
+/// Prepares `batches` in order on another thread, a few ahead of `consume`,
+/// which takes each with what was made of it and says whether to go on.
+/// Gives back the batches it did not take.
+fn prefetched<T: Send, P: Send>(
+    batches: Vec<T>,
+    prepare: impl Fn(&T) -> P + Send,
+    mut consume: impl FnMut(T, P) -> Result<bool>,
+) -> (Vec<T>, Result<()>) {
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel(IMAGE_PREFETCH_SLOTS);
+        let stop = &stop;
+        let producer = scope.spawn(move || {
+            let mut batches = batches.into_iter();
+            while !stop.load(Ordering::Relaxed)
+                && let Some(batch) = batches.next()
+            {
+                let prepared = prepare(&batch);
+                if tx.send((batch, prepared)).is_err() {
+                    break;
+                }
+            }
+            batches.collect::<Vec<T>>()
+        });
+        let (mut left, mut outcome) = (Vec::new(), Ok(()));
+        // Until the producer hangs up, so that no batch it had ready is lost.
+        for (batch, prepared) in &rx {
+            if stop.load(Ordering::Relaxed) {
+                left.push(batch);
+                continue;
+            }
+            match consume(batch, prepared) {
+                Ok(true) => {}
+                Ok(false) => stop.store(true, Ordering::Relaxed),
+                Err(error) => {
+                    stop.store(true, Ordering::Relaxed);
+                    outcome = Err(error);
+                }
+            }
+        }
+        match producer.join() {
+            Ok(rest) => left.extend(rest),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        (left, outcome)
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "build accepts the store, settings, listing, cancellation, search listener, optional active-folder focus, and progress sink"
@@ -917,7 +894,6 @@ pub(crate) fn build(
         let mut inventory =
             Inventory::for_source(tree, top, store, log, cancel, |scanned, total| {
                 publish(Progress {
-                    encoding: false,
                     encoded_delta: 0,
                     timing: None,
                     phase: IndexPhase::Scanning { scanned, total },
@@ -933,7 +909,6 @@ pub(crate) fn build(
         let mut counts = inventory.results(&query);
         counts.complete = false;
         publish(Progress {
-            encoding: false,
             encoded_delta: 0,
             timing: None,
             phase: IndexPhase::Checking,
@@ -956,7 +931,6 @@ pub(crate) fn build(
             last_priority_dir: None,
             log,
             query: query.clone(),
-            encoded_any: false,
             encoded_since_publish: 0,
             pending_timing: None,
             last_phase: IndexPhase::Checking,
@@ -985,17 +959,22 @@ fn finalize_build(
     if pre_counts.total >= 250 {
         let mut finalizing = pre_counts;
         finalizing.complete = false;
-        ctx.emit_phase(IndexPhase::Finalizing, finalizing, ctx.encoded_any, publish);
+        ctx.emit_phase(IndexPhase::Finalizing, finalizing, publish);
     }
     let removed = if inventory.unreadable {
         Vec::new()
     } else {
         db.reconcile(KindFilter::All)?
     };
+    let refresh = db.wants_graph(graph::MAX_EAGER_GRAPH_FILES)?;
     drop(db);
-    if (ctx.encoded_any || !removed.is_empty()) && !ctx.cancel.load(Ordering::Relaxed) {
-        let _refreshed =
-            super::graph::refresh_root_neighbors(store, ctx.settings.profile, root, ctx.cancel);
+    if refresh
+        && !ctx.cancel.load(Ordering::Relaxed)
+        && let Err(error) =
+            graph::refresh_root_neighbors(store, ctx.settings.profile, root, ctx.cancel)
+    {
+        ctx.log
+            .event("graph_failed", json!({"error": format!("{error:#}")}))?;
     }
     let counts = inventory.results(&ctx.query);
     ctx.log.event(
@@ -1003,7 +982,6 @@ fn finalize_build(
         json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
     )?;
     publish(Progress {
-        encoding: ctx.encoded_any,
         encoded_delta: ctx.encoded_since_publish,
         timing: ctx.pending_timing.take(),
         phase: IndexPhase::Finalizing,
@@ -1037,6 +1015,29 @@ mod tests {
     use super::*;
     use crate::search::encoder::WIDTH;
     use crate::search::pack::{ComputeMode, ModelProfile, VisionDetail};
+
+    #[test]
+    fn batches_made_ready_and_not_used_all_come_back_in_order() {
+        // Stopping at any point, however the two threads happen to meet.
+        for round in 0..400 {
+            let stop_at = round % 6;
+            let mut used = Vec::new();
+            let (left, outcome) = prefetched(
+                (0..8).collect(),
+                |batch| batch * 10,
+                |batch, ready| {
+                    assert_eq!(ready, batch * 10);
+                    used.push(batch);
+                    Ok(batch != stop_at)
+                },
+            );
+            outcome.unwrap();
+            assert_eq!(used, (0..=stop_at).collect::<Vec<_>>());
+            assert_eq!(left, (stop_at + 1..8).collect::<Vec<_>>());
+        }
+        let (_, outcome) = prefetched(vec![1, 2], |_| (), |_, ()| anyhow::bail!("Paused"));
+        assert_eq!(outcome.unwrap_err().to_string(), "Paused");
+    }
 
     fn bench_settings(store: &Path) -> SearchSettings {
         let profile = match std::env::var("STRIKEBRAIN_BENCH_PROFILE").ok().as_deref() {
@@ -1144,7 +1145,7 @@ mod tests {
                     p.changes.is_empty(),
                     "warm files need no vector publication"
                 );
-                assert!(!p.encoding);
+                assert_eq!(p.encoded_delta, 0);
                 last = Some(p.counts);
             },
         )

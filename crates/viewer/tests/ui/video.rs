@@ -3,6 +3,7 @@
 
 use std::io::Cursor;
 use std::path::Path;
+use std::time::Duration;
 
 use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
@@ -407,8 +408,7 @@ fn stage_video_player_find_similar_seeds_stage_search(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
+fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("loop_sample.wav");
     let clip = dir.path().join("short_audio_long_video.mkv");
@@ -467,33 +467,17 @@ async fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut
             .video_playing()
     );
 
-    // Wait in real time past the 500 ms audio endpoint; video must NOT loop audio
-    // and must keep playing silently past 600 ms.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
+    // Past the end of the audio, at 500 ms: the video neither loops it nor stops.
+    // The playhead looks at the audio on a tick, so on the way there.
+    for _ in 0..6 {
+        cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
-        let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
-        if probe.video_position_ms() >= 600 {
-            assert!(
-                probe.video_playing(),
-                "video must continue playing silently past shorter audio track end"
-            );
-            assert!(
-                probe.audio_looping(),
-                "audio player's Loop preference must remain preserved"
-            );
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "video stalled or looped at {} ms (playing={})",
-            probe.video_position_ms(),
-            probe.video_playing()
-        );
-        cx.background_executor
-            .timer(std::time::Duration::from_millis(60))
-            .await;
     }
+    let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+    let position = probe.video_position_ms();
+    assert!((501..=600).contains(&position), "at {position} ms");
+    assert!(probe.video_playing(), "the video plays on in silence");
+    assert!(probe.audio_looping(), "the audio player's Loop stays on");
 
     // Explicit pause still pauses cleanly after the handoff.
     click(cx, handle, "video-play-toggle");

@@ -78,7 +78,7 @@ pub struct SavedSeed {
 }
 
 /// One user-pinned Semantic Smart View shown in the sidebar (`STR-69`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedSmartView {
     /// Stable identifier within the saved list.
     pub id: String,

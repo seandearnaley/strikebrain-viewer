@@ -369,11 +369,23 @@ impl AppState {
         }
     }
 
+    /// Whether the stage shows something to present: a file, or the checked
+    /// files' gallery. A folder and a search show many, none of them open.
+    #[must_use]
+    pub fn can_present(&self) -> bool {
+        use super::StageView;
+        let shows_files = match self.view {
+            StageView::File | StageView::FolderFile | StageView::Gallery => true,
+            StageView::Folder | StageView::Search => false,
+        };
+        !self.presenting && shows_files && self.current.is_some()
+    }
+
     /// Space or Enter on the stage: starts the presentation of the file on
     /// the stage, or from the gallery of its focused tile. Does nothing with
     /// no file there.
     pub fn start_presenting(&mut self, cx: &mut Context<Self>) {
-        if self.presenting || self.view == super::StageView::Folder {
+        if !self.can_present() {
             return;
         }
         if self.shows_gallery() && self.tile.is_some() && self.tile != self.current {
@@ -382,10 +394,8 @@ impl AppState {
             // when the stage's keys move the file.
             cx.emit(StateEvent::CurrentMoved);
         }
-        if self.current.is_some() {
-            self.presenting = true;
-            cx.notify();
-        }
+        self.presenting = true;
+        cx.notify();
     }
 
     /// Esc in the presentation: back to the explorer and the view it

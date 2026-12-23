@@ -53,6 +53,26 @@ fn an_empty_or_blank_query_has_no_terms() {
     assert_eq!(Query::parse(""), Query::default());
 }
 
+proptest! {
+    #[test]
+    fn a_files_names_pass_the_query_as_the_filter_shows_the_file(
+        set in path_sets(),
+        text in "-?[a-c]{0,2} -?[a-c]{0,2}",
+    ) {
+        let tree = tree_of(&set);
+        let query = Query::parse(&text);
+        let visibility = filter(&tree, &query, KindFilter::All);
+        for node in tree.ids().skip(1).filter(|&node| tree.is_file(node)) {
+            let path = tree.path(node);
+            prop_assert_eq!(
+                query.matches_names(path.split('/')),
+                visibility.is_visible(node),
+                "{} against {:?}", path, text
+            );
+        }
+    }
+}
+
 #[test]
 fn terms_lowercase_like_names() {
     assert_eq!(

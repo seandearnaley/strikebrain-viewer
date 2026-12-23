@@ -548,6 +548,13 @@ fn filter_header_has_no_mode_switcher_and_shows_active_match_count(cx: &mut Test
         assert_eq!(window.find("filter-count").label(), Some("3"));
     })
     .unwrap();
+    // It counts the files that match, not the rows open.
+    dispatch(cx, handle, viewer::keys::CollapseAll);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("filter-count").label(), Some("3"));
+    })
+    .unwrap();
 
     press(cx, handle, "escape");
     cx.update_window(handle, |_, window, cx| {

@@ -43,7 +43,7 @@ pub(crate) struct DraggedItems {
     fallback_path: Option<PathBuf>,
     /// When dragging a top-level folder row in the explorer, its top-level node
     /// id so dropping it inside the explorer tree reorders it (`STR-53`).
-    pub(crate) reorder_folder: Option<NodeId>,
+    reorder_folder: Option<NodeId>,
 }
 
 struct ResolvedDrag {
@@ -68,6 +68,19 @@ impl DraggedItems {
             fallback_path: None,
             reorder_folder: top_level_folder.then_some(id),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn started_in(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    /// The top-level folder this drag moves inside the explorer. `None` once
+    /// the tree it was started in is gone: its ids name other rows now.
+    pub(crate) fn reordered_folder(&self, cx: &App) -> Option<NodeId> {
+        self.reorder_folder
+            .filter(|_| self.state.read(cx).staged().0 == self.generation)
     }
 
     /// Builds a drag handle for a Stage Search hit.
@@ -251,4 +264,26 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
         .map_or_else(|| path.display().to_string(), str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::DraggedItems;
+
+    #[gpui_kit::test]
+    fn a_folder_drag_ends_with_the_tree_it_started_in(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let (_, view) = crate::testing::open_app(cx, root, crate::Session::default());
+        cx.update(|cx| {
+            let state = view.read(cx).state().clone();
+            let (generation, _) = state.read(cx).staged();
+            let top = state.read(cx).explorer().unwrap().rows()[0];
+            let drag = DraggedItems::for_node(state, generation, top, true);
+            assert_eq!(drag.reordered_folder(cx), Some(top));
+            assert_eq!(drag.started_in(generation + 1).reordered_folder(cx), None);
+        });
+    }
 }

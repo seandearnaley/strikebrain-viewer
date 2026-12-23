@@ -691,7 +691,7 @@ impl ExplorerPanel {
             .w_full()
             .on_drag_move::<DraggedItems>(cx.listener(
                 |this, event: &DragMoveEvent<DraggedItems>, _, cx| {
-                    let Some(top_id) = event.drag(cx).reorder_folder else {
+                    let Some(top_id) = event.drag(cx).reordered_folder(cx) else {
                         return;
                     };
                     let next = this.drop_indicator_at(event.event.position, Some(top_id), cx);
@@ -703,7 +703,7 @@ impl ExplorerPanel {
             ))
             .on_drop::<DraggedItems>(cx.listener(|this, dragged: &DraggedItems, _, cx| {
                 let indicator = this.drop_indicator.take();
-                if let (Some(top_id), Some(indicator)) = (dragged.reorder_folder, indicator) {
+                if let (Some(top_id), Some(indicator)) = (dragged.reordered_folder(cx), indicator) {
                     this.state.update(cx, |state, cx| {
                         let _moved = state.move_folder(top_id, indicator.slot, cx);
                     });

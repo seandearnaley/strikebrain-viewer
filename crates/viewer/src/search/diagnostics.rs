@@ -43,10 +43,12 @@ pub(super) struct Journal {
     buffer: Mutex<BufferState>,
 }
 
+/// Whether an event may wait in memory for others. `"encoding"` may not: it
+/// names the file a crash of this process would be on.
 fn is_buffered_event(event: &str) -> bool {
     matches!(
         event,
-        "encoding" | "text_progress" | "hybrid_phase1" | "hybrid_phase2" | "document_encoded"
+        "text_progress" | "hybrid_phase1" | "hybrid_phase2" | "document_encoded"
     )
 }
 
@@ -277,6 +279,8 @@ mod tests {
                 1,
                 "small telemetry events coalesce in memory until threshold or finish"
             );
+            log.event("encoding", json!({"path": "photo"}))?;
+            assert_eq!(log.flushes(), 2, "a crash from here on names the file");
             Ok(())
         })
         .unwrap();
@@ -286,8 +290,8 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(rows.len(), 12); // started + 10 text_progress + finished
+        assert_eq!(rows.len(), 13); // started + 10 text_progress + encoding + finished
         assert_eq!(rows[0]["event"], "started");
-        assert_eq!(rows[11]["event"], "finished");
+        assert_eq!(rows[12]["event"], "finished");
     }
 }

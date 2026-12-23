@@ -40,9 +40,7 @@ use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::grid::Grid;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
 use crate::stage::gallery::thumbs::{Reading, THUMBNAIL_BYTES, Thumbs};
-use crate::stage::grouping::{
-    ResultGrouping, StackEntry, TopicSection, build_stacked_order, build_topic_sections,
-};
+use crate::stage::grouping::{Arrangement, Groups, ResultGrouping};
 use crate::state::{AppState, TileMotion, tile_after};
 
 /// Maximum concurrent thumbnail reads for search cards/rows.
@@ -197,16 +195,12 @@ pub(crate) struct StageSearch {
     options: SearchOptions,
     order: Order,
     layout: SearchLayout,
-    grouping: ResultGrouping,
+    groups: Groups,
     centroids: Arc<HashMap<PathBuf, CentroidItem>>,
     centroid_key: Option<(Vec<PathBuf>, crate::ModelProfile, u64)>,
     centroid_index_rev: u64,
     centroid_gen: u64,
     centroid_task: Option<Task<()>>,
-    expanded_stacks: HashSet<usize>,
-    collapsed_topics: HashSet<usize>,
-    stack_entries: Vec<StackEntry>,
-    topic_sections: Vec<TopicSection>,
     recent_queries: Vec<String>,
     scroll: UniformListScrollHandle,
     grid: Option<Grid>,
@@ -315,16 +309,12 @@ impl StageSearch {
             options: SearchOptions::default(),
             order: Order::Relevance,
             layout: SearchLayout::Grid,
-            grouping: ResultGrouping::None,
+            groups: Groups::default(),
             centroids: Arc::new(HashMap::new()),
             centroid_key: None,
             centroid_index_rev: 0,
             centroid_gen: 0,
             centroid_task: None,
-            expanded_stacks: HashSet::new(),
-            collapsed_topics: HashSet::new(),
-            stack_entries: Vec::new(),
-            topic_sections: Vec::new(),
             recent_queries: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             grid: None,
@@ -353,6 +343,11 @@ impl StageSearch {
             last_roots,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The selected result's path: what Reveal and Copy Path act on.
+    pub(crate) fn selected_path(&self) -> Option<PathBuf> {
+        Some(self.visible.get(self.selected_drawn()?)?.path.clone())
     }
 
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
@@ -389,7 +384,7 @@ impl StageSearch {
         self.seeds = seeds;
         self.kind = KindFilter::All;
         self.order = Order::Relevance;
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -403,7 +398,7 @@ impl StageSearch {
     pub(crate) fn sync_seeds_from_history(&mut self, seeds: Vec<SeedTerm>, cx: &mut Context<Self>) {
         if self.seeds != seeds {
             self.seeds = seeds;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -514,7 +509,7 @@ impl StageSearch {
         let synced = self.seeds.clone();
         self.state
             .update(cx, |state, cx| state.sync_search_seeds(synced, cx));
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
     }
@@ -545,14 +540,11 @@ impl StageSearch {
         self.error = None;
         self.results = Results::default();
         self.visible.clear();
-        self.stack_entries.clear();
-        self.topic_sections.clear();
-        self.expanded_stacks.clear();
-        self.collapsed_topics.clear();
+        self.groups.forget();
         self.selected = None;
         self.hovered = None;
         self.scrub = None;
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.stop_thumbs();
         self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -564,7 +556,7 @@ impl StageSearch {
             return;
         }
         self.options = SearchOptions::default();
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
     }
@@ -578,12 +570,8 @@ impl StageSearch {
         self.kind = KindFilter::All;
         self.options = SearchOptions::default();
         self.order = Order::Relevance;
-        self.grouping = ResultGrouping::None;
-        self.stack_entries.clear();
-        self.topic_sections.clear();
-        self.expanded_stacks.clear();
-        self.collapsed_topics.clear();
-        self.scroll = UniformListScrollHandle::new();
+        self.groups.set_mode(ResultGrouping::None);
+        self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
     }
@@ -703,7 +691,7 @@ impl StageSearch {
             .map_or(SearchScope::AllFolders, SearchScope::Folder);
         self.options.mode = view.mode;
         self.options.sensitivity = view.sensitivity;
-        self.scroll = UniformListScrollHandle::new();
+        self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
     }
@@ -728,7 +716,7 @@ impl StageSearch {
             || self.kind != KindFilter::All
             || !self.options.is_default()
             || self.order != Order::Relevance
-            || self.grouping != ResultGrouping::None
+            || self.groups.mode() != ResultGrouping::None
     }
 
     pub(super) const fn is_searching(&self) -> bool {
@@ -994,13 +982,6 @@ impl StageSearch {
             cx.notify();
             return;
         }
-        if clear_stale {
-            self.visible.clear();
-            self.selected = None;
-            self.hovered = None;
-            self.scrub = None;
-        }
-
         let (roots, tree, tree_generation) = {
             let state = self.state.read(cx);
             (
@@ -1011,29 +992,40 @@ impl StageSearch {
         };
         self.reconcile_scope(&roots);
 
-        if self.banner.core != BannerState::Installed
-            || (query.options.mode == SearchMode::Exact && !query.has_seeds() && self.job.is_none())
+        let on_demand = self.banner.core != BannerState::Installed
+            || (query.options.mode == SearchMode::Exact
+                && !query.has_seeds()
+                && self.job.is_none());
+        let job = self.job.as_mut().filter(|job| {
+            !on_demand
+                && job.roots == roots
+                && job.scope == self.scope
+                && job.tree_generation == tree_generation
+        });
+        if let Some(job) = &job
+            && job.query == query
         {
+            // Its results are on screen or on their way.
+            if immediate {
+                job.flush();
+            }
+            return;
+        }
+        if clear_stale {
+            self.visible.clear();
+            self.groups.set_found(None);
+            self.selected = None;
+            self.hovered = None;
+            self.scrub = None;
+        }
+        if on_demand {
             self.run_phase1_only(roots, tree, query, cx);
             return;
         }
-
-        if let Some(job) = &mut self.job
-            && job.roots == roots
-            && job.scope == self.scope
-            && job.tree_generation == tree_generation
-        {
-            if job.query == query {
-                if immediate {
-                    job.flush();
-                }
-                return;
-            }
-            if job.request(&query, immediate) {
-                self.results.semantic_pending = query.options.mode.includes_semantic();
-                cx.notify();
-                return;
-            }
+        if job.is_some_and(|job| job.request(&query, immediate)) {
+            self.results.semantic_pending = query.options.mode.includes_semantic();
+            cx.notify();
+            return;
         }
 
         self.spawn_hybrid_worker(roots, tree, tree_generation, query, cx);
@@ -1204,12 +1196,15 @@ impl StageSearch {
                     .map(|hit| hit.path.clone());
                 self.error = None;
                 self.visible = self.order.sorted(&results.hits);
+                if results.query != self.results.query {
+                    self.groups.forget();
+                }
                 self.results = results;
                 self.selected = previously_selected
                     .and_then(|path| self.visible.iter().position(|h| h.path == path))
                     .or_else(|| (!self.visible.is_empty()).then_some(0));
-                self.recompute_grouping();
-                if self.grouping != ResultGrouping::None {
+                self.find_groups();
+                if self.groups.mode() != ResultGrouping::None {
                     self.ensure_centroids_loaded(cx);
                 }
             }
@@ -1224,10 +1219,17 @@ impl StageSearch {
         cx.notify();
     }
 
+    /// The results start at the top, grouped or not.
+    fn scroll_to_top(&mut self) {
+        self.scroll = UniformListScrollHandle::new();
+        self.groups.scroll_to_top();
+    }
+
     fn set_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
         if self.scope != scope {
             self.scope = scope;
-            self.scroll = UniformListScrollHandle::new();
+            self.groups.forget();
+            self.scroll_to_top();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -1236,7 +1238,7 @@ impl StageSearch {
     fn set_kind(&mut self, kind: KindFilter, cx: &mut Context<Self>) {
         if self.kind != kind {
             self.kind = kind;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -1245,7 +1247,7 @@ impl StageSearch {
     pub(super) fn set_mode(&mut self, mode: SearchMode, cx: &mut Context<Self>) {
         if self.options.mode != mode {
             self.options.mode = mode;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -1254,7 +1256,7 @@ impl StageSearch {
     pub(super) fn set_sensitivity(&mut self, sensitivity: Sensitivity, cx: &mut Context<Self>) {
         if self.options.sensitivity != sensitivity {
             self.options.sensitivity = sensitivity;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, false, cx);
             cx.notify();
         }
@@ -1263,7 +1265,7 @@ impl StageSearch {
     pub(super) fn set_size_filter(&mut self, size: SizeFilter, cx: &mut Context<Self>) {
         if self.options.size != size {
             self.options.size = size;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, false, cx);
             cx.notify();
         }
@@ -1272,7 +1274,7 @@ impl StageSearch {
     pub(super) fn set_modified_filter(&mut self, modified: ModifiedFilter, cx: &mut Context<Self>) {
         if self.options.modified != modified {
             self.options.modified = modified;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, false, cx);
             cx.notify();
         }
@@ -1281,7 +1283,7 @@ impl StageSearch {
     pub(super) fn set_result_limit(&mut self, limit: ResultLimit, cx: &mut Context<Self>) {
         if self.options.limit != limit {
             self.options.limit = limit;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             self.run_search_with(true, false, cx);
             cx.notify();
         }
@@ -1298,45 +1300,27 @@ impl StageSearch {
             self.selected = current_path
                 .and_then(|path| self.visible.iter().position(|h| h.path == path))
                 .or_else(|| (!self.visible.is_empty()).then_some(0));
-            self.scroll = UniformListScrollHandle::new();
-            self.recompute_grouping();
+            self.scroll_to_top();
+            self.find_groups();
             cx.notify();
         }
     }
 
     pub(super) fn set_grouping(&mut self, grouping: ResultGrouping, cx: &mut Context<Self>) {
-        if self.grouping != grouping {
-            self.grouping = grouping;
-            self.expanded_stacks.clear();
-            self.collapsed_topics.clear();
-            self.scroll = UniformListScrollHandle::new();
+        if self.groups.set_mode(grouping) {
+            self.scroll_to_top();
             if grouping != ResultGrouping::None {
                 self.ensure_centroids_loaded(cx);
             }
-            self.recompute_grouping();
+            self.find_groups();
             cx.notify();
         }
-    }
-
-    pub(super) fn toggle_stack_expanded(&mut self, stack_id: usize, cx: &mut Context<Self>) {
-        if !self.expanded_stacks.remove(&stack_id) {
-            self.expanded_stacks.insert(stack_id);
-        }
-        self.recompute_grouping();
-        cx.notify();
-    }
-
-    pub(super) fn toggle_topic_collapsed(&mut self, section_id: usize, cx: &mut Context<Self>) {
-        if !self.collapsed_topics.remove(&section_id) {
-            self.collapsed_topics.insert(section_id);
-        }
-        cx.notify();
     }
 
     fn invalidate_centroids(&mut self, cx: &mut Context<Self>) {
         self.centroid_index_rev = self.centroid_index_rev.wrapping_add(1);
         self.centroid_key = None;
-        if self.grouping != ResultGrouping::None {
+        if self.groups.mode() != ResultGrouping::None {
             self.ensure_centroids_loaded(cx);
         }
     }
@@ -1376,29 +1360,18 @@ impl StageSearch {
                 }
                 this.centroid_task = None;
                 this.centroids = Arc::new(map);
-                this.recompute_grouping();
+                this.find_groups();
                 cx.notify();
             });
         }));
     }
 
-    fn recompute_grouping(&mut self) {
+    /// Finds the groups of the results on screen: a few hundred at most, so
+    /// here and now.
+    fn find_groups(&mut self) {
         let paths: Vec<PathBuf> = self.visible.iter().map(|h| h.path.clone()).collect();
-        match self.grouping {
-            ResultGrouping::None => {
-                self.stack_entries.clear();
-                self.topic_sections.clear();
-            }
-            ResultGrouping::Stacks => {
-                self.topic_sections.clear();
-                self.stack_entries =
-                    build_stacked_order(&paths, &self.centroids, &self.expanded_stacks);
-            }
-            ResultGrouping::Topics => {
-                self.stack_entries.clear();
-                self.topic_sections = build_topic_sections(&paths, &self.centroids);
-            }
-        }
+        let found = Arrangement::find(self.groups.mode(), &paths, &self.centroids);
+        self.groups.set_found(found);
     }
 
     fn set_layout(&mut self, layout: SearchLayout, cx: &mut Context<Self>) {
@@ -1406,7 +1379,7 @@ impl StageSearch {
             self.layout = layout;
             self.grid = None;
             self.drawn = 0..0;
-            self.scroll = UniformListScrollHandle::new();
+            self.scroll_to_top();
             cx.notify();
         }
     }
@@ -1490,10 +1463,7 @@ impl StageSearch {
         self.selected = Some(ix);
         self.ring = true;
         window.focus(&self.focus_handle, cx);
-        if let Some(grid) = self.grid {
-            self.scroll
-                .scroll_to_item(grid.row_of(ix), ScrollStrategy::Nearest);
-        }
+        self.scroll_to_selected();
         cx.notify();
     }
 
@@ -1528,24 +1498,59 @@ impl StageSearch {
             (other, _) => other,
         };
         let from = self.selected.unwrap_or(0).min(self.visible.len() - 1);
-        let to = tile_after(motion, from, self.visible.len(), columns);
+        let to = match self.groups.layout() {
+            // By the results as drawn: never onto one folded away.
+            Some(layout) => {
+                let slot = layout.slot_of(from).map(|slot| layout.step(motion, slot));
+                match layout.slots.get(slot.unwrap_or(0)) {
+                    Some(slot) => slot.item,
+                    None => return,
+                }
+            }
+            None => tile_after(motion, from, self.visible.len(), columns),
+        };
         self.selected = Some(to);
         self.ring = true;
-        if let Some(grid) = self.grid {
-            self.scroll
-                .scroll_to_item(grid.row_of(to), ScrollStrategy::Nearest);
-        }
+        self.scroll_to_selected();
         cx.notify();
     }
 
+    /// Brings the selected result, or the stack it is folded behind, on
+    /// screen.
+    fn scroll_to_selected(&mut self) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        if let Some(layout) = self.groups.layout().cloned() {
+            if let Some(slot) = layout.slot_of(selected) {
+                self.groups
+                    .scroll()
+                    .scroll_to_item(layout.row_of(slot), ScrollStrategy::Nearest);
+            }
+        } else if let Some(grid) = self.grid {
+            self.scroll
+                .scroll_to_item(grid.row_of(selected), ScrollStrategy::Nearest);
+        }
+    }
+
+    /// The selected result as drawn: the one its stack shows, if it is
+    /// folded away.
+    fn selected_drawn(&self) -> Option<usize> {
+        let selected = self.selected?;
+        match self.groups.layout() {
+            Some(layout) => Some(layout.slots[layout.slot_of(selected)?].item),
+            None => Some(selected),
+        }
+    }
+
     fn open_selected(&mut self, _: &OpenTile, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.selected {
+        if let Some(ix) = self.selected_drawn() {
             self.open_hit(ix, false, cx);
         }
     }
 
     fn present_selected(&mut self, _: &Present, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.selected {
+        if let Some(ix) = self.selected_drawn() {
             self.open_hit(ix, true, cx);
         }
     }
@@ -1559,8 +1564,14 @@ impl StageSearch {
     }
 
     fn focus_above(&mut self, _: &FocusTileAbove, window: &mut Window, cx: &mut Context<Self>) {
-        let columns = self.grid.map_or(1, |g| g.columns);
-        if self.selected.unwrap_or(0) < columns {
+        let selected = self.selected.unwrap_or(0);
+        let on_top = match self.groups.layout() {
+            Some(layout) => layout
+                .slot_of(selected)
+                .is_none_or(|slot| layout.is_in_first_row(slot)),
+            None => selected < self.grid.map_or(1, |g| g.columns),
+        };
+        if on_top {
             self.ring = false;
             self.input.update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
@@ -1650,7 +1661,7 @@ impl StageSearch {
         }
     }
 
-    fn wanted(&self, window: &Window, cx: &App) -> Vec<ThumbWant> {
+    fn wanted(&mut self, window: &Window, cx: &App) -> Vec<ThumbWant> {
         let state = self.state.read(cx);
         let Some(grid) = self.grid else {
             return Vec::new();
@@ -1672,81 +1683,43 @@ impl StageSearch {
                 (w, h)
             }
         };
-        let mut wanted = Vec::new();
-        if self.grouping == ResultGrouping::Topics {
-            let mut count = 0usize;
-            for section in &self.topic_sections {
-                if self.collapsed_topics.contains(&section.id) {
-                    continue;
-                }
-                for &ix in &section.indices {
-                    if count >= 40 {
-                        return wanted;
-                    }
-                    count += 1;
-                    if let Some(hit) = self.visible.get(ix) {
-                        self.push_thumb_want(hit, generation, fit, &mut wanted);
-                    }
-                }
-            }
-            return wanted;
-        }
-        let drawn = self.drawn.start.min(grid.rows)..self.drawn.end.min(grid.rows);
-        let below = drawn.end..(drawn.end + 1).min(grid.rows);
-        let above = drawn.start.saturating_sub(1)..drawn.start;
-        for rows in [drawn, below, above] {
-            let start = rows.start * grid.columns;
-            let end = rows.end * grid.columns;
-            if self.grouping == ResultGrouping::Stacks {
-                let end = end.min(self.stack_entries.len());
-                for entry in self.stack_entries.get(start..end).into_iter().flatten() {
-                    if let Some(hit) = self.visible.get(entry.item_index) {
-                        self.push_thumb_want(hit, generation, fit, &mut wanted);
-                    }
-                }
-            } else {
-                let end = end.min(self.visible.len());
-                for hit in self.visible.get(start..end).into_iter().flatten() {
-                    self.push_thumb_want(hit, generation, fit, &mut wanted);
-                }
-            }
-        }
-        wanted
-    }
-
-    fn push_thumb_want(
-        &self,
-        hit: &Hit,
-        generation: u64,
-        fit: (u32, u32),
-        wanted: &mut Vec<ThumbWant>,
-    ) {
-        if self.layout == SearchLayout::List
-            && !hit.is_image()
-            && !hit.is_audio()
-            && !hit.is_video()
-        {
-            return;
-        }
-        if !hit.path.is_absolute() {
-            return;
-        }
-        let path: Arc<Path> = hit.path.as_path().into();
-        if let Some(Reading { held }) = self.thumbs.wants(&path, generation, fit) {
-            let name = hit
-                .path
-                .file_name()
-                .unwrap_or(hit.path.as_os_str())
-                .to_string_lossy()
-                .into_owned();
-            wanted.push(ThumbWant {
-                path,
-                name: name.into(),
-                held,
-                fit,
-                tree: generation,
-            });
-        }
+        let shown: Vec<usize> = if let Some(layout) = self.groups.layout() {
+            layout
+                .slots_around(self.drawn.clone())
+                .map(|slot| slot.item)
+                .collect()
+        } else {
+            let drawn = self.drawn.start.min(grid.rows)..self.drawn.end.min(grid.rows);
+            let below = drawn.end..(drawn.end + 1).min(grid.rows);
+            let above = drawn.start.saturating_sub(1)..drawn.start;
+            [drawn, below, above]
+                .into_iter()
+                .flat_map(|rows| rows.start * grid.columns..rows.end * grid.columns)
+                .collect()
+        };
+        let texts = self.layout == SearchLayout::Grid;
+        let mut paths: Vec<Arc<Path>> = shown
+            .into_iter()
+            .filter_map(|ix| self.visible.get(ix))
+            .filter(|hit| texts || hit.is_image() || hit.is_audio() || hit.is_video())
+            .map(|hit| hit.path.as_path().into())
+            .filter(|path: &Arc<Path>| path.is_absolute())
+            .collect();
+        paths.truncate(self.thumbs.affordable(&paths, fit));
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let Reading { held } = self.thumbs.wants(&path, generation, fit)?;
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                Some(ThumbWant {
+                    name: name.to_string_lossy().into_owned().into(),
+                    path,
+                    held,
+                    fit,
+                    tree: generation,
+                })
+            })
+            .collect()
     }
 
     fn start_thumb(&mut self, want: ThumbWant, window: &mut Window, cx: &mut Context<Self>) {
@@ -1820,9 +1793,10 @@ fn derive_smart_view_name(query: &str, seeds: &[crate::persist::SavedSeed]) -> S
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext, px, size};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
-    use crate::{AppView, Launch, Session, StageView};
+    use crate::stage::grouping::ResultGrouping;
+    use crate::{AppView, Session, StageView};
 
     #[test]
     fn reused_worker_ignores_late_replies_for_previous_query_and_modality() {
@@ -1917,21 +1891,12 @@ mod tests {
         )
         .unwrap();
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
         let session = Session {
             search_dir: Some(store.path().to_owned()),
             ..Session::default()
         };
-        let window_handle = cx.add_window(|window, cx| {
-            window.resize(size(px(1100.), px(720.)));
-            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
-        });
-        cx.run_until_parked();
-        let view = window_handle.root(cx).unwrap();
-        (dir, store, *window_handle, view)
+        let (handle, view) = crate::testing::open_app(cx, root, session);
+        (dir, store, handle, view)
     }
 
     fn trigger_find_similar_from_audio_stage(
@@ -2128,21 +2093,12 @@ mod tests {
         )
         .unwrap();
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
         let session = Session {
             search_dir: Some(store.path().to_owned()),
             ..Session::default()
         };
-        let window_handle = cx.add_window(|window, cx| {
-            window.resize(size(px(1100.), px(720.)));
-            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
-        });
-        cx.run_until_parked();
-        let view = window_handle.root(cx).unwrap();
-        (dir, store, seed_a, *window_handle, view)
+        let (handle, view) = crate::testing::open_app(cx, root, session);
+        (dir, store, seed_a, handle, view)
     }
 
     #[gpui_kit::test]
@@ -2305,25 +2261,21 @@ mod tests {
         (dir, store, root)
     }
 
-    #[gpui_kit::test]
-    fn stage_search_similarity_stacks_and_topic_grouping(cx: &mut TestAppContext) {
-        let (_dir, store, root) = seed_grouped_search_dir();
+    /// The seeded files, found: a search for "beach" on the stage.
+    fn beach_search(
+        cx: &mut TestAppContext,
+    ) -> (
+        [tempfile::TempDir; 2],
+        AnyWindowHandle,
+        Entity<super::StageSearch>,
+    ) {
+        let (dir, store, root) = seed_grouped_search_dir();
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
         let session = Session {
             search_dir: Some(store.path().to_owned()),
             ..Session::default()
         };
-        let window_handle = cx.add_window(|window, cx| {
-            window.resize(size(px(1100.), px(720.)));
-            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
-        });
-        cx.run_until_parked();
-        let view = window_handle.root(cx).unwrap();
-        let handle = *window_handle;
+        let (handle, view) = crate::testing::open_app(cx, root, session);
 
         // Open Stage Search and search "beach" so all 5 files match immediately.
         cx.update_window(handle, |_, w, cx| {
@@ -2343,26 +2295,86 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(cx.read_entity(&search_entity, |s, _| s.visible.len()), 5);
+        ([dir, store], handle, search_entity)
+    }
+
+    #[gpui_kit::test]
+    fn another_order_or_layout_shows_the_groups_from_the_top(cx: &mut TestAppContext) {
+        let (_dirs, handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| s.set_grouping(ResultGrouping::Stacks, cx));
+        // Too low for the results: there is somewhere to scroll to.
+        let low = gpui_kit::size(gpui_kit::px(700.), gpui_kit::px(260.));
+        cx.simulate_window_resize(handle, low);
+        cx.run_until_parked();
+        let scrolled = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            search.update(cx, |s, _| s.groups.scroll().offset().y)
+        };
+        let scroll_down = |cx: &mut TestAppContext| {
+            search.update(cx, |s, _| {
+                let down = gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-40.));
+                s.groups.scroll().set_offset(down);
+            });
+            assert_eq!(scrolled(cx), gpui_kit::px(-40.));
+        };
+        scroll_down(cx);
+        search.update(cx, |s, cx| s.set_order(super::Order::Name, cx));
+        assert_eq!(scrolled(cx), gpui_kit::px(0.));
+        scroll_down(cx);
+        search.update(cx, |s, cx| s.set_layout(super::SearchLayout::List, cx));
+        assert_eq!(scrolled(cx), gpui_kit::px(0.));
+    }
+
+    #[gpui_kit::test]
+    fn stage_search_similarity_stacks_and_topic_grouping(cx: &mut TestAppContext) {
+        let (_dirs, handle, search_entity) = beach_search(cx);
+
+        // The same search asked for again, of a worker that has answered it,
+        // keeps its results on screen.
+        let (commands, _worker) = std::sync::mpsc::channel();
+        search_entity.update(cx, |s, cx| {
+            s.banner.core = super::BannerState::Installed;
+            s.job = Some(super::SearchJob {
+                commands,
+                stop: super::Arc::default(),
+                epoch: super::Arc::default(),
+                done: super::Arc::default(),
+                query: s.results.query.clone(),
+                roots: s.state.read(cx).root_folders(),
+                scope: s.scope.clone(),
+                tree_generation: s.state.read(cx).staged().0,
+            });
+            s.run_search_with(true, true, cx);
+            assert_eq!(s.visible.len(), 5);
+            s.job = None;
+        });
 
         // Switch to Similarity Stacks: 3 burst photos collapse into 1 leader with ×3 badge.
         cx.update_window(handle, |_, _, cx| {
             search_entity.update(cx, |s, cx| {
-                s.set_grouping(crate::stage::grouping::ResultGrouping::Stacks, cx);
+                s.set_grouping(ResultGrouping::Stacks, cx);
             });
         })
         .unwrap();
         cx.run_until_parked();
-        let collapsed_count = cx.read_entity(&search_entity, |s, _| s.stack_entries.len());
+        let drawn = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.read_entity(&search_entity, |s, _| {
+                s.groups.layout().unwrap().slots.clone()
+            })
+        };
+        let collapsed_count = drawn(cx).len();
         assert_eq!(
             collapsed_count, 3,
             "5 hits collapse to 1 burst stack + 2 notes"
         );
 
         // Click the ×3 stack badge to expand inline to all 5 items.
-        let stack_id = cx
-            .read_entity(&search_entity, |s, _| {
-                s.stack_entries.iter().find_map(|e| e.stack_id)
-            })
+        let (stack_id, ..) = drawn(cx)
+            .iter()
+            .find_map(|slot| slot.role.badge())
             .expect("burst stack exists");
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
@@ -2372,7 +2384,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(
-            cx.read_entity(&search_entity, |s, _| s.stack_entries.len()),
+            drawn(cx).len(),
             5,
             "expanding stack reveals all 3 burst members inline"
         );
@@ -2380,14 +2392,13 @@ mod tests {
         // Switch to Topic Clusters: renders collapsible labeled headers.
         cx.update_window(handle, |_, _, cx| {
             search_entity.update(cx, |s, cx| {
-                s.set_grouping(crate::stage::grouping::ResultGrouping::Topics, cx);
+                s.set_grouping(ResultGrouping::Topics, cx);
             });
         })
         .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
-            assert!(w.find("search-topics-body").visible());
             assert!(w.find(("search-topic-header", 0usize)).visible());
             assert!(w.find(("search-topic-header", 1usize)).visible());
             // Clicking header 0 collapses it.
@@ -2395,6 +2406,6 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        assert!(cx.read_entity(&search_entity, |s, _| s.collapsed_topics.contains(&0)));
+        assert!(cx.read_entity(&search_entity, |s, _| s.groups.topic(0).unwrap().1));
     }
 }

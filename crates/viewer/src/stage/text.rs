@@ -30,9 +30,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Copy, Editor, EditorState, SelectAll};
+use gpui_kit::component::input::{Copy, Editor, EditorState, GutterStyle, SelectAll};
 use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, Image, ImageFormat, ImageSource,
     IntoElement, ListOffset, ListState, MouseButton, ParentElement as _, Pixels, Rems, Role,
@@ -341,7 +341,7 @@ impl TextViews {
     /// The code view, labelled with the file's name. The Kit keeps a code
     /// editor's left padding to 6 px; 8 px more here puts the line numbers
     /// on the 16 px inset the Markdown column and the explorer share.
-    pub(crate) fn render_code(&self, name: SharedString) -> impl IntoElement {
+    pub(crate) fn render_code(&self, name: SharedString, cx: &App) -> impl IntoElement + use<> {
         let code = self.code.clone();
         div()
             .id("stage-code")
@@ -353,6 +353,12 @@ impl TextViews {
                     .readonly(true)
                     .appearance(false)
                     .large()
+                    // A read-only view has a caret all the same, on line 1
+                    // when a file opens: its number is like any other.
+                    .gutter_style(
+                        GutterStyle::default()
+                            .with_active_line_number_color(cx.theme().muted_foreground),
+                    )
                     .aria_label(name)
                     .context_menu(move |menu, _, cx| {
                         let empty = code.read(cx).selected_range().is_empty();

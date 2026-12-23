@@ -2,7 +2,7 @@
 //! `PieChart` donut (with optional volume free space), horizontal `BarChart`,
 //! and virtualized clickable breakdown list.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -36,9 +36,10 @@ use crate::theme::{StoragePalette, TABULAR_FIGURES};
 const MAX_CHART_SLICES: usize = 9;
 
 /// Callback invoked when the user activates a node in a chart or breakdown list.
-pub(super) type SelectFn = Rc<dyn Fn(StorageId, StorageKind, PathBuf, &mut App)>;
+pub(super) type SelectFn = Rc<dyn Fn(StorageKind, &Path, &mut App)>;
 /// Callback invoked when hovering a treemap tile or breakdown row.
-pub(super) type HoverFn = Rc<dyn Fn(Option<StorageId>, &mut App)>;
+/// A node, and whether the pointer came over it or left it.
+pub(super) type HoverFn = Rc<dyn Fn(StorageId, bool, &mut App)>;
 /// Callback invoked when clicking a top-level `Others` tile to scroll Breakdown to hidden tail.
 pub(super) type JumpTailFn = Rc<dyn Fn(usize, &mut App)>;
 /// Callback invoked to clear active filters from an empty-match state.
@@ -82,7 +83,6 @@ fn build_chart_data(
 ) -> Vec<ChartDatum> {
     let children = slice.children_sorted(report, focus, metric);
     let folder_bytes = slice.size(report, focus).get(metric);
-    let root_bytes = slice.size(report, StorageId::ROOT).get(metric);
     let vol_total = if include_free_space {
         volume.map(|v| v.total).filter(|&t| t > 0)
     } else {
@@ -130,11 +130,7 @@ fn build_chart_data(
         });
     }
     if let (Some(vol), Some(total)) = (volume, vol_total) {
-        let clamped_folder = if focus == StorageId::ROOT {
-            root_bytes.min(vol.used())
-        } else {
-            folder_bytes.min(vol.used())
-        };
+        let clamped_folder = folder_bytes.min(vol.used());
         let outside_folder = vol.other_used(clamped_folder);
         if outside_folder > 0 {
             data.push(ChartDatum {
@@ -349,7 +345,7 @@ fn render_treemap_tile(
     );
     let select = Rc::clone(on_select);
     let can_open = matches!(kind, StorageKind::Dir | StorageKind::File);
-    let open_handler = storage_open_handler(can_open, on_select, id, kind, &abs);
+    let open_handler = storage_open_handler(can_open, on_select, kind, &abs);
     let menu_abs = abs.clone();
     let menu_state = state.clone();
     let hover = Rc::clone(on_hover);
@@ -381,10 +377,10 @@ fn render_treemap_tile(
                 .overflow_hidden()
                 .when(can_open, Styled::cursor_pointer)
                 .tooltip(move |w, cx| crate::row::build_tooltip(tip.clone(), w, cx))
-                .on_hover(move |&entered, _, cx| hover(entered.then_some(id), cx))
+                .on_hover(move |&entered, _, cx| hover(id, entered, cx))
                 .when(can_open, |el| {
                     let abs = abs.clone();
-                    el.on_click(move |_, _, cx| select(id, kind, abs.clone(), cx))
+                    el.on_click(move |_, _, cx| select(kind, &abs, cx))
                 })
                 .when(show_header, |el| {
                     el.child(treemap_header(
@@ -499,7 +495,7 @@ fn render_others_tile(
                 .tooltip(move |w, cx| crate::row::build_tooltip(tip.clone(), w, cx))
                 .on_click(move |_, _, cx| {
                     if drill_parent {
-                        select(parent, StorageKind::Dir, parent_abs.clone(), cx);
+                        select(StorageKind::Dir, &parent_abs, cx);
                     } else {
                         jump_tail(MAX_TILES - 1, cx);
                     }
@@ -876,7 +872,7 @@ fn render_breakdown_row(
     let abs = report.abs_path(id);
     let kind = node.kind;
     let select = Rc::clone(on_select);
-    let open_handler = storage_open_handler(can_open, on_select, id, kind, &abs);
+    let open_handler = storage_open_handler(can_open, on_select, kind, &abs);
     let menu_abs = abs.clone();
     let menu_state = state.clone();
     let hover = Rc::clone(on_hover);
@@ -920,9 +916,9 @@ fn render_breakdown_row(
                 .when(focused, |row| row.border_1().border_color(theme.ring))
                 .when(can_open, Styled::cursor_pointer)
                 .hover(|s| s.bg(theme.muted))
-                .on_hover(move |&entered, _, cx| hover(entered.then_some(id), cx))
+                .on_hover(move |&entered, _, cx| hover(id, entered, cx))
                 .when(can_open, |row| {
-                    row.on_click(move |_, _, cx| select(id, kind, abs.clone(), cx))
+                    row.on_click(move |_, _, cx| select(kind, &abs, cx))
                 })
                 .child(
                     div()
@@ -997,15 +993,13 @@ fn size_cell_right(bytes: u64, cx: &App) -> impl IntoElement + use<> {
 fn storage_open_handler(
     can_open: bool,
     on_select: &SelectFn,
-    id: StorageId,
     kind: StorageKind,
-    abs: &std::path::Path,
+    abs: &Path,
 ) -> Option<crate::context_menu::ReindexHandler> {
     can_open.then(|| {
         let select = Rc::clone(on_select);
         let abs = abs.to_path_buf();
-        Rc::new(move |cx: &mut App| select(id, kind, abs.clone(), cx))
-            as crate::context_menu::ReindexHandler
+        Rc::new(move |cx: &mut App| select(kind, &abs, cx)) as crate::context_menu::ReindexHandler
     })
 }
 

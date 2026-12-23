@@ -15,6 +15,8 @@ mod row;
 mod search;
 mod stage;
 mod state;
+#[cfg(test)]
+mod testing;
 mod theme;
 mod title_bar;
 mod update;
@@ -22,6 +24,7 @@ pub(crate) mod video;
 
 pub use app::{AppView, EXPLORER_MIN_WIDTH, EXPLORER_WIDTH, SAVE_DELAY, STAGE_MIN_WIDTH, Session};
 pub use assets::AppAssets;
+pub use audio::AudioOutput;
 pub use drag::ExternalDragProbe;
 pub use launch::{open_main_window, path_from_url};
 pub use persist::{

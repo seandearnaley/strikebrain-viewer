@@ -7,12 +7,8 @@ use std::path::Path;
 pub(super) struct VolumeInfo {
     /// Total bytes on the volume.
     pub(super) total: u64,
-    /// Unallocated bytes reported by the filesystem.
-    pub(super) free: u64,
     /// Bytes available to the current user (accounting for reserved space / quotas).
     pub(super) available: u64,
-    /// Allocation block size in bytes, when reported.
-    pub(super) allocation_granularity: u64,
 }
 
 impl VolumeInfo {
@@ -25,9 +21,7 @@ impl VolumeInfo {
         }
         Some(Self {
             total,
-            free: stats.free_space().min(total),
             available: stats.available_space().min(total),
-            allocation_granularity: stats.allocation_granularity(),
         })
     }
 
@@ -64,9 +58,7 @@ mod tests {
     fn computes_volume_used_and_other_used_without_underflow() {
         let info = VolumeInfo {
             total: 1000,
-            free: 450,
             available: 400,
-            allocation_granularity: 4096,
         };
         assert_eq!(info.used(), 600);
         assert_eq!(info.other_used(250), 350);

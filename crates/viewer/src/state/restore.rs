@@ -182,19 +182,22 @@ impl AppState {
             .iter()
             // Files opened on their own last for the session.
             .filter(|folder| !folder.file)
-            .map(|folder| match &folder.waiting {
-                Some(waiting) => FolderSnapshot::Waiting(waiting.clone()),
-                None if folder.error.is_none()
-                    && (folder.shown || self.folder_node(&folder.path).is_some()) =>
-                {
-                    FolderSnapshot::Live(folder.path.clone())
-                }
-                // Still to be scanned, or never read: open, as it will show.
-                None => FolderSnapshot::Waiting(SavedFolder {
-                    path: folder.path.clone(),
-                    open: vec![String::new()],
-                    ..SavedFolder::default()
-                }),
+            .flat_map(|folder| {
+                let own = match &folder.waiting {
+                    Some(waiting) => FolderSnapshot::Waiting(waiting.clone()),
+                    None if folder.error.is_none()
+                        && (folder.shown || self.folder_node(&folder.path).is_some()) =>
+                    {
+                        FolderSnapshot::Live(folder.path.clone())
+                    }
+                    // Still to be scanned, or never read: open, as it will show.
+                    None => FolderSnapshot::Waiting(as_added(&folder.path)),
+                };
+                // Folders asked for inside it, which its scan may not list.
+                let inside = folder.asked_inside.iter().map(|(path, saved)| {
+                    FolderSnapshot::Waiting(saved.clone().unwrap_or_else(|| as_added(path)))
+                });
+                std::iter::once(own).chain(inside).collect::<Vec<_>>()
             })
             .collect();
         for waiting in self.pending_opens.waiting_folders() {
@@ -206,8 +209,20 @@ impl AppState {
         let live = folders
             .iter()
             .any(|folder| matches!(folder, FolderSnapshot::Live(_)));
+        let live = explorer.filter(|_| live).map(Explorer::snapshot);
+        if let Some(saved) = &self.pending_opens.launch_view {
+            // The launch has yet to show any of it.
+            return SnapshotView {
+                live,
+                folders,
+                rest: SavedView {
+                    folders: Vec::new(),
+                    ..saved.clone()
+                },
+            };
+        }
         SnapshotView {
-            live: explorer.filter(|_| live).map(Explorer::snapshot),
+            live,
             folders,
             rest: SavedView {
                 folders: Vec::new(),
@@ -224,5 +239,14 @@ impl AppState {
                 tile_crop: self.tile_crop,
             },
         }
+    }
+}
+
+/// A folder's part of a view when it has none saved: open.
+fn as_added(path: &Path) -> SavedFolder {
+    SavedFolder {
+        path: path.to_owned(),
+        open: vec![String::new()],
+        ..SavedFolder::default()
     }
 }

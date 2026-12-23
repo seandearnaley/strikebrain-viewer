@@ -40,7 +40,7 @@ impl Stage {
                 self.wrap_with_text_heatmap(inner, cx)
             }
             Content::Code(file) => {
-                let inner = self.text_views.render_code(file.name.clone());
+                let inner = self.text_views.render_code(file.name.clone(), cx);
                 self.wrap_with_text_heatmap(inner, cx)
             }
             Content::Unsupported { name, size } => {

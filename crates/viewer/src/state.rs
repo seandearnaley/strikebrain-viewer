@@ -481,12 +481,15 @@ impl AppState {
     }
 
     /// The path a command about one file or folder acts on: the file on
-    /// the stage when `on_stage`, the focus row otherwise, and either when
-    /// the other is missing.
+    /// the stage when `on_stage`, or the gallery's focused tile there, and
+    /// the focus row otherwise; either when the other is missing.
     #[must_use]
     pub fn pointed(&self, on_stage: bool) -> Option<PathBuf> {
         let node = if on_stage {
-            self.current.or(self.focus)
+            self.tile
+                .filter(|_| self.shows_gallery())
+                .or(self.current)
+                .or(self.focus)
         } else {
             self.focus.or(self.current)
         }?;

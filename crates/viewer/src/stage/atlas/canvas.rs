@@ -1,8 +1,7 @@
 //! GPU-native Semantic Atlas canvas renderer (`gpui_kit::canvas`) and
 //! interactive pan/zoom/hover/select/HUD controls (`STR-71`).
 
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,9 +16,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, BorderStyle, Bounds, Context, Corners, CursorStyle, Edges, FontWeight, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    PathBuilder, Pixels, Point, RenderImage, Role, ScrollEvent, SharedString, Styled as _,
-    TestSupportExt as _, Window, canvas, div, point, prelude::*, px, quad, size,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement as _, PathBuilder, Pixels, Point, RenderImage, Role, ScrollEvent, SharedString,
+    Size, Styled as _, TestSupportExt as _, Window, canvas, container_query, div, point,
+    prelude::*, px, quad, size,
 };
 
 use super::compass::AtlasMode;
@@ -36,9 +36,11 @@ use crate::theme::{StoragePalette, TABULAR_FIGURES};
 struct PaintFrame {
     camera: AtlasCamera,
     mode: AtlasMode,
-    layout: AtlasLayout,
-    active_matches: Vec<bool>,
-    thumbs: Vec<Option<Arc<RenderImage>>>,
+    layout: Arc<AtlasLayout>,
+    /// By node, whether the sidebar's filter shows it.
+    shown: Rc<[bool]>,
+    /// The pictures of the nodes drawn with one.
+    thumbs: HashMap<usize, Arc<RenderImage>>,
     hovered: Option<usize>,
     selected: Option<usize>,
     lasso_selected: HashSet<usize>,
@@ -51,38 +53,26 @@ struct PaintFrame {
     muted: Hsla,
     card_bg: Hsla,
     is_dark: bool,
-    bounds_slot: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl AtlasView {
-    fn build_paint_frame(&mut self, cx: &Context<Self>) -> PaintFrame {
-        let theme = cx.theme();
-        let active_matches: Vec<bool> = self
-            .layout
-            .nodes
+    fn build_paint_frame(
+        &mut self,
+        detailed: &[(usize, Arc<Path>)],
+        cx: &Context<Self>,
+    ) -> PaintFrame {
+        let shown = Rc::clone(&self.shown(cx).nodes);
+        let thumbs = detailed
             .iter()
-            .map(|n| self.matches_active_filter(n, cx))
+            .filter_map(|(ix, path)| Some((*ix, preview_image(self.thumbs.get(path))?)))
             .collect();
-        let thumbs: Vec<Option<Arc<RenderImage>>> = if self.camera.zoom >= THUMB_DETAIL_ZOOM {
-            let paths: Vec<Arc<Path>> = self
-                .layout
-                .nodes
-                .iter()
-                .map(|n| n.path.as_path().into())
-                .collect();
-            paths
-                .iter()
-                .map(|p| preview_image(self.thumbs.get(p)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let theme = cx.theme();
 
         PaintFrame {
             camera: self.camera,
             mode: self.compass.mode,
-            layout: self.layout.clone(),
-            active_matches,
+            layout: Arc::clone(&self.layout),
+            shown,
             thumbs,
             hovered: self.hovered,
             selected: self.selected,
@@ -96,18 +86,18 @@ impl AtlasView {
             muted: theme.muted_foreground,
             card_bg: theme.popover,
             is_dark: theme.is_dark(),
-            bounds_slot: Rc::clone(&self.last_bounds),
         }
     }
 
     pub(super) fn render_canvas(
         &mut self,
+        detailed: &[(usize, Arc<Path>)],
         inspector_progress: f32,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let entity = cx.entity();
-        let frame = self.build_paint_frame(cx);
+        let frame = self.build_paint_frame(detailed, cx);
 
         let prepaint_slot = Rc::clone(&self.last_bounds);
         let gpu_canvas = canvas(
@@ -121,7 +111,12 @@ impl AtlasView {
         )
         .size_full();
 
-        let cluster_labels = self.render_cluster_labels(cx);
+        // Laid out in the canvas's size as this frame gives it.
+        let labels_of = entity.clone();
+        let cluster_labels = container_query(move |size, _, cx| {
+            let labels = labels_of.read(cx).render_cluster_labels(size, cx);
+            div().size_full().children(labels)
+        });
         let compass_poles = self.render_compass_pole_labels(inspector_progress, cx);
         let dragging = self.drag.is_some_and(|d| d.moved);
         let node_count = self.layout.nodes.len();
@@ -167,7 +162,7 @@ impl AtlasView {
             )
             .on_scroll(window.listener_for(&entity, Self::handle_scroll))
             .child(gpu_canvas)
-            .children(cluster_labels)
+            .child(div().absolute().inset_0().child(cluster_labels))
             .children(compass_poles)
             .into_any_element()
     }
@@ -274,8 +269,11 @@ impl AtlasView {
             }
             return;
         }
-        let was_drag = self.drag.take().is_some_and(|d| d.moved);
-        if !was_drag {
+        // A press that began elsewhere is not the canvas's to end.
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if !drag.moved {
             let hit = self.hit_test(event.position);
             self.select_node(hit, false, cx);
         }
@@ -325,7 +323,8 @@ impl AtlasView {
             .map(|(idx, _)| idx)
     }
 
-    fn render_cluster_labels(&self, cx: &App) -> Vec<AnyElement> {
+    /// The topics' names, where they are in a canvas of this size.
+    fn render_cluster_labels(&self, size: Size<Pixels>, cx: &App) -> Vec<AnyElement> {
         // Hide cluster pills in Compass mode or when deeply zoomed into thumbnails.
         if self.compass.mode == AtlasMode::Compass
             || self.camera.zoom >= 5.0
@@ -333,23 +332,18 @@ impl AtlasView {
         {
             return Vec::new();
         }
-        let bounds = self.last_bounds.get();
-        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
-            return Vec::new();
-        }
+        let bounds = Bounds::new(Point::default(), size);
         let theme = cx.theme();
         let palette = StoragePalette::of(cx);
         self.layout
             .clusters
             .iter()
             .filter_map(|cluster| {
-                let pt = self.camera.world_to_screen(cluster.centroid, bounds);
-                let local_x = pt.x - bounds.origin.x;
-                let local_y = pt.y - bounds.origin.y;
-                if local_x < px(16.)
-                    || local_x > bounds.size.width - px(16.)
-                    || local_y < px(16.)
-                    || local_y > bounds.size.height - px(44.)
+                let at = self.camera.world_to_screen(cluster.centroid, bounds);
+                if at.x < px(16.)
+                    || at.x > size.width - px(16.)
+                    || at.y < px(16.)
+                    || at.y > size.height - px(44.)
                 {
                     return None;
                 }
@@ -360,8 +354,8 @@ impl AtlasView {
                         .id(("atlas-cluster-label", cluster.id))
                         .test_support()
                         .absolute()
-                        .left((local_x - px(52.)).max(px(8.)))
-                        .top((local_y - px(12.)).max(px(8.)))
+                        .left((at.x - px(52.)).max(px(8.)))
+                        .top((at.y - px(12.)).max(px(8.)))
                         .px_2()
                         .py_0p5()
                         .rounded_full()
@@ -581,7 +575,6 @@ impl AtlasView {
 // ---------------------------------------------------------------------------
 
 fn paint_atlas(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
-    frame.bounds_slot.set(bounds);
     if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
         return;
     }
@@ -614,10 +607,7 @@ fn paint_focus_neighbors(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mu
     };
     let from = frame.camera.world_to_screen(src_node.pos, bounds);
     let alphas = [0.34_f32, 0.24, 0.16, 0.10];
-    for (rank, &(dst, score)) in neighbors.iter().take(alphas.len()).enumerate() {
-        if score < 0.35 {
-            continue;
-        }
+    for (&(dst, _), alpha) in neighbors.iter().zip(alphas) {
         let Some(dst_node) = frame.layout.nodes.get(dst) else {
             continue;
         };
@@ -626,7 +616,7 @@ fn paint_focus_neighbors(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mu
         pb.move_to(from);
         pb.line_to(to);
         if let Ok(path) = pb.build() {
-            window.paint_path(path, frame.primary.opacity(alphas[rank]));
+            window.paint_path(path, frame.primary.opacity(alpha));
         }
     }
 }
@@ -663,7 +653,7 @@ fn paint_cross_modal_bridges(bounds: Bounds<Pixels>, frame: &PaintFrame, window:
     }
 
     let base_alpha = if focused.is_some() { 0.24 } else { 0.46 };
-    for bridge in frame.layout.bridges.iter().take(40) {
+    for bridge in &frame.layout.bridges {
         let key = if bridge.src < bridge.dst {
             (bridge.src, bridge.dst)
         } else {
@@ -904,15 +894,13 @@ fn paint_single_node(
     window: &mut Window,
 ) {
     let node = &frame.layout.nodes[idx];
-    let matched = frame.active_matches.get(idx).copied().unwrap_or(true);
+    let matched = frame.shown.get(idx).copied().unwrap_or(true);
     let alpha = if matched { 1.0 } else { 0.15 };
     let center = frame.camera.world_to_screen(node.pos, bounds);
     let cluster_color = frame.palette.item_color(HiddenFlags::NONE, node.cluster_id);
 
     // Level-of-detail: paint decoded GPU thumbnail card when zoomed in past detail threshold.
-    if frame.camera.zoom >= THUMB_DETAIL_ZOOM
-        && let Some(Some(image)) = frame.thumbs.get(idx)
-    {
+    if let Some(image) = frame.thumbs.get(&idx) {
         paint_thumb_card(
             center,
             thumb_half_size(frame.camera.zoom),
@@ -1097,7 +1085,9 @@ fn paint_thumb_card(
             (card_bounds.size.height - px(pad * 2.0)).max(px(1.0)),
         ),
     );
-    let _painted = window.paint_image(inner, inner, Corners::all(px(4.0)), image, 0, alpha < 0.5);
+    let fitted = ObjectFit::Contain.get_bounds(inner, image.size(0));
+    let corners = Corners::all(px(4.0));
+    let _painted = window.paint_image(fitted, fitted, corners, image, 0, alpha < 0.5);
 }
 
 fn node_radius(zoom: f32) -> f32 {

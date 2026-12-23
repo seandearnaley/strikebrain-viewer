@@ -1,6 +1,6 @@
-//! The icons the app draws: the Kit's default set plus the few it leaves
-//! out: the picture, code and symlink files, Collapse all, Select all,
-//! Clear, Add Folder and the stage's grid button.
+//! The icons the app draws: the Kit's default set, and those it leaves out.
+//! An icon in neither draws nothing, with an error in the log alone, so a
+//! test looks for each one the source names.
 
 use std::borrow::Cow;
 
@@ -18,25 +18,16 @@ icon_assets!(
         FileSymlink,
         AudioWaveform,
         Headphones,
-        Play,
-        Pause,
-        Square,
         Repeat,
         Volume2,
         VolumeX,
-        ChevronsDownUp,
-        ListChecks,
-        ListX,
         FolderPlus,
         FolderUp,
         LayoutGrid,
-        LayoutDashboard,
         List,
         ListFilter,
         ArrowUpDown,
-        ChartPie,
         ChartBarDecreasing,
-        HardDrive,
         Database,
         Sparkles,
         Orbit,
@@ -44,7 +35,10 @@ icon_assets!(
         Lasso,
         Waypoints,
         Hand,
-        Pin
+        Pin,
+        Layers,
+        Image,
+        Clipboard
     ]
 );
 
@@ -69,53 +63,63 @@ impl AssetSource for AppAssets {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    use gpui_kit::assets::IconName;
+
     use super::*;
 
-    #[test]
-    fn loads_the_extra_icons_and_the_default_icons() {
-        use gpui_kit::assets::IconName;
-        let symlink = IconName::FileSymlink.path();
-        for icon in [
-            IconName::FileImage,
-            IconName::FileMusic,
-            IconName::FilePlay,
-            IconName::Film,
-            IconName::FileCode,
-            IconName::FileText,
-            IconName::FileSymlink,
-            IconName::AudioWaveform,
-            IconName::Headphones,
-            IconName::Play,
-            IconName::Pause,
-            IconName::Square,
-            IconName::Repeat,
-            IconName::Volume2,
-            IconName::VolumeX,
-            IconName::ChevronsDownUp,
-            IconName::ListChecks,
-            IconName::ListX,
-            IconName::FolderPlus,
-            IconName::FolderUp,
-            IconName::LayoutGrid,
-            IconName::LayoutDashboard,
-            IconName::List,
-            IconName::ListFilter,
-            IconName::ArrowUpDown,
-            IconName::ChartPie,
-            IconName::ChartBarDecreasing,
-            IconName::HardDrive,
-            IconName::Database,
-            IconName::Sparkles,
-            IconName::Orbit,
-            IconName::Compass,
-            IconName::Lasso,
-            IconName::Waypoints,
-            IconName::Hand,
-            IconName::Pin,
-        ] {
-            assert!(AppAssets.load(&icon.path()).unwrap().is_some());
+    /// The source of every module but this one.
+    fn source(folder: &Path, text: &mut String) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                source(&path, text);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && !path.ends_with("assets.rs")
+            {
+                text.push_str(&std::fs::read_to_string(path).unwrap());
+            }
         }
-        assert!(AppAssets.load("icons/folder.svg").unwrap().is_some());
-        assert!(AppAssets.list("icons/").unwrap().contains(&symlink));
+    }
+
+    #[test]
+    fn every_icon_the_source_names_loads_and_no_extra_one_is_embedded() {
+        let mut text = String::new();
+        source(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut text,
+        );
+        // `IconName::Play`, whatever name the enum was imported under.
+        let named: HashSet<&str> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == ':'))
+            .filter_map(|word| word.rsplit_once("::"))
+            .filter(|(owner, _)| {
+                ["IconName", "Icons", "AssetIcon"].contains(&owner.rsplit("::").next().unwrap())
+            })
+            .map(|(_, icon)| icon)
+            .collect();
+        assert!(named.len() > 50, "the source names {} icons", named.len());
+
+        let extra = ExtraIcons.list("icons/").unwrap();
+        for icon in IconName::ALL {
+            let (name, path) = (format!("{icon:?}"), icon.path());
+            if named.contains(name.as_str()) {
+                assert!(AppAssets.load(&path).unwrap().is_some(), "{name} is blank");
+            } else {
+                assert!(!extra.contains(&path), "nothing draws {name}");
+            }
+            let twice = extra.contains(&path) && Assets.load(&path).is_ok();
+            assert!(!twice, "the Kit has {name}");
+        }
+    }
+
+    #[test]
+    fn lists_the_extra_icons_and_the_default_icons() {
+        let paths = AppAssets.list("icons/").unwrap();
+        for icon in [IconName::FileSymlink, IconName::Folder] {
+            assert!(paths.contains(&icon.path()));
+        }
     }
 }

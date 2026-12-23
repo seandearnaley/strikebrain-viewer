@@ -399,6 +399,14 @@ impl Explorer {
         self.requested.1
     }
 
+    /// How many files the filter applied shows, in closed folders too: every
+    /// file with none. In constant time.
+    #[must_use]
+    pub fn visible_file_count(&self) -> usize {
+        self.visibility
+            .file_count(&self.tree, 0..self.tree.node_count())
+    }
+
     /// Whether the rows on screen are filtered: a query or a kind other
     /// than [`KindFilter::All`] has been applied.
     #[must_use]

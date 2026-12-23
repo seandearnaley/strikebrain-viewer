@@ -11,4 +11,5 @@ pub(crate) use decode::{
     probe_audio_metadata,
 };
 pub(crate) use player::AudioEngine;
+pub use player::AudioOutput;
 pub(crate) use thumb::waveform_thumbnail_cached;

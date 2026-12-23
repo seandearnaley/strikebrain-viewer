@@ -4,7 +4,7 @@
 //! A picture is fitted inside the frame (`TileCrop::Fit`) or cropped edge-to-edge
 //! (`TileCrop::Fill`). Text is the monospace font at 9 px on 12 px lines, clipped
 //! to the frame at the last whole line, with no highlighting. A tile shows nothing
-//! until its content is read. Quiet top-left quick-select checkboxes mirror the
+//! until its content is read. Quiet top-right quick-select checkboxes mirror the
 //! sidebar's selection language (revealed on hover, selection, or focus ring), and
 //! folder tiles carry subtle item-count badges.
 
@@ -188,10 +188,8 @@ impl Tile {
     }
 
     /// Marks this tile as an inline expanded member of a similarity stack.
-    pub(crate) fn stack_member(mut self, member: bool) -> Self {
-        if member {
-            self.stack_role = TileStackRole::Member;
-        }
+    pub(crate) fn stack_member(mut self) -> Self {
+        self.stack_role = TileStackRole::Member;
         self
     }
 
@@ -638,7 +636,7 @@ impl Tile {
         )
     }
 
-    /// The 4:3 frame and, after a key press, the focus ring around it.
+    /// On the first of a stack, how many it holds: a press opens the stack.
     fn quick_stack_badge(&self, cx: &App) -> Option<AnyElement> {
         let TileStackRole::Leader(badge) = &self.stack_role else {
             return None;

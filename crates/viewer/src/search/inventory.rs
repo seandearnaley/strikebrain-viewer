@@ -16,14 +16,22 @@ const ISSUE_LIMIT: usize = 8;
 #[derive(Default)]
 struct Group {
     pending: VecDeque<NodeId>,
+    /// Taken from `pending`, and not yet recorded.
+    in_flight: usize,
     indexed: usize,
     failed: usize,
     details: Vec<String>,
 }
 
 impl Group {
+    fn take(&mut self) -> Option<NodeId> {
+        let next = self.pending.pop_front()?;
+        self.in_flight += 1;
+        Some(next)
+    }
+
     fn total(&self) -> usize {
-        self.pending.len() + self.indexed + self.failed
+        self.pending.len() + self.in_flight + self.indexed + self.failed
     }
 }
 
@@ -93,15 +101,9 @@ impl Inventory {
                 }
                 let path = tree.abs_path(id);
                 if path.is_absolute() {
-                    match log.processing(&path, || sniff(&path))? {
-                        Ok(media) => media,
-                        Err(error) => {
-                            inventory.record_file::<()>(MediaKind::Text, Err(error), || {
-                                tree.path_from(top, id)
-                            })?;
-                            continue;
-                        }
-                    }
+                    // Not readable now: tried again, and recorded, in turn.
+                    log.processing(&path, || sniff(&path))?
+                        .unwrap_or(MediaKind::Text)
                 } else {
                     MediaKind::Text
                 }
@@ -109,56 +111,6 @@ impl Inventory {
                 MediaKind::from_ext(ext)
             };
             inventory.group(media).pending.push_back(id);
-        }
-        Ok(inventory)
-    }
-
-    #[cfg(test)]
-    fn within(
-        tree: &Tree,
-        top: NodeId,
-        excluded: &Path,
-        mut inspect: impl FnMut(&Path) -> anyhow::Result<anyhow::Result<MediaKind>>,
-    ) -> anyhow::Result<Self> {
-        if tree.abs_path(top).starts_with(excluded) {
-            return Ok(Self::default());
-        }
-        let skip = tree.find_abs(excluded).map(|id| tree.subtree(id));
-        let mut inventory = Self::default();
-        let range = tree.subtree(top);
-        for id in tree.ids().skip(range.start).take(range.len()).filter(|id| {
-            !skip
-                .as_ref()
-                .is_some_and(|range| range.contains(&id.index()))
-        }) {
-            let kind = tree.kind(id);
-            if kind != Kind::File {
-                inventory.unreadable |= kind == Kind::Unreadable;
-                continue;
-            }
-            let ext = tree.extension(id);
-            if ext.eq_ignore_ascii_case("svg") {
-                continue;
-            }
-            let path = tree.abs_path(id);
-            let media = if path.is_absolute() {
-                match inspect(&path)? {
-                    Ok(media) => media,
-                    Err(error) => {
-                        inventory.record_file::<()>(
-                            MediaKind::from_ext(ext),
-                            Err(error),
-                            || tree.path_from(top, id),
-                        )?;
-                        continue;
-                    }
-                }
-            } else {
-                MediaKind::from_ext(ext)
-            };
-            if media != MediaKind::Text || !is_binary_extension(ext) {
-                inventory.group(media).pending.push_back(id);
-            }
         }
         Ok(inventory)
     }
@@ -219,9 +171,10 @@ impl Inventory {
         media: MediaKind,
         ids: impl DoubleEndedIterator<Item = NodeId>,
     ) {
-        let queue = &mut self.group(media).pending;
+        let group = self.group(media);
         for id in ids.rev() {
-            queue.push_front(id);
+            group.pending.push_front(id);
+            group.in_flight -= 1;
         }
     }
 
@@ -272,6 +225,7 @@ impl Inventory {
         path: impl FnOnce() -> String,
     ) -> anyhow::Result<Option<T>> {
         let group = self.group(media);
+        group.in_flight -= 1;
         match outcome {
             Ok(entry) => {
                 group.indexed += 1;
@@ -293,9 +247,9 @@ impl Inventory {
         }
     }
 
-    pub(super) fn next(&mut self, kind: KindFilter) -> Option<(NodeId, MediaKind)> {
+    fn next(&mut self, kind: KindFilter) -> Option<(NodeId, MediaKind)> {
         let media = self.next_media_kind(kind)?;
-        self.group(media).pending.pop_front().map(|id| (id, media))
+        self.group(media).take().map(|id| (id, media))
     }
 
     /// Returns the highest-priority remaining media kind without removing any item.
@@ -317,7 +271,7 @@ impl Inventory {
         batch.push((first_id, media));
         let group = self.group(media);
         while batch.len() < limit {
-            let Some(id) = group.pending.pop_front() else {
+            let Some(id) = group.take() else {
                 break;
             };
             batch.push((id, media));
@@ -333,7 +287,6 @@ impl Inventory {
         total: usize,
     ) -> Results {
         let mut counts = self.results(query);
-        counts.total += 1;
         counts.complete = false;
         counts.active_file = Some(
             bytes
@@ -402,47 +355,83 @@ pub(super) fn sniff(path: &Path) -> anyhow::Result<MediaKind> {
 mod tests {
     use super::*;
 
+    /// The files under the root of `tree`, sorted by kind.
+    fn inventory(tree: &Tree) -> Inventory {
+        let store = tempfile::tempdir().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        super::super::Journal::run(store.path(), "test", None, &cancel, |log| {
+            Inventory::for_source(tree, NodeId::ROOT, store.path(), log, &cancel, |_, _| {})
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn inventory_sniffs_extensionless_images_and_audio_and_tracks_audio_files() {
+    fn files_without_an_extension_are_sorted_by_what_is_in_them() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = tmp.path().join("store");
-        std::fs::create_dir(&store).unwrap();
-        std::fs::write(tmp.path().join("untitled"), b"\xff\xd8\xff\xe0").unwrap();
-        std::fs::write(tmp.path().join("clip"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
-        std::fs::write(tmp.path().join("kick.wav"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
-        std::fs::write(tmp.path().join("README"), b"words").unwrap();
-        std::fs::write(tmp.path().join("clip.jpg"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
-        std::fs::write(tmp.path().join("scene.wav"), b"\x1aE\xdf\xa3").unwrap();
+        for (name, head) in [
+            ("untitled", &b"\xff\xd8\xff\xe0"[..]),
+            ("clip", b"RIFF\x24\x00\x00\x00WAVE"),
+            ("scene", b"\x1aE\xdf\xa3"),
+            ("README", b"words"),
+        ] {
+            std::fs::write(tmp.path().join(name), head).unwrap();
+        }
+        let gone = tmp.path().join("gone");
+        std::fs::write(&gone, "words").unwrap();
         let tree =
             explorer::scan(tmp.path(), explorer::ScanOptions::default(), &false.into()).unwrap();
-        let mut inventory =
-            Inventory::within(&tree, NodeId::ROOT, &store, |p| Ok(sniff(p))).unwrap();
-        let (id, kind) = inventory
-            .next(KindFilter::Images)
-            .expect("image by signature");
-        assert_eq!(tree.name(id), "untitled");
-        assert_eq!(kind, MediaKind::Image);
-        assert!(inventory.next(KindFilter::Images).is_none());
+        std::fs::remove_file(&gone).unwrap();
+        let mut inventory = inventory(&tree);
+        let mut names = |kind| {
+            let mut names = Vec::new();
+            while let Some((id, _)) = inventory.next(kind) {
+                names.push(tree.name(id).to_owned());
+            }
+            names.sort();
+            names
+        };
+        assert_eq!(names(KindFilter::Images), ["untitled"]);
+        assert_eq!(names(KindFilter::Audio), ["clip"]);
+        assert_eq!(names(KindFilter::Video), ["scene"]);
+        // One that cannot be read now has its turn, where it is accounted for.
+        assert_eq!(names(KindFilter::Text), ["README", "gone"]);
+    }
 
-        let mut audio_names = Vec::new();
-        while let Some((aid, akind)) = inventory.next(KindFilter::Audio) {
-            assert_eq!(akind, MediaKind::Audio);
-            audio_names.push(tree.name(aid).to_owned());
+    #[test]
+    fn a_file_being_worked_on_still_counts_in_the_total() {
+        let tree = Tree::from_paths(&["a.png", "b.png", "c.png"]).unwrap();
+        let mut inventory = inventory(&tree);
+        let totals = |inventory: &Inventory| {
+            let counts = inventory.results(&Query::default());
+            (counts.indexed, counts.total, counts.complete)
+        };
+        let batch = inventory.next_batch(KindFilter::All, 3);
+        assert_eq!(totals(&inventory), (0, 3, false));
+        let named = inventory.processing(&Query::default(), "a.png", 1, 2);
+        assert_eq!(
+            (named.total, named.active_file),
+            (3, Some("a.png · 50%".into()))
+        );
+        inventory
+            .record_file(MediaKind::Image, Ok(()), String::new)
+            .unwrap();
+        // The rest wait for another folder's turn to end.
+        let rest = batch[1..].iter().map(|&(id, _)| id);
+        inventory.push_front_batch(MediaKind::Image, rest);
+        assert_eq!(totals(&inventory), (1, 3, false));
+        while inventory.next(KindFilter::All).is_some() {
+            inventory
+                .record_file(MediaKind::Image, Ok(()), String::new)
+                .unwrap();
         }
-        audio_names.sort();
-        assert_eq!(audio_names, ["clip", "clip.jpg", "kick.wav"]);
-        let (id, video) = inventory.next(KindFilter::Video).unwrap();
-        assert_eq!(tree.name(id), "scene.wav");
-        assert_eq!(video, MediaKind::Video);
-
-        let (tid, tkind) = inventory.next(KindFilter::Text).unwrap();
-        assert_eq!(tree.name(tid), "README");
-        assert_eq!(tkind, MediaKind::Text);
+        assert_eq!(totals(&inventory), (3, 3, true));
     }
 
     #[test]
     fn a_database_failure_interrupts_the_pass_instead_of_skipping_the_source_file() {
-        let mut inventory = Inventory::default();
+        let tree = Tree::from_paths(&["valid.md"]).unwrap();
+        let mut inventory = inventory(&tree);
+        inventory.next(KindFilter::All).unwrap();
         let error = rusqlite::Connection::open_in_memory()
             .unwrap()
             .execute("DELETE FROM missing", [])
@@ -459,11 +448,7 @@ mod tests {
         let mut paths: Vec<&str> = images.iter().map(String::as_str).collect();
         paths.extend(["notes.md", "outline.svg", "kick.wav"]);
         let tree = Tree::from_paths(&paths).unwrap();
-        let mut inventory =
-            Inventory::within(&tree, NodeId::ROOT, Path::new("search-store"), |p| {
-                Ok(sniff(p))
-            })
-            .unwrap();
+        let mut inventory = inventory(&tree);
         let (id, media) = inventory.next(KindFilter::Text).unwrap();
         assert_eq!(tree.name(id), "notes.md");
         assert_eq!(media, MediaKind::Text);
@@ -544,11 +529,7 @@ mod tests {
             "c_active/hero2.png",
         ])
         .unwrap();
-        let mut inventory =
-            Inventory::within(&tree, NodeId::ROOT, Path::new("search-store"), |_| {
-                Ok(Ok(MediaKind::Text))
-            })
-            .unwrap();
+        let mut inventory = inventory(&tree);
         let active_dir = tree
             .ids()
             .find(|id| tree.name(*id) == "c_active")

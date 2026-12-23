@@ -483,10 +483,7 @@ fn format_pipeline_split(source: &Source, now: Instant) -> (String, Option<Strin
     if total == 0 {
         return ("—".into(), None);
     }
-    let device = match source.phase.as_ref() {
-        Some(IndexPhase::Embedding { gpu: false, .. }) => "CPU",
-        _ => "GPU",
-    };
+    let device = if source.gpu { "GPU" } else { "CPU" };
     if io_ms == 0 {
         return (format!("{device} {infer_ms} ms/file"), None);
     }
@@ -672,7 +669,6 @@ fn render_folder_queue(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
     use std::time::Duration;
 
     #[test]
@@ -682,22 +678,12 @@ mod tests {
         assert_eq!(format_percent(42.6), "43%");
 
         let t0 = Instant::now();
+        let kind = crate::search::MediaKind::Image;
         let mut src = Source {
-            root: PathBuf::from("/tmp/art"),
-            offline: false,
-            dismissed: false,
-            encoding: true,
-            queue: QueueState::Current,
-            phase: Some(IndexPhase::Embedding {
-                kind: crate::search::MediaKind::Image,
-                gpu: true,
-            }),
             run_started: Some(t0),
-            recent_completions: VecDeque::new(),
-            recent_timings: VecDeque::new(),
-            counts: None,
-            error: None,
+            ..Source::new(PathBuf::from("/tmp/art"))
         };
+        src.enter_phase(IndexPhase::Embedding { kind, gpu: true });
         assert_eq!(format_pipeline_split(&src, t0), ("—".into(), None));
         src.record_timing(
             t0,
@@ -715,5 +701,11 @@ mod tests {
                 Some("50 ms · 200 ms/file".into())
             )
         );
+
+        // Reading the next batch says nothing of the device: it is the last one's.
+        src.enter_phase(IndexPhase::Embedding { kind, gpu: false });
+        src.enter_phase(IndexPhase::Reading { kind, file: None });
+        let (split, _) = format_pipeline_split(&src, t0 + Duration::from_secs(1));
+        assert_eq!(split, "I/O 20% · CPU 80%");
     }
 }

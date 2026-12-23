@@ -20,7 +20,7 @@ use explorer::{
 use gpui_kit::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
 
 use super::AppState;
-use super::folders::{ScanActivity, ScanPhase};
+use super::folders::{Reveal, ScanActivity, ScanPhase};
 use super::history::Record;
 
 /// A scan that takes longer than this shows the progress bar.
@@ -318,7 +318,8 @@ impl AppState {
         let path = tree.root_path().to_path_buf();
         // A first scan of a folder a tree on screen lists already: its files
         // are there.
-        let first = !folder.shown && self.folder_node(&old).is_none();
+        let unseen = !folder.shown;
+        let first = unseen && self.folder_node(&old).is_none();
         if first && self.listed(&path).is_some() {
             let asked = self.take_folder(key, cx);
             self.settle_asked_inside(asked, cx);
@@ -377,23 +378,22 @@ impl AppState {
             // Checks saved for it can put a file on a blank stage, a change
             // the person did not make.
             Some(top) if first && !settling => {
-                if self.explorer.as_ref().and_then(|e| e.row_of(top)).is_none()
-                    && (self.filter_asked()
-                        || self
-                            .explorer
-                            .as_ref()
-                            .is_some_and(Explorer::is_filter_active))
-                {
-                    self.clear_filter_now(cx);
-                }
-                let row = self.explorer.as_ref().and_then(|e| e.row_of(top));
-                if let Some(row) = row {
-                    self.set_focus(top, row);
-                }
-                self.rows_replaced(cx);
+                self.reveal(top, cx);
                 self.record(Record::Replace);
             }
-            _ => self.landed_keeping(before, &map, cx),
+            landed => {
+                self.landed_keeping(before, &map, cx);
+                // Added while the app runs, and hidden by the filter in what
+                // was listed so far: the whole tree has a match, or shows
+                // that the filter hides it.
+                let due = self.folder(key).is_some_and(|f| f.reveal == Reveal::Due);
+                if let Some(top) = landed.filter(|_| due) {
+                    self.reveal(top, cx);
+                }
+            }
+        }
+        if let Some(folder) = self.folder_mut(key) {
+            folder.reveal = Reveal::Done;
         }
         let asked = self
             .folder_mut(key)
@@ -436,18 +436,24 @@ impl AppState {
             .iter()
             .position(|folder| folder.key == key)
             .unwrap_or(self.folders.len());
-        let shown_after = self.folders[at..]
+        let next = self.folders[at..]
             .iter()
             .skip(1)
-            .filter(|folder| folder.shown || self.folder_node(&folder.path).is_some())
-            .count();
+            .find_map(|folder| self.folder_node(&folder.path));
         let fresh = self.explorer.is_none().then(|| self.new_explorer());
         let (current, folders) = (self.current, &mut self.folders);
         let explorer = self
             .explorer
             .get_or_insert_with(|| fresh.unwrap_or_else(Explorer::empty));
         let Some(top) = explorer.folder_at(old) else {
-            let index = explorer.tree().folders().len().saturating_sub(shown_after);
+            // Before the next folder on screen, by its place in the tree:
+            // one this scan takes in has left the list, not the tree yet.
+            let index = {
+                let mut tops = explorer.tree().folders();
+                let last = tops.len();
+                next.and_then(|next| tops.position(|top| top == next))
+                    .unwrap_or(last)
+            };
             return explorer.add_folder(tree, index, current);
         };
         if unreadable
@@ -460,8 +466,6 @@ impl AppState {
         explorer.replace_folder(top, tree, current)
     }
 
-    /// Takes the folder `key` out of the list, stopping its scan and its
-    /// watcher, and gives back what was asked for inside it meanwhile.
     /// Absorbs open folders and standalone files now listed by `tree`.
     /// Placeholders whose background path resolution is still running are left
     /// alone so their batch slot and reveal/file intent settle once resolution
@@ -498,6 +502,8 @@ impl AppState {
         }
     }
 
+    /// Takes the folder `key` out of the list, stopping its scan and its
+    /// watcher, and gives back what was asked for inside it meanwhile.
     fn take_folder(
         &mut self,
         key: u64,
@@ -564,8 +570,14 @@ impl AppState {
         folder.activity = None;
         folder.slow_task = None;
         if !matches!(err, ScanError::Cancelled) {
-            folder.size_error =
-                Some(format!("Couldn't verify sizes · {} · {err}", folder.path.display()).into());
+            folder.size_error = Some(
+                format!(
+                    "Couldn't verify sizes · {} · {}",
+                    folder.path.display(),
+                    os_message(&err.to_string())
+                )
+                .into(),
+            );
         }
         cx.notify();
     }

@@ -222,7 +222,7 @@ impl VideoView {
             self.start_audio_ticker(cx);
         } else {
             self.silent_playing = true;
-            self.silent_anchor = Some((Instant::now(), start));
+            self.silent_anchor = Some((self.engine.now(), start));
             self.start_silent_ticker(cx);
         }
         cx.notify();
@@ -282,12 +282,12 @@ impl VideoView {
                 }
                 if was_playing {
                     self.silent_playing = true;
-                    self.silent_anchor = Some((Instant::now(), clamped));
+                    self.silent_anchor = Some((self.engine.now(), clamped));
                     self.start_silent_ticker(cx);
                 }
             }
         } else if self.silent_playing {
-            self.silent_anchor = Some((Instant::now(), clamped));
+            self.silent_anchor = Some((self.engine.now(), clamped));
         }
         cx.notify();
     }
@@ -328,7 +328,8 @@ impl VideoView {
         if self.silent_playing
             && let Some((started, base)) = self.silent_anchor
         {
-            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let elapsed = self.engine.now().saturating_duration_since(started);
+            let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             return base.saturating_add(elapsed).min(duration_ms);
         }
         self.position_ms.min(duration_ms)
@@ -358,7 +359,7 @@ impl VideoView {
                                 .is_some_and(|p| pos < effective_duration_ms(p));
                         if continue_silently {
                             view.silent_playing = true;
-                            view.silent_anchor = Some((Instant::now(), pos));
+                            view.silent_anchor = Some((engine.now(), pos));
                             view.start_silent_ticker(cx);
                         } else {
                             view.playhead_task = None;

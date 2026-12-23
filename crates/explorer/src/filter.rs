@@ -88,6 +88,31 @@ impl Query {
                 .any(|term| lower.contains(term.as_str()))
     }
 
+    /// Whether an item passes by its own name and those of the folders above
+    /// it, in any order and any case, as [`filter`] decides for a file: each
+    /// include term is in one of `names`, and no exclude term is in any.
+    #[must_use]
+    pub fn matches_names(&self, names: impl IntoIterator<Item: AsRef<str>>) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let mut missing: Vec<&str> = self.include.iter().map(String::as_str).collect();
+        let mut lower = String::new();
+        for name in names {
+            lower.clear();
+            push_lowercase(&mut lower, name.as_ref());
+            if self
+                .exclude
+                .iter()
+                .any(|term| lower.contains(term.as_str()))
+            {
+                return false;
+            }
+            missing.retain(|term| !lower.contains(*term));
+        }
+        missing.is_empty()
+    }
+
     /// Whether `text` (any case) contains every include term (ignoring excludes).
     #[must_use]
     pub fn matches_included(&self, text: &str) -> bool {

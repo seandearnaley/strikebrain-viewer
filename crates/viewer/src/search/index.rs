@@ -1,6 +1,7 @@
 //! One local SQLite database per source and encoder revision. A file's
 //! vectors and identifying metadata commit together, including on pause.
 mod related;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
@@ -235,6 +236,9 @@ pub(super) struct Index {
     related: related::Related,
     cancel: Arc<AtomicBool>,
     in_batch: bool,
+    /// Files stored in this session: the neighbour graph was of the files
+    /// before them.
+    stored: Cell<bool>,
 }
 
 impl Drop for Index {
@@ -279,9 +283,12 @@ pub(crate) fn catalog(base: &Path, profile: ModelProfile) -> Result<Vec<StoredIn
         if path.extension().is_none_or(|ext| ext != "sqlite") {
             continue;
         }
-        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-        let label = db.query_row("SELECT name FROM source LIMIT 1", [], |row| row.get(0))?;
+        // One that cannot be read is listed too, by its file name, for it can
+        // still be deleted.
+        let label = indexed_folder(&path).unwrap_or_else(|_| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            name.to_string_lossy().into_owned()
+        });
         let wal_bytes = fs::metadata(sqlite_sidecar_path(&path, "-wal")).map_or(0, |m| m.len());
         list.push(StoredIndex {
             bytes: path.metadata()?.len().saturating_add(wal_bytes),
@@ -291,6 +298,13 @@ pub(crate) fn catalog(base: &Path, profile: ModelProfile) -> Result<Vec<StoredIn
     }
     list.sort_by(|a, b| a.label.cmp(&b.label));
     Ok(list)
+}
+
+/// The folder the index at `path` is of.
+fn indexed_folder(path: &Path) -> Result<String> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    Ok(db.query_row("SELECT name FROM source LIMIT 1", [], |row| row.get(0))?)
 }
 
 fn index_lock(path: &Path) -> std::io::Result<File> {
@@ -405,6 +419,7 @@ impl Index {
             related: related::Related::new(base, profile, root),
             cancel: Arc::default(),
             in_batch: false,
+            stored: Cell::new(false),
         })
     }
 
@@ -548,6 +563,9 @@ impl Index {
             }
             stale
         };
+        if !removed_keys.is_empty() {
+            forget_graph(&tx)?;
+        }
         for key in &removed_keys {
             tx.prepare_cached("DELETE FROM neighbors WHERE src = ?1 OR dst = ?1")?
                 .execute([key])?;
@@ -664,7 +682,7 @@ impl Index {
 
         if let Some(stored) = self
             .related
-            .find(path, size, stamp)?
+            .find(path, size, stamp)
             .filter(|s| policy.matches_stored(kind, s))
         {
             let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
@@ -805,6 +823,58 @@ impl Index {
         })
     }
 
+    /// Keeps what is stored of a file that could not be read this time, as
+    /// when a network drive drops out for a moment: only a file that is gone
+    /// or has changed loses it when the pass ends.
+    pub(super) fn keep_unread(&self, path: &Path) -> Result<()> {
+        let Some(key) = path.strip_prefix(&self.root)?.to_str() else {
+            return Ok(());
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                // One whose date cannot be stored has nothing stored of it.
+                let (Ok(size), Ok(stamp)) = (i64::try_from(meta.len()), stamp(&meta)) else {
+                    return Ok(());
+                };
+                self.db
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO seen(path, keep_vectors)
+                         SELECT path, MAX(vectors) FROM (
+                             SELECT path, 1 AS vectors FROM files
+                                 WHERE path=?1 AND size=?2 AND mtime=?3
+                             UNION ALL
+                             SELECT path, 0 FROM text_docs
+                                 WHERE path=?1 AND size=?2 AND mtime=?3)
+                         GROUP BY path",
+                    )?
+                    .execute(params![key, size, stamp])?;
+            }
+            // Gone, unless it is the drive that is.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && self.root.exists() => {}
+            Err(_) => {
+                self.db
+                    .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
+                    .execute([key])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the neighbour graph is to be found again: files came, changed
+    /// or left since it was. Never for more than `most` files, nor for one
+    /// alone.
+    pub(super) fn wants_graph(&self, most: usize) -> Result<bool> {
+        let files: i64 = self
+            .db
+            .query_row("SELECT count(*) FROM files", [], |row| row.get(0))?;
+        let is_current: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_meta WHERE key = ?1)",
+            [GRAPH_IS_CURRENT],
+            |row| row.get(0),
+        )?;
+        Ok(!is_current && (2..=most).contains(&usize::try_from(files)?))
+    }
+
     fn mark_fast_hit(
         &self,
         key: &str,
@@ -878,7 +948,7 @@ impl Index {
             let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
             let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
             (vectors, spans)
-        } else if let Some(stored) = self.related.find(path, size, stamp)?.filter(reusable) {
+        } else if let Some(stored) = self.related.find(path, size, stamp).filter(reusable) {
             let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
             let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
             let compact = if stored.fmt == VecFormat::F16 {
@@ -1021,6 +1091,16 @@ impl Index {
                 soundtrack as i64,
                 vision_tokens,
             ])?;
+        // No neighbours at all, until they are found again, rather than ones
+        // that leave this file out.
+        if !self.stored.replace(true) {
+            self.db.execute("DELETE FROM neighbors", [])?;
+            forget_graph(&self.db)?;
+        }
+        // Its place in the Atlas was for what the file held before.
+        self.db
+            .prepare_cached("DELETE FROM atlas_coords WHERE path = ?")?
+            .execute([key])?;
         Ok(())
     }
 }
@@ -1322,6 +1402,10 @@ pub(crate) fn write_neighbors(
             .execute(params![src_key, dst_key, f64::from(*score)])?;
         }
     }
+    tx.execute(
+        "INSERT OR IGNORE INTO index_meta(key, value) VALUES(?1, '')",
+        [GRAPH_IS_CURRENT],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1439,6 +1523,15 @@ fn expected_meta(profile: ModelProfile) -> [(&'static str, String); 4] {
         ("dim", WIDTH.to_string()),
         ("schema_version", SCHEMA_VERSION.to_owned()),
     ]
+}
+
+/// In `index_meta` while the neighbour graph is of the files as they are
+/// stored. Whether it has rows says nothing: files may have no neighbours.
+const GRAPH_IS_CURRENT: &str = "graph_is_current";
+
+fn forget_graph(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM index_meta WHERE key = ?1", [GRAPH_IS_CURRENT])?;
+    Ok(())
 }
 
 fn verify_or_seed_meta(tx: &rusqlite::Transaction<'_>, profile: ModelProfile) -> Result<()> {
@@ -1881,6 +1974,147 @@ mod tests {
 #[cfg(test)]
 mod library_tests {
     use super::*;
+
+    /// An index of `library`, holding a vector of each of these files, which
+    /// it writes.
+    fn indexed(tmp: &Path, names: &[&str]) -> (PathBuf, Index) {
+        let root = tmp.join("library");
+        fs::create_dir_all(&root).unwrap();
+        let mut index = Index::open(&tmp.join("store"), ModelProfile::BalancedQ8, &root).unwrap();
+        for name in names {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, name).unwrap();
+            index.vectors(&path, |_| Ok(vec![1.; WIDTH])).unwrap();
+        }
+        (root, index)
+    }
+
+    fn reopened(index: Index, tmp: &Path, root: &Path) -> Index {
+        drop(index);
+        Index::open(&tmp.join("store"), ModelProfile::BalancedQ8, root).unwrap()
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_keeps_what_is_stored_unless_it_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = ["same.txt", "changed.txt", "gone.txt", "unlisted.txt"];
+        let (root, index) = indexed(tmp.path(), &names);
+        let mut index = reopened(index, tmp.path(), &root);
+        fs::write(root.join("changed.txt"), "other words").unwrap();
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        for name in ["same.txt", "changed.txt", "gone.txt"] {
+            index.keep_unread(&root.join(name)).unwrap();
+        }
+        let mut removed = index.reconcile(KindFilter::All).unwrap();
+        removed.sort();
+        let left = ["changed.txt", "gone.txt", "unlisted.txt"].map(|name| root.join(name));
+        assert_eq!(removed, left);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_out_of_reach_keeps_what_is_stored() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, index) = indexed(tmp.path(), &["share/a.txt"]);
+        let mut index = reopened(index, tmp.path(), &root);
+        let share = root.join("share");
+        let path = share.join("a.txt");
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads through any permissions; there is nothing to test then.
+        let out_of_reach = fs::symlink_metadata(&path).is_err();
+        index.keep_unread(&path).unwrap();
+        let removed = index.reconcile(KindFilter::All).unwrap();
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o755)).unwrap();
+        if out_of_reach {
+            assert_eq!(removed, Vec::<PathBuf>::new());
+        }
+    }
+
+    #[test]
+    fn the_neighbour_graph_is_wanted_when_files_change_and_only_then() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, profile) = (tmp.path().join("store"), ModelProfile::BalancedQ8);
+        let (root, index) = indexed(tmp.path(), &["a.txt", "b.txt"]);
+        assert!(index.wants_graph(8).unwrap());
+        assert!(!index.wants_graph(1).unwrap(), "too many files");
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        write_neighbors(&store, profile, &root, &[(a.clone(), vec![(b, 0.9)])]).unwrap();
+        let index = reopened(index, tmp.path(), &root);
+        assert!(!index.wants_graph(8).unwrap(), "nothing new");
+        drop(index);
+
+        let (_, index) = indexed(tmp.path(), &["c.txt"]);
+        assert!(index.wants_graph(8).unwrap());
+        let stale = read_neighbors(&store, profile, &root, &a, 8).unwrap();
+        assert_eq!(stale, Vec::new(), "none rather than old ones");
+        // Files nothing like one another have a graph with nothing in it.
+        write_neighbors(&store, profile, &root, &[(a.clone(), Vec::new())]).unwrap();
+        let mut index = reopened(index, tmp.path(), &root);
+        assert!(!index.wants_graph(8).unwrap());
+
+        // Two of the three are gone when the next pass ends.
+        index.keep_unread(&a).unwrap();
+        index.keep_unread(&root.join("b.txt")).unwrap();
+        assert_eq!(index.reconcile(KindFilter::All).unwrap().len(), 1);
+        assert!(index.wants_graph(8).unwrap());
+    }
+
+    // macOS gives such a date back as the last one that is stored.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_with_a_date_past_what_is_stored_fails_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, index) = indexed(tmp.path(), &["a.txt"]);
+        let path = root.join("a.txt");
+        let year_2300 = UNIX_EPOCH + Duration::from_hours(331 * 365 * 24);
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(year_2300).unwrap();
+        stamp(&path.metadata().unwrap()).unwrap_err();
+        index.keep_unread(&path).unwrap();
+    }
+
+    #[test]
+    fn a_drive_that_is_away_takes_nothing_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, index) = indexed(tmp.path(), &["a.txt"]);
+        let mut index = reopened(index, tmp.path(), &root);
+        fs::rename(&root, tmp.path().join("away")).unwrap();
+        index.keep_unread(&root.join("a.txt")).unwrap();
+        let removed = index.reconcile(KindFilter::All).unwrap();
+        assert_eq!(removed, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_damaged_index_is_listed_and_stands_in_nobodys_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let profile = ModelProfile::BalancedQ8;
+        let (root, index) = indexed(tmp.path(), &["photos/a.txt"]);
+        drop(index);
+        let damaged = index_path(&store, profile, &root);
+        for suffix in ["-wal", "-shm"] {
+            let _gone = fs::remove_file(sqlite_sidecar_path(&damaged, suffix));
+        }
+        fs::write(&damaged, "not a database, of any length").unwrap();
+
+        // A folder inside the damaged one's looks there for vectors first.
+        let photos = root.join("photos");
+        let mut index = Index::open(&store, profile, &photos).unwrap();
+        index
+            .vectors(&photos.join("a.txt"), |_| Ok(vec![1.; WIDTH]))
+            .unwrap();
+        drop(index);
+
+        let list = catalog(&store, profile).unwrap();
+        assert_eq!(list.len(), 2);
+        let broken = list.iter().find(|entry| entry.path == damaged).unwrap();
+        let name = damaged.file_name().unwrap().to_string_lossy();
+        assert_eq!(broken.label, name);
+        delete_index(&damaged).unwrap();
+        assert_eq!(catalog(&store, profile).unwrap().len(), 1);
+    }
 
     #[test]
     fn an_old_index_is_searchable_offline_and_migrates_without_reencoding() {

@@ -48,6 +48,8 @@ use self::charts::share_pct;
 use self::tables::{ExtRow, ExtSort, TopSort};
 use self::volume::VolumeInfo;
 use crate::explorer_panel::grouped;
+use crate::search::graph::load_scope_centroids;
+use crate::search::slab::CentroidItem;
 use crate::stage::folder;
 use crate::state::{AppState, FolderLayout, LibraryChange, Motion};
 use crate::theme::{StoragePalette, TABULAR_FIGURES};
@@ -106,6 +108,43 @@ enum StorageTab {
     Duplicates,
 }
 
+/// The indexed files a tab works on: those of the folder in view that the
+/// sidebar's filter lets through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexedFiles {
+    root: PathBuf,
+    scope: PathBuf,
+    kind: KindFilter,
+    query: String,
+    profile: crate::ModelProfile,
+    /// How often the index has changed.
+    index_rev: u64,
+}
+
+impl IndexedFiles {
+    /// Whether these are the files of `other`, as the index now has them.
+    fn is_newer(&self, other: &Self) -> bool {
+        let index_rev = self.index_rev;
+        *self
+            == Self {
+                index_rev,
+                ..other.clone()
+            }
+    }
+
+    /// Reads their vectors. Slow for a large folder.
+    fn load(&self, store: &std::path::Path) -> Vec<CentroidItem> {
+        let roots = std::slice::from_ref(&self.root);
+        let query = Query::parse(&self.query);
+        load_scope_centroids(store, self.profile, roots, &self.scope)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| item.kind.matches_filter(self.kind))
+            .filter(|item| folder::names_pass(&query, roots, &item.path))
+            .collect()
+    }
+}
+
 /// Cached completed report for one scanned root.
 struct CachedReport {
     root: PathBuf,
@@ -118,6 +157,9 @@ pub(crate) struct StorageView {
     state: Entity<AppState>,
     stage_focus: FocusHandle,
     scan_root: Option<PathBuf>,
+    /// The folder changed since its scan began: scan it again when next
+    /// shown, or when the scan under way ends.
+    stale: bool,
     /// Last folder path synced from the sidebar explorer so unrelated `AppState`
     /// notifications (Expand All, Sort, Check, Filter) never reset drill-down.
     last_explorer_target: Option<PathBuf>,
@@ -206,6 +248,7 @@ impl StorageView {
             state,
             stage_focus,
             scan_root: None,
+            stale: false,
             last_explorer_target: None,
             target_path: None,
             target_rel: None,
@@ -269,10 +312,8 @@ impl StorageView {
             | crate::explorer_panel::IndexEvent::Reconciled(_) => {
                 self.duplicates.invalidate_index();
                 self.topics.invalidate_index();
-                if self.tab == StorageTab::Duplicates
-                    || (self.tab == StorageTab::Charts
-                        && self.chart_mode == ChartMode::Treemap
-                        && self.treemap_grouping == TreemapGrouping::ByTopic)
+                if matches!(self.tab, StorageTab::Duplicates | StorageTab::Charts)
+                    && !self.shows_breakdown()
                 {
                     cx.notify();
                 }
@@ -291,8 +332,10 @@ impl StorageView {
             self.scan_task = None;
             self.stream_task = None;
             self.progress_task = None;
+            // What it had found so far is not the folder's: coming back scans
+            // again, and goes to the folder that was in view, if any was.
+            self.stale = true;
             if self.report.is_none() {
-                // Force a fresh scan when returning to Storage for this root.
                 self.scan_root = None;
                 self.last_explorer_target = None;
             }
@@ -352,6 +395,16 @@ impl StorageView {
 
         if self.scan_root.as_deref() == Some(root_abs.as_path()) {
             let explorer_moved = self.last_explorer_target.as_deref() != Some(folder_abs.as_path());
+            if self.stale && !self.scan_phase.is_scanning() {
+                // It changed while Storage was hidden.
+                if explorer_moved {
+                    self.last_explorer_target = Some(folder_abs.clone());
+                    self.start_scan(root_abs, Some(folder_abs), None, cx);
+                } else {
+                    self.rescan(cx);
+                }
+                return;
+            }
             if explorer_moved {
                 self.last_explorer_target = Some(folder_abs.clone());
                 if let Some(report) = &self.report
@@ -379,32 +432,44 @@ impl StorageView {
 
         self.last_explorer_target = Some(folder_abs.clone());
         if let Some(cached) = self.take_cached(&root_abs) {
-            self.cancel.store(true, Ordering::Relaxed);
-            self.scan_id += 1;
-            self.scan_task = None;
-            self.stream_task = None;
-            self.progress_task = None;
-            self.scan_phase = ScanPhase::Idle;
-            self.error = None;
-            self.root_label = label_for_path(&root_abs);
-            self.scan_root = Some(root_abs);
-            self.selected = cached
-                .report
-                .node_for_abs(&folder_abs)
-                .unwrap_or(StorageId::ROOT);
-            self.report = Some(cached.report);
-            self.rebuild_slice();
-            self.volume = cached.volume;
-            self.hovered = None;
-            self.hovered_row = None;
-            self.focused_index = None;
-            self.target_path = None;
-            self.target_rel = None;
-            self.store_cached();
-            cx.notify();
-            return;
+            return self.show_cached(cached, root_abs, &folder_abs, cx);
         }
         self.start_scan(root_abs, Some(folder_abs), None, cx);
+    }
+
+    /// Shows a report kept from before, at the folder `folder_abs`.
+    fn show_cached(
+        &mut self,
+        cached: CachedReport,
+        root_abs: PathBuf,
+        folder_abs: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.scan_id += 1;
+        self.scan_task = None;
+        self.stream_task = None;
+        self.progress_task = None;
+        self.scan_phase = ScanPhase::Idle;
+        self.error = None;
+        self.root_label = label_for_path(&root_abs);
+        self.scan_root = Some(root_abs);
+        // A folder that changed has no report in the cache.
+        self.stale = false;
+        self.selected = cached
+            .report
+            .node_for_abs(folder_abs)
+            .unwrap_or(StorageId::ROOT);
+        self.report = Some(cached.report);
+        self.rebuild_slice();
+        self.volume = cached.volume;
+        self.hovered = None;
+        self.hovered_row = None;
+        self.focused_index = None;
+        self.target_path = None;
+        self.target_rel = None;
+        self.store_cached();
+        cx.notify();
     }
 
     fn handle_library_change(&mut self, event: &LibraryChange, cx: &mut Context<Self>) {
@@ -419,6 +484,7 @@ impl StorageView {
                     self.stream_task = None;
                     self.progress_task = None;
                     self.scan_root = None;
+                    self.stale = false;
                     self.last_explorer_target = None;
                     self.report = None;
                     self.slice = None;
@@ -436,12 +502,13 @@ impl StorageView {
                     s.stage_view() == crate::StageView::Folder
                         && s.folder_layout() == FolderLayout::Storage
                 };
-                if visible_storage
-                    && self.scan_root.as_deref() == Some(path.as_path())
-                    && !self.scan_phase.is_scanning()
-                    && self.report.is_some()
-                {
+                if self.scan_root.as_deref() != Some(path.as_path()) {
+                    return;
+                }
+                if visible_storage && !self.scan_phase.is_scanning() {
                     self.rescan(cx);
+                } else {
+                    self.stale = true;
                 }
             }
         }
@@ -505,6 +572,7 @@ impl StorageView {
         self.live_progress = StorageProgress::default();
         self.scan_id += 1;
         let scan_id = self.scan_id;
+        self.stale = false;
         self.root_label = label_for_path(&root);
         self.scan_root = Some(root.clone());
         self.target_path = target_path;
@@ -563,29 +631,14 @@ impl StorageView {
         self.volume = volume;
         match report {
             Ok(report) => {
-                let prev_rel = self
-                    .report
-                    .as_ref()
-                    .map(|r| r.node(self.selected).rel_path.to_string());
-                let prev_hover_rel = self.hovered.and_then(|id| {
-                    self.report
-                        .as_ref()
-                        .map(|r| r.node(id).rel_path.to_string())
-                });
-                let next_selected = resolve_selected(
-                    &report,
-                    self.target_rel.take().as_deref(),
-                    self.target_path.take().as_deref(),
-                    prev_rel.as_deref(),
-                );
-                self.hovered = prev_hover_rel
-                    .as_deref()
-                    .and_then(|rel| report.find_rel(rel));
-                self.report = Some(Arc::new(report));
-                self.rebuild_slice();
-                self.selected = next_selected;
+                self.install_report(report);
+                (self.target_rel, self.target_path) = (None, None);
                 self.error = None;
-                self.store_cached();
+                if self.stale {
+                    self.rescan(cx);
+                } else {
+                    self.store_cached();
+                }
             }
             Err(explorer::ScanError::Cancelled) => {}
             Err(err) => {
@@ -593,6 +646,24 @@ impl StorageView {
             }
         }
         cx.notify();
+    }
+
+    /// Shows `report`, with what was selected and pointed at found in it by
+    /// path: every report numbers its nodes afresh.
+    fn install_report(&mut self, report: StorageReport) {
+        let was = self.report.as_deref();
+        let previous = was.map(|was| was.node(self.selected).rel_path.to_string());
+        self.hovered = was
+            .zip(self.hovered)
+            .and_then(|(was, id)| same_node(was, id, &report));
+        self.selected = resolve_selected(
+            &report,
+            self.target_rel.as_deref(),
+            self.target_path.as_deref(),
+            previous.as_deref(),
+        );
+        self.report = Some(Arc::new(report));
+        self.rebuild_slice();
     }
 
     /// Push-driven snapshot receiver: wakes immediately when a volume reading or
@@ -627,29 +698,8 @@ impl StorageView {
                         changed = true;
                     }
                     if let Some((snapshot, stats)) = latest_snap {
-                        let snapshot = *snapshot;
-                        let prev_rel = this
-                            .report
-                            .as_ref()
-                            .map(|r| r.node(this.selected).rel_path.to_string());
-                        let prev_hover_rel = this.hovered.and_then(|id| {
-                            this.report
-                                .as_ref()
-                                .map(|r| r.node(id).rel_path.to_string())
-                        });
-                        let next_selected = resolve_selected(
-                            &snapshot,
-                            this.target_rel.as_deref(),
-                            this.target_path.as_deref(),
-                            prev_rel.as_deref(),
-                        );
-                        this.hovered = prev_hover_rel
-                            .as_deref()
-                            .and_then(|rel| snapshot.find_rel(rel));
+                        this.install_report(*snapshot);
                         this.live_progress = stats;
-                        this.report = Some(Arc::new(snapshot));
-                        this.rebuild_slice();
-                        this.selected = next_selected;
                         // Once live snapshots flow, stop the initial counter ticker.
                         this.progress_task = None;
                         changed = true;
@@ -706,6 +756,20 @@ impl StorageView {
             .report
             .as_ref()
             .map(|report| Arc::new(report.slice(&filter)));
+    }
+
+    fn indexed_files(&self, index_rev: u64, cx: &App) -> Option<IndexedFiles> {
+        let root = self.scan_root.clone()?;
+        let state = self.state.read(cx);
+        let in_view = self.report.as_ref().map(|r| r.abs_path(self.selected));
+        Some(IndexedFiles {
+            scope: in_view.unwrap_or_else(|| root.clone()),
+            root,
+            kind: state.kind(),
+            query: state.query().to_owned(),
+            profile: self.search_profile,
+            index_rev,
+        })
     }
 
     fn current_slice(&self, report: &StorageReport) -> Arc<StorageSlice> {
@@ -765,6 +829,14 @@ impl StorageView {
         cx.notify();
     }
 
+    /// Whether the folder's breakdown is on screen, for the keys to act on:
+    /// By Topic draws topics in its place.
+    fn shows_breakdown(&self) -> bool {
+        self.tab == StorageTab::Charts
+            && !(self.chart_mode == ChartMode::Treemap
+                && self.treemap_grouping == TreemapGrouping::ByTopic)
+    }
+
     /// Path acted on by `Reveal` (`⌘⇧R`) and `Copy Path` (`⌘⌥C`) while Storage holds focus.
     pub(crate) fn pointed_path(&self) -> Option<PathBuf> {
         let report = self.report.as_ref()?;
@@ -772,7 +844,7 @@ impl StorageView {
         let slice = report.slice(&filter);
         match self.tab {
             StorageTab::Charts => {
-                if let Some(ix) = self.focused_index {
+                if let Some(ix) = self.focused_index.filter(|_| self.shows_breakdown()) {
                     let children = slice.children_sorted(report, self.selected, self.metric);
                     if let Some(&id) = children.get(ix) {
                         return Some(report.abs_path(id));
@@ -806,6 +878,7 @@ impl StorageView {
         let filter = self.active_filter();
         let slice = self.current_slice(&report);
         let len = match self.tab {
+            StorageTab::Charts if !self.shows_breakdown() => 0,
             StorageTab::Charts => slice
                 .children_sorted(&report, self.selected, self.metric)
                 .len(),
@@ -863,13 +936,12 @@ impl StorageView {
         };
         let filter = self.active_filter();
         match self.tab {
+            StorageTab::Charts if !self.shows_breakdown() => {}
             StorageTab::Charts => {
                 let slice = self.current_slice(&report);
                 let children = slice.children_sorted(&report, self.selected, self.metric);
                 if let Some(&id) = children.get(ix) {
-                    let node = report.node(id);
-                    let abs = report.abs_path(id);
-                    self.select_node(id, node.kind, abs, cx);
+                    self.select_node(report.node(id).kind, &report.abs_path(id), cx);
                 }
             }
             StorageTab::Extensions => {
@@ -902,12 +974,12 @@ impl StorageView {
         };
         if let Some(parent_id) = report.node(self.selected).parent {
             let abs = report.abs_path(parent_id);
-            self.select_node(parent_id, StorageKind::Dir, abs, cx);
+            self.select_node(StorageKind::Dir, &abs, cx);
         }
     }
 
     fn sync_hover_to_focus(&mut self) {
-        if self.tab != StorageTab::Charts {
+        if !self.shows_breakdown() {
             return;
         }
         let (Some(ix), Some(report)) = (self.focused_index, self.report.clone()) else {
@@ -918,24 +990,24 @@ impl StorageView {
         self.hovered = children.get(ix).copied();
     }
 
-    fn select_node(
-        &mut self,
-        id: StorageId,
-        kind: StorageKind,
-        abs: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    /// Goes into the folder at `abs`, or opens the file. By path: what was
+    /// clicked may have been drawn from an earlier report of the same scan.
+    fn select_node(&mut self, kind: StorageKind, abs: &std::path::Path, cx: &mut Context<Self>) {
         match kind {
             StorageKind::Dir => {
+                let found = self.report.as_ref().and_then(|r| r.node_for_abs(abs));
+                let Some(id) = found else {
+                    return;
+                };
                 self.selected = id;
                 self.hovered = None;
                 self.focused_index = None;
                 self.target_rel = None;
-                self.target_path = Some(abs);
+                self.target_path = Some(abs.to_owned());
                 self.breakdown_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
-            StorageKind::File => self.open_file(&abs, cx),
+            StorageKind::File => self.open_file(abs, cx),
             StorageKind::FileGroup | StorageKind::Unreadable => {}
         }
     }
@@ -955,16 +1027,18 @@ impl StorageView {
         });
     }
 
-    fn set_hover(&mut self, id: Option<StorageId>, cx: &mut Context<Self>) {
-        if self.hovered != id {
-            self.hovered = id;
+    /// The pointer came over the node, or left it. An id from an earlier
+    /// report, as a tile not yet redrawn gives, may be past this one's.
+    fn set_hover(&mut self, id: StorageId, entered: bool, cx: &mut Context<Self>) {
+        let known = |report: &Arc<StorageReport>| id.index() < report.node_count();
+        let entered = entered && self.report.as_ref().is_some_and(known);
+        if point(&mut self.hovered, id, entered) {
             cx.notify();
         }
     }
 
-    fn set_row_hover(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
-        if self.hovered_row != ix {
-            self.hovered_row = ix;
+    fn set_row_hover(&mut self, ix: usize, entered: bool, cx: &mut Context<Self>) {
+        if point(&mut self.hovered_row, ix, entered) {
             cx.notify();
         }
     }
@@ -982,9 +1056,7 @@ impl StorageView {
             let files = grouped(usize::try_from(node.files).unwrap_or(usize::MAX));
             let folders = grouped(usize::try_from(node.folders).unwrap_or(usize::MAX));
             if self.scan_phase.is_scanning() {
-                let verb = if self.live_progress.finalizing {
-                    "Finalizing…".to_owned()
-                } else if self.scan_phase == ScanPhase::Refreshing {
+                let verb = if self.scan_phase == ScanPhase::Refreshing {
                     if seen > 0 {
                         format!(
                             "Refreshing {} items…",
@@ -1132,7 +1204,7 @@ impl StorageView {
                     .ghost()
                     .xsmall()
                     .compact()
-                    .icon(Icon::new(Icons::X).size_3())
+                    .icon(Icon::new(Icons::Close).size_3())
                     .tooltip("Clear filter")
                     .accessibility_label("Clear filter")
                     .on_click(cx.listener(|this, _, _, cx| this.clear_all_filters(cx))),
@@ -1575,21 +1647,19 @@ impl StorageView {
         on_clear_filter: charts::ClearFilterFn,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.chart_mode == ChartMode::Treemap
-            && self.treemap_grouping == TreemapGrouping::ByTopic
-        {
+        if !self.shows_breakdown() {
             return self.render_topic_treemap_split(report, slice, on_clear_filter, cx);
         }
         let on_select: charts::SelectFn = {
             let entity = cx.weak_entity();
-            Rc::new(move |id, kind, abs: PathBuf, cx: &mut App| {
-                let _alive = entity.update(cx, |this, cx| this.select_node(id, kind, abs, cx));
+            Rc::new(move |kind, abs: &std::path::Path, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| this.select_node(kind, abs, cx));
             })
         };
         let on_hover: charts::HoverFn = {
             let entity = cx.weak_entity();
-            Rc::new(move |id: Option<StorageId>, cx: &mut App| {
-                let _alive = entity.update(cx, |this, cx| this.set_hover(id, cx));
+            Rc::new(move |id, entered, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| this.set_hover(id, entered, cx));
             })
         };
         let on_jump_tail: charts::JumpTailFn = {
@@ -1705,8 +1775,8 @@ impl StorageView {
         };
         let on_row_hover: tables::RowHoverFn = {
             let entity = cx.weak_entity();
-            Rc::new(move |ix: Option<usize>, cx: &mut App| {
-                let _alive = entity.update(cx, |this, cx| this.set_row_hover(ix, cx));
+            Rc::new(move |ix, entered, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| this.set_row_hover(ix, entered, cx));
             })
         };
         let status = self.render_extensions_status_bar(&rows, total, cx);
@@ -1764,8 +1834,8 @@ impl StorageView {
         };
         let on_row_hover: tables::RowHoverFn = {
             let entity = cx.weak_entity();
-            Rc::new(move |ix: Option<usize>, cx: &mut App| {
-                let _alive = entity.update(cx, |this, cx| this.set_row_hover(ix, cx));
+            Rc::new(move |ix, entered, cx: &mut App| {
+                let _alive = entity.update(cx, |this, cx| this.set_row_hover(ix, entered, cx));
             })
         };
         let status = self.render_top_files_status_bar(&rows, total, cx);
@@ -2148,7 +2218,7 @@ fn render_breadcrumbs_row(
                 .accessibility_label("Parent folder")
                 .on_click(move |_, _, cx| {
                     let _alive = nav.update(cx, |this, cx| {
-                        this.select_node(pid, StorageKind::Dir, abs.clone(), cx);
+                        this.select_node(StorageKind::Dir, &abs, cx);
                     });
                 })
                 .into_any_element(),
@@ -2262,7 +2332,7 @@ fn render_crumb_item(
             .hover(|s| s.text_color(theme.foreground))
             .on_click(move |_, _, cx| {
                 let _alive = nav.update(cx, |this, cx| {
-                    this.select_node(id, StorageKind::Dir, abs.clone(), cx);
+                    this.select_node(StorageKind::Dir, &abs, cx);
                 });
             })
             .child(name)
@@ -2284,9 +2354,9 @@ fn render_crumb_overflow(
     middle: &[StorageId],
     entity: &gpui_kit::WeakEntity<StorageView>,
 ) -> AnyElement {
-    let entries: Vec<(StorageId, String, PathBuf)> = middle
+    let entries: Vec<(String, PathBuf)> = middle
         .iter()
-        .map(|&id| (id, report.node(id).name.to_string(), report.abs_path(id)))
+        .map(|&id| (report.node(id).name.to_string(), report.abs_path(id)))
         .collect();
     let nav_entity = entity.clone();
     Button::new("storage-crumb-overflow")
@@ -2297,8 +2367,7 @@ fn render_crumb_overflow(
         .tooltip("Parent folders")
         .accessibility_label("Collapsed folders")
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-            for (id, name, abs) in &entries {
-                let id = *id;
+            for (name, abs) in &entries {
                 let abs = abs.clone();
                 let nav = nav_entity.clone();
                 menu = menu.item(
@@ -2306,7 +2375,7 @@ fn render_crumb_overflow(
                         .icon(Icons::Folder)
                         .on_click(move |_, _, cx| {
                             let _alive = nav.update(cx, |this, cx| {
-                                this.select_node(id, StorageKind::Dir, abs.clone(), cx);
+                                this.select_node(StorageKind::Dir, &abs, cx);
                             });
                         }),
                 );
@@ -2360,7 +2429,7 @@ fn render_volume_strip(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let folder_on_vol = root_allocated.min(vol.total);
+    let folder_on_vol = root_allocated.min(vol.used());
     let other_used = vol.other_used(folder_on_vol);
     let free = vol.available;
     v_flex()
@@ -2515,6 +2584,32 @@ fn scanning_label(seen: u64, bytes: u64) -> String {
     }
 }
 
+/// The pointer came over `item`, or left it. Moving from one item to the next
+/// can tell of the next first, so only the one held is let go. Returns
+/// whether that changed anything.
+fn point<T: Copy + PartialEq>(held: &mut Option<T>, item: T, entered: bool) -> bool {
+    let next = match *held {
+        _ if entered => Some(item),
+        Some(was) if was == item => None,
+        other => other,
+    };
+    let changed = *held != next;
+    *held = next;
+    changed
+}
+
+/// The node of `to` that `id` is in `from`: the one of its path, or for a
+/// group of files, which has none, the one of its folder.
+fn same_node(from: &StorageReport, id: StorageId, to: &StorageReport) -> Option<StorageId> {
+    let node = from.node(id);
+    if node.kind != StorageKind::FileGroup {
+        return to.find_rel(&node.rel_path);
+    }
+    let folder = to.find_rel(&from.node(node.parent?).rel_path)?;
+    let mut children = to.children(folder).iter().copied();
+    children.find(|&child| to.node(child).kind == StorageKind::FileGroup)
+}
+
 fn resolve_selected(
     report: &StorageReport,
     target_rel: Option<&str>,
@@ -2526,4 +2621,314 @@ fn resolve_selected(
         .or_else(|| target_path.and_then(|abs| report.node_for_abs(abs)))
         .or_else(|| prev_rel.and_then(|rel| report.find_rel(rel)))
         .unwrap_or(StorageId::ROOT)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AnyWindowHandle, TestAppContext};
+
+    use super::*;
+    use crate::AppView;
+    use crate::testing::{Indexed, along, click_row};
+
+    struct Dashboard {
+        files: Indexed,
+        handle: AnyWindowHandle,
+        view: Entity<AppView>,
+        storage: Entity<StorageView>,
+    }
+
+    impl Dashboard {
+        fn open(cx: &mut TestAppContext, files: &[(&str, Vec<f32>)]) -> Self {
+            let files = Indexed::new(files);
+            let (handle, view) = files.open(cx, FolderLayout::Storage);
+            let storage = cx.read_entity(&view, |v, cx| v.stage().read(cx).storage().clone());
+            Self {
+                files,
+                handle,
+                view,
+                storage,
+            }
+        }
+
+        fn update<R>(
+            &self,
+            cx: &mut TestAppContext,
+            act: impl FnOnce(&mut StorageView, &mut Context<StorageView>) -> R,
+        ) -> R {
+            self.storage.update(cx, act)
+        }
+
+        fn drill_into(&self, cx: &mut TestAppContext, folder: &str) {
+            let abs = self.files.root.join(folder);
+            self.update(cx, |storage, cx| {
+                storage.select_node(StorageKind::Dir, &abs, cx);
+            });
+            assert_eq!(self.folder(cx), folder);
+        }
+
+        fn set_layout(&self, cx: &mut TestAppContext, layout: FolderLayout) {
+            self.view.update(cx, |view, cx| {
+                let state = view.state().clone();
+                state.update(cx, |state, cx| state.set_folder_layout(layout, cx));
+            });
+            cx.run_until_parked();
+        }
+
+        /// The name of the folder in view.
+        fn folder(&self, cx: &mut TestAppContext) -> String {
+            cx.read_entity(&self.storage, |storage, _| {
+                let report = storage.report.as_ref().unwrap();
+                report.node(storage.selected).rel_path.to_string()
+            })
+        }
+    }
+
+    fn text_files() -> [(&'static str, Vec<f32>); 3] {
+        [
+            ("notes/a.txt", along(0, 1, 1.0)),
+            ("notes/b.txt", along(0, 1, 0.99)),
+            ("songs/c.txt", along(2, 3, 1.0)),
+        ]
+    }
+
+    #[gpui_kit::test]
+    fn leaving_mid_scan_scans_again_on_the_way_back(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        dashboard.drill_into(cx, "notes");
+        dashboard.update(cx, |storage, cx| {
+            storage.rescan(cx);
+            storage.on_hidden(cx);
+            assert!(!storage.scan_phase.is_scanning());
+            storage.sync(cx);
+            assert!(storage.scan_phase.is_scanning());
+        });
+        cx.run_until_parked();
+        assert_eq!(dashboard.folder(cx), "notes");
+        dashboard.update(cx, |storage, _| {
+            assert!(!storage.scan_phase.is_scanning());
+            assert_eq!(
+                storage.report.as_ref().unwrap().node(StorageId::ROOT).files,
+                3
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_change_while_storage_is_hidden_or_scanning_is_scanned_for(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let files = |cx: &mut TestAppContext| {
+            dashboard.update(cx, |storage, _| {
+                storage.report.as_ref().unwrap().node(StorageId::ROOT).files
+            })
+        };
+        let changed = LibraryChange::Listed(dashboard.files.root.clone());
+        dashboard.drill_into(cx, "notes");
+        dashboard.set_layout(cx, FolderLayout::List);
+        std::fs::write(dashboard.files.root.join("new.txt"), "new").unwrap();
+        dashboard.update(cx, |storage, cx| {
+            storage.handle_library_change(&changed, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(files(cx), 3, "not while it is hidden");
+        dashboard.set_layout(cx, FolderLayout::Storage);
+        assert_eq!(files(cx), 4);
+        assert_eq!(dashboard.folder(cx), "notes", "where it was");
+
+        // The scan under way may have passed the folder already.
+        let scans = dashboard.update(cx, |storage, cx| {
+            storage.rescan(cx);
+            let scans = storage.scan_id;
+            storage.handle_library_change(&changed, cx);
+            assert_eq!(storage.scan_id, scans, "one at a time");
+            scans
+        });
+        cx.run_until_parked();
+        dashboard.update(cx, |storage, _| {
+            assert_eq!((storage.scan_id, storage.stale), (scans + 1, false));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_change_to_one_folder_says_nothing_of_the_next_ones_report(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let (first, second) = (dashboard.files.root.clone(), tempfile::tempdir().unwrap());
+        let second = explorer::canonical(second.path()).unwrap();
+        std::fs::create_dir(second.join("inside")).unwrap();
+        std::fs::write(second.join("inside/x.txt"), "x").unwrap();
+        dashboard.view.update(cx, |view, cx| {
+            let state = view.state().clone();
+            state.update(cx, |state, cx| {
+                state.open_paths(vec![second.clone()], Vec::new(), cx);
+            });
+        });
+        cx.run_until_parked();
+        for root in [&second, &first] {
+            click_row(cx, dashboard.handle, &dashboard.view, root);
+            cx.run_until_parked();
+        }
+        // The first folder changes while hidden; the second has a report.
+        dashboard.set_layout(cx, FolderLayout::List);
+        let scans = dashboard.update(cx, |storage, cx| {
+            storage.handle_library_change(&LibraryChange::Listed(first.clone()), cx);
+            storage.scan_id
+        });
+        click_row(cx, dashboard.handle, &dashboard.view, &second);
+        dashboard.set_layout(cx, FolderLayout::Storage);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.scan_root, Some(second));
+            assert_eq!(storage.scan_id, scans + 1, "shown, not scanned again");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn what_was_drawn_from_an_earlier_report_finds_its_folder_by_path(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let songs = dashboard.files.root.join("songs");
+        // Every folder's number moves on.
+        dashboard.files.add(&[("archive/d.txt", along(2, 4, 1.0))]);
+        dashboard.update(cx, |storage, cx| {
+            let past_the_end = StorageId::new(9_999);
+            storage.set_hover(past_the_end, true, cx);
+            assert_eq!(storage.hovered, None);
+            storage.rescan(cx);
+        });
+        cx.run_until_parked();
+        dashboard.update(cx, |storage, cx| {
+            storage.select_node(StorageKind::Dir, &songs, cx);
+        });
+        assert_eq!(dashboard.folder(cx), "songs");
+        dashboard.update(cx, |storage, cx| {
+            storage.select_node(StorageKind::Dir, &songs.join("gone"), cx);
+        });
+        assert_eq!(dashboard.folder(cx), "songs", "no such folder now");
+    }
+
+    #[gpui_kit::test]
+    fn a_group_pointed_at_stays_pointed_at_through_a_scan(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..20).map(|n| format!("many/{n:02}.txt")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), along(0, 1, 1.0)))
+            .collect();
+        let dashboard = Dashboard::open(cx, &files);
+        let hovered = |storage: &StorageView| {
+            let report = storage.report.as_ref().unwrap();
+            storage.hovered.map(|id| report.node(id).kind)
+        };
+        dashboard.update(cx, |storage, cx| {
+            let report = Arc::clone(storage.report.as_ref().unwrap());
+            let mut ids = (0..20).map(StorageId::new);
+            let group = ids.find(|&id| report.node(id).kind == StorageKind::FileGroup);
+            storage.set_hover(group.unwrap(), true, cx);
+            let again = StorageReport::clone(&report);
+            storage.install_report(again);
+            assert_eq!(hovered(storage), Some(StorageKind::FileGroup));
+        });
+    }
+
+    #[test]
+    fn leaving_one_item_after_entering_the_next_keeps_the_next() {
+        let mut held = None;
+        assert!(point(&mut held, 1, true));
+        assert!(point(&mut held, 2, true));
+        assert!(!point(&mut held, 1, false));
+        assert_eq!(held, Some(2));
+        assert!(point(&mut held, 2, false));
+        assert_eq!(held, None);
+    }
+
+    #[gpui_kit::test]
+    fn duplicates_hold_only_the_groups_of_the_folder_in_view(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let groups = |cx: &mut TestAppContext| {
+            dashboard.update(cx, |storage, _| storage.duplicates.groups.len())
+        };
+        dashboard.update(cx, |storage, cx| {
+            storage.tab = StorageTab::Duplicates;
+            storage.ensure_duplicates_loaded(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(groups(cx), 1);
+        // Files of the same folder, indexed again: the group stays meanwhile.
+        dashboard.update(cx, |storage, cx| {
+            storage.duplicates.invalidate_index();
+            storage.ensure_duplicates_loaded(cx);
+            assert_eq!(storage.duplicates.groups.len(), 1);
+        });
+        click_row(
+            cx,
+            dashboard.handle,
+            &dashboard.view,
+            &dashboard.files.root.join("songs"),
+        );
+        dashboard.update(cx, StorageView::ensure_duplicates_loaded);
+        assert_eq!(groups(cx), 0, "before the new ones are found");
+        cx.run_until_parked();
+        assert_eq!(groups(cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn the_index_is_filtered_by_folder_names_too(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let mut found = |text: &str| {
+            dashboard.view.update(cx, |view, cx| {
+                let state = view.state().clone();
+                state.update(cx, |state, cx| state.set_query(text, cx));
+            });
+            let files = dashboard.update(cx, |storage, cx| storage.indexed_files(0, cx));
+            files.unwrap().load(dashboard.files.store.path()).len()
+        };
+        assert_eq!([found(""), found("notes"), found("notes b.txt")], [3, 2, 1]);
+        assert_eq!([found("-notes"), found("a.txt songs")], [1, 0]);
+    }
+
+    #[gpui_kit::test]
+    fn the_topics_are_found_once_for_each_change(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(dashboard.handle, |_, window, cx| {
+                gpui_kit::test::TestWindowExt::render_frame(window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let tiles = |cx: &mut TestAppContext| {
+            dashboard.update(cx, |storage, _| Arc::clone(storage.topics.tiles_drawn()))
+        };
+        dashboard.update(cx, |storage, cx| {
+            storage.treemap_grouping = TreemapGrouping::ByTopic;
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        let before = tiles(cx);
+        assert!(before.iter().any(|tile| !tile.is_unindexed));
+        dashboard.update(cx, |storage, cx| {
+            storage.topics.hovered_topic = Some(0);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(Arc::ptr_eq(&before, &tiles(cx)), "the pointer moved");
+        dashboard.update(cx, |storage, cx| {
+            storage.metric = SizeMetric::Logical;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(!Arc::ptr_eq(&before, &tiles(cx)));
+    }
+
+    #[gpui_kit::test]
+    fn keys_leave_a_breakdown_that_is_not_on_screen_alone(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        dashboard.update(cx, |storage, cx| {
+            storage.treemap_grouping = TreemapGrouping::ByTopic;
+            storage.move_focus(Motion::Down(1), cx);
+            assert_eq!(storage.focused_index, None);
+            storage.focused_index = Some(0);
+            assert_eq!(storage.pointed_path(), Some(dashboard.files.root.clone()));
+            storage.open_focused(cx);
+        });
+        assert_eq!(dashboard.folder(cx), "", "still the whole folder");
+    }
 }

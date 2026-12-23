@@ -12,6 +12,8 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui_kit::{AppContext as _, Context, Result, Task};
 
 use super::AppState;
+use super::folders::Reveal;
+use super::scan::os_message;
 
 /// One serial reader per slow initial scan. Dropping it also cancels a
 /// listing that is already executing on a worker thread.
@@ -35,8 +37,10 @@ impl AppState {
         let root = folder.path.clone();
         // A full tree already on screen stays intact on Refresh. A saved
         // whole-folder check needs all its descendants to restore.
+        // The path is not known to be the folder's own until it resolves.
         if folder.file
             || folder.shown
+            || folder.pending_resolve.is_some()
             || self.folder_node(&root).is_some()
             || folder
                 .waiting
@@ -112,7 +116,7 @@ impl AppState {
             .folder_mut(key)
             .filter(|folder| folder.generation == generation && folder.browse.is_some())
         {
-            folder.error = Some(message.to_owned().into());
+            folder.error = Some(os_message(message).to_owned().into());
             folder.browse = None;
             cx.notify();
         }
@@ -143,9 +147,17 @@ impl AppState {
                     {
                         self.restore_folder(&saved);
                     }
-                    if let Some(top) = self.folder_node(root) {
-                        self.reveal(top, cx);
+                    // The listing so far cannot say that a filter hides the
+                    // folder, so it never clears one: the full scan can.
+                    if let Some(top) = self.folder_node(root)
+                        && let Some(row) = self.explorer.as_mut().and_then(|e| e.reveal(top))
+                    {
+                        self.set_focus(top, row);
+                        if let Some(folder) = self.folder_mut(key) {
+                            folder.reveal = Reveal::Done;
+                        }
                     }
+                    self.rows_replaced(cx);
                 } else {
                     self.landed_keeping(before, &map, cx);
                 }
@@ -203,6 +215,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use explorer::{ScanOptions, scan};
     use gpui_kit::TestAppContext;
@@ -212,13 +225,11 @@ mod tests {
 
     /// Hold back the recursive result, then drive the ordinary slow-scan
     /// signal. The directory reader runs against the real fixture.
-    fn browsing(
-        cx: &mut TestAppContext,
-        root: &std::path::Path,
-    ) -> (gpui_kit::Entity<AppState>, u64) {
+    fn browsing(cx: &mut TestAppContext, root: &Path) -> (gpui_kit::Entity<AppState>, u64) {
         let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.to_owned()]), cx));
         let generation = state.update(cx, |state, _| {
             state.folders[0].scan_task = None;
+            state.folders[0].pending_resolve = None;
             state.folders[0].generation
         });
         cx.executor().advance_clock(super::super::scan::SLOW_SCAN);
@@ -298,6 +309,131 @@ mod tests {
             assert!(state.is_empty());
         });
     }
+
+    #[gpui_kit::test]
+    fn a_slow_folder_keeps_a_filter_that_only_a_deep_file_matches(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("art/more")).unwrap();
+        fs::write(dir.path().join("art/more/later.txt"), "").unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        let generation = state.update(cx, |state, cx| {
+            state.folders[0].scan_task = None;
+            state.folders[0].pending_resolve = None;
+            state.set_query("later", cx);
+            state.folders[0].generation
+        });
+        cx.executor().advance_clock(super::super::scan::SLOW_SCAN);
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            // The listing so far holds `art` alone, which does not match.
+            assert!(
+                state.folder_node(&root).is_some(),
+                "the outline is on screen"
+            );
+            assert_eq!(state.query(), "later");
+            let tree = scan(&root, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
+            state.finish_scan(0, generation, Ok(Arc::new(tree)), cx);
+            assert_eq!(state.query(), "later");
+            let later = state.listed(&root.join("art/more/later.txt")).unwrap();
+            assert!(state.explorer().unwrap().row_of(later).is_some());
+        });
+    }
+
+    /// Two slow folders, read as far as their outlines under a filter that
+    /// `art` alone passes: `first`, from the launch, and `second`. Clicks
+    /// the row of `art`, then lets `second`'s scan land.
+    fn land_second(cx: &mut TestAppContext, added: bool, deep: &str) -> (Landed, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = explorer::canonical(dir.path()).unwrap();
+        fs::create_dir_all(base.join("first/art")).unwrap();
+        fs::create_dir_all(base.join("second/more/deep")).unwrap();
+        fs::write(base.join("first/art.txt"), "").unwrap();
+        fs::write(base.join("second/more/deep").join(deep), "").unwrap();
+        let (first, second) = (base.join("first"), base.join("second"));
+        let at_launch = if added {
+            vec![first.clone()]
+        } else {
+            vec![first.clone(), second.clone()]
+        };
+        let state = cx.new(|cx| AppState::new(Launch::Folders(at_launch), cx));
+        state.update(cx, |state, cx| {
+            state.set_query("art", cx);
+            if added {
+                state.open_paths(vec![second.clone()], Vec::new(), cx);
+            }
+            for folder in &mut state.folders {
+                folder.scan_task = None;
+                folder.pending_resolve = None;
+            }
+        });
+        cx.executor().advance_clock(super::super::scan::SLOW_SCAN);
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            state.move_focus(Motion::Last, cx);
+            assert_eq!(state.focus(), state.listed(&first.join("art.txt")));
+            let folder = state.folders.iter().find(|f| f.path == second).unwrap();
+            let (key, generation) = (folder.key, folder.generation);
+            let tree = scan(&second, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
+            state.finish_scan(key, generation, Ok(Arc::new(tree)), cx);
+            let explorer = state.explorer().unwrap();
+            let focus = explorer.tree().abs_path(state.focus().unwrap());
+            let now = Landed {
+                focus: focus.strip_prefix(&base).unwrap().to_owned(),
+                query: state.query().to_owned(),
+            };
+            (now, base.clone())
+        })
+    }
+
+    struct Landed {
+        focus: PathBuf,
+        query: String,
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_folder_that_lands_late_takes_nothing_from_a_person_at_work(
+        cx: &mut TestAppContext,
+    ) {
+        let (now, _) = land_second(cx, false, "none.txt");
+        assert_eq!(now.focus, Path::new("first/art.txt"));
+        assert_eq!(now.query, "art");
+    }
+
+    #[gpui_kit::test]
+    fn a_slow_folder_added_under_a_filter_gets_the_focus_when_it_shows(cx: &mut TestAppContext) {
+        let (now, _) = land_second(cx, true, "art.txt");
+        assert_eq!(now.focus, Path::new("second"));
+        assert_eq!(now.query, "art", "it has a match: the filter stays");
+        let (now, _) = land_second(cx, true, "none.txt");
+        assert_eq!(now.focus, Path::new("second"));
+        assert_eq!(now.query, "", "the filter hid it");
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_slow_to_resolve_is_browsed_once_its_path_is_known(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("art")).unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        let generation = state.update(cx, |state, _| {
+            state.folders[0].scan_task = None;
+            state.folders[0].generation
+        });
+        cx.executor().advance_clock(super::super::scan::SLOW_SCAN);
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            assert!(state.folder_node(&root).is_none(), "nothing to browse yet");
+            let resolved = state.reconcile_resolved_path(0, generation, root.clone(), false, cx);
+            assert_eq!(resolved.as_ref(), Some(&root));
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.folders.len(), 1);
+            assert!(state.folder_node(&root).is_some());
+        });
+    }
+
     #[gpui_kit::test]
     fn right_arrow_keeps_the_chosen_directory_when_a_launch_finishes(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
