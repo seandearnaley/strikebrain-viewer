@@ -5,9 +5,9 @@ Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
 
 ## Rules
 
-- Never invent an API. GPUI and GPUI Kit are pre-1.0 and change weekly. Before using a call, read its current docs or source. Do not translate from memory, React, CSS or older GPUI examples.
-- Sources, in order: the vendored source under `~/.cargo/registry/src/*/` (`gpui-kit-0.10.0`, which holds `open_window`, `init` and the `test` module; `gpui-pre-0.3.12`; `gpui-base-0.10.0`; `gpui-component-0.10.0`), then `https://gpui-kit.com/llms.txt` (append `.md` to any page).
-- Where the installed skills under `.claude/skills` or gpui-kit.com disagree with these Rules or with the vendored 0.10.0 source, the Rules and the source win. The website describes the Kit's main branch, not 0.10.0.
+- Never invent an API. GPUI is pre-1.0 and evolves rapidly. Before using a call, read its current docs or source. Do not translate from memory, React, CSS or older GPUI examples.
+- Sources, in order: the vendored source under `~/.cargo/registry/src/*/` (`gpui-kit-1.0.0`, which holds `open_window`, `init`, `driver` and the `test` module; `gpui-0.3.0`; `gpui-base-1.0.0`; `gpui-component-1.0.0`), then `https://gpui-kit.com/llms.txt` (append `.md` to any page).
+- Where the installed skills under `.claude/skills` or gpui-kit.com disagree with these Rules or with the vendored 1.0.0 source, the Rules and the source win. The website describes the Kit's main branch, not 1.0.0.
 - `crates/explorer` has no UI dependency. Keep it that way.
 - UI code depends on `gpui-kit` only. Never add a GPUI crate directly.
 - The toolchain and gpui-kit are pinned exactly; upgrading either is its own change. Other crates use caret requirements, with Cargo.lock committed.

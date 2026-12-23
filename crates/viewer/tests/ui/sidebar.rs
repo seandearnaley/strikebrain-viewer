@@ -407,17 +407,16 @@ fn relaunch_via_open_main_window_preserves_hidden_explorer(cx: &mut TestAppConte
     let state_dir = tempfile::tempdir().unwrap();
     let store = StateStore::at(state_dir.path().join("state.json"));
 
-    let (handle, view) = cx
-        .update(|cx| {
-            viewer::open_main_window(
-                vec![dir.path().to_owned()],
-                Some(store.clone()),
-                false,
-                false,
-                cx,
-            )
-        })
-        .unwrap();
+    let opening = cx.update(|cx| {
+        viewer::open_main_window(
+            vec![dir.path().to_owned()],
+            Some(store.clone()),
+            false,
+            false,
+            cx,
+        )
+    });
+    let (handle, view) = crate::finish_open(cx, opening).unwrap();
     cx.run_until_parked();
     dispatch(cx, handle, ToggleSidebar);
     assert!(cx.update(|cx| view.read(cx).explorer_hidden()));
@@ -426,9 +425,9 @@ fn relaunch_via_open_main_window_preserves_hidden_explorer(cx: &mut TestAppConte
     assert!(store.load().expect("saved state").explorer_hidden);
 
     // Relaunch from saved state: explorer stays hidden during and after deferred launch.
-    let (handle2, view2) = cx
-        .update(|cx| viewer::open_main_window(Vec::new(), Some(store.clone()), false, false, cx))
-        .unwrap();
+    let opening2 =
+        cx.update(|cx| viewer::open_main_window(Vec::new(), Some(store.clone()), false, false, cx));
+    let (handle2, view2) = crate::finish_open(cx, opening2).unwrap();
     assert!(cx.update(|cx| view2.read(cx).explorer_hidden()));
     cx.run_until_parked();
     assert!(cx.update(|cx| view2.read(cx).explorer_hidden()));
@@ -441,9 +440,9 @@ fn relaunch_via_open_main_window_preserves_hidden_explorer(cx: &mut TestAppConte
     let gone = dir.path().to_owned();
     drop(dir);
     assert!(!gone.exists());
-    let (_handle3, view3) = cx
-        .update(|cx| viewer::open_main_window(Vec::new(), Some(store), false, false, cx))
-        .unwrap();
+    let opening3 =
+        cx.update(|cx| viewer::open_main_window(Vec::new(), Some(store), false, false, cx));
+    let (_handle3, view3) = crate::finish_open(cx, opening3).unwrap();
     cx.run_until_parked();
     assert!(!cx.update(|cx| view3.read(cx).explorer_hidden()));
 }

@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Result, WindowBounds, WindowOptions, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Result, Task, WindowBounds,
+    WindowOptions, px, size,
 };
 
 use crate::app::{AppView, EXPLORER_MIN_WIDTH, STAGE_MIN_WIDTH, Session};
@@ -39,16 +39,15 @@ const FEED_VAR: &str = "STRIKEBRAIN_VIEWER_UPDATE_FEED";
 /// them off. Closing the window quits, so the state is saved by the quit
 /// with the window still there.
 ///
-/// # Errors
-///
-/// If the platform cannot open a window.
+/// Like [`gpui_kit::open_window`], the window opens asynchronously and the
+/// returned task resolves once it is open.
 pub fn open_main_window(
     folders: Vec<PathBuf>,
     store: Option<StateStore>,
     watch: bool,
     updates: bool,
     cx: &mut App,
-) -> Result<(AnyWindowHandle, Entity<AppView>)> {
+) -> Task<Result<(AnyWindowHandle, Entity<AppView>)>> {
     let saved_opt = store.as_ref().and_then(StateStore::load);
     let saved = saved_opt.clone().unwrap_or_default();
     let (window_bounds, display_id) = match saved.window.as_ref() {

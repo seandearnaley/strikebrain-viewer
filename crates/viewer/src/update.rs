@@ -889,17 +889,15 @@ fn recent(last: Option<u64>, now: u64) -> bool {
 
 /// The calendar's time, in seconds since the Unix epoch, on GPUI's clock:
 /// the system's, or in tests the test scheduler's, which `advance_clock`
-/// moves. The system's is chrono's `Utc::now`, which panics on a clock set
-/// before 1970; only the test clock can be set there, and then this is 0.
+/// moves. If the clock is set before 1970, returns 0.
 fn now(cx: &App) -> u64 {
-    let seconds = cx
-        .background_executor()
+    cx.background_executor()
         .scheduler_executor()
         .scheduler()
         .clock()
         .utc_now()
-        .timestamp();
-    u64::try_from(seconds).unwrap_or(0)
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 #[cfg(test)]

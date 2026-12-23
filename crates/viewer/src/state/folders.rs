@@ -536,10 +536,13 @@ impl AppState {
                 return None;
             }
             let waits = self.listed(&resolved).is_some()
-                || self
-                    .folders
-                    .iter()
-                    .any(|f| f.key != key && !f.shown && f.holds(&resolved));
+                || self.folders.iter().any(|f| {
+                    f.key != key
+                        && !f.shown
+                        && (f.holds(&resolved)
+                            || (f.pending_resolve.is_some()
+                                && (f.key < key || f.holds(&pending.raw_path))))
+                });
             if waits {
                 self.folders.remove(pos);
                 self.scans = self.scans.saturating_sub(1);
@@ -585,11 +588,12 @@ impl AppState {
             self.finish_removed_resolve(cx);
             return None;
         }
-        if let Some(outer_pos) = self
-            .folders
-            .iter()
-            .position(|f| f.key != key && !f.shown && f.holds(&resolved))
-        {
+        if let Some(outer_pos) = self.folders.iter().position(|f| {
+            f.key != key
+                && !f.shown
+                && (f.holds(&resolved)
+                    || (f.pending_resolve.is_some() && f.holds(&pending.raw_path)))
+        }) {
             let waiting = self.folders[pos].waiting.take();
             self.folders[outer_pos]
                 .asked_inside
@@ -834,7 +838,8 @@ impl AppState {
             return Standing::Listed;
         }
         let waits = self.folders.iter().any(|folder| {
-            (!folder.shown && folder.holds(path)) || (folder.path == path && folder.awaits_tree())
+            (!folder.shown && (folder.holds(path) || folder.pending_resolve.is_some()))
+                || (folder.path == path && folder.awaits_tree())
         });
         if waits {
             Standing::Waits

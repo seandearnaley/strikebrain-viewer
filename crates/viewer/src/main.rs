@@ -52,10 +52,13 @@ fn main() {
         viewer::init(cx);
         // Closing the window quits, as ⌘Q does: `open_main_window` makes
         // its close button quit, keeping the window for the quit's save.
-        let (_, view) =
-            open_main_window(asked, store, true, true, cx).expect("open the main window");
-        let view = view.downgrade();
+        let opening = open_main_window(asked, store, true, true, cx);
         cx.spawn(async move |cx| {
+            let (_, view) = opening.await.expect("open the main window");
+            let view = view.downgrade();
+            // Come to the front when launched from a terminal too. An
+            // occluded window does not draw.
+            cx.update(|cx| cx.activate(true));
             while let Some(paths) = batches.next().await {
                 // The window is gone only as the app quits.
                 let opened = view.update(cx, |view, cx| view.open_paths(paths, cx));
@@ -63,8 +66,5 @@ fn main() {
             }
         })
         .detach();
-        // Come to the front when launched from a terminal too. An
-        // occluded window does not draw.
-        cx.activate(true);
     });
 }

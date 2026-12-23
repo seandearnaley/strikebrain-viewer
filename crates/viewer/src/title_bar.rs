@@ -17,7 +17,9 @@
 //! The Kit pads its bar 80 px on macOS (12 px elsewhere) for the traffic
 //! lights; this bar zeroes that padding and keeps the room inside its
 //! explorer part, which can then start at the window's edge. In fullscreen
-//! no lights show and the Kit pads its inner row `rems(0.75)` itself.
+//! no lights show: on macOS and Windows the Kit adds `rems(0.75)` to the
+//! outer padding our `.pl_0()` zeroes (so we keep 12 px here), while Linux
+//! still pads its inner row `rems(0.75)` itself.
 //!
 //! The split draws its divider as the first pixel of the stage's side, so
 //! the rule is the stage part's left border rather than the explorer
@@ -45,10 +47,15 @@ use crate::theme::Appearance;
 use crate::update::{How, Offer, Updater};
 
 /// The traffic lights' room at the bar's left, as the Kit's bar leaves it:
-/// none in fullscreen.
+/// in fullscreen Linux still pads its inner bar `rems(0.75)`, while macOS and
+/// Windows merge that inset into the outer padding our `.pl_0()` zeroes.
 fn lead(fullscreen: bool) -> Pixels {
     if fullscreen {
-        px(0.)
+        if cfg!(target_os = "linux") {
+            px(0.)
+        } else {
+            px(12.)
+        }
     } else if cfg!(target_os = "macos") {
         px(80.)
     } else {
