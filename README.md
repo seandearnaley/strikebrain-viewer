@@ -44,7 +44,7 @@ Press **⌘K** (Ctrl+K on Windows and Linux) or click **Search** in the title ba
 
 Search and previews recognize supported media from file signatures even when a name has no extension or has the wrong one. Full-text search follows SQLite’s Unicode matching rules. For example, searching for **cafe** can open the line containing **café**. In-file Find keeps accents distinct.
 
-On first use, **Download Model** installs the default **Balanced (Q8)** EmbeddingGemma 2 profile (about 310 MB), which searches text. An optional media encoder (about 555 MB) adds images, audio, and video. **Compact (Q4)** (about 176 MB) and **Full (BF16)** (about 558 MB, with a 982 MB media encoder) are in **Indexes**. The models run on this computer in a `llama-server` the app starts. Right-click any file (or click **Similar** in the image, audio, or video viewer) for cross-modal **Find Similar** search with optional text refinement. Files and queries stay on your device.
+On first use, **Download Model** installs the default **Balanced (Q8)** EmbeddingGemma 2 profile, about 865 MB: 310 MB for text, and a 555 MB media encoder for images, audio, and video, which you can turn off in **Indexes** first. **Compact (Q4)** (176 MB for text) and **Full (BF16)** (558 MB, with a 982 MB media encoder) are there too. The models run on this computer in a `llama-server` the app starts. Right-click any file (or click **Similar** in the image, audio, or video viewer) for cross-modal **Find Similar** search with optional text refinement. Files and queries stay on your device.
 
 With a model installed and automatic indexing enabled, adding a top-level folder prepares its media and text in the background. Reopening the viewer checks for changes incrementally and saves per-segment checkpoints so interrupted passes resume without redoing finished work. **Indexes** in the sidebar (or **More → Manage Indexes…**) opens the Index Settings overlay for model profiles, folder progress, skipped files, pause/resume, and index cleanup. [Benchmark and reproduction steps](docs/research/2026-11-28-content-search-benchmark.md)
 
@@ -54,7 +54,7 @@ With a model installed and automatic indexing enabled, adding a top-level folder
 
 Audio files (WAV, AIFF, FLAC, MP3, OGG Vorbis/Opus, M4A/AAC, ALAC) render waveform thumbnails with inline hover audition in folder grids and open in the **Stage Waveform Player** with scrubbing, **Space** play/pause, **L** loop, **M** mute, Auto-Audition, and BPM/key/loop-marker badges. Video files (MP4, MOV, MKV, WebM, M4V) show a strip of frames you can scrub by hovering. The stage plays a sampled preview with synchronized audio when available. H.264 and MJPEG decoding are built in. For other codecs such as HEVC, VP9 and AV1, the viewer can use `ffmpeg` and `ffprobe` on its `PATH`.
 
-The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks use the same 256 MiB file limit as standalone audio, so larger videos preview silently. For long tracks the preview buffers up to 33,554,432 interleaved samples, about 5 minutes 50 seconds of stereo audio at 48 kHz. The player shows where a limited buffer ends and continues silently beyond it. Seeking back into the buffered section restores sound.
+The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks use the same 256 MiB file limit as standalone audio, so larger videos preview silently. For long tracks the preview buffers up to 33,554,432 interleaved samples, about 5 minutes 50 seconds of stereo audio at 48 kHz. The video player shows where a limited buffer ends and continues silently beyond it. Seeking back into the buffered section restores sound.
 
 ## Keys
 
@@ -76,8 +76,8 @@ The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks
 | ⌃⌘S | Hide the explorer | Hide or show the explorer | Hide or show the explorer | |
 | ⌘R | Refresh | Refresh | Refresh | Refresh |
 | ⌥⌘F | Filter the tree | The same | The same | |
-| ⇧⌘L | | | Show or hide related files | |
-| ⌘= ⌘- ⌘0 | | | Zoom an image or the Atlas in, out, or to fit | Zoom an image in, out, or to fit |
+| ⇧⌘L | The same as on the stage | | Show or hide related files | |
+| ⌘= ⌘- ⌘0 | The same as on the stage | | Zoom an image or the Atlas in, out, or to fit | Zoom an image in, out, or to fit |
 | ⇧⌘. | Show ignored files, or hide them | The same | The same | The same |
 | ⇧⌘R | Reveal the focused row in Finder | Reveal the file | Reveal the file | Reveal the file |
 | ⌥⌘C | Copy the focused row's path | Copy the file's path | Copy the file's path | Copy the file's path |

@@ -399,9 +399,7 @@ fn stage_search_keeps_sidebar_filter_independent_and_never_touches_storage_until
 }
 
 #[gpui_kit::test]
-fn more_menu_search_opens_stage_search_and_keeps_scope_and_modality_controls(
-    cx: &mut TestAppContext,
-) {
+fn search_opens_on_the_stage_with_its_scope_and_modality_controls(cx: &mut TestAppContext) {
     let root = crate::folder(&[("album/photo.txt", "waves")]);
     let store = tempfile::tempdir().unwrap();
     let (window, view) = crate::open_app_with_session(

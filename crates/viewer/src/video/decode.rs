@@ -754,20 +754,24 @@ fn decode_h264_sampled(
         return sequential;
     }
     // A short clip of many frames, as at 60 a second and more: the pass
-    // stopped partway, and only seeking reaches the rest.
-    let sought = h264_by_seeking(
+    // stopped partway, and only seeking reaches the rest. That finds
+    // keyframes alone, so what the pass had stays.
+    let reached = sequential.last().map(|frame| frame.timestamp_ms);
+    let later = h264_by_seeking(
         format,
         track_id,
         avcc_bytes,
         time_base,
         request,
         meta.duration_ms,
-    );
-    if largest_gap(&sought, meta.duration_ms) < largest_gap(&sequential, meta.duration_ms) {
-        sought
-    } else {
-        sequential
+    )
+    .into_iter()
+    .filter(|frame| Some(frame.timestamp_ms) > reached);
+    let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+    for frame in sequential.into_iter().chain(later) {
+        collector.push(frame);
     }
+    collector.finish()
 }
 
 /// Frames from all over the clip, each reached by a seek of its own.
@@ -1645,18 +1649,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mp4 = dir.path().join("sixty.mp4");
         let source = "testsrc2=size=96x64:rate=60:duration=12";
-        let codec = ["-c:v", "libx264", "-preset", "ultrafast", "-g", "60"];
-        if !generate(&mp4, &[&["-f", "lavfi", "-i", source][..], &codec].concat()) {
-            return;
-        }
-        let cancel = AtomicBool::new(false);
-        // A strip's last frame stands for the last sixth.
-        for (count, end) in [(6, 9_000), (MAX_STAGE_FRAMES, 11_000)] {
-            let (meta, frames) = extract_sampled_frames(&mp4, count, 96, &cancel).unwrap();
-            let last = frames.last().unwrap().timestamp_ms;
-            assert!(last >= end, "{count} frames end at {last} ms");
-            let fps = meta.fps.unwrap();
-            assert!((59.0..=61.0).contains(&fps), "{fps}");
+        // A keyframe each second, and the encoder's usual one in 250 frames,
+        // the last of them at 8.3 s.
+        for (keys, end) in [("60", 9_000), ("250", 8_300)] {
+            let codec = ["-c:v", "libx264", "-preset", "ultrafast", "-g", keys];
+            if !generate(&mp4, &[&["-f", "lavfi", "-i", source][..], &codec].concat()) {
+                return;
+            }
+            let cancel = AtomicBool::new(false);
+            for count in [6, MAX_STAGE_FRAMES] {
+                let (meta, frames) = extract_sampled_frames(&mp4, count, 96, &cancel).unwrap();
+                assert_eq!(frames.len(), count, "keyframes every {keys}");
+                let last = frames.last().unwrap().timestamp_ms;
+                assert!(last >= end, "{count} frames end at {last} ms");
+                let fps = meta.fps.unwrap();
+                assert!((59.0..=61.0).contains(&fps), "{fps}");
+            }
         }
     }
 

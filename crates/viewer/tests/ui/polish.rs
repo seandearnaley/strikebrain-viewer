@@ -375,6 +375,7 @@ fn thumbnail_disk_cache_persists_across_reopen_and_clears_from_index_settings(
         cx.update(|cx| view.read(cx).gallery_probe(cx).thumbnails()) >= 8,
         "first window should load all gallery thumbnails"
     );
+    let pictures = cx.update(|cx| view.read(cx).gallery_probe(cx).bytes());
     assert!(
         dir_sbt_bytes(thumb_dir.path()) > 0,
         "disk thumbnail cache must hold .sbt files after browsing gallery"
@@ -412,6 +413,11 @@ fn thumbnail_disk_cache_persists_across_reopen_and_clears_from_index_settings(
     assert!(
         cx.update(|cx| view2.read(cx).gallery_probe(cx).thumbnails()) >= 8,
         "reopened window should load all thumbnails cleanly from persistent cache"
+    );
+    // A damaged picture counts as a thumbnail too: its icon, of a few bytes.
+    assert_eq!(
+        cx.update(|cx| view2.read(cx).gallery_probe(cx).bytes()),
+        pictures
     );
 
     // Open Index Settings and clear the thumbnail cache via AlertDialog confirmation.

@@ -1,10 +1,10 @@
 //! The explorer pane: the folder tree and the controls above it.
 //!
 //! Top to bottom, the spec's regions: filter input and kind control
-//! (`filter_bar.rs`), Smart Views (`smart_views.rs`), column header
-//! (`columns/header.rs`), the tree, a selection bar floating over the tree
-//! (`selection_bar.rs`), and a footer with what is being indexed and the
-//! way to Index Settings (`content/`). The pane
+//! (`filter_bar.rs`), column header (`columns/header.rs`), the tree with a
+//! selection bar floating over it (`selection_bar.rs`), Smart Views
+//! (`smart_views.rs`), and a footer with what is being indexed and the way
+//! to Index Settings (`content/`). The pane
 //! starts at the filter: its commands are in the window's title bar
 //! (`title_bar.rs`). With no folder the pane shows only "Add Folder".
 

@@ -897,7 +897,8 @@ fn parse_filename_key_token(tok: &str, next: Option<&str>) -> Option<String> {
     };
     let q = qual.to_ascii_lowercase();
     match q.as_str() {
-        "m" if qual == "M" => None,
+        // As in "AM", the time of day.
+        "m" if qual == "M" && acc.is_empty() => None,
         "m" | "min" | "minor" => Some(format!("{note}{acc}m")),
         "maj" | "major" => Some(format!("{note}{acc}")),
         "" if !acc.is_empty() => {
@@ -1069,6 +1070,7 @@ mod tests {
         assert_eq!(key("Recording at 9.41 AM.m4a"), None);
         assert_eq!(key("Pad Am.wav").as_deref(), Some("Am"));
         assert_eq!(key("Pad_AMIN.wav").as_deref(), Some("Am"));
+        assert_eq!(key("BASS_F#M_128BPM.WAV").as_deref(), Some("F#m"));
     }
 
     #[test]

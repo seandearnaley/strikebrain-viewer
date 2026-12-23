@@ -138,7 +138,8 @@ impl<'a> Request<'a> {
     ) -> Result<Vec<DecodedVideoFrame>> {
         // Bound the entire RGB batch, including the output buffer, to under
         // 96 MiB at the largest 960 × 960 preview resolution.
-        let targets = if count > 24 {
+        let preview = count > 24;
+        let targets = if preview {
             stage_target_timestamps(duration_ms, 16)
         } else {
             target_timestamps(duration_ms, count.min(16))
@@ -151,7 +152,7 @@ impl<'a> Request<'a> {
         } else {
             1
         };
-        self.gather(targets.chunks(batch.max(1)), max_dim, |times| {
+        self.gather(targets.chunks(batch.max(1)), max_dim, preview, |times| {
             let mut cmd = Command::new("ffmpeg");
             cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
             let mut filter = String::new();
@@ -192,13 +193,15 @@ impl<'a> Request<'a> {
         })
     }
 
-    /// The frames `extract` gets for each group of times. A tool that fails or
-    /// runs out of time leaves those had by then, which show more of the clip
-    /// than nothing does; a cancelled request has no use for them.
+    /// The frames `extract` gets for each group of times. When a tool fails or
+    /// runs out of time, a `preview` makes do with those had by then, which
+    /// show more of the clip than nothing does. What is kept, a thumbnail or
+    /// an index, does not: it would never be made whole.
     fn gather<'t>(
         &self,
         groups: impl Iterator<Item = &'t [u64]>,
         max_dim: u32,
+        preview: bool,
         mut extract: impl FnMut(&[u64]) -> Result<Vec<u8>>,
     ) -> Result<Vec<DecodedVideoFrame>> {
         let mut frames = Vec::new();
@@ -206,7 +209,7 @@ impl<'a> Request<'a> {
             let extracted = extract(times)
                 .and_then(|output| append_frames(&output, times, max_dim, &mut frames));
             if let Err(error) = extracted {
-                if frames.is_empty() || self.cancel.load(Ordering::Relaxed) {
+                if !preview || frames.is_empty() || self.cancel.load(Ordering::Relaxed) {
                     return Err(error);
                 }
                 break;
@@ -406,22 +409,25 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_runs_out_of_time_leaves_the_frames_it_gave() {
-        let gather = |cancelled: bool, works: usize| {
+    fn a_tool_that_runs_out_of_time_leaves_a_preview_the_frames_it_gave() {
+        let gather = |preview: bool, cancelled: bool, works: usize| {
             let stop = AtomicBool::new(cancelled);
             let mut calls = 0;
             let targets = [0, 100, 200, 300];
-            let frames = Request::new(&stop, 6).gather(targets.chunks(1), 1, |_| {
+            let frames = Request::new(&stop, 6).gather(targets.chunks(1), 1, preview, |_| {
                 calls += 1;
                 ensure!(calls <= works, "Media tool timed out");
                 Ok(b"P6\n1 1\n255\nabc".to_vec())
             });
             frames.map(|frames| frames.iter().map(|f| f.timestamp_ms).collect::<Vec<_>>())
         };
-        assert_eq!(gather(false, 9).unwrap(), [0, 100, 200, 300]);
-        assert_eq!(gather(false, 2).unwrap(), [0, 100]);
-        gather(false, 0).unwrap_err();
-        gather(true, 2).unwrap_err();
+        assert_eq!(gather(true, false, 9).unwrap(), [0, 100, 200, 300]);
+        assert_eq!(gather(true, false, 2).unwrap(), [0, 100]);
+        gather(true, false, 0).unwrap_err();
+        gather(true, true, 2).unwrap_err();
+        // A thumbnail or an index would keep a part as if it were the whole.
+        assert_eq!(gather(false, false, 9).unwrap(), [0, 100, 200, 300]);
+        gather(false, false, 2).unwrap_err();
     }
 
     #[test]
