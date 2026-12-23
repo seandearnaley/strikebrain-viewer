@@ -21,6 +21,7 @@ December 23, 2026. Baseline `48c764f`, the published 0.5.2 release. The review r
 | STR-98 | Documentation | The README, `AGENTS.md`, the design and module comments describe `llama-server`, GPUI Kit 1.0.0 and the interface as they are. |
 | STR-99 | Windows installer | An update removes the `onnxruntime.dll` that 0.2.0 to 0.3.0 installed. |
 | STR-100 | Duplicates | Check All Redundant and Check Redundant tick only files that reach the threshold against the one kept. A file that is like another copy, and not like the keeper, stays in the group unticked and out of the reclaimable total. |
+| STR-101 | Saved state | A state file the app cannot read moves to `state.json.bak` before a new one is written. Versions up to 0.5.2 still replace it. |
 
 ## For review
 
@@ -30,7 +31,6 @@ Each was traced in the source and checked again on the final tree. Sizes and tim
 
 | Finding | Decision |
 | --- | --- |
-| **An unreadable state file is replaced at the next save.** An older build does not know newer layouts or model names, so running one drops folders and Smart Views. [State](../../crates/viewer/src/persist.rs) | Keep the old file as `state.json.bak`, and read unknown values as their defaults. |
 | **Two running copies overwrite each other's state.** Open With starts a second process on Windows and Linux. [Launch](../../crates/viewer/src/main.rs) | Hand the paths to the running copy, or merge on write. |
 | **Size and date filters run after each signal is cut to its best 200.** With more matches than that, "Past day" can show nothing though a file from today matches. [Search](../../crates/viewer/src/search/hybrid.rs) | Filter inside the ranking. For names on a network share that costs one stat a file. |
 | **Storage loses files behind `[N Files]`.** Each folder keeps the names of its 16 largest files, and Top Files its 100 largest. A name query, an extension click, By Topic or the Visible chip can then show a small part, or nothing. [Storage](../../crates/explorer/src/storage.rs) · [Slices](../../crates/explorer/src/storage/slice.rs) | Keep totals per extension and a pool per chip, or mark the figure as partial. |
@@ -52,6 +52,7 @@ Each was traced in the source and checked again on the final tree. Sizes and tim
 | The Related rail does not refresh for the open file once it is indexed. The Atlas, galleries and Storage do not follow a long first index while they show. | One "index moved" event, at most about once a second, for all of them. |
 | A failed index read looks like an empty folder in the Atlas and like "No related files". A model download that fails in Index Settings says nothing. | The wording. |
 | Auto mode falls back to the CPU without a word, and the status still says GPU. If the server cannot restart, every file left in the pass fails. [Server](../../crates/viewer/src/search/backend/llama.rs) | Show the device in use, and stop the pass. |
+| One value a build does not know, such as a newer layout, makes its whole state file unreadable, so it starts fresh. [State](../../crates/viewer/src/persist/format.rs) | Whether to read such a value as its default, which the next save then writes. |
 | A Smart View keeps whatever size, date and count filters were on. | Reset them, or save them with the view. |
 | The Pie chart with Free Space sets logical sizes against the disk's bytes, so a sparse file can exceed 100%. The Extensions tab ignores the chip in its file counts and matches a query against the extension alone. | Use allocated sizes there, and count files per chip. |
 | Storage reads ignore rules differently from the tree in nested repositories, submodules and linked worktrees. | None: a medium-sized fix. |

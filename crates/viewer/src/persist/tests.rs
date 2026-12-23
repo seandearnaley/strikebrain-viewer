@@ -283,11 +283,7 @@ fn the_store_writes_atomically_and_reads_back() {
     assert!(store.write(ticket, &saved).unwrap());
     assert_eq!(store.load(), Some(saved.clone()));
     // Only the file itself is left: the temporary was renamed over it.
-    let left: Vec<_> = fs::read_dir(dir.path().join("nested"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(left, ["state.json"]);
+    assert_eq!(names_in(&dir.path().join("nested")), ["state.json"]);
     assert_eq!(store.path(), dir.path().join("nested/state.json"));
 }
 
@@ -319,6 +315,66 @@ fn a_store_that_cannot_write_reports_it() {
     assert_ne!(err.to_string(), "");
 }
 
+/// What is in `folder`, by name, in order.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn a_state_that_cannot_be_used_is_kept_beside_the_one_that_replaces_it() {
+    let newer = br#"{"version": 2, "folder_layout": "a-layout-of-a-newer-build"}"#;
+    for bytes in [&newer[..], b"{\"version\": 3}", b"{", b"\xff\xfe"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::at(dir.path().join("state.json"));
+        fs::write(store.path(), bytes).unwrap();
+        assert_eq!(store.load(), None);
+        assert_eq!(names_in(dir.path()), ["state.json"], "nothing saved yet");
+        let mut saved = full(dir.path());
+        assert!(store.write(store.ticket(), &saved).unwrap());
+        assert_eq!(names_in(dir.path()), ["state.json", "state.json.bak"]);
+        assert_eq!(fs::read(dir.path().join("state.json.bak")).unwrap(), bytes);
+        assert_eq!(store.load(), Some(saved.clone()));
+        // Later saves leave it alone.
+        saved.view.query = "later".into();
+        assert!(store.write(store.ticket(), &saved).unwrap());
+        assert_eq!(fs::read(dir.path().join("state.json.bak")).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn only_a_file_with_something_in_it_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::at(dir.path().join("state.json"));
+    let mut saved = full(dir.path());
+    for (query, there) in [("missing", None), ("usable", None), ("empty", Some(""))] {
+        if let Some(text) = there {
+            fs::write(store.path(), text).unwrap();
+        }
+        let _saved = store.load();
+        saved.view.query = query.into();
+        assert!(store.write(store.ticket(), &saved).unwrap());
+        assert_eq!(names_in(dir.path()), ["state.json"], "{query}");
+    }
+}
+
+#[test]
+fn a_state_that_cannot_be_kept_is_not_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::at(dir.path().join("state.json"));
+    fs::write(store.path(), "{").unwrap();
+    // A folder with something in it stands where the backup goes.
+    fs::create_dir_all(dir.path().join("state.json.bak/inside")).unwrap();
+    assert_eq!(store.load(), None);
+    store.write(store.ticket(), &Saved::default()).unwrap_err();
+    assert_eq!(fs::read(store.path()).unwrap(), b"{");
+    assert_eq!(names_in(dir.path()), ["state.json", "state.json.bak"]);
+}
+
 #[test]
 fn a_write_that_fails_leaves_no_temporary_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -326,12 +382,10 @@ fn a_write_that_fails_leaves_no_temporary_file() {
     // after the temporary file is written.
     fs::create_dir_all(dir.path().join("state.json/inside")).unwrap();
     let store = StateStore::at(dir.path().join("state.json"));
+    assert_eq!(store.load(), None);
     store.write(store.ticket(), &Saved::default()).unwrap_err();
-    let left: Vec<_> = fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(left, ["state.json"]);
+    assert_eq!(names_in(dir.path()), ["state.json"]);
+    assert!(dir.path().join("state.json/inside").is_dir());
 }
 
 #[test]
