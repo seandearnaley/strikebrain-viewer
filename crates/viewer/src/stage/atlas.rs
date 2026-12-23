@@ -63,8 +63,13 @@ pub(super) const MAX_ZOOM: f32 = 24.0;
 pub(super) const THUMB_DETAIL_ZOOM: f32 = 2.2;
 /// Multiplicative step for toolbar and keyboard zoom buttons.
 const ZOOM_STEP: f32 = 1.35;
-/// In-memory thumbnail budget for Atlas detail tiles and inspector previews (32 MB).
-const ATLAS_THUMB_BYTES: usize = 32 * 1024 * 1024;
+/// In-memory thumbnail budget for Atlas detail tiles and inspector previews:
+/// 64 MB, some 250 pictures on a 2x display. Files past it keep their glyphs.
+const ATLAS_THUMB_BYTES: usize = 64 * 1024 * 1024;
+/// The box, in logical pixels, that a detail tile's picture is read for.
+const DETAIL_THUMB_PX: f32 = 128.0;
+/// The same for the picture in the inspector and the Hover Peek card.
+const CARD_THUMB_PX: f32 = 280.0;
 /// Maximum concurrent background thumbnail decodes pumped per frame.
 const MAX_ATLAS_THUMB_LOADS: usize = 6;
 /// Width of the floating right-side Inspector overlay card in logical pixels.
@@ -223,6 +228,14 @@ enum AtlasMessage {
     Ready(Box<AtlasLayout>),
 }
 
+/// The nodes the sidebar's filter lets through.
+struct Shown {
+    kind: KindFilter,
+    query: String,
+    nodes: Rc<[bool]>,
+    count: usize,
+}
+
 /// Interactive GPU-native 2D Semantic Atlas view for the active folder.
 pub(crate) struct AtlasView {
     pub(super) state: Entity<AppState>,
@@ -239,7 +252,10 @@ pub(crate) struct AtlasView {
     loaded_key: Option<AtlasKey>,
     pub(super) loading: bool,
     pub(super) progress: Option<(usize, usize)>,
-    pub(super) layout: AtlasLayout,
+    /// Shared with the frame being painted and with projections under way.
+    pub(super) layout: Arc<AtlasLayout>,
+    /// Worked out once for each layout and filter.
+    shown: Option<Shown>,
     pub(super) camera: AtlasCamera,
     compass: CompassState,
     pub(super) last_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -330,7 +346,8 @@ impl AtlasView {
             loaded_key: None,
             loading: false,
             progress: None,
-            layout: AtlasLayout::default(),
+            layout: Arc::default(),
+            shown: None,
             camera: AtlasCamera::default(),
             compass,
             last_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -387,6 +404,9 @@ impl AtlasView {
         let scope_changed = self.scope != scope;
         if scope_changed {
             self.scope.clone_from(&scope);
+            // Another folder's files: none shows, nor opens, meanwhile.
+            self.layout = Arc::default();
+            self.shown = None;
             self.hovered = None;
             self.last_hover_node = None;
             self.selected = None;
@@ -506,15 +526,11 @@ impl AtlasView {
 
     /// Selects every active-filter-matching node enclosed by world-space `polygon`.
     pub(super) fn apply_lasso_polygon(&mut self, polygon: &[Point2D], cx: &mut Context<Self>) {
+        let shown = Rc::clone(&self.shown(cx).nodes);
         let hits = self.layout.quadtree.query_polygon(polygon);
         self.lasso_selected = hits
             .into_iter()
-            .filter(|&idx| {
-                self.layout
-                    .nodes
-                    .get(idx)
-                    .is_some_and(|node| self.matches_active_filter(node, cx))
-            })
+            .filter(|&idx| shown.get(idx) == Some(&true))
             .collect();
         if !self.lasso_selected.is_empty() {
             self.last_lasso_count = self.lasso_selected.len();
@@ -715,24 +731,52 @@ impl AtlasView {
             .filter(|&idx| idx < self.layout.nodes.len() && Some(idx) != self.selected)
     }
 
-    /// Whether `node` matches the active sidebar kind and filename query filters.
-    pub(super) fn matches_active_filter(&self, node: &AtlasNode, cx: &App) -> bool {
+    /// The nodes the sidebar's filter lets through, by its own rule.
+    fn shown(&mut self, cx: &App) -> &Shown {
         let state = self.state.read(cx);
-        let kind_filter: KindFilter = state.kind();
-        if !node.kind.matches_filter(kind_filter) {
-            return false;
-        }
-        let query_str = state.query();
-        if query_str.is_empty() {
-            return true;
-        }
-        let parsed = Query::parse(query_str);
-        let name = node
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        parsed.matches(name)
+        let (kind, text) = (state.kind(), state.query());
+        let known = self
+            .shown
+            .take()
+            .filter(|shown| shown.kind == kind && shown.query == text);
+        let shown = known.unwrap_or_else(|| {
+            let query = Query::parse(text);
+            let passes = |node: &AtlasNode| {
+                node.kind.matches_filter(kind)
+                    && folder::names_pass(&query, &self.roots, &node.path)
+            };
+            let nodes: Rc<[bool]> = self.layout.nodes.iter().map(passes).collect();
+            Shown {
+                kind,
+                query: text.to_owned(),
+                count: nodes.iter().filter(|&&shown| shown).count(),
+                nodes,
+            }
+        });
+        self.shown.insert(shown)
+    }
+
+    /// Replaces the layout, whose nodes are in path order. What was chosen
+    /// or pointed at stays with its file, and goes with one that is gone.
+    fn install_layout(&mut self, layout: AtlasLayout) {
+        let was = std::mem::replace(&mut self.layout, Arc::new(layout));
+        let now = &self.layout.nodes;
+        let moved = |index: usize| {
+            let path = &was.nodes.get(index)?.path;
+            now.binary_search_by(|node| node.path.cmp(path)).ok()
+        };
+        self.selected = self.selected.and_then(moved);
+        self.last_inspector_node = self.last_inspector_node.and_then(moved);
+        self.hovered = self.hovered.and_then(moved);
+        self.last_hover_node = self.last_hover_node.and_then(moved);
+        self.lasso_selected = self
+            .lasso_selected
+            .iter()
+            .filter_map(|&index| moved(index))
+            .collect();
+        self.shown = None;
+        self.compass.atlas_positions = now.iter().map(|node| node.pos).collect();
+        self.compass.compass_positions.clear();
     }
 
     pub(super) fn stop_audition(&mut self) {
@@ -799,7 +843,8 @@ impl AtlasView {
 
     fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.search_store.clone() else {
-            self.layout = AtlasLayout::default();
+            self.layout = Arc::default();
+            self.shown = None;
             self.loading = false;
             return;
         };
@@ -860,32 +905,9 @@ impl AtlasView {
                             true
                         }
                         AtlasMessage::Ready(layout) => {
-                            let atlas_pos: Vec<Point2D> =
-                                layout.nodes.iter().map(|n| n.pos).collect();
-                            view.compass.atlas_positions = atlas_pos;
-                            view.compass.compass_positions.clear();
-                            view.layout = *layout;
+                            view.install_layout(*layout);
                             view.loading = false;
                             view.progress = None;
-                            if view.selected.is_some_and(|i| i >= view.layout.nodes.len()) {
-                                view.selected = None;
-                            }
-                            if view
-                                .last_inspector_node
-                                .is_some_and(|i| i >= view.layout.nodes.len())
-                            {
-                                view.last_inspector_node = None;
-                            }
-                            if view.hovered.is_some_and(|i| i >= view.layout.nodes.len()) {
-                                view.hovered = None;
-                            }
-                            if view
-                                .last_hover_node
-                                .is_some_and(|i| i >= view.layout.nodes.len())
-                            {
-                                view.last_hover_node = None;
-                            }
-                            view.lasso_selected.retain(|&i| i < view.layout.nodes.len());
                             if view.compass.mode == AtlasMode::Compass {
                                 view.apply_compass_projection(cx);
                             }
@@ -901,69 +923,83 @@ impl AtlasView {
         }));
     }
 
-    /// Schedules background thumbnail decodes for the inspector, hover peek, and zoomed tiles.
-    pub(super) fn pump_thumbnails(&mut self, window: &Window, cx: &mut Context<Self>) {
-        for idx in [self.active_inspector_index(), self.hover_peek_index()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(path) = self.layout.nodes.get(idx).map(|n| n.path.clone()) {
-                self.pump_thumb(&path, 280, window, cx);
-            }
-        }
-        if self.camera.zoom < THUMB_DETAIL_ZOOM || self.layout.nodes.is_empty() {
-            return;
-        }
+    /// The nodes drawn with their pictures, nearest the middle first: those
+    /// on screen once zoomed in, as far as the thumbnails' budget goes.
+    fn detailed(&self, window: &Window) -> Vec<(usize, Arc<Path>)> {
         let bounds = self.last_bounds.get();
-        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
-            return;
+        if self.camera.zoom < THUMB_DETAIL_ZOOM
+            || bounds.size.width <= px(1.)
+            || bounds.size.height <= px(1.)
+        {
+            return Vec::new();
         }
         let (min_x, min_y, max_x, max_y) = self.camera.visible_world_rect(bounds, 48.0);
         let mut visible = Vec::new();
         self.layout
             .quadtree
             .query_rect(min_x, min_y, max_x, max_y, &mut visible);
-        let center = self.camera.center;
-        visible.sort_by(|&a, &b| {
-            let da = self.layout.nodes[a].pos.dist_sq(center);
-            let db = self.layout.nodes[b].pos.dist_sq(center);
-            da.total_cmp(&db)
-        });
-        for idx in visible {
-            if self.thumb_loads.len() >= MAX_ATLAS_THUMB_LOADS {
-                break;
-            }
-            let node = &self.layout.nodes[idx];
-            if matches!(node.kind, MediaKind::Text) {
-                continue;
-            }
-            let path = node.path.clone();
-            self.pump_thumb(&path, 128, window, cx);
+        let from_middle = |ix: usize| self.layout.nodes[ix].pos.dist_sq(self.camera.center);
+        visible.sort_by(|&a, &b| from_middle(a).total_cmp(&from_middle(b)));
+        let mut detailed: Vec<(usize, Arc<Path>)> = visible
+            .into_iter()
+            .map(|ix| (ix, &self.layout.nodes[ix]))
+            .filter(|(_, node)| node.kind != MediaKind::Text)
+            .map(|(ix, node)| (ix, node.path.as_path().into()))
+            .collect();
+        // The cards' pictures come out of the same budget.
+        let cards = self.card_paths();
+        let paths = cards.iter().chain(detailed.iter().map(|(_, path)| path));
+        let count = self
+            .thumbs
+            .affordable(paths, thumb_box(DETAIL_THUMB_PX, window));
+        detailed.truncate(count.saturating_sub(cards.len()));
+        detailed
+    }
+
+    /// The files whose pictures the inspector and the Hover Peek card show.
+    fn card_paths(&self) -> Vec<Arc<Path>> {
+        [self.active_inspector_index(), self.hover_peek_index()]
+            .into_iter()
+            .flatten()
+            .filter_map(|ix| self.layout.nodes.get(ix))
+            .map(|node| node.path.as_path().into())
+            .collect()
+    }
+
+    /// Reads the pictures the cards and the `detailed` nodes lack.
+    fn pump_thumbnails(
+        &mut self,
+        detailed: &[(usize, Arc<Path>)],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in self.card_paths() {
+            self.pump_thumb(path, CARD_THUMB_PX, window, cx);
+        }
+        for (_, path) in detailed {
+            self.pump_thumb(Arc::clone(path), DETAIL_THUMB_PX, window, cx);
         }
     }
 
-    fn pump_thumb(&mut self, path: &Path, target_px: u32, window: &Window, cx: &mut Context<Self>) {
-        if !path.is_absolute() || self.thumb_loads.len() >= MAX_ATLAS_THUMB_LOADS {
+    fn pump_thumb(
+        &mut self,
+        path_arc: Arc<Path>,
+        target_px: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path_arc.is_absolute()
+            || self.thumb_loads.len() >= MAX_ATLAS_THUMB_LOADS
+            || self.thumb_loads.contains_key(&path_arc)
+        {
             return;
         }
-        let path_arc: Arc<Path> = path.into();
-        if self.thumb_loads.contains_key(&path_arc) {
-            return;
-        }
-        let scale = window.scale_factor().max(1.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss,
-            reason = "small positive thumbnail dimension scaled to device pixels"
-        )]
-        let fit_dim = ((target_px as f32) * scale).ceil() as u32;
-        let fit = (fit_dim, fit_dim);
+        let fit = thumb_box(target_px, window);
         let tree_gen = self.state.read(cx).staged().0;
         let Some(Reading { held }) = self.thumbs.wants(&path_arc, tree_gen, fit) else {
             return;
         };
-        let name = file_name(path);
+        let name = file_name(&path_arc);
         let svg = self.svg.clone();
         let disk_cache = self.disk_cache.clone();
         let (key, read_path) = (Arc::clone(&path_arc), Arc::clone(&path_arc));
@@ -1000,7 +1036,7 @@ impl AtlasView {
             .insert(path_arc, Load { _task: task, stop });
     }
 
-    fn toolbar_count_text(&self, cx: &App) -> String {
+    fn toolbar_count_text(&mut self, cx: &App) -> String {
         let total = self.layout.nodes.len();
         if self.loading && total == 0 {
             return "Building Atlas…".into();
@@ -1008,12 +1044,7 @@ impl AtlasView {
         if total == 0 {
             return "0 indexed".into();
         }
-        let matching = self
-            .layout
-            .nodes
-            .iter()
-            .filter(|node| self.matches_active_filter(node, cx))
-            .count();
+        let matching = self.shown(cx).count;
         if let Some((step, max_steps)) = self.progress
             && max_steps > 0
         {
@@ -1028,7 +1059,8 @@ impl AtlasView {
         }
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar(&mut self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let count = self.toolbar_count_text(cx);
         let state = self.state.read(cx);
         let total = state
             .explorer()
@@ -1041,7 +1073,7 @@ impl AtlasView {
             sort: state.sort(),
             crop: state.tile_crop(),
             count: total,
-            count_override: Some(self.toolbar_count_text(cx)),
+            count_override: Some(count),
             folder: Some(folder::FolderToolbar {
                 layout: FolderLayout::Atlas,
                 total,
@@ -1057,7 +1089,8 @@ impl AtlasView {
 
 impl Render for AtlasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.pump_thumbnails(window, cx);
+        let detailed = self.detailed(window);
+        self.pump_thumbnails(&detailed, window, cx);
         let body: AnyElement = if self.loading && self.layout.nodes.is_empty() {
             render_loading(self.progress, cx)
         } else if self.layout.nodes.is_empty() {
@@ -1069,7 +1102,7 @@ impl Render for AtlasView {
             )
             .transition(Transition::new(Duration::from_millis(OVERLAY_MOTION_MS)))
             .sample(window, cx);
-            let canvas = self.render_canvas(inspector_presence.progress, window, cx);
+            let canvas = self.render_canvas(&detailed, inspector_presence.progress, window, cx);
             let top_overlay = self.render_top_overlay(window, cx);
             let controls = self.render_hud_controls(cx);
             let lasso_bar = self.render_lasso_bar(window, cx);
@@ -1173,6 +1206,18 @@ fn render_empty(cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// The box, in device pixels, that a picture shown in `side` logical pixels
+/// is read for.
+fn thumb_box(side: f32, window: &Window) -> (u32, u32) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "small positive thumbnail dimension scaled to device pixels"
+    )]
+    let side = (side * window.scale_factor().max(1.0)).ceil() as u32;
+    (side, side)
+}
+
 pub(super) fn file_name(path: &Path) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -1219,14 +1264,19 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AppContext as _, Bounds, InputEvent as _, Modifiers, MouseMoveEvent, TestAppContext, point,
-        px, size,
+        AnyWindowHandle, AppContext as _, Bounds, Context, Entity, InputEvent as _, Modifiers,
+        MouseButton, MouseMoveEvent, MouseUpEvent, TestAppContext, Window, point, px, size,
     };
 
-    use super::{AtlasCamera, INSPECTOR_OCCUPIED_PX, MAX_ZOOM, MIN_ZOOM, THUMB_DETAIL_ZOOM};
+    use super::compass::{COMPASS_PRESETS, CompassPreset};
+    use super::{
+        AtlasCamera, AtlasMode, AtlasView, INSPECTOR_OCCUPIED_PX, MAX_ZOOM, MIN_ZOOM,
+        THUMB_DETAIL_ZOOM, Thumbs, file_name,
+    };
     use crate::search::atlas::Point2D;
     use crate::search::backend::WIDTH;
-    use crate::{AppView, FolderLayout, Launch, Session, StageView};
+    use crate::testing::{Indexed, click_row};
+    use crate::{AppView, FolderLayout, Session, StageView};
 
     fn axis_vec(axis: usize, sub: usize, eps: f32) -> Vec<f32> {
         let mut v = vec![0.0_f32; WIDTH];
@@ -1287,8 +1337,8 @@ mod tests {
     ) -> (
         tempfile::TempDir,
         tempfile::TempDir,
-        gpui_kit::Entity<AppView>,
-        gpui_kit::AnyWindowHandle,
+        Entity<AppView>,
+        AnyWindowHandle,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let root = explorer::canonical(dir.path()).unwrap();
@@ -1315,22 +1365,13 @@ mod tests {
         )
         .unwrap();
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
         let session = Session {
             search_dir: Some(store.path().to_owned()),
             folder_layout: initial_layout,
             ..Session::default()
         };
-        let window_handle = cx.add_window(|window, cx| {
-            window.resize(size(px(1100.), px(720.)));
-            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
-        });
-        cx.run_until_parked();
-        let view = window_handle.root(cx).unwrap();
-        (dir, store, view, *window_handle)
+        let (handle, view) = crate::testing::open_app(cx, root, session);
+        (dir, store, view, handle)
     }
 
     #[gpui_kit::test]
@@ -1531,8 +1572,8 @@ mod tests {
     ) -> (
         tempfile::TempDir,
         tempfile::TempDir,
-        gpui_kit::Entity<AppView>,
-        gpui_kit::AnyWindowHandle,
+        Entity<AppView>,
+        AnyWindowHandle,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let root = explorer::canonical(dir.path()).unwrap();
@@ -1559,22 +1600,13 @@ mod tests {
         )
         .unwrap();
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
         let session = Session {
             search_dir: Some(store.path().to_owned()),
             folder_layout: FolderLayout::Atlas,
             ..Session::default()
         };
-        let window_handle = cx.add_window(|window, cx| {
-            window.resize(size(px(1100.), px(720.)));
-            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
-        });
-        cx.run_until_parked();
-        let view = window_handle.root(cx).unwrap();
-        (dir, store, view, *window_handle)
+        let (handle, view) = crate::testing::open_app(cx, root, session);
+        (dir, store, view, handle)
     }
 
     #[gpui_kit::test]
@@ -1662,7 +1694,7 @@ mod tests {
         );
     }
 
-    fn settle_atlas(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+    fn settle_atlas(cx: &mut TestAppContext, handle: AnyWindowHandle) {
         cx.executor().advance_clock(Duration::from_millis(240));
         cx.run_until_parked();
         cx.update_window(handle, |_, w, cx| {
@@ -1674,7 +1706,7 @@ mod tests {
 
     fn hover_point(
         cx: &mut TestAppContext,
-        handle: gpui_kit::AnyWindowHandle,
+        handle: AnyWindowHandle,
         position: gpui_kit::Point<gpui_kit::Pixels>,
     ) {
         cx.update_window(handle, |_, w, cx| {
@@ -1696,8 +1728,8 @@ mod tests {
     struct SeededAtlas {
         _dir: tempfile::TempDir,
         _store: tempfile::TempDir,
-        view: gpui_kit::Entity<AppView>,
-        handle: gpui_kit::AnyWindowHandle,
+        view: Entity<AppView>,
+        handle: AnyWindowHandle,
         bounds: Bounds<gpui_kit::Pixels>,
         nodes: Vec<(gpui_kit::Point<gpui_kit::Pixels>, String)>,
     }
@@ -1727,7 +1759,7 @@ mod tests {
                     .map(|n| {
                         (
                             atlas.camera.world_to_screen(n.pos, bounds),
-                            super::file_name(&n.path),
+                            file_name(&n.path),
                         )
                     })
                     .collect();
@@ -1896,6 +1928,262 @@ mod tests {
             w.render_frame(cx);
             assert_eq!(w.find("atlas-canvas").bounds(), baseline_bounds);
             assert!(w.try_find("atlas-inspector").is_none());
+        })
+        .unwrap();
+    }
+
+    /// The Atlas of one folder of files, given with their vectors.
+    struct Map {
+        files: Indexed,
+        view: Entity<AppView>,
+        atlas: Entity<AtlasView>,
+        handle: AnyWindowHandle,
+    }
+
+    impl Map {
+        fn open(cx: &mut TestAppContext, files: &[(&str, Vec<f32>)]) -> Self {
+            let indexed = Indexed::new(files);
+            let (handle, view) = indexed.open(cx, FolderLayout::Atlas);
+            let atlas = cx.read_entity(&view, |v, cx| v.stage().read(cx).atlas().clone());
+            let map = Self {
+                files: indexed,
+                view,
+                atlas,
+                handle,
+            };
+            assert_eq!(map.names(cx).len(), files.len());
+            map
+        }
+
+        fn names(&self, cx: &mut TestAppContext) -> Vec<String> {
+            cx.read_entity(&self.atlas, |a, _| {
+                let names = a.layout.nodes.iter().map(|node| file_name(&node.path));
+                names.collect()
+            })
+        }
+
+        /// The node of the file of this name.
+        fn node(&self, cx: &mut TestAppContext, name: &str) -> usize {
+            self.names(cx).iter().position(|n| n == name).unwrap()
+        }
+
+        fn update<R>(
+            &self,
+            cx: &mut TestAppContext,
+            act: impl FnOnce(&mut AtlasView, &mut Window, &mut Context<AtlasView>) -> R,
+        ) -> R {
+            let result = cx
+                .update_window(self.handle, |_, window, cx| {
+                    self.atlas.update(cx, |atlas, cx| act(atlas, window, cx))
+                })
+                .unwrap();
+            cx.run_until_parked();
+            result
+        }
+    }
+
+    fn two_topics() -> [(&'static str, Vec<f32>); 4] {
+        [
+            ("ocean_dawn.txt", axis_vec(0, 10, 0.05)),
+            ("ocean_tide.txt", axis_vec(0, 11, 0.06)),
+            ("synth_lead.txt", axis_vec(1, 21, 0.06)),
+            ("synth_pad.txt", axis_vec(1, 20, 0.05)),
+        ]
+    }
+
+    #[gpui_kit::test]
+    fn more_pictures_than_the_budget_holds_are_not_read_without_end(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..12).map(|n| format!("shot_{n:02}.png")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| (name.as_str(), axis_vec(n % 3, 10 + n, 0.3)))
+            .collect();
+        let map = Map::open(cx, &files);
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(map.handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        };
+        draw(cx);
+        map.update(cx, |atlas, window, cx| {
+            let (width, height) = super::thumb_box(super::DETAIL_THUMB_PX, window);
+            let one = width as usize * height as usize * 4 + 1024;
+            atlas.thumbs = Thumbs::with_budget(5 * one);
+            atlas.camera.zoom = THUMB_DETAIL_ZOOM;
+            // All in view, in one place.
+            atlas.install_positions(&[Point2D::new(0., 0.); 12]);
+            cx.notify();
+        });
+        for _ in 0..names.len() {
+            draw(cx);
+            cx.run_until_parked();
+        }
+        draw(cx);
+        cx.read_entity(&map.atlas, |atlas, _| {
+            assert_eq!(atlas.thumb_loads.len(), 0, "nothing left to read");
+            assert!((5..12).contains(&atlas.thumbs.len()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn what_was_chosen_stays_with_its_file_when_the_index_changes(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        let pad = map.node(cx, "synth_pad.txt");
+        let tide = map.node(cx, "ocean_tide.txt");
+        map.update(cx, |atlas, _, cx| {
+            atlas.select_node(Some(pad), false, cx);
+            atlas.lasso_selected = [tide, pad].into();
+        });
+        // One that sorts first, so that every file's place moves on.
+        map.files.add(&[("a_first.txt", axis_vec(1, 22, 0.05))]);
+        map.update(cx, |atlas, _, cx| atlas.invalidate_index(cx));
+        assert_eq!(map.names(cx).len(), 5);
+
+        let (now_pad, now_tide) = (
+            map.node(cx, "synth_pad.txt"),
+            map.node(cx, "ocean_tide.txt"),
+        );
+        assert_ne!(now_pad, pad);
+        cx.read_entity(&map.atlas, |atlas, _| {
+            assert_eq!(atlas.selected, Some(now_pad));
+            assert_eq!(atlas.last_inspector_node, Some(now_pad));
+            assert_eq!(atlas.lasso_selected, [now_pad, now_tide].into());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn another_folder_shows_none_of_the_last_ones_files_meanwhile(cx: &mut TestAppContext) {
+        let map = Map::open(
+            cx,
+            &[
+                ("a/ocean_dawn.txt", axis_vec(0, 10, 0.05)),
+                ("a/ocean_tide.txt", axis_vec(0, 11, 0.06)),
+                ("b/synth_pad.txt", axis_vec(1, 20, 0.05)),
+            ],
+        );
+        click_row(cx, map.handle, &map.view, &map.files.root.join("b"));
+        assert_eq!(map.names(cx), Vec::<String>::new());
+        cx.run_until_parked();
+        assert_eq!(map.names(cx), ["synth_pad.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_filter_goes_by_folder_names_too_as_in_the_sidebar(cx: &mut TestAppContext) {
+        let map = Map::open(
+            cx,
+            &[
+                ("ocean/dawn.txt", axis_vec(0, 10, 0.05)),
+                ("ocean/tide.txt", axis_vec(0, 11, 0.06)),
+                ("synth/dawn.txt", axis_vec(1, 20, 0.05)),
+            ],
+        );
+        let mut shown = |text: &str| {
+            cx.update_window(map.handle, |_, _, cx| {
+                let state = map.view.read(cx).state().clone();
+                state.update(cx, |state, cx| state.set_query(text, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            map.update(cx, |atlas, _, cx| atlas.shown(cx).nodes.to_vec())
+        };
+        assert_eq!(shown("ocean"), [true, true, false]);
+        assert_eq!(shown("dawn ocean"), [true, false, false]);
+        assert_eq!(shown("dawn -ocean"), [false, false, true]);
+        assert_eq!(shown(""), [true; 3]);
+    }
+
+    /// Gives the Compass axes that need no model: along the first two
+    /// dimensions, or with those two exchanged.
+    fn know_axes(atlas: &mut AtlasView, preset: CompassPreset, exchanged: bool) {
+        let axes: [usize; 4] = if exchanged {
+            [3, 1, 2, 0]
+        } else {
+            [2, 0, 3, 1]
+        };
+        let phrases = [preset.x_neg, preset.x_pos, preset.y_neg, preset.y_pos];
+        for (phrase, axis) in phrases.into_iter().zip(axes) {
+            let vector = axis_vec(axis, 30, 0.).try_into().unwrap();
+            atlas.compass.phrase_cache.insert(phrase.to_owned(), vector);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_projection_already_known_ends_the_one_under_way(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        let [first, second, _] = COMPASS_PRESETS;
+        let known = map.update(cx, |atlas, window, cx| {
+            // Words in the files' names, which are looked up off this thread.
+            let words = ["dawn", "tide", "lead", "pad"];
+            for (input, word) in atlas.compass.inputs.clone().into_iter().zip(words) {
+                input.update(cx, |input, cx| input.set_value(word, window, cx));
+            }
+            atlas.set_atlas_mode(AtlasMode::Compass, cx);
+            assert!(atlas.compass.projecting);
+            know_axes(atlas, first, false);
+            atlas.apply_compass_preset(first, window, cx);
+            assert!(!atlas.compass.projecting);
+            atlas.compass.compass_positions.clone()
+        });
+        cx.read_entity(&map.atlas, |atlas, _| {
+            assert_eq!(atlas.compass.compass_positions, known);
+        });
+        // Another set of axes does place the files elsewhere.
+        let other = map.update(cx, |atlas, window, cx| {
+            know_axes(atlas, second, true);
+            atlas.apply_compass_preset(second, window, cx);
+            atlas.compass.compass_positions.clone()
+        });
+        assert_ne!(other, known);
+    }
+
+    #[gpui_kit::test]
+    fn an_index_change_leaves_the_compass_view_where_it_was(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        let preset = COMPASS_PRESETS[0];
+        map.update(cx, |atlas, window, cx| {
+            know_axes(atlas, preset, false);
+            atlas.apply_compass_preset(preset, window, cx);
+            atlas.zoom_in(cx);
+        });
+        let camera = |cx: &mut TestAppContext| cx.read_entity(&map.atlas, |a, _| a.camera);
+        let zoomed = camera(cx);
+        assert!(zoomed.zoom > 1.);
+        map.update(cx, |atlas, _, cx| atlas.invalidate_index(cx));
+        assert_eq!(camera(cx), zoomed);
+    }
+
+    #[gpui_kit::test]
+    fn a_release_whose_press_began_elsewhere_changes_nothing(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        map.update(cx, |atlas, _, cx| atlas.select_node(Some(0), false, cx));
+        settle_atlas(cx, map.handle);
+        cx.update_window(map.handle, |_, w, cx| {
+            let canvas = w.find("atlas-canvas").bounds();
+            let release = MouseUpEvent {
+                button: MouseButton::Left,
+                position: canvas.origin + point(px(200.), canvas.size.height - px(4.)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            };
+            w.dispatch_event(release.to_platform_input(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.read_entity(&map.atlas, |a, _| a.selected), Some(0));
+    }
+
+    #[gpui_kit::test]
+    fn topics_are_named_on_the_first_frame(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        cx.update_window(map.handle, |_, w, cx| {
+            map.atlas.update(cx, |atlas, cx| {
+                assert_eq!(atlas.layout.clusters.len(), 2);
+                // As before anything was drawn.
+                atlas.last_bounds.set(Bounds::default());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find(("atlas-cluster-label", 0usize)).visible());
         })
         .unwrap();
     }

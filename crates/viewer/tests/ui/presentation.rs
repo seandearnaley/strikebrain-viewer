@@ -376,6 +376,36 @@ fn keys_the_presentation_leaves_out_do_nothing(cx: &mut TestAppContext) {
     }
 }
 
+/// The menu bar sends its actions whatever the keys do.
+#[gpui_kit::test]
+fn commands_on_what_the_presentation_hides_are_not_on_offer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    three(dir.path());
+    let (handle, view) = open_checked(cx, dir.path());
+    dispatch(cx, handle, viewer::keys::StartPresenting);
+    assert!(presenting(cx, &view));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let hidden: [&dyn gpui_kit::Action; 6] = [
+            &viewer::keys::FocusFilter,
+            &viewer::keys::FocusSidebarFilter,
+            &viewer::keys::FindInFile,
+            &viewer::keys::OpenSearch,
+            &viewer::keys::ManageContentSearch,
+            &viewer::keys::AddFolder,
+        ];
+        for action in hidden {
+            assert!(!window.is_action_available(action, cx), "{}", action.name());
+        }
+    })
+    .unwrap();
+    // Sent anyway, one leaves the keyboard with the presentation.
+    dispatch(cx, handle, viewer::keys::FocusSidebarFilter);
+    press(cx, handle, "escape");
+    assert!(!presenting(cx, &view));
+}
+
 #[gpui_kit::test]
 fn a_file_outside_an_empty_gallery_is_presented_alone(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

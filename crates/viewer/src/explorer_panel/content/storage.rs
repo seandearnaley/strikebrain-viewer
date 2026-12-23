@@ -283,7 +283,10 @@ impl ExplorerPanel {
         if let Some(action) = &remove
             && !matches!(action, Remove::Thumbnails)
         {
-            self.content.stop_download();
+            // An index holds no model file: a download goes on beside it.
+            if !matches!(action, Remove::Index(_)) {
+                self.content.stop_download();
+            }
             if matches!(action, Remove::Model | Remove::Media | Remove::Index(_)) {
                 barrier = Self::stop_search(cx);
             }
@@ -328,7 +331,7 @@ impl ExplorerPanel {
                             search::library::ReconcileDelta::ReloadAll,
                         ));
                     }
-                    this.schedule_library(cx);
+                    this.next_removal_or_index(cx);
                 }
                 if this.content.settings.is_none() || this.content.settings_generation != generation
                 {

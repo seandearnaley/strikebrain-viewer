@@ -162,6 +162,11 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         self.entries.drain().map(|(_, slot)| slot.value)
     }
 
+    /// What the entry for `key` costs, leaving its place in the order alone.
+    pub(crate) fn cost(&self, key: &K) -> Option<usize> {
+        self.entries.get(key).map(|slot| slot.cost)
+    }
+
     /// How many entries the cache holds.
     pub(crate) fn len(&self) -> usize {
         self.entries.len()

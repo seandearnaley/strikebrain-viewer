@@ -1,8 +1,8 @@
 //! The gallery's geometry: how many tiles fit across, how large each is,
 //! and how tall a row of them stands.
 //!
-//! Columns fill the width: tiles at least 180 px wide, 4:3, 16 px apart and
-//! 16 px in from the pane's edges. Under each tile its name, 8 px below on
+//! Columns fill the width: 4:3 tiles, at least as wide as the density slider
+//! says (120 to 320 px), 16 px apart and 16 px in from the pane's edges. Under each tile its name, 8 px below on
 //! a 16 px line. Each row of the list is the 16 px gap above it, the tile
 //! and the name; the list's bottom padding is the last gap. Tiles take
 //! whole pixels; what is left of the width stays at the right edge.

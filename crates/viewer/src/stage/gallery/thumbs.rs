@@ -22,6 +22,7 @@ use gpui_kit::{RenderImage, SharedString};
 use super::super::cache::Lru;
 use super::super::load::Stamp;
 use super::read::Read;
+use crate::video::thumb::CONTACT_FRAMES;
 
 /// How many bytes the tiles' content may take: 128 MB. A 6K display's
 /// stage covered in tiles holds some 80 MB of thumbnails at its scale, so
@@ -106,13 +107,7 @@ impl Entry {
     /// file may have changed, read whatever it is when its picture is too
     /// small.
     fn reading(&self, tree: u64, fit: (u32, u32)) -> Option<Reading> {
-        let scalable = match self.look {
-            Look::Picture(_) => !self.whole,
-            Look::Audio { .. } | Look::Video { .. } => true,
-            Look::Text(_) | Look::Icon => false,
-        };
-        let small = scalable && (fit.0 > self.fit.0 || fit.1 > self.fit.1);
-        if small {
+        if self.is_small_for(fit) {
             Some(Reading { held: None })
         } else if self.tree == tree {
             None
@@ -120,6 +115,27 @@ impl Entry {
             Some(Reading { held: self.stamp })
         }
     }
+
+    /// Whether its picture was decoded for a smaller box than `fit`.
+    fn is_small_for(&self, fit: (u32, u32)) -> bool {
+        let scalable = match self.look {
+            Look::Picture(_) => !self.whole,
+            Look::Audio { .. } | Look::Video { .. } => true,
+            Look::Text(_) | Look::Icon => false,
+        };
+        scalable && (fit.0 > self.fit.0 || fit.1 > self.fit.1)
+    }
+}
+
+/// The most a tile's content can take in a box of `fit`: a picture that
+/// fills it, or a video's strip of them.
+fn most_bytes(path: &Path, fit: (u32, u32)) -> usize {
+    let is_video = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(explorer::is_video_extension);
+    let pictures = if is_video { CONTACT_FRAMES } else { 1 };
+    ENTRY_BYTES + fit.0 as usize * fit.1 as usize * 4 * pictures
 }
 
 /// See the module docs.
@@ -153,6 +169,29 @@ impl Thumbs {
     /// The most the content may cost, in bytes.
     pub(crate) fn budget(&self) -> usize {
         self.cache.budget()
+    }
+
+    /// How many of the first of `paths` have content that fits the budget
+    /// together. Reading for more tiles than that would push out one on
+    /// screen, which would be read again, and so on without end. Content not
+    /// read yet counts for the most it can take in a box of `fit`.
+    pub(crate) fn affordable<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a Arc<Path>>,
+        fit: (u32, u32),
+    ) -> usize {
+        let mut room = self.budget();
+        paths
+            .into_iter()
+            .map_while(|path| {
+                let cost = match self.cache.peek(path) {
+                    Some(entry) if !entry.is_small_for(fit) => self.cache.cost(path),
+                    _ => None,
+                };
+                room = room.checked_sub(cost.unwrap_or_else(|| most_bytes(path, fit)))?;
+                Some(())
+            })
+            .count()
     }
 
     /// Keeps what was read of `path` for the tree `tree`, for a box of
@@ -324,6 +363,25 @@ mod tests {
 
     fn path(name: &str) -> Arc<Path> {
         Path::new("/gallery").join(name).into()
+    }
+
+    #[test]
+    fn only_as_many_tiles_are_read_for_as_the_budget_holds() {
+        const FIT: (u32, u32) = (10, 10);
+        let picture = 10 * 10 * 4 + ENTRY_BYTES;
+        let mut thumbs = Thumbs::with_budget(3 * picture);
+        let pictures = ["a.png", "b.png", "c.png", "d.png"].map(path);
+        assert_eq!(thumbs.affordable(&pictures, FIT), 3);
+        // A video may hold six pictures.
+        assert_eq!(thumbs.affordable(&[path("a.mp4"), path("b.png")], FIT), 0);
+        // One read counts for what it took: a quarter of the most here.
+        thumbs.insert(path("a.png"), image(5, true), FIT, 1);
+        let small = 5 * 5 * 4 + ENTRY_BYTES;
+        assert_eq!(thumbs.bytes(), small);
+        assert_eq!(
+            thumbs.affordable(&pictures, FIT),
+            1 + (3 * picture - small) / picture
+        );
     }
 
     #[test]

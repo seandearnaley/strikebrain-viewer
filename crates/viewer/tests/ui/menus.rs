@@ -7,7 +7,8 @@ use gpui_kit::{Action, AnyWindowHandle, AppContext as _, OwnedMenuItem, TestAppC
 use viewer::{AppState, Appearance, Launch, SAVE_DELAY, StateStore, open_main_window};
 
 use crate::{
-    click, fixture_folder, folder, node, node_at, press, read, row, rows_now, state, under, write,
+    click, dispatch, fixture_folder, folder, node, node_at, press, read, row, rows_now, state,
+    under, write,
 };
 
 /// The action a menu item named `name` sends.
@@ -181,6 +182,24 @@ fn copy_path_takes_the_focus_row_and_from_the_stage_its_file(cx: &mut TestAppCon
     assert_eq!(clipboard(cx), Some(sub));
     // Reveal goes to the system; here it only has to be on offer.
     assert!(enabled(cx, handle, "viewer::Reveal"));
+}
+
+#[gpui_kit::test]
+fn copy_path_takes_the_tile_with_focus_in_the_gallery(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a"), ("b.txt", "b")]);
+    let (handle, view) = crate::open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    dispatch(cx, handle, viewer::keys::SelectAllFiles);
+    let current = read(cx, &view, AppState::current);
+    press(cx, handle, "tab");
+    press(cx, handle, "right");
+    assert_eq!(
+        read(cx, &view, AppState::current),
+        current,
+        "only the tile moved"
+    );
+    choose(cx, handle, "viewer::CopyPath");
+    let b = explorer::canonical(dir.path()).unwrap().join("b.txt");
+    assert_eq!(clipboard(cx), Some(b.to_string_lossy().into_owned()));
 }
 
 #[gpui_kit::test]

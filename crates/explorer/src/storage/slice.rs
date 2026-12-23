@@ -1,11 +1,12 @@
 //! Instant visibility-bucket, content-kind, and text-query slicing over an
 //! already-scanned [`StorageReport`], requiring zero disk I/O.
 
+use crate::tree::push_lowercase;
 use crate::{KindFilter, Query, compare_names};
 
 use super::{
     ExtensionStat, HiddenBucket, SizeMetric, SizePair, StorageBuckets, StorageId, StorageKind,
-    StorageNode, StorageReport, TopFile,
+    StorageNode, StorageReport, TopFile, slot_passes,
 };
 
 /// Filter parameters applied to a [`StorageReport`] without rescanning disk.
@@ -29,144 +30,138 @@ impl StorageFilter {
 
 /// Precomputed filtered view over one [`StorageReport`].
 ///
-/// When `query` is empty, slicing runs in O(1) per node with zero heap
-/// allocation. When `query` is non-empty, one linear pass propagates include
-/// and `-exclude` matches bottom-up across the report's BFS-ordered arena.
+/// A bucket alone reads the report's own figures. A kind or a query is one
+/// pass over the report, which works out what each node keeps of its bytes,
+/// by bucket: every size and bucket total is then a lookup, and a folder's
+/// is always the sum of what it shows.
 #[derive(Clone, Debug)]
 pub struct StorageSlice {
     bucket: Option<HiddenBucket>,
-    kind: KindFilter,
-    query_active: bool,
-    matched: Vec<bool>,
-    sizes: Vec<SizePair>,
+    /// `None` with no kind and no query.
+    kept: Option<Kept>,
+}
+
+/// What the kind and the query leave, by node.
+#[derive(Clone, Debug)]
+struct Kept {
+    buckets: Vec<StorageBuckets>,
+    /// Whether the node shows: it passes, or something in it does.
+    shows: Vec<bool>,
+}
+
+impl Kept {
+    fn new(report: &StorageReport, kind: KindFilter, query: &Query) -> Self {
+        let passes = passing(report, query);
+        let count = report.node_count();
+        let mut kept = Self {
+            buckets: vec![StorageBuckets::default(); count],
+            shows: vec![false; count],
+        };
+        // A folder's children have larger ids: each is done before it.
+        for node in report.nodes.iter().rev() {
+            let ix = node.id.index();
+            let (buckets, shows) = match node.kind {
+                _ if !passes[ix] && node.kind != StorageKind::Dir => Default::default(),
+                StorageKind::File if slot_passes(node.slot, kind) => (node.buckets, true),
+                StorageKind::FileGroup => {
+                    let buckets = report.group_buckets(node, kind);
+                    let shows = kind == KindFilter::All || buckets.total() != SizePair::default();
+                    (buckets, shows)
+                }
+                StorageKind::File => Default::default(),
+                StorageKind::Dir | StorageKind::Unreadable => {
+                    let mut buckets = StorageBuckets::default();
+                    let mut shows = passes[ix] && kind == KindFilter::All;
+                    for child in report.children(node.id) {
+                        buckets.add_assign(kept.buckets[child.index()]);
+                        shows |= kept.shows[child.index()];
+                    }
+                    (buckets, shows)
+                }
+            };
+            kept.buckets[ix] = buckets;
+            kept.shows[ix] = shows;
+        }
+        kept
+    }
+}
+
+/// Which nodes pass `query` by their names, as the sidebar's filter decides:
+/// each include term is in the node's name or that of a folder above it, the
+/// scanned one included, and no exclude term is in any of them. A group of
+/// files has no name of its own.
+fn passing(report: &StorageReport, query: &Query) -> Vec<bool> {
+    let mut passes = vec![true; report.node_count()];
+    let mut name = String::new();
+    // A parent has a smaller id than its children: it is done before them.
+    let mut found = vec![0_u64; passes.len()];
+    for terms in query.include().chunks(64) {
+        let every = u64::MAX >> (64 - terms.len());
+        for node in &report.nodes {
+            let above = node.parent.map_or(0, |parent| found[parent.index()]);
+            let own = if above == every || node.kind == StorageKind::FileGroup {
+                0
+            } else {
+                lowercase_into(&mut name, &node.name);
+                (0..terms.len())
+                    .filter(|&bit| name.contains(terms[bit].as_str()))
+                    .fold(0, |own, bit| own | 1 << bit)
+            };
+            found[node.id.index()] = above | own;
+            passes[node.id.index()] &= above | own == every;
+        }
+    }
+    if !query.exclude().is_empty() {
+        let mut excluded = vec![false; passes.len()];
+        for node in &report.nodes {
+            let ix = node.id.index();
+            excluded[ix] = node.parent.is_some_and(|parent| excluded[parent.index()])
+                || node.kind != StorageKind::FileGroup && {
+                    lowercase_into(&mut name, &node.name);
+                    query.exclude().iter().any(|term| name.contains(term))
+                };
+            passes[ix] &= !excluded[ix];
+        }
+    }
+    passes
+}
+
+fn lowercase_into(lower: &mut String, name: &str) {
+    lower.clear();
+    push_lowercase(lower, name);
 }
 
 impl StorageSlice {
     /// Builds a slice of `report` matching `filter`.
     #[must_use]
     pub fn new(report: &StorageReport, filter: &StorageFilter) -> Self {
-        let bucket = filter.bucket;
-        let kind = filter.kind;
-        if filter.query.is_empty() {
-            return Self {
-                bucket,
-                kind,
-                query_active: false,
-                matched: Vec::new(),
-                sizes: Vec::new(),
-            };
-        }
-
-        let n = report.node_count();
-        let mut excluded = vec![false; n];
-        let mut self_match = vec![false; n];
-        let mut ancestor_match = vec![false; n];
-        let include_empty = filter.query.include().is_empty();
-
-        // Nodes in `StorageReport` are emitted in BFS order, so every parent
-        // index is strictly smaller than its children's indices.
-        for (i, node) in report.nodes.iter().enumerate() {
-            if i == 0 {
-                self_match[0] = include_empty;
-                continue;
-            }
-            let parent_ix = node.parent.map_or(0, StorageId::index);
-            let is_group = node.kind == StorageKind::FileGroup;
-            excluded[i] =
-                excluded[parent_ix] || (!is_group && filter.query.matches_excluded(&node.name));
-            if !excluded[i] {
-                ancestor_match[i] =
-                    parent_ix > 0 && (ancestor_match[parent_ix] || self_match[parent_ix]);
-                self_match[i] = if is_group {
-                    include_empty
-                } else {
-                    filter.query.matches_included(&node.name)
-                };
-            }
-        }
-
-        let mut matched = vec![false; n];
-        let mut sizes = vec![SizePair::default(); n];
-        let mut has_excluded = vec![false; n];
-
-        for (i, node) in report.nodes.iter().enumerate().rev() {
-            if excluded[i] {
-                has_excluded[i] = true;
-                continue;
-            }
-            let children = report.children(node.id);
-            let mut child_sum = SizePair::default();
-            let mut any_child_matched = false;
-            let mut any_child_excluded = false;
-            for &cid in children {
-                let cix = cid.index();
-                if has_excluded[cix] {
-                    any_child_excluded = true;
-                }
-                if matched[cix] {
-                    any_child_matched = true;
-                    child_sum.add_assign(sizes[cix]);
-                }
-            }
-            has_excluded[i] = any_child_excluded;
-
-            let base = node_base_size(node, bucket, kind);
-            let non_zero = base.logical > 0 || base.allocated > 0;
-            let pass_kind_bucket = (bucket.is_none() && kind == KindFilter::All) || non_zero;
-
-            if i > 0 && (self_match[i] || ancestor_match[i]) {
-                if any_child_excluded {
-                    sizes[i] = child_sum;
-                    matched[i] = any_child_matched;
-                } else {
-                    sizes[i] = base;
-                    matched[i] = pass_kind_bucket;
-                }
-            } else if i == 0 && include_empty && !any_child_excluded {
-                sizes[0] = base;
-                matched[0] = pass_kind_bucket;
-            } else {
-                sizes[i] = child_sum;
-                matched[i] = any_child_matched;
-            }
-        }
-
+        let whole = filter.kind == KindFilter::All && filter.query.is_empty();
         Self {
-            bucket,
-            kind,
-            query_active: true,
-            matched,
-            sizes,
+            bucket: filter.bucket,
+            kept: (!whole).then(|| Kept::new(report, filter.kind, &filter.query)),
         }
     }
 
     /// Whether any filter constraint (bucket, kind, or query) is active.
     #[must_use]
     pub const fn is_filtered(&self) -> bool {
-        self.bucket.is_some() || !matches!(self.kind, KindFilter::All) || self.query_active
+        self.bucket.is_some() || self.kept.is_some()
     }
 
     /// Sliced logical and allocated byte counts for `id`.
     #[must_use]
     pub fn size(&self, report: &StorageReport, id: StorageId) -> SizePair {
-        if self.query_active {
-            self.sizes[id.index()]
-        } else {
-            node_base_size(report.node(id), self.bucket, self.kind)
-        }
+        let buckets = self.buckets(report, id);
+        self.bucket
+            .map_or_else(|| buckets.total(), |bucket| buckets.get(bucket))
     }
 
-    /// Whether `id` passes this slice.
+    /// Whether `id` passes this slice. Under a bucket, a node with no bytes
+    /// in it does not.
     #[must_use]
     pub fn is_visible(&self, report: &StorageReport, id: StorageId) -> bool {
-        if self.query_active {
-            return self.matched[id.index()];
-        }
-        if !self.is_filtered() {
-            return true;
-        }
-        let s = node_base_size(report.node(id), self.bucket, self.kind);
-        s.logical > 0 || s.allocated > 0
+        let shows = self.kept.as_ref().is_none_or(|kept| kept.shows[id.index()]);
+        shows && (self.bucket.is_none() || self.size(report, id) != SizePair::default())
     }
 
     /// Direct children of `id` passing this slice, sorted largest-first by `metric`.
@@ -201,70 +196,30 @@ impl StorageSlice {
         children
     }
 
-    /// Effective visibility buckets for `focus` under this slice.
+    /// What the kind and the query leave of `focus`, by visibility bucket.
     #[must_use]
     pub fn buckets(&self, report: &StorageReport, focus: StorageId) -> StorageBuckets {
-        if !self.query_active && self.kind == KindFilter::All {
-            return report.node(focus).buckets;
-        }
-        let mut out = StorageBuckets::default();
-        self.accumulate_buckets(report, focus, &mut out);
-        out
-    }
-
-    fn accumulate_buckets(&self, report: &StorageReport, id: StorageId, out: &mut StorageBuckets) {
-        if !self.is_visible(report, id) {
-            return;
-        }
-        let node = report.node(id);
-        let size = self.size(report, id);
-        if node.flags.is_hidden() {
-            out.add(node.flags.bucket(), size);
-            return;
-        }
-        if self.kind == KindFilter::All && size == node.size {
-            out.add_assign(node.buckets);
-            return;
-        }
-        let children = report.children(id);
-        if children.is_empty() {
-            out.add(HiddenBucket::Visible, size);
-            return;
-        }
-        for &cid in children {
-            self.accumulate_buckets(report, cid, out);
-        }
-    }
-}
-
-fn node_base_size(node: &StorageNode, bucket: Option<HiddenBucket>, kind: KindFilter) -> SizePair {
-    match (bucket, kind) {
-        (None, KindFilter::All) => node.size,
-        (Some(b), KindFilter::All) => node.buckets.get(b),
-        (None, k) => node.kinds.size_for(node.size, k),
-        (Some(b), k) => {
-            let kind_size = node.kinds.size_for(node.size, k);
-            if node.kind == StorageKind::File {
-                if node.flags.bucket() == b {
-                    kind_size
-                } else {
-                    SizePair::default()
-                }
-            } else if b != HiddenBucket::Visible && node.flags.bucket() == b {
-                // Ignored, .git, and Dotfile flags propagate to every descendant.
-                kind_size
-            } else {
-                let bucket_size = node.buckets.get(b);
-                SizePair {
-                    logical: bucket_size.logical.min(kind_size.logical),
-                    allocated: bucket_size.allocated.min(kind_size.allocated),
-                }
-            }
+        match &self.kept {
+            Some(kept) => kept.buckets[focus.index()],
+            None => report.node(focus).buckets,
         }
     }
 }
 
 impl StorageReport {
+    /// The bytes a `[N Files]` group holds of `kind`, by bucket.
+    pub(super) fn group_buckets(&self, group: &StorageNode, kind: KindFilter) -> StorageBuckets {
+        if kind == KindFilter::All {
+            return group.buckets;
+        }
+        self.groups
+            .binary_search_by_key(&group.id, |(id, _)| *id)
+            .map_or_else(
+                |_| StorageBuckets::default(),
+                |at| self.groups[at].1.of(kind),
+            )
+    }
+
     /// Builds a [`StorageSlice`] for `filter` without touching disk.
     #[must_use]
     pub fn slice(&self, filter: &StorageFilter) -> StorageSlice {
@@ -318,13 +273,18 @@ impl StorageReport {
     /// [`KindFilter`] top-K pool and ranked by `metric`.
     #[must_use]
     pub fn top_files_filtered(&self, metric: SizeMetric, filter: &StorageFilter) -> Vec<&TopFile> {
+        let root = &self.node(StorageId::ROOT).name;
+        let passes = |file: &TopFile| {
+            let names = std::iter::once(&**root).chain(file.rel_path.split('/'));
+            filter.query.matches_names(names)
+        };
         self.top_files_for(metric, filter.kind)
             .iter()
             .filter(|file| {
                 filter
                     .bucket
                     .is_none_or(|bucket| file.flags.bucket() == bucket)
-                    && (filter.query.is_empty() || filter.query.matches(&file.rel_path))
+                    && passes(file)
             })
             .collect()
     }

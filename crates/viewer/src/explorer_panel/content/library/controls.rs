@@ -60,16 +60,7 @@ impl ExplorerPanel {
             .accessibility_label("Resume indexing")
             .tooltip("Resume indexing")
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(source) = this.content.library.source(&root)
-                    && source.queue != QueueState::Excluded
-                {
-                    source.queue = QueueState::Pending;
-                    source.error = None;
-                    source.dismissed = false;
-                }
-                this.content.library.preferred = Some(root.clone());
-                this.schedule_library(cx);
-                cx.notify();
+                this.retry_folder(&root, cx);
             }))
     }
 
@@ -140,18 +131,7 @@ impl ExplorerPanel {
             .ghost()
             .label(button_label)
             .on_click(move |_, _, cx| {
-                retry_panel.update(cx, |this, cx| {
-                    if let Some(source) = this.content.library.source(&root)
-                        && source.queue != QueueState::Excluded
-                    {
-                        source.queue = QueueState::Pending;
-                        source.error = None;
-                        source.dismissed = false;
-                    }
-                    this.content.library.preferred = Some(root.clone());
-                    this.schedule_library(cx);
-                    cx.notify();
-                });
+                retry_panel.update(cx, |this, cx| this.retry_folder(&root, cx));
             })
     }
 

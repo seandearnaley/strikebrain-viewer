@@ -15,8 +15,8 @@ use anyhow::Result;
 use super::actor;
 use super::backend::WIDTH;
 use super::graph::{
-    DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE, build_knn_graph, cluster_topics, load_atlas_seed_data,
-    save_atlas_coords,
+    DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE, build_knn_graph_with_cancel, cluster_topics,
+    load_atlas_seed_data, save_atlas_coords,
 };
 use super::index::AtlasCoord;
 use super::pack::{self, ModelProfile, SearchSettings};
@@ -115,7 +115,7 @@ const INCREMENTAL_STEPS: usize = 24;
 const BRIDGE_MIN_SCORE: f32 = 0.55;
 
 /// Maximum global cross-modal bridges retained per Atlas layout.
-const MAX_GLOBAL_BRIDGES: usize = 120;
+const MAX_GLOBAL_BRIDGES: usize = 40;
 
 // ---------------------------------------------------------------------------
 // Spatial QuadTree (frustum culling, O(log N) hover hit-test, polygon lasso)
@@ -789,6 +789,9 @@ pub(crate) fn build_or_load_atlas(
         if !scope.starts_with(root) && !root.starts_with(scope) {
             continue;
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(AtlasLayout::default());
+        }
         let seed = load_atlas_seed_data(store, profile, root)?;
         for coord in seed.coords {
             if let (Some(x), Some(y)) = (coord.x, coord.y) {
@@ -855,7 +858,10 @@ pub(crate) fn assemble_atlas_layout(
         .map(|(i, item)| (item.path.as_path(), i))
         .collect();
 
-    let graph = build_knn_graph(items, DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE);
+    let graph = build_knn_graph_with_cancel(items, DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return AtlasLayout::default();
+    }
     let mut neighbors: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
     for (src_path, edges) in &graph.edges {
         if let Some(&src_idx) = path_to_idx.get(src_path.as_path()) {
@@ -1201,7 +1207,7 @@ fn lexical_centroid_pole(
     let tokens: Vec<String> = phrase
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(str::to_lowercase)
         .collect();
     if tokens.is_empty() {
         return None;
@@ -1209,8 +1215,9 @@ fn lexical_centroid_pole(
     let mut sum = [0.0_f32; WIDTH];
     let mut hits = 0usize;
     for (node, centroid) in nodes.iter().zip(centroids) {
-        let hay = node.path.to_string_lossy().to_ascii_lowercase();
-        if tokens.iter().any(|tok| hay.contains(tok)) {
+        let name = node.path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().to_lowercase();
+        if tokens.iter().any(|tok| name.contains(tok)) {
             for (slot, &v) in sum.iter_mut().zip(centroid) {
                 *slot += v;
             }
@@ -1339,8 +1346,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::{
-        Point2D, QuadTree, assemble_atlas_layout, build_or_load_atlas, convex_hull,
-        project_concept_compass,
+        AtlasNode, Point2D, QuadTree, assemble_atlas_layout, build_or_load_atlas, convex_hull,
+        lexical_centroid_pole, project_concept_compass,
     };
     use crate::search::backend::WIDTH;
     use crate::search::pack::ModelProfile;
@@ -1356,6 +1363,34 @@ mod tests {
             *x /= norm;
         }
         v
+    }
+
+    #[test]
+    fn a_phrase_without_a_model_is_found_in_file_names_of_any_script() {
+        let node = |path: &str| AtlasNode {
+            path: PathBuf::from(path),
+            kind: MediaKind::Text,
+            size: 1,
+            modified: 1,
+            cluster_id: 0,
+            pos: Point2D::new(0., 0.),
+        };
+        let nodes = [node("/ärger/meer.txt"), node("/lib/ÄRGER.txt")];
+        let centroids = [noisy_axis(0, 5, 0.), noisy_axis(1, 5, 0.)];
+        let found = lexical_centroid_pole("Ärger", &nodes, &centroids);
+        assert_eq!(found, Some(centroids[1]), "by its name, not its folder's");
+    }
+
+    #[test]
+    fn a_build_no_longer_wanted_stops_before_the_long_part() {
+        let items = vec![
+            make_item("/a.txt", MediaKind::Text, &noisy_axis(0, 5, 0.1)),
+            make_item("/b.txt", MediaKind::Text, &noisy_axis(0, 6, 0.1)),
+        ];
+        let mut frames = 0;
+        let cancel = AtomicBool::new(true);
+        let layout = assemble_atlas_layout(&items, &HashMap::new(), &cancel, &mut |_| frames += 1);
+        assert_eq!((layout.nodes.len(), frames), (0, 0));
     }
 
     fn make_item(path: &str, kind: MediaKind, centroid: &[f32; WIDTH]) -> CentroidItem {

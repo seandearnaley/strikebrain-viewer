@@ -1,6 +1,7 @@
-//! Ultra-low-latency shared audio playback engine with persistent `cpal` output
-//! stream, sample-rate interpolation, micro-fade voice cut-off, looping,
-//! scrubbing, and a deterministic headless null backend for tests.
+//! The app's audio playback: one persistent `cpal` output stream, with
+//! sample-rate interpolation, a micro-fade where a voice starts, looping and
+//! scrubbing. With no device, or none asked for, tracks play in silence by
+//! GPUI's clock, which a test moves.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{Sample, SampleFormat};
+use gpui_kit::BackgroundExecutor;
 
 use super::decode::DecodedAudio;
 
@@ -25,6 +27,16 @@ impl AuditionMode {
     pub(crate) fn is_auto(self) -> bool {
         matches!(self, Self::Auto)
     }
+}
+
+/// Where playback is heard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioOutput {
+    /// Nowhere: tracks play in silence, by GPUI's clock.
+    #[default]
+    Silent,
+    /// The system's default output.
+    System,
 }
 
 /// Snapshot of the playback engine state for UI rendering.
@@ -87,7 +99,7 @@ struct SharedState {
     duration_ms: AtomicU64,
     /// Total number of play triggers (useful for empirical latency/audition tests).
     play_count: AtomicU64,
-    /// Wall-clock timestamp for headless null-sink position advancement.
+    /// When, by the engine's clock, a track playing in silence was where.
     null_started_at: Mutex<Option<(Instant, u64)>>,
 }
 
@@ -128,41 +140,35 @@ impl SharedState {
 pub(crate) struct AudioEngine {
     state: Arc<SharedState>,
     hardware_started: Arc<OnceLock<bool>>,
-    use_null_sink: bool,
+    output: AudioOutput,
+    clock: BackgroundExecutor,
 }
 
 impl std::fmt::Debug for AudioEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioEngine")
             .field("playing", &self.state.playing.load(Ordering::Relaxed))
-            .field("use_null_sink", &self.use_null_sink)
+            .field("output", &self.output)
             .finish_non_exhaustive()
     }
 }
 
 impl AudioEngine {
-    /// Creates an audio engine that lazily opens the OS default output stream
-    /// on first playback (falling back cleanly to the null sink if no hardware
-    /// audio device exists or `STRIKEBRAIN_VIEWER_NULL_AUDIO=1` is set).
+    /// An engine that opens `output` on the first playback. Where that gives
+    /// no sound, tracks play in silence, timed by `clock`.
     #[must_use]
-    pub(crate) fn new() -> Self {
-        let force_null = cfg!(test) || std::env::var_os("STRIKEBRAIN_VIEWER_NULL_AUDIO").is_some();
+    pub(crate) fn new(output: AudioOutput, clock: BackgroundExecutor) -> Self {
         Self {
             state: Arc::new(SharedState::new()),
             hardware_started: Arc::new(OnceLock::new()),
-            use_null_sink: force_null,
+            output,
+            clock,
         }
     }
 
-    /// Creates a deterministic headless engine that never opens an OS audio device.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn null() -> Self {
-        Self {
-            state: Arc::new(SharedState::new()),
-            hardware_started: Arc::new(OnceLock::new()),
-            use_null_sink: true,
-        }
+    /// The time by which silent playback moves.
+    pub(crate) fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     /// Loads `decoded` for `path`, cleanly cutting off any previous voice, and
@@ -255,8 +261,12 @@ impl AudioEngine {
         if let Ok(mut guard) = self.state.slot.lock()
             && let Some(slot) = guard.as_mut()
         {
+            // The device moves the cursor, and silence the position alone.
+            let position_ms = self.state.position_ms.load(Ordering::Relaxed);
             #[expect(clippy::cast_precision_loss, reason = "frame comparison")]
-            if slot.cursor_frames >= slot.total_frames.saturating_sub(1) as f64 {
+            if position_ms >= slot.duration_ms
+                || slot.cursor_frames >= slot.total_frames.saturating_sub(1) as f64
+            {
                 slot.cursor_frames = 0.0;
                 self.state.position_ms.store(0, Ordering::Relaxed);
             }
@@ -267,7 +277,7 @@ impl AudioEngine {
         self.state.play_count.fetch_add(1, Ordering::Relaxed);
         if !has_hw && let Ok(mut ts) = self.state.null_started_at.lock() {
             let pos = self.state.position_ms.load(Ordering::Relaxed);
-            *ts = Some((Instant::now(), pos));
+            *ts = Some((self.now(), pos));
         }
     }
 
@@ -318,7 +328,7 @@ impl AudioEngine {
             && !self.hardware_running()
             && let Ok(mut ts) = self.state.null_started_at.lock()
         {
-            *ts = Some((Instant::now(), clamped));
+            *ts = Some((self.now(), clamped));
         }
     }
 
@@ -431,7 +441,9 @@ impl AudioEngine {
         let Some((started, base_ms)) = *ts else {
             return;
         };
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let now = self.now();
+        let elapsed = now.saturating_duration_since(started);
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let dur = self.state.duration_ms.load(Ordering::Relaxed);
         let next = base_ms.saturating_add(elapsed_ms);
         if dur == 0 {
@@ -444,7 +456,7 @@ impl AudioEngine {
             {
                 let wrapped = next % dur;
                 self.state.position_ms.store(wrapped, Ordering::Relaxed);
-                *ts = Some((Instant::now(), wrapped));
+                *ts = Some((now, wrapped));
             } else {
                 self.state.position_ms.store(dur, Ordering::Relaxed);
                 self.state.playing.store(false, Ordering::Release);
@@ -459,7 +471,7 @@ impl AudioEngine {
     /// thread so `AudioEngine` stays `Send + Sync` on every OS and never blocks
     /// startup when no audio is played.
     fn ensure_output_stream(&self) -> bool {
-        if self.use_null_sink {
+        if self.output == AudioOutput::Silent {
             return false;
         }
         *self.hardware_started.get_or_init(|| {
@@ -759,8 +771,14 @@ fn downmix_to_stereo(src_ch: usize, sample: impl Fn(usize) -> f32, inv_sqrt2: f3
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+
     use super::*;
     use crate::audio::decode::{AudioMetadata, WaveformPeaks};
+
+    fn silent(cx: &TestAppContext) -> AudioEngine {
+        AudioEngine::new(AudioOutput::Silent, cx.executor())
+    }
 
     fn sample_decoded(duration_ms: u64) -> DecodedAudio {
         let sr = 16_000u32;
@@ -784,13 +802,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn video_soundtrack_stops_at_the_last_buffered_frame() {
+    #[gpui_kit::test]
+    fn video_soundtrack_stops_at_the_last_buffered_frame(cx: &mut TestAppContext) {
         let mut audio = sample_decoded(500);
         audio.metadata.duration_ms = 4_000;
         audio.total_frames = 64_000;
         audio.truncated = true;
-        let engine = AudioEngine::null();
+        let engine = silent(cx);
         engine.load_one_shot(Path::new("partial.mkv").into(), &audio, 0, false);
         assert_eq!(engine.snapshot().duration_ms, 500);
         engine.seek_ms(3_000);
@@ -799,9 +817,23 @@ mod tests {
         assert_eq!(engine.snapshot().position_ms, 100);
     }
 
-    #[test]
-    fn null_engine_handles_play_pause_seek_loop_mute_and_voice_cutoff() {
-        let engine = AudioEngine::null();
+    #[gpui_kit::test]
+    fn silent_playback_goes_by_the_clock_ends_and_plays_again(cx: &mut TestAppContext) {
+        let engine = silent(cx);
+        engine.load(Path::new("/a.wav").into(), &sample_decoded(1000), 0, true);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        assert_eq!(engine.snapshot().position_ms, 400);
+        cx.executor().advance_clock(Duration::from_millis(700));
+        let ended = engine.snapshot();
+        assert_eq!((ended.playing, ended.position_ms), (false, 1000));
+        engine.play();
+        let again = engine.snapshot();
+        assert_eq!((again.playing, again.position_ms), (true, 0));
+    }
+
+    #[gpui_kit::test]
+    fn null_engine_handles_play_pause_seek_loop_mute_and_voice_cutoff(cx: &mut TestAppContext) {
+        let engine = silent(cx);
         let p1: Arc<Path> = Path::new("/samples/kick.wav").into();
         let p2: Arc<Path> = Path::new("/samples/snare.wav").into();
         let d1 = sample_decoded(1000);
@@ -834,15 +866,10 @@ mod tests {
         assert_eq!(engine.snapshot().position_ms, 0);
     }
 
-    #[test]
-    fn mixer_renders_audio_interpolates_sample_rate_and_stops_at_end() {
-        let state = SharedState::new();
+    #[gpui_kit::test]
+    fn mixer_renders_audio_interpolates_sample_rate_and_stops_at_end(cx: &mut TestAppContext) {
         let d = sample_decoded(100); // 1600 frames at 16 kHz = 100 ms
-        let engine = AudioEngine {
-            state: Arc::new(state),
-            hardware_started: Arc::new(OnceLock::new()),
-            use_null_sink: true,
-        };
+        let engine = silent(cx);
         engine.load(Path::new("/a.wav").into(), &d, 0, true);
 
         let mut buf = vec![0.0_f32; 4800 * 2]; // 100 ms stereo at 48 kHz
@@ -850,9 +877,11 @@ mod tests {
         assert!(buf.iter().any(|&s| s.abs() > 0.05));
     }
 
-    #[test]
-    fn one_shot_track_ignores_audio_loop_toggle_while_preserving_preference() {
-        let engine = AudioEngine::null();
+    #[gpui_kit::test]
+    fn one_shot_track_ignores_audio_loop_toggle_while_preserving_preference(
+        cx: &mut TestAppContext,
+    ) {
+        let engine = silent(cx);
         assert!(engine.toggle_loop());
         let d = sample_decoded(100); // 100 ms at 16 kHz
         engine.load_one_shot(Path::new("/clip.mp4").into(), &d, 0, true);
@@ -868,8 +897,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn downmix_preserves_5_1_center_and_surrounds_on_stereo_and_right_channel_on_mono() {
+    #[gpui_kit::test]
+    fn downmix_preserves_5_1_center_and_surrounds_on_stereo_and_right_channel_on_mono(
+        cx: &mut TestAppContext,
+    ) {
         // 1. 5.1 source with dialogue solely in center channel (ch 2) and ambience in RL (ch 4).
         let frames = 64;
         let mut samples_51 = vec![0.0_f32; frames * 6];
@@ -889,7 +920,7 @@ mod tests {
             truncated: false,
             peaks: WaveformPeaks::default(),
         };
-        let engine = AudioEngine::null();
+        let engine = silent(cx);
         engine.set_volume(1.0);
         engine.load(Path::new("/surround.wav").into(), &decoded_51, 0, true);
         let mut stereo_out = vec![0.0_f32; frames * 2];

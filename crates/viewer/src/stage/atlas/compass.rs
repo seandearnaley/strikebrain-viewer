@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Icons;
@@ -24,7 +25,9 @@ use super::{
     AtlasTool, AtlasView, INSPECTOR_OCCUPIED_PX, OVERLAY_INSET_PX, OVERLAY_MOTION_MS, file_name,
     presence_opacity, scaled_popover_shadow,
 };
-use crate::search::atlas::{Point2D, QuadTree, project_compass_centroids, resolve_concept_pole};
+use crate::search::atlas::{
+    AtlasLayout, Point2D, QuadTree, project_compass_centroids, resolve_concept_pole,
+};
 use crate::search::backend::WIDTH;
 
 /// Which projection coordinate system the Semantic Atlas canvas displays.
@@ -226,7 +229,7 @@ fn subscribe_pole(
             }
             InputEvent::PressEnter { .. } => {
                 this.compass.active_preset = None;
-                this.apply_compass_projection(cx);
+                this.project_from_fit(cx);
             }
             _ => {}
         }
@@ -282,6 +285,13 @@ impl AtlasView {
             });
         }
         self.compass.mode = AtlasMode::Compass;
+        self.project_from_fit(cx);
+    }
+
+    /// Projects on new axes, with the whole map in view: where the camera
+    /// was looking means nothing on them.
+    fn project_from_fit(&mut self, cx: &mut Context<Self>) {
+        self.camera.reset();
         self.apply_compass_projection(cx);
     }
 
@@ -309,7 +319,7 @@ impl AtlasView {
             input.set_value(label, window, cx);
         });
         self.compass.mode = AtlasMode::Compass;
-        self.apply_compass_projection(cx);
+        self.project_from_fit(cx);
     }
 
     fn read_pole_phrases_and_cache(
@@ -348,48 +358,44 @@ impl AtlasView {
             return;
         };
 
+        // Whatever was projecting is for axes given before.
+        self.compass.cancel_task();
         let (phrases, resolved) = self.read_pole_phrases_and_cache(cx);
         if let [Some(xn), Some(xp), Some(yn), Some(yp)] = resolved {
             let projected = project_compass_centroids(&self.layout.centroids, &xn, &xp, &yn, &yp);
             self.compass.compass_positions.clone_from(&projected);
-            self.compass.projecting = false;
             self.compass.error = None;
             self.install_positions(&projected);
-            self.camera.reset();
             cx.notify();
             return;
         }
 
-        self.compass.gen_id = self.compass.gen_id.wrapping_add(1);
         let gen_id = self.compass.gen_id;
         self.compass.projecting = true;
         self.compass.error = None;
         let settings = self.search_settings;
-        let nodes = self.layout.nodes.clone();
-        let centroids = self.layout.centroids.clone();
+        let layout = Arc::clone(&self.layout);
 
         self.compass.task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
                     let mut vectors = [[0.0_f32; WIDTH]; 4];
                     let mut fresh: Vec<(String, [f32; WIDTH])> = Vec::new();
+                    let AtlasLayout {
+                        nodes, centroids, ..
+                    } = &*layout;
                     for ix in 0..4 {
                         if let Some(vec) = resolved[ix] {
                             vectors[ix] = vec;
                             continue;
                         }
-                        let vec = resolve_concept_pole(
-                            &store,
-                            settings,
-                            &phrases[ix],
-                            &nodes,
-                            &centroids,
-                        )?;
+                        let vec =
+                            resolve_concept_pole(&store, settings, &phrases[ix], nodes, centroids)?;
                         vectors[ix] = vec;
                         fresh.push((phrases[ix].clone(), vec));
                     }
                     let projected = project_compass_centroids(
-                        &centroids,
+                        centroids,
                         &vectors[0],
                         &vectors[1],
                         &vectors[2],
@@ -415,7 +421,6 @@ impl AtlasView {
                             && projected.len() == view.layout.nodes.len()
                         {
                             view.install_positions(&projected);
-                            view.camera.reset();
                         }
                     }
                     Err(err) => {
@@ -432,10 +437,11 @@ impl AtlasView {
         if positions.len() != self.layout.nodes.len() {
             return;
         }
-        for (node, &pos) in self.layout.nodes.iter_mut().zip(positions) {
+        let layout = Arc::make_mut(&mut self.layout);
+        for (node, &pos) in layout.nodes.iter_mut().zip(positions) {
             node.pos = pos;
         }
-        self.layout.quadtree = QuadTree::build(positions);
+        layout.quadtree = QuadTree::build(positions);
     }
 
     /// Floating top-left Command Island (`Atlas ↔ Compass`, `Pan / Lasso`, `Bridges`)
@@ -617,7 +623,7 @@ impl AtlasView {
                                 .label("Project")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.compass.active_preset = None;
-                                    this.apply_compass_projection(cx);
+                                    this.project_from_fit(cx);
                                 })),
                         )
                         .when(self.compass.projecting, |row| {

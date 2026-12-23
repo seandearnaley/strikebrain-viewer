@@ -724,9 +724,9 @@ fn relative_parent(path: &Path, roots: &[PathBuf]) -> SharedString {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, px, size};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
-    use crate::{AppView, Launch, Session, StageView};
+    use crate::{AppView, Session, StageView};
 
     fn open_related_workspace(
         cx: &mut TestAppContext,
@@ -770,21 +770,12 @@ mod tests {
         )
         .unwrap();
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
         let session = Session {
             search_dir: Some(store.path().to_owned()),
             ..Session::default()
         };
-        let window_handle = cx.add_window(|window, cx| {
-            window.resize(size(px(1100.), px(700.)));
-            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
-        });
-        cx.run_until_parked();
-        let view = window_handle.root(cx).unwrap();
-        (dir, store, *window_handle, view)
+        let (handle, view) = crate::testing::open_app(cx, root, session);
+        (dir, store, handle, view)
     }
 
     fn row_id(cx: &TestAppContext, view: &Entity<AppView>, name: &str) -> usize {

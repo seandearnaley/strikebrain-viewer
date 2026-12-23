@@ -520,6 +520,7 @@ impl AppState {
         self.pending_link = None;
         self.pending_match = None;
         self.pending_seek = None;
+        self.pending_heatmap = None;
         self.current = Some(id);
         self.set_tile(Some(id));
         self.view = StageView::File;
@@ -584,6 +585,14 @@ impl AppState {
         self.tile_at = to;
         cx.notify();
         self.tile.map(|_| to)
+    }
+
+    /// Moves tile focus to the checked file `id`.
+    pub(crate) fn focus_tile(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if self.shows_gallery() {
+            self.set_tile(Some(id));
+            cx.notify();
+        }
     }
 
     /// How many files are checked: the gallery's size.

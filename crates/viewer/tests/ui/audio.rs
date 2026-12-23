@@ -8,7 +8,7 @@ use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, InputEvent as _, TestAppContext};
 use viewer::keys::{FocusNext, ToggleAudioLoop, ToggleAudioMute};
-use viewer::{AppState, Launch, Session};
+use viewer::{AppState, FolderLayout, Launch, Session};
 
 use crate::{click, dispatch, node, open_app_with_session, press, read, row};
 
@@ -150,8 +150,6 @@ fn audio_file_opens_stage_waveform_player_with_specs_metadata_and_transport_cont
             .audio_muted()
     );
 
-    // Pause before clicking the waveform so the midpoint seek check has no
-    // wall-clock playback drift on loaded CI runners.
     press(cx, handle, "space");
     assert!(
         !cx.read_entity(&view, viewer::AppView::stage_probe)
@@ -169,10 +167,7 @@ fn audio_file_opens_stage_waveform_player_with_specs_metadata_and_transport_cont
     let pos = cx
         .read_entity(&view, viewer::AppView::stage_probe)
         .audio_position_ms();
-    assert!(
-        (350..=450).contains(&pos),
-        "expected seek near 400 ms midpoint, got {pos} ms"
-    );
+    assert_eq!(pos, 400, "the middle of 800 ms");
 
     // Resume, then click Stop to verify it pauses playback and resets playhead to 0.
     press(cx, handle, "space");
@@ -309,6 +304,16 @@ fn audio_folder_gallery_renders_cached_waveform_tiles_and_inline_audition(cx: &m
         read(cx, &view, AppState::stage_view),
         viewer::StageView::Folder
     );
+    let plays = |cx: &mut TestAppContext| {
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_engine_playing()
+    };
+    assert!(plays(cx), "the button plays the file");
+
+    // The list has no tile, nor a button to stop it with.
+    press(cx, handle, "secondary-2");
+    assert_eq!(read(cx, &view, AppState::folder_layout), FolderLayout::List);
+    assert!(!plays(cx));
 }
 
 #[gpui_kit::test]

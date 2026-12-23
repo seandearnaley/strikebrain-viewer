@@ -302,12 +302,8 @@ fn highlight(mode: ThemeMode) -> HighlightThemeStyle {
     style.editor_foreground = Some(pick(FOREGROUND));
     // A viewer has no line being edited: no band behind the caret's line.
     style.editor_active_line = None;
-    // Nor a line whose number stands out: every number is muted. GPUI Base
-    // 0.10.0 does not read the active line's number colour yet: it draws
-    // the caret's line number in the theme's foreground, so line 1 of a
-    // file just opened stands out all the same (see the spec's Risks).
-    style.editor_line_number = Some(pick(MUTED_FOREGROUND));
-    style.editor_active_line_number = Some(pick(MUTED_FOREGROUND));
+    // The Kit takes the line numbers' colours from the editor, not from
+    // here: see `TextViews::render_code`.
 
     let syntax = &mut style.syntax;
     // `ThemeStyle` cannot be made outside the Kit, so a style the defaults
@@ -433,10 +429,6 @@ mod tests {
             assert_eq!(style.editor_background, Some(pick(BACKGROUND)));
             assert_eq!(style.editor_gutter_background, Some(pick(BACKGROUND)));
             assert_eq!(style.editor_active_line, None);
-            assert_eq!(
-                style.editor_active_line_number,
-                Some(pick(MUTED_FOREGROUND))
-            );
         }
     }
 

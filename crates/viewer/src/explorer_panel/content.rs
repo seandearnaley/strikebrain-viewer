@@ -160,6 +160,8 @@ pub(super) struct Content {
     download: Option<DownloadJob>,
     download_generation: u64,
     download_state: Option<ModelDownloadState>,
+    /// What `download_state` is about: kept after a failure, which it names.
+    download_kind: Option<DownloadKind>,
     search_listening: bool,
 }
 
@@ -197,6 +199,7 @@ impl Content {
             download: None,
             download_generation: 0,
             download_state: None,
+            download_kind: None,
             search_listening: false,
         }
     }
@@ -205,6 +208,11 @@ impl Content {
         self.download_generation += 1;
         self.download = None;
         self.download_state = None;
+        self.download_kind = None;
+    }
+
+    fn downloads_media(&self) -> bool {
+        matches!(self.download_kind, Some(DownloadKind::Media(_)))
     }
 }
 
@@ -272,6 +280,7 @@ impl ExplorerPanel {
         if self.content.download.is_some() {
             return;
         }
+        self.content.download_kind = Some(kind);
         let Some(store) = self.content.store.clone() else {
             self.content.download_state = Some(ModelDownloadState::Error(
                 "Local search storage is unavailable".into(),
@@ -376,6 +385,7 @@ impl ExplorerPanel {
             Ok(None) => {
                 let finished_kind = self.content.download.take().map(|job| job.kind);
                 self.content.download_state = None;
+                self.content.download_kind = None;
                 let active_profile = self.content.search_settings.profile;
                 match finished_kind {
                     Some(DownloadKind::Core {
@@ -405,16 +415,11 @@ impl ExplorerPanel {
     }
 
     pub(super) fn emit_model_state(&self, cx: &mut Context<Self>) {
-        let downloading_media = self
-            .content
-            .download
-            .as_ref()
-            .is_some_and(|job| matches!(job.kind, DownloadKind::Media(_)));
         cx.emit(IndexEvent::ModelState {
             settings: self.content.search_settings,
             installed: self.content.installed,
             media_installed: self.content.media_installed,
-            downloading_media,
+            downloading_media: self.content.downloads_media(),
             downloading: self.content.download_state.clone(),
         });
     }
@@ -422,7 +427,7 @@ impl ExplorerPanel {
     pub(in crate::explorer_panel) fn download_progress_bar(&self) -> Option<ActivityBar> {
         match self.content.download_state.as_ref()? {
             ModelDownloadState::Progress { bytes, status } => {
-                let total = match self.content.download.as_ref().map(|job| job.kind) {
+                let total = match self.content.download_kind {
                     Some(DownloadKind::Core {
                         profile,
                         include_media,
@@ -453,11 +458,7 @@ impl ExplorerPanel {
         use gpui_kit::component::spinner::Spinner;
         use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
         use gpui_kit::{IntoElement as _, ParentElement as _, Styled as _};
-        let is_media = self
-            .content
-            .download
-            .as_ref()
-            .is_some_and(|job| matches!(job.kind, DownloadKind::Media(_)));
+        let is_media = self.content.downloads_media();
         let label = match self.content.download_state.as_ref()? {
             ModelDownloadState::Progress {
                 status: Some(s), ..
@@ -491,7 +492,74 @@ impl ExplorerPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::mpsc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    /// The panel of an app whose search storage is an empty folder, with a
+    /// media encoder download under way.
+    fn downloading_media(
+        cx: &mut TestAppContext,
+    ) -> ([tempfile::TempDir; 2], gpui_kit::Entity<ExplorerPanel>) {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let session = crate::Session {
+            search_dir: Some(dirs[1].path().to_owned()),
+            ..crate::Session::default()
+        };
+        let root = explorer::canonical(dirs[0].path()).unwrap();
+        let (_, view) = crate::testing::open_app(cx, root, session);
+        let panel = cx.read_entity(&view, |view, _| view.explorer().clone());
+        panel.update(cx, |panel, _| {
+            let kind = DownloadKind::Media(ModelProfile::default());
+            panel.content.download_kind = Some(kind);
+            panel.content.download = Some(DownloadJob {
+                kind,
+                stop: Arc::new(AtomicBool::new(false)),
+            });
+        });
+        (dirs, panel)
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_media_download_is_still_about_the_media_encoder(cx: &mut TestAppContext) {
+        let (_dirs, panel) = downloading_media(cx);
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let _listening = cx.update(|cx| {
+            let said = Rc::clone(&said);
+            cx.subscribe(&panel, move |_, event: &IndexEvent, _| {
+                if let IndexEvent::ModelState {
+                    downloading_media,
+                    downloading,
+                    ..
+                } = event
+                {
+                    let failed = matches!(downloading, Some(ModelDownloadState::Error(_)));
+                    said.borrow_mut().push((failed, *downloading_media));
+                }
+            })
+        });
+        panel.update(cx, |panel, cx| {
+            let generation = panel.content.download_generation;
+            panel.download_event(generation, Err("offline".into()), cx);
+            // Said again later, as a change of settings does.
+            panel.emit_model_state(cx);
+        });
+        assert_eq!(*said.borrow(), [(true, true), (true, true)]);
+    }
+
+    #[gpui_kit::test]
+    fn deleting_an_index_leaves_a_download_running(cx: &mut TestAppContext) {
+        let (dirs, panel) = downloading_media(cx);
+        panel.update(cx, |panel, cx| {
+            let index = dirs[1].path().join("gone.sqlite");
+            panel.storage_operation(Some(storage::Remove::Index(index)), cx);
+            assert!(panel.content.download.is_some());
+            panel.storage_operation(Some(storage::Remove::MediaPartial), cx);
+            assert!(panel.content.download.is_none(), "its own file goes");
+        });
+    }
 
     #[test]
     fn worker_barrier_waits_for_seal_before_draining_registered_workers() {

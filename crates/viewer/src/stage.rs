@@ -469,7 +469,7 @@ impl Stage {
             .thumbnail_cache_dir
             .clone()
             .map(|dir| Arc::new(gallery::disk_cache::DiskCache::new(dir)));
-        let audio_engine = AudioEngine::new();
+        let audio_engine = AudioEngine::new(session.audio_output, cx.background_executor().clone());
         let audio = {
             let (state, eng) = (state.clone(), audio_engine.clone());
             cx.new(|cx| AudioView::new(state, eng, cx))
@@ -607,6 +607,11 @@ impl Stage {
     #[cfg(test)]
     pub(crate) fn atlas(&self) -> &Entity<AtlasView> {
         &self.atlas
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> &Entity<StorageView> {
+        &self.storage
     }
 
     pub(crate) fn forward_index_event(

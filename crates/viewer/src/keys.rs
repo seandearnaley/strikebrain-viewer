@@ -140,7 +140,6 @@ actions!(
         /// Opens and focuses the full-width Stage Search view.
         OpenSearch,
         /// Search the contents of an added folder.
-        OpenContentSearch,
         /// Manage the optional content-search model.
         ManageContentSearch,
         /// Moves keyboard focus to the explorer's tree.
@@ -496,6 +495,15 @@ fn presentation_bindings() -> Vec<KeyBinding> {
     bindings
 }
 
+/// Show Ignored's key as the platform reports it. Shift with a symbol's key
+/// arrives as the symbol it types, Shift taken out, so `shift-.` alone never
+/// matches. macOS needs no second binding: its menu bar matches the key.
+const SHOW_IGNORED_TYPED: Option<&str> = if cfg!(target_os = "macos") {
+    None
+} else {
+    Some("ctrl->")
+};
+
 /// Every key binding of the application.
 ///
 /// Learning exercise: Sean may rewrite this body; the tests below define it.
@@ -535,7 +543,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("q"), Quit, None),
         KeyBinding::new(secondary!("w"), CloseWindow, None),
         KeyBinding::new(secondary!("r"), Refresh, None),
-        // Finder's key for its hidden files.
+        // Finder's key for its hidden files. See `SHOW_IGNORED_TYPED`.
         KeyBinding::new(secondary!("shift-."), ToggleShowIgnored, None),
         KeyBinding::new(secondary!("shift-r"), Reveal, None),
         KeyBinding::new(secondary!("alt-c"), CopyPath, None),
@@ -548,12 +556,15 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("4"), FolderAtlasView, None),
         KeyBinding::new(secondary!("="), ZoomIn, None),
         KeyBinding::new(secondary!("+"), ZoomIn, None),
-        KeyBinding::new(secondary!("shift-="), ZoomIn, None),
         KeyBinding::new(secondary!("-"), ZoomOut, None),
         KeyBinding::new(secondary!("0"), ZoomReset, None),
         KeyBinding::new(BACK, GoBack, None),
         KeyBinding::new(FORWARD, GoForward, None),
     ];
+    // First, so the menus show the key as `shift-.`, which is bound last.
+    if let Some(typed) = SHOW_IGNORED_TYPED {
+        bindings.insert(0, KeyBinding::new(typed, ToggleShowIgnored, None));
+    }
     // Keys only macOS has a convention for.
     if cfg!(target_os = "macos") {
         bindings.extend([
@@ -763,6 +774,26 @@ mod tests {
             "ctrl"
         };
         assert_eq!(secondary!("o"), format!("{modifier}-o"));
+    }
+
+    /// A key with Shift and a symbol is never typed as such: see
+    /// `SHOW_IGNORED_TYPED`.
+    #[test]
+    fn only_show_ignored_names_shift_with_a_symbol() {
+        for binding in bindings() {
+            for keystroke in binding.keystrokes() {
+                let symbol = keystroke.key().chars().all(|c| c.is_ascii_punctuation());
+                assert!(
+                    !(symbol && keystroke.modifiers().shift)
+                        || binding.action().partial_eq(&ToggleShowIgnored),
+                    "{} can never be pressed as {keystroke:?}",
+                    binding.action().name()
+                );
+            }
+        }
+        if let Some(typed) = SHOW_IGNORED_TYPED {
+            assert_bound(typed, None, &ToggleShowIgnored);
+        }
     }
 
     #[cfg(target_os = "macos")]

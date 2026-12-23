@@ -955,8 +955,10 @@ struct HybridSession {
     model_ready: bool,
     vectors: Option<MultiRootVectors>,
     memory_fts: fts::MemoryFts,
-    last_query_text: Option<String>,
-    last_query_vec: Vec<f32>,
+    /// The text encoded last, with its vector.
+    encoded_text: Option<(String, Vec<f32>)>,
+    /// Encodes a query's text; a test stands in for the model here.
+    encode_query: fn(&Path, SearchSettings, &str) -> Result<Vec<f32>>,
     seed_cache: HashMap<SeedTarget, Vec<f32>>,
     last_filenames: Vec<FilenameHit>,
     last_fts_hits: Vec<FtsHit>,
@@ -968,7 +970,11 @@ struct HybridSession {
 
 enum CommandOutcome {
     Idle,
-    RunQuery { immediate: bool },
+    /// Enter was pressed: a query waiting for typing to pause goes on now.
+    Flushed,
+    RunQuery {
+        immediate: bool,
+    },
     SilentRefresh,
 }
 
@@ -990,8 +996,10 @@ impl HybridSession {
             model_ready,
             vectors: None,
             memory_fts: fts::MemoryFts::new(),
-            last_query_text: None,
-            last_query_vec: Vec::new(),
+            encoded_text: None,
+            encode_query: |store, settings, text| {
+                actor::for_store(store, settings).encode_query(text)
+            },
             seed_cache: HashMap::new(),
             last_filenames: Vec::new(),
             last_fts_hits: Vec::new(),
@@ -1106,26 +1114,34 @@ impl HybridSession {
         }
     }
 
-    fn encode_text_anchor(&mut self, query: &Query) -> Result<bool> {
-        if !self.model_ready
-            || !query.options.mode.includes_semantic()
-            || query.text.trim().is_empty()
-            || self.vectors.as_ref().is_none_or(|v| v.slab.is_empty())
-        {
-            return Ok(false);
+    /// Whether the model has a part in ranking `query` by its text.
+    fn wants_text_vector(&self, query: &Query) -> bool {
+        self.model_ready && query.options.mode.includes_semantic() && !query.text.trim().is_empty()
+    }
+
+    /// The vector of `query`'s own text, once it is encoded.
+    fn text_vector(&self, query: &Query) -> Option<&[f32]> {
+        self.encoded_text
+            .as_ref()
+            .filter(|(text, _)| *text == query.text && self.wants_text_vector(query))
+            .map(|(_, vector)| vector.as_slice())
+    }
+
+    /// Encodes `query`'s text, if the model has a part in ranking it and
+    /// there are files to compare it with.
+    fn encode_text(&mut self, query: &Query) -> Result<()> {
+        if !self.awaits_encoding(query) {
+            return Ok(());
         }
-        let Some(store) = self.store.clone() else {
-            return Ok(false);
+        let Some(store) = self.store.as_deref() else {
+            return Ok(());
         };
         if self.lease.is_none() {
-            self.lease = Some(pack::lease(&store)?);
+            self.lease = Some(pack::lease(store)?);
         }
-        if self.last_query_text.as_deref() != Some(query.text.as_str()) {
-            let shared = actor::for_store(&store, self.settings);
-            self.last_query_vec = shared.encode_query(&query.text)?;
-            self.last_query_text = Some(query.text.clone());
-        }
-        Ok(!self.last_query_vec.is_empty())
+        let vector = (self.encode_query)(store, self.settings, &query.text)?;
+        self.encoded_text = Some((query.text.clone(), vector));
+        Ok(())
     }
 
     fn resolve_cached_seeds(&self, query: &Query) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
@@ -1155,7 +1171,6 @@ impl HybridSession {
         query: &Query,
         positives: &[Vec<f32>],
         negatives: &[Vec<f32>],
-        text_anchor_ready: bool,
         excluded: &[PathBuf],
         signal_depth: usize,
     ) -> (usize, Vec<Hit>, Vec<Hit>) {
@@ -1163,7 +1178,7 @@ impl HybridSession {
             return (0, Vec::new(), Vec::new());
         };
         let indexed = vec_store.indexed_count(query.kind);
-        let text_anchor = text_anchor_ready.then_some(self.last_query_vec.as_slice());
+        let text_anchor = self.text_vector(query);
         let similar_hits = score_seed_algebra(
             &vec_store.slab,
             positives,
@@ -1175,9 +1190,9 @@ impl HybridSession {
             signal_depth,
         );
         let mut text_semantic = Vec::new();
-        if text_anchor_ready && !positives.is_empty() {
+        if let Some(vector) = text_anchor.filter(|_| !positives.is_empty()) {
             text_semantic = vec_store.slab.rank_semantic(
-                &self.last_query_vec,
+                vector,
                 query.kind,
                 query.options.sensitivity.semantic_min_score(),
                 signal_depth,
@@ -1222,17 +1237,10 @@ impl HybridSession {
                 }
             }
         }
-        let text_anchor_ready = self.encode_text_anchor(query)?;
-        let text_anchor = text_anchor_ready.then_some(self.last_query_vec.as_slice());
-        let query_vector = algebra_query_vector(&positives, &negatives, text_anchor);
-        let (indexed, similar_hits, text_semantic) = self.score_similar_signals(
-            query,
-            &positives,
-            &negatives,
-            text_anchor_ready,
-            &excluded,
-            signal_depth,
-        );
+        self.encode_text(query)?;
+        let query_vector = algebra_query_vector(&positives, &negatives, self.text_vector(query));
+        let (indexed, similar_hits, text_semantic) =
+            self.score_similar_signals(query, &positives, &negatives, &excluded, signal_depth);
         let fused = filter_hits_metadata(
             fuse_rrf_with_similar(
                 &filenames,
@@ -1294,9 +1302,7 @@ impl HybridSession {
             return Ok(false);
         }
 
-        let will_run_semantic = self.model_ready
-            && query.options.mode.includes_semantic()
-            && !query.text.trim().is_empty();
+        let will_run_semantic = self.wants_text_vector(query);
         if !self.run_phase1(
             query,
             will_run_semantic,
@@ -1313,7 +1319,7 @@ impl HybridSession {
 
         // Smart typing debounce: coalesce rapid keystrokes before calling the
         // GPU/CPU query encoder, while executing filter/mode/Enter immediately.
-        let needs_encode = self.last_query_text.as_deref() != Some(query.text.as_str());
+        let needs_encode = self.text_vector(query).is_none();
         if !immediate && needs_encode && self.debounce_before_semantic(commands, query)? {
             return Ok(true);
         }
@@ -1450,31 +1456,14 @@ impl HybridSession {
             match commands.recv_timeout(remaining) {
                 Ok(cmd) => match self.apply_commands(cmd, commands, current_query)? {
                     CommandOutcome::RunQuery { .. } => return Ok(true),
-                    CommandOutcome::SilentRefresh | CommandOutcome::Idle => {
-                        if matches!(self.drain_flush_flag(commands, current_query)?, Some(true)) {
-                            return Ok(true);
-                        }
-                    }
+                    CommandOutcome::Flushed => return Ok(false),
+                    CommandOutcome::SilentRefresh | CommandOutcome::Idle => {}
                 },
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return Ok(false),
             }
         }
         Ok(false)
-    }
-
-    fn drain_flush_flag(
-        &mut self,
-        commands: &Receiver<Read>,
-        current_query: &mut Query,
-    ) -> Result<Option<bool>> {
-        if let Ok(cmd) = commands.try_recv() {
-            return Ok(Some(matches!(
-                self.apply_commands(cmd, commands, current_query)?,
-                CommandOutcome::RunQuery { .. }
-            )));
-        }
-        Ok(None)
     }
 
     fn run_phase2(
@@ -1507,25 +1496,20 @@ impl HybridSession {
         }
         let limit = query.options.limit.count();
         let signal_depth = limit.max(SIGNAL_LIMIT);
+        self.encode_text(query)?;
+        if self.is_superseded(cancel, started_epoch) {
+            return Ok(());
+        }
         let vec_store = self.vectors.as_ref().expect("vector cache loaded");
-        let semantic_hits = if vec_store.slab.is_empty() {
-            Vec::new()
-        } else {
-            if self.last_query_text.as_deref() != Some(query.text.as_str()) {
-                let shared = actor::for_store(&store, self.settings);
-                self.last_query_vec = shared.encode_query(&query.text)?;
-                self.last_query_text = Some(query.text.clone());
-            }
-            if self.is_superseded(cancel, started_epoch) {
-                return Ok(());
-            }
+        let text_vector = self.text_vector(query);
+        let semantic_hits = text_vector.map_or_else(Vec::new, |vector| {
             vec_store.slab.rank_semantic(
-                &self.last_query_vec,
+                vector,
                 query.kind,
                 query.options.sensitivity.semantic_min_score(),
                 signal_depth,
             )
-        };
+        });
         let fused = if query.options.mode.includes_lexical() {
             filter_hits_metadata(
                 fuse_rrf(
@@ -1542,8 +1526,7 @@ impl HybridSession {
         };
         let indexed = vec_store.indexed_count(query.kind);
         let entries_len = vec_store.slab.len();
-        let query_vector =
-            (!self.last_query_vec.is_empty()).then(|| Arc::from(self.last_query_vec.as_slice()));
+        let query_vector = text_vector.map(Arc::from);
         let out = Results {
             query: query.clone(),
             hits: fused,
@@ -1589,18 +1572,9 @@ impl HybridSession {
                 return;
             }
             let excluded = query.excluded_paths();
-            let text_anchor_ready =
-                !query.text.trim().is_empty() && !self.last_query_vec.is_empty();
-            let text_anchor = text_anchor_ready.then_some(self.last_query_vec.as_slice());
-            let qvec = algebra_query_vector(&positives, &negatives, text_anchor);
-            let (_, similar, text_sem) = self.score_similar_signals(
-                query,
-                &positives,
-                &negatives,
-                text_anchor_ready,
-                &excluded,
-                signal_depth,
-            );
+            let qvec = algebra_query_vector(&positives, &negatives, self.text_vector(query));
+            let (_, similar, text_sem) =
+                self.score_similar_signals(query, &positives, &negatives, &excluded, signal_depth);
             (
                 filter_hits_metadata(
                     fuse_rrf_with_similar(
@@ -1616,16 +1590,16 @@ impl HybridSession {
                 qvec,
             )
         } else {
-            if self.last_query_vec.is_empty() {
+            let Some(vector) = self.text_vector(query) else {
                 return;
-            }
+            };
             let semantic_hits = vec_store.slab.rank_semantic(
-                &self.last_query_vec,
+                vector,
                 query.kind,
                 query.options.sensitivity.semantic_min_score(),
                 signal_depth,
             );
-            let qvec = Some(Arc::from(self.last_query_vec.as_slice()));
+            let qvec = Some(Arc::from(vector));
             let hits = if query.options.mode.includes_lexical() {
                 filter_hits_metadata(
                     fuse_rrf(
@@ -1732,13 +1706,66 @@ impl HybridSession {
         if reconciled_changed {
             return Ok(CommandOutcome::RunQuery { immediate: true });
         }
-        if committed_any {
-            self.pending_commit_refresh = true;
-            if self.last_commit_refresh.elapsed() >= COMMIT_REFRESH_COOLDOWN {
-                return Ok(CommandOutcome::SilentRefresh);
-            }
+        self.pending_commit_refresh |= committed_any;
+        if flushed {
+            return Ok(CommandOutcome::Flushed);
+        }
+        if committed_any && self.last_commit_refresh.elapsed() >= COMMIT_REFRESH_COOLDOWN {
+            return Ok(CommandOutcome::SilentRefresh);
         }
         Ok(CommandOutcome::Idle)
+    }
+
+    /// Whether `query` was ranked without its vector, for want of files to
+    /// compare it with, and now there are some.
+    fn awaits_encoding(&self, query: &Query) -> bool {
+        self.wants_text_vector(query)
+            && self.text_vector(query).is_none()
+            && self.vectors.as_ref().is_some_and(|v| !v.slab.is_empty())
+    }
+
+    /// Answers `query`, then whatever `commands` asks for, until its sender
+    /// goes.
+    fn serve(
+        &mut self,
+        mut query: Query,
+        cancel: &Arc<AtomicBool>,
+        commands: &Receiver<Read>,
+        log: Option<&Journal>,
+        publish: &mut impl FnMut(Results),
+    ) -> Result<()> {
+        let mut immediate = true;
+        loop {
+            if self.run_query(&mut query, immediate, commands, cancel, log, publish)? {
+                immediate = false;
+                continue;
+            }
+            immediate = loop {
+                let command = if self.pending_commit_refresh {
+                    let wait =
+                        COMMIT_REFRESH_COOLDOWN.saturating_sub(self.last_commit_refresh.elapsed());
+                    match commands.recv_timeout(wait) {
+                        Ok(command) => command,
+                        Err(RecvTimeoutError::Timeout) => {
+                            self.refresh_from_committed(&query, publish);
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
+                } else {
+                    match commands.recv() {
+                        Ok(command) => command,
+                        Err(_) => return Ok(()),
+                    }
+                };
+                match self.apply_commands(command, commands, &mut query)? {
+                    CommandOutcome::RunQuery { immediate } => break immediate,
+                    _ if self.awaits_encoding(&query) => break true,
+                    CommandOutcome::SilentRefresh => self.refresh_from_committed(&query, publish),
+                    CommandOutcome::Flushed | CommandOutcome::Idle => {}
+                }
+            };
+        }
     }
 }
 
@@ -1756,56 +1783,7 @@ pub(crate) fn run_hybrid(
     mut publish: impl FnMut(Results),
 ) -> Result<()> {
     let mut session = HybridSession::new(&request);
-    let mut current_query = request.query;
-    let mut run_body = |session: &mut HybridSession, log: Option<&Journal>| -> Result<()> {
-        let mut immediate = true;
-        loop {
-            let rerun = session.run_query(
-                &mut current_query,
-                immediate,
-                commands,
-                cancel,
-                log,
-                &mut publish,
-            )?;
-            if rerun {
-                immediate = false;
-                continue;
-            }
-            loop {
-                let recv = if session.pending_commit_refresh {
-                    let wait = COMMIT_REFRESH_COOLDOWN
-                        .saturating_sub(session.last_commit_refresh.elapsed());
-                    match commands.recv_timeout(wait) {
-                        Ok(cmd) => Some(cmd),
-                        Err(RecvTimeoutError::Timeout) => {
-                            session.refresh_from_committed(&current_query, &mut publish);
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                    }
-                } else {
-                    match commands.recv() {
-                        Ok(cmd) => Some(cmd),
-                        Err(_) => return Ok(()),
-                    }
-                };
-                if let Some(cmd) = recv {
-                    match session.apply_commands(cmd, commands, &mut current_query)? {
-                        CommandOutcome::RunQuery { immediate: imm } => {
-                            immediate = imm;
-                            break;
-                        }
-                        CommandOutcome::SilentRefresh => {
-                            session.refresh_from_committed(&current_query, &mut publish);
-                        }
-                        CommandOutcome::Idle => {}
-                    }
-                }
-            }
-        }
-    };
-
+    let query = request.query;
     if session.model_ready
         && let Some(store) = session.store.clone()
     {
@@ -1814,10 +1792,10 @@ pub(crate) fn run_hybrid(
             SearchScope::Folder(dir) => Some(dir.clone()),
         };
         Journal::run(&store, "hybrid_search", folder.as_deref(), cancel, |log| {
-            run_body(&mut session, Some(log))
+            session.serve(query, cancel, commands, Some(log), &mut publish)
         })
     } else {
-        run_body(&mut session, None)
+        session.serve(query, cancel, commands, None, &mut publish)
     }
 }
 
@@ -2918,6 +2896,90 @@ mod tests {
         assert_eq!(replies.len(), 2);
         assert!(replies[1].complete);
         assert_eq!(replies[1].query, original);
+    }
+
+    /// A search of `/library`, whose model encodes every text alike.
+    fn session_with_model(store: &Path, query: &Query) -> HybridSession {
+        let mut session = HybridSession::new(&HybridRequest {
+            store: Some(store.to_owned()),
+            settings: SearchSettings::default(),
+            roots: vec!["/library".into()],
+            scope: SearchScope::AllFolders,
+            tree: None,
+            query: query.clone(),
+            epoch: None,
+        });
+        session.model_ready = true;
+        session.encode_query = |_, _, _| Ok(unit_vec(0));
+        session
+    }
+
+    #[test]
+    fn a_search_of_an_empty_index_ranks_by_meaning_once_files_arrive() {
+        let store = tempfile::tempdir().unwrap();
+        let query = Query {
+            text: "sunset".into(),
+            ..Query::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let entry = Entry {
+            hit: make_hit("/library/beach.png", true),
+            vectors: unit_f16(0),
+            spans: Vec::new(),
+        };
+        tx.send(Read::Committed(vec![entry])).unwrap();
+        drop(tx);
+        let mut replies = Vec::new();
+        session_with_model(store.path(), &query)
+            .serve(query, &Arc::default(), &rx, None, &mut |results| {
+                replies.push(results);
+            })
+            .unwrap();
+        let last = replies.last().unwrap();
+        assert!(last.complete);
+        assert_eq!(last.hits.len(), 1);
+        assert_eq!(last.hits[0].path, Path::new("/library/beach.png"));
+    }
+
+    #[test]
+    fn a_query_is_never_ranked_by_another_ones_text() {
+        use super::super::results::SearchMode;
+
+        let store = tempfile::tempdir().unwrap();
+        let query = |text: &str, mode| Query {
+            text: text.into(),
+            options: SearchOptions {
+                mode,
+                ..SearchOptions::default()
+            },
+            ..Query::default()
+        };
+        let sunset = query("sunset", SearchMode::default());
+        let mut session = session_with_model(store.path(), &sunset);
+        session.encoded_text = Some(("sunset".into(), unit_vec(0)));
+        assert!(session.text_vector(&sunset).is_some());
+        for other in [
+            query("notes", SearchMode::default()),
+            query("sunset", SearchMode::Exact),
+        ] {
+            assert_eq!(session.text_vector(&other), None);
+        }
+    }
+
+    #[test]
+    fn enter_ends_the_wait_for_typing_to_pause() {
+        let store = tempfile::tempdir().unwrap();
+        let mut query = Query::default();
+        let mut session = session_with_model(store.path(), &query);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A busy machine can hold one try up, never all of them.
+        let went_on_early = (0..20).any(|_| {
+            tx.send(Read::Flush).unwrap();
+            let started = Instant::now();
+            assert!(!session.debounce_before_semantic(&rx, &mut query).unwrap());
+            started.elapsed() < TYPING_SEMANTIC_DEBOUNCE
+        });
+        assert!(went_on_early);
     }
 
     #[test]

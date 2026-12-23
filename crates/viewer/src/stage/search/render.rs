@@ -23,11 +23,11 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, Context, FontWeight, IntoElement, MouseButton, MouseMoveEvent,
-    ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
+    Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, IntoElement, MouseButton,
+    MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
     canvas, container_query, div, img, prelude::*, px, uniform_list,
 };
@@ -42,7 +42,9 @@ use crate::search::{
 };
 use crate::stage::gallery::grid::{GAP, Grid};
 use crate::stage::gallery::thumbs::Look;
-use crate::stage::grouping::ResultGrouping;
+use crate::stage::grouping::{
+    GroupLayout, GroupRow, ResultGrouping, RowMetrics, SlotRole, topic_header,
+};
 use crate::theme::TABULAR_FIGURES;
 
 const KINDS: [(KindFilter, &str); 5] = [
@@ -699,7 +701,7 @@ impl StageSearch {
 
     fn render_grouping_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let entity = cx.entity();
-        let current = self.grouping;
+        let current = self.groups.mode();
         let active = current != ResultGrouping::None;
         let theme = cx.theme();
         Button::new("search-grouping")
@@ -1074,31 +1076,22 @@ impl StageSearch {
             return container.child(self.render_no_matches(cx));
         }
 
-        if self.grouping == ResultGrouping::Topics {
-            return container.child(Self::render_topics_body(cx));
+        if self.groups.found().is_some() {
+            let entity = cx.entity();
+            return container
+                .child(container_query(move |size, window, cx| {
+                    let scale = window.scale_factor();
+                    entity.update(cx, |this, cx| this.render_groups(size, scale, cx))
+                }))
+                .vertical_scrollbar(self.groups.scroll());
         }
 
         let entity = cx.entity();
         let scroll = self.scroll.clone();
-        let count = if self.grouping == ResultGrouping::Stacks {
-            self.stack_entries.len()
-        } else {
-            self.visible.len()
-        };
+        let count = self.visible.len();
         let layout = self.layout;
         container.child(container_query(move |size, window, cx| {
-            let mut grid = match layout {
-                SearchLayout::Grid => {
-                    let mut g =
-                        Grid::with_minimum(size, count, window.scale_factor(), CARD_MIN_WIDTH);
-                    g.row_height += CARD_EXTRA_CAPTION;
-                    g
-                }
-                SearchLayout::List => Grid::list(size, count, LIST_ROW_HEIGHT),
-            };
-            if count == 0 {
-                grid.rows = 0;
-            }
+            let grid = result_grid(layout, size, count, window.scale_factor());
             entity.update(cx, |this, _| this.grid = Some(grid));
             let rows = grid.rows;
             let list_entity = entity.clone();
@@ -1332,253 +1325,131 @@ impl StageSearch {
     ) -> Vec<AnyElement> {
         self.drawn = range.clone();
         self.queue_pump(window, cx);
-        match self.layout {
-            SearchLayout::Grid => self.render_grid_rows(range, grid, window, cx),
-            SearchLayout::List => self.render_list_rows(range, window, cx),
-        }
+        let (pass, count) = (self.pass(window, cx), self.visible.len());
+        range
+            .filter_map(|row| {
+                let start = row * grid.columns;
+                let results = (start..(start + grid.columns).min(count))
+                    .map(|result| (result, SlotRole::Alone));
+                self.render_result_row(row, results, grid, &pass, cx)
+            })
+            .collect()
     }
 
-    fn render_topics_body(cx: &Context<Self>) -> impl IntoElement + use<> {
-        let entity = cx.entity();
-        container_query(move |size, window, cx| {
-            entity.update(cx, |this, cx| this.render_topics_contents(size, window, cx))
-        })
-    }
-
-    fn render_topics_contents(
+    /// The grouped results in a pane of this size, those on screen alone
+    /// built.
+    fn render_groups(
         &mut self,
-        size: gpui_kit::Size<Pixels>,
-        window: &mut Window,
+        pane: gpui_kit::Size<Pixels>,
+        scale: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let grid = match self.layout {
-            SearchLayout::Grid => {
-                let mut g = Grid::with_minimum(
-                    size,
-                    self.visible.len().max(1),
-                    window.scale_factor(),
-                    CARD_MIN_WIDTH,
-                );
-                g.row_height += CARD_EXTRA_CAPTION;
-                g
-            }
-            SearchLayout::List => Grid::list(size, self.visible.len().max(1), LIST_ROW_HEIGHT),
-        };
+        let grid = result_grid(self.layout, pane, self.visible.len(), scale);
         self.grid = Some(grid);
-        self.queue_pump(window, cx);
-
-        let ring = self.ring && self.focus_handle.is_focused(window);
-        let state_entity = self.state.clone();
-        let (generation, any_selected, roots) = {
-            let state = self.state.read(cx);
-            (
-                state.staged().0,
-                state.selected_count() > 0,
-                state.root_folders(),
-            )
+        let metrics = RowMetrics {
+            columns: grid.columns,
+            width: pane.width,
+            tiles_height: grid.row_height,
         };
-        let sections = self.topic_sections.clone();
-        let mut list = v_flex().size_full().overflow_y_scrollbar().pb(GAP);
-
-        for section in sections {
-            let collapsed = self.collapsed_topics.contains(&section.id);
-            let header = render_search_topic_header(
-                section.id,
-                section.label,
-                section.indices.len(),
-                section.is_other,
-                collapsed,
-                cx,
-            );
-            list = list.child(header);
-            if collapsed {
-                continue;
-            }
-            if self.layout == SearchLayout::Grid {
-                let cards: Vec<AnyElement> = section
-                    .indices
-                    .iter()
-                    .filter_map(|&ix| {
-                        self.build_grid_card_element(
-                            ix,
-                            None,
-                            false,
-                            grid.tile,
-                            ring,
-                            any_selected,
-                            generation,
-                            &roots,
-                            &state_entity,
-                            cx,
-                        )
-                    })
-                    .collect();
-                list = list.child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .p(GAP)
-                        .gap(GAP)
-                        .children(cards),
-                );
-            } else {
-                let rows: Vec<AnyElement> = section
-                    .indices
-                    .iter()
-                    .filter_map(|&ix| {
-                        self.build_list_row_element(
-                            ix,
-                            None,
-                            false,
-                            ring,
-                            any_selected,
-                            generation,
-                            &roots,
-                            &state_entity,
-                            cx,
-                        )
-                    })
-                    .collect();
-                list = list.child(v_flex().w_full().children(rows));
-            }
-        }
-        div()
-            .id("search-topics-body")
-            .test_support()
-            .size_full()
-            .child(list)
-            .into_any_element()
+        let Some(layout) = self.groups.lay_out(metrics) else {
+            return div().into_any_element();
+        };
+        let sizes = Rc::clone(&layout.sizes);
+        v_virtual_list(
+            cx.entity(),
+            "search-groups",
+            sizes,
+            move |this, rows, window, cx| this.render_group_rows(rows, &layout, grid, window, cx),
+        )
+        .track_scroll(self.groups.scroll())
+        .pb(GAP)
+        .into_any_element()
     }
 
-    fn render_grid_rows(
+    fn render_group_rows(
         &mut self,
-        range: Range<usize>,
+        rows: Range<usize>,
+        layout: &GroupLayout,
         grid: Grid,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let ring = self.ring && self.focus_handle.is_focused(window);
-        let state_entity = self.state.clone();
-        let (generation, any_selected, roots) = {
-            let state = self.state.read(cx);
-            (
-                state.staged().0,
-                state.selected_count() > 0,
-                state.root_folders(),
-            )
-        };
-        let total = if self.grouping == ResultGrouping::Stacks {
-            self.stack_entries.len()
-        } else {
-            self.visible.len()
-        };
-
-        range
-            .map(|row| {
-                let start = row * grid.columns;
-                let end = (start + grid.columns).min(total);
-                let cards: Vec<AnyElement> = (start..end)
-                    .filter_map(|slot| {
-                        let info = self.slot_descriptor(slot)?;
-                        self.build_grid_card_element(
-                            info.index,
-                            info.stack_badge,
-                            info.is_stack_member,
-                            grid.tile,
-                            ring,
-                            any_selected,
-                            generation,
-                            &roots,
-                            &state_entity,
-                            cx,
-                        )
-                    })
-                    .collect();
-                div()
-                    .id(("search-grid-row", row))
-                    .role(Role::Row)
-                    .h(grid.row_height)
-                    .w_full()
-                    .pt(GAP)
-                    .px(GAP)
-                    .flex()
-                    .gap(GAP)
-                    .children(cards)
-                    .into_any_element()
-            })
-            .collect()
-    }
-
-    fn render_list_rows(
-        &mut self,
-        range: Range<usize>,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
-        let ring = self.ring && self.focus_handle.is_focused(window);
-        let state_entity = self.state.clone();
-        let (generation, any_selected, roots) = {
-            let state = self.state.read(cx);
-            (
-                state.staged().0,
-                state.selected_count() > 0,
-                state.root_folders(),
-            )
-        };
-        range
-            .filter_map(|slot| {
-                let info = self.slot_descriptor(slot)?;
-                self.build_list_row_element(
-                    info.index,
-                    info.stack_badge,
-                    info.is_stack_member,
-                    ring,
-                    any_selected,
-                    generation,
-                    &roots,
-                    &state_entity,
+        self.drawn = rows.clone();
+        self.queue_pump(window, cx);
+        let pass = self.pass(window, cx);
+        rows.filter_map(|row| match layout.rows.get(row)? {
+            &GroupRow::Topic(ix) => {
+                let (topic, closed) = self.groups.topic(ix)?;
+                let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.groups.toggle_topic(ix);
+                    cx.notify();
+                });
+                Some(topic_header(
+                    ("search-topic-header", ix),
+                    topic,
+                    closed,
+                    toggle,
                     cx,
-                )
-            })
-            .collect()
+                ))
+            }
+            GroupRow::Tiles(slots) => {
+                let slots = layout.slots[slots.clone()]
+                    .iter()
+                    .map(|slot| (slot.item, slot.role));
+                self.render_result_row(row, slots, grid, &pass, cx)
+            }
+        })
+        .collect()
     }
 
-    fn slot_descriptor(&self, slot: usize) -> Option<SlotDescriptor> {
-        if self.grouping == ResultGrouping::Stacks {
-            let entry = *self.stack_entries.get(slot)?;
-            let stack_badge = entry
-                .stack_id
-                .filter(|_| !entry.is_member && entry.stack_size > 1)
-                .map(|id| (id, entry.stack_size, entry.expanded));
-            Some(SlotDescriptor {
-                index: entry.item_index,
-                stack_badge,
-                is_stack_member: entry.is_member,
-            })
-        } else {
-            (slot < self.visible.len()).then_some(SlotDescriptor {
-                index: slot,
-                stack_badge: None,
-                is_stack_member: false,
-            })
+    /// What every card and row of this frame is drawn with.
+    fn pass(&self, window: &Window, cx: &App) -> Pass {
+        let state = self.state.read(cx);
+        Pass {
+            ring: self.ring && self.focus_handle.is_focused(window),
+            any_selected: state.selected_count() > 0,
+            generation: state.staged().0,
+            roots: state.root_folders(),
+            state: self.state.clone(),
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared card builder for virtualized grid rows and topic sections"
-    )]
+    /// One row of results: cards side by side, or one result in a list.
+    fn render_result_row(
+        &mut self,
+        row: usize,
+        mut results: impl Iterator<Item = (usize, SlotRole)>,
+        grid: Grid,
+        pass: &Pass,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.layout == SearchLayout::List {
+            return results.find_map(|(ix, role)| self.build_list_row_element(ix, role, pass, cx));
+        }
+        let cards: Vec<AnyElement> = results
+            .filter_map(|(ix, role)| self.build_grid_card_element(ix, role, grid.tile, pass, cx))
+            .collect();
+        Some(
+            div()
+                .id(("search-grid-row", row))
+                .role(Role::Row)
+                .h(grid.row_height)
+                .w_full()
+                .pt(GAP)
+                .px(GAP)
+                .flex()
+                .gap(GAP)
+                .children(cards)
+                .into_any_element(),
+        )
+    }
+
     fn build_grid_card_element(
         &mut self,
         ix: usize,
-        stack_badge: Option<(usize, usize, bool)>,
-        is_stack_member: bool,
+        role: SlotRole,
         tile_size: gpui_kit::Size<Pixels>,
-        ring: bool,
-        any_selected: bool,
-        generation: u64,
-        roots: &[PathBuf],
-        state_entity: &gpui_kit::Entity<crate::state::AppState>,
+        pass: &Pass,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let hit = self.visible.get(ix)?.clone();
@@ -1589,10 +1460,10 @@ impl StageSearch {
             Some(Look::Icon)
         };
         let node_info = self.node_check_info(&hit.path, cx);
-        let focus = HitFocus::of(self.selected == Some(ix), ring);
+        let focus = HitFocus::of(self.selected_drawn() == Some(ix), pass.ring);
         let hovered = self.hovered == Some(ix);
         let reveal_check =
-            hovered || any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
+            hovered || pass.any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
         let audition_state = hit.is_audio().then(|| {
             if self.audio_engine.is_playing_path(&path) {
                 CardAudition::Playing
@@ -1615,33 +1486,23 @@ impl StageSearch {
                 focus,
                 reveal_check,
                 show_similar,
-                stack_badge,
-                is_stack_member,
+                stack: role,
                 audition: audition_state,
                 scrub_index,
-                generation,
+                generation: pass.generation,
                 node_info,
-                roots,
-                state_entity,
+                roots: &pass.roots,
+                state_entity: &pass.state,
             },
             cx,
         ))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared list row builder for virtualized list rows and topic sections"
-    )]
     fn build_list_row_element(
         &mut self,
         ix: usize,
-        stack_badge: Option<(usize, usize, bool)>,
-        is_stack_member: bool,
-        ring: bool,
-        any_selected: bool,
-        generation: u64,
-        roots: &[PathBuf],
-        state_entity: &gpui_kit::Entity<crate::state::AppState>,
+        role: SlotRole,
+        pass: &Pass,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let hit = self.visible.get(ix)?.clone();
@@ -1653,10 +1514,10 @@ impl StageSearch {
             None
         };
         let node_info = self.node_check_info(&hit.path, cx);
-        let focus = HitFocus::of(self.selected == Some(ix), ring);
+        let focus = HitFocus::of(self.selected_drawn() == Some(ix), pass.ring);
         let hovered = self.hovered == Some(ix);
         let reveal_check =
-            hovered || any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
+            hovered || pass.any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
         let audition_state = hit.is_audio().then(|| {
             if self.audio_engine.is_playing_path(&path) {
                 CardAudition::Playing
@@ -1675,13 +1536,12 @@ impl StageSearch {
                 focus,
                 reveal_check,
                 show_similar,
-                stack_badge,
-                is_stack_member,
+                stack: role,
                 audition: audition_state,
-                generation,
+                generation: pass.generation,
                 node_info,
-                roots,
-                state_entity,
+                roots: &pass.roots,
+                state_entity: &pass.state,
             },
             cx,
         ))
@@ -1821,7 +1681,7 @@ impl StageSearch {
             .context_menu(move |menu, _, cx| {
                 build_hit_context_menu(menu, &menu_state, &menu_search, menu_node, &menu_path, cx)
             })
-            .when(ctx.is_stack_member, |row| {
+            .when(ctx.stack == SlotRole::Member, |row| {
                 row.pl_8()
                     .border_l_2()
                     .border_color(theme.primary.opacity(0.45))
@@ -1837,7 +1697,7 @@ impl StageSearch {
                 snippet_line,
                 cx,
             ))
-            .when_some(ctx.stack_badge, |row, (stack_id, count, expanded)| {
+            .when_some(ctx.stack.badge(), |row, (stack_id, count, expanded)| {
                 row.child(render_search_stack_badge(stack_id, count, expanded, cx))
             })
             .children(similar_btns)
@@ -1859,11 +1719,30 @@ fn render_list_size(size: u64, cx: &Context<StageSearch>) -> impl IntoElement {
         .child(size_text)
 }
 
-#[derive(Clone, Copy)]
-struct SlotDescriptor {
-    index: usize,
-    stack_badge: Option<(usize, usize, bool)>,
-    is_stack_member: bool,
+/// What every result of a frame is drawn with.
+struct Pass {
+    ring: bool,
+    any_selected: bool,
+    generation: u64,
+    roots: Vec<PathBuf>,
+    state: gpui_kit::Entity<crate::state::AppState>,
+}
+
+/// The grid of `count` results in a pane of this size.
+fn result_grid(
+    layout: SearchLayout,
+    pane: gpui_kit::Size<Pixels>,
+    count: usize,
+    scale: f32,
+) -> Grid {
+    match layout {
+        SearchLayout::Grid => {
+            let mut grid = Grid::with_minimum(pane, count, scale, CARD_MIN_WIDTH);
+            grid.row_height += CARD_EXTRA_CAPTION;
+            grid
+        }
+        SearchLayout::List => Grid::list(pane, count, LIST_ROW_HEIGHT),
+    }
 }
 
 fn render_list_audition(
@@ -1918,8 +1797,7 @@ struct CardCtx<'a> {
     focus: HitFocus,
     reveal_check: bool,
     show_similar: bool,
-    stack_badge: Option<(usize, usize, bool)>,
-    is_stack_member: bool,
+    stack: SlotRole,
     audition: Option<CardAudition>,
     scrub_index: Option<usize>,
     generation: u64,
@@ -1935,8 +1813,7 @@ struct RowCtx<'a> {
     focus: HitFocus,
     reveal_check: bool,
     show_similar: bool,
-    stack_badge: Option<(usize, usize, bool)>,
-    is_stack_member: bool,
+    stack: SlotRole,
     audition: Option<CardAudition>,
     generation: u64,
     node_info: Option<(NodeId, Check)>,
@@ -2002,14 +1879,14 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
                         .accent
                         .opacity(if theme.is_dark() { 0.6 } else { 0.7 }))
                 })
-                .when(ctx.is_stack_member, |frame| {
+                .when(ctx.stack == SlotRole::Member, |frame| {
                     frame.border_1().border_color(theme.primary.opacity(0.55))
                 })
                 .children(preview)
                 .when_some(check_overlay, |frame, check| {
                     frame.child(div().absolute().top_2().left_2().child(check))
                 })
-                .when_some(ctx.stack_badge, |frame, (stack_id, count, expanded)| {
+                .when_some(ctx.stack.badge(), |frame, (stack_id, count, expanded)| {
                     frame.child(
                         div()
                             .absolute()
@@ -2191,7 +2068,7 @@ fn render_list_meta(
 fn render_option_chip(
     id: &'static str,
     label: String,
-    on_clear: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -2921,7 +2798,8 @@ fn render_search_stack_badge(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            this.toggle_stack_expanded(stack_id, cx);
+            this.groups.toggle_stack(stack_id);
+            cx.notify();
         }))
         .child(Icon::new(Icons::Layers).size_3().text_color(if expanded {
             theme.primary_foreground
@@ -2940,74 +2818,6 @@ fn render_search_stack_badge(
                     theme.primary
                 })
                 .child(label),
-        )
-}
-
-fn render_search_topic_header(
-    section_id: usize,
-    label: String,
-    count: usize,
-    is_other: bool,
-    collapsed: bool,
-    cx: &Context<StageSearch>,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let count_text: SharedString = format!("{count}").into();
-    h_flex()
-        .id(("search-topic-header", section_id))
-        .test_support()
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .w_full()
-        .px_4()
-        .py_2()
-        .gap_2()
-        .items_center()
-        .border_b_1()
-        .border_color(theme.border.opacity(0.6))
-        .cursor_pointer()
-        .hover(move |s| s.bg(theme.muted.opacity(0.5)))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.toggle_topic_collapsed(section_id, cx);
-        }))
-        .child(
-            Icon::new(if collapsed {
-                Icons::ChevronRight
-            } else {
-                Icons::ChevronDown
-            })
-            .size_3p5()
-            .text_color(theme.muted_foreground),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if is_other {
-                    theme.muted_foreground
-                } else {
-                    theme.foreground
-                })
-                .child(label),
-        )
-        .child(
-            div()
-                .px_1p5()
-                .py_0p5()
-                .rounded_full()
-                .bg(if is_other {
-                    theme.muted
-                } else {
-                    theme.primary.opacity(0.14)
-                })
-                .font_features(TABULAR_FIGURES.clone())
-                .text_size(px(10.))
-                .text_color(if is_other {
-                    theme.muted_foreground
-                } else {
-                    theme.primary
-                })
-                .child(count_text),
         )
 }
 

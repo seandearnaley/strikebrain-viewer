@@ -225,6 +225,26 @@ fn a_file_of_the_old_one_folder_format_loads_as_one_folder() {
     assert_eq!(decode(rootless), Some(Saved::default()));
 }
 
+/// Linux names a file with any bytes. One folder JSON cannot hold must not
+/// stop the rest from being saved.
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_not_utf_8_is_left_out_and_the_rest_is_saved() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let odd = Path::new(std::ffi::OsStr::from_bytes(b"/odd-\xff")).to_owned();
+    let mut saved = full(Path::new("/work"));
+    let folders = saved.view.folders.clone();
+    saved.view.folders.insert(1, saved_folder(odd.clone()));
+    saved.view.current = Some(odd.join("a.txt"));
+    saved.view.top_row = Some(odd);
+
+    let back = decode(&encode(&saved).unwrap()).unwrap();
+    assert_eq!(back.view.folders, folders);
+    assert_eq!((back.view.current, back.view.top_row), (None, None));
+    assert_eq!(back.view.query, saved.view.query);
+}
+
 #[test]
 fn a_file_that_is_not_a_state_of_a_known_version_is_ignored() {
     let ok = encode(&full(Path::new("/p"))).unwrap();

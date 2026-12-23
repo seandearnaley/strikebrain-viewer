@@ -33,7 +33,8 @@ pub(super) type OpenFileFn = Rc<dyn Fn(PathBuf, &mut App)>;
 pub(super) type FilterExtFn = Rc<dyn Fn(String, &mut App)>;
 pub(super) type ExtSortFn = Rc<dyn Fn(ExtSortKey, &mut App)>;
 pub(super) type TopSortFn = Rc<dyn Fn(TopSortKey, &mut App)>;
-pub(super) type RowHoverFn = Rc<dyn Fn(Option<usize>, &mut App)>;
+/// A row, and whether the pointer came over it or left it.
+pub(super) type RowHoverFn = Rc<dyn Fn(usize, bool, &mut App)>;
 
 /// Sortable columns of the Extensions table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -420,7 +421,7 @@ fn render_extension_row(
                 })
                 .when(can_filter, Styled::cursor_pointer)
                 .hover(|s| s.bg(theme.muted))
-                .on_hover(move |&entered, _, cx| hover(entered.then_some(ix), cx))
+                .on_hover(move |&entered, _, cx| hover(ix, entered, cx))
                 .when(can_filter, |row| {
                     row.on_click(move |event, _, cx| {
                         if event.click_count() >= 2 {
@@ -702,7 +703,7 @@ fn render_top_file_row(
                 })
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.muted))
-                .on_hover(move |&entered, _, cx| hover(entered.then_some(ix), cx))
+                .on_hover(move |&entered, _, cx| hover(ix, entered, cx))
                 .on_click(move |_, _, cx| open(abs.clone(), cx))
                 .child(
                     div()

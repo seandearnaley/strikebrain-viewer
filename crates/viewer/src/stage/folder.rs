@@ -1,10 +1,11 @@
 //! The open folder's immediate children in display order. Both layouts borrow
 //! the engine's order directly unless a filter needs a subset of it.
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use explorer::{Direction, Explorer, Kind, NodeId, Sort, SortKey, format_size};
+use explorer::{Direction, Explorer, Kind, NodeId, Query, Sort, SortKey, format_size};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -515,4 +516,20 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
         .context_menu(move |menu, _, cx| {
             crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
         })
+}
+
+/// Whether the sidebar's filter would show the file at `path`, by its name
+/// and those of the folders above it up to its open folder, for a view whose
+/// files are not the tree's.
+pub(super) fn names_pass(query: &Query, roots: &[PathBuf], path: &Path) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let root = roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.as_os_str().len());
+    let above = root.and_then(|root| root.parent()).unwrap_or(Path::new(""));
+    let names = path.strip_prefix(above).unwrap_or(path);
+    query.matches_names(names.iter().map(OsStr::to_string_lossy))
 }

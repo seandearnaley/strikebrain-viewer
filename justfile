@@ -97,7 +97,7 @@ run:
 # Render key states of the app offscreen (GPUI's Metal renderer, no window)
 # to target/shots/*.png.
 shot:
-    STRIKEBRAIN_VIEWER_NULL_AUDIO=1 cargo test -p viewer --test shots
+    cargo test -p viewer --test shots
 
 # The builds take their icons from the pack: macOS its Assets.car and
 # .icns, Windows its .ico, Linux its hicolor icons. Needs macOS 26 and

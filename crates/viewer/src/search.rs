@@ -107,8 +107,7 @@ pub(crate) fn install_model(
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
-    actor::unload_store(store);
-    Journal::run(store, "model_install", None, cancel, |log| {
+    with_encoder_unloaded(store, "model_install", cancel, |log| {
         log.event(
             "model_setup",
             json!({"download": true, "profile": profile.id(), "include_media": include_media}),
@@ -130,8 +129,7 @@ pub(crate) fn install_media(
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
-    actor::unload_store(store);
-    Journal::run(store, "media_model_install", None, cancel, |log| {
+    with_encoder_unloaded(store, "media_model_install", cancel, |log| {
         log.event(
             "media_model_setup",
             json!({"download": true, "profile": profile.id()}),
@@ -143,6 +141,21 @@ pub(crate) fn install_media(
             });
         })
     })
+}
+
+/// Installs with no encoder holding the store's files, nor one left from the
+/// download: indexing or a search may start one meanwhile, and it knows only
+/// what was installed when it started.
+fn with_encoder_unloaded(
+    store: &Path,
+    task: &str,
+    cancel: &AtomicBool,
+    install: impl FnOnce(&Journal) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    actor::unload_store(store);
+    let installed = Journal::run(store, task, None, cancel, install);
+    actor::unload_store(store);
+    installed
 }
 
 pub(crate) fn store(state: Option<&crate::StateStore>) -> Option<PathBuf> {

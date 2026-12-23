@@ -79,6 +79,7 @@ pub fn open_main_window(
         smart_views: saved.smart_views,
         store,
         watch,
+        audio_output: crate::AudioOutput::System,
         opened_at: window_bounds.map(|bounds| bounds.get_bounds()),
         // Kept with or without an updater, so a window without one saves
         // them as they were.

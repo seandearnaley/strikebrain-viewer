@@ -104,22 +104,15 @@ impl ExplorerPanel {
             .child(kinds)
     }
 
+    /// How many files the filter shows, in closed folders too. When it shows
+    /// folders alone, how many rows.
     fn filter_match_count(&self, cx: &Context<Self>) -> Option<usize> {
-        self.state
-            .read(cx)
-            .explorer()
-            .filter(|explorer| explorer.is_filter_active())
-            .map(|explorer| {
-                let files = explorer
-                    .rows()
-                    .iter()
-                    .filter(|&&id| explorer.tree().is_file(id))
-                    .count();
-                if files > 0 {
-                    files
-                } else {
-                    explorer.rows().len()
-                }
+        let explorer = self.state.read(cx).explorer()?;
+        explorer
+            .is_filter_active()
+            .then(|| match explorer.visible_file_count() {
+                0 => explorer.rows().len(),
+                files => files,
             })
     }
 

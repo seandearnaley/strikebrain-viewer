@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use explorer::{
-    KindFilter, Query, SizeMetric, StorageId, StorageKind, StorageReport, StorageSlice,
-    format_storage_size,
+    SizeMetric, StorageId, StorageKind, StorageReport, StorageSlice, format_storage_size,
 };
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
@@ -25,12 +24,11 @@ use gpui_kit::{
     UniformListScrollHandle, container_query, div, prelude::*, px, uniform_list,
 };
 
-use super::StorageView;
 use super::charts::{ClearFilterFn, empty_chart, share_pct};
 use super::treemap;
+use super::{IndexedFiles, StorageView};
 use crate::row::file_icon;
-use crate::search::ModelProfile;
-use crate::search::graph::{cluster_topics, load_scope_centroids};
+use crate::search::graph::cluster_topics;
 use crate::search::slab::CentroidItem;
 use crate::theme::{StoragePalette, TABULAR_FIGURES};
 
@@ -55,14 +53,15 @@ pub(super) struct TopicTile {
     pub is_unindexed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TopicsKey {
-    root: PathBuf,
-    scope: PathBuf,
-    kind: KindFilter,
-    query: String,
-    profile: ModelProfile,
-    index_rev: u64,
+/// The tiles drawn last, with what they were made of. Finding the topics is
+/// slow: it is done again only when one of these changes, not on each frame.
+struct Drawn {
+    report: Arc<StorageReport>,
+    slice: Arc<StorageSlice>,
+    focus: StorageId,
+    metric: SizeMetric,
+    centroids: Arc<Vec<CentroidItem>>,
+    tiles: Arc<[TopicTile]>,
 }
 
 /// Owned state for the By Topic treemap mode inside [`StorageView`].
@@ -72,7 +71,8 @@ pub(super) struct TopicsState {
     pub(super) selected_topic: usize,
     pub(super) hovered_topic: Option<usize>,
     pub(super) breakdown_scroll: UniformListScrollHandle,
-    loaded_key: Option<TopicsKey>,
+    loaded_key: Option<IndexedFiles>,
+    drawn: Option<Drawn>,
     index_rev: u64,
     gen_id: u64,
     task: Option<Task<()>>,
@@ -87,6 +87,7 @@ impl TopicsState {
             hovered_topic: None,
             breakdown_scroll: UniformListScrollHandle::new(),
             loaded_key: None,
+            drawn: None,
             index_rev: 0,
             gen_id: 0,
             task: None,
@@ -95,7 +96,39 @@ impl TopicsState {
 
     pub(super) fn invalidate_index(&mut self) {
         self.index_rev = self.index_rev.wrapping_add(1);
-        self.loaded_key = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn tiles_drawn(&self) -> &Arc<[TopicTile]> {
+        &self.drawn.as_ref().expect("topics were drawn").tiles
+    }
+
+    fn tiles(
+        &mut self,
+        report: &Arc<StorageReport>,
+        slice: &Arc<StorageSlice>,
+        focus: StorageId,
+        metric: SizeMetric,
+    ) -> Arc<[TopicTile]> {
+        if let Some(drawn) = &self.drawn
+            && Arc::ptr_eq(&drawn.report, report)
+            && Arc::ptr_eq(&drawn.slice, slice)
+            && Arc::ptr_eq(&drawn.centroids, &self.centroids)
+            && (drawn.focus, drawn.metric) == (focus, metric)
+        {
+            return Arc::clone(&drawn.tiles);
+        }
+        let tiles: Arc<[TopicTile]> =
+            build_topic_tiles(report, slice, focus, metric, &self.centroids).into();
+        self.drawn = Some(Drawn {
+            report: Arc::clone(report),
+            slice: Arc::clone(slice),
+            focus,
+            metric,
+            centroids: Arc::clone(&self.centroids),
+            tiles: Arc::clone(&tiles),
+        });
+        tiles
     }
 }
 
@@ -235,63 +268,29 @@ fn collect_scope_files(
 
 impl StorageView {
     pub(super) fn ensure_topics_loaded(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.scan_root.clone() else {
+        let Some(key) = self.indexed_files(self.topics.index_rev, cx) else {
             return;
-        };
-        let scope = self
-            .report
-            .as_ref()
-            .map_or_else(|| root.clone(), |r| r.abs_path(self.selected));
-        let (kind, query_text) = {
-            let state = self.state.read(cx);
-            (state.kind(), state.query().to_owned())
-        };
-        let key = TopicsKey {
-            root: root.clone(),
-            scope: scope.clone(),
-            kind,
-            query: query_text.clone(),
-            profile: self.search_profile,
-            index_rev: self.topics.index_rev,
         };
         if self.topics.loaded_key.as_ref() == Some(&key) {
             return;
         }
-        self.topics.loaded_key = Some(key);
+        let was = self.topics.loaded_key.as_ref();
+        if !was.is_some_and(|was| key.is_newer(was)) {
+            // Other files altogether.
+            self.topics.centroids = Arc::default();
+        }
+        self.topics.loaded_key = Some(key.clone());
         self.topics.gen_id += 1;
         let gen_id = self.topics.gen_id;
         let Some(store) = self.search_store.clone() else {
             self.topics.loading = false;
-            self.topics.centroids = Arc::new(Vec::new());
+            self.topics.centroids = Arc::default();
             self.topics.task = None;
             return;
         };
-        let profile = self.search_profile;
         self.topics.loading = true;
         self.topics.task = Some(cx.spawn(async move |this, cx| {
-            let centroids = cx
-                .background_spawn(async move {
-                    let items =
-                        load_scope_centroids(&store, profile, std::slice::from_ref(&root), &scope)
-                            .unwrap_or_default();
-                    let parsed = Query::parse(&query_text);
-                    items
-                        .into_iter()
-                        .filter(|item| item.kind.matches_filter(kind))
-                        .filter(|item| {
-                            if parsed.is_empty() {
-                                return true;
-                            }
-                            let name = item
-                                .path
-                                .file_name()
-                                .unwrap_or(item.path.as_os_str())
-                                .to_string_lossy();
-                            parsed.matches(&name)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await;
+            let centroids = cx.background_spawn(async move { key.load(&store) }).await;
             let _alive = this.update(cx, |this, cx| {
                 if this.topics.gen_id != gen_id {
                     return;
@@ -315,14 +314,7 @@ impl StorageView {
     ) -> AnyElement {
         self.ensure_topics_loaded(cx);
         let scope_total = slice.size(report, self.selected).get(self.metric);
-        let tiles: Arc<[TopicTile]> = build_topic_tiles(
-            report,
-            slice,
-            self.selected,
-            self.metric,
-            &self.topics.centroids,
-        )
-        .into();
+        let tiles = self.topics.tiles(report, slice, self.selected, self.metric);
 
         if tiles.is_empty() {
             self.topics.selected_topic = 0;
@@ -529,8 +521,9 @@ fn render_topic_tile(
         .cursor_pointer()
         .on_hover(move |&entered, _, cx| {
             hover_entity.update(cx, |this, cx| {
-                this.topics.hovered_topic = entered.then_some(ix);
-                cx.notify();
+                if super::point(&mut this.topics.hovered_topic, ix, entered) {
+                    cx.notify();
+                }
             });
         })
         .on_click(move |_, _, cx| {
@@ -777,13 +770,13 @@ mod tests {
 
     use explorer::{SizeMetric, StorageFilter, StorageId, scan_storage};
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::build_topic_tiles;
     use crate::search::MediaKind;
     use crate::search::backend::WIDTH;
     use crate::search::slab::CentroidItem;
-    use crate::{AppView, FolderLayout, Launch, Session, StageView};
+    use crate::{FolderLayout, Session, StageView};
 
     fn axis_vec(axis: usize) -> [f32; WIDTH] {
         let mut v = [0.0_f32; WIDTH];
@@ -887,22 +880,12 @@ mod tests {
         )
         .unwrap();
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
         let session = Session {
             search_dir: Some(store.path().to_owned()),
             folder_layout: FolderLayout::Storage,
             ..Session::default()
         };
-        let window_handle = cx.add_window(|window, cx| {
-            window.resize(size(px(1100.), px(720.)));
-            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
-        });
-        cx.run_until_parked();
-        let view = window_handle.root(cx).unwrap();
-        let handle = *window_handle;
+        let (handle, view) = crate::testing::open_app(cx, root, session);
 
         let root_row = cx.read_entity(&view, |v, cx| {
             v.state().read(cx).explorer().unwrap().rows()[0].index()

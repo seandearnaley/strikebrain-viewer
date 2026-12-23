@@ -10,6 +10,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, ScrollDelta, TestAppContext, WindowBounds, point, px,
     size,
 };
+use tempfile::TempDir;
 use viewer::keys::{SelectAllFiles, ToggleShowIgnored};
 use viewer::{
     AppState, AppView, Launch, SAVE_DELAY, Saved, StageView, StateStore, open_main_window,
@@ -59,6 +60,16 @@ fn folder_part(state_file: &str) -> &str {
     state_file
         .split_once("\"window\"")
         .map_or(state_file, |(folder, _)| folder)
+}
+
+/// A folder of three files, and a state file holding a view of it with all
+/// three checked.
+fn three_checked_store(cx: &mut TestAppContext) -> (TempDir, TempDir, StateStore) {
+    let dir = folder(&[("a.txt", "a"), ("b.txt", "b"), ("c.txt", "c")]);
+    let state_dir = tempfile::tempdir().expect("a temporary folder");
+    let store = StateStore::at(state_dir.path().join("state.json"));
+    save_three_checked(cx, dir.path(), &store);
+    (dir, state_dir, store)
 }
 
 /// Opens `dir`, checks every file, quits: the state file then holds a
@@ -225,6 +236,31 @@ fn quitting_and_reopening_returns_the_same_view(cx: &mut TestAppContext) {
     assert_eq!(after, before);
     assert_eq!(read(&mut cx, &view, AppState::selected_count), 3);
     cx.quit();
+}
+
+#[gpui_kit::test]
+fn quitting_before_a_launch_with_a_file_is_planned_keeps_the_saved_view(cx: &mut TestAppContext) {
+    let (dir, _state_dir, store) = three_checked_store(cx);
+    let loose = folder(&[("loose.txt", "loose")]);
+    let before = saved(store.path());
+
+    let mut cx = cx.new_app();
+    let file = loose.path().join("loose.txt");
+    let (_, view) = launch_unsettled(&mut cx, &[&file], &StateStore::at(store.path()));
+    // Something to save, so the quit writes.
+    view.update(&mut cx, |view, cx| {
+        view.state().update(cx, |state, cx| {
+            state.toggle_related(cx);
+        });
+    });
+    cx.quit();
+
+    let after = saved(store.path());
+    assert_eq!(after.view, before.view);
+    assert_eq!(
+        after.view.folders[0].path,
+        explorer::canonical(dir.path()).unwrap()
+    );
 }
 
 #[gpui_kit::test]

@@ -111,14 +111,8 @@ impl SizePair {
 pub struct StorageProgress {
     /// Total entries visited so far (files + folders).
     pub items_seen: u64,
-    /// Files measured so far.
-    pub files_seen: u64,
-    /// Folders discovered so far.
-    pub folders_seen: u64,
     /// Running logical and allocated byte totals measured so far.
     pub size: SizePair,
-    /// Whether the walk has ended and final report assembly is running.
-    pub finalizing: bool,
 }
 
 /// Exclusive primary category for every file so the partition sums to 100%.
@@ -282,51 +276,28 @@ impl StorageBuckets {
     }
 }
 
-/// Partition of a node's bytes by sidebar [`KindFilter`] modality.
-///
-/// Known binary formats ([`crate::BINARY_EXTENSIONS`]) are counted in
-/// [`StorageNode::size`] (`KindFilter::All`) and omitted from all four fields.
+/// Bytes by content kind, in the slots of [`kind_filter_index`], and within
+/// each by visibility. Known binary formats ([`crate::BINARY_EXTENSIONS`])
+/// are in none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StorageKinds {
-    /// Image files ([`crate::IMAGE_EXTENSIONS`]).
-    pub images: SizePair,
-    /// Audio files ([`crate::AUDIO_EXTENSIONS`]).
-    pub audio: SizePair,
-    /// Video files ([`crate::VIDEO_EXTENSIONS`]).
-    pub video: SizePair,
-    /// Text and source files (neither media nor known binary formats).
-    pub text: SizePair,
+struct KindBuckets([StorageBuckets; KIND_SLOTS]);
+
+impl KindBuckets {
+    fn add(&mut self, slot: Option<u8>, bucket: HiddenBucket, size: SizePair) {
+        if let Some(slot) = slot {
+            self.0[usize::from(slot)].add(bucket, size);
+        }
+    }
+
+    /// The bytes of `kind`; none for [`KindFilter::All`], which has no slot.
+    fn of(&self, kind: KindFilter) -> StorageBuckets {
+        kind_filter_index(kind).map_or_else(StorageBuckets::default, |slot| self.0[slot])
+    }
 }
 
-impl StorageKinds {
-    /// Returns the bytes matching `kind`, using `total` for [`KindFilter::All`].
-    #[must_use]
-    pub const fn size_for(self, total: SizePair, kind: KindFilter) -> SizePair {
-        match kind {
-            KindFilter::All => total,
-            KindFilter::Images => self.images,
-            KindFilter::Audio => self.audio,
-            KindFilter::Video => self.video,
-            KindFilter::Text => self.text,
-        }
-    }
-
-    const fn add_slot(&mut self, slot: Option<u8>, size: SizePair) {
-        match slot {
-            Some(0) => self.images.add_assign(size),
-            Some(1) => self.audio.add_assign(size),
-            Some(2) => self.video.add_assign(size),
-            Some(3) => self.text.add_assign(size),
-            _ => {}
-        }
-    }
-
-    const fn add_assign(&mut self, other: Self) {
-        self.images.add_assign(other.images);
-        self.audio.add_assign(other.audio);
-        self.video.add_assign(other.video);
-        self.text.add_assign(other.text);
-    }
+/// Whether a file in this content slot passes `kind`.
+fn slot_passes(slot: Option<u8>, kind: KindFilter) -> bool {
+    kind_filter_index(kind).is_none_or(|wanted| slot.map(usize::from) == Some(wanted))
 }
 
 fn kind_slot_for_ext(ext: &str) -> Option<u8> {
@@ -404,14 +375,14 @@ pub struct StorageNode {
     pub size: SizePair,
     /// Mutually exclusive partition of `size` by visibility.
     pub buckets: StorageBuckets,
-    /// Partition of `size` by sidebar content kind.
-    pub kinds: StorageKinds,
     /// Total file (and symlink) count in this subtree.
     pub files: u64,
     /// Total descendant folder count (excluding self).
     pub folders: u64,
     /// Hidden classification of this node itself.
     pub flags: HiddenFlags,
+    /// A file's content slot ([`kind_filter_index`]).
+    slot: Option<u8>,
     children: Range<usize>,
 }
 
@@ -451,6 +422,8 @@ pub struct StorageReport {
     root: PathBuf,
     nodes: Vec<StorageNode>,
     child_ids: Vec<StorageId>,
+    /// What each `[N Files]` group holds by kind, in id order.
+    groups: Vec<(StorageId, Box<KindBuckets>)>,
     extensions: Vec<ExtensionStat>,
     top_allocated: Vec<TopFile>,
     top_logical: Vec<TopFile>,
@@ -741,7 +714,6 @@ where
         root_error: Mutex::new(None),
         snapshot: Mutex::new(SnapshotGate {
             next_due: Instant::now() + FIRST_SNAPSHOT_DELAY,
-            emitted_any: false,
             callback: on_snapshot,
         }),
     };
@@ -764,7 +736,6 @@ where
         return Err(ScanError::Cancelled);
     }
 
-    shared.counters.finalizing.store(true, Ordering::Relaxed);
     let state = shared
         .state
         .into_inner()
@@ -789,8 +760,6 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
     buckets.add(flags.bucket(), size);
     let ext = ext_of(&name);
     let slot = kind_slot_for_ext(&ext);
-    let mut kinds = StorageKinds::default();
-    kinds.add_slot(slot, size);
     let top = TopFile {
         rel_path: Arc::clone(&name),
         name: Arc::clone(&name),
@@ -814,13 +783,14 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
             kind: StorageKind::File,
             size,
             buckets,
-            kinds,
             files: 1,
             folders: 0,
             flags,
+            slot,
             children: 0..0,
         }],
         child_ids: Vec::new(),
+        groups: Vec::new(),
         extensions: vec![ExtensionStat {
             ext,
             size,
@@ -944,24 +914,18 @@ fn push_dir_ignore(
 #[derive(Default)]
 struct Counters {
     items: AtomicU64,
-    files: AtomicU64,
-    folders: AtomicU64,
     allocated: AtomicU64,
     logical: AtomicU64,
-    finalizing: AtomicBool,
 }
 
 impl Counters {
     fn snapshot(&self) -> StorageProgress {
         StorageProgress {
             items_seen: self.items.load(Ordering::Relaxed),
-            files_seen: self.files.load(Ordering::Relaxed),
-            folders_seen: self.folders.load(Ordering::Relaxed),
             size: SizePair {
                 logical: self.logical.load(Ordering::Relaxed),
                 allocated: self.allocated.load(Ordering::Relaxed),
             },
-            finalizing: self.finalizing.load(Ordering::Relaxed),
         }
     }
 }
@@ -979,7 +943,6 @@ struct WorkQueue {
 
 struct SnapshotGate<F> {
     next_due: Instant,
-    emitted_any: bool,
     callback: F,
 }
 
@@ -1003,13 +966,18 @@ struct DirData {
     flags: HiddenFlags,
     unreadable: bool,
     own_buckets: StorageBuckets,
-    own_kinds: StorageKinds,
     own_files: u64,
     child_dirs: Vec<usize>,
     top_direct: Vec<DirectFile>,
-    remainder_buckets: StorageBuckets,
-    remainder_kinds: StorageKinds,
-    remainder_count: u64,
+    remainder: Option<Remainder>,
+}
+
+/// The direct files of a folder past those shown on their own.
+#[derive(Clone, Debug, Default)]
+struct Remainder {
+    count: u64,
+    buckets: StorageBuckets,
+    kinds: Box<KindBuckets>,
 }
 
 impl DirData {
@@ -1020,13 +988,10 @@ impl DirData {
             flags: HiddenFlags::NONE,
             unreadable: false,
             own_buckets: StorageBuckets::default(),
-            own_kinds: StorageKinds::default(),
             own_files: 0,
             child_dirs: Vec::new(),
             top_direct: Vec::new(),
-            remainder_buckets: StorageBuckets::default(),
-            remainder_kinds: StorageKinds::default(),
-            remainder_count: 0,
+            remainder: None,
         }
     }
 
@@ -1037,13 +1002,10 @@ impl DirData {
             flags,
             unreadable: false,
             own_buckets: StorageBuckets::default(),
-            own_kinds: StorageKinds::default(),
             own_files: 0,
             child_dirs: Vec::new(),
             top_direct: Vec::new(),
-            remainder_buckets: StorageBuckets::default(),
-            remainder_kinds: StorageKinds::default(),
-            remainder_count: 0,
+            remainder: None,
         }
     }
 }
@@ -1110,8 +1072,6 @@ struct WorkerStats {
     #[cfg(target_os = "macos")]
     bulk_buf: Vec<u8>,
     items: u64,
-    files: u64,
-    folders: u64,
     size: SizePair,
     last_flush: Instant,
 }
@@ -1128,8 +1088,6 @@ impl Default for WorkerStats {
             #[cfg(target_os = "macos")]
             bulk_buf: Vec::new(),
             items: 0,
-            files: 0,
-            folders: 0,
             size: SizePair::default(),
             last_flush: Instant::now(),
         }
@@ -1251,7 +1209,6 @@ impl WorkerStats {
                 }
             }
         }
-        self.files += 1;
         self.items += 1;
         self.size.add_assign(size);
         kind_slot
@@ -1265,8 +1222,6 @@ impl WorkerStats {
     ) {
         if self.items > 0 {
             counters.items.fetch_add(self.items, Ordering::Relaxed);
-            counters.files.fetch_add(self.files, Ordering::Relaxed);
-            counters.folders.fetch_add(self.folders, Ordering::Relaxed);
             counters
                 .allocated
                 .fetch_add(self.size.allocated, Ordering::Relaxed);
@@ -1277,8 +1232,6 @@ impl WorkerStats {
                 atom.fetch_add(self.items, Ordering::Relaxed);
             }
             self.items = 0;
-            self.files = 0;
-            self.folders = 0;
             self.size = SizePair::default();
         }
         merge_ext_map(&mut state.ext_map, &mut self.ext_map);
@@ -1447,12 +1400,9 @@ fn finish_work_item<F>(shared: &SharedScan<'_, F>) {
 
 struct ScannedDir {
     own_buckets: StorageBuckets,
-    own_kinds: StorageKinds,
     own_files: u64,
     top_direct: Vec<DirectFile>,
-    remainder_buckets: StorageBuckets,
-    remainder_kinds: StorageKinds,
-    remainder_count: u64,
+    remainder: Option<Remainder>,
     subdirs: Vec<PendingSubdir>,
 }
 
@@ -1496,7 +1446,6 @@ fn scan_dir(
 
     let mut path_buf = dir_path.to_path_buf();
     let mut own_buckets = StorageBuckets::default();
-    let mut own_kinds = StorageKinds::default();
     let mut own_files = 0_u64;
     let mut direct_files = DirectTracker::default();
     let mut subdirs = Vec::new();
@@ -1527,7 +1476,6 @@ fn scan_dir(
                 flags,
                 ignore: child_ignore,
             });
-            totals.folders += 1;
             totals.items += 1;
         } else {
             let measured = entry
@@ -1537,7 +1485,6 @@ fn scan_dir(
             own_buckets.add(flags.bucket(), size);
             own_files += 1;
             let kind_slot = totals.record_file(parent_rel, &entry.name, size, flags);
-            own_kinds.add_slot(kind_slot, size);
             direct_files.push(DirectFile {
                 name: Arc::from(entry.name.as_str()),
                 size,
@@ -1550,12 +1497,9 @@ fn scan_dir(
 
     Ok(ScannedDir {
         own_buckets,
-        own_kinds,
         own_files,
         top_direct: direct_files.top,
-        remainder_buckets: direct_files.remainder_buckets,
-        remainder_kinds: direct_files.remainder_kinds,
-        remainder_count: direct_files.remainder_count,
+        remainder: direct_files.remainder,
         subdirs,
     })
 }
@@ -1581,9 +1525,7 @@ fn classify_entry(
 #[derive(Default)]
 struct DirectTracker {
     top: Vec<DirectFile>,
-    remainder_buckets: StorageBuckets,
-    remainder_kinds: StorageKinds,
-    remainder_count: u64,
+    remainder: Option<Remainder>,
 }
 
 impl DirectTracker {
@@ -1605,9 +1547,11 @@ impl DirectTracker {
     }
 
     fn fold_remainder(&mut self, file: &DirectFile) {
-        self.remainder_buckets.add(file.flags.bucket(), file.size);
-        self.remainder_kinds.add_slot(file.kind_slot, file.size);
-        self.remainder_count += 1;
+        let remainder = self.remainder.get_or_insert_default();
+        let bucket = file.flags.bucket();
+        remainder.count += 1;
+        remainder.buckets.add(bucket, file.size);
+        remainder.kinds.add(file.kind_slot, bucket, file.size);
     }
 }
 
@@ -1650,12 +1594,9 @@ fn commit_dir_result<F>(
                 }
                 let dir = &mut state.dirs[dir_id];
                 dir.own_buckets = scanned.own_buckets;
-                dir.own_kinds = scanned.own_kinds;
                 dir.own_files = scanned.own_files;
                 dir.top_direct = scanned.top_direct;
-                dir.remainder_buckets = scanned.remainder_buckets;
-                dir.remainder_kinds = scanned.remainder_kinds;
-                dir.remainder_count = scanned.remainder_count;
+                dir.remainder = scanned.remainder;
                 dir.child_dirs = child_ids;
             }
             Err(err) if dir_id == ROOT_KEY => {
@@ -1714,7 +1655,6 @@ fn maybe_emit_snapshot<F: FnMut(StorageReport, StorageProgress) + Send>(
         .clone();
     if let Ok(report) = build_report(&shared.root, cloned) {
         (gate.callback)(report, progress);
-        gate.emitted_any = true;
     }
     let elapsed = start.elapsed();
     let interval = (elapsed * 8).clamp(MIN_SNAPSHOT_INTERVAL, MAX_SNAPSHOT_INTERVAL);
@@ -1724,12 +1664,17 @@ fn maybe_emit_snapshot<F: FnMut(StorageReport, StorageProgress) + Send>(
 fn build_report(root: &Path, mut state: ScanState) -> Result<StorageReport, ScanError> {
     let order = bfs_order(&state.dirs);
     let rolled = rollup_totals(&state.dirs, &order);
-    let (nodes, child_ids) = emit_nodes(&mut state.dirs, &order, &rolled)?;
+    let Emitted {
+        nodes,
+        child_ids,
+        groups,
+    } = emit_nodes(&mut state.dirs, &order, &rolled)?;
     state.unreadable.sort();
     Ok(StorageReport {
         root: root.to_path_buf(),
         nodes,
         child_ids,
+        groups,
         extensions: state.ext_map.into_values().collect(),
         top_allocated: finish_top(state.top_alloc),
         top_logical: finish_top(state.top_logic),
@@ -1754,7 +1699,6 @@ fn bfs_order(dirs: &[DirData]) -> Vec<usize> {
 
 struct RolledTotals {
     buckets: Vec<StorageBuckets>,
-    kinds: Vec<StorageKinds>,
     files: Vec<u64>,
     folders: Vec<u64>,
 }
@@ -1762,163 +1706,141 @@ struct RolledTotals {
 fn rollup_totals(dirs: &[DirData], order: &[usize]) -> RolledTotals {
     let dir_count = dirs.len();
     let mut buckets = vec![StorageBuckets::default(); dir_count];
-    let mut kinds = vec![StorageKinds::default(); dir_count];
     let mut files = vec![0_u64; dir_count];
     let mut folders = vec![0_u64; dir_count];
     for &key in order.iter().rev() {
         let dir = &dirs[key];
         let mut b = dir.own_buckets;
-        let mut k = dir.own_kinds;
         let mut f = dir.own_files;
         let mut sub_folders = 0_u64;
         for &child_key in &dir.child_dirs {
             b.add_assign(buckets[child_key]);
-            k.add_assign(kinds[child_key]);
             f += files[child_key];
             sub_folders += 1 + folders[child_key];
         }
         buckets[key] = b;
-        kinds[key] = k;
         files[key] = f;
         folders[key] = sub_folders;
     }
     RolledTotals {
         buckets,
-        kinds,
         files,
         folders,
     }
+}
+
+#[derive(Default)]
+struct Emitted {
+    nodes: Vec<StorageNode>,
+    child_ids: Vec<StorageId>,
+    groups: Vec<(StorageId, Box<KindBuckets>)>,
 }
 
 fn emit_nodes(
     dirs: &mut [DirData],
     order: &[usize],
     rolled: &RolledTotals,
-) -> Result<(Vec<StorageNode>, Vec<StorageId>), ScanError> {
-    let dir_count = dirs.len();
-    let mut nodes: Vec<StorageNode> = Vec::with_capacity(dir_count);
-    let mut child_ids: Vec<StorageId> = Vec::new();
-    let mut dir_to_node = vec![StorageId::ROOT; dir_count];
-
-    let root_kind = dir_kind(dirs[ROOT_KEY].unreadable);
-    dir_to_node[ROOT_KEY] = push_node(
-        &mut nodes,
-        None,
-        Arc::clone(&dirs[ROOT_KEY].name),
-        Arc::clone(&dirs[ROOT_KEY].rel_path),
-        root_kind,
-        rolled.buckets[ROOT_KEY],
-        rolled.kinds[ROOT_KEY],
-        rolled.files[ROOT_KEY],
-        rolled.folders[ROOT_KEY],
-        dirs[ROOT_KEY].flags,
-    )?;
-
+) -> Result<Emitted, ScanError> {
+    let mut out = Emitted::default();
+    let mut dir_to_node = vec![StorageId::ROOT; dirs.len()];
+    dir_to_node[ROOT_KEY] = push_node(&mut out.nodes, dir_node(dirs, ROOT_KEY, None, rolled))?;
     for &key in order {
-        let parent_id = dir_to_node[key];
-        let start = child_ids.len();
-        for i in 0..dirs[key].child_dirs.len() {
-            let child_key = dirs[key].child_dirs[i];
-            let child_node_id = push_node(
-                &mut nodes,
-                Some(parent_id),
-                Arc::clone(&dirs[child_key].name),
-                Arc::clone(&dirs[child_key].rel_path),
-                dir_kind(dirs[child_key].unreadable),
-                rolled.buckets[child_key],
-                rolled.kinds[child_key],
-                rolled.files[child_key],
-                rolled.folders[child_key],
-                dirs[child_key].flags,
-            )?;
-            dir_to_node[child_key] = child_node_id;
-            child_ids.push(child_node_id);
+        let parent = dir_to_node[key];
+        let start = out.child_ids.len();
+        for &child_key in &dirs[key].child_dirs {
+            let node = dir_node(dirs, child_key, Some(parent), rolled);
+            dir_to_node[child_key] = push_node(&mut out.nodes, node)?;
+            out.child_ids.push(dir_to_node[child_key]);
         }
-        let parent_rel = Arc::clone(&dirs[key].rel_path);
-        let top_direct = std::mem::take(&mut dirs[key].top_direct);
-        let remainder_buckets = dirs[key].remainder_buckets;
-        let remainder_kinds = dirs[key].remainder_kinds;
-        let remainder_count = dirs[key].remainder_count;
-        emit_direct_files(
-            &mut nodes,
-            &mut child_ids,
-            parent_id,
-            &parent_rel,
-            top_direct,
-            remainder_buckets,
-            remainder_kinds,
-            remainder_count,
-        )?;
-        nodes[parent_id.index()].children = start..child_ids.len();
+        emit_direct_files(&mut out, parent, &mut dirs[key])?;
+        out.nodes[parent.index()].children = start..out.child_ids.len();
     }
-    Ok((nodes, child_ids))
+    Ok(out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "emits direct file and synthetic group nodes for one parent folder"
-)]
-fn emit_direct_files(
-    nodes: &mut Vec<StorageNode>,
-    child_ids: &mut Vec<StorageId>,
-    parent_id: StorageId,
-    parent_rel: &str,
-    mut direct: Vec<DirectFile>,
-    remainder_buckets: StorageBuckets,
-    remainder_kinds: StorageKinds,
-    remainder_count: u64,
-) -> Result<(), ScanError> {
-    direct.sort_by(file_order);
-    for f in direct {
-        let rel = join_rel(parent_rel, &f.name);
-        let mut buckets = StorageBuckets::default();
-        buckets.add(f.flags.bucket(), f.size);
-        let mut kinds = StorageKinds::default();
-        kinds.add_slot(f.kind_slot, f.size);
-        child_ids.push(push_node(
-            nodes,
-            Some(parent_id),
-            f.name,
-            rel,
-            StorageKind::File,
-            buckets,
-            kinds,
-            1,
-            0,
-            f.flags,
-        )?);
+fn dir_node(
+    dirs: &[DirData],
+    key: usize,
+    parent: Option<StorageId>,
+    rolled: &RolledTotals,
+) -> NewNode {
+    let dir = &dirs[key];
+    NewNode {
+        parent,
+        name: Arc::clone(&dir.name),
+        rel_path: Arc::clone(&dir.rel_path),
+        kind: dir_kind(dir.unreadable),
+        buckets: rolled.buckets[key],
+        files: rolled.files[key],
+        folders: rolled.folders[key],
+        flags: dir.flags,
+        slot: None,
     }
-    if remainder_count > 0 {
-        let group_name: Arc<str> = if remainder_count == 1 {
-            Arc::from("[1 File]")
-        } else {
-            Arc::from(format!("[{remainder_count} Files]"))
+}
+
+/// The files directly in one folder: the largest on their own, then the rest
+/// as a group.
+fn emit_direct_files(
+    out: &mut Emitted,
+    parent: StorageId,
+    dir: &mut DirData,
+) -> Result<(), ScanError> {
+    let mut direct = std::mem::take(&mut dir.top_direct);
+    direct.sort_by(file_order);
+    for file in direct {
+        let mut buckets = StorageBuckets::default();
+        buckets.add(file.flags.bucket(), file.size);
+        let node = NewNode {
+            parent: Some(parent),
+            rel_path: join_rel(&dir.rel_path, &file.name),
+            name: file.name,
+            kind: StorageKind::File,
+            buckets,
+            files: 1,
+            folders: 0,
+            flags: file.flags,
+            slot: file.kind_slot,
         };
-        let group_flags = if remainder_buckets.git.allocated > 0
-            || remainder_buckets.git.logical > 0
-        {
-            HiddenFlags::GIT_INTERNAL
-        } else if remainder_buckets.ignored.allocated > 0 || remainder_buckets.ignored.logical > 0 {
-            HiddenFlags::IGNORED
-        } else if remainder_buckets.dotfile.allocated > 0 || remainder_buckets.dotfile.logical > 0 {
-            HiddenFlags::DOTFILE
-        } else {
-            HiddenFlags::NONE
+        out.child_ids.push(push_node(&mut out.nodes, node)?);
+    }
+    if let Some(rest) = dir.remainder.take() {
+        let name = match rest.count {
+            1 => Arc::from("[1 File]"),
+            count => Arc::from(format!("[{count} Files]")),
         };
-        child_ids.push(push_node(
-            nodes,
-            Some(parent_id),
-            group_name,
-            Arc::from(""),
-            StorageKind::FileGroup,
-            remainder_buckets,
-            remainder_kinds,
-            remainder_count,
-            0,
-            group_flags,
-        )?);
+        let node = NewNode {
+            parent: Some(parent),
+            name,
+            rel_path: Arc::from(""),
+            kind: StorageKind::FileGroup,
+            buckets: rest.buckets,
+            files: rest.count,
+            folders: 0,
+            flags: group_flags(rest.buckets),
+            slot: None,
+        };
+        let id = push_node(&mut out.nodes, node)?;
+        out.child_ids.push(id);
+        out.groups.push((id, rest.kinds));
     }
     Ok(())
+}
+
+/// How a group is marked: as its files are where they are all alike, and as
+/// nothing in particular where they are not.
+fn group_flags(buckets: StorageBuckets) -> HiddenFlags {
+    let total = buckets.total();
+    if total == SizePair::default() {
+        HiddenFlags::NONE
+    } else if buckets.git == total {
+        HiddenFlags::GIT_INTERNAL
+    } else if buckets.ignored == total {
+        HiddenFlags::IGNORED
+    } else if buckets.dotfile == total {
+        HiddenFlags::DOTFILE
+    } else {
+        HiddenFlags::NONE
+    }
 }
 
 fn dir_kind(unreadable: bool) -> StorageKind {
@@ -1937,36 +1859,34 @@ fn join_rel(parent_rel: &str, name: &str) -> Arc<str> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "node constructor maps directly to StorageNode fields"
-)]
-fn push_node(
-    nodes: &mut Vec<StorageNode>,
+/// A [`StorageNode`] before it has an id, children or a total.
+struct NewNode {
     parent: Option<StorageId>,
     name: Arc<str>,
     rel_path: Arc<str>,
     kind: StorageKind,
     buckets: StorageBuckets,
-    kinds: StorageKinds,
     files: u64,
     folders: u64,
     flags: HiddenFlags,
-) -> Result<StorageId, ScanError> {
+    slot: Option<u8>,
+}
+
+fn push_node(nodes: &mut Vec<StorageNode>, node: NewNode) -> Result<StorageId, ScanError> {
     let raw = u32::try_from(nodes.len()).map_err(|_| TreeError::TooLarge)?;
     let id = StorageId::new(raw);
     nodes.push(StorageNode {
         id,
-        parent,
-        name,
-        rel_path,
-        kind,
-        size: buckets.total(),
-        buckets,
-        kinds,
-        files,
-        folders,
-        flags,
+        parent: node.parent,
+        name: node.name,
+        rel_path: node.rel_path,
+        kind: node.kind,
+        size: node.buckets.total(),
+        buckets: node.buckets,
+        files: node.files,
+        folders: node.folders,
+        flags: node.flags,
+        slot: node.slot,
         children: 0..0,
     });
     Ok(id)
@@ -2091,7 +2011,10 @@ mod tests {
         assert_eq!(group.name.as_ref(), "[5 Files]");
         assert_eq!(group.files, 5);
         assert_eq!(group.size.logical, 1 + 2 + 3 + 4 + 5);
-        assert_eq!(group.kinds.text.logical, 1 + 2 + 3 + 4 + 5);
+        assert_eq!(
+            report.group_buckets(group, KindFilter::Text).total(),
+            group.size
+        );
     }
 
     #[test]
@@ -2118,7 +2041,7 @@ mod tests {
             kind_slot: None,
         });
         assert_eq!(tracker.top[0].name.as_ref(), "huge_sparse.img");
-        assert_eq!(tracker.remainder_count, 1);
+        assert_eq!(tracker.remainder.unwrap().count, 1);
     }
 
     #[cfg(unix)]
@@ -2158,11 +2081,18 @@ mod tests {
     fn tracks_per_kind_totals_and_top_files() {
         let dir = make_mixed_fixture();
         let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
-        let root = report.node(StorageId::ROOT);
-        assert_eq!(root.kinds.images.logical, 1200);
-        assert_eq!(root.kinds.audio.logical, 2400);
-        assert_eq!(root.kinds.video.logical, 3600);
-        assert_eq!(root.kinds.text.logical, 800 + 8); // main.rs + .gitignore
+        let size_of = |kind| {
+            let filter = StorageFilter {
+                kind,
+                ..StorageFilter::default()
+            };
+            let slice = report.slice(&filter);
+            slice.size(&report, StorageId::ROOT).logical
+        };
+        assert_eq!(size_of(KindFilter::Images), 1200);
+        assert_eq!(size_of(KindFilter::Audio), 2400);
+        assert_eq!(size_of(KindFilter::Video), 3600);
+        assert_eq!(size_of(KindFilter::Text), 800 + 8); // main.rs + .gitignore
 
         assert_eq!(
             report.top_files_for(SizeMetric::Logical, KindFilter::Images)[0]
@@ -2277,6 +2207,165 @@ mod tests {
         assert!(!ign_text_slice.is_visible(&report, target_id));
     }
 
+    /// Files of every sort in every bucket, more of them in one folder than
+    /// it shows on their own: name, size, bucket, kind.
+    fn every_sort() -> Vec<(String, usize, HiddenBucket, KindFilter)> {
+        use HiddenBucket::{Dotfile, Ignored, Visible};
+        use KindFilter::{Audio, Images, Text};
+        let mut files = vec![
+            (".gitignore".to_owned(), 13, Dotfile, Text),
+            ("target/shot.png".to_owned(), 5_000, Ignored, Images),
+            ("target/log.txt".to_owned(), 300, Ignored, Text),
+            ("src/main.rs".to_owned(), 900, Visible, Text),
+            ("src/logo.png".to_owned(), 70, Visible, Images),
+            (".notes/plan.md".to_owned(), 40, Dotfile, Text),
+            // Ignored, though the folder it is in is only hidden.
+            (".notes/target/old.md".to_owned(), 600, Ignored, Text),
+        ];
+        // The largest are shown; what is left mixes kinds and buckets.
+        let shown = (0..MAX_DIRECT_FILES).map(|n| format!("many/big_{n:02}.wav"));
+        files.extend(shown.map(|name| (name, 2_000, Visible, Audio)));
+        files.extend([
+            ("many/a.rs".to_owned(), 11, Visible, Text),
+            ("many/b.png".to_owned(), 13, Visible, Images),
+            ("many/.c.rs".to_owned(), 17, Dotfile, Text),
+        ]);
+        files
+    }
+
+    fn write_every_sort() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, size, ..) in every_sort() {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![b'x'; size]).unwrap();
+        }
+        fs::write(dir.path().join(".gitignore"), "target/\n#####").unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_kind_and_a_bucket_together_count_the_files_that_are_both() {
+        let dir = write_every_sort();
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let files = every_sort();
+        let buckets = [
+            HiddenBucket::Visible,
+            HiddenBucket::Ignored,
+            HiddenBucket::Git,
+            HiddenBucket::Dotfile,
+        ];
+        let kinds = [
+            KindFilter::All,
+            KindFilter::Images,
+            KindFilter::Audio,
+            KindFilter::Video,
+            KindFilter::Text,
+        ];
+        for kind in kinds {
+            for bucket in buckets.map(Some).into_iter().chain([None]) {
+                let filter = StorageFilter {
+                    bucket,
+                    kind,
+                    ..StorageFilter::default()
+                };
+                let sum_in = |wanted: Option<HiddenBucket>| {
+                    let both = files.iter().filter(|(.., b, k)| {
+                        wanted.is_none_or(|wanted| wanted == *b)
+                            && (kind == KindFilter::All || kind == *k)
+                    });
+                    both.map(|(_, size, ..)| *size as u64).sum::<u64>()
+                };
+                let slice = report.slice(&filter);
+                let root = StorageId::ROOT;
+                assert_eq!(
+                    slice.size(&report, root).logical,
+                    sum_in(bucket),
+                    "{kind:?} in {bucket:?}"
+                );
+                // The buckets' own totals leave the chosen one aside.
+                let partition = slice.buckets(&report, root);
+                for bucket in buckets {
+                    assert_eq!(
+                        partition.get(bucket).logical,
+                        sum_in(Some(bucket)),
+                        "{kind:?}, {bucket:?} alone"
+                    );
+                }
+                // A folder is what it shows.
+                let shown = slice.children_sorted(&report, root, SizeMetric::Logical);
+                let shown = shown.iter().map(|&id| slice.size(&report, id).logical);
+                assert_eq!(shown.sum::<u64>(), sum_in(bucket));
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_is_marked_hidden_only_when_all_of_it_is() {
+        let dir = write_every_sort();
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let group = |report: &super::StorageReport| {
+            let mut groups = report.nodes.iter();
+            let group = groups.find(|node| node.kind == StorageKind::FileGroup);
+            group.unwrap().flags
+        };
+        assert_eq!(group(&report), HiddenFlags::NONE);
+        for name in ["many/a.rs", "many/b.png"] {
+            fs::remove_file(dir.path().join(name)).unwrap();
+        }
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        assert_eq!(group(&report), HiddenFlags::DOTFILE);
+    }
+
+    #[test]
+    fn a_query_shows_the_files_it_shows_in_the_tree() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = crate::canonical(parent.path()).unwrap().join("Photos");
+        for name in [
+            "src/main.rs",
+            "src/raw/main.png",
+            "old/main.rs",
+            "notes.txt",
+        ] {
+            fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            fs::write(root.join(name), name).unwrap();
+        }
+        let options = crate::ScanOptions::default();
+        let tree = crate::scan(&root, options, &AtomicBool::new(false)).unwrap();
+        // The app's tree holds its folders side by side: their names count.
+        let tree = crate::Tree::join(&[(&tree, crate::NodeId::ROOT)]).unwrap();
+        let report = scan_storage(&root, &AtomicBool::new(false), None).unwrap();
+        for text in [
+            "",
+            "main",
+            "src main",
+            "main src raw",
+            "photos",
+            "photos .rs",
+            "-photos",
+            "-raw",
+            "main -src",
+            "raw -main",
+            "nothing",
+        ] {
+            let filter = StorageFilter {
+                query: Query::parse(text),
+                ..StorageFilter::default()
+            };
+            let shown = crate::filter(&tree, &filter.query, KindFilter::All);
+            let slice = report.slice(&filter);
+            let tops = report.top_files_filtered(SizeMetric::Logical, &filter);
+            for id in tree.ids().filter(|&id| tree.is_file(id)) {
+                let node = report.node_for_abs(&tree.abs_path(id)).unwrap();
+                let expected = shown.is_visible(id);
+                assert_eq!(slice.is_visible(&report, node), expected, "{text:?}");
+                let rel = &report.node(node).rel_path;
+                let listed = tops.iter().any(|top| top.rel_path == *rel);
+                assert_eq!(listed, expected, "{rel} in Top Files for {text:?}");
+            }
+        }
+    }
+
     #[test]
     fn bulk_and_portable_listings_agree_on_regular_files_dirs_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -2323,7 +2412,12 @@ mod tests {
         let report = scan_storage(&file, &AtomicBool::new(false), None).unwrap();
         assert_eq!(report.node_count(), 1);
         assert_eq!(report.node(StorageId::ROOT).size.logical, 42);
-        assert_eq!(report.node(StorageId::ROOT).kinds.images.logical, 42);
+        let images = StorageFilter {
+            kind: KindFilter::Images,
+            ..StorageFilter::default()
+        };
+        let slice = report.slice(&images);
+        assert_eq!(slice.size(&report, StorageId::ROOT).logical, 42);
         assert_eq!(report.top_files(SizeMetric::Allocated).len(), 1);
         assert_eq!(
             report

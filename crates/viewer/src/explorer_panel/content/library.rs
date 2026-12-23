@@ -49,9 +49,11 @@ struct Source {
     root: PathBuf,
     offline: bool,
     dismissed: bool,
-    encoding: bool,
     queue: QueueState,
     phase: Option<IndexPhase>,
+    /// The device the last phase that named one runs on. Reading between
+    /// two batches names none.
+    gpu: bool,
     run_started: Option<Instant>,
     recent_completions: VecDeque<(Instant, usize)>,
     recent_timings: VecDeque<TimingSample>,
@@ -60,6 +62,36 @@ struct Source {
 }
 
 impl Source {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            offline: false,
+            dismissed: false,
+            queue: QueueState::Pending,
+            phase: None,
+            gpu: true,
+            run_started: None,
+            recent_completions: VecDeque::new(),
+            recent_timings: VecDeque::new(),
+            counts: None,
+            error: None,
+        }
+    }
+
+    /// Waits for its turn again, with nothing said about the last one.
+    fn requeue(&mut self) {
+        self.queue = QueueState::Pending;
+        self.error = None;
+        self.dismissed = false;
+    }
+
+    fn enter_phase(&mut self, phase: IndexPhase) {
+        if let IndexPhase::Embedding { gpu, .. } | IndexPhase::LoadingModel { gpu, .. } = phase {
+            self.gpu = gpu;
+        }
+        self.phase = Some(phase);
+    }
+
     fn record_completions(&mut self, now: Instant, delta: usize) {
         if delta == 0 {
             return;
@@ -316,7 +348,8 @@ pub(super) struct Library {
     removing: bool,
     preferred: Option<PathBuf>,
     next: usize,
-    deferred: Option<Remove>,
+    /// Removals waiting for the worker to stop, in the order asked.
+    deferred: VecDeque<Remove>,
 }
 impl Library {
     pub(super) fn new(paused: bool, executor: gpui_kit::BackgroundExecutor) -> Self {
@@ -326,7 +359,7 @@ impl Library {
             removing: false,
             preferred: None,
             next: 0,
-            deferred: None,
+            deferred: VecDeque::new(),
             sources: Vec::new(),
             active: None,
             priority_focus: PriorityFocus::default(),
@@ -337,6 +370,11 @@ impl Library {
     }
     fn source(&mut self, root: &Path) -> Option<&mut Source> {
         self.sources.iter_mut().find(|s| s.root.as_path() == root)
+    }
+    /// The folder `root`, unless its index was deleted: it stays left out.
+    fn included_source(&mut self, root: &Path) -> Option<&mut Source> {
+        self.source(root)
+            .filter(|source| source.queue != QueueState::Excluded)
     }
     pub(super) fn set_listening(&self, active: bool) {
         if let Some(active_job) = &self.active {
@@ -462,10 +500,12 @@ impl ExplorerPanel {
         self.content.library.paused
     }
 
-    /// Whether `path` belongs to a folder that can be re-indexed right now.
+    /// Whether `path` belongs to a folder that can be re-indexed right now:
+    /// nothing is indexed while paused.
     pub(in crate::explorer_panel) fn can_reindex(&self, path: &Path, cx: &gpui_kit::App) -> bool {
         self.content.store.is_some()
             && self.content.installed
+            && !self.indexing_paused()
             && self.index_owner(path, cx).is_some()
     }
 
@@ -479,24 +519,30 @@ impl ExplorerPanel {
             return;
         };
         if let Some(source) = self.content.library.source(&root) {
-            source.queue = QueueState::Pending;
-            source.error = None;
-            source.dismissed = false;
+            // Asked for by name, a folder left out is indexed again.
+            source.requeue();
             self.content.library.preferred = Some(root);
             self.schedule_library(cx);
             cx.notify();
         }
     }
 
+    /// Indexes `root` next: a failed pass's Retry and Resume.
+    pub(super) fn retry_folder(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let library = &mut self.content.library;
+        if let Some(source) = library.included_source(root) {
+            source.requeue();
+        }
+        library.preferred = Some(root.to_owned());
+        self.schedule_library(cx);
+        cx.notify();
+    }
+
     /// Moves `root` to the front of the indexing queue (and switches immediately
     /// if another folder is currently running).
     pub(super) fn prioritize_folder(&mut self, root: &Path, cx: &mut Context<Self>) {
-        if let Some(source) = self.content.library.source(root)
-            && source.queue != QueueState::Excluded
-        {
-            source.queue = QueueState::Pending;
-            source.error = None;
-            source.dismissed = false;
+        if let Some(source) = self.content.library.included_source(root) {
+            source.requeue();
         }
         self.content.library.preferred = Some(root.to_path_buf());
         if self
@@ -546,19 +592,7 @@ impl ExplorerPanel {
                         source.queue = QueueState::Pending;
                     }
                 } else {
-                    library.sources.push(Source {
-                        root: root.clone(),
-                        offline: false,
-                        dismissed: false,
-                        encoding: false,
-                        queue: QueueState::Pending,
-                        phase: None,
-                        run_started: None,
-                        recent_completions: VecDeque::new(),
-                        recent_timings: VecDeque::new(),
-                        counts: None,
-                        error: None,
-                    });
+                    library.sources.push(Source::new(root.clone()));
                 }
             }
             LibraryChange::Unavailable(path) => {
@@ -715,8 +749,7 @@ impl ExplorerPanel {
         }
         if let Some(source) = self.content.library.source(root) {
             let now = Instant::now();
-            source.encoding = update.encoding;
-            source.phase = Some(update.phase);
+            source.enter_phase(update.phase);
             if update.encoded_delta > 0 {
                 source.record_completions(now, update.encoded_delta);
             }
@@ -745,22 +778,29 @@ impl ExplorerPanel {
                     source.queue = QueueState::Pending;
                 }
             } else {
+                // A notice dismissed was about an earlier pass.
+                source.dismissed &= error.is_none();
                 source.error = error;
             }
         }
-        if let Some(remove) = self.content.library.deferred.take() {
+        self.next_removal_or_index(cx);
+        cx.notify();
+    }
+
+    /// Runs the next removal that waited for the worker, or indexes on.
+    pub(super) fn next_removal_or_index(&mut self, cx: &mut Context<Self>) {
+        if let Some(remove) = self.content.library.deferred.pop_front() {
             self.storage_operation(Some(remove), cx);
         } else {
             self.schedule_library(cx);
         }
-        cx.notify();
     }
 
     pub(super) fn suspend_for_removal(&mut self, remove: &Remove) -> bool {
         let library = &mut self.content.library;
         library.removing = true;
         if library.active.is_some() {
-            library.deferred = Some(remove.clone());
+            library.deferred.push_back(remove.clone());
             library.stop();
             return true;
         }
@@ -847,7 +887,74 @@ impl ExplorerPanel {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{AppContext as _, TestAppContext};
+
     use super::*;
+
+    /// The panel of an app with one folder open, its model said to be
+    /// installed and `prepare` applied to its indexing state.
+    fn with_library(
+        cx: &mut TestAppContext,
+        check: impl FnOnce(&mut ExplorerPanel, &Path, &mut Context<ExplorerPanel>),
+    ) {
+        let (dir, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = explorer::canonical(dir.path()).unwrap();
+        let session = crate::Session {
+            search_dir: Some(store.path().to_owned()),
+            ..crate::Session::default()
+        };
+        let (_, view) = crate::testing::open_app(cx, root.clone(), session);
+        let panel = cx.read_entity(&view, |view, _| view.explorer().clone());
+        panel.update(cx, |panel, cx| {
+            panel.content.installed = true;
+            assert!(panel.content.library.source(&root).is_some());
+            check(panel, &root, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_dismissed_notice_does_not_hide_a_later_failure(cx: &mut TestAppContext) {
+        with_library(cx, |panel, root, cx| {
+            panel.content.library.paused = true;
+            panel.content.library.source(root).unwrap().dismissed = true;
+            panel.library_finished(root, None, cx);
+            assert!(panel.content.library.source(root).unwrap().dismissed);
+            panel.library_finished(root, Some("The disk is full".into()), cx);
+            assert!(!panel.content.library.source(root).unwrap().dismissed);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn nothing_offers_to_index_while_paused(cx: &mut TestAppContext) {
+        with_library(cx, |panel, root, cx| {
+            assert!(panel.can_reindex(root, cx));
+            panel.content.library.paused = true;
+            assert!(!panel.can_reindex(root, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn removals_asked_for_while_indexing_all_run_in_turn(cx: &mut TestAppContext) {
+        let indexes = tempfile::tempdir().unwrap();
+        with_library(cx, |panel, root, cx| {
+            let library = &mut panel.content.library;
+            library.paused = true;
+            library.active = Some(Active {
+                root: root.to_owned(),
+                stop: Arc::new(AtomicBool::new(false)),
+                listening: Arc::new(AtomicBool::new(false)),
+                _ticker: None,
+            });
+            for path in ["one.sqlite", "two.sqlite"] {
+                assert!(panel.suspend_for_removal(&Remove::Index(indexes.path().join(path))));
+            }
+            assert_eq!(panel.content.library.deferred.len(), 2);
+            panel.library_finished(root, None, cx);
+            assert_eq!(panel.content.library.deferred.len(), 1, "one runs");
+            panel.next_removal_or_index(cx);
+            assert!(panel.content.library.deferred.is_empty(), "then the other");
+        });
+    }
 
     #[test]
     fn activity_formatting_handles_eta_rate_and_percent_cleanly() {
@@ -867,26 +974,19 @@ mod tests {
     fn rolling_rate_reports_live_speed_and_clears_when_stalled() {
         let t0 = Instant::now();
         let mut src = Source {
-            root: PathBuf::from("/tmp/lib"),
-            offline: false,
-            dismissed: false,
-            encoding: true,
-            queue: QueueState::Current,
-            phase: Some(IndexPhase::Embedding {
-                kind: crate::search::MediaKind::Image,
-                gpu: true,
-            }),
             run_started: Some(t0),
-            recent_completions: VecDeque::new(),
-            recent_timings: VecDeque::new(),
             counts: Some(Results {
                 indexed: 20,
                 total: 120,
                 active_file: Some("IMG_0020.png".into()),
                 ..Results::default()
             }),
-            error: None,
+            ..Source::new(PathBuf::from("/tmp/lib"))
         };
+        src.enter_phase(IndexPhase::Embedding {
+            kind: crate::search::MediaKind::Image,
+            gpu: true,
+        });
         src.record_completions(t0, 5);
         src.record_completions(t0 + Duration::from_secs(2), 15);
         src.record_timing(

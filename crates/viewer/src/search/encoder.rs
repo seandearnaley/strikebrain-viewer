@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{Cursor, Read as _};
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -16,6 +17,7 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, ensure};
 use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, ImageDecoder as _, ImageFormat, ImageReader, RgbImage};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use super::actor::{Actor, LiveBackend, ModelLoadError};
@@ -1177,20 +1179,28 @@ fn batch_input_name(input: &BatchInput<'_>) -> String {
         .into_owned()
 }
 
+/// Runs `work` over `items` on several threads. The results are in the
+/// items' order, one for each: `None` for those `cancel` left out.
 fn parallel_map_streaming<T, R, F, L, P>(
     items: &[T],
     cancel: &AtomicBool,
     label_of: L,
     mut on_item: P,
     work: F,
-) -> Vec<Option<R>>
+) -> Vec<Option<Result<R>>>
 where
     T: Sync,
     R: Send,
-    F: Fn(&T) -> R + Sync,
+    F: Fn(&T) -> Result<R> + Sync,
     L: Fn(&T) -> String + Sync,
     P: FnMut(&str),
 {
+    // Results go by position: a decoder that panics on a damaged file fails
+    // that file, and shifts nobody else's.
+    let work = |item: &T| {
+        catch_unwind(AssertUnwindSafe(|| work(item)))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("The decoder failed on this file")))
+    };
     let workers = decode_worker_count(items.len());
     if workers <= 1 || items.len() <= 1 {
         let mut results = Vec::with_capacity(items.len());
@@ -1233,8 +1243,9 @@ where
             on_item(&name);
         }
         for handle in handles {
-            if let Ok(mut part) = handle.join() {
-                results.append(&mut part);
+            match handle.join() {
+                Ok(part) => results.extend(part),
+                Err(panic) => resume_unwind(panic),
             }
         }
     });
@@ -1745,21 +1756,18 @@ fn flush_passage_batch(
             if is_fatal_batch_error(&batch_err, cancel) {
                 return Err(batch_err);
             }
-            // Isolate passage-by-passage so one malformed passage never aborts the entire file.
-            let mut single_results = Vec::with_capacity(batch.len());
-            for (text, _) in &batch {
-                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                match actor.encode_passages(vec![text.clone()], cancel) {
-                    Ok(mut one) => single_results.push(one.pop()),
-                    Err(item_err) => {
-                        if is_fatal_batch_error(&item_err, cancel) {
-                            return Err(item_err);
-                        }
-                        single_results.push(None);
-                    }
-                }
+            let texts = batch.iter().map(|(text, _)| text.as_str());
+            let single = encode_one_by_one(texts, cancel, batch_err, |text| {
+                Ok(actor.encode_passages(vec![text.to_owned()], cancel)?.pop())
+            })?;
+            let missing = single.iter().filter(|vector| vector.is_none()).count();
+            if missing > 0 {
+                log.event(
+                    "passages_skipped",
+                    json!({"path": relative_path.to_string_lossy(), "count": missing}),
+                )?;
             }
-            single_results
+            single
         }
     };
     for ((formatted_text, end_offset), maybe_vector) in batch.into_iter().zip(encoded) {
@@ -1781,6 +1789,31 @@ fn flush_passage_batch(
         )?;
     }
     Ok(())
+}
+
+/// Encodes each passage of a batch that failed whole, so that one malformed
+/// passage does not cost the file. When none can be encoded it is the encoder
+/// that failed, not they: the file fails with `batch_error`, to be tried again,
+/// rather than being kept as finished with a gap in it.
+fn encode_one_by_one<'a>(
+    texts: impl Iterator<Item = &'a str>,
+    cancel: &AtomicBool,
+    batch_error: anyhow::Error,
+    mut encode: impl FnMut(&str) -> Result<Option<Vec<f32>>>,
+) -> Result<Vec<Option<Vec<f32>>>> {
+    let mut vectors = Vec::new();
+    for text in texts {
+        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+        vectors.push(match encode(text) {
+            Ok(vector) => vector,
+            Err(error) if is_fatal_batch_error(&error, cancel) => return Err(error),
+            Err(_) => None,
+        });
+    }
+    if vectors.iter().all(Option::is_none) {
+        return Err(batch_error);
+    }
+    Ok(vectors)
 }
 
 #[expect(
@@ -1820,6 +1853,48 @@ fn report_text_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoder_that_panics_fails_its_file_and_no_other() {
+        let files: Vec<usize> = (0..16).collect();
+        let cancel = AtomicBool::new(false);
+        let results = parallel_map_streaming(
+            &files,
+            &cancel,
+            ToString::to_string,
+            |_| {},
+            |&file| {
+                assert_ne!(file, 5, "a damaged picture");
+                ensure!(file != 9, "not a picture");
+                Ok(file)
+            },
+        );
+        assert_eq!(results.len(), files.len());
+        for (file, result) in results.into_iter().enumerate() {
+            match (file, result.unwrap()) {
+                (5, Err(error)) => assert!(error.to_string().contains("decoder failed")),
+                (9, Err(error)) => assert_eq!(error.to_string(), "not a picture"),
+                (file, result) => assert_eq!(result.unwrap(), file),
+            }
+        }
+    }
+
+    #[test]
+    fn a_document_loses_a_malformed_passage_and_not_a_whole_batch() {
+        let cancel = AtomicBool::new(false);
+        let passages = ["one", "bad", "three"];
+        let encode = |answers: fn(&str) -> bool| {
+            let failed = anyhow::anyhow!("The server went away");
+            encode_one_by_one(passages.into_iter(), &cancel, failed, |text| {
+                ensure!(answers(text), "no");
+                Ok(Some(vec![1.0]))
+            })
+        };
+        let some = encode(|text| text != "bad").unwrap();
+        assert_eq!(some, [Some(vec![1.0]), None, Some(vec![1.0])]);
+        let none = encode(|_| false).unwrap_err();
+        assert_eq!(none.to_string(), "The server went away");
+    }
 
     #[test]
     fn soundtrack_windows_distinguish_disabled_silent_failed_and_oversized_audio() {

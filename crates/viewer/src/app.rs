@@ -26,7 +26,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ActiveTheme as _, ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_flex,
+    ActiveTheme as _, ResizablePanelEvent, ResizableState, WindowExt as _, h_resizable,
+    resizable_panel, v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
@@ -108,6 +109,8 @@ pub struct Session {
     pub store: Option<StateStore>,
     /// Rescan a folder when it changes on disk.
     pub watch: bool,
+    /// Where playback is heard: nowhere, unless told.
+    pub audio_output: crate::AudioOutput,
     /// The bounds the window opened with, as [`SavedWindow`] holds them:
     /// what a fullscreen window is saved with until it has been windowed.
     pub opened_at: Option<Bounds<Pixels>>,
@@ -407,6 +410,7 @@ impl AppView {
                     cx.notify();
                 }
             }),
+            cx.on_focus_lost(window, Self::recover_focus),
             cx.on_app_quit(|this, cx| {
                 let saved = this.save(cx);
                 async move {
@@ -453,6 +457,11 @@ impl AppView {
     #[must_use]
     pub fn state(&self) -> &Entity<AppState> {
         &self.state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn explorer(&self) -> &Entity<ExplorerPanel> {
+        &self.explorer
     }
 
     #[cfg(test)]
@@ -841,9 +850,10 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.read(cx).current().is_some() {
-            window.focus(&self.stage.focus_handle(cx), cx);
+        if !self.state.read(cx).can_present() {
+            return;
         }
+        window.focus(&self.stage.focus_handle(cx), cx);
         self.state.update(cx, AppState::start_presenting);
     }
 
@@ -907,12 +917,19 @@ impl AppView {
         cx.notify();
     }
 
-    /// The file or folder a command about one acts on: the file on the
-    /// stage while the stage holds focus, the focus row otherwise.
+    /// The file or folder a command about one acts on: what the stage shows
+    /// or has selected while the stage holds focus, the focus row otherwise.
     fn pointed(&self, window: &Window, cx: &App) -> Option<PathBuf> {
         let on_stage = self.focused_pane(window, cx) == Some(Pane::Stage);
-        if on_stage && let Some(path) = self.stage.read(cx).storage_pointed(cx) {
-            return Some(path);
+        if on_stage {
+            let stage = self.stage.read(cx);
+            if self.state.read(cx).shows_search() {
+                // Never the file shown before: it is not on screen.
+                return stage.search().read(cx).selected_path();
+            }
+            if let Some(path) = stage.storage_pointed(cx) {
+                return Some(path);
+            }
         }
         self.state.read(cx).pointed(on_stage)
     }
@@ -970,19 +987,6 @@ impl AppView {
     /// ⌘K / ⌘⇧F: open full-width hybrid search on the Stage (or Index Settings
     /// when no folders are open yet).
     fn open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
-        self.trigger_search(window, cx);
-    }
-
-    fn open_content_search(
-        &mut self,
-        _: &crate::keys::OpenContentSearch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.trigger_search(window, cx);
-    }
-
-    fn trigger_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.read(cx).is_empty() {
             self.explorer
                 .update(cx, |panel, cx| panel.manage_content(window, cx));
@@ -1036,6 +1040,27 @@ impl AppView {
             return;
         }
         self.focus_pane(Pane::Tree, window, cx);
+    }
+
+    /// The element holding keyboard focus left the screen: a stage's view
+    /// gave way to another, or an input closed. GPUI would then send every
+    /// key, menu item and bar button to the window's root, above this view's
+    /// handlers, so a pane that is on screen takes focus.
+    fn recover_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Focus cleared on purpose has an owner that gives it back, as a
+        // dialog does once it has closed. An open one keeps its own.
+        if window.focused(cx).is_none() || window.has_active_dialog(cx) {
+            return;
+        }
+        if self.state.read(cx).shows_search() {
+            self.focus_pane(Pane::Stage, window, cx);
+        } else if self.presenting || self.explorer_hidden {
+            window.focus(&self.stage.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.explorer.focus_handle(cx), cx);
+        }
+        // GPUI does not redraw for focus moved while it draws.
+        window.defer(cx, |window, _| window.refresh());
     }
 
     /// The pane holding keyboard focus, if any.
@@ -1178,9 +1203,6 @@ impl Render for AppView {
             .relative()
             .on_action(cx.listener(Self::next_pane))
             .on_action(cx.listener(Self::previous_pane))
-            .on_action(cx.listener(Self::focus_filter))
-            .on_action(cx.listener(Self::focus_sidebar_filter))
-            .on_action(cx.listener(Self::find_in_file))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.stage.update(cx, Stage::zoom_in);
             }))
@@ -1190,9 +1212,6 @@ impl Render for AppView {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
                 this.stage.update(cx, Stage::zoom_reset);
             }))
-            .on_action(cx.listener(Self::open_search))
-            .on_action(cx.listener(Self::open_content_search))
-            .on_action(cx.listener(Self::manage_search))
             .on_action(cx.listener(Self::focus_explorer))
             .on_action(cx.listener(Self::start_presenting))
             .on_action(cx.listener(Self::toggle_show_ignored))
@@ -1220,8 +1239,8 @@ impl Render for AppView {
                     .on_action(cx.listener(Self::install_update))
             });
         if self.presenting {
-            // No Add Folder while presenting, from a key or the menu bar,
-            // whose item then shows disabled.
+            // The commands below act on what a presentation hides: no key
+            // reaches them, and their menu items show disabled.
             return root.child(self.stage.clone().cached(pane()));
         }
         let bar = title_bar::window_bar(
@@ -1246,6 +1265,11 @@ impl Render for AppView {
                 this.explorer.update(cx, ExplorerPanel::clear_external_drop);
                 this.open_paths(dropped.paths().to_vec(), cx);
             }))
+            .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::focus_sidebar_filter))
+            .on_action(cx.listener(Self::find_in_file))
+            .on_action(cx.listener(Self::open_search))
+            .on_action(cx.listener(Self::manage_search))
             .on_action(cx.listener(Self::add_folder_picker))
             .on_action(cx.listener(Self::expand_all))
             .on_action(cx.listener(Self::collapse_all))

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::encoder::WIDTH;
+use super::fts;
 use super::index;
 use super::pack::ModelProfile;
 use super::results::MediaKind;
@@ -121,24 +122,15 @@ pub(crate) struct TopicCluster {
 }
 
 /// Complete Phase 3 Semantic Atlas data snapshot for one root (`STR-69`):
-/// per-file L2-normalized centroids, top-k semantic neighbor graph, and any
-/// persisted 2D Atlas projection coordinates from SQLite `atlas_coords`.
+/// per-file L2-normalized centroids, and any persisted 2D Atlas projection
+/// coordinates from SQLite `atlas_coords`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AtlasSeedData {
     pub items: Vec<CentroidItem>,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "precomputed single-root kNN graph retained for multi-root merge optimization"
-        )
-    )]
-    pub neighbors: NeighborGraph,
     pub coords: Vec<index::AtlasCoord>,
 }
 
-/// Loads centroids, builds the deterministic top-k kNN graph, and reads any
-/// persisted 2D Atlas coordinates for `root` in a single Phase 3 entry point.
+/// Loads centroids and any persisted 2D Atlas coordinates for `root`.
 pub(crate) fn load_atlas_seed_data(
     store: &Path,
     profile: ModelProfile,
@@ -147,13 +139,8 @@ pub(crate) fn load_atlas_seed_data(
     let entries = index::library_entries(store, profile, root, root)?;
     let slab = VectorSlab::from_entries(entries);
     let items = slab.centroid_items();
-    let neighbors = build_knn_graph(&items, DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE);
     let coords = index::read_atlas_coords(store, profile, root)?;
-    Ok(AtlasSeedData {
-        items,
-        neighbors,
-        coords,
-    })
+    Ok(AtlasSeedData { items, coords })
 }
 
 /// Persists computed 2D Semantic Atlas coordinates and cluster IDs into
@@ -190,7 +177,7 @@ pub(crate) fn load_scope_centroids(
 /// Maximum indexed files in a root for eager all-pairs SQLite `neighbors` table
 /// precomputation at the end of background indexing. Larger libraries (e.g.
 /// 100K+ media archives) compute Related neighbors dynamically on `VectorSlab`.
-const MAX_EAGER_GRAPH_FILES: usize = 8_000;
+pub(crate) const MAX_EAGER_GRAPH_FILES: usize = 8_000;
 
 /// Rebuilds and persists the top-`DEFAULT_KNN_K` kNN neighbor graph for `root`
 /// into its SQLite `neighbors` table, returning how many source nodes were
@@ -230,16 +217,7 @@ pub(crate) fn refresh_root_neighbors(
 /// Builds a deterministic top-`k` semantic kNN graph over `items` (excluding
 /// self-loops and edges below `min_score`). Uses a 256-bit binary Hamming
 /// shortlist when `items.len() >= BINARY_FUNNEL_THRESHOLD`.
-pub(crate) fn build_knn_graph(items: &[CentroidItem], k: usize, min_score: f32) -> NeighborGraph {
-    build_knn_graph_with_cancel(
-        items,
-        k,
-        min_score,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-}
-
-fn build_knn_graph_with_cancel(
+pub(crate) fn build_knn_graph_with_cancel(
     items: &[CentroidItem],
     k: usize,
     min_score: f32,
@@ -577,7 +555,6 @@ pub(crate) fn cluster_topics(
         .map(|(c_idx, members)| finalize_cluster(c_idx, items, &members, &centroids[c_idx]))
         .collect();
 
-    disambiguate_labels(&mut clusters);
     clusters.sort_by(|a, b| {
         b.total_bytes
             .cmp(&a.total_bytes)
@@ -587,6 +564,8 @@ pub(crate) fn cluster_topics(
     for (id, cluster) in clusters.iter_mut().enumerate() {
         cluster.id = id;
     }
+    // In the order they are shown.
+    disambiguate_labels(&mut clusters);
     clusters
 }
 
@@ -756,12 +735,14 @@ fn split_tokens(raw: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut prev_lower = false;
     for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+        if fts::is_accent(ch) && !cur.is_empty() {
+            cur.push(ch);
+        } else if ch.is_alphanumeric() {
+            if ch.is_uppercase() && prev_lower {
                 push_token(&mut out, &mut cur);
             }
-            cur.push(ch.to_ascii_lowercase());
-            prev_lower = ch.is_ascii_lowercase();
+            cur.extend(ch.to_lowercase());
+            prev_lower = ch.is_lowercase();
         } else {
             push_token(&mut out, &mut cur);
             prev_lower = false;
@@ -772,7 +753,14 @@ fn split_tokens(raw: &str) -> Vec<String> {
 }
 
 fn push_token(out: &mut Vec<String>, cur: &mut String) {
-    if cur.len() >= 3 && !cur.chars().all(|c| c.is_ascii_digit()) {
+    // Two characters make a word where each is one, as in Chinese, and are
+    // too few to mean much in an alphabet.
+    let fewest = if cur.chars().any(|c| c >= '\u{2e80}') {
+        2
+    } else {
+        3
+    };
+    if cur.chars().count() >= fewest && !cur.chars().all(char::is_numeric) {
         out.push(std::mem::take(cur));
     } else {
         cur.clear();
@@ -957,7 +945,7 @@ mod tests {
             load_scope_centroids(store, profile, std::slice::from_ref(&root), &root).unwrap();
         assert_eq!(scoped.len(), 3);
 
-        // Phase 3 AtlasSeedData seam loads centroids, kNN graph, and persisted coords together.
+        // AtlasSeedData holds the centroids and the persisted coordinates.
         save_atlas_coords(
             store,
             profile,
@@ -972,10 +960,6 @@ mod tests {
         .unwrap();
         let atlas = load_atlas_seed_data(store, profile, &root).unwrap();
         assert_eq!(atlas.items.len(), 3);
-        assert!(
-            atlas.neighbors.edges.contains_key(&a),
-            "kNN graph includes live edge a <-> b"
-        );
         assert_eq!(atlas.coords.len(), 1);
         assert_eq!(atlas.coords[0].path, a);
         assert_eq!(atlas.coords[0].x, Some(0.5));
@@ -992,6 +976,67 @@ mod tests {
             index::read_atlas_coords(store, profile, &root).unwrap(),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn a_topic_is_named_in_the_files_own_script() {
+        let label = |paths: &[&str]| {
+            let paths: Vec<&Path> = paths.iter().map(Path::new).collect();
+            synthesize_topic_label(&paths, MediaKind::Text)
+        };
+        assert_eq!(label(&["/x/Море.txt", "/x/море_2.txt"]), "Море");
+        assert_eq!(label(&["/x/東京.txt", "/x/東京-夜.txt"]), "東京");
+        // As macOS may store it: a letter, then its accent.
+        assert_eq!(label(&["/x/man\u{303}ana.txt"]), "Man\u{303}ana");
+        assert_eq!(label(&["/x/ÉtéSoleil.txt"]), "Soleil Été");
+        assert_eq!(label(&["/x/ab.txt", "/x/12345.txt"]), "Documents");
+    }
+
+    #[test]
+    fn topics_of_one_name_are_numbered_in_the_order_shown() {
+        let items = [
+            ("/sea/a.txt", 0, 10),
+            ("/sea/b.txt", 2, 5_000),
+            ("/sea/c.txt", 4, 300),
+        ]
+        .map(|(path, axis, size)| {
+            make_item(path, MediaKind::Text, size, &unit_axis(axis, axis + 1, 0.0))
+        });
+        let topics = cluster_topics(&items, Some(3));
+        let shown: Vec<_> = topics
+            .iter()
+            .map(|topic| (topic.label.as_str(), topic.total_bytes))
+            .collect();
+        assert_eq!(shown, [("Sea 1", 5_000), ("Sea 2", 300), ("Sea 3", 10)]);
+    }
+
+    #[test]
+    fn a_changed_files_place_in_the_atlas_is_forgotten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("library");
+        std::fs::create_dir(&root).unwrap();
+        let (changed, kept) = (root.join("changed.txt"), root.join("kept.txt"));
+        let seed = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            let vector = unit_axis(0, 1, 0.05).to_vec();
+            crate::search::seed_vectors_for_test(&store, &root, &[(path, vector, Vec::new())])
+                .unwrap();
+        };
+        seed(&changed, "one");
+        seed(&kept, "one");
+        let profile = crate::search::resolve_profile(Some(&store), None);
+        let place = |path: &PathBuf| index::AtlasCoord {
+            path: path.clone(),
+            cluster_id: Some(0),
+            x: Some(0.5),
+            y: Some(0.5),
+        };
+        save_atlas_coords(&store, profile, &root, &[place(&changed), place(&kept)]).unwrap();
+        seed(&changed, "one and two");
+        let placed = index::read_atlas_coords(&store, profile, &root).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].path, kept);
     }
 
     #[test]

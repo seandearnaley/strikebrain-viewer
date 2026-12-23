@@ -30,7 +30,7 @@ use super::history::Record;
 use super::restore::Pending;
 use super::{AppState, ScanStatus, StateEvent};
 use crate::menus::APP_NAME;
-use crate::persist::{Saved, plan_launch_resolved};
+use crate::persist::{Saved, SavedView, plan_launch_resolved};
 
 /// Work underway for this generation. Sizes can be read before a
 /// replacement is shown or after the first listing is on screen.
@@ -101,7 +101,8 @@ pub(super) struct Folder {
 pub(super) struct PendingResolve {
     pub(super) raw_path: PathBuf,
     pub(super) announce: bool,
-    pub(super) batch: Option<(u64, usize)>,
+    /// The call that asked for it, and its place there.
+    pub(super) batch: (u64, usize),
 }
 
 /// Collects files and reveals resolved from a single `open_paths` call so
@@ -110,7 +111,22 @@ pub(super) struct PendingResolve {
 pub(super) struct PendingFileBatch {
     remaining: usize,
     slots: Vec<Option<PathBuf>>,
-    reveals: Vec<Option<NodeId>>,
+    /// Rows to reveal, by path: the tree can be replaced, and its ids with
+    /// it, before the last of the call resolves.
+    reveals: Vec<Option<PathBuf>>,
+    /// Where the call's files go, once one gives up its row.
+    slot: Option<Slot>,
+}
+
+/// Where the first file of a call that needs a row of its own goes among
+/// the folders. The others go beside it, in the order asked.
+#[derive(Clone, Copy, Debug, Default)]
+enum Slot {
+    First,
+    /// After the folder with this key.
+    After(u64),
+    #[default]
+    Last,
 }
 
 /// The files one call asked for, in the order asked. They show together,
@@ -120,6 +136,7 @@ pub(super) struct AskedFiles {
     paths: Vec<PathBuf>,
     /// Asked for with others: checked, so they show as the gallery.
     check: bool,
+    slot: Slot,
 }
 
 /// Where a file asked for stands.
@@ -205,6 +222,9 @@ impl Folder {
 pub(super) struct PendingOpens {
     launch_task: Option<Task<()>>,
     pub(super) launch_waiting: Vec<SavedFolder>,
+    /// The saved view of a launch whose paths still resolve: what a save
+    /// writes meanwhile.
+    pub(super) launch_view: Option<SavedView>,
     pub(super) pending_waiting: Vec<SavedFolder>,
     next_batch: u64,
     batches: HashMap<u64, PendingFileBatch>,
@@ -256,18 +276,7 @@ impl AppState {
         .detach_and_log_err(cx);
     }
 
-    /// Opens each of `paths`: from the picker, the command line, "Open
-    /// With" or the Dock. A folder is added as a top-level folder, after
-    /// those open, and scanned. One already open, or one an open folder's
-    /// tree lists, is not added: its row opens and becomes the focus row.
-    /// One inside a folder whose first scan runs waits for that scan. Each
-    /// folder asked for emits `StateEvent::FolderAdded`, and the window
-    /// shows the explorer; a launch's folders emit before the window
-    /// listens. A file shows where a tree lists it, or as a top-level row
-    /// of its own, emitting nothing, on the stage with its row the focus
-    /// row. Several files in one call are checked as well, so they show as
-    /// the gallery, with the files checked before. `waiting` holds saved
-    /// views, each applied when its folder's first scan lands.
+    /// Whether a launch still resolves its paths.
     pub(super) fn has_pending_opens(&self) -> bool {
         self.pending_opens.is_busy()
     }
@@ -294,47 +303,73 @@ impl AppState {
         if !had_cli && !pre_applied {
             return;
         }
+        if had_cli && let Some(saved) = saved.as_ref() {
+            // Until the plan is made nothing of the saved view shows, and
+            // a save would write an empty one over it.
+            self.pending_opens
+                .launch_waiting
+                .clone_from(&saved.view.folders);
+            self.pending_opens.launch_view = Some(saved.view.clone());
+        }
         let plan_task = cx.background_spawn(async move { plan_launch_resolved(paths, saved) });
         self.pending_opens.launch_task = Some(cx.spawn(async move |this, cx| {
             let (plan, resolved) = plan_task.await;
             let _alive = this.update(cx, |this, cx| {
-                this.pending_opens.launch_task = None;
-                this.pending_opens.launch_waiting.clear();
-                let show_ignored_touched =
-                    std::mem::take(&mut this.pending_opens.show_ignored_touched);
-                let waiting = if let Some(view) = plan.view {
-                    if pre_applied {
-                        view.folders
-                    } else {
-                        let kept_show_ignored = show_ignored_touched.then_some(this.show_ignored);
-                        let waiting = this.take_view(view);
-                        if let Some(flag) = kept_show_ignored {
-                            this.show_ignored = flag;
-                        }
-                        cx.emit(StateEvent::FilterSynced);
-                        waiting
-                    }
-                } else {
-                    if pre_applied {
-                        this.query.clear();
-                        this.kind = explorer::KindFilter::All;
-                        if !show_ignored_touched {
-                            this.show_ignored = false;
-                        }
-                        this.sort = Sort::default();
-                        this.restore = None;
-                        cx.emit(StateEvent::FilterSynced);
-                    }
-                    Vec::new()
-                };
-                if resolved.is_empty() {
-                    cx.notify();
-                } else {
-                    this.restore.get_or_insert_with(Pending::default);
-                    this.open_resolved(resolved, waiting, false, cx);
-                }
+                this.finish_launch_plan(plan.view, resolved, pre_applied, cx);
             });
         }));
+    }
+
+    /// Opens what a launch planned: `resolved`, with the saved `view` when
+    /// one of them was saved. `pre_applied` says the saved view's filter and
+    /// rules apply already.
+    fn finish_launch_plan(
+        &mut self,
+        view: Option<SavedView>,
+        resolved: Vec<(PathBuf, bool)>,
+        pre_applied: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_opens.launch_task = None;
+        self.pending_opens.launch_waiting.clear();
+        self.pending_opens.launch_view = None;
+        let show_ignored_touched = std::mem::take(&mut self.pending_opens.show_ignored_touched);
+        let waiting = match view {
+            Some(view) if pre_applied => view.folders,
+            Some(view) => {
+                let kept_show_ignored = show_ignored_touched.then_some(self.show_ignored);
+                let waiting = self.take_view(view);
+                if let Some(flag) = kept_show_ignored {
+                    self.show_ignored = flag;
+                }
+                cx.emit(StateEvent::FilterSynced);
+                waiting
+            }
+            None => {
+                if pre_applied {
+                    if !show_ignored_touched {
+                        self.show_ignored = false;
+                    }
+                    self.sort = Sort::default();
+                    if let Some(explorer) = self.explorer.as_mut() {
+                        explorer.set_sort(self.sort);
+                    }
+                    self.restore = None;
+                    // Something opened meanwhile was filtered by the saved
+                    // view that is gone, and waited for it.
+                    self.clear_filter_now(cx);
+                    self.landed(cx);
+                    self.settle_asked_files(cx);
+                }
+                Vec::new()
+            }
+        };
+        if resolved.is_empty() {
+            cx.notify();
+        } else {
+            self.restore.get_or_insert_with(Pending::default);
+            self.open_resolved(resolved, waiting, cx);
+        }
     }
 
     /// Opens launch folders without announcing `FolderAdded` (preserving hidden explorer state).
@@ -347,6 +382,18 @@ impl AppState {
         self.open_asked(paths, waiting, false, None, cx);
     }
 
+    /// Opens each of `paths`: from the picker, the command line, "Open
+    /// With" or the Dock. A folder is added as a top-level folder, after
+    /// those open, and scanned. One already open, or one an open folder's
+    /// tree lists, is not added: its row opens and becomes the focus row.
+    /// One inside a folder whose first scan runs waits for that scan. Each
+    /// folder asked for emits `StateEvent::FolderAdded`, and the window
+    /// shows the explorer; a launch's folders emit before the window
+    /// listens. A file shows where a tree lists it, or as a top-level row
+    /// of its own, emitting nothing, on the stage with its row the focus
+    /// row. Several files in one call are checked as well, so they show as
+    /// the gallery, with the files checked before. `waiting` holds saved
+    /// views, each applied when its folder's first scan lands.
     pub fn open_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -415,6 +462,7 @@ impl AppState {
                 remaining,
                 slots,
                 reveals,
+                slot: None,
             },
         );
 
@@ -461,7 +509,7 @@ impl AppState {
             folder.pending_resolve = Some(PendingResolve {
                 raw_path,
                 announce,
-                batch: Some((batch_id, index)),
+                batch: (batch_id, index),
             });
             if let Some(pos) = insert_cursor.as_mut() {
                 let clamped = (*pos).min(self.folders.len());
@@ -481,29 +529,26 @@ impl AppState {
         cx.notify();
     }
 
+    /// One path of a call resolved: to a file to show, to a row to reveal,
+    /// or to a folder of its own. After the last, the call's rows are
+    /// revealed and its files wait to show together.
     pub(super) fn record_batch_resolution(
         &mut self,
-        batch: Option<(u64, usize)>,
+        (batch_id, slot): (u64, usize),
         file_path: Option<PathBuf>,
-        reveal_node: Option<NodeId>,
+        reveal: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let Some((batch_id, slot)) = batch else {
-            if let Some(id) = reveal_node {
-                self.reveal(id, cx);
-            }
-            return;
-        };
         let done = if let Some(entry) = self.pending_opens.batches.get_mut(&batch_id) {
             if let Some(path) = file_path
                 && let Some(cell) = entry.slots.get_mut(slot)
             {
                 *cell = Some(path);
             }
-            if let Some(id) = reveal_node
+            if reveal.is_some()
                 && let Some(cell) = entry.reveals.get_mut(slot)
             {
-                *cell = Some(id);
+                *cell = reveal;
             }
             entry.remaining = entry.remaining.saturating_sub(1);
             entry.remaining == 0
@@ -511,8 +556,10 @@ impl AppState {
             false
         };
         if done && let Some(finished) = self.pending_opens.batches.remove(&batch_id) {
-            for id in finished.reveals.into_iter().flatten() {
-                self.reveal(id, cx);
+            for path in finished.reveals.into_iter().flatten() {
+                if let Some(id) = self.listed(&path).or_else(|| self.folder_node(&path)) {
+                    self.reveal(id, cx);
+                }
             }
             let files: Vec<PathBuf> = finished.slots.into_iter().flatten().collect();
             if !files.is_empty() {
@@ -520,12 +567,27 @@ impl AppState {
                 self.asked_files.push(AskedFiles {
                     paths: files,
                     check,
+                    slot: finished.slot.unwrap_or_default(),
                 });
             }
         }
     }
 
-    fn finish_removed_resolve(&mut self, cx: &mut Context<Self>) {
+    /// Takes out the placeholder at `pos`, whose path turned out to need no
+    /// row there. Gives back what was asked for inside it meanwhile, for
+    /// [`AppState::finish_removed_resolve`].
+    fn remove_placeholder(&mut self, pos: usize) -> Vec<(PathBuf, Option<SavedFolder>)> {
+        let mut removed = self.folders.remove(pos);
+        self.scans = self.scans.saturating_sub(1);
+        std::mem::take(&mut removed.asked_inside)
+    }
+
+    fn finish_removed_resolve(
+        &mut self,
+        asked_inside: Vec<(PathBuf, Option<SavedFolder>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settle_asked_inside(asked_inside, cx);
         if self.restore.is_some() && self.pending_opens.batches.is_empty() {
             self.landed(cx);
         }
@@ -553,40 +615,7 @@ impl AppState {
             return Some(self.folders[pos].path.clone());
         };
         if is_file {
-            self.record_batch_resolution(pending.batch, Some(resolved.clone()), None, cx);
-            if let Some(existing_key) = self
-                .folders
-                .iter()
-                .find(|f| f.key != key && f.shown && f.path == resolved)
-                .map(|f| f.key)
-            {
-                self.folders.remove(pos);
-                self.scans = self.scans.saturating_sub(1);
-                if let Some(existing) = self.folder_mut(existing_key) {
-                    existing.file = true;
-                }
-                self.refresh_folder(existing_key, cx);
-                self.finish_removed_resolve(cx);
-                return None;
-            }
-            let waits = self.listed(&resolved).is_some()
-                || self.folders.iter().any(|f| {
-                    f.key != key
-                        && !f.shown
-                        && (f.holds(&resolved)
-                            || (f.pending_resolve.is_some()
-                                && (f.key < key || f.holds(&pending.raw_path))))
-                });
-            if waits {
-                self.folders.remove(pos);
-                self.scans = self.scans.saturating_sub(1);
-                self.finish_removed_resolve(cx);
-                return None;
-            }
-            let folder = &mut self.folders[pos];
-            folder.file = true;
-            folder.path.clone_from(&resolved);
-            return Some(resolved);
+            return self.reconcile_resolved_file(pos, &pending, resolved, cx);
         }
 
         if pending.announce {
@@ -605,21 +634,20 @@ impl AppState {
             .folders
             .iter()
             .any(|f| f.key != key && f.path == resolved);
-        if let Some(id) = self
+        if self
             .listed(&resolved)
             .or_else(|| self.folder_node(&resolved))
+            .is_some()
         {
-            self.folders.remove(pos);
-            self.scans = self.scans.saturating_sub(1);
-            self.record_batch_resolution(pending.batch, None, Some(id), cx);
-            self.finish_removed_resolve(cx);
+            let asked = self.remove_placeholder(pos);
+            self.record_batch_resolution(pending.batch, None, Some(resolved), cx);
+            self.finish_removed_resolve(asked, cx);
             return None;
         }
         self.record_batch_resolution(pending.batch, None, None, cx);
         if already_open {
-            self.folders.remove(pos);
-            self.scans = self.scans.saturating_sub(1);
-            self.finish_removed_resolve(cx);
+            let asked = self.remove_placeholder(pos);
+            self.finish_removed_resolve(asked, cx);
             return None;
         }
         if let Some(outer_pos) = self.folders.iter().position(|f| {
@@ -632,14 +660,74 @@ impl AppState {
             self.folders[outer_pos]
                 .asked_inside
                 .push((resolved, waiting));
-            self.folders.remove(pos);
-            self.scans = self.scans.saturating_sub(1);
-            self.finish_removed_resolve(cx);
+            let asked = self.remove_placeholder(pos);
+            self.finish_removed_resolve(asked, cx);
             return None;
         }
 
         self.folders[pos].path.clone_from(&resolved);
         self.follow(key, cx);
+        // A folder slow to resolve is browsed from here on: until now its
+        // path could name a link, or a folder open already.
+        if self.folders[pos]
+            .activity
+            .as_ref()
+            .is_some_and(|activity| activity.slow)
+        {
+            self.start_browsing(key, generation, cx);
+        }
+        Some(resolved)
+    }
+
+    /// [`AppState::reconcile_resolved_path`] for the placeholder at `pos`,
+    /// which turned out to be a file.
+    fn reconcile_resolved_file(
+        &mut self,
+        pos: usize,
+        pending: &PendingResolve,
+        resolved: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        let key = self.folders[pos].key;
+        // Its place, for the first of its call to give up its row.
+        let slot = match pos.checked_sub(1) {
+            Some(before) => Slot::After(self.folders[before].key),
+            None => Slot::First,
+        };
+        if let Some(batch) = self.pending_opens.batches.get_mut(&pending.batch.0) {
+            batch.slot.get_or_insert(slot);
+        }
+        self.record_batch_resolution(pending.batch, Some(resolved.clone()), None, cx);
+        if let Some(existing_key) = self
+            .folders
+            .iter()
+            .find(|f| f.key != key && f.shown && f.path == resolved)
+            .map(|f| f.key)
+        {
+            let asked = self.remove_placeholder(pos);
+            if let Some(existing) = self.folder_mut(existing_key) {
+                existing.file = true;
+            }
+            self.refresh_folder(existing_key, cx);
+            self.finish_removed_resolve(asked, cx);
+            return None;
+        }
+        let waits = self.listed(&resolved).is_some()
+            || self.folders.iter().any(|f| {
+                f.key != key
+                    && !f.shown
+                    && (f.holds(&resolved)
+                        || (f.pending_resolve.is_some()
+                            && (f.key < key || f.holds(&pending.raw_path))))
+            });
+        if waits {
+            let asked = self.remove_placeholder(pos);
+            self.finish_removed_resolve(asked, cx);
+            return None;
+        }
+        let folder = &mut self.folders[pos];
+        folder.file = true;
+        folder.path.clone_from(&resolved);
         Some(resolved)
     }
 
@@ -647,7 +735,6 @@ impl AppState {
         &mut self,
         resolved: Vec<(PathBuf, bool)>,
         mut waiting: Vec<SavedFolder>,
-        announce: bool,
         cx: &mut Context<Self>,
     ) {
         let mode = self
@@ -660,12 +747,9 @@ impl AppState {
         for (path, is_file) in resolved {
             // A file shows on the stage; a folder, as its row.
             if is_file {
-                self.open_file(path.clone(), cx);
+                self.open_file(path.clone(), None, cx);
                 files.push(path);
                 continue;
-            }
-            if announce {
-                cx.emit(StateEvent::FolderAdded);
             }
             let saved = waiting
                 .iter()
@@ -702,6 +786,7 @@ impl AppState {
             self.asked_files.push(AskedFiles {
                 paths: files,
                 check,
+                slot: Slot::Last,
             });
         }
         self.settle_asked_files(cx);
@@ -726,7 +811,7 @@ impl AppState {
             return;
         }
         if file {
-            self.open_file(path, cx);
+            self.open_file(path, None, cx);
         } else {
             self.open_paths(vec![path], Vec::new(), cx);
         }
@@ -758,7 +843,7 @@ impl AppState {
             && let Some(link) = &self.pending_link
             && link.file
         {
-            self.open_file(link.path.clone(), cx);
+            self.open_file(link.path.clone(), None, cx);
         }
     }
 
@@ -770,8 +855,8 @@ impl AppState {
     /// may list: a top-level row of its own. One that is a row of its own
     /// already is read again, since it is not followed on disk: it may have
     /// changed, or come back. A folder that lists it is followed, and is
-    /// not read again.
-    fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// not read again. A new row goes at `at` among the folders, or last.
+    fn open_file(&mut self, path: PathBuf, at: Option<usize>, cx: &mut Context<Self>) {
         if let Some(key) = self
             .folders
             .iter()
@@ -792,7 +877,8 @@ impl AppState {
         self.next_key += 1;
         let mut entry = Folder::new(key, path, None);
         entry.file = true;
-        self.folders.push(entry);
+        let at = at.unwrap_or(self.folders.len()).min(self.folders.len());
+        self.folders.insert(at, entry);
         self.follow(key, cx);
         self.start_scan(key, CacheMode::Validate, cx);
     }
@@ -815,21 +901,23 @@ impl AppState {
         let mut shown = false;
         for mut asked in std::mem::take(&mut self.asked_files) {
             let mut ready = true;
-            asked.paths.retain(|path| match self.standing(path) {
-                Standing::Listed => true,
-                Standing::Waits => {
-                    ready = false;
-                    true
+            let mut kept = Vec::with_capacity(asked.paths.len());
+            for (ix, path) in asked.paths.iter().enumerate() {
+                match self.standing(path) {
+                    Standing::Listed => {}
+                    Standing::Waits => ready = false,
+                    Standing::Unlisted => {
+                        // Its folder landed and does not list it (its ignore
+                        // rules hide it): a row of its own, shown once read.
+                        let at = self.place_among(&asked, ix);
+                        self.open_file(path.clone(), at, cx);
+                        ready = false;
+                    }
+                    Standing::Forgotten => continue,
                 }
-                Standing::Unlisted => {
-                    // Its folder landed and does not list it (its ignore
-                    // rules hide it): a row of its own, shown once read.
-                    self.open_file(path.clone(), cx);
-                    ready = false;
-                    true
-                }
-                Standing::Forgotten => false,
-            });
+                kept.push(path.clone());
+            }
+            asked.paths = kept;
             if !ready {
                 self.asked_files.push(asked);
                 continue;
@@ -849,6 +937,27 @@ impl AppState {
         }
         if shown {
             self.record(Record::Add);
+        }
+    }
+
+    /// Where the file at `ix` of `asked` goes among the folders, so the
+    /// files of one call keep the order asked: beside the nearest of them
+    /// that has a row of its own, or else where the call put them.
+    fn place_among(&self, asked: &AskedFiles, ix: usize) -> Option<usize> {
+        let row = |path: &PathBuf| self.folders.iter().position(|folder| folder.path == *path);
+        if let Some(before) = asked.paths[..ix].iter().rev().find_map(row) {
+            return Some(before + 1);
+        }
+        if let Some(after) = asked.paths[ix + 1..].iter().find_map(row) {
+            return Some(after);
+        }
+        match asked.slot {
+            Slot::First => Some(0),
+            Slot::After(key) => {
+                let before = self.folders.iter().position(|folder| folder.key == key)?;
+                Some(before + 1)
+            }
+            Slot::Last => None,
         }
     }
 
@@ -1214,6 +1323,214 @@ mod tests {
             );
             let other_id = state.listed(&other_canon).expect("other.txt listed");
             assert_eq!(state.current(), Some(other_id));
+        });
+    }
+
+    /// The top-level rows' names, in the tree's order.
+    fn tops(state: &AppState) -> Vec<String> {
+        let tree = state.explorer().unwrap().tree();
+        tree.folders()
+            .map(|top| tree.name(top).to_owned())
+            .collect()
+    }
+
+    /// Temporary files, canonical, in the order named.
+    fn loose_files(dir: &std::path::Path, names: &[&str]) -> Vec<std::path::PathBuf> {
+        let dir = explorer::canonical(dir).unwrap();
+        names
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, name).unwrap();
+                path
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn files_opened_together_keep_their_order_and_place_however_they_resolve(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = loose_files(dir.path(), &["old.txt", "a.txt", "b.txt", "c.txt"]);
+        // Every order the three can resolve in, dropped above an open row.
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+            state.update(cx, |state, cx| {
+                state.open_paths(vec![files[0].clone()], Vec::new(), cx);
+            });
+            cx.run_until_parked();
+            state.update(cx, |state, cx| {
+                state.open_paths_at(files[1..].to_vec(), Some(0), cx);
+                let asked: Vec<(u64, u64)> = state
+                    .folders
+                    .iter()
+                    .filter(|folder| folder.pending_resolve.is_some())
+                    .map(|folder| (folder.key, folder.generation))
+                    .collect();
+                assert_eq!(asked.len(), 3);
+                for ix in order {
+                    let (key, generation) = asked[ix];
+                    let path = files[ix + 1].clone();
+                    if let Some(folder) = state.folder_mut(key) {
+                        folder.scan_task = None;
+                    }
+                    if state
+                        .reconcile_resolved_path(key, generation, path.clone(), true, cx)
+                        .is_some()
+                    {
+                        let tree = explorer::scan(
+                            &path,
+                            explorer::ScanOptions::default(),
+                            &std::sync::atomic::AtomicBool::new(false),
+                        );
+                        state.finish_scan(key, generation, tree.map(std::sync::Arc::new), cx);
+                    }
+                }
+            });
+            cx.run_until_parked();
+            state.read_with(cx, |state, _| {
+                assert_eq!(
+                    tops(state),
+                    ["a.txt", "b.txt", "c.txt", "old.txt"],
+                    "{order:?}"
+                );
+                assert_eq!(state.selected_count(), 3);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_row_asked_for_is_revealed_by_path_after_the_tree_changed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        for name in ["a", "b", "c", "wanted"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        let wanted = root.join("wanted");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let slow = explorer::canonical(elsewhere.path()).unwrap();
+        let (listed, generation) = state.update(cx, |state, cx| {
+            // `wanted` resolves at once; the other of the same drop is slow.
+            state.open_paths(vec![wanted.clone(), slow.clone()], Vec::new(), cx);
+            for folder in &mut state.folders[1..] {
+                folder.scan_task = None;
+            }
+            (state.folders[1].key, state.folders[1].generation)
+        });
+        state.update(cx, |state, cx| {
+            let gone = state.reconcile_resolved_path(listed, generation, wanted.clone(), false, cx);
+            assert_eq!(gone, None);
+            // Meanwhile the tree shrinks under it.
+            for name in ["a", "b", "c"] {
+                std::fs::remove_dir(root.join(name)).unwrap();
+            }
+            state.refresh_folder(state.folders[0].key, cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            let (key, generation) = (state.folders[1].key, state.folders[1].generation);
+            state.reconcile_resolved_path(key, generation, slow.clone(), false, cx);
+            let focus = state.focus().expect("the row asked for has focus");
+            assert_eq!(state.explorer().unwrap().tree().abs_path(focus), wanted);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_dropped_at_a_line_stays_there_when_it_takes_in_an_open_one(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = explorer::canonical(dir.path()).unwrap();
+        for name in ["other", "outer/inner"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+        }
+        let open = vec![base.join("other"), base.join("outer/inner")];
+        let state = cx.new(|cx| AppState::new(Launch::Folders(open), cx));
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            assert_eq!(tops(state), ["other", "inner"]);
+            state.open_paths_at(vec![base.join("outer")], Some(0), cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            assert_eq!(tops(state), ["outer", "other"]);
+            let saved: Vec<_> = state.folders.iter().map(|f| f.path.clone()).collect();
+            assert_eq!(saved, [base.join("outer"), base.join("other")]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_with_no_saved_folder_left_shows_a_file_opened_meanwhile(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = loose_files(dir.path(), &["loose.txt"]).remove(0);
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        state.update(cx, |state, cx| {
+            let view = crate::persist::SavedView {
+                folders: vec![explorer::SavedFolder {
+                    path: dir.path().join("gone"),
+                    ..explorer::SavedFolder::default()
+                }],
+                query: "nothing matches this".to_owned(),
+                ..crate::persist::SavedView::default()
+            };
+            let saved = crate::Saved {
+                view,
+                ..crate::Saved::default()
+            };
+            state.start_deferred_launch(Vec::new(), Some(saved), cx);
+            // The volume the saved folder was on is slow to say it is gone.
+            state.pending_opens.launch_task = Some(gpui_kit::Task::ready(()));
+            state.open_paths(vec![file.clone()], Vec::new(), cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            assert!(state.listed(&file).is_some(), "the file landed first");
+            assert_eq!(state.current(), None, "and waits for the saved view");
+            state.finish_launch_plan(None, Vec::new(), true, cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            let id = state.listed(&file).expect("the file has a row");
+            assert_eq!(state.current(), Some(id), "it is on the stage");
+            assert_eq!(state.query(), "");
+            assert!(state.explorer().unwrap().row_of(id).is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_waiting_inside_another_is_saved_before_the_outer_one_lands(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = explorer::canonical(dir.path()).unwrap();
+        let inner = outer.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        state.update(cx, |state, cx| {
+            let saved = explorer::SavedFolder {
+                path: inner.clone(),
+                open: vec![String::new(), "deep".to_owned()],
+                ..explorer::SavedFolder::default()
+            };
+            state.open_resolved(
+                vec![(outer.clone(), false), (inner.clone(), false)],
+                vec![saved],
+                cx,
+            );
+            let folders = state.take_snapshot().named().folders;
+            let paths: Vec<_> = folders.iter().map(|folder| folder.path.clone()).collect();
+            assert_eq!(paths, [outer.clone(), inner.clone()]);
+            assert_eq!(folders[1].open, ["", "deep"]);
         });
     }
 

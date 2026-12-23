@@ -1,16 +1,33 @@
-//! Shared semantic grouping engine for Stage Search and Folder Gallery (`STR-68`):
+//! Similar items grouped, for Stage Search and the galleries (`STR-68`):
 //!
-//! - [`ResultGrouping::Stacks`]: collapses near-duplicate bursts (cosine ≥ [`STACK_THRESHOLD`])
-//!   into their highest-ranked leader with an inline expand/collapse toggle (`×N`).
-//! - [`ResultGrouping::Topics`]: partitions items into zero-LLM auto-labeled semantic
-//!   topic sections with a trailing `"Other"` section for unindexed items so zero
-//!   items are ever dropped.
+//! - [`ResultGrouping::Stacks`] folds near-duplicates (cosine at least
+//!   [`STACK_THRESHOLD`]) behind the first of them, which a badge opens.
+//! - [`ResultGrouping::Topics`] puts items under labelled topics, and those
+//!   not indexed under a last one, "Other": none is ever left out.
+//!
+//! Three steps, each made from the one before. [`Arrangement::find`] finds
+//! the groups, which is the slow part: a whole folder's is found off the UI
+//! thread. [`Groups`] holds them with those a person opened or closed. A
+//! [`GroupLayout`] is what that draws: its rows, and the item in each slot of
+//! them. Tiles, clicks, thumbnail reads, keys and scrolling all go by the
+//! layout, so none can disagree with what is on screen.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName as Icons;
+use gpui_kit::component::{ActiveTheme as _, Icon, VirtualListScrollHandle, h_flex};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, ParentElement as _, Pixels,
+    Role, SharedString, Size, Styled as _, TestSupportExt as _, Window, div, prelude::*, px, size,
+};
 
 use crate::search::graph::{cluster_topics, detect_near_duplicates};
 use crate::search::slab::CentroidItem;
+use crate::state::TileMotion;
+use crate::theme::TABULAR_FIGURES;
 
 /// Cosine similarity threshold used to collapse burst/variant shots into a stack.
 pub(crate) const STACK_THRESHOLD: f32 = 0.93;
@@ -44,206 +61,520 @@ impl ResultGrouping {
     }
 }
 
-/// One displayed slot when [`ResultGrouping::Stacks`] is active.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StackEntry {
-    /// Original index into the ungrouped slice (`visible` hits or folder children).
-    pub item_index: usize,
-    /// Stable stack identifier (`Some` for stacked leaders and expanded members).
-    pub stack_id: Option<usize>,
-    /// Total number of items in this stack (`1` for singletons).
-    pub stack_size: usize,
-    /// Whether this stack is currently expanded.
-    pub expanded: bool,
-    /// `true` for non-leader members rendered inline after an expanded leader.
-    pub is_member: bool,
+/// A topic's header row.
+const HEADER_HEIGHT: Pixels = px(34.);
+
+/// Near-duplicates, or one item alone, as indices into the items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stack {
+    /// The first item's path, by which an open stack is known again after
+    /// the items change. `None` for an item alone.
+    lead: Option<PathBuf>,
+    items: Vec<usize>,
 }
 
-/// One semantic topic section when [`ResultGrouping::Topics`] is active.
+/// One topic: its items, as indices into the items, in their order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TopicSection {
-    pub id: usize,
+pub(crate) struct Topic {
     pub label: String,
-    /// Original indices into the ungrouped slice, preserving caller ranking order.
-    pub indices: Vec<usize>,
+    items: Vec<usize>,
+    /// Holds what no topic does.
     pub is_other: bool,
 }
 
-/// Collapses near-duplicate paths into similarity stacks while preserving caller
-/// order so the highest-ranked item always leads its stack.
-pub(crate) fn build_stacked_order(
-    paths: &[PathBuf],
-    centroids: &HashMap<PathBuf, CentroidItem>,
-    expanded_stacks: &HashSet<usize>,
-) -> Vec<StackEntry> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let matched = unique_matched_centroids(paths, centroids);
-    if matched.len() < 2 {
-        return singleton_entries(paths.len());
-    }
-    let groups = detect_near_duplicates(&matched, STACK_THRESHOLD);
-    if groups.is_empty() {
-        return singleton_entries(paths.len());
-    }
-
-    let mut path_to_group: HashMap<&PathBuf, usize> = HashMap::new();
-    for group in &groups {
-        for member in &group.members {
-            path_to_group.insert(&member.path, group.id);
-        }
-    }
-
-    let mut group_members: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (idx, path) in paths.iter().enumerate() {
-        if let Some(&gid) = path_to_group.get(path) {
-            group_members.entry(gid).or_default().push(idx);
-        }
-    }
-
-    let mut emitted_groups: HashSet<usize> = HashSet::new();
-    let mut out = Vec::with_capacity(paths.len());
-    for (idx, path) in paths.iter().enumerate() {
-        if let Some(&gid) = path_to_group.get(path)
-            && let Some(members) = group_members.get(&gid)
-            && members.len() >= 2
-        {
-            if !emitted_groups.insert(gid) {
-                continue;
-            }
-            let expanded = expanded_stacks.contains(&gid);
-            let stack_size = members.len();
-            out.push(StackEntry {
-                item_index: members[0],
-                stack_id: Some(gid),
-                stack_size,
-                expanded,
-                is_member: false,
-            });
-            if expanded {
-                for &member_idx in &members[1..] {
-                    out.push(StackEntry {
-                        item_index: member_idx,
-                        stack_id: Some(gid),
-                        stack_size,
-                        expanded: true,
-                        is_member: true,
-                    });
-                }
-            }
-        } else {
-            out.push(StackEntry {
-                item_index: idx,
-                stack_id: None,
-                stack_size: 1,
-                expanded: false,
-                is_member: false,
-            });
-        }
-    }
-    out
+/// The groups found among some items. Every item is in one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Arrangement {
+    Stacks(Vec<Stack>),
+    Topics(Vec<Topic>),
 }
 
-/// Partitions `paths` into deterministic semantic [`TopicSection`]s, placing
-/// any unindexed paths into a trailing `"Other"` section so zero items are lost.
-pub(crate) fn build_topic_sections(
-    paths: &[PathBuf],
-    centroids: &HashMap<PathBuf, CentroidItem>,
-) -> Vec<TopicSection> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let matched = unique_matched_centroids(paths, centroids);
-    if matched.is_empty() {
-        return vec![TopicSection {
-            id: 0,
-            label: "Other".to_owned(),
-            indices: (0..paths.len()).collect(),
-            is_other: true,
-        }];
-    }
-    let clusters = cluster_topics(&matched, None);
-    let mut path_to_cluster: HashMap<&PathBuf, usize> = HashMap::new();
-    for (c_ix, cluster) in clusters.iter().enumerate() {
-        for file in &cluster.files {
-            path_to_cluster.insert(&file.path, c_ix);
+impl Arrangement {
+    /// Groups the items at `paths`, keeping their order. Stacks compare every
+    /// two items of a kind, so a large folder takes a while.
+    pub(crate) fn find(
+        mode: ResultGrouping,
+        paths: &[PathBuf],
+        centroids: &HashMap<PathBuf, CentroidItem>,
+    ) -> Option<Self> {
+        match mode {
+            ResultGrouping::None => None,
+            ResultGrouping::Stacks => Some(Self::Stacks(find_stacks(paths, centroids))),
+            ResultGrouping::Topics => Some(Self::Topics(find_topics(paths, centroids))),
         }
     }
+}
 
-    let mut per_cluster: Vec<Vec<usize>> = vec![Vec::new(); clusters.len()];
-    let mut other: Vec<usize> = Vec::new();
-    for (idx, path) in paths.iter().enumerate() {
-        if let Some(&c_ix) = path_to_cluster.get(path) {
-            per_cluster[c_ix].push(idx);
-        } else {
-            other.push(idx);
-        }
-    }
-
-    let mut sections: Vec<TopicSection> = clusters
-        .into_iter()
-        .zip(per_cluster)
-        .filter(|(_, indices)| !indices.is_empty())
-        .map(|(cluster, indices)| TopicSection {
-            id: 0,
-            label: cluster.label,
-            indices,
-            is_other: false,
-        })
+fn find_stacks(paths: &[PathBuf], centroids: &HashMap<PathBuf, CentroidItem>) -> Vec<Stack> {
+    let found = detect_near_duplicates(&indexed_items(paths, centroids), STACK_THRESHOLD);
+    let group_of: HashMap<&Path, usize> = found
+        .iter()
+        .enumerate()
+        .flat_map(|(group, found)| found.members.iter().map(move |m| (m.path.as_path(), group)))
         .collect();
-
-    if !other.is_empty() {
-        sections.push(TopicSection {
-            id: 0,
-            label: "Other".to_owned(),
-            indices: other,
-            is_other: true,
+    let mut stacks: Vec<Stack> = Vec::with_capacity(paths.len());
+    let mut stack_of_group: HashMap<usize, usize> = HashMap::new();
+    for (item, path) in paths.iter().enumerate() {
+        let group = group_of.get(path.as_path());
+        if let Some(&at) = group.and_then(|group| stack_of_group.get(group)) {
+            stacks[at].items.push(item);
+            continue;
+        }
+        if let Some(&group) = group {
+            stack_of_group.insert(group, stacks.len());
+        }
+        stacks.push(Stack {
+            lead: group.map(|_| path.clone()),
+            items: vec![item],
         });
     }
-    for (id, section) in sections.iter_mut().enumerate() {
-        section.id = id;
-    }
-    sections
+    stacks
 }
 
-fn unique_matched_centroids(
+fn find_topics(paths: &[PathBuf], centroids: &HashMap<PathBuf, CentroidItem>) -> Vec<Topic> {
+    let clusters = cluster_topics(&indexed_items(paths, centroids), None);
+    let topic_of: HashMap<&Path, usize> = clusters
+        .iter()
+        .enumerate()
+        .flat_map(|(topic, found)| found.files.iter().map(move |f| (f.path.as_path(), topic)))
+        .collect();
+    let mut items = vec![Vec::new(); clusters.len()];
+    let mut other = Vec::new();
+    for (item, path) in paths.iter().enumerate() {
+        match topic_of.get(path.as_path()) {
+            Some(&topic) => items[topic].push(item),
+            None => other.push(item),
+        }
+    }
+    let other = Topic {
+        label: "Other".to_owned(),
+        items: other,
+        is_other: true,
+    };
+    clusters
+        .iter()
+        .zip(items)
+        .map(|(cluster, items)| Topic {
+            label: cluster.label.clone(),
+            items,
+            is_other: false,
+        })
+        .chain(std::iter::once(other))
+        .filter(|topic| !topic.items.is_empty())
+        .collect()
+}
+
+/// The vectors of those `paths` that have one, each once.
+fn indexed_items(
     paths: &[PathBuf],
     centroids: &HashMap<PathBuf, CentroidItem>,
 ) -> Vec<CentroidItem> {
     let mut seen = HashSet::new();
-    let mut matched = Vec::new();
-    for path in paths {
-        if seen.insert(path)
-            && let Some(item) = centroids.get(path)
-        {
-            matched.push(item.clone());
-        }
-    }
-    matched
+    paths
+        .iter()
+        .filter(|path| seen.insert(*path))
+        .filter_map(|path| centroids.get(path).cloned())
+        .collect()
 }
 
-fn singleton_entries(len: usize) -> Vec<StackEntry> {
-    (0..len)
-        .map(|item_index| StackEntry {
-            item_index,
-            stack_id: None,
-            stack_size: 1,
-            expanded: false,
-            is_member: false,
-        })
-        .collect()
+/// A place for one tile, and what it draws there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slot {
+    /// The item's index among the ungrouped items.
+    pub item: usize,
+    pub role: SlotRole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotRole {
+    Alone,
+    /// The first of a stack of this many, with the badge that opens it.
+    Leader {
+        stack: usize,
+        size: usize,
+        open: bool,
+    },
+    /// Another of a stack that is open.
+    Member,
+}
+
+impl SlotRole {
+    /// The badge a stack's first item wears: the stack, its size, and
+    /// whether it is open.
+    pub(crate) fn badge(self) -> Option<(usize, usize, bool)> {
+        match self {
+            Self::Leader { stack, size, open } => Some((stack, size, open)),
+            Self::Alone | Self::Member => None,
+        }
+    }
+}
+
+/// One row of a grouped view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GroupRow {
+    /// The header of the topic at this index.
+    Topic(usize),
+    /// The tiles in these slots.
+    Tiles(Range<usize>),
+}
+
+/// How wide and how tall a view's rows are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RowMetrics {
+    pub columns: usize,
+    pub width: Pixels,
+    pub tiles_height: Pixels,
+}
+
+/// What a grouped view draws, top to bottom.
+#[derive(Debug, Default)]
+pub(crate) struct GroupLayout {
+    pub slots: Vec<Slot>,
+    pub rows: Vec<GroupRow>,
+    /// Each row's size, as the Kit's virtual list takes them.
+    pub sizes: Rc<Vec<Size<Pixels>>>,
+    /// The rows that hold tiles.
+    tile_rows: Vec<usize>,
+    /// Each item's slot: its own, or that of the stack it is folded behind.
+    /// `None` in a closed topic.
+    places: Vec<Option<usize>>,
+}
+
+impl GroupLayout {
+    /// Rows of tiles for the slots from `first` on.
+    fn add_rows(&mut self, first: usize, columns: usize) {
+        let (columns, end) = (columns.max(1), self.slots.len());
+        for start in (first..end).step_by(columns) {
+            self.tile_rows.push(self.rows.len());
+            self.rows
+                .push(GroupRow::Tiles(start..(start + columns).min(end)));
+        }
+    }
+
+    fn add_slot(&mut self, item: usize, role: SlotRole) {
+        let slot = self.slots.len();
+        self.slots.push(Slot { item, role });
+        self.place(item, slot);
+    }
+
+    fn place(&mut self, item: usize, slot: usize) {
+        if self.places.len() <= item {
+            self.places.resize(item + 1, None);
+        }
+        self.places[item] = Some(slot);
+    }
+
+    fn sized(mut self, metrics: RowMetrics) -> Self {
+        let sizes = self.rows.iter().map(|row| match row {
+            GroupRow::Topic(_) => size(metrics.width, HEADER_HEIGHT),
+            GroupRow::Tiles(_) => size(metrics.width, metrics.tiles_height),
+        });
+        self.sizes = Rc::new(sizes.collect());
+        self
+    }
+
+    /// Where the item is drawn, or the stack it is folded behind.
+    pub(crate) fn slot_of(&self, item: usize) -> Option<usize> {
+        self.places.get(item).copied().flatten()
+    }
+
+    /// The row holding `slot`.
+    pub(crate) fn row_of(&self, slot: usize) -> usize {
+        self.tile_rows
+            .get(self.tile_row_of(slot))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Whether `slot` is in the first row of tiles.
+    pub(crate) fn is_in_first_row(&self, slot: usize) -> bool {
+        self.tile_row_of(slot) == 0
+    }
+
+    /// How many rows hold tiles.
+    pub(crate) fn tile_row_count(&self) -> usize {
+        self.tile_rows.len()
+    }
+
+    /// The slots of the rows in `rows`, then of the row below and the row
+    /// above: the order to read thumbnails in.
+    pub(crate) fn slots_around(&self, rows: Range<usize>) -> impl Iterator<Item = &Slot> {
+        let end = rows.end.min(self.rows.len());
+        let start = rows.start.min(end);
+        let below = end..(end + 1).min(self.rows.len());
+        let above = start.saturating_sub(1)..start;
+        [start..end, below, above]
+            .into_iter()
+            .flat_map(|rows| &self.rows[rows])
+            .filter_map(|row| match row {
+                GroupRow::Tiles(slots) => Some(&self.slots[slots.clone()]),
+                GroupRow::Topic(_) => None,
+            })
+            .flatten()
+    }
+
+    /// Where `motion` goes from `slot`, by the rows as drawn: up and down
+    /// keep the column, and cross from one topic to the next.
+    pub(crate) fn step(&self, motion: TileMotion, slot: usize) -> usize {
+        let last = self.slots.len().saturating_sub(1);
+        let last_row = self.tile_rows.len().saturating_sub(1);
+        let row = self.tile_row_of(slot);
+        let column = slot - self.tiles_in(row).start.min(slot);
+        let on_row = |row: usize| {
+            let slots = self.tiles_in(row);
+            (slots.start + column).min(slots.end.saturating_sub(1))
+        };
+        match motion {
+            TileMotion::Previous => slot.saturating_sub(1),
+            TileMotion::Next => (slot + 1).min(last),
+            TileMotion::Up => row.checked_sub(1).map_or(slot, on_row),
+            TileMotion::Down if row == last_row => slot,
+            TileMotion::Down => on_row(row + 1),
+            TileMotion::PageUp(rows) => row.checked_sub(rows.max(1)).map_or(0, on_row),
+            TileMotion::PageDown(rows) if row + rows.max(1) > last_row => last,
+            TileMotion::PageDown(rows) => on_row(row + rows.max(1)),
+            TileMotion::First => 0,
+            TileMotion::Last => last,
+        }
+    }
+
+    fn tiles_in(&self, tile_row: usize) -> Range<usize> {
+        match self.tile_rows.get(tile_row).map(|&row| &self.rows[row]) {
+            Some(GroupRow::Tiles(slots)) => slots.clone(),
+            _ => 0..0,
+        }
+    }
+
+    fn tile_row_of(&self, slot: usize) -> usize {
+        self.tile_rows
+            .partition_point(|&row| match &self.rows[row] {
+                GroupRow::Tiles(slots) => slots.end <= slot,
+                GroupRow::Topic(_) => true,
+            })
+    }
+}
+
+/// One view's grouping: the mode chosen, the groups found among its items,
+/// and those a person opened or closed.
+#[derive(Default)]
+pub(crate) struct Groups {
+    mode: ResultGrouping,
+    found: Option<Arrangement>,
+    /// Open stacks, by the path of the first item.
+    open_stacks: HashSet<PathBuf>,
+    /// Closed topics, by label.
+    closed_topics: HashSet<String>,
+    layout: Option<(RowMetrics, Rc<GroupLayout>)>,
+    scroll: Option<VirtualListScrollHandle>,
+}
+
+impl Groups {
+    pub(crate) fn mode(&self) -> ResultGrouping {
+        self.mode
+    }
+
+    /// Chooses how items are grouped. Returns whether that changed.
+    pub(crate) fn set_mode(&mut self, mode: ResultGrouping) -> bool {
+        let changed = self.mode != mode;
+        if changed {
+            self.forget();
+            self.mode = mode;
+        }
+        changed
+    }
+
+    /// Other items altogether: none of their groups is known, opened or
+    /// closed, and the view starts at the top.
+    pub(crate) fn forget(&mut self) {
+        *self = Self {
+            mode: self.mode,
+            ..Self::default()
+        };
+    }
+
+    /// The groups of the items as they are now. A stack or topic found again
+    /// stays open or closed.
+    pub(crate) fn set_found(&mut self, found: Option<Arrangement>) {
+        self.found = found;
+        self.layout = None;
+    }
+
+    pub(crate) fn found(&self) -> Option<&Arrangement> {
+        self.found.as_ref()
+    }
+
+    pub(crate) fn scroll(&mut self) -> &VirtualListScrollHandle {
+        self.scroll.get_or_insert_with(VirtualListScrollHandle::new)
+    }
+
+    /// Opens the stack at this index, or closes it.
+    pub(crate) fn toggle_stack(&mut self, stack: usize) {
+        if let Some(Arrangement::Stacks(stacks)) = &self.found
+            && let Some(lead) = stacks.get(stack).and_then(|stack| stack.lead.as_ref())
+        {
+            if !self.open_stacks.remove(lead) {
+                self.open_stacks.insert(lead.clone());
+            }
+            self.layout = None;
+        }
+    }
+
+    /// Closes the topic at this index, or opens it.
+    pub(crate) fn toggle_topic(&mut self, topic: usize) {
+        if let Some((topic, _)) = self.topic(topic) {
+            let label = topic.label.clone();
+            if !self.closed_topics.remove(&label) {
+                self.closed_topics.insert(label);
+            }
+            self.layout = None;
+        }
+    }
+
+    /// The topic at this index, and whether it is closed.
+    pub(crate) fn topic(&self, topic: usize) -> Option<(&Topic, bool)> {
+        match &self.found {
+            Some(Arrangement::Topics(topics)) => topics
+                .get(topic)
+                .map(|topic| (topic, self.closed_topics.contains(&topic.label))),
+            _ => None,
+        }
+    }
+
+    /// The layout last drawn, while its groups still stand.
+    pub(crate) fn layout(&self) -> Option<&Rc<GroupLayout>> {
+        self.layout.as_ref().map(|(_, layout)| layout)
+    }
+
+    /// Lays the groups out for rows of these sizes; `None` with none found.
+    pub(crate) fn lay_out(&mut self, metrics: RowMetrics) -> Option<Rc<GroupLayout>> {
+        if let Some((was, layout)) = &self.layout
+            && *was == metrics
+        {
+            return Some(Rc::clone(layout));
+        }
+        let mut layout = GroupLayout::default();
+        match self.found.as_ref()? {
+            Arrangement::Stacks(stacks) => {
+                for (ix, stack) in stacks.iter().enumerate() {
+                    self.lay_out_stack(&mut layout, ix, stack);
+                }
+                layout.add_rows(0, metrics.columns);
+            }
+            Arrangement::Topics(topics) => {
+                for (ix, topic) in topics.iter().enumerate() {
+                    layout.rows.push(GroupRow::Topic(ix));
+                    if self.closed_topics.contains(&topic.label) {
+                        continue;
+                    }
+                    let start = layout.slots.len();
+                    for &item in &topic.items {
+                        layout.add_slot(item, SlotRole::Alone);
+                    }
+                    layout.add_rows(start, metrics.columns);
+                }
+            }
+        }
+        let layout = Rc::new(layout.sized(metrics));
+        self.layout = Some((metrics, Rc::clone(&layout)));
+        Some(layout)
+    }
+
+    fn lay_out_stack(&self, layout: &mut GroupLayout, ix: usize, stack: &Stack) {
+        let Some((&first, others)) = stack.items.split_first() else {
+            return;
+        };
+        let leader = layout.slots.len();
+        let open = stack
+            .lead
+            .as_ref()
+            .is_some_and(|lead| self.open_stacks.contains(lead));
+        let role = if others.is_empty() {
+            SlotRole::Alone
+        } else {
+            SlotRole::Leader {
+                stack: ix,
+                size: stack.items.len(),
+                open,
+            }
+        };
+        layout.add_slot(first, role);
+        for &item in others {
+            if open {
+                layout.add_slot(item, SlotRole::Member);
+            } else {
+                layout.place(item, leader);
+            }
+        }
+    }
+}
+
+/// A topic's header: a press closes the topic, or opens it.
+pub(crate) fn topic_header(
+    id: impl Into<ElementId>,
+    topic: &Topic,
+    closed: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let muted_hover = theme.muted.opacity(0.5);
+    let label: SharedString = topic.label.clone().into();
+    let (badge, ink, title) = if topic.is_other {
+        (theme.muted, theme.muted_foreground, theme.muted_foreground)
+    } else {
+        let tint = theme.primary.opacity(0.14);
+        (tint, theme.primary, theme.foreground)
+    };
+    h_flex()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .w_full()
+        .h(HEADER_HEIGHT)
+        .px_4()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(theme.border.opacity(0.6))
+        .cursor_pointer()
+        .hover(move |s| s.bg(muted_hover))
+        .on_click(on_click)
+        .child(
+            Icon::new(if closed {
+                Icons::ChevronRight
+            } else {
+                Icons::ChevronDown
+            })
+            .size_3p5()
+            .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(title)
+                .child(label),
+        )
+        .child(
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(badge)
+                .font_features(TABULAR_FIGURES.clone())
+                .text_size(px(10.))
+                .text_color(ink)
+                .child(topic.items.len().to_string()),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-    use std::path::PathBuf;
-
-    use super::{build_stacked_order, build_topic_sections};
+    use super::*;
     use crate::search::MediaKind;
     use crate::search::backend::WIDTH;
-    use crate::search::slab::CentroidItem;
 
     fn vec_in_plane(cos: f32, axis: usize) -> [f32; WIDTH] {
         let mut v = [0.0_f32; WIDTH];
@@ -272,67 +603,103 @@ mod tests {
         )
     }
 
-    #[test]
-    fn stacks_collapse_near_duplicates_and_expand_inline() {
-        let paths = vec![
-            PathBuf::from("/shot/burst_01.jpg"),
-            PathBuf::from("/shot/unique.jpg"),
-            PathBuf::from("/shot/burst_02.jpg"),
-            PathBuf::from("/shot/burst_03.jpg"),
-        ];
-        let centroids: HashMap<_, _> = [
-            item(
-                "/shot/burst_01.jpg",
-                MediaKind::Image,
-                &vec_in_plane(1.0, 1),
-            ),
-            item(
-                "/shot/burst_02.jpg",
-                MediaKind::Image,
-                &vec_in_plane(0.98, 1),
-            ),
-            item(
-                "/shot/burst_03.jpg",
-                MediaKind::Image,
-                &vec_in_plane(0.97, 2),
-            ),
-            item("/shot/unique.jpg", MediaKind::Image, &axis(3)),
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    const ROWS: RowMetrics = RowMetrics {
+        columns: 2,
+        width: px(400.),
+        tiles_height: px(100.),
+    };
+
+    /// Three shots of a burst, the first, third and fourth items, and one
+    /// picture unlike them.
+    fn burst() -> Groups {
+        let paths = paths(&["/b1.jpg", "/unique.jpg", "/b2.jpg", "/b3.jpg"]);
+        let centroids = [
+            item("/b1.jpg", MediaKind::Image, &vec_in_plane(1.0, 1)),
+            item("/b2.jpg", MediaKind::Image, &vec_in_plane(0.98, 1)),
+            item("/b3.jpg", MediaKind::Image, &vec_in_plane(0.97, 2)),
+            item("/unique.jpg", MediaKind::Image, &axis(3)),
         ]
         .into_iter()
         .collect();
+        let mut groups = Groups::default();
+        assert!(groups.set_mode(ResultGrouping::Stacks));
+        groups.set_found(Arrangement::find(groups.mode(), &paths, &centroids));
+        groups
+    }
 
-        let collapsed = build_stacked_order(&paths, &centroids, &HashSet::new());
-        assert_eq!(collapsed.len(), 2, "3 burst shots collapse to 1 + 1 unique");
-        assert_eq!(collapsed[0].item_index, 0);
-        assert_eq!(collapsed[0].stack_size, 3);
-        assert!(!collapsed[0].expanded);
-        assert!(!collapsed[0].is_member);
-        assert_eq!(collapsed[1].item_index, 1);
-        assert_eq!(collapsed[1].stack_size, 1);
+    fn items(layout: &GroupLayout) -> Vec<usize> {
+        layout.slots.iter().map(|slot| slot.item).collect()
+    }
 
-        let stack_id = collapsed[0].stack_id.unwrap();
-        let expanded = build_stacked_order(&paths, &centroids, &HashSet::from([stack_id]));
-        assert_eq!(expanded.len(), 4);
-        assert_eq!(
-            expanded.iter().map(|e| e.item_index).collect::<Vec<_>>(),
-            vec![0, 2, 3, 1],
-            "expanded stack inserts members immediately after leader"
-        );
-        assert!(!expanded[0].is_member);
-        assert!(expanded[1].is_member);
-        assert!(expanded[2].is_member);
-        assert!(!expanded[3].is_member);
+    /// Topics of these many items each, numbered on.
+    fn topics(counts: &[usize]) -> Groups {
+        let mut next = 0;
+        let topics = counts.iter().enumerate().map(|(ix, &count)| {
+            next += count;
+            Topic {
+                label: format!("Topic {ix}"),
+                items: (next - count..next).collect(),
+                is_other: false,
+            }
+        });
+        let found = Some(Arrangement::Topics(topics.collect()));
+        Groups {
+            mode: ResultGrouping::Topics,
+            found,
+            ..Groups::default()
+        }
     }
 
     #[test]
-    fn topic_sections_partition_all_items_and_keep_unindexed_in_other() {
-        let paths = vec![
-            PathBuf::from("/lib/beach_sunset.jpg"),
-            PathBuf::from("/lib/beach_waves.jpg"),
-            PathBuf::from("/lib/synth_lead.wav"),
-            PathBuf::from("/lib/synth_bass.wav"),
-            PathBuf::from("/lib/unindexed.bin"),
-        ];
+    fn a_stack_shows_its_first_item_until_it_is_opened() {
+        let mut groups = burst();
+        let folded = groups.lay_out(ROWS).unwrap();
+        assert_eq!(items(&folded), [0, 1]);
+        let leader = SlotRole::Leader {
+            stack: 0,
+            size: 3,
+            open: false,
+        };
+        assert_eq!(folded.slots[0].role, leader);
+        assert_eq!(folded.slots[1].role, SlotRole::Alone);
+        // A folded item is found where its stack is.
+        assert_eq!(
+            [0, 1, 2, 3].map(|item| folded.slot_of(item)),
+            [Some(0), Some(1), Some(0), Some(0)]
+        );
+
+        groups.toggle_stack(0);
+        let open = groups.lay_out(ROWS).unwrap();
+        assert_eq!(items(&open), [0, 2, 3, 1], "the others follow the first");
+        assert_eq!(open.slots[1].role, SlotRole::Member);
+        assert_eq!(open.rows, [GroupRow::Tiles(0..2), GroupRow::Tiles(2..4)]);
+    }
+
+    #[test]
+    fn a_stack_stays_open_when_found_again_and_not_among_other_items() {
+        let mut groups = burst();
+        groups.toggle_stack(0);
+        let found = groups.found().cloned();
+        groups.set_found(found.clone());
+        assert_eq!(groups.lay_out(ROWS).unwrap().slots.len(), 4);
+        groups.forget();
+        groups.set_found(found);
+        assert_eq!(groups.lay_out(ROWS).unwrap().slots.len(), 2);
+    }
+
+    #[test]
+    fn topics_hold_every_item_and_other_those_not_indexed() {
+        let paths = paths(&[
+            "/lib/beach_sunset.jpg",
+            "/lib/synth_lead.wav",
+            "/lib/beach_waves.jpg",
+            "/lib/unindexed.bin",
+            "/lib/synth_bass.wav",
+        ]);
         let centroids: HashMap<_, _> = [
             item("/lib/beach_sunset.jpg", MediaKind::Image, &axis(0)),
             item("/lib/beach_waves.jpg", MediaKind::Image, &axis(0)),
@@ -341,14 +708,110 @@ mod tests {
         ]
         .into_iter()
         .collect();
-
-        let sections = build_topic_sections(&paths, &centroids);
-        assert_eq!(sections.len(), 3, "2 semantic topics + 1 Other section");
-        let total_items: usize = sections.iter().map(|s| s.indices.len()).sum();
-        assert_eq!(total_items, paths.len());
-        let other = sections.last().unwrap();
+        let found = find_topics(&paths, &centroids);
+        assert_eq!(found.len(), 3, "two topics and Other");
+        let mut held: Vec<usize> = found.iter().flat_map(|t| t.items.clone()).collect();
+        held.sort_unstable();
+        assert_eq!(held, [0, 1, 2, 3, 4]);
+        let other = found.last().unwrap();
         assert!(other.is_other);
-        assert_eq!(other.label, "Other");
-        assert_eq!(other.indices, vec![4]);
+        assert_eq!((other.label.as_str(), &other.items), ("Other", &vec![3]));
+
+        let none = find_topics(&paths, &HashMap::new());
+        assert_eq!((none.len(), none[0].items.len()), (1, 5));
+    }
+
+    #[test]
+    fn a_closed_topic_keeps_its_header_and_hides_its_items() {
+        let mut groups = topics(&[3, 2]);
+        groups.toggle_topic(0);
+        assert!(groups.topic(0).unwrap().1);
+        let layout = groups.lay_out(ROWS).unwrap();
+        assert_eq!(
+            layout.rows,
+            [
+                GroupRow::Topic(0),
+                GroupRow::Topic(1),
+                GroupRow::Tiles(0..2)
+            ]
+        );
+        assert_eq!((layout.slot_of(0), layout.slot_of(3)), (None, Some(0)));
+        assert_eq!(
+            layout.sizes.iter().map(|s| s.height).collect::<Vec<_>>(),
+            [HEADER_HEIGHT, HEADER_HEIGHT, px(100.)]
+        );
+    }
+
+    #[test]
+    fn keys_move_by_the_rows_drawn_across_topics_of_any_length() {
+        // Slots:  0 1 | 2      3      4 5 | 6 7 | 8
+        let mut groups = topics(&[3, 1, 5]);
+        let layout = groups.lay_out(ROWS).unwrap();
+        let step = |motion, from| layout.step(motion, from);
+        assert_eq!(
+            [0, 1, 2, 3].map(|s| step(TileMotion::Down, s)),
+            [2, 2, 3, 4]
+        );
+        assert_eq!(
+            [8, 7, 5, 4, 3, 2].map(|s| step(TileMotion::Up, s)),
+            [6, 5, 3, 3, 2, 0]
+        );
+        assert_eq!((step(TileMotion::Up, 1), step(TileMotion::Down, 8)), (1, 8));
+        assert_eq!(
+            (step(TileMotion::Next, 2), step(TileMotion::Previous, 3)),
+            (3, 2)
+        );
+        assert_eq!(
+            (step(TileMotion::Next, 8), step(TileMotion::Previous, 0)),
+            (8, 0)
+        );
+        assert_eq!(
+            (
+                step(TileMotion::PageDown(2), 1),
+                step(TileMotion::PageUp(2), 5)
+            ),
+            (3, 2)
+        );
+        assert_eq!(
+            (
+                step(TileMotion::PageDown(9), 1),
+                step(TileMotion::PageUp(9), 5)
+            ),
+            (8, 0)
+        );
+        assert_eq!(
+            (step(TileMotion::First, 4), step(TileMotion::Last, 4)),
+            (0, 8)
+        );
+        assert_eq!((layout.row_of(3), layout.is_in_first_row(1)), (4, true));
+        assert!(!layout.is_in_first_row(2));
+    }
+
+    #[test]
+    fn thumbnails_are_read_for_the_rows_drawn_then_below_then_above() {
+        let mut groups = topics(&[3, 1, 5]);
+        let layout = groups.lay_out(ROWS).unwrap();
+        // Rows: header, 0-1, 2, header, 3, header, 4-5, 6-7, 8.
+        let around = |rows| {
+            layout
+                .slots_around(rows)
+                .map(|s| s.item)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(around(3..7), [3, 4, 5, 6, 7, 2]);
+        assert_eq!(around(8..20), [8, 6, 7]);
+        assert_eq!(around(40..50), [8]);
+    }
+
+    #[test]
+    fn a_view_with_every_topic_closed_still_takes_keys() {
+        let mut groups = topics(&[2]);
+        groups.toggle_topic(0);
+        let layout = groups.lay_out(ROWS).unwrap();
+        assert_eq!(layout.slots, []);
+        for motion in [TileMotion::Down, TileMotion::PageUp(1), TileMotion::Last] {
+            assert_eq!(layout.step(motion, 0), 0);
+        }
+        assert_eq!(layout.row_of(0), 0);
     }
 }

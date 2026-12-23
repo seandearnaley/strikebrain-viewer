@@ -383,15 +383,8 @@ fn stage_part(
             part.child(command("related-toggle", icon, label, ToggleRelated).disabled(disabled))
         })
         .child(
-            // Disabled while the stage is blank, which is when it has no
-            // title, or while showing a folder or search grid.
-            command("present", Icons::Play, "Present", StartPresenting).disabled(
-                state.stage_title().is_none()
-                    || matches!(
-                        state.stage_view(),
-                        crate::StageView::Folder | crate::StageView::Search
-                    ),
-            ),
+            command("present", Icons::Play, "Present", StartPresenting)
+                .disabled(!state.can_present()),
         )
 }
 

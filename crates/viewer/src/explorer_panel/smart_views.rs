@@ -95,12 +95,19 @@ impl ExplorerPanel {
             );
 
         let rows = (!collapsed).then(|| {
-            v_flex().w_full().pb_1().children(
-                views
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, view)| self.render_smart_view_row(ix, view, cx)),
-            )
+            v_flex()
+                .id("smart-view-rows")
+                .test_support()
+                .w_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .pb_1()
+                .children(
+                    views
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, view)| self.render_smart_view_row(ix, view, cx)),
+                )
         });
 
         Some(
@@ -292,9 +299,9 @@ fn render_smart_view_rename_row(
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, ElementId, TestAppContext, px, size};
+    use gpui_kit::{AppContext as _, ElementId, ScrollDelta, TestAppContext, point, px};
 
-    use crate::{AppView, Launch, SAVE_DELAY, Session, StageView, StateStore};
+    use crate::{AppView, SAVE_DELAY, Session, StageView, StateStore};
 
     fn open_smart_view_workspace(
         cx: &mut TestAppContext,
@@ -311,21 +318,81 @@ mod tests {
         let state_path = state_dir.path().join("state.json");
         std::fs::write(root.join("warm_sunset.txt"), "golden sunset over ocean\n").unwrap();
         std::fs::write(root.join("cold_rain.txt"), "cold grey rain\n").unwrap();
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::init(cx);
-        });
         let session = Session {
             store: Some(StateStore::at(&state_path)),
             ..Session::default()
         };
-        let window_handle = cx.add_window(|window, cx| {
-            window.resize(size(px(1100.), px(720.)));
-            AppView::with_session(Launch::Folders(vec![root]), session, window, cx)
+        let (handle, view) = crate::testing::open_app(cx, root, session);
+        (dir, state_dir, state_path, handle, view)
+    }
+
+    #[gpui_kit::test]
+    fn many_smart_views_scroll_inside_the_sidebar(cx: &mut TestAppContext) {
+        let (_dir, _state_dir, _state_path, handle, view) = open_smart_view_workspace(cx);
+        let state = cx.read_entity(&view, |v, _| v.state().clone());
+        state.update(cx, |state, cx| {
+            for n in 0..12 {
+                let view = crate::SavedSmartView {
+                    query: format!("view {n}"),
+                    ..crate::SavedSmartView::default()
+                };
+                state.pin_smart_view(view, cx);
+            }
         });
-        cx.run_until_parked();
-        let view = window_handle.root(cx).unwrap();
-        (dir, state_dir, state_path, *window_handle, view)
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let (section, rows) = (
+                w.find("sidebar-smart-views").bounds(),
+                w.find("smart-view-rows").bounds(),
+            );
+            assert!(rows.bottom() <= section.bottom());
+            let last = ("smart-view", 11usize);
+            assert!(!w.find(last).visible());
+            w.scroll(
+                "smart-view-rows",
+                ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+                cx,
+            );
+            w.render_frame(cx);
+            let row = w.find(last);
+            assert!(row.visible() && row.bounds().bottom() <= section.bottom());
+        })
+        .unwrap();
+    }
+
+    /// The rename's input held keyboard focus and is gone. The window's
+    /// commands reach the app all the same.
+    #[gpui_kit::test]
+    fn finishing_a_rename_leaves_the_keyboard_with_the_window(cx: &mut TestAppContext) {
+        let (_dir, _state_dir, _state_path, handle, view) = open_smart_view_workspace(cx);
+        let (explorer, state) =
+            cx.read_entity(&view, |v, _| (v.explorer().clone(), v.state().clone()));
+        let id = state.update(cx, |state, cx| {
+            state.pin_smart_view(
+                crate::SavedSmartView {
+                    query: "sunset".into(),
+                    ..crate::SavedSmartView::default()
+                },
+                cx,
+            );
+            state.smart_views()[0].id.clone()
+        });
+        for key in ["enter", "escape"] {
+            cx.update_window(handle, |_, w, cx| {
+                explorer.update(cx, |panel, cx| {
+                    panel.begin_smart_view_rename(id.clone(), "sunset".into(), w, cx);
+                });
+                w.render_frame(cx);
+                w.press(key, cx);
+                w.render_frame(cx);
+                assert!(
+                    w.is_action_available(&crate::keys::FocusFilter, cx),
+                    "{key}"
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
     }
 
     #[gpui_kit::test]

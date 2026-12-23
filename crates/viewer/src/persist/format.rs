@@ -207,11 +207,15 @@ enum WindowStateFile {
 /// The JSON for `saved`.
 pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
     let view = &saved.view;
+    // JSON holds no path that is not UTF-8, and one would fail the whole
+    // save: it is left out.
+    let utf8 = |path: &PathBuf| path.to_str().is_some();
     let file = StateFile {
         version: VERSION,
         folders: view
             .folders
             .iter()
+            .filter(|folder| utf8(&folder.path))
             .map(|folder| FolderFile {
                 root: folder.path.clone(),
                 expanded: folder.open.clone(),
@@ -225,11 +229,11 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         current: view
             .current
             .clone()
-            .filter(|_| view.view != StageView::Folder),
+            .filter(|path| utf8(path) && view.view != StageView::Folder),
         current_folder: view
             .current
             .clone()
-            .filter(|_| view.view == StageView::Folder),
+            .filter(|path| utf8(path) && view.view == StageView::Folder),
         file_navigation: if view.view == StageView::FolderFile {
             FileNavigation::Folder
         } else {
@@ -263,7 +267,7 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
                 Direction::Descending => DirectionFile::Descending,
             },
         },
-        first_visible_row: view.top_row.clone(),
+        first_visible_row: view.top_row.clone().filter(utf8),
         explorer_width: saved.explorer_width.filter(|width| width.is_finite()),
         explorer_hidden: saved.explorer_hidden,
         window: saved.window.as_ref().and_then(window_file),

@@ -129,17 +129,20 @@ pub(super) fn reconcile_text(db: &Connection, prefix: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `ch` is a combining accent, which belongs to the letter before
+/// it, inside a word too. These are `unicode61`'s standalone diacritics.
+pub(crate) const fn is_accent(ch: char) -> bool {
+    matches!(ch,
+        '\u{300}'..='\u{304}' | '\u{306}'..='\u{30c}' | '\u{30f}' | '\u{311}' |
+        '\u{31b}' | '\u{323}'..='\u{328}' | '\u{32d}'..='\u{32e}' | '\u{330}'..='\u{331}')
+}
+
 /// Splits `raw` into alphanumeric tokens matching SQLite's `unicode61` tokenizer.
 pub(crate) fn query_tokens(raw: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in raw.chars() {
-        // Keep a combining accent with the preceding letter, including
-        // inside a word. These are unicode61's standalone diacritics.
-        let accent = matches!(ch,
-            '\u{300}'..='\u{304}' | '\u{306}'..='\u{30c}' | '\u{30f}' | '\u{311}' |
-            '\u{31b}' | '\u{323}'..='\u{328}' | '\u{32d}'..='\u{32e}' | '\u{330}'..='\u{331}');
-        if ch.is_alphanumeric() || (accent && !current.is_empty()) {
+        if ch.is_alphanumeric() || (is_accent(ch) && !current.is_empty()) {
             current.push(ch);
         } else if !current.is_empty() {
             tokens.push(std::mem::take(&mut current));

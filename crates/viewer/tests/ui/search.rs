@@ -237,6 +237,47 @@ fn stage_search_keyboard_opens_hit_and_back_restores_active_search(cx: &mut Test
         assert!(w.find(("search-hit", 1usize)).visible());
     })
     .unwrap();
+
+    // The file's view, which held keyboard focus, is gone. The window's
+    // commands still work, and Forward goes back to the file.
+    dispatch(cx, handle, viewer::keys::GoForward);
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::FolderFile);
+}
+
+#[gpui_kit::test]
+fn copy_path_and_present_act_on_what_search_shows(cx: &mut TestAppContext) {
+    let dir = folder(&[
+        ("alpha-spec.md", "spec"),
+        ("bravo-spec.md", "spec"),
+        ("shown-before.txt", "x"),
+    ]);
+    let store = tempfile::tempdir().unwrap();
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+    let before = node(cx, &view, "shown-before.txt");
+    click(cx, handle, row(before));
+
+    press(cx, handle, "secondary-k");
+    type_stage_search(cx, handle, "spec");
+    press(cx, handle, "down");
+    press(cx, handle, "right");
+    dispatch(cx, handle, viewer::keys::CopyPath);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    let bravo = explorer::canonical(dir.path())
+        .unwrap()
+        .join("bravo-spec.md");
+    assert_eq!(copied, Some(bravo.to_string_lossy().into_owned()));
+
+    // The file shown before is behind the search: it is not presented.
+    dispatch(cx, handle, viewer::keys::StartPresenting);
+    assert!(!read(cx, &view, AppState::is_presenting));
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::Search);
 }
 
 #[gpui_kit::test]
