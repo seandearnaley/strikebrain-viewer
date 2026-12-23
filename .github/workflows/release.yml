@@ -109,7 +109,7 @@ jobs:
           key: release
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
-          tool: just@1.59.0,cargo-auditable@0.7.8
+          tool: just@1.60.0,cargo-auditable@0.7.8
       # The certificate goes into a keychain made for this job, as Apple's
       # steps for a runner describe:
       # https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications
@@ -205,7 +205,7 @@ jobs:
           key: release
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
-          tool: just@1.59.0,cargo-auditable@0.7.8
+          tool: just@1.60.0,cargo-auditable@0.7.8
       - run: just linux-packages
       # The package as a person gets it: installed, and the binary run.
       - name: Check the packages
@@ -245,7 +245,7 @@ jobs:
           key: release
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
-          tool: just@1.59.0,cargo-auditable@0.7.8
+          tool: just@1.60.0,cargo-auditable@0.7.8
       # Built before the login, whose token does not last a cold build.
       - run: cargo auditable build --release --locked -p viewer
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0

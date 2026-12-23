@@ -384,5 +384,5 @@ windows-packages: fetch-llama
 
 # Install the pinned tools and the pre-commit hook. Needs cargo-binstall.
 setup:
-    cargo binstall --no-confirm --locked just@1.59.0 typos-cli@1.52.2 cargo-nextest@0.9.152 cargo-llvm-cov@0.9.2 cargo-deny@0.22.0 cargo-shear@1.14.1 cargo-auditable@0.7.8 zizmor@1.33.1 bacon@3.26.0
+    cargo binstall --no-confirm --locked just@1.60.0 typos-cli@1.53.0 cargo-nextest@0.9.154 cargo-llvm-cov@0.9.4 cargo-deny@0.22.3 cargo-shear@1.14.1 cargo-auditable@0.7.8 zizmor@1.33.1 bacon@3.27.0
     git config core.hooksPath .githooks

@@ -108,20 +108,20 @@ On a Mac, before releasing a change to the updater. The staged app's own version
 
 ## Tools
 
-Pinned like the toolchain; upgrading one is its own change. `just setup` installs these with `cargo-binstall` (1.28.0; `brew install cargo-binstall`, then `cargo binstall just@1.59.0`) and points `core.hooksPath` at `.githooks`.
+Pinned like the toolchain; upgrading one is its own change. `just setup` installs these with `cargo-binstall` (1.31.0; `brew install cargo-binstall`, then `cargo binstall just@1.60.0`) and points `core.hooksPath` at `.githooks`.
 
 | Tool | Version | Config |
 | --- | --- | --- |
 | Rust with rustfmt, Clippy, llvm-tools | 1.100.1 | `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `[workspace.lints]` |
-| just | 1.59.0 | `justfile` |
-| typos-cli | 1.52.2 | `_typos.toml` |
-| cargo-nextest | 0.9.152 | `.config/nextest.toml` |
-| cargo-llvm-cov | 0.9.2 | `justfile` (`cov`) |
+| just | 1.60.0 | `justfile` |
+| typos-cli | 1.53.0 | `_typos.toml` |
+| cargo-nextest | 0.9.154 | `.config/nextest.toml` |
+| cargo-llvm-cov | 0.9.4 | `justfile` (`cov`) |
 | cargo-shear | 1.14.1 | none |
-| cargo-deny | 0.22.0 | `deny.toml` |
+| cargo-deny | 0.22.3 | `deny.toml` |
 | cargo-auditable | 0.7.8 | `justfile` (release builds) |
 | zizmor | 1.33.1 | `justfile` (`lint`) |
-| bacon | 3.26.0 | `bacon.toml` |
+| bacon | 3.27.0 | `bacon.toml` |
 
 ## Build times
 

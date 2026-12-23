@@ -1,5 +1,5 @@
 # cargo-nextest: https://nexte.st/docs/configuration/reference/
-nextest-version = { required = "0.9.115" }
+nextest-version = { required = "0.9.154" }
 
 [profile.default]
 # Every test here finishes in milliseconds. Flag one as slow after 10 s and kill
