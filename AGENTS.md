@@ -112,7 +112,7 @@ Pinned like the toolchain; upgrading one is its own change. `just setup` install
 
 | Tool | Version | Config |
 | --- | --- | --- |
-| Rust with rustfmt, Clippy, llvm-tools | 1.100.0 | `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `[workspace.lints]` |
+| Rust with rustfmt, Clippy, llvm-tools | 1.100.1 | `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `[workspace.lints]` |
 | just | 1.59.0 | `justfile` |
 | typos-cli | 1.52.2 | `_typos.toml` |
 | cargo-nextest | 0.9.152 | `.config/nextest.toml` |
