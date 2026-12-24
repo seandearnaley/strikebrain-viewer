@@ -93,12 +93,20 @@ impl Indexed {
     }
 }
 
+pub(crate) fn picture_larger_as_png_than_as_jpeg(side: u32) -> image::RgbImage {
+    image::RgbImage::from_fn(side, side, |x, y| {
+        let grain = (x.wrapping_mul(7_919) ^ y.wrapping_mul(104_729)).wrapping_mul(x + 31 * y) >> 5;
+        let [grain, ..] = (grain % 32).to_le_bytes();
+        image::Rgb([220 - grain, 120 + grain, 40 + grain])
+    })
+}
+
 fn write_sample(path: &Path) -> anyhow::Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
     if explorer::is_image_extension(&path.extension().unwrap_or_default().to_string_lossy()) {
-        image::RgbImage::from_pixel(200, 200, image::Rgb([220, 120, 40])).save(path)?;
+        picture_larger_as_png_than_as_jpeg(200).save(path)?;
     } else {
         std::fs::write(
             path,

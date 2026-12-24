@@ -25,6 +25,7 @@ The product has no users yet, so nothing here keeps old files or old versions wo
 | STR-127 | No longer needed | The stored neighbour graph, readers for older index and state formats, the whole-tree save and restore, and code only tests reached are gone. |
 | STR-128 | Engine | A removed share's list of names and sizes is deleted. Names that are not UTF-8 keep their identity in Storage and saved views. Reopening a share looks up ignore files side by side. |
 | STR-129 | Documents, release, tests | The documents describe the code. The Linux release check for missing libraries can now fail. The slowest live-refresh test takes 3.5 s, from 20 s. |
+| STR-130 | Duplicates | The largest copy is kept, and then the better format. A small PNG thumbnail no longer wins over its full-size JPEG, nor a `.mov` proxy over the full `.mp4`. Decided after the review, in a pull request of its own. |
 
 ## For review
 
@@ -34,7 +35,6 @@ Each was traced in the source and still holds on the branch, unless it says othe
 
 | Finding | Decision |
 | --- | --- |
-| **Duplicates can keep a small copy and tick the full one.** A file's format counts before its size, so a 20 KB PNG thumbnail is kept over its 8 MB JPEG, and a small `.mov` proxy over the full `.mp4`. [`compare_keeper_quality`](../../crates/viewer/src/search/graph.rs) | What makes a keeper. Size first, then format, then date is the smallest rule; pixel dimensions would be better for pictures, and the index does not hold them. |
 | **Long texts are compared by their first 64 KB.** Two documents with one opening and different endings can match, and the shorter is ticked. [Encoder](../../crates/viewer/src/search/encoder.rs) | Tick texts only when their bytes are equal, or leave texts out of the check buttons. |
 | **Refining a concept can make it worse.** Training uses only the examples in open folders. With the others closed, the weights of one example replace those of five. [Concepts](../../crates/viewer/src/search/concepts.rs) | Keep each example's vector in the saved concept, or refuse while an example is missing. |
 | **One click deletes a trained concept for good.** The same × only unpins in the section above it. [Smart Views](../../crates/viewer/src/explorer_panel/smart_views.rs) | Confirm, or offer undo. |

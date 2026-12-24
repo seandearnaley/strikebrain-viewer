@@ -601,12 +601,13 @@ fn collect_kind_duplicates(
     }
 }
 
-/// Deterministic keeper preference: higher-fidelity format tier > larger size >
-/// newer modification timestamp > shorter/lexicographically earlier path.
+/// Size comes before format: a thumbnail or a proxy may be in a better format
+/// than the file it was made from.
 fn compare_keeper_quality(a: &CentroidItem, b: &CentroidItem) -> Ordering {
-    format_quality_tier(&a.path, a.kind)
-        .cmp(&format_quality_tier(&b.path, b.kind))
-        .then_with(|| a.size.cmp(&b.size))
+    let format = |item: &CentroidItem| format_quality_tier(&item.path, item.kind);
+    a.size
+        .cmp(&b.size)
+        .then_with(|| format(a).cmp(&format(b)))
         .then_with(|| a.modified.cmp(&b.modified))
         .then_with(|| b.path.as_os_str().len().cmp(&a.path.as_os_str().len()))
         .then_with(|| b.path.cmp(&a.path))
@@ -1225,7 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn near_duplicate_detector_prefers_lossless_keeper_and_computes_reclaimable_bytes() {
+    fn near_duplicate_detector_keeps_the_original_and_computes_reclaimable_bytes() {
         assert_eq!(DuplicateSensitivity::Strict.label(), "Strict 97%");
         assert_eq!(DuplicateSensitivity::Broad.label(), "Broad 90%");
         let items = vec![
@@ -1274,6 +1275,31 @@ mod tests {
         assert_eq!(groups[0].members.len(), 3);
         assert_eq!(groups[0].reclaimable_bytes, 1_500_000);
         assert!(groups[0].avg_similarity > 0.94);
+    }
+
+    #[test]
+    fn the_largest_copy_is_kept_and_then_the_better_format() {
+        use MediaKind::{Audio, Image, Video};
+        let keeper = |kind, files: [(&str, u64); 2]| {
+            let items =
+                files.map(|(name, size)| make_item(name, kind, size, &unit_axis(0, 1, 0.0)));
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let least = DuplicateSensitivity::Balanced.threshold();
+            let groups = detect_near_duplicates(&items, least, &never);
+            assert_eq!(groups.len(), 1);
+            let ticked: Vec<_> = groups[0].redundant().map(|m| m.path.clone()).collect();
+            assert_eq!(ticked.len(), 1);
+            assert_ne!(ticked[0], groups[0].keeper.path);
+            groups[0].keeper.path.to_str().unwrap().to_owned()
+        };
+        let photo = [("photo_thumb.png", 20_000), ("photo.jpg", 8_000_000)];
+        assert_eq!(keeper(Image, photo), "photo.jpg");
+        let film = [("proxy.mov", 3_000_000), ("film.mp4", 900_000_000)];
+        assert_eq!(keeper(Video, film), "film.mp4");
+        let song = [("song.mp3", 5_000_000), ("song.flac", 30_000_000)];
+        assert_eq!(keeper(Audio, song), "song.flac");
+        let alike_in_size = [("scan.png", 7_000), ("scan.jpg", 7_000)];
+        assert_eq!(keeper(Image, alike_in_size), "scan.png");
     }
 
     #[test]
