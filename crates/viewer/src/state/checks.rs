@@ -1,7 +1,9 @@
 //! Checks and the stage: toggling, Select all and Clear, the file on the
 //! stage and moving through the gallery, and the presentation.
 
-use explorer::{Check, HeldNode, KindFilter, NodeId};
+use std::sync::Arc;
+
+use explorer::{Check, Explorer, HeldNode, KindFilter, NodeId};
 use gpui_kit::Context;
 
 use super::history::Record;
@@ -12,19 +14,24 @@ impl AppState {
     /// single file shows it; unchecking the file on the stage moves the stage
     /// to the next checked file, else the previous one, else nothing; an
     /// empty stage takes the first checked file.
-    pub(super) fn toggle_check(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_check(&mut self, node: HeldNode, cx: &mut Context<Self>) {
         let before = self.current;
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
+        let tree = Arc::clone(explorer.tree());
+        let Some(id) = tree.node(node) else {
+            return;
+        };
+        self.selection_anchor = Some(node);
         if !explorer.can_check(id) {
             return;
         }
-        let current_was_checked = self.current.is_some_and(|c| explorer.is_selected(c));
+        let current_was_checked = is_checked(explorer, self.current);
         explorer.toggle_check(id);
 
-        if explorer.tree().is_file(id) && explorer.is_selected(id) {
-            self.current = Some(id);
+        if tree.is_file(id) && explorer.is_selected(id) {
+            self.current = Some(node);
         } else {
             self.leave_unchecked_current(current_was_checked);
         }
@@ -32,37 +39,42 @@ impl AppState {
     }
 
     /// Checks every checkable row in the visible range between `anchor` and
-    /// `id`. Collapsed folders check their visible descendants; expanded
+    /// `node`. Collapsed folders check their visible descendants; expanded
     /// folders check only the descendants that fall inside the range unless
     /// the folder is the sole row in the range.
-    pub(super) fn range_check(&mut self, anchor: NodeId, id: NodeId, cx: &mut Context<Self>) {
+    pub(super) fn range_check(&mut self, anchor: HeldNode, node: HeldNode, cx: &mut Context<Self>) {
         let before = self.current;
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
-        let Some(end) = explorer.row_of(id) else {
+        let tree = Arc::clone(explorer.tree());
+        let row_of = |held| explorer.row_of(tree.node(held)?);
+        let Some(end) = row_of(node) else {
             return;
         };
-        let start = explorer.row_of(anchor).unwrap_or(end);
+        let start = row_of(anchor).unwrap_or(end);
         let (lo, hi) = if start <= end {
             (start, end)
         } else {
             (end, start)
         };
-        let range: Vec<NodeId> = explorer.rows()[lo..=hi].to_vec();
+        let range: Vec<HeldNode> = explorer.rows()[lo..=hi]
+            .iter()
+            .map(|&id| tree.hold(id))
+            .collect();
         let single = range.len() == 1;
         let mut changed = false;
-        for node in range {
-            if !explorer.can_check(node) {
+        for id in range.into_iter().filter_map(|held| tree.node(held)) {
+            if !explorer.can_check(id) {
                 continue;
             }
-            if explorer.tree().is_file(node) {
-                if !explorer.is_selected(node) {
-                    explorer.toggle_check(node);
+            if tree.is_file(id) {
+                if !explorer.is_selected(id) {
+                    explorer.toggle_check(id);
                     changed = true;
                 }
-            } else if (single || !explorer.is_open(node)) && explorer.check(node) != Check::On {
-                explorer.toggle_check(node);
+            } else if (single || !explorer.is_open(id)) && explorer.check(id) != Check::On {
+                explorer.toggle_check(id);
                 changed = true;
             }
         }
@@ -72,32 +84,25 @@ impl AppState {
         if !changed {
             return;
         }
-        if explorer.tree().is_file(id) && explorer.is_selected(id) {
-            self.current = Some(id);
+        if is_checked(explorer, Some(node)) {
+            self.current = Some(node);
         }
         self.checks_changed(before, cx);
-    }
-
-    pub(crate) fn toggle_check_node(&mut self, node: HeldNode, cx: &mut Context<Self>) {
-        let Some(id) = self.on_screen(node) else {
-            return;
-        };
-        self.selection_anchor = Some(id);
-        self.toggle_check(id, cx);
     }
 
     /// Toggles `node`'s check state from a gallery or folder tile checkbox.
     /// Inside Folder view, keeps the folder grid open so the user can check
     /// several items in place without leaving the folder.
     pub(crate) fn toggle_tile_check(&mut self, node: HeldNode, cx: &mut Context<Self>) {
-        let Some(id) = self.on_screen(node) else {
-            return;
-        };
-        self.selection_anchor = Some(id);
         if self.view == super::StageView::Folder {
             let Some(explorer) = self.explorer.as_mut() else {
                 return;
             };
+            let tree = Arc::clone(explorer.tree());
+            let Some(id) = tree.node(node) else {
+                return;
+            };
+            self.selection_anchor = Some(node);
             if !explorer.can_check(id) {
                 return;
             }
@@ -106,7 +111,7 @@ impl AppState {
             cx.notify();
             return;
         }
-        self.toggle_check(id, cx);
+        self.toggle_check(node, cx);
     }
 
     /// Batch-checks all checkable files matching `paths` without leaving the
@@ -119,12 +124,13 @@ impl AppState {
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
+        let tree = Arc::clone(explorer.tree());
         let mut changed = false;
         for path in paths {
-            let Some(id) = explorer.tree().find_abs(path) else {
+            let Some(id) = tree.find_abs(path) else {
                 continue;
             };
-            if explorer.tree().is_file(id) && explorer.can_check(id) && !explorer.is_selected(id) {
+            if tree.is_file(id) && explorer.can_check(id) && !explorer.is_selected(id) {
                 explorer.toggle_check(id);
                 changed = true;
             }
@@ -147,10 +153,11 @@ impl AppState {
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
+        let tree = Arc::clone(explorer.tree());
         let mut ids = Vec::new();
         for path in paths {
-            if let Some(id) = explorer.tree().find_abs(path)
-                && explorer.tree().is_file(id)
+            if let Some(id) = tree.find_abs(path)
+                && tree.is_file(id)
                 && explorer.can_check(id)
             {
                 ids.push(id);
@@ -169,18 +176,22 @@ impl AppState {
         self.checks_changed(before, cx);
     }
 
-    /// Checks the file `id`, if it is not checked, and puts it on the
+    /// Checks the file `node`, if it is not checked, and puts it on the
     /// stage as a check by hand does: a file opened with others. Records no
     /// step: the files opened together are one (see `settle_asked_files`).
-    pub(super) fn check_and_show(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    pub(super) fn check_and_show(&mut self, node: HeldNode, cx: &mut Context<Self>) {
         let before = self.current;
         let Some(explorer) = self.explorer.as_mut() else {
+            return;
+        };
+        let tree = Arc::clone(explorer.tree());
+        let Some(id) = tree.node(node) else {
             return;
         };
         if !explorer.is_selected(id) {
             explorer.toggle_check(id);
         }
-        self.current = Some(id);
+        self.current = Some(node);
         self.settle_checks(before, cx);
     }
 
@@ -200,7 +211,7 @@ impl AppState {
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
-        let current_was_checked = self.current.is_some_and(|c| explorer.is_selected(c));
+        let current_was_checked = is_checked(explorer, self.current);
         explorer.clear_selection();
         self.leave_unchecked_current(current_was_checked);
         self.checks_changed(before, cx);
@@ -208,7 +219,7 @@ impl AppState {
 
     /// After the person changed the checks, the file on the stage having
     /// been `before`: the stage shows what they hold, a new step.
-    fn checks_changed(&mut self, before: Option<NodeId>, cx: &mut Context<Self>) {
+    fn checks_changed(&mut self, before: Option<HeldNode>, cx: &mut Context<Self>) {
         self.fragment = None;
         self.pending_link = None;
         self.settle_checks(before, cx);
@@ -217,36 +228,37 @@ impl AppState {
 
     /// The stage shows what the checks hold, the file on the stage having
     /// been `before` (see `state/gallery.rs`). Records no step.
-    fn settle_checks(&mut self, before: Option<NodeId>, cx: &mut Context<Self>) {
+    fn settle_checks(&mut self, before: Option<HeldNode>, cx: &mut Context<Self>) {
         self.selection_changed();
         self.show_for_checks(before, cx);
         cx.notify();
     }
 
     /// Opens an entry on the stage without changing its checkbox.
-    pub(crate) fn show(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, node: HeldNode, cx: &mut Context<Self>) {
         if self.gallery_len() < 2 {
-            self.show_browser_entry(id, Record::Add, cx);
+            self.show_browser_entry(node, Record::Add, cx);
             return;
         }
         self.fragment = None;
         self.pending_link = None;
-        self.open_entry(id, cx);
+        self.open_entry(node, cx);
         self.record(Record::Add);
     }
 
-    pub(super) fn open_entry(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        if !self.show_file(id, cx) {
-            let Some(explorer) = self.explorer.as_ref() else {
-                return;
-            };
-            if !explorer.tree().kind(id).is_folder() {
+    pub(super) fn open_entry(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        if !self.show_file(node, cx) {
+            let is_folder = self.explorer.as_ref().is_some_and(|explorer| {
+                let tree = explorer.tree();
+                tree.node(node).is_some_and(|id| tree.kind(id).is_folder())
+            });
+            if !is_folder {
                 return;
             }
-            self.current = Some(id);
+            self.current = Some(node);
             self.view = super::StageView::Folder;
             self.presenting = false;
-            self.read_open_directory(id);
+            self.read_open_directory(node);
             cx.notify();
         }
     }
@@ -254,29 +266,30 @@ impl AppState {
     /// Opens an entry from a folder listing or breadcrumb and reveals it in
     /// the sidebar.
     pub(crate) fn navigate(&mut self, node: HeldNode, cx: &mut Context<Self>) {
-        let Some(id) = self.on_screen(node) else {
+        if !self.is_on_screen(node) {
             return;
-        };
-        self.use_browsed_row(id);
-        self.reveal(id, cx);
-        self.show_browser_entry(id, Record::Add, cx);
+        }
+        self.use_browsed_row(node);
+        self.reveal(node, cx);
+        self.show_browser_entry(node, Record::Add, cx);
     }
 
     pub(super) fn show_browser_entry(
         &mut self,
-        id: NodeId,
+        node: HeldNode,
         record: Record,
         cx: &mut Context<Self>,
     ) {
         self.fragment = None;
         self.pending_link = None;
-        self.open_entry(id, cx);
+        self.open_entry(node, cx);
         if self.view == super::StageView::File
             && self.explorer.as_ref().is_some_and(|e| {
-                e.tree().is_file(id)
-                    && e.tree()
-                        .parent(id)
-                        .is_some_and(|p| !e.tree().is_joined() || p != NodeId::ROOT)
+                let tree = e.tree();
+                tree.node(node)
+                    .filter(|&id| tree.is_file(id))
+                    .and_then(|id| tree.parent(id))
+                    .is_some_and(|p| !tree.is_joined() || p != NodeId::ROOT)
             })
         {
             self.view = super::StageView::FolderFile;
@@ -284,17 +297,17 @@ impl AppState {
         self.record(record);
     }
 
-    /// Shows `id` in the file view as [`AppState::show`] does, recording
-    /// no step. Returns whether `id` is a file.
-    pub(super) fn show_file(&mut self, id: NodeId, cx: &mut Context<Self>) -> bool {
-        let is_file = self
-            .explorer
-            .as_ref()
-            .is_some_and(|explorer| explorer.tree().is_file(id));
+    /// Shows `node` in the file view as [`AppState::show`] does, recording
+    /// no step. Returns whether `node` is a file.
+    pub(super) fn show_file(&mut self, node: HeldNode, cx: &mut Context<Self>) -> bool {
+        let is_file = self.explorer.as_ref().is_some_and(|explorer| {
+            let tree = explorer.tree();
+            tree.node(node).is_some_and(|id| tree.is_file(id))
+        });
         if is_file {
             self.fragment = None;
             self.pending_link = None;
-            self.current = Some(id);
+            self.current = Some(node);
             self.view = super::StageView::File;
             cx.notify();
         }
@@ -331,11 +344,15 @@ impl AppState {
             .explorer
             .as_ref()
             .zip(self.current)
-            .and_then(|(e, id)| e.sibling_file_of_kind(id, forward, kind));
+            .and_then(|(e, current)| {
+                let tree = e.tree();
+                let to = e.sibling_file_of_kind(tree.node(current)?, forward, kind)?;
+                Some(tree.hold(to))
+            });
         self.move_to_neighbour(to, cx);
     }
 
-    fn move_to_neighbour(&mut self, to: Option<NodeId>, cx: &mut Context<Self>) {
+    fn move_to_neighbour(&mut self, to: Option<HeldNode>, cx: &mut Context<Self>) {
         if let Some(to) = to {
             self.fragment = None;
             self.pending_link = None;
@@ -346,16 +363,17 @@ impl AppState {
         }
     }
 
-    pub(crate) fn neighbour(&self, forward: bool) -> Option<NodeId> {
+    pub(crate) fn neighbour(&self, forward: bool) -> Option<HeldNode> {
         let e = self.explorer.as_ref()?;
-        let current = self.current?;
-        if self.view == super::StageView::FolderFile {
+        let current = e.tree().node(self.current?)?;
+        let to = if self.view == super::StageView::FolderFile {
             e.sibling_file(current, forward)
         } else if forward {
             e.gallery_next(current)
         } else {
             e.gallery_previous(current)
-        }
+        };
+        to.map(|id| e.tree().hold(id))
     }
 
     /// Whether the stage shows something to present: a file, or the checked
@@ -400,7 +418,6 @@ impl AppState {
     /// Space on the focus row.
     pub fn toggle_focus_check(&mut self, cx: &mut Context<Self>) {
         if let Some(focus) = self.focus {
-            self.selection_anchor = Some(focus);
             self.use_browsed_row(focus);
             self.toggle_check(focus, cx);
         }
@@ -421,13 +438,15 @@ impl AppState {
         let Some(explorer) = &self.explorer else {
             return;
         };
-        if let Some(current) = self.current
+        let tree = explorer.tree();
+        if let Some(current) = self.current.and_then(|current| tree.node(current))
             && current_was_checked
             && !explorer.is_selected(current)
         {
             self.current = explorer
                 .gallery_next(current)
-                .or_else(|| explorer.gallery_previous(current));
+                .or_else(|| explorer.gallery_previous(current))
+                .map(|id| tree.hold(id));
         }
     }
 
@@ -442,8 +461,14 @@ impl AppState {
         };
         self.selected = explorer.selection().count();
         if self.current.is_none() {
-            self.current = explorer.gallery().next();
+            let first = explorer.gallery().next();
+            self.current = first.map(|id| explorer.tree().hold(id));
         }
         self.settle_view();
     }
+}
+
+fn is_checked(explorer: &Explorer, node: Option<HeldNode>) -> bool {
+    node.and_then(|node| explorer.tree().node(node))
+        .is_some_and(|id| explorer.is_selected(id))
 }

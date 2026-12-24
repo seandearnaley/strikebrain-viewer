@@ -153,7 +153,7 @@ fn add_selection_item(
                 PopupMenuItem::new(label)
                     .disabled(!can_check)
                     .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.toggle_check_node(node, cx));
+                        state.update(cx, |s, cx| s.toggle_check(node, cx));
                     }),
             )
         }

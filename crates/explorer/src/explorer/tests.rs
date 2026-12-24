@@ -425,12 +425,15 @@ fn replacing_the_tree_carries_checks_and_open_folders_by_path() {
     explorer.toggle_folder(id(&explorer, "docs"));
     explorer.toggle_check(id(&explorer, "docs/b.md"));
     explorer.toggle_check(id(&explorer, "top.txt"));
-    let old_b = id(&explorer, "docs/b.md");
+    let held = |explorer: &Explorer, path| explorer.tree().hold(id(explorer, path));
+    let old_b = held(&explorer, "docs/b.md");
 
     let new = Tree::from_paths(&["docs/b.md", "docs/new.md", "src/main.rs", "zz.txt"]).unwrap();
     let map = explorer.replace_tree(Arc::new(new));
-    assert_eq!(map.get(old_b), Some(id(&explorer, "docs/b.md")));
-    assert_eq!(map.get(NodeId::new(999)), None);
+    let new_b = held(&explorer, "docs/b.md");
+    assert_eq!(map.get(old_b), Some(new_b));
+    let new_root = explorer.tree().hold(NodeId::ROOT);
+    assert_eq!(map.get(new_root), None, "held in the new tree, not the old");
     assert_eq!(gallery(&explorer), ["docs/b.md"]);
     assert_eq!(
         rows(&explorer),
@@ -697,13 +700,13 @@ fn the_file_on_the_stage_follows_its_path_or_the_nearest_surviving_gallery_file(
     const PATHS: [&str; 5] = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
     /// Replaces the tree with `left` and returns where `current` went.
     fn replace(view: &mut Explorer, current: &str, left: &[&str]) -> Option<String> {
-        let current = id(view, current);
+        let current = view.tree().hold(id(view, current));
         let new = Arc::new(Tree::from_paths(left).unwrap());
         let (map, carried) = view.replace_tree_carrying(new, current);
         if let Some(same) = map.get(current) {
             assert_eq!(carried, Some(same));
         }
-        carried.map(|node| view.tree().path(node))
+        carried.map(|held| view.tree().path(view.tree().node(held).unwrap()))
     }
 
     // Still there, checked or not: the same path.

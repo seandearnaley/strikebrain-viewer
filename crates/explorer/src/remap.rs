@@ -6,7 +6,7 @@ use std::fmt;
 use fixedbitset::FixedBitSet;
 
 use crate::tree::canonical_order;
-use crate::{NodeId, Tree};
+use crate::{HeldNode, NodeId, Tree};
 
 /// An old id with no node in the new tree.
 const GONE: u32 = u32::MAX;
@@ -16,6 +16,8 @@ const GONE: u32 = u32::MAX;
 /// also a file; a file that became a folder, or the reverse, does not.
 #[derive(Clone, PartialEq, Eq)]
 pub struct IdMap {
+    old_tree: u64,
+    new_tree: u64,
     new_of_old: Vec<u32>,
 }
 
@@ -23,6 +25,8 @@ impl fmt::Debug for IdMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mapped = self.new_of_old.iter().filter(|&&id| id != GONE).count();
         f.debug_struct("IdMap")
+            .field("old_tree", &self.old_tree)
+            .field("new_tree", &self.new_tree)
             .field("old_nodes", &self.new_of_old.len())
             .field("mapped", &mapped)
             .finish()
@@ -39,7 +43,7 @@ impl IdMap {
     /// folders pair with their places in `new` the same way. Then every
     /// pair of folders merges its children (see [`IdMap::merge`]).
     pub(crate) fn new(old: &Tree, new: &Tree) -> Self {
-        let mut map = Self::gone(old);
+        let mut map = Self::gone(old, new);
         let pairs: Vec<(NodeId, NodeId)> = if old.is_joined() || new.is_joined() {
             if old.is_joined() && new.is_joined() {
                 map.new_of_old[NodeId::ROOT.index()] = 0;
@@ -64,7 +68,7 @@ impl IdMap {
         kept: &[(NodeId, NodeId)],
         merged: Vec<(NodeId, NodeId)>,
     ) -> Self {
-        let mut map = Self::gone(old);
+        let mut map = Self::gone(old, new);
         map.new_of_old[NodeId::ROOT.index()] = 0;
         for &(from, to) in kept {
             let range = old.subtree(from);
@@ -79,8 +83,10 @@ impl IdMap {
     }
 
     /// A map of every old node to nothing.
-    fn gone(old: &Tree) -> Self {
+    fn gone(old: &Tree, new: &Tree) -> Self {
         Self {
+            old_tree: old.stamp(),
+            new_tree: new.stamp(),
             new_of_old: vec![GONE; old.node_count()],
         }
     }
@@ -121,10 +127,14 @@ impl IdMap {
         }
     }
 
-    /// The new id of `old`, or `None` if it is gone or not an id of the old
-    /// tree.
+    /// What `old` became, or `None` if it is gone or not of the old tree.
     #[must_use]
-    pub fn get(&self, old: NodeId) -> Option<NodeId> {
+    pub fn get(&self, old: HeldNode) -> Option<HeldNode> {
+        self.new_id(old.node_in(self.old_tree)?)
+            .map(|new| HeldNode::new(self.new_tree, new))
+    }
+
+    pub(crate) fn new_id(&self, old: NodeId) -> Option<NodeId> {
         match self.new_of_old.get(old.index()) {
             Some(&id) if id != GONE => Some(NodeId::new(id)),
             _ => None,
@@ -136,7 +146,7 @@ impl IdMap {
     pub(crate) fn carry(&self, old: &FixedBitSet, new_len: usize) -> FixedBitSet {
         let mut carried = FixedBitSet::with_capacity(new_len);
         for bit in old.ones() {
-            if let Some(id) = self.get(NodeId::from_index(bit)) {
+            if let Some(id) = self.new_id(NodeId::from_index(bit)) {
                 carried.insert(id.index());
             }
         }
@@ -172,12 +182,15 @@ mod tests {
         let map = IdMap::new(&old, &new);
         let at = |tree: &Tree, path: &str| tree.find(path).unwrap();
         for path in ["", "a", "a/x.txt", "b.txt", "z", "z/y"] {
-            assert_eq!(map.get(at(&old, path)), Some(at(&new, path)), "{path}");
+            let became = map.get(old.hold(at(&old, path)));
+            assert_eq!(became, Some(new.hold(at(&new, path))), "{path}");
         }
-        assert_eq!(map.get(at(&old, "gone.txt")), None);
+        assert_eq!(map.new_id(at(&old, "gone.txt")), None);
         // A folder that became a file does not carry over.
-        assert_eq!(map.get(at(&old, "kind")), None);
-        assert_eq!(map.get(NodeId::new(999)), None);
+        assert_eq!(map.new_id(at(&old, "kind")), None);
+        assert_eq!(map.new_id(NodeId::new(999)), None);
+        let held_in_new = new.hold(at(&new, "b.txt"));
+        assert_eq!(map.get(held_in_new), None);
         assert!(format!("{map:?}").contains("mapped: 6"));
     }
 
@@ -204,7 +217,7 @@ mod tests {
                 let expected = new
                     .find(&old.path(node))
                     .filter(|&found| new.kind(found).is_folder() == old.kind(node).is_folder());
-                prop_assert_eq!(map.get(node), expected, "{:?}", old.path(node));
+                prop_assert_eq!(map.new_id(node), expected, "{:?}", old.path(node));
             }
         }
     }

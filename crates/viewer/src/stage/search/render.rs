@@ -2761,7 +2761,7 @@ fn render_hit_checkbox(
         .tab_stop(false)
         .on_change(move |_, _, _, cx| {
             cx.stop_propagation();
-            state.update(cx, |s, cx| s.toggle_check_node(node, cx));
+            state.update(cx, |s, cx| s.toggle_check(node, cx));
         })
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             cx.stop_propagation();

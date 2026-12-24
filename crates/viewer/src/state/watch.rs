@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use explorer::{NodeId, ScanOptions, Tree, changes_matter};
+use explorer::{HeldNode, ScanOptions, Tree, changes_matter};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::{AppContext as _, AsyncApp, Context, Result, SharedString, WeakEntity};
@@ -52,7 +52,7 @@ pub(super) struct Watching {
 enum Watched {
     /// The tree on screen, the folder's node in it, and the rules it was
     /// scanned with.
-    Tree(Arc<Tree>, NodeId, ScanOptions),
+    Tree(Arc<Tree>, HeldNode, ScanOptions),
     /// No tree of it yet: its first scan runs, and its tree will judge.
     FirstScan,
     /// No tree of it that can judge: only a scan can tell.
@@ -236,9 +236,10 @@ async fn follow_changes(
                 Watched::Tree(tree, folder, options) => {
                     let paths = std::mem::take(&mut batch.paths);
                     break cx
-                        .background_spawn(
-                            async move { changes_matter(&tree, folder, options, &paths) },
-                        )
+                        .background_spawn(async move {
+                            tree.node(folder)
+                                .is_none_or(|top| changes_matter(&tree, top, options, &paths))
+                        })
                         .await;
                 }
                 // The first scan runs: the batch waits for its tree, which

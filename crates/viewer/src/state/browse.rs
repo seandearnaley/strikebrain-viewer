@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use explorer::{DirectoryOutline, NodeId, ScanOptions, Tree};
+use explorer::{DirectoryOutline, HeldNode, ScanOptions, Tree};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui_kit::{AppContext as _, Context, Result, Task};
@@ -161,10 +161,13 @@ impl AppState {
                     }
                     // The listing so far cannot say that a filter hides the
                     // folder, so it never clears one: the full scan can.
-                    if let Some(top) = self.folder_node(root)
-                        && let Some(row) = self.explorer.as_mut().and_then(|e| e.reveal(top))
+                    if let Some(node) = self.folder_node(root)
+                        && let Some(row) = self.explorer.as_mut().and_then(|e| {
+                            let tree = Arc::clone(e.tree());
+                            e.reveal(tree.node(node)?)
+                        })
                     {
-                        self.set_focus(top, row);
+                        self.set_focus(node, row);
                         if let Some(folder) = self.folder_mut(key) {
                             folder.reveal = Reveal::Done;
                         }
@@ -181,12 +184,12 @@ impl AppState {
 
     /// A person navigating the provisional tree has chosen their place.
     /// Finishing a launch must not take them back to its saved row or file.
-    pub(super) fn use_browsed_row(&mut self, id: NodeId) {
+    pub(super) fn use_browsed_row(&mut self, node: HeldNode) {
         if self.restore.is_some()
-            && self
-                .explorer
-                .as_ref()
-                .is_some_and(|e| e.tree().is_partial(id))
+            && self.explorer.as_ref().is_some_and(|e| {
+                let tree = e.tree();
+                tree.node(node).is_some_and(|id| tree.is_partial(id))
+            })
         {
             self.restore = None;
             self.restore_top = None;
@@ -195,13 +198,16 @@ impl AppState {
 
     /// The normal disclosure opens now; its children arrive from this reader
     /// or the full index, whichever gets there first.
-    pub(super) fn read_open_directory(&self, id: NodeId) {
+    pub(super) fn read_open_directory(&self, node: HeldNode) {
         let Some(explorer) = &self.explorer else {
             return;
         };
         let tree = explorer.tree();
+        let Some(id) = tree.node(node) else {
+            return;
+        };
         if !tree.is_partial(id)
-            || (!explorer.is_open(id) && self.current != Some(id))
+            || (!explorer.is_open(id) && self.current != Some(node))
             || !tree.children(id).is_empty()
         {
             return;
@@ -269,8 +275,9 @@ mod tests {
                     .is_none()
             );
             state.move_focus(Motion::Down(1), cx);
-            let directory = state.focus().unwrap();
-            assert!(!state.explorer().unwrap().can_check(directory));
+            let explorer = state.explorer().unwrap();
+            let directory = explorer.tree().node(state.focus.unwrap()).unwrap();
+            assert!(!explorer.can_check(directory));
             state.toggle_focus_check(cx);
             assert_eq!(state.selected_count(), 0);
             state.expand(cx);
@@ -281,11 +288,8 @@ mod tests {
             state.toggle_focus_check(cx);
             let file = path.join("art/demo.txt");
             let current = |state: &AppState| {
-                state
-                    .explorer()
-                    .unwrap()
-                    .tree()
-                    .abs_path(state.current().unwrap())
+                let (explorer, current) = state.current_node().unwrap();
+                explorer.tree().abs_path(current)
             };
             assert_eq!(current(state), file);
             let saved = state.take_snapshot().named();
@@ -294,7 +298,7 @@ mod tests {
             state.finish_scan(0, generation, Ok(Arc::new(complete)), cx);
             assert_eq!(current(state), file);
             assert_eq!(state.selected_count(), 1);
-            assert_eq!(state.focus(), state.current());
+            assert_eq!(state.focus, state.current);
             assert!(
                 state
                     .explorer()
@@ -314,7 +318,7 @@ mod tests {
         let (state, generation) = browsing(cx, &root);
         state.update(cx, |state, cx| {
             let top = state.folder_node(&root).unwrap();
-            state.remove_folder(top, cx);
+            state.remove_held_folder(top, cx);
             let tree = scan(&root, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
             state.show_outline(0, generation, &tree, cx);
             state.finish_scan(0, generation, Ok(Arc::new(tree)), cx);
@@ -348,7 +352,9 @@ mod tests {
             state.finish_scan(0, generation, Ok(Arc::new(tree)), cx);
             assert_eq!(state.query(), "later");
             let later = state.listed(&root.join("art/more/later.txt")).unwrap();
-            assert!(state.explorer().unwrap().row_of(later).is_some());
+            let explorer = state.explorer().unwrap();
+            let later = explorer.tree().node(later).unwrap();
+            assert!(explorer.row_of(later).is_some());
         });
     }
 
@@ -383,13 +389,13 @@ mod tests {
         cx.run_until_parked();
         state.update(cx, |state, cx| {
             state.move_focus(Motion::Last, cx);
-            assert_eq!(state.focus(), state.listed(&first.join("art.txt")));
+            assert_eq!(state.focus, state.listed(&first.join("art.txt")));
             let folder = state.folders.iter().find(|f| f.path == second).unwrap();
             let (key, generation) = (folder.key, folder.generation);
             let tree = scan(&second, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
             state.finish_scan(key, generation, Ok(Arc::new(tree)), cx);
-            let explorer = state.explorer().unwrap();
-            let focus = explorer.tree().abs_path(state.focus().unwrap());
+            let tree = state.explorer().unwrap().tree();
+            let focus = tree.abs_path(tree.node(state.focus.unwrap()).unwrap());
             let now = Landed {
                 focus: focus.strip_prefix(&base).unwrap().to_owned(),
                 query: state.query().to_owned(),
@@ -456,14 +462,8 @@ mod tests {
             state.expand(cx); // Right from the open root focuses its first child.
             let tree = scan(&root, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
             state.finish_scan(0, generation, Ok(Arc::new(tree)), cx);
-            assert_eq!(
-                state
-                    .explorer()
-                    .unwrap()
-                    .tree()
-                    .abs_path(state.focus().unwrap()),
-                root.join("art")
-            );
+            assert_eq!(state.focus, state.listed(&root.join("art")));
+            assert!(state.focus.is_some());
         });
     }
 }

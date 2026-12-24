@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use explorer::{CacheMode, Explorer, NodeId, SavedFolder, Sort};
+use explorer::{CacheMode, Explorer, HeldNode, NodeId, SavedFolder, Sort};
 use gpui_kit::{
     AppContext as _, Context, PathPromptOptions, Result, SharedString, Task, TaskExt as _,
 };
@@ -838,17 +838,13 @@ impl AppState {
         let Some(link) = &self.pending_link else {
             return false;
         };
-        let Some(id) = self
-            .explorer
-            .as_ref()
-            .and_then(|e| e.tree().find_abs(&link.path))
-        else {
+        let Some(node) = self.node_on_disk(&link.path) else {
             return false;
         };
         let fragment = self.pending_link.take().and_then(|link| link.fragment);
-        self.use_browsed_row(id);
-        self.reveal(id, cx);
-        self.open_entry(id, cx);
+        self.use_browsed_row(node);
+        self.reveal(node, cx);
+        self.open_entry(node, cx);
         self.fragment = fragment;
         self.record(Record::Add);
         cx.notify();
@@ -944,15 +940,15 @@ impl AppState {
                 continue;
             }
             for AskedFile { path, .. } in &files {
-                let Some(id) = self.listed_fast(path, &snap) else {
+                let Some(node) = self.listed_fast(path, &snap) else {
                     continue;
                 };
                 if asked.check {
-                    self.check_and_show(id, cx);
+                    self.check_and_show(node, cx);
                 } else {
-                    self.show_file(id, cx);
+                    self.show_file(node, cx);
                 }
-                self.reveal(id, cx);
+                self.reveal(node, cx);
                 shown = true;
             }
         }
@@ -992,15 +988,15 @@ impl AppState {
         }
     }
 
-    fn listed_fast(&self, path: &Path, snap: &StandingIndex) -> Option<NodeId> {
-        let explorer = self.explorer.as_ref()?;
-        let id = explorer.tree().find_abs(path)?;
+    fn listed_fast(&self, path: &Path, snap: &StandingIndex) -> Option<HeldNode> {
+        let tree = self.explorer.as_ref()?.tree();
+        let id = tree.find_abs(path)?;
         if snap.errored_roots.is_empty() {
-            return Some(id);
+            return Some(tree.hold(id));
         }
-        let top = explorer.tree().folder_of(id).unwrap_or(id);
-        let root_path = explorer.tree().abs_path(top);
-        (!snap.errored_roots.contains(&root_path)).then_some(id)
+        let top = tree.folder_of(id).unwrap_or(id);
+        let root_path = tree.abs_path(top);
+        (!snap.errored_roots.contains(&root_path)).then(|| tree.hold(id))
     }
 
     fn standing_fast(&self, path: &Path, snap: &StandingIndex) -> Standing {
@@ -1059,7 +1055,7 @@ impl AppState {
     /// The node at `path` in the tree on screen, if a folder there lists
     /// it: that folder itself, or a node its scan found. A folder that
     /// could not be read lists nothing.
-    pub(super) fn listed(&self, path: &Path) -> Option<NodeId> {
+    pub(super) fn listed(&self, path: &Path) -> Option<HeldNode> {
         self.folders
             .iter()
             .filter(|folder| folder.error.is_none() && folder.holds(path))
@@ -1067,9 +1063,9 @@ impl AppState {
     }
 
     /// The node at `path` below the top-level folder at `folder`.
-    fn node_in(&self, folder: &Path, path: &Path) -> Option<NodeId> {
-        let explorer = self.explorer.as_ref()?;
-        let top = explorer.folder_at(folder)?;
+    fn node_in(&self, folder: &Path, path: &Path) -> Option<HeldNode> {
+        let tree = self.explorer.as_ref()?.tree();
+        let top = tree.folder_at(folder)?;
         // The tree's own separator is `/`, whatever the platform's is.
         let names = path
             .strip_prefix(folder)
@@ -1080,13 +1076,20 @@ impl AppState {
                 _ => None,
             })
             .collect::<Option<Vec<&str>>>()?;
-        explorer.tree().find_from(top, &names.join("/"))
+        tree.find_from(top, &names.join("/"))
+            .map(|id| tree.hold(id))
     }
 
-    /// Opens the folders above `id` and makes it the focus row. If an active
-    /// filter hides `id`, clears the filter first so the requested folder or
+    /// Opens the folders above `node` and makes it the focus row. If an active
+    /// filter hides `node`, clears the filter first so the requested folder or
     /// file is always shown (`STR-57`).
-    pub(super) fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    pub(super) fn reveal(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        let Some(tree) = self.explorer.as_ref().map(|e| Arc::clone(e.tree())) else {
+            return;
+        };
+        let Some(id) = tree.node(node) else {
+            return;
+        };
         let row = if let Some(row) = self.explorer.as_mut().and_then(|e| e.reveal(id)) {
             Some(row)
         } else if self.filter_asked()
@@ -1101,7 +1104,7 @@ impl AppState {
             None
         };
         if let Some(row) = row {
-            self.set_focus(id, row);
+            self.set_focus(node, row);
             self.rows_replaced(cx);
         }
     }
@@ -1129,10 +1132,7 @@ impl AppState {
         let places = &self.places;
         self.folders
             .sort_by_cached_key(|folder| places.position(folder.place));
-        self.current = next_current;
-        self.focus = self.focus.and_then(|focus| map.get(focus));
-        self.tile = self.tile.and_then(|tile| map.get(tile));
-        self.tree_replaced();
+        self.carry(&map, next_current);
         self.selection_changed();
         self.landed_keeping(before, &map, cx);
         true
@@ -1167,7 +1167,7 @@ impl AppState {
         let rows = explorer.rows();
         let in_place = row
             .map(|row| row.min(rows.len().saturating_sub(1)))
-            .and_then(|at| Some((*rows.get(at)?, at)));
+            .and_then(|at| Some((explorer.tree().hold(*rows.get(at)?), at)));
         let none_left = explorer.tree().folders().len() == 0;
         if self
             .folders
@@ -1207,15 +1207,12 @@ impl AppState {
         for asked in &mut self.asked_files {
             asked.files.retain(|file| !file.path.starts_with(&path));
         }
-        self.current = current;
-        self.focus = self.focus.and_then(|focus| map.get(focus));
-        self.tile = self.tile.and_then(|tile| map.get(tile));
+        self.carry(&map, current);
         if self.focus.is_none()
-            && let Some((id, at)) = in_place
+            && let Some((node, at)) = in_place
         {
-            self.set_focus(id, at);
+            self.set_focus(node, at);
         }
-        self.tree_replaced();
         if none_left {
             self.explorer = None;
             self.focus = None;
@@ -1233,11 +1230,11 @@ impl AppState {
     /// ⌘⌫ on the focus row: removes it if it is a top-level row.
     pub fn remove_focus_folder(&mut self, cx: &mut Context<Self>) {
         if let Some(focus) = self.focus {
-            self.remove_folder(focus, cx);
+            self.remove_held_folder(focus, cx);
         }
     }
 
-    /// Whether `id` is a top-level row, which can be removed: a folder's,
+    /// Whether `node` is a top-level row, which can be removed: a folder's,
     /// or a file's opened on its own.
     #[must_use]
     pub fn is_folder_row(&self, id: NodeId) -> bool {
@@ -1292,8 +1289,9 @@ impl AppState {
     }
 
     /// The top-level node of the folder at `path` in the tree on screen.
-    pub(super) fn folder_node(&self, path: &Path) -> Option<NodeId> {
-        self.explorer.as_ref()?.folder_at(path)
+    pub(super) fn folder_node(&self, path: &Path) -> Option<HeldNode> {
+        let tree = self.explorer.as_ref()?.tree();
+        Some(tree.hold(tree.folder_at(path)?))
     }
 }
 
@@ -1334,7 +1332,7 @@ mod tests {
         state.read_with(cx, |state, _| {
             assert_eq!(state.scans(), 1);
             assert!(state.folders[0].error.is_some());
-            assert_eq!(state.current(), None);
+            assert_eq!(state.current, None);
         });
     }
 
@@ -1390,7 +1388,7 @@ mod tests {
                 "both inner.txt and other.txt from the batch must be checked"
             );
             let other_id = state.listed(&other_canon).expect("other.txt listed");
-            assert_eq!(state.current(), Some(other_id));
+            assert_eq!(state.current, Some(other_id));
         });
     }
 
@@ -1508,8 +1506,8 @@ mod tests {
         state.update(cx, |state, cx| {
             let (key, generation) = (state.folders[1].key, state.folders[1].generation);
             state.reconcile_resolved_path(key, generation, slow.clone(), false, cx);
-            let focus = state.focus().expect("the row asked for has focus");
-            assert_eq!(state.explorer().unwrap().tree().abs_path(focus), wanted);
+            let focus = state.focus.expect("the row asked for has focus");
+            assert_eq!(state.listed(&wanted), Some(focus));
         });
     }
 
@@ -1563,15 +1561,17 @@ mod tests {
         cx.run_until_parked();
         state.update(cx, |state, cx| {
             assert!(state.listed(&file).is_some(), "the file landed first");
-            assert_eq!(state.current(), None, "and waits for the saved view");
+            assert_eq!(state.current, None, "and waits for the saved view");
             state.finish_launch_plan(None, Vec::new(), true, cx);
         });
         cx.run_until_parked();
         state.read_with(cx, |state, _| {
             let id = state.listed(&file).expect("the file has a row");
-            assert_eq!(state.current(), Some(id), "it is on the stage");
+            assert_eq!(state.current, Some(id), "it is on the stage");
             assert_eq!(state.query(), "");
-            assert!(state.explorer().unwrap().row_of(id).is_some());
+            let explorer = state.explorer().unwrap();
+            let id = explorer.tree().node(id).unwrap();
+            assert!(explorer.row_of(id).is_some());
         });
     }
 
@@ -1626,7 +1626,7 @@ mod tests {
             assert!(state.folders[0].file);
             assert!(state.folders[0].error.is_none());
             let id = state.listed(&file).expect("c.txt listed");
-            assert_eq!(state.current(), Some(id));
+            assert_eq!(state.current, Some(id));
         });
     }
 }

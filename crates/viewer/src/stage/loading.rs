@@ -600,6 +600,7 @@ impl Stage {
         let paths: Vec<Arc<Path>> = [state.neighbour(true), state.neighbour(false)]
             .into_iter()
             .flatten()
+            .filter_map(|node| tree.node(node))
             .filter(|&id| is_image_extension(tree.extension(id)))
             .map(|id| tree.abs_path(id).into())
             .collect();

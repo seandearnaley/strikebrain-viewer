@@ -303,6 +303,12 @@ impl Tree {
         self.folders.iter().map(|folder| folder.top)
     }
 
+    /// The top-level folder at `path`, exactly: one of [`Tree::folders`].
+    #[must_use]
+    pub fn folder_at(&self, path: &Path) -> Option<NodeId> {
+        self.folders().find(|&top| self.abs_path(top) == path)
+    }
+
     /// The top node of the scanned folder holding `id`. `None` for the root
     /// of a joined tree, which no folder holds.
     #[must_use]

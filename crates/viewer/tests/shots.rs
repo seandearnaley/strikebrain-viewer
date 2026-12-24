@@ -204,7 +204,10 @@ fn folder_row(cx: &mut HeadlessAppContext, view: &Entity<AppView>, path: &Path) 
         let state = view.read(cx).state().read(cx);
         let explorer = state.explorer().expect("a tree is on screen");
         let path = explorer::canonical(path).expect("the folder exists");
-        explorer.folder_at(&path).expect("the folder is open")
+        explorer
+            .tree()
+            .folder_at(&path)
+            .expect("the folder is open")
     });
     ("row", id.index()).into()
 }
