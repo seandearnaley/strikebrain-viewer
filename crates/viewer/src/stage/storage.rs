@@ -374,7 +374,7 @@ impl StorageView {
                 kind: state.kind(),
                 query: Query::parse(state.query()),
             };
-            let target = state.explorer().zip(state.current()).and_then(|(e, id)| {
+            let target = state.current_node().and_then(|(e, id)| {
                 let tree = e.tree();
                 if !tree.kind(id).is_folder() {
                     return None;
@@ -2056,8 +2056,7 @@ impl StorageView {
     fn render_toolbar(&self, root_stale: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let state = self.state.read(cx);
         let total = state
-            .explorer()
-            .zip(state.current())
+            .current_node()
             .map_or(0, |(e, id)| e.children(id).len());
         let filtered = !self.active_filter().is_empty()
             || state
@@ -2566,7 +2565,7 @@ fn current_storage_root(state: &AppState) -> Option<PathBuf> {
     {
         return None;
     }
-    let (explorer, id) = state.explorer().zip(state.current())?;
+    let (explorer, id) = state.current_node()?;
     let tree = explorer.tree();
     if !tree.kind(id).is_folder() {
         return None;

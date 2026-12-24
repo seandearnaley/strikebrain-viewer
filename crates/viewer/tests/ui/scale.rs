@@ -65,7 +65,10 @@ fn filtering_and_sorting_a_hundred_thousand_rows_build_only_a_screenful(cx: &mut
     // Name, descending: the focus row stays on screen at its new place.
     click(cx, handle, "header-name");
     assert!(built(cx, handle) <= SCREENFUL);
-    let first = read(cx, &view, |state| state.explorer().unwrap().rows()[0]);
+    let first = read(cx, &view, |state| {
+        let explorer = state.explorer().unwrap();
+        explorer.tree().hold(explorer.rows()[0])
+    });
     assert_eq!(first, node(cx, &view, "f099999"));
     cx.update_window(handle, |_, window, _| {
         assert!(window.find(row(focus)).visible());

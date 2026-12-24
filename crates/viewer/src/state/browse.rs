@@ -276,7 +276,7 @@ mod tests {
             );
             state.move_focus(Motion::Down(1), cx);
             let explorer = state.explorer().unwrap();
-            let directory = explorer.tree().node(state.focus.unwrap()).unwrap();
+            let directory = explorer.tree().node(state.focus().unwrap()).unwrap();
             assert!(!explorer.can_check(directory));
             state.toggle_focus_check(cx);
             assert_eq!(state.selected_count(), 0);
@@ -298,7 +298,7 @@ mod tests {
             state.finish_scan(0, generation, Ok(Arc::new(complete)), cx);
             assert_eq!(current(state), file);
             assert_eq!(state.selected_count(), 1);
-            assert_eq!(state.focus, state.current);
+            assert_eq!(state.focus(), state.current());
             assert!(
                 state
                     .explorer()
@@ -318,7 +318,7 @@ mod tests {
         let (state, generation) = browsing(cx, &root);
         state.update(cx, |state, cx| {
             let top = state.folder_node(&root).unwrap();
-            state.remove_held_folder(top, cx);
+            state.remove_folder(top, cx);
             let tree = scan(&root, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
             state.show_outline(0, generation, &tree, cx);
             state.finish_scan(0, generation, Ok(Arc::new(tree)), cx);
@@ -389,13 +389,13 @@ mod tests {
         cx.run_until_parked();
         state.update(cx, |state, cx| {
             state.move_focus(Motion::Last, cx);
-            assert_eq!(state.focus, state.listed(&first.join("art.txt")));
+            assert_eq!(state.focus(), state.listed(&first.join("art.txt")));
             let folder = state.folders.iter().find(|f| f.path == second).unwrap();
             let (key, generation) = (folder.key, folder.generation);
             let tree = scan(&second, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
             state.finish_scan(key, generation, Ok(Arc::new(tree)), cx);
             let tree = state.explorer().unwrap().tree();
-            let focus = tree.abs_path(tree.node(state.focus.unwrap()).unwrap());
+            let focus = tree.abs_path(tree.node(state.focus().unwrap()).unwrap());
             let now = Landed {
                 focus: focus.strip_prefix(&base).unwrap().to_owned(),
                 query: state.query().to_owned(),
@@ -462,8 +462,8 @@ mod tests {
             state.expand(cx); // Right from the open root focuses its first child.
             let tree = scan(&root, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
             state.finish_scan(0, generation, Ok(Arc::new(tree)), cx);
-            assert_eq!(state.focus, state.listed(&root.join("art")));
-            assert!(state.focus.is_some());
+            assert_eq!(state.focus(), state.listed(&root.join("art")));
+            assert!(state.focus().is_some());
         });
     }
 }

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use explorer::NodeId;
+use explorer::HeldNode;
 use futures::FutureExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -123,11 +123,11 @@ pub(crate) fn click_row(
     .expect("the window is open");
 }
 
-pub(crate) fn node_at(cx: &mut TestAppContext, view: &Entity<AppView>, path: &Path) -> NodeId {
+pub(crate) fn node_at(cx: &mut TestAppContext, view: &Entity<AppView>, path: &Path) -> HeldNode {
     cx.read_entity(view, |view, cx| {
         let explorer = view.state().read(cx).explorer();
-        let found = explorer.and_then(|explorer| explorer.tree().find_abs(path));
-        found.expect("the tree lists the file")
+        let tree = explorer.expect("a tree is on screen").tree();
+        tree.hold(tree.find_abs(path).expect("the tree lists the file"))
     })
 }
 

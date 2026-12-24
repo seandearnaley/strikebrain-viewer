@@ -65,7 +65,7 @@ fn has(cx: &mut TestAppContext, view: &Entity<AppView>, path: &str) -> bool {
 fn current(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<String> {
     read(cx, view, |state| {
         let tree = state.explorer()?.tree();
-        let current = state.current()?;
+        let current = tree.node(state.current()?)?;
         Some(tree.path_from(tree.folder_of(current)?, current))
     })
 }
@@ -211,8 +211,8 @@ async fn a_file_opened_on_its_own_is_not_followed_and_refresh_reads_it_again(
     state.update(cx, AppState::refresh);
     let tooltip = |cx: &mut TestAppContext| {
         read(cx, &view, |state| {
-            let top = state.explorer()?.tree().folders().next()?;
-            state.folder_tooltip(top)
+            let tree = state.explorer()?.tree();
+            state.folder_tooltip(tree.hold(tree.folders().next()?))
         })
     };
     until(cx, "the row is unreadable", |cx| {

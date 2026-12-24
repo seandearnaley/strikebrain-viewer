@@ -568,8 +568,8 @@ impl ExplorerPanel {
     pub(in crate::explorer_panel) fn sync_priority_focus(&self, cx: &gpui_kit::App) {
         let state = self.state.read(cx);
         let dir = state.explorer().and_then(|explorer| {
-            let id = state.current().or_else(|| state.focus())?;
             let tree = explorer.tree();
+            let id = tree.node(state.current().or_else(|| state.focus())?)?;
             if tree.kind(id).is_folder() {
                 Some(tree.abs_path(id))
             } else {

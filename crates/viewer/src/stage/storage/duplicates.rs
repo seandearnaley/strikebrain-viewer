@@ -941,8 +941,8 @@ mod tests {
             let ticked = ["shot_0.png", "shot_1.jpg", "shot_2.jpg"].map(|name| {
                 let node = node_at(cx, &view, &files.root.join(name));
                 cx.read_entity(&view, |v, cx| {
-                    let state = v.state().read(cx);
-                    state.explorer().unwrap().is_selected(node)
+                    let explorer = v.state().read(cx).explorer().unwrap();
+                    explorer.is_selected(explorer.tree().node(node).unwrap())
                 })
             });
             assert_eq!(ticked, [false, true, false], "{button}");

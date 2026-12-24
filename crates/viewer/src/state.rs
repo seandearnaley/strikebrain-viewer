@@ -455,8 +455,8 @@ impl AppState {
 
     /// The file on the stage.
     #[must_use]
-    pub fn current(&self) -> Option<NodeId> {
-        self.current_node().map(|(_, id)| id)
+    pub fn current(&self) -> Option<HeldNode> {
+        self.current
     }
 
     pub(crate) fn current_node(&self) -> Option<(&Explorer, NodeId)> {
@@ -470,8 +470,8 @@ impl AppState {
 
     /// The tree on screen and the file on the stage: while this stays the
     /// same, so does what the stage shows.
-    pub(crate) fn staged(&self) -> (u64, Option<NodeId>) {
-        (self.tree_stamp(), self.current())
+    pub(crate) fn staged(&self) -> (u64, Option<HeldNode>) {
+        (self.tree_stamp(), self.current)
     }
 
     /// Where the file on the stage sits in the gallery, counting from 1,
@@ -489,8 +489,8 @@ impl AppState {
 
     /// The keyboard focus row's node.
     #[must_use]
-    pub fn focus(&self) -> Option<NodeId> {
-        self.on_screen(self.focus?)
+    pub fn focus(&self) -> Option<HeldNode> {
+        self.focus
     }
 
     /// The path a command about one file or folder acts on: the file on
@@ -554,8 +554,9 @@ impl AppState {
 
     /// The name of a node, for the stage.
     #[must_use]
-    pub fn name(&self, id: NodeId) -> Option<&str> {
-        Some(self.explorer.as_ref()?.tree().name(id))
+    pub fn name(&self, node: HeldNode) -> Option<&str> {
+        let tree = self.explorer.as_ref()?.tree();
+        Some(tree.name(tree.node(node)?))
     }
 
     /// Takes the tree view's probe of the row at the top of its scroll.
@@ -619,10 +620,6 @@ impl AppState {
     fn set_focus(&mut self, node: HeldNode, row: usize) {
         self.focus = Some(node);
         self.focus_row = row;
-    }
-
-    fn on_screen(&self, node: HeldNode) -> Option<NodeId> {
-        self.explorer.as_ref()?.tree().node(node)
     }
 
     fn is_on_screen(&self, node: HeldNode) -> bool {

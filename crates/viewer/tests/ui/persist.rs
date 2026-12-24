@@ -130,7 +130,9 @@ fn seen(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<AppView>
             top,
             open: explorer.open_paths().collect(),
             checked: explorer.selected_paths().collect(),
-            current: state.current().map(|id| tree.path(id)),
+            current: state
+                .current()
+                .and_then(|node| Some(tree.path(tree.node(node)?))),
             query,
             shows_ignored: state.shows_ignored(),
             sort: explorer.sort(),
@@ -331,11 +333,11 @@ fn the_stage_comes_back_in_the_view_it_showed(cx: &mut TestAppContext) {
     let shows = |cx: &mut TestAppContext, view: &Entity<AppView>| {
         read(cx, view, |state| {
             let tree = state.explorer().expect("a tree is on screen").tree();
-            let name = |id| tree.name(id).to_owned();
-            let tile = state.shows_gallery().then(|| state.tile().map(name));
+            let name = |node| Some(tree.name(tree.node(node)?).to_owned());
+            let tile = state.shows_gallery().then(|| state.tile().and_then(name));
             (
                 state.stage_view(),
-                state.current().map(name),
+                state.current().and_then(name),
                 tile.flatten(),
             )
         })
@@ -492,9 +494,8 @@ fn a_view_is_restored_over_a_tree_built_in_memory(cx: &mut TestAppContext) {
     assert_eq!(rows_now(cx, handle), ["docs", "a.md", "src", "main.rs"]);
     // The file on the stage is gone: the first checked file takes its place.
     let current = read(cx, &view, |state| {
-        state
-            .current()
-            .map(|id| state.explorer().unwrap().tree().path(id))
+        let tree = state.explorer().unwrap().tree();
+        Some(tree.path(tree.node(state.current()?)?))
     });
     assert_eq!(current.as_deref(), Some("docs/a.md"));
     assert_eq!(read(cx, &view, AppState::selected_count), 2);
@@ -572,7 +573,7 @@ fn a_folder_that_vanishes_keeps_its_checks_and_open_folders(cx: &mut TestAppCont
         let tree = state.explorer().unwrap().tree();
         let top = tree.folders().next().unwrap();
         assert_eq!(tree.kind(top), Kind::Unreadable);
-        top
+        tree.hold(top)
     });
     let tooltip = read(cx, &view, |state| state.folder_tooltip(top)).unwrap();
     assert!(tooltip.ends_with(&not_found()), "{tooltip}");
@@ -687,7 +688,7 @@ fn a_disk_change_during_the_first_scan_keeps_the_saved_top_row(cx: &mut TestAppC
     let focus_path = |cx: &mut TestAppContext, view: &Entity<AppView>| {
         read(cx, view, |state| {
             let tree = state.explorer().unwrap().tree();
-            state.focus().map(|id| tree.abs_path(id))
+            Some(tree.abs_path(tree.node(state.focus()?)?))
         })
     };
 

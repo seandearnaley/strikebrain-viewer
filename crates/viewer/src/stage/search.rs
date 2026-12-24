@@ -1203,7 +1203,7 @@ impl StageSearch {
     }
 
     fn capture_browsed_folder_from(&mut self, state: &AppState) {
-        let Some((explorer, id)) = state.explorer().zip(state.current()) else {
+        let Some((explorer, id)) = state.current_node() else {
             return;
         };
         let tree = explorer.tree();
@@ -2203,10 +2203,11 @@ mod tests {
                 .copied()
                 .find(|&id| e.tree().name(id) == "kick_808.wav")
                 .unwrap()
+                .index()
         });
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
-            w.click(("row", kick_row.index()), cx);
+            w.click(("row", kick_row), cx);
         })
         .unwrap();
         cx.run_until_parked();

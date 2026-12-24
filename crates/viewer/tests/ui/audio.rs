@@ -259,8 +259,8 @@ fn audio_folder_gallery_renders_cached_waveform_tiles_and_inline_audition(cx: &m
     );
 
     // Select the root folder to open Folder Gallery view.
-    let root_id = read(cx, &view, |s| s.explorer().unwrap().rows()[0]);
-    click(cx, handle, row(root_id));
+    let root_id = read(cx, &view, |s| s.explorer().unwrap().rows()[0].index());
+    click(cx, handle, ("row", root_id));
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();

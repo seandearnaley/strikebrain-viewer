@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::io::Cursor;
 use std::path::Path;
 
-use explorer::NodeId;
+use explorer::HeldNode;
 use gpui_kit::test::ElementSnapshot;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -176,7 +176,7 @@ pub(crate) fn open_checked(
     (handle, view)
 }
 
-pub(crate) fn show(cx: &mut TestAppContext, handle: AnyWindowHandle, id: NodeId) {
+pub(crate) fn show(cx: &mut TestAppContext, handle: AnyWindowHandle, id: HeldNode) {
     cx.update_window(handle, |_, window, cx| window.click(row(id), cx))
         .expect("click the row");
 }

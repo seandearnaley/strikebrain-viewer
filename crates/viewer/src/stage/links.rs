@@ -85,8 +85,8 @@ impl Stage {
     }
 
     fn asked_file_path(&self, cx: &Context<Self>) -> Option<PathBuf> {
-        let state = self.state.read(cx);
-        Some(state.explorer()?.tree().abs_path(state.current()?))
+        let (explorer, id) = self.state.read(cx).current_node()?;
+        Some(explorer.tree().abs_path(id))
     }
 
     /// The text view parses asynchronously. Match the rendered revision to

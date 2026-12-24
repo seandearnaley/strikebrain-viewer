@@ -66,7 +66,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use explorer::{NodeId, Viewer};
+use explorer::{HeldNode, Viewer};
 use gpui_kit::component::slider::SliderState;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, Result, SharedString,
@@ -127,8 +127,7 @@ impl RelatedVisibility {
 /// changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Asked {
-    /// The tree generation and `current`.
-    staged: (u64, Option<NodeId>),
+    staged: (u64, Option<HeldNode>),
     /// "2 / 3": `current`'s place in the gallery, and the gallery's size.
     /// Shown in the file view only.
     position: Option<(usize, usize)>,
@@ -152,8 +151,7 @@ impl Asked {
         let gallery = state.shows_gallery();
         let search = state.shows_search();
         let folder = state
-            .explorer()
-            .zip(state.current())
+            .current_node()
             .filter(|_| state.stage_view() == crate::StageView::Folder)
             .map(|(e, id)| folder::Options::new(e, id));
         let file_view = !presenting && !gallery && !search && folder.is_none();
@@ -184,8 +182,7 @@ impl Asked {
 /// The file asked for, as the stage reads it.
 #[derive(Clone, Debug)]
 struct File {
-    /// The tree generation and the node: what a read was started for.
-    staged: (u64, Option<NodeId>),
+    staged: (u64, Option<HeldNode>),
     path: Arc<Path>,
     name: SharedString,
     /// The size the scan read, if it has.
@@ -847,7 +844,7 @@ impl Stage {
     fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         if state.stage_view() == crate::StageView::FolderFile
-            && let Some((e, id)) = state.explorer().zip(state.current())
+            && let Some((e, id)) = state.current_node()
         {
             let ext = e.tree().extension(id);
             let step_kind = if explorer::is_image_extension(ext) {

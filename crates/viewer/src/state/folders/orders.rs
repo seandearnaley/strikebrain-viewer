@@ -292,7 +292,8 @@ impl<'a> Walk<'a> {
             Act::Open(call) => state.open_paths(self.disk.paths(call), Vec::new(), cx),
             Act::Refresh => state.refresh(cx),
             Act::RemoveFirstRow => {
-                let first = state.explorer().unwrap().tree().folders().next().unwrap();
+                let tree = state.explorer().unwrap().tree();
+                let first = tree.hold(tree.folders().next().unwrap());
                 state.remove_folder(first, cx);
             }
         }
@@ -487,7 +488,9 @@ impl End {
                 .collect(),
             checked: checked.iter().map(|path| disk.name(path)).collect(),
             stage: (calls == 1).then(|| Stage {
-                file: state.current().map(|id| disk.name(&tree.abs_path(id))),
+                file: state
+                    .current()
+                    .and_then(|node| Some(disk.name(&tree.abs_path(tree.node(node)?)))),
                 view: state.view,
                 history: state.history.entries().count(),
             }),

@@ -17,7 +17,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use explorer::{Explorer, NodeId};
+use explorer::{Explorer, HeldNode, NodeId};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{
@@ -376,8 +376,7 @@ impl ExplorerPanel {
     fn reveal_current(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let row = state
-            .explorer()
-            .zip(state.current())
+            .current_node()
             .and_then(|(explorer, current)| explorer.row_of(current));
         if let Some(row) = row {
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
@@ -486,7 +485,7 @@ impl ExplorerPanel {
     fn drop_indicator_at(
         &self,
         position: Point<Pixels>,
-        moving_folder: Option<NodeId>,
+        moving_folder: Option<HeldNode>,
         cx: &App,
     ) -> Option<DropIndicator> {
         let explorer = self.state.read(cx).explorer()?;
@@ -495,7 +494,7 @@ impl ExplorerPanel {
             self.tree_bounds.get(),
             &self.scroll,
             explorer,
-            moving_folder,
+            moving_folder.and_then(|moving| explorer.tree().node(moving)),
         )
     }
 
@@ -567,11 +566,11 @@ impl ExplorerPanel {
                 let id = row.id;
                 let node = explorer.tree().hold(id);
                 let drawn = DrawnRow { ix, node };
-                let folder = state.is_folder_row(id);
+                let folder = state.is_folder_row(node);
                 let index = id.index();
                 let is_hovered = hovered == Some(index);
                 // Focused as the ring shows it: after a key press.
-                let shown = is_hovered || (ring && focus == Some(id));
+                let shown = is_hovered || (ring && focus == Some(node));
                 let reindex: Option<crate::context_menu::MenuHandler> = row
                     .kind
                     .is_folder()
@@ -591,9 +590,9 @@ impl ExplorerPanel {
                         this.row_action(drawn, *action, window, cx);
                     }),
                 )
-                .current(current == Some(id))
+                .current(current == Some(node))
                 .reveal_check(is_hovered || any_selected)
-                .focused(focus == Some(id), ring)
+                .focused(focus == Some(node), ring)
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     this.hover(index, *hovered, cx);
                 }))
@@ -611,7 +610,7 @@ impl ExplorerPanel {
                     )
                 })
                 .when(folder, |row| {
-                    row.tooltip(state.folder_tooltip(id)).removable(shown)
+                    row.tooltip(state.folder_tooltip(node)).removable(shown)
                 })
             })
             .collect()
@@ -690,7 +689,7 @@ impl ExplorerPanel {
             .w_full()
             .on_drag_move::<DraggedItems>(cx.listener(
                 |this, event: &DragMoveEvent<DraggedItems>, _, cx| {
-                    let Some(top_id) = event.drag(cx).reordered_folder(cx) else {
+                    let Some(top_id) = event.drag(cx).reordered_folder() else {
                         return;
                     };
                     let next = this.drop_indicator_at(event.event.position, Some(top_id), cx);
@@ -702,7 +701,7 @@ impl ExplorerPanel {
             ))
             .on_drop::<DraggedItems>(cx.listener(|this, dragged: &DraggedItems, _, cx| {
                 let indicator = this.drop_indicator.take();
-                if let (Some(top_id), Some(indicator)) = (dragged.reordered_folder(cx), indicator) {
+                if let (Some(top_id), Some(indicator)) = (dragged.reordered_folder(), indicator) {
                     this.state.update(cx, |state, cx| {
                         let _moved = state.move_folder(top_id, indicator.slot, cx);
                     });

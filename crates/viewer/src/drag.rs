@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use explorer::{Check, HeldNode, NodeId};
+use explorer::{Check, HeldNode};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, ThemeStyled as _, h_flex};
 use gpui_kit::{
@@ -65,9 +65,8 @@ impl DraggedItems {
         }
     }
 
-    pub(crate) fn reordered_folder(&self, cx: &App) -> Option<NodeId> {
-        let folder = self.node.filter(|_| self.top_level_folder)?;
-        self.state.read(cx).explorer()?.tree().node(folder)
+    pub(crate) fn reordered_folder(&self) -> Option<HeldNode> {
+        self.node.filter(|_| self.top_level_folder)
     }
 
     /// Builds a drag handle for a Stage Search hit.
@@ -253,7 +252,7 @@ fn file_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::{AppContext as _, Context, TestAppContext};
 
     use super::DraggedItems;
     use crate::state::{AppState, Launch};
@@ -278,10 +277,12 @@ mod tests {
             let first = tree.hold(tree.folders().next().unwrap());
             DraggedItems::for_node(state.clone(), first, true)
         });
-        let dragged = |cx: &mut TestAppContext| cx.update(|cx| drag.reordered_folder(cx));
-        let first = dragged(cx).unwrap();
-        assert!(state.update(cx, |state, cx| state.move_folder(first, 3, cx)));
+        let drop_last = |state: &mut AppState, cx: &mut Context<AppState>| {
+            state.move_folder(drag.reordered_folder().unwrap(), 3, cx)
+        };
+        assert!(state.update(cx, drop_last));
         assert_eq!(state.read_with(cx, |s, _| folders(s)), ["b", "c", "a"]);
-        assert_eq!(dragged(cx), None, "b now has the id a had");
+        assert!(!state.update(cx, drop_last), "b now has the id a had");
+        assert_eq!(state.read_with(cx, |s, _| folders(s)), ["b", "c", "a"]);
     }
 }

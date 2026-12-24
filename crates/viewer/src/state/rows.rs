@@ -44,7 +44,7 @@ impl AppState {
                 self.range_check(anchor, node, cx);
             }
             RowAction::ToggleOpen => self.toggle_folder(node, cx),
-            RowAction::Remove => self.remove_held_folder(node, cx),
+            RowAction::Remove => self.remove_folder(node, cx),
         }
         cx.notify();
         true
@@ -195,12 +195,6 @@ impl AppState {
             };
             explorer.collapse_subtree(id);
             self.rows_replaced(cx);
-        }
-    }
-
-    pub(crate) fn remove_held_folder(&mut self, node: HeldNode, cx: &mut Context<Self>) {
-        if let Some(id) = self.on_screen(node) {
-            self.remove_folder(id, cx);
         }
     }
 
