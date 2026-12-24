@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: stale-tree-ids
+expected_outcome: |
+  The stale tree id becomes impossible to use by construction, proven on the PR #73 bug, with the hand-written comparisons gone.
