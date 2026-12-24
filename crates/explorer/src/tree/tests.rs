@@ -13,7 +13,7 @@ fn paths(tree: &Tree) -> Vec<String> {
     tree.ids().map(|id| tree.path(id)).collect()
 }
 
-fn id(tree: &Tree, path: &str) -> NodeId {
+fn id<'t>(tree: &'t Tree, path: &str) -> NodeId<'t> {
     tree.find(path)
         .unwrap_or_else(|| panic!("no node at {path:?}"))
 }
@@ -320,7 +320,7 @@ fn a_held_node_is_a_node_of_the_tree_it_was_held_in_alone() {
     assert_eq!(joined.node(tree.hold(top)), None);
 }
 
-fn is_ancestor_or_self(tree: &Tree, ancestor: NodeId, mut node: NodeId) -> bool {
+fn is_ancestor_or_self<'t>(tree: &'t Tree, ancestor: NodeId, mut node: NodeId<'t>) -> bool {
     loop {
         if node == ancestor {
             return true;

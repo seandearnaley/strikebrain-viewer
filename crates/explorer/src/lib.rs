@@ -1,6 +1,9 @@
 //! The explorer engine: tree, scan, selection, filter, sort, rows and
 //! content kinds.
 
+use std::fmt;
+use std::marker::PhantomData;
+
 mod bits;
 mod content;
 mod explorer;
@@ -38,27 +41,38 @@ pub use storage::{
 };
 pub use tree::{HeldNode, Kind, Tree, TreeError, compare_names};
 
-/// Identifies one node of a scanned tree. Ids are positions in depth-first order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId(u32);
+/// A position in one tree, while it is borrowed. [`Tree::hold`] keeps one for later.
+/// ```compile_fail
+/// fn keep(id: explorer::NodeId) -> Box<dyn std::any::Any> { Box::new(id) }
+/// ```
+/// ```
+/// fn keep(node: explorer::HeldNode) -> Box<dyn std::any::Any> { Box::new(node) }
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId<'tree>(u32, PhantomData<&'tree ()>);
 
-impl NodeId {
-    /// The root folder of every tree.
-    pub const ROOT: Self = Self(0);
+impl fmt::Debug for NodeId<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("NodeId").field(&self.0).finish()
+    }
+}
 
-    /// Wraps a raw id.
+impl NodeId<'_> {
+    pub const ROOT: Self = Self::new(0);
+
     #[must_use]
-    pub const fn new(raw: u32) -> Self {
-        Self(raw)
+    pub(crate) const fn new(raw: u32) -> Self {
+        Self(raw, PhantomData)
     }
 
-    /// The id at array index `i`. A tree holds fewer than `u32::MAX` nodes,
-    /// so every index into its arrays fits.
     pub(crate) fn from_index(i: usize) -> Self {
-        Self(u32::try_from(i).expect("a tree holds fewer than u32::MAX nodes"))
+        Self::new(u32::try_from(i).expect("a tree holds fewer than u32::MAX nodes"))
     }
 
-    /// The id as an index into the tree's arrays.
+    pub(crate) const fn detach(self) -> NodeId<'static> {
+        NodeId::new(self.0)
+    }
+
     #[must_use]
     pub const fn index(self) -> usize {
         self.0 as usize

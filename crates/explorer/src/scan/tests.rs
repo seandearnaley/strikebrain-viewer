@@ -44,7 +44,7 @@ fn paths(tree: &Tree) -> Vec<String> {
     tree.ids().skip(1).map(|id| tree.path(id)).collect()
 }
 
-fn id(tree: &Tree, path: &str) -> NodeId {
+fn id<'t>(tree: &'t Tree, path: &str) -> NodeId<'t> {
     tree.find(path)
         .unwrap_or_else(|| panic!("no node at {path:?}"))
 }

@@ -7,11 +7,12 @@ fn explorer(paths: &[&str]) -> Explorer {
     Explorer::new(Arc::new(Tree::from_paths(paths).unwrap()))
 }
 
-fn id(explorer: &Explorer, path: &str) -> NodeId {
+fn id(explorer: &Explorer, path: &str) -> NodeId<'static> {
     explorer
         .tree()
         .find(path)
         .unwrap_or_else(|| panic!("no node at {path:?}"))
+        .detach()
 }
 
 fn rows(explorer: &Explorer) -> Vec<String> {

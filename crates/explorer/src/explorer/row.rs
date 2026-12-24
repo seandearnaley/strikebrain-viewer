@@ -9,7 +9,7 @@ use crate::{Check, Kind, NodeId};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowView<'a> {
     /// The node on this row.
-    pub id: NodeId,
+    pub id: NodeId<'a>,
     /// Levels below the root: 1 for a top-level row, so the row is
     /// indented `depth - 1` steps.
     pub depth: u16,

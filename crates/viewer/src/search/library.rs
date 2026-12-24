@@ -116,7 +116,7 @@ pub(crate) enum ReconcileDelta {
 struct BuildCtx<'a> {
     store: &'a Path,
     tree: &'a Tree,
-    top: NodeId,
+    top: NodeId<'a>,
     root: &'a Path,
     settings: SearchSettings,
     policy: CheckPolicy,
@@ -139,7 +139,7 @@ struct BuildCtx<'a> {
     last_publish: Instant,
 }
 
-impl BuildCtx<'_> {
+impl<'a> BuildCtx<'a> {
     fn use_gpu(&self) -> bool {
         self.actor.active_device().map_or_else(
             || matches!(self.settings.compute, ComputeMode::Auto),
@@ -162,7 +162,7 @@ impl BuildCtx<'_> {
             .is_some_and(|focus| focus.snapshot() != self.last_priority_dir)
     }
 
-    fn sync_priority(&mut self, inventory: &mut Inventory) {
+    fn sync_priority(&mut self, inventory: &mut Inventory<'a>) {
         let Some(focus) = self.priority else {
             return;
         };
@@ -231,7 +231,7 @@ impl BuildCtx<'_> {
         Ok(())
     }
 
-    fn maybe_publish(&mut self, inventory: &Inventory, publish: &mut impl FnMut(Progress)) {
+    fn maybe_publish(&mut self, inventory: &Inventory<'a>, publish: &mut impl FnMut(Progress)) {
         if self.last_publish.elapsed() >= Duration::from_millis(100) {
             let mut counts = inventory.results(&self.query);
             counts.complete = false;
@@ -245,8 +245,8 @@ impl BuildCtx<'_> {
     fn record<T>(
         &self,
         db: &Index,
-        inventory: &mut Inventory,
-        id: NodeId,
+        inventory: &mut Inventory<'a>,
+        id: NodeId<'a>,
         media: MediaKind,
         outcome: Result<T>,
     ) -> Result<Option<T>> {
@@ -275,8 +275,8 @@ impl BuildCtx<'_> {
     fn run_resumable_single(
         &mut self,
         db: &mut Index,
-        inventory: &mut Inventory,
-        id: NodeId,
+        inventory: &mut Inventory<'a>,
+        id: NodeId<'a>,
         media: MediaKind,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
@@ -378,8 +378,8 @@ impl BuildCtx<'_> {
         &mut self,
         db: &mut Index,
         warm: &WarmSnapshot,
-        inventory: &mut Inventory,
-        batch: Vec<(NodeId, MediaKind)>,
+        inventory: &mut Inventory<'a>,
+        batch: Vec<(NodeId<'a>, MediaKind)>,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
         let Some(&(_, media)) = batch.first() else {
@@ -399,9 +399,9 @@ impl BuildCtx<'_> {
             return Ok(());
         }
 
-        let mut to_batch: Vec<(NodeId, PreparedFile)> = Vec::new();
+        let mut to_batch: Vec<(NodeId<'a>, PreparedFile)> = Vec::new();
         let mut batch_bytes = 0_u64;
-        let mut singles: Vec<NodeId> = Vec::new();
+        let mut singles: Vec<NodeId<'a>> = Vec::new();
 
         for (id, _) in batch {
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
@@ -461,7 +461,7 @@ impl BuildCtx<'_> {
 
     fn publish_batch_stage(
         &mut self,
-        inventory: &Inventory,
+        inventory: &Inventory<'a>,
         media: MediaKind,
         first_name: &str,
         emitted_reading: &mut bool,
@@ -514,9 +514,9 @@ impl BuildCtx<'_> {
     fn encode_and_commit_batch(
         &mut self,
         db: &mut Index,
-        inventory: &mut Inventory,
+        inventory: &mut Inventory<'a>,
         media: MediaKind,
-        items: Vec<(NodeId, PreparedFile)>,
+        items: Vec<(NodeId<'a>, PreparedFile)>,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
@@ -606,9 +606,9 @@ impl BuildCtx<'_> {
     fn commit_encoded_items(
         &mut self,
         db: &mut Index,
-        inventory: &mut Inventory,
+        inventory: &mut Inventory<'a>,
         media: MediaKind,
-        items: Vec<(NodeId, PreparedFile)>,
+        items: Vec<(NodeId<'a>, PreparedFile)>,
         encoded_results: Vec<Result<BatchEncoded>>,
     ) -> Result<usize> {
         let mut committed = 0usize;
@@ -644,11 +644,11 @@ impl BuildCtx<'_> {
         &mut self,
         db: &mut Index,
         warm: &WarmSnapshot,
-        inventory: &mut Inventory,
-    ) -> Result<Vec<Vec<(NodeId, PreparedFile)>>> {
+        inventory: &mut Inventory<'a>,
+    ) -> Result<Vec<Vec<(NodeId<'a>, PreparedFile)>>> {
         let pulled = inventory.next_batch(KindFilter::Images, IMAGE_PIPELINE_WINDOW);
-        let mut batches: Vec<Vec<(NodeId, PreparedFile)>> = Vec::new();
-        let mut current: Vec<(NodeId, PreparedFile)> = Vec::with_capacity(MEDIA_PULL_BATCH);
+        let mut batches: Vec<Vec<(NodeId<'a>, PreparedFile)>> = Vec::new();
+        let mut current: Vec<(NodeId<'a>, PreparedFile)> = Vec::with_capacity(MEDIA_PULL_BATCH);
         for (id, _) in pulled {
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
             let path = self.tree.abs_path(id);
@@ -692,8 +692,8 @@ impl BuildCtx<'_> {
     fn run_pipelined_image_batches(
         &mut self,
         db: &mut Index,
-        inventory: &mut Inventory,
-        batches: Vec<Vec<(NodeId, PreparedFile)>>,
+        inventory: &mut Inventory<'a>,
+        batches: Vec<Vec<(NodeId<'a>, PreparedFile)>>,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
@@ -704,7 +704,7 @@ impl BuildCtx<'_> {
 
         let cancel = self.cancel;
         let vision_tokens = self.policy.image_vision_tokens;
-        let decode = |items: &Vec<(NodeId, PreparedFile)>| {
+        let decode = |items: &Vec<(NodeId<'a>, PreparedFile)>| {
             let inputs: Vec<BatchInput<'_>> = items
                 .iter()
                 .map(|(_, prepared)| BatchInput {
@@ -735,8 +735,8 @@ impl BuildCtx<'_> {
     fn consume_prefetched_image_batch(
         &mut self,
         db: &mut Index,
-        inventory: &mut Inventory,
-        items: Vec<(NodeId, PreparedFile)>,
+        inventory: &mut Inventory<'a>,
+        items: Vec<(NodeId<'a>, PreparedFile)>,
         decoded_res: Result<(DecodedImageBatch, u64)>,
         vision_tokens: usize,
         publish: &mut impl FnMut(Progress),
@@ -808,7 +808,7 @@ impl BuildCtx<'_> {
         &mut self,
         db: &mut Index,
         warm: &WarmSnapshot,
-        inventory: &mut Inventory,
+        inventory: &mut Inventory<'a>,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
         loop {
@@ -988,7 +988,7 @@ fn finalize_build(
     store: &Path,
     root: &Path,
     mut db: Index,
-    inventory: &Inventory,
+    inventory: &Inventory<'_>,
     mut ctx: BuildCtx<'_>,
     publish: &mut impl FnMut(Progress),
 ) -> Result<()> {

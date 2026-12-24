@@ -14,8 +14,8 @@ use super::results::{MediaKind, Query};
 const ISSUE_LIMIT: usize = 8;
 
 #[derive(Default)]
-struct Group {
-    pending: VecDeque<NodeId>,
+struct Group<'t> {
+    pending: VecDeque<NodeId<'t>>,
     /// Taken from `pending`, and not yet recorded.
     in_flight: usize,
     indexed: usize,
@@ -23,8 +23,8 @@ struct Group {
     details: Vec<String>,
 }
 
-impl Group {
-    fn take(&mut self) -> Option<NodeId> {
+impl<'t> Group<'t> {
+    fn take(&mut self) -> Option<NodeId<'t>> {
         let next = self.pending.pop_front()?;
         self.in_flight += 1;
         Some(next)
@@ -36,16 +36,16 @@ impl Group {
 }
 
 #[derive(Default)]
-pub(super) struct Inventory {
-    images: Group,
-    audio: Group,
-    videos: Group,
-    text: Group,
+pub(super) struct Inventory<'t> {
+    images: Group<'t>,
+    audio: Group<'t>,
+    videos: Group<'t>,
+    text: Group<'t>,
     priority_range: Option<Range<usize>>,
     pub(super) unreadable: bool,
 }
 
-impl Inventory {
+impl<'t> Inventory<'t> {
     /// Classifies every file under `top` for background indexing.
     ///
     /// Files with an explicit extension are classified in memory with zero
@@ -54,8 +54,8 @@ impl Inventory {
     /// `README`) open 12 header bytes to detect magic signatures, reporting
     /// progress via `on_scan` at most every 100 ms.
     pub(super) fn for_source(
-        tree: &Tree,
-        top: NodeId,
+        tree: &'t Tree,
+        top: NodeId<'t>,
         store: &Path,
         log: &super::Journal,
         cancel: &std::sync::atomic::AtomicBool,
@@ -115,7 +115,7 @@ impl Inventory {
         Ok(inventory)
     }
 
-    fn group(&mut self, media: MediaKind) -> &mut Group {
+    fn group(&mut self, media: MediaKind) -> &mut Group<'t> {
         match media {
             MediaKind::Image => &mut self.images,
             MediaKind::Audio => &mut self.audio,
@@ -124,7 +124,7 @@ impl Inventory {
         }
     }
 
-    fn group_ref(&self, media: MediaKind) -> &Group {
+    fn group_ref(&self, media: MediaKind) -> &Group<'t> {
         match media {
             MediaKind::Image => &self.images,
             MediaKind::Audio => &self.audio,
@@ -169,7 +169,7 @@ impl Inventory {
     pub(super) fn push_front_batch(
         &mut self,
         media: MediaKind,
-        ids: impl DoubleEndedIterator<Item = NodeId>,
+        ids: impl DoubleEndedIterator<Item = NodeId<'t>>,
     ) {
         let group = self.group(media);
         for id in ids.rev() {
@@ -247,7 +247,7 @@ impl Inventory {
         }
     }
 
-    fn next(&mut self, kind: KindFilter) -> Option<(NodeId, MediaKind)> {
+    fn next(&mut self, kind: KindFilter) -> Option<(NodeId<'t>, MediaKind)> {
         let media = self.next_media_kind(kind)?;
         self.group(media).take().map(|id| (id, media))
     }
@@ -263,7 +263,7 @@ impl Inventory {
         &mut self,
         kind: KindFilter,
         limit: usize,
-    ) -> Vec<(NodeId, MediaKind)> {
+    ) -> Vec<(NodeId<'t>, MediaKind)> {
         let Some((first_id, media)) = self.next(kind) else {
             return Vec::new();
         };
@@ -356,7 +356,7 @@ mod tests {
     use super::*;
 
     /// The files under the root of `tree`, sorted by kind.
-    fn inventory(tree: &Tree) -> Inventory {
+    fn inventory(tree: &Tree) -> Inventory<'_> {
         let store = tempfile::tempdir().unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         super::super::Journal::run(store.path(), "test", None, &cancel, |log| {
@@ -401,7 +401,7 @@ mod tests {
     fn a_file_being_worked_on_still_counts_in_the_total() {
         let tree = Tree::from_paths(&["a.png", "b.png", "c.png"]).unwrap();
         let mut inventory = inventory(&tree);
-        let totals = |inventory: &Inventory| {
+        let totals = |inventory: &Inventory<'_>| {
             let counts = inventory.results(&Query::default());
             (counts.indexed, counts.total, counts.complete)
         };

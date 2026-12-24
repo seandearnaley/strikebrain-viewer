@@ -37,11 +37,12 @@ fn gallery(explorer: &Explorer) -> Vec<String> {
     explorer.gallery().map(|file| tree.path(file)).collect()
 }
 
-fn at(explorer: &Explorer, path: &str) -> NodeId {
+fn at(explorer: &Explorer, path: &str) -> NodeId<'static> {
     explorer
         .tree()
         .find_abs(Path::new(&abs(path)))
         .unwrap_or_else(|| panic!("no node at {path:?}"))
+        .detach()
 }
 
 fn held(explorer: &Explorer, path: &str) -> HeldNode {
@@ -484,7 +485,7 @@ fn a_tree_that_is_not_joined_becomes_one_folder_when_another_is_added() {
     let mut explorer = Explorer::new(Arc::new(
         Tree::from_paths(&["docs/a.md", "top.txt"]).unwrap(),
     ));
-    let a = explorer.tree().find("docs/a.md").unwrap();
+    let a = explorer.tree().find("docs/a.md").unwrap().detach();
     explorer.toggle_check(a);
     let (map, _) = explorer
         .add_folder(&folder("/w/new", &["n.txt"]), 1, None)
@@ -606,7 +607,7 @@ fn a_folder_added_takes_in_a_file_opened_on_its_own_with_its_check() {
     let file = Tree::file(&root.join("notes/b.txt"), 3);
     let mut explorer = Explorer::empty();
     explorer.add_folder(&file, 0, None).unwrap();
-    let top = explorer.tree().folders().next().unwrap();
+    let top = explorer.tree().folders().next().unwrap().detach();
     assert!(explorer.tree().is_file(top));
     explorer.toggle_check(top);
 
@@ -689,7 +690,7 @@ fn move_folder_reorders_top_level_folders_and_preserves_checks_and_current() {
     assert!(explorer.is_selected(new_c));
 
     // Moving gamma to slot 0 or slot 1 is a no-op (both keep it at the front).
-    let top_c_moved = explorer.tree().find_abs(&c_root).unwrap();
+    let top_c_moved = explorer.tree().find_abs(&c_root).unwrap().detach();
     assert!(explorer.move_folder(top_c_moved, 0, current).is_none());
     assert!(explorer.move_folder(top_c_moved, 1, current).is_none());
 
@@ -703,7 +704,7 @@ fn move_folder_reorders_top_level_folders_and_preserves_checks_and_current() {
     assert_eq!(order, vec!["alpha", "gamma", "beta"]);
 
     // Move gamma to the end (slot 3): order becomes alpha, beta, gamma.
-    let top_c_middle = explorer.tree().find_abs(&c_root).unwrap();
+    let top_c_middle = explorer.tree().find_abs(&c_root).unwrap().detach();
     let (_, current) = explorer.move_folder(top_c_middle, 3, current).unwrap();
     let order: Vec<&str> = explorer
         .tree()

@@ -58,7 +58,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 0..12)
 }
 
-fn node(tree: &Tree, index: usize) -> NodeId {
+fn node(tree: &Tree, index: usize) -> NodeId<'static> {
     NodeId::new(u32::try_from(index % tree.node_count()).unwrap())
 }
 
@@ -68,9 +68,9 @@ fn node(tree: &Tree, index: usize) -> NodeId {
 struct Model {
     tree: Arc<Tree>,
     /// Folders the user opened; a filter leaves them alone.
-    stored: BTreeSet<NodeId>,
+    stored: BTreeSet<NodeId<'static>>,
     /// Folders closed by hand under the filter shown.
-    collapsed: BTreeSet<NodeId>,
+    collapsed: BTreeSet<NodeId<'static>>,
     /// The query text and kind shown.
     applied: (&'static str, KindFilter),
     visibility: Visibility,
@@ -123,9 +123,9 @@ impl Model {
             (&mut self.stored, open)
         };
         if add {
-            set.insert(id);
+            set.insert(id.detach());
         } else {
-            set.remove(&id);
+            set.remove(&id.detach());
         }
     }
 
@@ -150,10 +150,15 @@ impl Model {
                 self.stored = tree
                     .ids()
                     .filter(|&id| id != NodeId::ROOT && tree.kind(id) == Kind::Dir)
+                    .map(NodeId::detach)
                     .collect();
             }
             Step::CollapseAll if self.filtered() => {
-                self.collapsed = tree.ids().filter(|&id| tree.kind(id).is_folder()).collect();
+                self.collapsed = tree
+                    .ids()
+                    .filter(|&id| tree.kind(id).is_folder())
+                    .map(NodeId::detach)
+                    .collect();
             }
             Step::CollapseAll => self.stored.clear(),
             Step::Reveal(i) => {
@@ -162,9 +167,9 @@ impl Model {
                     let mut above = tree.parent(target);
                     while let Some(folder) = above.filter(|&p| p != NodeId::ROOT) {
                         if self.filtered() {
-                            self.collapsed.remove(&folder);
+                            self.collapsed.remove(&folder.detach());
                         } else {
-                            self.stored.insert(folder);
+                            self.stored.insert(folder.detach());
                         }
                         above = tree.parent(folder);
                     }
@@ -223,7 +228,12 @@ fn play(explorer: &mut Explorer, steps: &[Step]) -> Model {
 }
 
 /// Every checked file, depth first over the display order.
-fn naive_gallery(explorer: &Explorer, order: &DisplayOrder, node: NodeId, out: &mut Vec<NodeId>) {
+fn naive_gallery<'t>(
+    explorer: &'t Explorer,
+    order: &'t DisplayOrder,
+    node: NodeId<'t>,
+    out: &mut Vec<NodeId<'t>>,
+) {
     if explorer.is_selected(node) {
         out.push(node);
     }
@@ -232,7 +242,12 @@ fn naive_gallery(explorer: &Explorer, order: &DisplayOrder, node: NodeId, out: &
     }
 }
 
-fn naive_pre_order(explorer: &Explorer, order: &DisplayOrder, node: NodeId, out: &mut Vec<NodeId>) {
+fn naive_pre_order<'t>(
+    explorer: &'t Explorer,
+    order: &'t DisplayOrder,
+    node: NodeId<'t>,
+    out: &mut Vec<NodeId<'t>>,
+) {
     out.push(node);
     for &child in order.children(explorer.tree(), node) {
         naive_pre_order(explorer, order, child, out);

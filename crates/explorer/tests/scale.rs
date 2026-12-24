@@ -43,7 +43,7 @@ fn a_million_node_tree_builds_and_toggles_quickly() {
     let tree = Tree::from_paths_with_sizes(&paths).unwrap();
     let built = start.elapsed();
     assert_eq!(tree.node_count(), 1_001_011);
-    assert_eq!(tree.name(NodeId::new(1)), "Top 0");
+    assert_eq!(tree.ids().nth(1).map(|id| tree.name(id)), Some("Top 0"));
 
     let all = Visibility::all();
     let mut selection = Selection::new(&tree);
@@ -89,8 +89,8 @@ fn checking_a_deep_chain_of_folders_is_cheap() {
     let chain: Vec<NodeId> = tree.ids().filter(|&id| !tree.is_file(id)).skip(1).collect();
     assert_eq!(chain.len(), 50);
     // Every other file checked, so every folder is mixed.
-    for file in tree.files().ones().step_by(2) {
-        explorer.toggle_check(NodeId::new(u32::try_from(file).unwrap()));
+    for file in tree.ids().filter(|&id| tree.is_file(id)).step_by(2) {
+        explorer.toggle_check(file);
     }
     // One frame asks for the state of each folder on screen.
     let frame = |explorer: &Explorer| {
@@ -103,7 +103,7 @@ fn checking_a_deep_chain_of_folders_is_cheap() {
     let runs = 200;
     let best = |explorer: &Explorer| (0..runs).map(|_| frame(explorer)).min().unwrap();
     // The first frame after a click also rebuilds what the counts need.
-    let last = NodeId::new(u32::try_from(tree.node_count() - 1).unwrap());
+    let last = tree.ids().next_back().unwrap();
     let after_click = |explorer: &mut Explorer| {
         (0..runs)
             .map(|_| {

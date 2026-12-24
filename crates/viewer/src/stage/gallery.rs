@@ -1405,7 +1405,7 @@ impl<'a> Items<'a> {
             Self::Children(entries) => entries.len(),
         }
     }
-    fn from(&self, start: usize) -> Box<dyn Iterator<Item = NodeId> + 'a> {
+    fn from(&self, start: usize) -> Box<dyn Iterator<Item = NodeId<'a>> + 'a> {
         match self {
             Self::Checked(e) => Box::new(e.gallery_from(start)),
             Self::Children(entries) => Box::new(entries.from(start)),

@@ -7,7 +7,7 @@ use crate::tree::RawTree;
 use crate::tree::tests::{path_sets, tree_of};
 use crate::{Kind, NodeId, Tree};
 
-fn id(tree: &Tree, path: &str) -> NodeId {
+fn id<'t>(tree: &'t Tree, path: &str) -> NodeId<'t> {
     tree.find(path)
         .unwrap_or_else(|| panic!("no node at {path:?}"))
 }

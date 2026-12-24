@@ -55,11 +55,11 @@ pub struct Explorer {
     generation: Arc<AtomicU64>,
     sort: Sort,
     order: DisplayOrder,
-    rows: Vec<NodeId>,
+    rows: Vec<NodeId<'static>>,
     /// The checked files in display order under a sort other than the
     /// tree's own; made on first use, dropped on any change to the checks,
     /// the order or the tree.
-    gallery: OnceLock<Box<[NodeId]>>,
+    gallery: OnceLock<Box<[NodeId<'static>]>>,
 }
 
 impl fmt::Debug for Explorer {
@@ -107,13 +107,13 @@ impl Explorer {
 
     /// Immediate children in the current display order, including folded rows.
     #[must_use]
-    pub fn children(&self, folder: NodeId) -> &[NodeId] {
+    pub fn children(&self, folder: NodeId) -> &[NodeId<'_>] {
         self.order.children(&self.tree, folder)
     }
 
     /// The adjacent visible file in the same folder, in display order.
     #[must_use]
-    pub fn sibling_file(&self, id: NodeId, forward: bool) -> Option<NodeId> {
+    pub fn sibling_file(&self, id: NodeId, forward: bool) -> Option<NodeId<'_>> {
         self.sibling_file_of_kind(id, forward, KindFilter::All)
     }
 
@@ -124,7 +124,7 @@ impl Explorer {
         id: NodeId,
         forward: bool,
         kind: KindFilter,
-    ) -> Option<NodeId> {
+    ) -> Option<NodeId<'_>> {
         let siblings = self.children(self.tree.parent(id)?);
         let ix = siblings
             .binary_search_by_key(&self.order.position(id), |&child| {
@@ -145,7 +145,7 @@ impl Explorer {
 
     /// The nodes on screen, top to bottom. The root is never a row.
     #[must_use]
-    pub fn rows(&self) -> &[NodeId] {
+    pub fn rows(&self) -> &[NodeId<'_>] {
         &self.rows
     }
 
@@ -436,7 +436,7 @@ impl Explorer {
     /// Where `current` goes across `map`, from the tree still on view: its
     /// own new id if it maps, else the nearest gallery file that maps, the
     /// first after it in display order, else the last before it.
-    fn carry_current(&self, map: &IdMap, current: HeldNode) -> Option<NodeId> {
+    fn carry_current(&self, map: &IdMap, current: HeldNode) -> Option<NodeId<'static>> {
         let current = self.tree.node(current)?;
         let survives = |file: &NodeId| map.new_id(*file).is_some();
         map.new_id(current).or_else(|| {
