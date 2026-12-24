@@ -152,6 +152,9 @@ mod tests {
     fn missing_executable_returns_spawn_error() {
         let mut cmd = Command::new("/nonexistent-strikebrain-updater-helper-binary");
         let result = run_with_timeout(&mut cmd, Duration::from_secs(1));
-        assert!(matches!(result, Err(CommandError::Io(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(CommandError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound),
+            "{result:?}"
+        );
     }
 }
