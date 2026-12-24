@@ -30,6 +30,9 @@ use crate::search::atlas::{
 };
 use crate::search::backend::WIDTH;
 
+#[cfg(test)]
+mod orders;
+
 /// Which projection coordinate system the Semantic Atlas canvas displays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum AtlasMode {
@@ -118,7 +121,6 @@ pub(super) struct CompassState {
     pub(super) pinned_files: [Option<(PathBuf, [f32; WIDTH])>; 4],
     pub(super) phrase_cache: HashMap<String, [f32; WIDTH]>,
     pub(super) atlas_positions: Vec<Point2D>,
-    pub(super) compass_positions: Vec<Point2D>,
     pub(super) projecting: bool,
     pub(super) error: Option<SharedString>,
     gen_id: u64,
@@ -159,7 +161,6 @@ impl CompassState {
             pinned_files: [None, None, None, None],
             phrase_cache: HashMap::new(),
             atlas_positions: Vec::new(),
-            compass_positions: Vec::new(),
             projecting: false,
             error: None,
             gen_id: 0,
@@ -180,7 +181,6 @@ impl CompassState {
         self.projecting = false;
         self.error = None;
         self.atlas_positions.clear();
-        self.compass_positions.clear();
         self.pinned_files = [None, None, None, None];
     }
 
@@ -192,7 +192,6 @@ impl CompassState {
 
     pub(super) fn invalidate_phrase_cache(&mut self) {
         self.phrase_cache.clear();
-        self.compass_positions.clear();
     }
 }
 
@@ -254,17 +253,7 @@ impl AtlasView {
                 }
                 cx.notify();
             }
-            AtlasMode::Compass => {
-                if self.compass.compass_positions.len() == self.layout.nodes.len()
-                    && !self.compass.compass_positions.is_empty()
-                {
-                    let cached = self.compass.compass_positions.clone();
-                    self.install_positions(&cached);
-                    cx.notify();
-                } else {
-                    self.apply_compass_projection(cx);
-                }
-            }
+            AtlasMode::Compass => self.apply_compass_projection(cx),
         }
     }
 
@@ -363,7 +352,6 @@ impl AtlasView {
         let (phrases, resolved) = self.read_pole_phrases_and_cache(cx);
         if let [Some(xn), Some(xp), Some(yn), Some(yp)] = resolved {
             let projected = project_compass_centroids(&self.layout.centroids, &xn, &xp, &yn, &yp);
-            self.compass.compass_positions.clone_from(&projected);
             self.compass.error = None;
             self.install_positions(&projected);
             cx.notify();
@@ -416,7 +404,6 @@ impl AtlasView {
                             view.compass.phrase_cache.insert(phrase, vec);
                         }
                         view.compass.error = None;
-                        view.compass.compass_positions.clone_from(&projected);
                         if view.compass.mode == AtlasMode::Compass
                             && projected.len() == view.layout.nodes.len()
                         {

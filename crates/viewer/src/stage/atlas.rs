@@ -424,11 +424,9 @@ impl AtlasView {
         cx.notify();
     }
 
-    /// Releases active audio audition and cancels background tasks when leaving Atlas.
     pub(crate) fn on_hidden(&mut self, cx: &mut Context<Self>) {
         self.stop_audition();
         self.stop_thumbs();
-        self.compass.cancel_task();
         self.cancel.store(true, Ordering::Relaxed);
         self.load_task = None;
         self.stream_task = None;
@@ -776,7 +774,6 @@ impl AtlasView {
             .collect();
         self.shown = None;
         self.compass.atlas_positions = now.iter().map(|node| node.pos).collect();
-        self.compass.compass_positions.clear();
     }
 
     pub(super) fn stop_audition(&mut self) {
@@ -905,13 +902,7 @@ impl AtlasView {
                             true
                         }
                         AtlasMessage::Ready(layout) => {
-                            view.install_layout(*layout);
-                            view.loading = false;
-                            view.progress = None;
-                            if view.compass.mode == AtlasMode::Compass {
-                                view.apply_compass_projection(cx);
-                            }
-                            cx.notify();
+                            view.finish_load(*layout, cx);
                             false
                         }
                     }
@@ -921,6 +912,16 @@ impl AtlasView {
                 }
             }
         }));
+    }
+
+    fn finish_load(&mut self, layout: AtlasLayout, cx: &mut Context<Self>) {
+        self.install_layout(layout);
+        self.loading = false;
+        self.progress = None;
+        if self.compass.mode == AtlasMode::Compass {
+            self.apply_compass_projection(cx);
+        }
+        cx.notify();
     }
 
     /// The nodes drawn with their pictures, nearest the middle first: those
@@ -1271,8 +1272,8 @@ mod tests {
 
     use super::compass::{COMPASS_PRESETS, CompassPreset};
     use super::{
-        AtlasCamera, AtlasMode, AtlasView, INSPECTOR_OCCUPIED_PX, MAX_ZOOM, MIN_ZOOM,
-        THUMB_DETAIL_ZOOM, Thumbs, file_name,
+        AtlasCamera, AtlasView, INSPECTOR_OCCUPIED_PX, MAX_ZOOM, MIN_ZOOM, THUMB_DETAIL_ZOOM,
+        Thumbs, file_name,
     };
     use crate::search::atlas::Point2D;
     use crate::search::backend::WIDTH;
@@ -2093,48 +2094,12 @@ mod tests {
         assert_eq!(shown(""), [true; 3]);
     }
 
-    /// Gives the Compass axes that need no model: along the first two
-    /// dimensions, or with those two exchanged.
-    fn know_axes(atlas: &mut AtlasView, preset: CompassPreset, exchanged: bool) {
-        let axes: [usize; 4] = if exchanged {
-            [3, 1, 2, 0]
-        } else {
-            [2, 0, 3, 1]
-        };
+    fn know_axes(atlas: &mut AtlasView, preset: CompassPreset) {
         let phrases = [preset.x_neg, preset.x_pos, preset.y_neg, preset.y_pos];
-        for (phrase, axis) in phrases.into_iter().zip(axes) {
+        for (phrase, axis) in phrases.into_iter().zip([2, 0, 3, 1]) {
             let vector = axis_vec(axis, 30, 0.).try_into().unwrap();
             atlas.compass.phrase_cache.insert(phrase.to_owned(), vector);
         }
-    }
-
-    #[gpui_kit::test]
-    fn a_projection_already_known_ends_the_one_under_way(cx: &mut TestAppContext) {
-        let map = Map::open(cx, &two_topics());
-        let [first, second, _] = COMPASS_PRESETS;
-        let known = map.update(cx, |atlas, window, cx| {
-            // Words in the files' names, which are looked up off this thread.
-            let words = ["dawn", "tide", "lead", "pad"];
-            for (input, word) in atlas.compass.inputs.clone().into_iter().zip(words) {
-                input.update(cx, |input, cx| input.set_value(word, window, cx));
-            }
-            atlas.set_atlas_mode(AtlasMode::Compass, cx);
-            assert!(atlas.compass.projecting);
-            know_axes(atlas, first, false);
-            atlas.apply_compass_preset(first, window, cx);
-            assert!(!atlas.compass.projecting);
-            atlas.compass.compass_positions.clone()
-        });
-        cx.read_entity(&map.atlas, |atlas, _| {
-            assert_eq!(atlas.compass.compass_positions, known);
-        });
-        // Another set of axes does place the files elsewhere.
-        let other = map.update(cx, |atlas, window, cx| {
-            know_axes(atlas, second, true);
-            atlas.apply_compass_preset(second, window, cx);
-            atlas.compass.compass_positions.clone()
-        });
-        assert_ne!(other, known);
     }
 
     #[gpui_kit::test]
@@ -2142,7 +2107,7 @@ mod tests {
         let map = Map::open(cx, &two_topics());
         let preset = COMPASS_PRESETS[0];
         map.update(cx, |atlas, window, cx| {
-            know_axes(atlas, preset, false);
+            know_axes(atlas, preset);
             atlas.apply_compass_preset(preset, window, cx);
             atlas.zoom_in(cx);
         });
