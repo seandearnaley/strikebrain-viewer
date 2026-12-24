@@ -106,8 +106,9 @@ impl Feed {
         self.ring.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, Ring>> {
-        self.ring.try_lock().ok()
+    pub(super) fn to_play(&self) -> Option<MutexGuard<'_, Ring>> {
+        let ring = self.lock();
+        (!ring.is_seeking()).then_some(ring)
     }
 
     pub(super) fn wait<'a>(&self, ring: MutexGuard<'a, Ring>) -> MutexGuard<'a, Ring> {
