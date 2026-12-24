@@ -127,11 +127,15 @@ pub(crate) struct DecodedAudio {
     pub(crate) samples: Arc<[f32]>,
     pub(crate) total_frames: u64,
     pub(crate) truncated: bool,
+    pub(crate) streamed: bool,
 }
 
 impl DecodedAudio {
     /// The media timeline can be longer than the interleaved PCM we retained.
     pub(crate) fn playable_ms(&self) -> u64 {
+        if self.streamed {
+            return self.metadata.duration_ms;
+        }
         let frames = self.samples.len() / usize::from(self.metadata.channels).max(1);
         (frames as u64)
             .saturating_mul(1000)
@@ -261,7 +265,7 @@ fn complete_metadata(meta: &mut AudioMetadata, riff: &AudioMetadata, path: &Path
 
 pub(crate) fn decode_audio(path: &Path, bins: usize) -> Result<DecodedAudio> {
     let never = AtomicBool::new(false);
-    decode_bounded(path, bins, MAX_PLAYBACK_SAMPLES, &never)
+    decode_for_playback(path, bins, MAX_PLAYBACK_SAMPLES, &never)
 }
 
 pub(crate) fn decode_audio_cancellable(
@@ -269,7 +273,287 @@ pub(crate) fn decode_audio_cancellable(
     bins: usize,
     cancel: &AtomicBool,
 ) -> Result<DecodedAudio> {
-    decode_bounded(path, bins, MAX_PLAYBACK_SAMPLES, cancel)
+    decode_for_playback(path, bins, MAX_PLAYBACK_SAMPLES, cancel)
+}
+
+pub(crate) fn decode_for_playback(
+    path: &Path,
+    bins: usize,
+    sample_limit: usize,
+    cancel: &AtomicBool,
+) -> Result<DecodedAudio> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Audio decode cancelled");
+    if let Ok(probed) = probe_audio_metadata(path) {
+        let ch = u64::from(probed.channels.max(1));
+        let est_frames = probed
+            .duration_ms
+            .saturating_mul(u64::from(probed.sample_rate))
+            / 1000;
+        if est_frames.saturating_mul(ch) > sample_limit as u64 && AudioStream::open(path).is_ok() {
+            return decode_streamed_summary(path, bins, cancel);
+        }
+    }
+    let decoded = decode_bounded(path, bins, sample_limit, cancel)?;
+    if decoded.truncated && AudioStream::open(path).is_ok() {
+        return decode_streamed_summary(path, bins, cancel);
+    }
+    Ok(decoded)
+}
+
+fn decode_streamed_summary(path: &Path, bins: usize, cancel: &AtomicBool) -> Result<DecodedAudio> {
+    let (metadata, peaks) = decode_waveform_peaks_streaming(path, bins, cancel)?;
+    let total_frames = metadata
+        .duration_ms
+        .saturating_mul(u64::from(metadata.sample_rate))
+        / 1000;
+    Ok(DecodedAudio {
+        metadata,
+        peaks,
+        samples: Arc::from([]),
+        total_frames,
+        truncated: false,
+        streamed: true,
+    })
+}
+
+pub(crate) struct AudioStream {
+    path: std::path::PathBuf,
+    format: Box<dyn symphonia::core::formats::FormatReader>,
+    decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
+    track_id: u32,
+    time_base: Option<symphonia::core::units::TimeBase>,
+    sample_rate: u32,
+    channels: usize,
+    skip_frames: u64,
+    scratch: Vec<f32>,
+}
+
+impl AudioStream {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let file = open_audio(path)?;
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+        let format = symphonia::default::get_probe()
+            .probe(
+                &hint,
+                mss,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(|e| anyhow!("probe audio stream: {e}"))?;
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| anyhow!("no audio track found"))?;
+        let track_id = track.id;
+        let time_base = track.time_base;
+        let params = track
+            .codec_params
+            .as_ref()
+            .and_then(symphonia::core::codecs::CodecParameters::audio)
+            .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
+            .clone();
+        let sample_rate = params.sample_rate.unwrap_or(0);
+        let channels = params
+            .channels
+            .as_ref()
+            .map_or(0, symphonia::core::audio::Channels::count)
+            .max(1);
+        let decoder = codec_registry()
+            .make_audio_decoder(&params, &AudioDecoderOptions::default())
+            .map_err(|e| anyhow!("create stream decoder: {e}"))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            format,
+            decoder,
+            track_id,
+            time_base,
+            sample_rate,
+            channels,
+            skip_frames: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        self.channels
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "frame index to Time conversion for streaming seek"
+    )]
+    pub(crate) fn seek_frame(&mut self, target_frame: u64) -> Result<()> {
+        if target_frame == 0 {
+            if self
+                .format
+                .seek(
+                    SeekMode::Accurate,
+                    SeekTo::Time {
+                        time: Time::default(),
+                        track_id: Some(self.track_id),
+                    },
+                )
+                .is_ok()
+            {
+                self.decoder.reset();
+                self.skip_frames = 0;
+                return Ok(());
+            }
+            *self = Self::open(&self.path)?;
+            return Ok(());
+        }
+        let sr = self.sample_rate.max(1);
+        let secs = target_frame as f64 / f64::from(sr);
+        let time = Time::try_from_secs_f64(secs)
+            .ok_or_else(|| anyhow!("invalid seek timestamp: {secs}"))?;
+        let sought = self
+            .format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(self.track_id),
+                },
+            )
+            .or_else(|_| {
+                self.format.seek(
+                    SeekMode::Coarse,
+                    SeekTo::Time {
+                        time,
+                        track_id: Some(self.track_id),
+                    },
+                )
+            })
+            .map_err(|e| anyhow!("seek audio stream: {e}"))?;
+        self.decoder.reset();
+        let actual_frame = self.time_base.map_or(target_frame, |tb| {
+            let actual_secs = tb.calc_time_saturating(sought.actual_ts).as_secs_f64();
+            (actual_secs * f64::from(sr)).round().max(0.0) as u64
+        });
+        self.skip_frames = target_frame.saturating_sub(actual_frame);
+        Ok(())
+    }
+
+    pub(crate) fn read_frames(
+        &mut self,
+        out: &mut std::collections::VecDeque<f32>,
+        min_frames: usize,
+        cancel: &AtomicBool,
+    ) -> Result<usize> {
+        let mut produced = 0_usize;
+        while produced < min_frames {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let packet = match self.format.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(SymphoniaError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(err) => {
+                    if produced > 0 {
+                        break;
+                    }
+                    return Err(anyhow!("read stream packet: {err}"));
+                }
+            };
+            if packet.track_id != self.track_id {
+                continue;
+            }
+            let audio_buf = match self.decoder.decode(&packet) {
+                Ok(buf) => buf,
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(err) => return Err(anyhow!("decode stream packet: {err}")),
+            };
+            let frames = audio_buf.frames();
+            if frames == 0 {
+                continue;
+            }
+            let spec = audio_buf.spec();
+            if self.sample_rate == 0 {
+                self.sample_rate = spec.rate();
+            }
+            let ch = spec.channels().count().max(1);
+            self.channels = ch;
+            self.scratch.clear();
+            audio_buf.copy_to_vec_interleaved::<f32>(&mut self.scratch);
+            let avail_frames = self.scratch.len() / ch;
+            let drop_frames = usize::try_from(self.skip_frames)
+                .unwrap_or(usize::MAX)
+                .min(avail_frames);
+            self.skip_frames = self.skip_frames.saturating_sub(drop_frames as u64);
+            if drop_frames < avail_frames {
+                out.extend(
+                    self.scratch[drop_frames * ch..avail_frames * ch]
+                        .iter()
+                        .copied(),
+                );
+                produced += avail_frames - drop_frames;
+            }
+        }
+        Ok(produced)
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "channel count averages bounded audio frames"
+)]
+pub(crate) fn decode_mono_slice(
+    path: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<(u32, Vec<f32>)> {
+    if end_ms <= start_ms {
+        return Ok((0, Vec::new()));
+    }
+    let mut stream = AudioStream::open(path)?;
+    let sr = stream.sample_rate();
+    if sr == 0 {
+        return Ok((0, Vec::new()));
+    }
+    let start_frame = start_ms.saturating_mul(u64::from(sr)) / 1000;
+    let end_frame = end_ms.saturating_mul(u64::from(sr)) / 1000;
+    let want_frames = usize::try_from(end_frame.saturating_sub(start_frame))
+        .unwrap_or(0)
+        .min((sr as usize).saturating_mul(60));
+    if want_frames == 0 {
+        return Ok((sr, Vec::new()));
+    }
+    stream.seek_frame(start_frame)?;
+    let cancel = AtomicBool::new(false);
+    let mut buf = std::collections::VecDeque::new();
+    let _ = stream.read_frames(&mut buf, want_frames, &cancel)?;
+    let ch = stream.channels().max(1);
+    let inv_ch = 1.0 / (ch as f32);
+    let frames = (buf.len() / ch).min(want_frames);
+    let mut mono = Vec::with_capacity(frames);
+    let slice = buf.make_contiguous();
+    for frame in slice[..frames * ch].chunks_exact(ch) {
+        let sum: f32 = frame.iter().copied().filter(|s| s.is_finite()).sum();
+        mono.push(sum * inv_ch);
+    }
+    Ok((sr, mono))
 }
 
 pub(crate) fn decode_waveform_peaks_streaming(
@@ -834,6 +1118,7 @@ fn decode_bounded(
         samples: samples.into(),
         total_frames: final_frames,
         truncated,
+        streamed: false,
     })
 }
 
@@ -1622,5 +1907,42 @@ mod tests {
         }
 
         decode_waveform_peaks_streaming(&wav, 32, &AtomicBool::new(true)).unwrap_err();
+    }
+
+    #[test]
+    fn long_audio_switches_to_streaming_and_slices_past_the_ram_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("long.wav");
+        let sr = 16_000u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            reason = "two-tone synthetic test audio"
+        )]
+        let pcm: Vec<i16> = (0..16_000)
+            .map(|i| {
+                let amp = if i < 8_000 { 6_000.0 } else { 24_000.0 };
+                ((2.0 * PI * 440.0 * i as f32 / sr as f32).sin() * amp) as i16
+            })
+            .collect();
+        write_test_wav(&wav, sr, 1, &pcm, None, None).unwrap();
+
+        let decoded = decode_for_playback(&wav, 16, 4_000, &AtomicBool::new(false)).unwrap();
+        assert!(decoded.streamed);
+        assert!(!decoded.truncated);
+        assert!(decoded.samples.is_empty());
+        assert_eq!(decoded.metadata.duration_ms, 1000);
+        assert_eq!(decoded.playable_ms(), 1000);
+        assert_eq!(decoded.peaks.buckets.len(), 16);
+        assert!(decoded.peaks.buckets[12].0 > decoded.peaks.buckets[2].0 * 2.0);
+
+        let (slice_sr, tail) = decode_mono_slice(&wav, 600, 900).unwrap();
+        assert_eq!(slice_sr, sr);
+        assert_eq!(tail.len(), 4800);
+        let tail_peak = tail.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            tail_peak > 0.65,
+            "expected loud tail slice, got {tail_peak}"
+        );
     }
 }

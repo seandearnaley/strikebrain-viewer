@@ -251,6 +251,13 @@ jobs:
           tool: just@1.60.0,cargo-auditable@0.7.8
       # Built before the login, whose token does not last a cold build.
       - run: cargo auditable build --release --locked -p viewer
+      - run: just fetch-llama
+      - name: Stage llama runtime for signing
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force target\llama\signed -ErrorAction Ignore
+          Copy-Item -Recurse target\llama\b13591 target\llama\signed
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         if: env.SIGN == 'true'
         with:
@@ -258,7 +265,7 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       # Also installs the ArtifactSigning module that windows-sign.ps1 uses.
-      - name: Sign the executable
+      - name: Sign the executable and llama runtime
         if: env.SIGN == 'true'
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
@@ -266,10 +273,13 @@ jobs:
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
           files: ${{ github.workspace }}\target\release\strikebrain-viewer.exe
+          files-folder: ${{ github.workspace }}\target\llama\signed
+          files-folder-filter: exe,dll
       # Inno Setup signs the uninstaller and the installer with
       # windows-sign.ps1 as it builds them.
       - name: Build the packages
         env:
+          LLAMA_DIR: ${{ env.SIGN == 'true' && format('{0}\target\llama\signed', github.workspace) || '' }}
           SIGNTOOL: ${{ env.SIGN == 'true' && format('pwsh -NoProfile -File "{0}\crates\viewer\bundle\windows-sign.ps1"', github.workspace) || '' }}
           AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
@@ -339,7 +349,10 @@ jobs:
           & (Join-Path $portable.DirectoryName 'llama\llama-server.exe') --version
           if (!(Test-Path (Join-Path $portable.DirectoryName 'llama\ggml-vulkan.dll'))) { throw 'portable zip is missing ggml-vulkan.dll' }
           $uninstaller = Get-Item "$app\unins000.exe"
-          $files = $setup, $exe, $uninstaller, $portable
+          $installedLlama = @(Get-ChildItem "$app\llama" -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+          $portableLlama = @(Get-ChildItem (Join-Path $portable.DirectoryName 'llama') -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+          if (!$installedLlama.Count -or !$portableLlama.Count) { throw 'packaged llama binaries are missing' }
+          $files = @($setup, $exe, $uninstaller, $portable) + $installedLlama + $portableLlama
           $files | ForEach-Object { Get-AuthenticodeSignature $_ } |
             Format-Table Status, @{ n = 'Signer'; e = { $_.SignerCertificate.Subject } }, Path -Wrap
           if ($env:SIGN -eq 'true') {

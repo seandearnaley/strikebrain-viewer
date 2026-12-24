@@ -441,7 +441,8 @@ windows-packages: fetch-llama
     Remove-Item -Recurse -Force $stage -ErrorAction Ignore
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item target\release\strikebrain-viewer.exe, LICENSE-MIT, LICENSE-APACHE $stage
-    Copy-Item -Recurse target\llama\b13591 (Join-Path $stage 'llama')
+    $llama = if ($env:LLAMA_DIR) { $env:LLAMA_DIR } else { 'target\llama\b13591' }
+    Copy-Item -Recurse $llama (Join-Path $stage 'llama')
     $sign = @()
     if ($env:SIGNTOOL) {
         # Inno Setup writes a quote in a sign tool's command as $q, and the

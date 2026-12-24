@@ -551,6 +551,7 @@ struct Written {
     next: u64,
     /// A hash of the bytes last written or read.
     hash: Option<u64>,
+    baseline: Option<Saved>,
     /// The file there holds something the last load could not use: a newer
     /// build's state, or a damaged one. It is kept, not written over.
     unusable: bool,
@@ -598,6 +599,11 @@ impl StateStore {
         folder.join(format!(".state.json.{}.tmp", std::process::id()))
     }
 
+    fn lock_file(&self) -> PathBuf {
+        let folder = self.path.parent().unwrap_or(Path::new("."));
+        folder.join(".state.json.lock")
+    }
+
     /// Where a state file that could not be used goes: beside it, in place
     /// of one kept earlier.
     fn backup(&self) -> PathBuf {
@@ -607,7 +613,12 @@ impl StateStore {
     /// The files this store writes: the state file, its temporary name and
     /// its backup.
     pub(crate) fn own_files(&self) -> Vec<PathBuf> {
-        vec![self.path.clone(), self.temporary(), self.backup()]
+        vec![
+            self.path.clone(),
+            self.temporary(),
+            self.backup(),
+            self.lock_file(),
+        ]
     }
 
     /// The saved state, or `None` if there is none usable: missing,
@@ -618,8 +629,9 @@ impl StateStore {
         let bytes = fs::read(&self.path).ok();
         let saved = bytes.as_deref().and_then(decode);
         let mut written = self.lock();
-        if saved.is_some() {
+        if let Some(decoded) = &saved {
             written.hash = bytes.as_deref().map(hash);
+            written.baseline = Some(decoded.clone());
         }
         // A folder named by mistake is not moved, and an empty file has
         // nothing to keep.
@@ -652,13 +664,34 @@ impl StateStore {
             return Ok(false);
         }
         written.ticket = ticket;
-        let bytes = encode(saved)?;
-        let hash = hash(&bytes);
-        if written.hash == Some(hash) {
+        let local_bytes = encode(saved)?;
+        let local_hash = hash(&local_bytes);
+        if written.hash == Some(local_hash) {
             return Ok(false);
         }
         let folder = self.path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(folder)?;
+        let _file_lock = lock_state_file(&self.lock_file())?;
+
+        let disk_bytes = fs::read(&self.path).ok();
+        let disk_hash = disk_bytes.as_deref().map(hash);
+        let (final_saved, bytes, final_hash) = if disk_hash != written.hash
+            && let Some(disk_saved) = disk_bytes.as_deref().and_then(decode)
+        {
+            written.unusable = false;
+            let merged = merge_concurrent(written.baseline.as_ref(), &disk_saved, saved);
+            let merged_bytes = encode(&merged)?;
+            let merged_hash = hash(&merged_bytes);
+            if Some(merged_hash) == disk_hash {
+                written.hash = Some(merged_hash);
+                written.baseline = Some(merged);
+                return Ok(false);
+            }
+            (merged, merged_bytes, merged_hash)
+        } else {
+            (saved.clone(), local_bytes, local_hash)
+        };
+
         let temporary = self.temporary();
         // On disk before the rename, so a crash leaves the old file or the
         // new one, never an empty one; on failure, no stray temporary file.
@@ -669,7 +702,8 @@ impl StateStore {
             let _removed = fs::remove_file(&temporary);
             return Err(err);
         }
-        written.hash = Some(hash);
+        written.hash = Some(final_hash);
+        written.baseline = Some(final_saved);
         Ok(true)
     }
 
@@ -688,6 +722,152 @@ impl StateStore {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Written> {
         self.written.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn lock_state_file(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn pick_field<T: PartialEq + Clone>(base: &T, disk: &T, local: &T) -> T {
+    if local == base {
+        disk.clone()
+    } else {
+        local.clone()
+    }
+}
+
+fn merge_keyed<T, K>(base: &[T], disk: &[T], local: &[T], key: impl Fn(&T) -> &K) -> Vec<T>
+where
+    T: PartialEq + Clone,
+    K: Eq + ?Sized,
+{
+    if local == base {
+        return disk.to_vec();
+    }
+    if disk == base {
+        return local.to_vec();
+    }
+    let mut merged = Vec::with_capacity(disk.len() + local.len());
+    for d in disk {
+        let dk = key(d);
+        if let Some(l) = local.iter().find(|l| key(l) == dk) {
+            let chosen = match base.iter().find(|b| key(b) == dk) {
+                Some(b) if b == l => d,
+                _ => l,
+            };
+            merged.push(chosen.clone());
+        } else if !base.iter().any(|b| key(b) == dk) {
+            merged.push(d.clone());
+        }
+    }
+    for l in local {
+        let lk = key(l);
+        if !merged.iter().any(|m| key(m) == lk) {
+            merged.push(l.clone());
+        }
+    }
+    merged
+}
+
+fn merge_concurrent(baseline: Option<&Saved>, disk: &Saved, local: &Saved) -> Saved {
+    let default_base = Saved::default();
+    let base = baseline.unwrap_or(&default_base);
+    let view = SavedView {
+        folders: merge_keyed(
+            &base.view.folders,
+            &disk.view.folders,
+            &local.view.folders,
+            |f| f.path.as_path(),
+        ),
+        show_ignored: pick_field(
+            &base.view.show_ignored,
+            &disk.view.show_ignored,
+            &local.view.show_ignored,
+        ),
+        current: pick_field(&base.view.current, &disk.view.current, &local.view.current),
+        query: pick_field(&base.view.query, &disk.view.query, &local.view.query),
+        kind: pick_field(&base.view.kind, &disk.view.kind, &local.view.kind),
+        sort: pick_field(&base.view.sort, &disk.view.sort, &local.view.sort),
+        top_row: pick_field(&base.view.top_row, &disk.view.top_row, &local.view.top_row),
+        view: pick_field(&base.view.view, &disk.view.view, &local.view.view),
+        folder_layout: pick_field(
+            &base.view.folder_layout,
+            &disk.view.folder_layout,
+            &local.view.folder_layout,
+        ),
+        tile_size: pick_field(
+            &base.view.tile_size,
+            &disk.view.tile_size,
+            &local.view.tile_size,
+        ),
+        tile_crop: pick_field(
+            &base.view.tile_crop,
+            &disk.view.tile_crop,
+            &local.view.tile_crop,
+        ),
+    };
+    Saved {
+        view,
+        explorer_width: pick_field(
+            &base.explorer_width,
+            &disk.explorer_width,
+            &local.explorer_width,
+        ),
+        explorer_hidden: pick_field(
+            &base.explorer_hidden,
+            &disk.explorer_hidden,
+            &local.explorer_hidden,
+        ),
+        window: pick_field(&base.window, &disk.window, &local.window),
+        check_updates: pick_field(
+            &base.check_updates,
+            &disk.check_updates,
+            &local.check_updates,
+        ),
+        indexing_paused: pick_field(
+            &base.indexing_paused,
+            &disk.indexing_paused,
+            &local.indexing_paused,
+        ),
+        model_profile: pick_field(
+            &base.model_profile,
+            &disk.model_profile,
+            &local.model_profile,
+        ),
+        compute_mode: pick_field(&base.compute_mode, &disk.compute_mode, &local.compute_mode),
+        media_indexing: pick_field(
+            &base.media_indexing,
+            &disk.media_indexing,
+            &local.media_indexing,
+        ),
+        vision_detail: pick_field(
+            &base.vision_detail,
+            &disk.vision_detail,
+            &local.vision_detail,
+        ),
+        last_update_check: pick_field(
+            &base.last_update_check,
+            &disk.last_update_check,
+            &local.last_update_check,
+        ),
+        appearance: pick_field(&base.appearance, &disk.appearance, &local.appearance),
+        smart_views: merge_keyed(
+            &base.smart_views,
+            &disk.smart_views,
+            &local.smart_views,
+            |sv| sv.id.as_str(),
+        ),
+        concepts: merge_keyed(&base.concepts, &disk.concepts, &local.concepts, |c| {
+            c.id.as_str()
+        }),
     }
 }
 
