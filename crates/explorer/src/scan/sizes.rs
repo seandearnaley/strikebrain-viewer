@@ -126,7 +126,7 @@ fn measure(tree: &Tree, folder: NodeId, sizes: &[AtomicU64], cancel: &AtomicBool
         if i % CANCEL_EVERY == CANCEL_EVERY - 1 && cancel.load(Ordering::Relaxed) {
             return;
         }
-        path.push(tree.name(file));
+        path.push(tree.native_name(file));
         if let Ok(meta) = fs::symlink_metadata(&path) {
             sizes[file.index()].store(meta.len(), Ordering::Relaxed);
         }
@@ -167,7 +167,7 @@ fn measure_smb(
         .iter()
         .copied()
         .filter(|&id| tree.is_file(id))
-        .map(|id| (tree.name(id).as_bytes(), id))
+        .map(|id| (tree.native_name(id).as_bytes(), id))
         .collect();
     let mut buffer = vec![0; 64 * 1024];
     while !cancel.load(Ordering::Relaxed) {

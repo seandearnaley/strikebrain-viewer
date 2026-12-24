@@ -12,6 +12,7 @@
 //! another, so ids stay pre-order and every subtree stays one range.
 
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -124,6 +125,7 @@ pub struct Tree {
     /// a scan or a tree from paths, each top-level folder for a joined tree.
     folders: Box<[Folder]>,
     names: NameArena,
+    native_names: Box<[(u32, Box<OsStr>)]>,
     /// Lowercased names, each followed by `'\0'`, for the filter.
     haystack: NameArena,
     /// The root's entry is the root itself.
@@ -359,6 +361,19 @@ impl Tree {
     #[must_use]
     pub fn name(&self, id: NodeId) -> &str {
         self.names.get(id.index())
+    }
+
+    /// The node's native OS name, preserving non-UTF-8 bytes when present.
+    #[must_use]
+    pub fn native_name(&self, id: NodeId) -> &OsStr {
+        if !self.native_names.is_empty()
+            && let Ok(ix) = self
+                .native_names
+                .binary_search_by_key(&to_u32(id.index()), |(node, _)| *node)
+        {
+            return &self.native_names[ix].1;
+        }
+        OsStr::new(self.names.get(id.index()))
     }
 
     /// The node's name in lowercase, as the filter matches it.
@@ -640,7 +655,7 @@ impl Tree {
         };
         let mut path = folder.path.clone();
         for &node in self.ancestry(folder.top, id).iter().rev() {
-            path.push(self.name(node));
+            path.push(self.native_name(node));
         }
         path
     }
@@ -678,7 +693,7 @@ impl Tree {
                 let Component::Normal(name) = part else {
                     return None;
                 };
-                node = self.child_named(node, name.to_str()?)?;
+                node = self.child_named_os(node, name)?;
             }
             Some(node)
         })
@@ -705,6 +720,19 @@ impl Tree {
         while child < stop as usize {
             let id = NodeId::new(to_u32(child));
             if self.name(id) == name {
+                return Some(id);
+            }
+            child = self.end[child] as usize;
+        }
+        None
+    }
+
+    fn child_named_os(&self, folder: NodeId, name: &OsStr) -> Option<NodeId<'_>> {
+        let stop = self.end[folder.index()];
+        let mut child = folder.index() + 1;
+        while child < stop as usize {
+            let id = NodeId::new(to_u32(child));
+            if self.native_name(id) == name {
                 return Some(id);
             }
             child = self.end[child] as usize;

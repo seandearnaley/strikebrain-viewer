@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::IncrementalIgnore;
 
-use crate::scan::resolve_root;
+use crate::scan::{ScanOptions, resolve_root, rules};
 use crate::tree::{extension_of, push_lowercase};
 use crate::{
     Kind, KindFilter, ScanError, TreeError, compare_names, is_audio_extension, is_binary_extension,
@@ -36,6 +36,9 @@ const MAX_TOP_FILES: usize = 100;
 
 /// Maximum number of largest files kept per modality (`Images`/`Audio`/`Video`/`Text`).
 const MAX_KIND_TOP_FILES: usize = 50;
+
+const MAX_BUCKET_TOP_FILES: usize = 50;
+const BUCKET_SLOTS: usize = 4;
 
 /// Maximum number of unreadable directory paths kept for display.
 const MAX_UNREADABLE_PATHS: usize = 32;
@@ -57,7 +60,7 @@ const FIRST_SNAPSHOT_DELAY: Duration = Duration::from_millis(80);
 /// Floor and ceiling for spacing progressive snapshots. Actual delay adapts to
 /// `last_build * 8` so snapshot assembly stays under ~12% of one core.
 const MIN_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(150);
-const MAX_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(1200);
+const MAX_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(8);
 
 /// Maximum wall time a worker buffers local stats before flushing into shared
 /// counters, keeping progress smooth on slow or network folders.
@@ -453,6 +456,8 @@ pub struct StorageReport {
     top_logical: Vec<TopFile>,
     top_allocated_by_kind: [Vec<TopFile>; KIND_SLOTS],
     top_logical_by_kind: [Vec<TopFile>; KIND_SLOTS],
+    top_allocated_by_bucket: [Vec<TopFile>; BUCKET_SLOTS],
+    top_logical_by_bucket: [Vec<TopFile>; BUCKET_SLOTS],
     unreadable: Vec<PathBuf>,
     unreadable_count: u64,
 }
@@ -598,6 +603,16 @@ impl StorageReport {
         }
     }
 
+    /// Largest files in `bucket` across the scanned root ranked by `metric`.
+    #[must_use]
+    pub fn top_files_for_bucket(&self, metric: SizeMetric, bucket: HiddenBucket) -> &[TopFile] {
+        let slot = bucket.index();
+        match metric {
+            SizeMetric::Allocated => &self.top_allocated_by_bucket[slot],
+            SizeMetric::Logical => &self.top_logical_by_bucket[slot],
+        }
+    }
+
     /// Paths of unreadable folders discovered (capped at 32 paths).
     #[must_use]
     pub fn unreadable(&self) -> &[PathBuf] {
@@ -679,7 +694,14 @@ where
             .to_string_lossy()
             .as_ref(),
     );
-    let initial_ignore = initial_ignore(&root);
+    let root_ignore = rules(
+        &root,
+        ScanOptions {
+            show_ignored: false,
+        },
+    )
+    .build_matchers()
+    .pop();
     let threads =
         std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_STORAGE_THREADS));
 
@@ -693,7 +715,7 @@ where
             items: VecDeque::from([WorkItem {
                 dir_id: ROOT_KEY,
                 abs_path: root.clone(),
-                ignore: initial_ignore,
+                rel_os: PathBuf::new(),
             }]),
             active: 0,
         }),
@@ -705,6 +727,8 @@ where
             top_logic: BinaryHeap::new(),
             top_alloc_kind: std::array::from_fn(|_| BinaryHeap::new()),
             top_logic_kind: std::array::from_fn(|_| BinaryHeap::new()),
+            top_alloc_bucket: std::array::from_fn(|_| BinaryHeap::new()),
+            top_logic_bucket: std::array::from_fn(|_| BinaryHeap::new()),
             unreadable: Vec::new(),
             unreadable_count: 0,
         }),
@@ -717,7 +741,8 @@ where
 
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            scope.spawn(|| worker_loop(&shared));
+            let matcher = root_ignore.clone();
+            scope.spawn(|| worker_loop(&shared, matcher));
         }
     });
 
@@ -770,6 +795,12 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
         top_allocated_by_kind[ix].push(top.clone());
         top_logical_by_kind[ix].push(top.clone());
     }
+    let mut top_allocated_by_bucket: [Vec<TopFile>; BUCKET_SLOTS] =
+        std::array::from_fn(|_| Vec::new());
+    let mut top_logical_by_bucket: [Vec<TopFile>; BUCKET_SLOTS] =
+        std::array::from_fn(|_| Vec::new());
+    top_allocated_by_bucket[flags.bucket().index()].push(top.clone());
+    top_logical_by_bucket[flags.bucket().index()].push(top.clone());
     Ok(StorageReport {
         root,
         nodes: vec![StorageNode {
@@ -804,6 +835,8 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
         top_logical: vec![top],
         top_allocated_by_kind,
         top_logical_by_kind,
+        top_allocated_by_bucket,
+        top_logical_by_bucket,
         unreadable: Vec::new(),
         unreadable_count: 0,
     })
@@ -823,94 +856,6 @@ fn ext_of(name: &str) -> Arc<str> {
     let mut lower = String::new();
     push_lowercase(&mut lower, name);
     Arc::from(extension_of(&lower))
-}
-
-/// Immutable linked chain of directory `Gitignore` matchers. Cloning bumps a
-/// single `Arc` refcount instead of copying compiled glob sets per folder.
-struct IgnoreNode {
-    matcher: Gitignore,
-    parent: Option<Arc<Self>>,
-}
-
-impl IgnoreNode {
-    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
-        let mut cursor = Some(self);
-        while let Some(node) = cursor {
-            match node.matcher.matched(path, is_dir) {
-                ignore::Match::Ignore(_) => return true,
-                ignore::Match::Whitelist(_) => return false,
-                ignore::Match::None => cursor = node.parent.as_deref(),
-            }
-        }
-        false
-    }
-}
-
-fn initial_ignore(root: &Path) -> Option<Arc<IgnoreNode>> {
-    let mut chain = None;
-    let (global, _) = Gitignore::global();
-    if !global.is_empty() {
-        chain = Some(Arc::new(IgnoreNode {
-            matcher: global,
-            parent: chain,
-        }));
-    }
-    let Some(git_root) = root.ancestors().find(|dir| dir.join(".git").exists()) else {
-        return chain;
-    };
-    let mut ancestors: Vec<&Path> = root.ancestors().skip(1).collect();
-    ancestors.reverse();
-    let mut in_repo = false;
-    for dir in ancestors {
-        if dir == git_root {
-            in_repo = true;
-        }
-        let has_git_dir = in_repo && dir.join(".git").is_dir();
-        let has_gitignore = in_repo && dir.join(".gitignore").is_file();
-        let has_ignore = dir.join(".ignore").is_file();
-        if has_git_dir || has_gitignore || has_ignore {
-            chain = push_dir_ignore(chain, dir, has_git_dir, has_gitignore, has_ignore);
-        }
-    }
-    chain
-}
-
-fn push_dir_ignore(
-    parent: Option<Arc<IgnoreNode>>,
-    dir: &Path,
-    has_git_dir: bool,
-    has_gitignore: bool,
-    has_ignore: bool,
-) -> Option<Arc<IgnoreNode>> {
-    let mut builder = GitignoreBuilder::new(dir);
-    let mut added = false;
-    // Precedence: .ignore overrides .gitignore, which overrides .git/info/exclude.
-    // `Gitignore::matched` iterates matching globs in reverse order, so last wins.
-    if has_git_dir {
-        let exclude = dir.join(".git/info/exclude");
-        if exclude.is_file() {
-            let _ = builder.add(exclude);
-            added = true;
-        }
-    }
-    if has_gitignore {
-        let _ = builder.add(dir.join(".gitignore"));
-        added = true;
-    }
-    if has_ignore {
-        let _ = builder.add(dir.join(".ignore"));
-        added = true;
-    }
-    if !added {
-        return parent;
-    }
-    let Ok(matcher) = builder.build() else {
-        return parent;
-    };
-    if matcher.is_empty() {
-        return parent;
-    }
-    Some(Arc::new(IgnoreNode { matcher, parent }))
 }
 
 #[derive(Default)]
@@ -935,7 +880,7 @@ impl Counters {
 struct WorkItem {
     dir_id: usize,
     abs_path: PathBuf,
-    ignore: Option<Arc<IgnoreNode>>,
+    rel_os: PathBuf,
 }
 
 struct WorkQueue {
@@ -1060,6 +1005,8 @@ struct ScanState {
     top_logic: BinaryHeap<Reverse<RankedFile>>,
     top_alloc_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
     top_logic_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
+    top_alloc_bucket: [BinaryHeap<Reverse<RankedFile>>; BUCKET_SLOTS],
+    top_logic_bucket: [BinaryHeap<Reverse<RankedFile>>; BUCKET_SLOTS],
     unreadable: Vec<PathBuf>,
     unreadable_count: u64,
 }
@@ -1070,6 +1017,8 @@ struct WorkerStats {
     top_logic: BinaryHeap<Reverse<RankedFile>>,
     top_alloc_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
     top_logic_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
+    top_alloc_bucket: [BinaryHeap<Reverse<RankedFile>>; BUCKET_SLOTS],
+    top_logic_bucket: [BinaryHeap<Reverse<RankedFile>>; BUCKET_SLOTS],
     lower_buf: String,
     #[cfg(target_os = "macos")]
     bulk_buf: Vec<u8>,
@@ -1086,6 +1035,8 @@ impl Default for WorkerStats {
             top_logic: BinaryHeap::new(),
             top_alloc_kind: std::array::from_fn(|_| BinaryHeap::new()),
             top_logic_kind: std::array::from_fn(|_| BinaryHeap::new()),
+            top_alloc_bucket: std::array::from_fn(|_| BinaryHeap::new()),
+            top_logic_bucket: std::array::from_fn(|_| BinaryHeap::new()),
             lower_buf: String::new(),
             #[cfg(target_os = "macos")]
             bulk_buf: Vec::new(),
@@ -1104,6 +1055,8 @@ impl WorkerStats {
             && self.top_logic.is_empty()
             && self.top_alloc_kind.iter().all(BinaryHeap::is_empty)
             && self.top_logic_kind.iter().all(BinaryHeap::is_empty)
+            && self.top_alloc_bucket.iter().all(BinaryHeap::is_empty)
+            && self.top_logic_bucket.iter().all(BinaryHeap::is_empty)
     }
 
     fn record_extension(&mut self, ext: &str, bucket: HiddenBucket, size: SizePair) -> Arc<str> {
@@ -1149,78 +1102,121 @@ impl WorkerStats {
         let bucket = flags.bucket();
         let owned_ext = self.record_extension(&ext, bucket, size);
 
-        let want_alloc =
-            should_insert_top(&self.top_alloc, MAX_TOP_FILES, size.allocated, size.logical);
-        let want_logic =
-            should_insert_top(&self.top_logic, MAX_TOP_FILES, size.logical, size.allocated);
-        let kind_ix = kind_slot.map(usize::from);
-        let want_kind_alloc = kind_ix.is_some_and(|ix| {
-            should_insert_top(
-                &self.top_alloc_kind[ix],
-                MAX_KIND_TOP_FILES,
-                size.allocated,
-                size.logical,
-            )
-        });
-        let want_kind_logic = kind_ix.is_some_and(|ix| {
-            should_insert_top(
-                &self.top_logic_kind[ix],
-                MAX_KIND_TOP_FILES,
-                size.logical,
-                size.allocated,
-            )
-        });
-
-        if want_alloc || want_logic || want_kind_alloc || want_kind_logic {
-            let top = TopFile {
-                rel_path: join_rel(parent_rel, name),
-                name: Arc::from(name),
-                ext: owned_ext,
-                size,
-                flags,
-            };
-            if want_alloc {
-                insert_top(
-                    &mut self.top_alloc,
-                    MAX_TOP_FILES,
-                    size.allocated,
-                    size.logical,
-                    top.clone(),
-                );
-            }
-            if want_logic {
-                insert_top(
-                    &mut self.top_logic,
-                    MAX_TOP_FILES,
-                    size.logical,
-                    size.allocated,
-                    top.clone(),
-                );
-            }
-            if let Some(ix) = kind_ix {
-                if want_kind_alloc {
-                    insert_top(
-                        &mut self.top_alloc_kind[ix],
-                        MAX_KIND_TOP_FILES,
-                        size.allocated,
-                        size.logical,
-                        top.clone(),
-                    );
-                }
-                if want_kind_logic {
-                    insert_top(
-                        &mut self.top_logic_kind[ix],
-                        MAX_KIND_TOP_FILES,
-                        size.logical,
-                        size.allocated,
-                        top,
-                    );
-                }
-            }
-        }
+        self.record_top_file(parent_rel, name, owned_ext, size, flags, kind_slot, bucket);
         self.items += 1;
         self.size.add_assign(size);
         kind_slot
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "updates all top-file heaps for one scanned entry without intermediate structs"
+    )]
+    fn record_top_file(
+        &mut self,
+        parent_rel: &str,
+        name: &str,
+        owned_ext: Arc<str>,
+        size: SizePair,
+        flags: HiddenFlags,
+        kind_slot: Option<u8>,
+        bucket: HiddenBucket,
+    ) {
+        let kind_ix = kind_slot.map(usize::from);
+        let bucket_ix = bucket.index();
+        let (alloc, logic) = (size.allocated, size.logical);
+        let want_alloc = should_insert_top(&self.top_alloc, MAX_TOP_FILES, alloc, logic);
+        let want_logic = should_insert_top(&self.top_logic, MAX_TOP_FILES, logic, alloc);
+        let want_kind_alloc = kind_ix.is_some_and(|ix| {
+            should_insert_top(&self.top_alloc_kind[ix], MAX_KIND_TOP_FILES, alloc, logic)
+        });
+        let want_kind_logic = kind_ix.is_some_and(|ix| {
+            should_insert_top(&self.top_logic_kind[ix], MAX_KIND_TOP_FILES, logic, alloc)
+        });
+        let want_bucket_alloc = should_insert_top(
+            &self.top_alloc_bucket[bucket_ix],
+            MAX_BUCKET_TOP_FILES,
+            alloc,
+            logic,
+        );
+        let want_bucket_logic = should_insert_top(
+            &self.top_logic_bucket[bucket_ix],
+            MAX_BUCKET_TOP_FILES,
+            logic,
+            alloc,
+        );
+        if !(want_alloc
+            || want_logic
+            || want_kind_alloc
+            || want_kind_logic
+            || want_bucket_alloc
+            || want_bucket_logic)
+        {
+            return;
+        }
+        let top = TopFile {
+            rel_path: join_rel(parent_rel, name),
+            name: Arc::from(name),
+            ext: owned_ext,
+            size,
+            flags,
+        };
+        if want_alloc {
+            insert_top(
+                &mut self.top_alloc,
+                MAX_TOP_FILES,
+                alloc,
+                logic,
+                top.clone(),
+            );
+        }
+        if want_logic {
+            insert_top(
+                &mut self.top_logic,
+                MAX_TOP_FILES,
+                logic,
+                alloc,
+                top.clone(),
+            );
+        }
+        if let Some(ix) = kind_ix {
+            if want_kind_alloc {
+                insert_top(
+                    &mut self.top_alloc_kind[ix],
+                    MAX_KIND_TOP_FILES,
+                    alloc,
+                    logic,
+                    top.clone(),
+                );
+            }
+            if want_kind_logic {
+                insert_top(
+                    &mut self.top_logic_kind[ix],
+                    MAX_KIND_TOP_FILES,
+                    logic,
+                    alloc,
+                    top.clone(),
+                );
+            }
+        }
+        if want_bucket_alloc {
+            insert_top(
+                &mut self.top_alloc_bucket[bucket_ix],
+                MAX_BUCKET_TOP_FILES,
+                alloc,
+                logic,
+                top.clone(),
+            );
+        }
+        if want_bucket_logic {
+            insert_top(
+                &mut self.top_logic_bucket[bucket_ix],
+                MAX_BUCKET_TOP_FILES,
+                logic,
+                alloc,
+                top,
+            );
+        }
     }
 
     fn flush_into(
@@ -1256,6 +1252,18 @@ impl WorkerStats {
                 &mut state.top_logic_kind[ix],
                 &mut self.top_logic_kind[ix],
                 MAX_KIND_TOP_FILES,
+            );
+        }
+        for ix in 0..BUCKET_SLOTS {
+            merge_top_heap(
+                &mut state.top_alloc_bucket[ix],
+                &mut self.top_alloc_bucket[ix],
+                MAX_BUCKET_TOP_FILES,
+            );
+            merge_top_heap(
+                &mut state.top_logic_bucket[ix],
+                &mut self.top_logic_bucket[ix],
+                MAX_BUCKET_TOP_FILES,
             );
         }
         self.last_flush = Instant::now();
@@ -1333,7 +1341,10 @@ fn finish_top(heap: BinaryHeap<Reverse<RankedFile>>) -> Vec<TopFile> {
     items.into_iter().map(|r| r.file).collect()
 }
 
-fn worker_loop<F: FnMut(StorageReport, StorageProgress) + Send>(shared: &SharedScan<'_, F>) {
+fn worker_loop<F: FnMut(StorageReport, StorageProgress) + Send>(
+    shared: &SharedScan<'_, F>,
+    mut matcher: Option<IncrementalIgnore>,
+) {
     let mut totals = WorkerStats::default();
     let mut dirs_since_flush = 0_u32;
 
@@ -1351,9 +1362,10 @@ fn worker_loop<F: FnMut(StorageReport, StorageProgress) + Send>(shared: &SharedS
 
         let result = scan_dir(
             &item.abs_path,
+            &item.rel_os,
             &parent_rel,
             parent_flags,
-            item.ignore,
+            matcher.as_mut(),
             shared.cancel,
             &shared.hardlinks,
             &mut totals,
@@ -1421,16 +1433,21 @@ struct ScannedDir {
 struct PendingSubdir {
     name: Arc<str>,
     rel_path: Arc<str>,
+    rel_os: PathBuf,
     abs_path: PathBuf,
     flags: HiddenFlags,
-    ignore: Option<Arc<IgnoreNode>>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker directory scan receives pre-allocated path, ignore matcher, and stats buffers"
+)]
 fn scan_dir(
     dir_path: &Path,
+    parent_rel_os: &Path,
     parent_rel: &str,
     parent_flags: HiddenFlags,
-    parent_ignore: Option<Arc<IgnoreNode>>,
+    mut matcher: Option<&mut IncrementalIgnore>,
     cancel: &AtomicBool,
     hardlinks: &bulk::SeenHardlinks,
     totals: &mut WorkerStats,
@@ -1440,23 +1457,8 @@ fn scan_dir(
     #[cfg(not(target_os = "macos"))]
     let listing = bulk::read_dir_listing(dir_path, cancel)?;
 
-    let dir_ignore = if !parent_flags.is_git_internal() && !parent_flags.is_ignored() {
-        if listing.has_git_dir || listing.has_gitignore || listing.has_ignore {
-            push_dir_ignore(
-                parent_ignore,
-                dir_path,
-                listing.has_git_dir,
-                listing.has_gitignore,
-                listing.has_ignore,
-            )
-        } else {
-            parent_ignore
-        }
-    } else {
-        None
-    };
-
     let mut path_buf = dir_path.to_path_buf();
+    let mut rel_buf = parent_rel_os.to_path_buf();
     let mut own_buckets = StorageBuckets::default();
     let mut own_files = 0_u64;
     let mut direct_files = DirectTracker::default();
@@ -1467,26 +1469,22 @@ fn scan_dir(
             break;
         }
         path_buf.push(&entry.file_name);
+        rel_buf.push(&entry.file_name);
         let is_dir = entry.kind == Kind::Dir;
         let flags = classify_entry(
             parent_flags,
             &entry.name,
-            &path_buf,
+            &rel_buf,
             is_dir,
-            dir_ignore.as_deref(),
+            matcher.as_deref_mut(),
         );
         if is_dir {
-            let child_ignore = if flags.is_git_internal() || flags.is_ignored() {
-                None
-            } else {
-                dir_ignore.clone()
-            };
             subdirs.push(PendingSubdir {
                 rel_path: join_rel(parent_rel, &entry.name),
+                rel_os: rel_buf.clone(),
                 abs_path: path_buf.clone(),
                 name: Arc::from(entry.name.as_str()),
                 flags,
-                ignore: child_ignore,
             });
             totals.items += 1;
         } else {
@@ -1505,6 +1503,7 @@ fn scan_dir(
             });
         }
         path_buf.pop();
+        rel_buf.pop();
     }
 
     Ok(ScannedDir {
@@ -1519,15 +1518,15 @@ fn scan_dir(
 fn classify_entry(
     parent_flags: HiddenFlags,
     name: &str,
-    abs_path: &Path,
+    rel_path: &Path,
     is_dir: bool,
-    ignore: Option<&IgnoreNode>,
+    matcher: Option<&mut IncrementalIgnore>,
 ) -> HiddenFlags {
     let mut flags = parent_flags.with(name_flags(name));
     if !flags.is_git_internal()
         && !flags.is_ignored()
-        && let Some(matcher) = ignore
-        && matcher.is_ignored(abs_path, is_dir)
+        && let Some(matcher) = matcher
+        && matcher.matched(rel_path, is_dir).is_ignore()
     {
         flags = flags.with(HiddenFlags::IGNORED);
     }
@@ -1601,7 +1600,7 @@ fn commit_dir_result<F>(
                     new_work.push(WorkItem {
                         dir_id: child_id,
                         abs_path: sub.abs_path,
-                        ignore: sub.ignore,
+                        rel_os: sub.rel_os,
                     });
                 }
                 let dir = &mut state.dirs[dir_id];
@@ -1692,6 +1691,8 @@ fn build_report(root: &Path, mut state: ScanState) -> Result<StorageReport, Scan
         top_logical: finish_top(state.top_logic),
         top_allocated_by_kind: state.top_alloc_kind.map(finish_top),
         top_logical_by_kind: state.top_logic_kind.map(finish_top),
+        top_allocated_by_bucket: state.top_alloc_bucket.map(finish_top),
+        top_logical_by_bucket: state.top_logic_bucket.map(finish_top),
         unreadable: state.unreadable,
         unreadable_count: state.unreadable_count,
     })
@@ -2003,6 +2004,83 @@ mod tests {
         assert!(report.node(drop_id).flags.is_ignored());
         assert!(!report.node(keep_id).flags.is_ignored());
         assert_eq!(report.node(keep_id).flags.bucket(), HiddenBucket::Visible);
+    }
+
+    #[test]
+    fn nested_repo_and_linked_worktree_ignore_matches_tree_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".gitignore"), "*.outer\n").unwrap();
+        fs::write(root.join("dropped.outer"), b"outer").unwrap();
+        fs::write(root.join("kept.txt"), b"root").unwrap();
+
+        fs::create_dir_all(root.join("nested/.git/info")).unwrap();
+        fs::write(root.join("nested/.git/info/exclude"), "secret.bin\n").unwrap();
+        fs::write(root.join("nested/secret.bin"), b"ignored-in-nested").unwrap();
+        fs::write(root.join("nested/keep.txt"), b"nested-visible").unwrap();
+
+        let shared_git = root.join("worktree-git");
+        fs::create_dir_all(shared_git.join("common/info")).unwrap();
+        fs::write(shared_git.join("common/info/exclude"), "wt_skip.dat\n").unwrap();
+        fs::create_dir_all(shared_git.join("wt")).unwrap();
+        fs::write(shared_git.join("wt/commondir"), "../common\n").unwrap();
+        fs::create_dir_all(root.join("linked")).unwrap();
+        fs::write(
+            root.join("linked/.git"),
+            format!("gitdir: {}\n", shared_git.join("wt").display()),
+        )
+        .unwrap();
+        fs::write(root.join("linked/wt_skip.dat"), b"ignored-by-commondir").unwrap();
+        fs::write(root.join("linked/ok.txt"), b"visible-in-wt").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let report = scan_storage(root, &cancel, None).unwrap();
+        let tree = crate::scan(root, crate::ScanOptions::default(), &cancel).unwrap();
+
+        for rel in [
+            "dropped.outer",
+            "kept.txt",
+            "nested/secret.bin",
+            "nested/keep.txt",
+            "linked/wt_skip.dat",
+            "linked/ok.txt",
+        ] {
+            let storage_ignored = report
+                .node(report.find_rel(rel).unwrap())
+                .flags
+                .is_ignored();
+            let scan_ignored = tree.find(rel).is_none();
+            assert_eq!(storage_ignored, scan_ignored, "ignore mismatch on {rel}");
+        }
+    }
+
+    #[test]
+    fn visible_top_files_survive_when_ignored_files_dominate_global_top_hundred() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+        fs::create_dir_all(dir.path().join("target")).unwrap();
+        for i in 0..120 {
+            fs::write(
+                dir.path().join(format!("target/big_{i:03}.bin")),
+                vec![1_u8; 4096],
+            )
+            .unwrap();
+        }
+        fs::write(dir.path().join("visible_code.rs"), vec![2_u8; 256]).unwrap();
+
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let visible_filter = StorageFilter {
+            bucket: Some(HiddenBucket::Visible),
+            ..StorageFilter::default()
+        };
+        let top_visible = report.top_files_filtered(SizeMetric::Logical, &visible_filter);
+        assert!(
+            top_visible
+                .iter()
+                .any(|f| f.name.as_ref() == "visible_code.rs"),
+            "visible chip must keep top visible files even when >100 larger ignored files exist"
+        );
     }
 
     #[test]

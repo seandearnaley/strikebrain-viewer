@@ -16,6 +16,7 @@
 //! into a [`RawTree`], which sorts itself into canonical order.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -345,6 +346,7 @@ impl Shared<'_> {
 struct Batch {
     names: String,
     name_ends: Vec<usize>,
+    native_names: Vec<(usize, Box<OsStr>)>,
     parent_key: Vec<usize>,
     kind: Vec<Kind>,
     /// `(entry, key)` for each folder entry.
@@ -413,7 +415,13 @@ impl Collector<'_> {
         let parent = self.parent_key(parent);
         let batch = &mut self.batch;
         let index = batch.len();
-        batch.names.push_str(&entry.file_name().to_string_lossy());
+        let file_name = entry.file_name();
+        if let Some(utf8) = file_name.to_str() {
+            batch.names.push_str(utf8);
+        } else {
+            batch.names.push_str(&file_name.to_string_lossy());
+            batch.native_names.push((index, Box::from(file_name)));
+        }
         batch.name_ends.push(batch.names.len());
         batch.parent_key.push(parent);
         batch.kind.push(kind);
@@ -531,9 +539,17 @@ fn assemble(root: &Path, shared: Shared<'_>) -> Result<Tree, ScanError> {
         .to_string_lossy();
     let mut raw = RawTree::new(&root_name, false)?;
     for batch in &batches {
+        let mut native_ix = 0;
         for entry in 0..batch.len() {
             let parent = folder_raw[batch.parent_key[entry]];
-            raw.push(parent, batch.name(entry), batch.kind[entry])?;
+            if let Some((idx, os)) = batch.native_names.get(native_ix)
+                && *idx == entry
+            {
+                raw.push_os(parent, os, batch.kind[entry])?;
+                native_ix += 1;
+            } else {
+                raw.push(parent, batch.name(entry), batch.kind[entry])?;
+            }
         }
     }
     for key in unreadable {

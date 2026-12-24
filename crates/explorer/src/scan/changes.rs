@@ -10,6 +10,7 @@
 //! it, so a burst of changes under one ignored folder costs one small walk.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -53,7 +54,13 @@ pub fn changes_matter(
         if names.is_empty() {
             return true;
         }
-        if names.iter().any(|name| ALWAYS_SKIPPED.contains(name)) {
+        if !options.show_ignored && is_git_exclude(&names) {
+            return true;
+        }
+        if names
+            .iter()
+            .any(|name| ALWAYS_SKIPPED.iter().any(|&skip| *name == skip))
+        {
             continue;
         }
         let (deepest, listed) = deepest_listed(tree, folder, &names);
@@ -73,13 +80,21 @@ pub fn changes_matter(
     false
 }
 
+fn is_git_exclude(names: &[&OsStr]) -> bool {
+    let len = names.len();
+    len >= 3
+        && names[len - 3] == OsStr::new(".git")
+        && names[len - 2] == OsStr::new("info")
+        && names[len - 1] == OsStr::new("exclude")
+}
+
 /// The names of `relative`'s parts, or `None` if a part is not a plain
-/// name in UTF-8 (`..`, or bytes the tree cannot hold as they are).
-fn names(relative: &Path) -> Option<Vec<&str>> {
+/// normal component (`..`, root, or prefix).
+fn names(relative: &Path) -> Option<Vec<&OsStr>> {
     relative
         .components()
         .map(|part| match part {
-            Component::Normal(name) => name.to_str(),
+            Component::Normal(name) => Some(name),
             _ => None,
         })
         .collect()
@@ -88,14 +103,14 @@ fn names(relative: &Path) -> Option<Vec<&str>> {
 /// The deepest node on the way down `names` from `folder` and how many
 /// names it took to reach it: `names.len()` when the tree lists the whole
 /// path.
-fn deepest_listed<'t>(tree: &'t Tree, folder: NodeId<'t>, names: &[&str]) -> (NodeId<'t>, usize) {
+fn deepest_listed<'t>(tree: &'t Tree, folder: NodeId<'t>, names: &[&OsStr]) -> (NodeId<'t>, usize) {
     let mut node = folder;
     for (depth, name) in names.iter().enumerate() {
         let child = tree
             .children(node)
             .iter()
             .copied()
-            .find(|&child| tree.name(child) == *name);
+            .find(|&child| tree.native_name(child) == *name);
         match child {
             Some(child) => node = child,
             None => return (node, depth),
@@ -243,6 +258,21 @@ mod tests {
             &at(&tree, "target/debug/app")
         ));
         assert!(!changes_matter(&tree, EVERYTHING, &at(&tree, ".git/index")));
+        assert!(changes_matter(
+            &tree,
+            RULES,
+            &at(&tree, ".git/info/exclude")
+        ));
+        assert!(changes_matter(
+            &tree,
+            RULES,
+            &at(&tree, "sub/.git/info/exclude")
+        ));
+        assert!(!changes_matter(
+            &tree,
+            EVERYTHING,
+            &at(&tree, ".git/info/exclude")
+        ));
     }
 
     #[test]

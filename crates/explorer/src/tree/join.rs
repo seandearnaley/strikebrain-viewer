@@ -6,6 +6,8 @@
 //! Every column is copied in bulk with its ids shifted; nothing is sorted
 //! again, so a join costs a pass over the nodes.
 
+use std::ffi::OsStr;
+
 use fixedbitset::FixedBitSet;
 
 use super::build::{Extensions, children_by_id};
@@ -58,6 +60,7 @@ impl Tree {
         ext.push(0);
         let mut extensions = Extensions::default();
         let mut folders = Vec::with_capacity(parts.len());
+        let mut native_names: Vec<(u32, Box<OsStr>)> = Vec::new();
 
         for &(tree, top) in parts {
             let range = tree.subtree(top);
@@ -65,6 +68,17 @@ impl Tree {
             // `range.start <= id` for every id in the part.
             let shift = |id: usize| to_u32(id - range.start + start);
             names.extend_from(&tree.names, range.clone())?;
+            if !tree.native_names.is_empty() {
+                let first = tree
+                    .native_names
+                    .partition_point(|&(id, _)| (id as usize) < range.start);
+                for (id, os) in &tree.native_names[first..] {
+                    if (*id as usize) >= range.end {
+                        break;
+                    }
+                    native_names.push((shift(*id as usize), os.clone()));
+                }
+            }
             haystack.extend_from(&tree.haystack, range.clone())?;
             parent.push(NodeId::ROOT);
             parent.extend(
@@ -100,6 +114,7 @@ impl Tree {
             stamp: next_stamp(),
             folders: folders.into_boxed_slice(),
             names,
+            native_names: native_names.into_boxed_slice(),
             haystack,
             parent,
             end,

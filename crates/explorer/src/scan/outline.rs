@@ -123,7 +123,7 @@ impl DirectoryOutline {
                     {
                         continue;
                     }
-                    let id = self.raw.push(parent, &name.to_string_lossy(), kind)?;
+                    let id = self.raw.push_os(parent, &name, kind)?;
                     if kind == Kind::Dir {
                         self.unread.insert(path, id);
                     }
