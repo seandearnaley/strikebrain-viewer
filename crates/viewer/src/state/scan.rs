@@ -726,7 +726,7 @@ mod tests {
             // The launch settles at the top, on the first folder's row,
             // though the second landed first and took focus then.
             let first = tree.folders().next().unwrap();
-            assert_eq!(state.focus, Some(tree.hold(first)));
+            assert_eq!(state.focus(), Some(tree.hold(first)));
         });
         cx.run_until_parked();
         assert_eq!(tops.borrow().last(), Some(&0));
@@ -768,7 +768,7 @@ mod tests {
         assert_eq!(events.borrow().last(), Some(&Listed(root.clone())));
         state.update(cx, |s, cx| {
             let top = s.folder_node(&root).unwrap();
-            s.remove_held_folder(top, cx);
+            s.remove_folder(top, cx);
         });
         cx.run_until_parked();
         assert_eq!(events.borrow().last(), Some(&Removed(root)));

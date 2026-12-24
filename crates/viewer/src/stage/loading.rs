@@ -129,15 +129,15 @@ impl Stage {
             self.atlas.update(cx, AtlasView::sync);
         } else {
             self.gallery
-                .update(cx, |gallery, cx| gallery.sync_folder(was.staged, cx));
+                .update(cx, |gallery, cx| gallery.sync_folder(was.staged.1, cx));
         }
     }
 
     /// The file the state asks for, if any.
     fn asked_file(&self, cx: &App) -> Option<File> {
         let state = self.state.read(cx);
-        let id = self.asked.staged.1?;
         let tree = state.explorer()?.tree();
+        let id = tree.node(self.asked.staged.1?)?;
         let name = tree.name(id);
         let extension = tree.extension(id);
         let language = if extension.is_empty() {

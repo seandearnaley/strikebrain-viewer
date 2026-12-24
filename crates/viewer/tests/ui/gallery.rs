@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use explorer::NodeId;
+use explorer::HeldNode;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, Pixels, Role, ScrollDelta, TestAppContext, point, px,
@@ -73,7 +73,7 @@ fn number(name: &str) -> usize {
 fn focused_tile(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<String> {
     read(cx, view, |state| {
         let tree = state.explorer()?.tree();
-        Some(tree.name(state.tile()?).to_owned())
+        Some(tree.name(tree.node(state.tile()?)?).to_owned())
     })
 }
 
@@ -81,7 +81,7 @@ fn probe(cx: &mut TestAppContext, view: &Entity<AppView>) -> GalleryProbe {
     cx.update(|cx| view.read(cx).gallery_probe(cx))
 }
 
-fn tile(id: NodeId) -> (&'static str, usize) {
+fn tile(id: HeldNode) -> (&'static str, usize) {
     ("tile", id.index())
 }
 
@@ -191,7 +191,7 @@ fn enter_on_a_file_row_opens_it_over_the_gallery(cx: &mut TestAppContext) {
     assert_eq!(view_of(cx, handle), View::Gallery);
     let focus = read(cx, &view, |state| {
         let tree = state.explorer()?.tree();
-        Some(tree.name(state.focus()?).to_owned())
+        Some(tree.name(tree.node(state.focus()?)?).to_owned())
     });
     press(cx, handle, "enter");
     assert_eq!(view_of(cx, handle), code(&focus.expect("a row has focus")));

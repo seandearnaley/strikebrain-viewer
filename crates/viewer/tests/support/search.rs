@@ -1,7 +1,7 @@
 //! Shared actions and measurements for the UI suite and the native indexing benchmark.
 use std::time::Instant;
 
-use explorer::NodeId;
+use explorer::HeldNode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
@@ -64,11 +64,11 @@ pub(crate) fn read<R>(
     cx.update(|cx| f(view.read(cx).state().read(cx)))
 }
 
-pub(crate) fn row(id: NodeId) -> ElementId {
+pub(crate) fn row(id: HeldNode) -> ElementId {
     ("row", id.index()).into()
 }
 
-pub(crate) fn current(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<NodeId> {
+pub(crate) fn current(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<HeldNode> {
     read(cx, view, AppState::current)
 }
 
@@ -140,11 +140,9 @@ pub(crate) fn samples(
     dispatch(cx, window, viewer::keys::FocusExplorer);
     let first = read(cx, view, |state| {
         let e = state.explorer().expect("benchmark folder has opened");
-        e.rows()
-            .iter()
-            .copied()
-            .find(|id| e.tree().is_file(*id))
-            .expect("benchmark folder lists images")
+        let mut rows = e.rows().iter();
+        let file = rows.find(|&&id| e.tree().is_file(id));
+        e.tree().hold(*file.expect("benchmark folder lists images"))
     });
     click(cx, window, row(first));
     let mut samples = Vec::new();

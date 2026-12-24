@@ -589,10 +589,9 @@ fn a_window_is_moved_and_shrunk_onto_the_display() {
 #[test]
 fn a_snapshot_names_each_folder_in_order() {
     let tree = Arc::new(Tree::from_paths(&["docs/a.md", "docs/b.md", "src/main.rs"]).unwrap());
-    let mut explorer = Explorer::new(tree);
-    let docs = explorer.tree().find("docs").unwrap();
-    explorer.toggle_check(docs);
-    explorer.toggle_folder(explorer.tree().find("src").unwrap());
+    let mut explorer = Explorer::new(Arc::clone(&tree));
+    explorer.toggle_check(tree.find("docs").unwrap());
+    explorer.toggle_folder(tree.find("src").unwrap());
     // A folder still waiting for its scan keeps the view it waits with.
     let waiting = saved_folder(PathBuf::from("/nowhere"));
     let view = SnapshotView {
@@ -678,8 +677,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
         let mut explorer = Explorer::new(Arc::clone(&tree));
         explorer.select_all();
         if let Some(every) = skip_every {
-            let skipped: Vec<_> = explorer.selection().iter().step_by(every).collect();
-            for id in skipped {
+            for id in tree.ids().filter(|&id| tree.is_file(id)).step_by(every) {
                 explorer.toggle_check(id);
             }
         }

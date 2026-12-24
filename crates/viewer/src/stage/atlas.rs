@@ -418,8 +418,7 @@ impl AtlasView {
                 && state.folder_layout() == FolderLayout::Atlas;
             let scope = if active {
                 state
-                    .explorer()
-                    .zip(state.current())
+                    .current_node()
                     .filter(|(e, id)| e.tree().kind(*id).is_folder())
                     .map(|(e, id)| e.tree().abs_path(id))
             } else {
@@ -1211,8 +1210,7 @@ impl AtlasView {
         let count = self.toolbar_count_text(cx);
         let state = self.state.read(cx);
         let total = state
-            .explorer()
-            .zip(state.current())
+            .current_node()
             .map_or(0, |(e, id)| e.children(id).len());
         let filtered = state
             .explorer()

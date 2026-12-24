@@ -124,10 +124,10 @@ fn show_ignored_lists_ignored_files_only_while_on(cx: &mut TestAppContext) {
     assert!(read(cx, &view, AppState::shows_ignored));
     // The check carried across by path.
     let keep = node(cx, &view, "keep.txt");
-    assert!(read(cx, &view, |state| state
-        .explorer()
-        .unwrap()
-        .is_selected(keep)));
+    assert!(read(cx, &view, |state| {
+        let explorer = state.explorer().unwrap();
+        explorer.is_selected(explorer.tree().node(keep).unwrap())
+    }));
 
     dispatch(cx, handle, ToggleShowIgnored);
     assert_eq!(

@@ -193,9 +193,10 @@ fn node(cx: &mut HeadlessAppContext, view: &Entity<AppView>, path: &str) -> Elem
         } else {
             NodeId::ROOT
         };
-        tree.find_from(from, path).expect("the path is in the tree")
+        let found = tree.find_from(from, path);
+        found.expect("the path is in the tree").index()
     });
-    ("row", id.index()).into()
+    ("row", id).into()
 }
 
 /// The row of the top-level folder at `path`.
@@ -208,8 +209,9 @@ fn folder_row(cx: &mut HeadlessAppContext, view: &Entity<AppView>, path: &Path) 
             .tree()
             .folder_at(&path)
             .expect("the folder is open")
+            .index()
     });
-    ("row", id.index()).into()
+    ("row", id).into()
 }
 
 /// A folder named `name` in a temporary folder, holding `files`, each with
@@ -581,10 +583,11 @@ fn main() {
                 .tree()
                 .find("assets/icons")
                 .expect("fixture has icons")
+                .index()
         });
         folders
             .update_window(folder_window, |_, window, cx| {
-                window.double_click(("folder-entry", icons.index()), cx);
+                window.double_click(("folder-entry", icons), cx);
             })
             .expect("browse into icons");
         written.push(save(
@@ -1277,9 +1280,10 @@ fn main() {
                 .explorer()
                 .expect("a folder is open")
                 .rows()[0]
+                .index()
         });
         cx.update_window(handle, |_, window, cx| {
-            window.click(("row", root_node.index()), cx);
+            window.click(("row", root_node), cx);
         })
         .expect("open audio folder gallery");
         cx.run_until_parked();
@@ -1400,9 +1404,10 @@ fn main() {
                 .explorer()
                 .expect("a folder is open")
                 .rows()[0]
+                .index()
         });
         cx.update_window(handle, |_, window, cx| {
-            window.click(("row", root_node.index()), cx);
+            window.click(("row", root_node), cx);
             window.click("stage", cx);
         })
         .expect("open video folder gallery");
@@ -1477,9 +1482,10 @@ fn main() {
                 .explorer()
                 .expect("a folder is open")
                 .rows()[0]
+                .index()
         });
         scx.update_window(shandle, |_, window, cx| {
-            window.click(("row", sroot.index()), cx);
+            window.click(("row", sroot), cx);
         })
         .expect("select storage root folder");
         scx.run_until_parked();

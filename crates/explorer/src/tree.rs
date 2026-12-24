@@ -167,6 +167,11 @@ impl HeldNode {
     pub(crate) fn node_in(self, tree: u64) -> Option<NodeId> {
         (self.tree == tree).then_some(self.node)
     }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.node.index()
+    }
 }
 
 /// One scanned folder inside a [`Tree`]: its top node, where it is on disk,

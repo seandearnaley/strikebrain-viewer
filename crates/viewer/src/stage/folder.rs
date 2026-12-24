@@ -65,10 +65,7 @@ impl Folder {
     }
 
     pub(super) fn is_current(&self, state: &AppState) -> bool {
-        state.stage_view() == crate::StageView::Folder
-            && state
-                .current_node()
-                .is_some_and(|(e, id)| e.tree().node(self.node) == Some(id))
+        state.stage_view() == crate::StageView::Folder && state.current() == Some(self.node)
     }
 
     pub(super) fn entries<'a>(&'a self, e: &'a Explorer) -> Entries<'a> {

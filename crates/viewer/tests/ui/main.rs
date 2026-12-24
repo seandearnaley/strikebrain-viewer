@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use explorer::{NodeId, Tree};
+use explorer::{HeldNode, NodeId, Tree};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ElementId, Entity, InputEvent as _, Modifiers,
@@ -232,7 +232,7 @@ fn state(cx: &mut TestAppContext, view: &Entity<AppView>) -> Entity<AppState> {
 /// The node at `path` in the tree on screen: from the root of a tree
 /// built in memory, or inside the first folder of a tree of folders, where
 /// `""` is that folder.
-fn node(cx: &mut TestAppContext, view: &Entity<AppView>, path: &str) -> NodeId {
+fn node(cx: &mut TestAppContext, view: &Entity<AppView>, path: &str) -> HeldNode {
     read(cx, view, |state| {
         let tree = state.explorer().expect("a tree is on screen").tree();
         let from = if tree.is_joined() {
@@ -240,17 +240,17 @@ fn node(cx: &mut TestAppContext, view: &Entity<AppView>, path: &str) -> NodeId {
         } else {
             NodeId::ROOT
         };
-        tree.find_from(from, path)
-            .expect("the path is in the fixture")
+        let found = tree.find_from(from, path);
+        tree.hold(found.expect("the path is in the fixture"))
     })
 }
 
 /// The node at `path` on disk in the tree on screen.
-fn node_at(cx: &mut TestAppContext, view: &Entity<AppView>, path: &Path) -> NodeId {
+fn node_at(cx: &mut TestAppContext, view: &Entity<AppView>, path: &Path) -> HeldNode {
     read(cx, view, |state| {
         let tree = state.explorer().expect("a tree is on screen").tree();
-        tree.find_abs(&explorer::canonical(path).expect("the path exists"))
-            .expect("the path is on screen")
+        let found = tree.find_abs(&explorer::canonical(path).expect("the path exists"));
+        tree.hold(found.expect("the path is on screen"))
     })
 }
 
@@ -345,7 +345,7 @@ fn stage_now(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String>
     .expect("read the stage")
 }
 
-fn focus(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<NodeId> {
+fn focus(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<HeldNode> {
     read(cx, view, AppState::focus)
 }
 

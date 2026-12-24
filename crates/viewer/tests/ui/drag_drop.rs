@@ -469,8 +469,8 @@ fn dragging_files_and_folders_out_of_tree_gallery_folder_list_and_search(cx: &mu
 fn drag_folder_above(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
-    from_id: explorer::NodeId,
-    above_id: explorer::NodeId,
+    from_id: explorer::HeldNode,
+    above_id: explorer::HeldNode,
 ) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);

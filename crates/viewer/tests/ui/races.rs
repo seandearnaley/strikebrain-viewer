@@ -276,7 +276,10 @@ fn sizes_read_for_a_replaced_tree_never_land(cx: &mut TestAppContext) {
     assert!(!armed.get(), "the opened tree landed before its sizes");
     let a = node(cx, &view, "a.txt");
     assert_eq!(
-        read(cx, &view, |state| state.explorer().unwrap().tree().size(a)),
+        read(cx, &view, |state| {
+            let tree = state.explorer().unwrap().tree();
+            tree.size(tree.node(a).unwrap())
+        }),
         Some(4)
     );
     cx.update_window(handle, |_, window, cx| {
@@ -436,12 +439,10 @@ fn sizes_landing_under_a_size_sort_keep_the_focus_row_on_screen(cx: &mut TestApp
     let f00 = node(cx, &view, "f00.txt");
     assert_eq!(crate::focus(cx, &view), Some(f00));
     assert_eq!(
-        read(cx, &view, |state| state
-            .explorer()
-            .unwrap()
-            .rows()
-            .last()
-            .copied()),
+        read(cx, &view, |state| {
+            let explorer = state.explorer().unwrap();
+            Some(explorer.tree().hold(*explorer.rows().last()?))
+        }),
         Some(f00)
     );
     cx.update_window(handle, |_, window, cx| {

@@ -28,7 +28,8 @@ fn code(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
 /// read, if it could not.
 fn first_tooltip(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<String> {
     read(cx, view, |state| {
-        let top = state.explorer()?.tree().folders().next()?;
+        let tree = state.explorer()?.tree();
+        let top = tree.hold(tree.folders().next()?);
         state.folder_tooltip(top).map(|tooltip| tooltip.to_string())
     })
 }
@@ -154,6 +155,7 @@ fn a_file_row_and_a_listed_file_opened_together_wait_for_each_other(cx: &mut Tes
 
     // One step: Back shows what showed before them.
     dispatch(cx, handle, GoBack);
+    let a = node_at(cx, &view, &dir.path().join("a.txt"));
     assert_eq!(current(cx, &view), Some(a));
     assert!(!read(cx, &view, AppState::shows_gallery));
     assert!(!read(cx, &view, AppState::can_go_back));

@@ -187,10 +187,10 @@ fn a_click_on_a_kind_keeps_keyboard_focus_in_the_tree(cx: &mut TestAppContext) {
     // Space reaches the tree: the focus row, photos, checks what Text shows.
     press(cx, handle, "space");
     assert_eq!(read(cx, &view, AppState::selected_count), 1);
-    assert!(read(cx, &view, |state| state
-        .explorer()
-        .unwrap()
-        .is_selected(notes)));
+    assert!(read(cx, &view, |state| {
+        let explorer = state.explorer().unwrap();
+        explorer.is_selected(explorer.tree().node(notes).unwrap())
+    }));
 }
 
 #[gpui_kit::test]
@@ -203,10 +203,10 @@ fn select_all_under_a_filter_selects_only_matches(cx: &mut TestAppContext) {
 
     assert_eq!(read(cx, &view, AppState::selected_count), 1);
     let main = node(cx, &view, "src/main.rs");
-    assert!(read(cx, &view, |state| state
-        .explorer()
-        .unwrap()
-        .is_selected(main)));
+    assert!(read(cx, &view, |state| {
+        let explorer = state.explorer().unwrap();
+        explorer.is_selected(explorer.tree().node(main).unwrap())
+    }));
 }
 
 #[gpui_kit::test]

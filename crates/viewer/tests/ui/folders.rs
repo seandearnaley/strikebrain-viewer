@@ -28,7 +28,7 @@ fn two_folders(
 }
 
 /// Whether the row of `id` shows its remove button, after a fresh frame.
-fn shows_remove(cx: &mut TestAppContext, handle: AnyWindowHandle, id: explorer::NodeId) -> bool {
+fn shows_remove(cx: &mut TestAppContext, handle: AnyWindowHandle, id: explorer::HeldNode) -> bool {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within(row(id)).try_find("remove-folder").is_some()
@@ -152,6 +152,7 @@ fn command_backspace_removes_the_focused_folder_with_its_checks(cx: &mut TestApp
     press(cx, handle, "secondary-backspace");
     assert_eq!(rows_now(cx, handle), under(one.path(), &["docs", "a.txt"]));
     // Its checks went with it; the stage moved to the checked file left.
+    let a = node(cx, &view, "a.txt");
     assert_eq!(read(cx, &view, AppState::selected_count), 1);
     assert_eq!(current(cx, &view), Some(a));
     // Focus is on the row now where it was.
@@ -203,7 +204,11 @@ fn a_folder_with_no_match_hides_and_its_rows_sit_a_level_down(cx: &mut TestAppCo
             "b.md".into()
         ]
     );
-    assert!(read(cx, &view, |state| state.explorer().unwrap().row_of(guide)).is_some());
+    let guide_row = read(cx, &view, |state| {
+        let explorer = state.explorer().unwrap();
+        explorer.row_of(explorer.tree().node(guide).unwrap())
+    });
+    assert!(guide_row.is_some());
     type_query(cx, handle, " b.md");
     assert_eq!(rows_now(cx, handle), under(two.path(), &["b.md"]));
 }
@@ -502,10 +507,10 @@ fn a_folder_row_describes_its_path_and_why_it_cannot_be_read(cx: &mut TestAppCon
 }
 
 /// The second top-level folder, which cannot be read.
-fn node_at_missing(cx: &mut TestAppContext, view: &Entity<AppView>) -> explorer::NodeId {
+fn node_at_missing(cx: &mut TestAppContext, view: &Entity<AppView>) -> explorer::HeldNode {
     read(cx, view, |state| {
         let tree = state.explorer().expect("a tree is on screen").tree();
-        tree.folders().nth(1).expect("two folders")
+        tree.hold(tree.folders().nth(1).expect("two folders"))
     })
 }
 
@@ -549,11 +554,10 @@ fn a_folder_readable_again_shows_before_its_sizes_are_read(cx: &mut TestAppConte
     // And they come.
     let top = node_at(cx, &view, &late);
     assert_eq!(
-        read(cx, &view, |state| state
-            .explorer()
-            .unwrap()
-            .tree()
-            .size(top)),
+        read(cx, &view, |state| {
+            let tree = state.explorer().unwrap().tree();
+            tree.size(tree.node(top).unwrap())
+        }),
         Some(3)
     );
 }
@@ -587,7 +591,7 @@ fn a_folder_removed_while_its_sizes_are_read_stays_gone(cx: &mut TestAppContext)
             let landed = state.read(cx).explorer().and_then(|explorer| {
                 let tree = explorer.tree();
                 let top = tree.folders().next()?;
-                tree.size(top).is_none().then_some(top)
+                tree.size(top).is_none().then(|| tree.hold(top))
             });
             if let Some(top) = landed.filter(|_| !once.get()) {
                 once.set(true);

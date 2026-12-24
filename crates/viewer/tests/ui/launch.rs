@@ -1,7 +1,7 @@
 //! Adding folders: from the command line, the picker and the system, and
 //! a folder that cannot be read.
 
-use explorer::NodeId;
+use explorer::HeldNode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, Entity, ExternalPaths, FileDropEvent, InputEvent as _, TestAppContext, point,
@@ -15,10 +15,10 @@ use crate::{
 };
 
 /// The first top-level folder of the tree on screen.
-fn first_folder(cx: &mut TestAppContext, view: &Entity<AppView>) -> NodeId {
+fn first_folder(cx: &mut TestAppContext, view: &Entity<AppView>) -> HeldNode {
     read(cx, view, |state| {
         let tree = state.explorer().expect("a tree is on screen").tree();
-        tree.folders().next().expect("a folder")
+        tree.hold(tree.folders().next().expect("a folder"))
     })
 }
 

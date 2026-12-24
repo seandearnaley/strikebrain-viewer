@@ -36,7 +36,7 @@ pub(crate) fn build_node_menu(
     let kind = tree.kind(id);
     let path = tree.abs_path(id);
     let on_disk = path.is_absolute();
-    let is_top_level = model.is_folder_row(id);
+    let is_top_level = model.is_folder_row(node);
     let check = explorer.check(id);
     let selected_count = model.selected_count();
     let multi_count = (selected_count > 1 && check == Check::On).then_some(selected_count);
@@ -92,7 +92,7 @@ pub(crate) fn build_node_menu(
             .separator()
             .item(
                 PopupMenuItem::new("Remove from Sidebar").on_click(move |_, _, cx| {
-                    state.update(cx, |s, cx| s.remove_held_folder(node, cx));
+                    state.update(cx, |s, cx| s.remove_folder(node, cx));
                 }),
             );
     }

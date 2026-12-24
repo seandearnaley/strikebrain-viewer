@@ -141,10 +141,10 @@ fn enter_opens_the_focused_folder_and_then_its_child(cx: &mut TestAppContext) {
     let first = node(cx, &view, "docs/a.md");
     press(cx, handle, "enter");
     assert_eq!(current(cx, &view), Some(docs));
-    assert!(crate::read(cx, &view, |s| s
-        .explorer()
-        .unwrap()
-        .is_open(docs)));
+    assert!(crate::read(cx, &view, |s| {
+        let explorer = s.explorer().unwrap();
+        explorer.is_open(explorer.tree().node(docs).unwrap())
+    }));
     press(cx, handle, "enter");
     assert_eq!(current(cx, &view), Some(first));
     assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 0);

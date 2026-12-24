@@ -299,8 +299,8 @@ fn video_kind_filter_folder_contact_strip_and_stage_search_video_pill(cx: &mut T
     assert_eq!(visible, ["launch_trailer.mkv"]);
 
     // Open root folder gallery: cached video contact-strip tile renders cleanly.
-    let root_id = read(cx, &view, |s| s.explorer().unwrap().rows()[0]);
-    click(cx, handle, row(root_id));
+    let root_id = read(cx, &view, |s| s.explorer().unwrap().rows()[0].index());
+    click(cx, handle, ("row", root_id));
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();

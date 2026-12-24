@@ -75,8 +75,8 @@ struct Seen {
     shows: bool,
     folder_layout: Option<FolderLayout>,
     version: (u64, u64),
-    current: Option<NodeId>,
-    tile: Option<NodeId>,
+    current: Option<HeldNode>,
+    tile: Option<HeldNode>,
     sort: Sort,
     tile_size_px: u16,
     tile_crop: TileCrop,
@@ -519,12 +519,14 @@ impl Gallery {
     /// The place, among the items grouped, of the tile with focus. The items
     /// may have changed since: it goes by the file.
     fn focused_item(&self, state: &AppState) -> Option<usize> {
-        let explorer = state.explorer()?;
-        let id = match &self.folder {
-            Some(folder) => folder.entries(explorer).get(folder.focused()?)?,
+        let node = match &self.folder {
+            Some(folder) => {
+                let explorer = state.explorer()?;
+                let id = folder.entries(explorer).get(folder.focused()?)?;
+                explorer.tree().hold(id)
+            }
             None => state.tile()?,
         };
-        let node = explorer.tree().hold(id);
         self.grouped_items.iter().position(|&item| item == node)
     }
 
@@ -535,7 +537,7 @@ impl Gallery {
             None => state
                 .explorer()
                 .zip(state.tile())
-                .and_then(|(e, tile)| e.gallery_position(tile)),
+                .and_then(|(e, tile)| e.gallery_position(e.tree().node(tile)?)),
         }
     }
 
@@ -587,7 +589,7 @@ impl Gallery {
 
     /// A change of folder, sort, filter, or layout. Only a different source
     /// starts a fresh scroll position. A refreshed tree can renumber every id.
-    pub(super) fn sync_folder(&mut self, previous: (u64, Option<NodeId>), cx: &mut Context<Self>) {
+    pub(super) fn sync_folder(&mut self, previous: Option<HeldNode>, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let mut same = false;
         self.folder = state
@@ -600,8 +602,7 @@ impl Gallery {
                     .as_ref()
                     .is_some_and(|was| folder.carry_focus(was, e));
                 if !same
-                    && previous.0 == state.staged().0
-                    && let Some(child) = previous.1
+                    && let Some(child) = previous.and_then(|node| e.tree().node(node))
                     && e.tree().parent(child) == Some(id)
                     && let Some(ix) = folder.entries(e).position(child)
                 {
@@ -719,12 +720,8 @@ impl Gallery {
                 folder.focus(place, e);
             }
         } else {
-            self.state.update(cx, |state, cx| {
-                let id = state.explorer().and_then(|e| e.tree().node(node));
-                if let Some(id) = id {
-                    state.focus_tile(id, cx);
-                }
-            });
+            self.state
+                .update(cx, |state, cx| state.focus_tile(node, cx));
         }
     }
 
@@ -998,7 +995,7 @@ impl Gallery {
         .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
             this.hover(ix, *entered, cx);
         }))
-        .current(state.current() == Some(id) || (folder.is_some() && focus == Some(node)))
+        .current(state.current() == Some(node) || (folder.is_some() && focus == Some(node)))
         .focus(match (focus == Some(node), ring) {
             (false, _) => Focus::Elsewhere,
             (true, false) => Focus::Here,
@@ -1129,13 +1126,13 @@ impl Gallery {
     /// The file whose tile has focus, and whether it shows the ring.
     fn focus_drawn(&self, window: &Window, cx: &App) -> (Option<HeldNode>, bool) {
         let state = self.state.read(cx);
-        let focus = state.explorer().and_then(|e| {
-            let id = match &self.folder {
-                Some(f) => f.entries(e).get(f.focused()?)?,
-                None => state.tile()?,
-            };
-            Some(e.tree().hold(id))
-        });
+        let focus = match (&self.folder, state.explorer()) {
+            (Some(f), Some(e)) => f.focused().and_then(|ix| {
+                let id = f.entries(e).get(ix)?;
+                Some(e.tree().hold(id))
+            }),
+            _ => state.tile(),
+        };
         (focus, self.ring && self.focus.is_focused(window))
     }
 
@@ -1817,7 +1814,6 @@ mod tests {
         view.update(cx, |view, cx| {
             let state = view.state().clone();
             state.update(cx, |state, cx| {
-                let walk = state.explorer().unwrap().tree().hold(walk);
                 state.toggle_tile_check(walk, cx);
             });
         });

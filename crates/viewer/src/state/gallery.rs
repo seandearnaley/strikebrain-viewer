@@ -13,7 +13,7 @@
 //! is, so it survives the gallery changing around it; while the gallery
 //! shows it is always a checked file.
 
-use explorer::{HeldNode, NodeId};
+use explorer::HeldNode;
 use gpui_kit::{Context, SharedString};
 
 use super::history::Record;
@@ -549,7 +549,7 @@ impl AppState {
         if self.shows_gallery() {
             return Some("Gallery".into());
         }
-        Some(self.name(self.current()?)?.to_owned().into())
+        Some(self.name(self.current?)?.to_owned().into())
     }
 
     /// The window's title: the stage's, or the application's name while the
@@ -561,8 +561,8 @@ impl AppState {
 
     /// The tile with keyboard focus while the gallery shows.
     #[must_use]
-    pub fn tile(&self) -> Option<NodeId> {
-        self.on_screen(self.tile?)
+    pub fn tile(&self) -> Option<HeldNode> {
+        self.tile
     }
 
     /// Counts changes to what the gallery holds and in which order: the
@@ -669,11 +669,8 @@ impl AppState {
     }
 
     /// Moves tile focus to the checked file `node`.
-    pub(crate) fn focus_tile(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        if self.shows_gallery()
-            && let Some(explorer) = self.explorer.as_ref()
-        {
-            let node = explorer.tree().hold(id);
+    pub(crate) fn focus_tile(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        if self.shows_gallery() && self.is_on_screen(node) {
             self.set_tile(Some(node));
             cx.notify();
         }
