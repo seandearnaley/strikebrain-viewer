@@ -187,6 +187,7 @@ pub(crate) struct StageSearch {
     /// Active positive (`+`) and negative (`−`) example seeds for cross-modal
     /// "Find Similar" and Rocchio vector-algebra steering (`STR-63`).
     seeds: Vec<SeedTerm>,
+    active_concept_id: Option<String>,
     scope: SearchScope,
     /// Most recently browsed subfolder before entering Search, offered as a
     /// quick scope option alongside `All Folders` and each open root.
@@ -274,7 +275,14 @@ impl StageSearch {
             [
                 cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
-                        InputEvent::Change => this.run_search_with(false, false, cx),
+                        InputEvent::Change => {
+                            if this.active_concept_id.is_some()
+                                && !this.input.read(cx).value().trim().is_empty()
+                            {
+                                this.active_concept_id = None;
+                            }
+                            this.run_search_with(false, false, cx);
+                        }
                         InputEvent::PressEnter { .. } => this.submit_from_input(window, cx),
                         _ => {}
                     }
@@ -303,6 +311,7 @@ impl StageSearch {
             focus_handle: cx.focus_handle(),
             input,
             seeds: Vec::new(),
+            active_concept_id: None,
             scope: SearchScope::AllFolders,
             browsed_folder: None,
             kind: KindFilter::All,
@@ -381,6 +390,7 @@ impl StageSearch {
         cx: &mut Context<Self>,
     ) {
         self.capture_browsed_folder(cx);
+        self.active_concept_id = None;
         self.seeds = seeds;
         self.kind = KindFilter::All;
         self.order = Order::Relevance;
@@ -412,6 +422,10 @@ impl StageSearch {
         polarity: SeedPolarity,
         cx: &mut Context<Self>,
     ) {
+        if self.active_concept_id.is_some() {
+            self.refine_active_concept(path, polarity, cx);
+            return;
+        }
         if let Some(existing) = self
             .seeds
             .iter_mut()
@@ -536,6 +550,7 @@ impl StageSearch {
             self.state
                 .update(cx, |state, cx| state.sync_search_seeds(Vec::new(), cx));
         }
+        self.active_concept_id = None;
         self.cancel_active_search();
         self.error = None;
         self.results = Results::default();
@@ -671,6 +686,7 @@ impl StageSearch {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.active_concept_id = None;
         self.input.update(cx, |input, cx| {
             input.set_value(view.query.clone(), window, cx);
         });
@@ -707,8 +723,273 @@ impl StageSearch {
         self.recent_queries.truncate(MAX_RECENT_QUERIES);
     }
 
+    pub(super) fn has_positive_file_seed(&self) -> bool {
+        self.seeds.iter().any(|term| {
+            term.polarity == SeedPolarity::Positive
+                && matches!(&term.target, search::SeedTarget::File(p) if p.is_absolute())
+        })
+    }
+
+    pub(super) fn active_concept(&self, cx: &App) -> Option<crate::persist::SavedConcept> {
+        let id = self.active_concept_id.as_deref()?;
+        self.state
+            .read(cx)
+            .concepts()
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+    }
+
+    pub(super) fn save_current_concept(&mut self, cx: &mut Context<Self>) {
+        let mut positives = Vec::new();
+        let mut negatives = Vec::new();
+        for term in &self.seeds {
+            if let search::SeedTarget::File(path) = &term.target
+                && path.is_absolute()
+            {
+                match term.polarity {
+                    SeedPolarity::Positive => positives.push(path.clone()),
+                    SeedPolarity::Negative => negatives.push(path.clone()),
+                }
+            }
+        }
+        if positives.is_empty() {
+            return;
+        }
+        let query = self.query_text(cx);
+        let name = if query.is_empty() {
+            positives
+                .first()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .map_or_else(|| "Concept".to_owned(), str::to_owned)
+        } else {
+            query
+        };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let profile = self.settings.profile;
+        let roots = self.state.read(cx).root_folders();
+        let existing_id = self.active_concept_id.clone().unwrap_or_default();
+
+        self.phase1_cancel.store(true, Ordering::Relaxed);
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        self.phase1_task = Some(cx.spawn(async move |this, cx| {
+            let trained = cx
+                .background_spawn(async move {
+                    search::concepts::train_concept_from_roots(
+                        &store, profile, &roots, &positives, &negatives,
+                    )
+                    .map(|opt| (opt, positives, negatives))
+                })
+                .await;
+            drop(this.update(cx, |this, cx| {
+                if this.search_generation != generation {
+                    return;
+                }
+                this.phase1_task = None;
+                match trained {
+                    Ok((Some((weights, bias)), positives, negatives)) => {
+                        let concept = crate::persist::SavedConcept {
+                            id: existing_id,
+                            name,
+                            positives,
+                            negatives,
+                            weights,
+                            bias,
+                        };
+                        let saved_id = this
+                            .state
+                            .update(cx, |state, cx| state.save_concept(concept, cx));
+                        if let Some(id) = saved_id {
+                            this.active_concept_id = Some(id);
+                            this.run_concept_search(cx);
+                        }
+                    }
+                    Ok((None, _, _)) => {
+                        this.error = Some("Index example files before training a concept".into());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            }));
+        }));
+    }
+
+    pub(crate) fn apply_concept(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(concept) = self
+            .state
+            .read(cx)
+            .concepts()
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.seeds = concept
+            .positives
+            .iter()
+            .map(|p| SeedTerm::positive_file(p.clone()))
+            .chain(
+                concept
+                    .negatives
+                    .iter()
+                    .map(|p| SeedTerm::file(p.clone(), SeedPolarity::Negative)),
+            )
+            .collect();
+        self.active_concept_id = Some(concept.id);
+        self.scroll_to_top();
+        self.run_concept_search(cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_active_concept(&mut self, cx: &mut Context<Self>) {
+        if self.active_concept_id.take().is_some() {
+            self.seeds.clear();
+            self.state
+                .update(cx, |state, cx| state.sync_search_seeds(Vec::new(), cx));
+            self.run_search_with(true, true, cx);
+            cx.notify();
+        }
+    }
+
+    fn refine_active_concept(
+        &mut self,
+        path: PathBuf,
+        polarity: SeedPolarity,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut concept) = self.active_concept(cx) else {
+            self.active_concept_id = None;
+            return;
+        };
+        concept.positives.retain(|p| p != &path);
+        concept.negatives.retain(|p| p != &path);
+        match polarity {
+            SeedPolarity::Positive => concept.positives.push(path),
+            SeedPolarity::Negative => concept.negatives.push(path),
+        }
+        if concept.positives.is_empty() {
+            return;
+        }
+        self.seeds = concept
+            .positives
+            .iter()
+            .map(|p| SeedTerm::positive_file(p.clone()))
+            .chain(
+                concept
+                    .negatives
+                    .iter()
+                    .map(|p| SeedTerm::file(p.clone(), SeedPolarity::Negative)),
+            )
+            .collect();
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let profile = self.settings.profile;
+        let roots = self.state.read(cx).root_folders();
+        self.phase1_cancel.store(true, Ordering::Relaxed);
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        self.phase1_task = Some(cx.spawn(async move |this, cx| {
+            let trained = cx
+                .background_spawn(async move {
+                    let res = search::concepts::train_concept_from_roots(
+                        &store,
+                        profile,
+                        &roots,
+                        &concept.positives,
+                        &concept.negatives,
+                    )?;
+                    if let Some((weights, bias)) = res {
+                        concept.weights = weights;
+                        concept.bias = bias;
+                    }
+                    anyhow::Ok(concept)
+                })
+                .await;
+            drop(this.update(cx, |this, cx| {
+                if this.search_generation != generation {
+                    return;
+                }
+                this.phase1_task = None;
+                match trained {
+                    Ok(updated) => {
+                        this.state
+                            .update(cx, |state, cx| state.save_concept(updated, cx));
+                        this.run_concept_search(cx);
+                    }
+                    Err(err) => {
+                        this.error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            }));
+        }));
+    }
+
+    fn run_concept_search(&mut self, cx: &mut Context<Self>) {
+        let Some(concept) = self.active_concept(cx) else {
+            self.active_concept_id = None;
+            return;
+        };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let roots = self.state.read(cx).root_folders();
+        self.reconcile_scope(&roots);
+        self.stop_job();
+        let generation = self.search_generation;
+        let profile = self.settings.profile;
+        let scope = self.scope.clone();
+        let kind = self.kind;
+        let options = self.options;
+        let query = Query {
+            text: String::new(),
+            kind,
+            seeds: self.seeds.clone(),
+            options,
+        };
+        self.phase1_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let (hits, indexed, dir) = search::concepts::score_concept_roots(
+                        &store, profile, &roots, &scope, &concept, kind, options,
+                    )?;
+                    anyhow::Ok(Results {
+                        hits,
+                        indexed,
+                        complete: true,
+                        query,
+                        query_vector: dir.map(|v| Arc::from(v.as_slice())),
+                        ..Results::default()
+                    })
+                })
+                .await;
+            drop(this.update(cx, |this, cx| {
+                if this.search_generation != generation {
+                    return;
+                }
+                this.phase1_task = None;
+                this.apply_outcome(outcome.map_err(|e| e.to_string()), cx);
+            }));
+        }));
+        cx.notify();
+    }
+
     pub(super) fn has_active_query(&self, cx: &App) -> bool {
-        !self.query_text(cx).is_empty() || !self.seeds.is_empty()
+        !self.query_text(cx).is_empty()
+            || !self.seeds.is_empty()
+            || self.active_concept_id.is_some()
     }
 
     pub(super) fn has_active_filters(&self) -> bool {
@@ -963,6 +1244,15 @@ impl StageSearch {
     }
 
     fn run_search_with(&mut self, immediate: bool, clear_stale: bool, cx: &mut Context<Self>) {
+        if self.active_concept_id.is_some() {
+            if clear_stale {
+                self.visible.clear();
+                self.groups.set_found(None);
+                self.selected = None;
+            }
+            self.run_concept_search(cx);
+            return;
+        }
         let text = self.query_text(cx);
         let seeds = self.seeds.clone();
         self.error = None;

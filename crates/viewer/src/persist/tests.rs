@@ -106,6 +106,14 @@ fn full(root: &Path) -> Saved {
             mode: crate::SearchMode::Semantic,
             sensitivity: crate::Sensitivity::Strict,
         }],
+        concepts: vec![super::SavedConcept {
+            id: "concept-warm".into(),
+            name: "Warm".into(),
+            positives: vec![root.join("src/main.rs")],
+            negatives: vec![root.join("second")],
+            weights: vec![0.25_f32; crate::search::backend::WIDTH],
+            bias: -0.5,
+        }],
     }
 }
 
@@ -613,6 +621,7 @@ fn a_snapshot_names_each_folder_in_order() {
         last_update_check: Some(7),
         appearance: crate::Appearance::Light,
         smart_views: Vec::new(),
+        concepts: Vec::new(),
     }
     .saved();
     assert_eq!(
@@ -694,6 +703,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             last_update_check: None,
             appearance: crate::Appearance::System,
             smart_views: Vec::new(),
+            concepts: Vec::new(),
         };
         let ui = started.elapsed();
         let saved = snapshot.saved();

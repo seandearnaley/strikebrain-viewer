@@ -172,7 +172,8 @@ impl ExplorerPanel {
                     | StateEvent::SearchOpened
                     | StateEvent::FindSimilarRequested
                     | StateEvent::SearchSeedSynced
-                    | StateEvent::SmartViewRequested => {}
+                    | StateEvent::SmartViewRequested
+                    | StateEvent::ConceptRequested => {}
                 },
             ),
             cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
@@ -1053,6 +1054,7 @@ impl Render for ExplorerPanel {
             .children(header)
             .child(body)
             .children(self.render_smart_views(cx))
+            .children(self.render_concepts(cx))
             .child(self.render_footer(cx))
     }
 }

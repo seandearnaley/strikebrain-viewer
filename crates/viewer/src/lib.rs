@@ -28,8 +28,8 @@ pub use audio::AudioOutput;
 pub use drag::ExternalDragProbe;
 pub use launch::{open_main_window, path_from_url};
 pub use persist::{
-    APP_ID, Plan, STATE_FILE_VAR, Saved, SavedSeed, SavedSmartView, SavedView, SavedWindow,
-    StateStore, fit, plan_launch,
+    APP_ID, Plan, STATE_FILE_VAR, Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView,
+    SavedWindow, StateStore, fit, plan_launch,
 };
 pub use search::{
     ComputeMode, MediaIndexing, ModelProfile, SearchMode, SearchSettings, SeedPolarity,
