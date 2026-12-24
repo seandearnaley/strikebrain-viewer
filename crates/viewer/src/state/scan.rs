@@ -20,7 +20,7 @@ use explorer::{
 use gpui_kit::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
 
 use super::AppState;
-use super::folders::{Reveal, ScanActivity, ScanPhase};
+use super::folders::{AskedInside, Reveal, ScanActivity, ScanPhase};
 use super::history::Record;
 
 /// A scan that takes longer than this shows the progress bar.
@@ -274,7 +274,7 @@ impl AppState {
         }
     }
 
-    fn mark_slow(&mut self, key: u64, generation: u64, cx: &mut Context<Self>) {
+    pub(super) fn mark_slow(&mut self, key: u64, generation: u64, cx: &mut Context<Self>) {
         let Some(folder) = self
             .folder_mut(key)
             .filter(|folder| folder.generation == generation)
@@ -439,6 +439,7 @@ impl AppState {
         let next = self.folders[at..]
             .iter()
             .skip(1)
+            .filter(|folder| folder.pending_resolve.is_none())
             .find_map(|folder| self.folder_node(&folder.path));
         let fresh = self.explorer.is_none().then(|| self.new_explorer());
         let (current, folders) = (self.current, &mut self.folders);
@@ -491,7 +492,11 @@ impl AppState {
             let preserve = self
                 .folder(each)
                 .filter(|other| first && other.key > key && !other.file)
-                .map(|other| (other.path.clone(), other.waiting.clone()));
+                .map(|other| AskedInside {
+                    path: other.path.clone(),
+                    saved: other.waiting.clone(),
+                    place: other.place,
+                });
             let asked = self.take_folder(each, cx);
             if let Some(folder) = self.folder_mut(key) {
                 if let Some(entry) = preserve {
@@ -504,11 +509,7 @@ impl AppState {
 
     /// Takes the folder `key` out of the list, stopping its scan and its
     /// watcher, and gives back what was asked for inside it meanwhile.
-    fn take_folder(
-        &mut self,
-        key: u64,
-        cx: &mut Context<Self>,
-    ) -> Vec<(PathBuf, Option<SavedFolder>)> {
+    fn take_folder(&mut self, key: u64, cx: &mut Context<Self>) -> Vec<AskedInside> {
         let Some(at) = self.folders.iter().position(|folder| folder.key == key) else {
             return Vec::new();
         };

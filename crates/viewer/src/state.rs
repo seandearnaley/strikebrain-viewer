@@ -34,7 +34,7 @@ use gpui_kit::component::history::History;
 use gpui_kit::{Context, EventEmitter, Result, Task};
 
 use crate::persist::{SavedSmartView, SavedView};
-use folders::{AskedFiles, Folder, PendingOpens};
+use folders::{AskedFiles, Folder, PendingOpens, Places};
 pub(crate) use gallery::{DrawnTile, TileMotion, clamp_tile_size, tile_after};
 pub use gallery::{
     FolderLayout, StageView, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
@@ -219,6 +219,7 @@ pub struct AppState {
     /// Every folder asked for, in the order added: being scanned, on
     /// screen, or unreadable.
     folders: Vec<Folder>,
+    places: Places,
     /// The key the next folder takes.
     next_key: u64,
     /// The tree of the folders on screen; `None` before the first lands.
@@ -354,6 +355,7 @@ impl AppState {
     pub fn with_options(launch: Launch, options: StateOptions, cx: &mut Context<Self>) -> Self {
         let mut state = Self {
             folders: Vec::new(),
+            places: Places::default(),
             next_key: 0,
             explorer: None,
             tree_generation: 0,
