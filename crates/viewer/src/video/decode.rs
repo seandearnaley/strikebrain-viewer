@@ -27,7 +27,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, StandardTag};
 use symphonia::core::units::{Time, TimeBase};
 
-use crate::audio::{DecodedAudio, decode_audio};
+use crate::audio::{DecodedAudio, decode_without_waveform};
 
 /// Maximum video file size inspected by the viewer: 4 GB.
 pub(crate) const VIDEO_FILE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
@@ -41,9 +41,9 @@ const MAX_STAGE_SEEK_FRAMES: usize = 48;
 /// Maximum display dimension (width or height) for decoded Stage preview frames.
 const MAX_STAGE_DIM: u32 = 960;
 
-/// Maximum RGB pixel bytes retained in RAM while collecting decoded preview frames
-/// (96 MB), preventing 4K/high-fps streams from exhausting memory during decoding.
-const MAX_PREVIEW_RGB_BYTES: usize = 96 * 1024 * 1024;
+/// Maximum bytes retained in RAM while collecting preview frames, decoded or still
+/// compressed (96 MB), preventing 4K/high-fps streams from exhausting memory.
+const MAX_PREVIEW_BYTES: usize = 96 * 1024 * 1024;
 
 /// Maximum H.264 frames buffered in a single POC-reordering GOP before flushing.
 const MAX_REORDER_GOP: usize = 32;
@@ -68,6 +68,12 @@ pub(crate) struct VideoMetadata {
 }
 
 impl VideoMetadata {
+    fn turn(&mut self, degrees: u16) {
+        if matches!(degrees, 90 | 270) {
+            std::mem::swap(&mut self.width, &mut self.height);
+        }
+    }
+
     /// Resolution label (e.g. `1920×1080`), or empty when unknown.
     #[must_use]
     pub(crate) fn resolution_label(&self) -> String {
@@ -297,144 +303,121 @@ fn mp4_rotation_degrees(path: &Path) -> u16 {
     let Ok(len) = file.metadata().map(|m| m.len()) else {
         return 0;
     };
-    mp4_rotation_from_reader(&mut file, 0, len).unwrap_or(0)
+    let mut boxes = Boxes {
+        file: &mut file,
+        left: MAX_BOXES,
+    };
+    boxes.rotation(len).unwrap_or(0)
 }
 
-fn mp4_rotation_from_reader(file: &mut File, start: u64, end: u64) -> Option<u16> {
-    let mut pos = start;
-    let mut hdr = [0u8; 16];
-    while pos + 8 <= end {
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        file.read_exact(&mut hdr[..8]).ok()?;
-        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
-        let (box_size, header_len) = if size32 == 1 {
-            if pos + 16 > end {
-                break;
-            }
-            file.read_exact(&mut hdr[8..16]).ok()?;
-            let size64 = u64::from_be_bytes([
-                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-            ]);
-            (size64, 16u64)
-        } else if size32 == 0 {
-            (end.saturating_sub(pos), 8u64)
-        } else {
-            (u64::from(size32), 8u64)
+const MAX_BOXES: usize = 4096;
+const BOX_TRACK: [u8; 4] = 0x7472_616B_u32.to_be_bytes();
+
+struct Boxes<'a> {
+    file: &'a mut File,
+    left: usize,
+}
+
+struct FoundBox {
+    kind: [u8; 4],
+    body: u64,
+    end: u64,
+}
+
+impl Boxes<'_> {
+    fn at(&mut self, pos: u64, end: u64) -> Option<FoundBox> {
+        self.left = self.left.checked_sub(1)?;
+        let room = end.checked_sub(pos)?;
+        if room < 8 {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(pos)).ok()?;
+        let size = u32::from_be_bytes(self.read()?);
+        let kind = self.read()?;
+        let (size, header) = match size {
+            0 => (room, 8),
+            1 => (u64::from_be_bytes(self.read()?), 16),
+            size => (u64::from(size), 8),
         };
-        if box_size < header_len || pos + box_size > end {
-            break;
-        }
-        let body_start = pos + header_len;
-        let body_end = pos + box_size;
-        if &kind == b"moov"
-            && let Some(rot) = scan_moov_rotation(file, body_start, body_end)
-        {
-            return Some(rot);
-        }
-        pos = body_end;
+        (header..=room).contains(&size).then(|| FoundBox {
+            kind,
+            body: pos + header,
+            end: pos + size,
+        })
     }
-    None
-}
 
-const BOX_TRACK: u32 = 0x7472_616B;
-
-fn scan_moov_rotation(file: &mut File, start: u64, end: u64) -> Option<u16> {
-    let mut pos = start;
-    let mut hdr = [0u8; 8];
-    while pos + 8 <= end {
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        file.read_exact(&mut hdr).ok()?;
-        let size = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
-        let kind = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        if size < 8 || pos + size > end {
-            break;
-        }
-        if kind == BOX_TRACK
-            && let Some(rot) = scan_track_rotation(file, pos + 8, pos + size)
-        {
-            return Some(rot);
-        }
-        pos += size;
+    fn read<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        self.file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
     }
-    None
-}
 
-fn scan_track_rotation(file: &mut File, start: u64, end: u64) -> Option<u16> {
-    let mut pos = start;
-    let mut hdr = [0u8; 8];
-    let mut rotation: Option<u16> = None;
-    let mut is_video = false;
-    while pos + 8 <= end {
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        file.read_exact(&mut hdr).ok()?;
-        let size = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
-        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
-        if size < 8 || pos + size > end {
-            break;
-        }
-        if &kind == b"tkhd" && size >= 84 {
-            let body_len = usize::try_from((size - 8).min(104)).ok()?;
-            let mut buf = vec![0u8; body_len];
-            file.read_exact(&mut buf).ok()?;
-            let version = buf[0];
-            let matrix_off = if version == 1 { 52 } else { 40 };
-            if buf.len() >= matrix_off + 20 {
-                let a = i32::from_be_bytes([
-                    buf[matrix_off],
-                    buf[matrix_off + 1],
-                    buf[matrix_off + 2],
-                    buf[matrix_off + 3],
-                ]);
-                let b = i32::from_be_bytes([
-                    buf[matrix_off + 4],
-                    buf[matrix_off + 5],
-                    buf[matrix_off + 6],
-                    buf[matrix_off + 7],
-                ]);
-                let c = i32::from_be_bytes([
-                    buf[matrix_off + 12],
-                    buf[matrix_off + 13],
-                    buf[matrix_off + 14],
-                    buf[matrix_off + 15],
-                ]);
-                let d = i32::from_be_bytes([
-                    buf[matrix_off + 16],
-                    buf[matrix_off + 17],
-                    buf[matrix_off + 18],
-                    buf[matrix_off + 19],
-                ]);
-                rotation = Some(rotation_from_matrix(a, b, c, d));
+    fn rotation(&mut self, end: u64) -> Option<u16> {
+        let mut pos = 0;
+        while let Some(found) = self.at(pos, end) {
+            if &found.kind == b"moov"
+                && let Some(rotation) = self.movie_rotation(found.body, found.end)
+            {
+                return Some(rotation);
             }
-        } else if &kind == b"mdia" {
-            is_video = mdia_is_video(file, pos + 8, pos + size);
+            pos = found.end;
         }
-        pos += size;
+        None
     }
-    is_video.then_some(rotation).flatten()
-}
 
-fn mdia_is_video(file: &mut File, start: u64, end: u64) -> bool {
-    let mut pos = start;
-    let mut hdr = [0u8; 8];
-    while pos + 8 <= end {
-        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
-            return false;
-        }
-        let size = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
-        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
-        if size < 8 || pos + size > end {
-            return false;
-        }
-        if &kind == b"hdlr" && size >= 20 {
-            let mut handler_box = [0u8; 12];
-            if file.read_exact(&mut handler_box).is_ok() {
-                return &handler_box[8..12] == b"vide";
+    fn movie_rotation(&mut self, mut pos: u64, end: u64) -> Option<u16> {
+        while let Some(found) = self.at(pos, end) {
+            if found.kind == BOX_TRACK
+                && let Some(rotation) = self.track_rotation(found.body, found.end)
+            {
+                return Some(rotation);
             }
+            pos = found.end;
         }
-        pos += size;
+        None
     }
-    false
+
+    fn track_rotation(&mut self, mut pos: u64, end: u64) -> Option<u16> {
+        let mut rotation = None;
+        let mut is_video = false;
+        while let Some(found) = self.at(pos, end) {
+            if &found.kind == b"tkhd" {
+                rotation = self.header_rotation(&found);
+            } else if &found.kind == b"mdia" {
+                is_video = self.is_video(found.body, found.end);
+            }
+            pos = found.end;
+        }
+        rotation.filter(|_| is_video)
+    }
+
+    fn header_rotation(&mut self, header: &FoundBox) -> Option<u16> {
+        let [version, _flags @ ..] = self.read::<4>()?;
+        let times_and_layout = if version == 1 { 48 } else { 36 };
+        let matrix = header.body + 4 + times_and_layout;
+        if matrix + 36 > header.end {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(matrix)).ok()?;
+        let mut cells = [0; 5];
+        for cell in &mut cells {
+            *cell = i32::from_be_bytes(self.read()?);
+        }
+        let [a, b, _, c, d] = cells;
+        Some(rotation_from_matrix(a, b, c, d))
+    }
+
+    fn is_video(&mut self, mut pos: u64, end: u64) -> bool {
+        while let Some(found) = self.at(pos, end) {
+            if &found.kind == b"hdlr" {
+                return self
+                    .read::<12>()
+                    .is_some_and(|handler| handler.ends_with(b"vide"));
+            }
+            pos = found.end;
+        }
+        false
+    }
 }
 
 const fn rotation_from_matrix(a: i32, b: i32, c: i32, d: i32) -> u16 {
@@ -459,15 +442,15 @@ fn apply_rotation(img: RgbImage, degrees: u16) -> RgbImage {
 }
 
 pub(crate) fn probe_video_metadata(path: &Path, cancel: &AtomicBool) -> Result<VideoMetadata> {
-    if let Ok(mut format) = open_container(path, open_video(path)?)
-        && let Ok((mut meta, _, _, _)) = read_container_info(format.as_mut())
+    let mut meta = if let Ok(mut format) = open_container(path, open_video(path)?)
+        && let Ok((meta, ..)) = read_container_info(format.as_mut())
     {
-        if matches!(mp4_rotation_degrees(path), 90 | 270) {
-            std::mem::swap(&mut meta.width, &mut meta.height);
-        }
-        return Ok(meta);
-    }
-    external::Request::new(cancel, 0).probe(path)
+        meta
+    } else {
+        external::Request::new(cancel, 0).probe(path)?
+    };
+    meta.turn(mp4_rotation_degrees(path));
+    Ok(meta)
 }
 
 /// Extracts up to `max_frames` evenly sampled RGB8 frames (each bounded to
@@ -489,7 +472,8 @@ pub(crate) fn extract_sampled_frames(
         // A container, or a codec in one, that is not read here.
         Err(err) => {
             let tools = external::Request::new(cancel, target);
-            let meta = tools.probe(path).with_context(|| err.to_string())?;
+            let mut meta = tools.probe(path).with_context(|| err.to_string())?;
+            meta.turn(mp4_rotation_degrees(path));
             let frames = tools.frames(path, meta.duration_ms, target, max_dim)?;
             return Ok((meta, frames));
         }
@@ -541,9 +525,7 @@ pub(crate) fn extract_sampled_frames(
             frame.image = apply_rotation(owned, rotation);
         }
     }
-    if matches!(rotation, 90 | 270) {
-        std::mem::swap(&mut meta.width, &mut meta.height);
-    }
+    meta.turn(rotation);
 
     if let Some(first) = frames.first()
         && (meta.width == 0 || meta.height == 0)
@@ -620,18 +602,22 @@ pub(crate) fn decode_video_preview(path: &Path, cancel: &AtomicBool) -> Result<V
             image: rgb_to_render_image(&f.image),
         })
         .collect();
-    let audio = if meta.has_audio {
-        decode_audio(path, 64)
-            .ok()
-            .filter(|track| track.playable_ms() > 0)
-    } else {
-        None
-    };
+    let audio = soundtrack(path, &meta, cancel);
+    ensure!(!cancel.load(Ordering::Relaxed), "Media request cancelled");
     Ok(VideoPreview {
         metadata: meta,
         frames,
         audio,
     })
+}
+
+fn soundtrack(path: &Path, meta: &VideoMetadata, cancel: &AtomicBool) -> Option<DecodedAudio> {
+    if !meta.has_audio {
+        return None;
+    }
+    decode_without_waveform(path, cancel)
+        .ok()
+        .filter(|track| track.playable_ms() > 0)
 }
 
 /// Returns true when sequential packet decoding would truncate a long or
@@ -668,59 +654,93 @@ fn largest_gap(frames: &[DecodedVideoFrame], duration_ms: u64) -> u64 {
     gap.max(duration_ms.saturating_sub(previous))
 }
 
-/// Incrementally retains evenly spaced decoded video frames under both a
-/// frame-count limit and a strict RGB byte budget.
-struct BoundedFrameCollector {
-    frames: Vec<DecodedVideoFrame>,
-    max_frames: usize,
+trait Picture {
+    fn timestamp_ms(&self) -> u64;
+    fn bytes(&self) -> usize;
+}
+
+impl Picture for DecodedVideoFrame {
+    fn timestamp_ms(&self) -> u64 {
+        self.timestamp_ms
+    }
+
+    fn bytes(&self) -> usize {
+        self.image.as_raw().len()
+    }
+}
+
+struct JpegPacket {
+    timestamp_ms: u64,
+    data: Box<[u8]>,
+}
+
+impl Picture for JpegPacket {
+    fn timestamp_ms(&self) -> u64 {
+        self.timestamp_ms
+    }
+
+    fn bytes(&self) -> usize {
+        self.data.len()
+    }
+}
+
+/// Incrementally retains evenly spaced pictures of a video, decoded or not,
+/// under both a count limit and a strict byte budget.
+struct BoundedCollector<P> {
+    pictures: Vec<P>,
+    max_pictures: usize,
     max_bytes: usize,
     retained_bytes: usize,
 }
 
-impl BoundedFrameCollector {
-    fn new(max_frames: usize, max_bytes: usize) -> Self {
+impl<P: Picture> BoundedCollector<P> {
+    fn new(max_pictures: usize, max_bytes: usize) -> Self {
         Self {
-            frames: Vec::new(),
-            max_frames: max_frames.max(1),
+            pictures: Vec::new(),
+            max_pictures: max_pictures.max(1),
             max_bytes: max_bytes.max(1),
             retained_bytes: 0,
         }
     }
 
-    fn push(&mut self, frame: DecodedVideoFrame) {
-        let bytes = frame.image.as_raw().len();
+    fn push(&mut self, picture: P) {
+        let bytes = picture.bytes();
         if bytes > self.max_bytes {
             return;
         }
         // Keep presentation order even across reordered H.264 packets. A pair
         // of coarse seeks may return the same picture.
         let Err(index) = self
-            .frames
-            .binary_search_by_key(&frame.timestamp_ms, |f| f.timestamp_ms)
+            .pictures
+            .binary_search_by_key(&picture.timestamp_ms(), P::timestamp_ms)
         else {
             return;
         };
-        self.frames.insert(index, frame);
+        self.pictures.insert(index, picture);
         self.retained_bytes += bytes;
-        while self.frames.len() > self.max_frames || self.retained_bytes > self.max_bytes {
-            let index = least_spaced(&self.frames, |f| f.timestamp_ms);
-            self.retained_bytes -= self.frames.remove(index).image.as_raw().len();
+        while self.pictures.len() > self.max_pictures || self.retained_bytes > self.max_bytes {
+            let index = least_spaced(&self.pictures);
+            self.retained_bytes -= self.pictures.remove(index).bytes();
         }
     }
 
-    fn finish(self) -> Vec<DecodedVideoFrame> {
-        self.frames
+    fn finish(self) -> Vec<P> {
+        self.pictures
     }
 }
 
 /// Preserve both endpoints and discard the picture whose removal leaves the
 /// smallest gap. Resampling a full buffer by index on every push instead keeps
 /// its first N-1 pictures forever and only advances the final picture.
-fn least_spaced<T>(frames: &[T], time: impl Fn(&T) -> u64) -> usize {
-    frames
+fn least_spaced(pictures: &[impl Picture]) -> usize {
+    pictures
         .windows(3)
         .enumerate()
-        .min_by_key(|(_, triple)| time(&triple[2]).saturating_sub(time(&triple[0])))
+        .min_by_key(|(_, triple)| {
+            triple[2]
+                .timestamp_ms()
+                .saturating_sub(triple[0].timestamp_ms())
+        })
         .map_or(1, |(i, _)| i + 1)
 }
 
@@ -783,7 +803,7 @@ fn decode_mjpeg_sampled(
     } = request;
     if should_use_seek_sampling(meta) {
         let seek_targets = seek_targets_for_request(meta.duration_ms, max_frames);
-        let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+        let mut collector = BoundedCollector::new(max_frames, MAX_PREVIEW_BYTES);
         let mut last_ts = None;
         for ts_ms in seek_targets {
             if cancel.load(Ordering::Relaxed) {
@@ -810,10 +830,9 @@ fn decode_mjpeg_sampled(
         );
     }
 
-    let mut raw_packets: Vec<(u64, Box<[u8]>)> = Vec::new();
+    let mut packets = BoundedCollector::new(max_frames, MAX_PREVIEW_BYTES);
     let mut last_end_ms = 0u64;
     let mut packet_idx = 0u64;
-    let packet_cap = max_frames.max(1);
 
     while let Ok(Some(packet)) = format.next_packet() {
         if cancel.load(Ordering::Relaxed) {
@@ -828,11 +847,10 @@ fn decode_mjpeg_sampled(
         let dur_ms = time_base.map_or(33, |tb| time_to_ms(tb.calc_duration_saturating(packet.dur)));
         last_end_ms = last_end_ms.max(ts_ms.saturating_add(dur_ms));
         packet_idx += 1;
-        raw_packets.push((ts_ms, packet.data));
-        if raw_packets.len() > packet_cap {
-            let redundant = least_spaced(&raw_packets, |(ts, _)| *ts);
-            raw_packets.remove(redundant);
-        }
+        packets.push(JpegPacket {
+            timestamp_ms: ts_ms,
+            data: packet.data,
+        });
         if packet_idx >= (MAX_SEQUENTIAL_PACKETS as u64) * 4 {
             break;
         }
@@ -848,16 +866,15 @@ fn decode_mjpeg_sampled(
         );
     }
 
-    let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
-    for (ts_ms, data) in raw_packets {
+    let mut collector = BoundedCollector::new(max_frames, MAX_PREVIEW_BYTES);
+    for JpegPacket { timestamp_ms, data } in packets.finish() {
         if cancel.load(Ordering::Relaxed) {
             return Vec::new();
         }
         if let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Jpeg) {
-            let rgb = resize_rgb_max(img.into_rgb8(), max_dim);
             collector.push(DecodedVideoFrame {
-                timestamp_ms: ts_ms,
-                image: rgb,
+                timestamp_ms,
+                image: resize_rgb_max(img.into_rgb8(), max_dim),
             });
         }
     }
@@ -949,7 +966,7 @@ fn decode_h264_sampled(
     )
     .into_iter()
     .filter(|frame| Some(frame.timestamp_ms) > reached);
-    let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+    let mut collector = BoundedCollector::new(max_frames, MAX_PREVIEW_BYTES);
     for frame in sequential.into_iter().chain(later) {
         collector.push(frame);
     }
@@ -971,7 +988,7 @@ fn h264_by_seeking(
         cancel,
         ..
     } = request;
-    let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+    let mut collector = BoundedCollector::new(max_frames, MAX_PREVIEW_BYTES);
     let mut last_ts = None;
     for ts_ms in seek_targets_for_request(duration_ms, max_frames) {
         if cancel.load(Ordering::Relaxed) {
@@ -1093,13 +1110,14 @@ fn decode_h264_sequential(
     } = request;
     let (mut decoder, length_size) = make_h264_decoder(avcc_bytes);
     let mut gop: Vec<(i32, u64, RgbImage)> = Vec::new();
-    let mut collector = BoundedFrameCollector::new(max_frames, MAX_PREVIEW_RGB_BYTES);
+    let mut collector = BoundedCollector::new(max_frames, MAX_PREVIEW_BYTES);
     let mut decoded_count = 0usize;
     let mut prev_ts = 0u64;
     let mut last_end_ms = 0u64;
     let mut packets_read = 0usize;
 
-    let flush_gop = |gop: &mut Vec<(i32, u64, RgbImage)>, collector: &mut BoundedFrameCollector| {
+    let flush_gop = |gop: &mut Vec<(i32, u64, RgbImage)>,
+                     collector: &mut BoundedCollector<DecodedVideoFrame>| {
         gop.sort_by_key(|(poc, _, _)| *poc);
         for (_, timestamp_ms, image) in gop.drain(..) {
             collector.push(DecodedVideoFrame {
@@ -1414,25 +1432,7 @@ pub(crate) fn write_test_mkv(
         jpegs.push((*ts, buf.into_inner()));
     }
 
-    // EBML Header
-    let mut ebml_body = Vec::new();
-    ebml_uint(&mut ebml_body, &[0x42, 0x86], 1); // EBMLVersion
-    ebml_uint(&mut ebml_body, &[0x42, 0xF7], 1); // EBMLReadVersion
-    ebml_uint(&mut ebml_body, &[0x42, 0xF2], 4); // EBMLMaxIDLength
-    ebml_uint(&mut ebml_body, &[0x42, 0xF3], 8); // EBMLMaxSizeLength
-    ebml_bytes(&mut ebml_body, &[0x42, 0x82], b"matroska"); // DocType
-    ebml_uint(&mut ebml_body, &[0x42, 0x87], 4); // DocTypeVersion
-    ebml_uint(&mut ebml_body, &[0x42, 0x85], 2); // DocTypeReadVersion
-
-    // Segment Info
-    let mut info_body = Vec::new();
-    ebml_uint(&mut info_body, &[0x2A, 0xD7, 0xB1], 1_000_000); // TimestampScale = 1 ms
-    #[expect(clippy::cast_precision_loss, reason = "test fixture duration in ms")]
-    ebml_f64(&mut info_body, &[0x44, 0x89], duration_ms as f64);
-    ebml_bytes(&mut info_body, &[0x4D, 0x80], b"strikebrain"); // MuxingApp
-    ebml_bytes(&mut info_body, &[0x57, 0x41], b"strikebrain"); // WritingApp
-
-    let tracks_body = build_test_mkv_tracks(width, height, audio_pcm_16k.is_some());
+    let tracks_body = build_test_mkv_tracks(width, height, audio_pcm_16k.map(|_| 100));
 
     // Clusters: one cluster per 25 s keeps SimpleBlock i16 relative timestamps in range.
     let mut clusters = Vec::new();
@@ -1480,20 +1480,97 @@ pub(crate) fn write_test_mkv(
         ebml_element(&mut clusters, &[0x1F, 0x43, 0xB6, 0x75], &audio_cluster);
     }
 
-    let mut seg_body = Vec::new();
-    ebml_element(&mut seg_body, &[0x15, 0x49, 0xA9, 0x66], &info_body);
-    ebml_element(&mut seg_body, &[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
-    seg_body.extend_from_slice(&clusters);
-
-    let mut out = Vec::new();
-    ebml_element(&mut out, &[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
-    ebml_element(&mut out, &[0x18, 0x53, 0x80, 0x67], &seg_body);
-    std::fs::write(path, out)?;
+    std::fs::write(path, test_mkv(duration_ms, &tracks_body, |_| clusters))?;
     Ok(())
 }
 
 #[cfg(test)]
-fn build_test_mkv_tracks(width: u32, height: u32, with_audio: bool) -> Vec<u8> {
+fn test_mkv(
+    duration_ms: u64,
+    tracks: &[u8],
+    after_tracks: impl FnOnce(usize) -> Vec<u8>,
+) -> Vec<u8> {
+    // EBML Header
+    let mut ebml_body = Vec::new();
+    ebml_uint(&mut ebml_body, &[0x42, 0x86], 1); // EBMLVersion
+    ebml_uint(&mut ebml_body, &[0x42, 0xF7], 1); // EBMLReadVersion
+    ebml_uint(&mut ebml_body, &[0x42, 0xF2], 4); // EBMLMaxIDLength
+    ebml_uint(&mut ebml_body, &[0x42, 0xF3], 8); // EBMLMaxSizeLength
+    ebml_bytes(&mut ebml_body, &[0x42, 0x82], b"matroska"); // DocType
+    ebml_uint(&mut ebml_body, &[0x42, 0x87], 4); // DocTypeVersion
+    ebml_uint(&mut ebml_body, &[0x42, 0x85], 2); // DocTypeReadVersion
+
+    // Segment Info
+    let mut info_body = Vec::new();
+    ebml_uint(&mut info_body, &[0x2A, 0xD7, 0xB1], 1_000_000); // TimestampScale = 1 ms
+    #[expect(clippy::cast_precision_loss, reason = "test fixture duration in ms")]
+    ebml_f64(&mut info_body, &[0x44, 0x89], duration_ms as f64);
+    ebml_bytes(&mut info_body, &[0x4D, 0x80], b"strikebrain"); // MuxingApp
+    ebml_bytes(&mut info_body, &[0x57, 0x41], b"strikebrain"); // WritingApp
+
+    let mut segment = Vec::new();
+    ebml_element(&mut segment, &[0x15, 0x49, 0xA9, 0x66], &info_body);
+    ebml_element(&mut segment, &[0x16, 0x54, 0xAE, 0x6B], tracks);
+    let rest = after_tracks(segment.len());
+    segment.extend(rest);
+
+    let mut out = Vec::new();
+    ebml_element(&mut out, &[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+    ebml_element(&mut out, &[0x18, 0x53, 0x80, 0x67], &segment);
+    out
+}
+
+/// Sound as `mkvmerge` lays it out: packets of 20 ms, eight laced into a
+/// block, a cluster every 960 ms and a cue for each.
+#[cfg(test)]
+pub(crate) fn laced_test_mkv(pcm_16k: &[i16]) -> Vec<u8> {
+    const PACKET: usize = 320;
+    const LACE: usize = 8;
+    const CLUSTER_MS: u64 = 960;
+    let clusters = pcm_16k.chunks(PACKET * LACE * 6).zip(0_u64..);
+    let clusters = clusters.map(|(sound, n)| {
+        let mut body = Vec::new();
+        ebml_uint(&mut body, &[0xE7], n * CLUSTER_MS);
+        let laces = sound.as_chunks::<{ PACKET * LACE }>().0.iter();
+        for (lace, start_ms) in laces.zip((0_i16..).step_by(160)) {
+            let mut block = vec![0x82];
+            block.extend(start_ms.to_be_bytes());
+            block.extend([0x84, 7]);
+            block.extend(lace.iter().flat_map(|sample| sample.to_le_bytes()));
+            ebml_bytes(&mut body, &[0xA3], &block);
+        }
+        let mut cluster = Vec::new();
+        ebml_element(&mut cluster, &[0x1F, 0x43, 0xB6, 0x75], &body);
+        cluster
+    });
+    let clusters: Vec<Vec<u8>> = clusters.collect();
+    let cues_at = |first: usize| {
+        let mut points = Vec::new();
+        let mut at = first as u64;
+        for (cluster, n) in clusters.iter().zip(0_u64..) {
+            let mut place = Vec::new();
+            ebml_uint(&mut place, &[0xF7], 2);
+            ebml_bytes(&mut place, &[0xF1], &at.to_be_bytes());
+            let mut point = Vec::new();
+            ebml_uint(&mut point, &[0xB3], n * CLUSTER_MS);
+            ebml_element(&mut point, &[0xB7], &place);
+            ebml_element(&mut points, &[0xBB], &point);
+            at += cluster.len() as u64;
+        }
+        let mut cues = Vec::new();
+        ebml_element(&mut cues, &[0x1C, 0x53, 0xBB, 0x6B], &points);
+        cues
+    };
+    let tracks = build_test_mkv_tracks(16, 16, Some(20));
+    let duration_ms = clusters.len() as u64 * CLUSTER_MS;
+    test_mkv(duration_ms, &tracks, |from| {
+        let cues = cues_at(from + cues_at(from).len());
+        [cues, clusters.concat()].concat()
+    })
+}
+
+#[cfg(test)]
+fn build_test_mkv_tracks(width: u32, height: u32, audio_packet_ms: Option<u64>) -> Vec<u8> {
     let mut video_settings = Vec::new();
     ebml_uint(&mut video_settings, &[0xB0], u64::from(width));
     ebml_uint(&mut video_settings, &[0xBA], u64::from(height));
@@ -1508,7 +1585,7 @@ fn build_test_mkv_tracks(width: u32, height: u32, with_audio: bool) -> Vec<u8> {
     let mut tracks_body = Vec::new();
     ebml_element(&mut tracks_body, &[0xAE], &video_track);
 
-    if with_audio {
+    if let Some(packet_ms) = audio_packet_ms {
         let mut audio_settings = Vec::new();
         ebml_f64(&mut audio_settings, &[0xB5], 16_000.0);
         ebml_uint(&mut audio_settings, &[0x9F], 1);
@@ -1519,6 +1596,7 @@ fn build_test_mkv_tracks(width: u32, height: u32, with_audio: bool) -> Vec<u8> {
         ebml_uint(&mut audio_track, &[0x73, 0xC5], 2);
         ebml_uint(&mut audio_track, &[0x83], 2);
         ebml_bytes(&mut audio_track, &[0x86], b"A_PCM/INT/LIT");
+        ebml_uint(&mut audio_track, &[0x23, 0xE3, 0x83], packet_ms * 1_000_000);
         ebml_element(&mut audio_track, &[0xE1], &audio_settings);
         ebml_element(&mut tracks_body, &[0xAE], &audio_track);
     }
@@ -1570,6 +1648,7 @@ fn ebml_f64(out: &mut Vec<u8>, id: &[u8], val: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::decode::mp4_box;
     use image::Rgb;
     use std::process::{Command, Stdio};
 
@@ -1637,6 +1716,7 @@ mod tests {
         assert!(p1[1] > 170 && p1[0] < 80);
         assert!(p2[2] > 180 && p2[0] < 80);
 
+        assert!(soundtrack(&path, &meta, &AtomicBool::new(true)).is_none());
         // Full Stage preview also decodes the embedded audio track cleanly.
         let preview = decode_video_preview(&path, &AtomicBool::new(false)).unwrap();
         assert_eq!(preview.frames.len(), 4);
@@ -1646,19 +1726,30 @@ mod tests {
 
     #[test]
     fn yuv_bt709_conversion_maps_luma_and_chroma_accurately() {
-        let frame = H264Frame {
-            width: 4,
-            height: 4,
-            y: vec![235; 16], // BT.709 peak white
-            u: vec![128; 4],
-            v: vec![128; 4],
-            pic_order_cnt: 0,
-            chroma_format: ChromaFormat::Yuv420,
-            bit_depth: 8,
-        };
-        let rgb = yuv_frame_to_rgb(&frame);
-        let p = rgb.get_pixel(1, 1);
-        assert!(p[0] >= 250 && p[1] >= 250 && p[2] >= 250, "got {p:?}");
+        for (yuv, rgb) in [
+            ([235, 128, 128], [255, 255, 255]),
+            ([16, 128, 128], [0, 0, 0]),
+            ([63, 102, 240], [255, 0, 0]),
+            ([173, 42, 26], [0, 255, 0]),
+            ([32, 240, 118], [0, 0, 255]),
+        ] {
+            let [y, u, v] = yuv;
+            let frame = H264Frame {
+                width: 4,
+                height: 4,
+                y: vec![y; 16],
+                u: vec![u; 4],
+                v: vec![v; 4],
+                pic_order_cnt: 0,
+                chroma_format: ChromaFormat::Yuv420,
+                bit_depth: 8,
+            };
+            for image in [yuv_frame_to_rgb(&frame), yuv_frame_to_rgb_scaled(&frame, 2)] {
+                let shown = image.get_pixel(1, 1).0;
+                let off = shown.iter().zip(rgb).map(|(a, b)| a.abs_diff(b)).max();
+                assert!(off <= Some(3), "{yuv:?} shows as {shown:?}, not {rgb:?}");
+            }
+        }
     }
 
     #[test]
@@ -1741,7 +1832,7 @@ mod tests {
     #[test]
     fn bounded_frame_collector_enforces_frame_and_byte_budgets_incrementally() {
         // Each 100×100 RGB frame is 30,000 bytes; budget 150,000 bytes caps at 5 frames.
-        let mut collector = BoundedFrameCollector::new(96, 150_000);
+        let mut collector = BoundedCollector::new(96, 150_000);
         for i in 0..450u64 {
             collector.push(DecodedVideoFrame {
                 timestamp_ms: i * 33,
@@ -1766,6 +1857,22 @@ mod tests {
             "gaps in playback at {:?}",
             frames.iter().map(|f| f.timestamp_ms).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn packets_kept_for_a_preview_stay_within_the_byte_budget() {
+        let mut collector = BoundedCollector::new(96, 1_000);
+        let packet = |timestamp_ms, len| JpegPacket {
+            timestamp_ms,
+            data: vec![0; len].into(),
+        };
+        for i in 0..90 {
+            collector.push(packet(i * 33, 300));
+            assert!(collector.retained_bytes <= 1_000);
+        }
+        collector.push(packet(5_000, 1_001));
+        let kept: Vec<_> = collector.finish().iter().map(|p| p.timestamp_ms).collect();
+        assert_eq!((kept.len(), kept[0], kept[2]), (3, 0, 89 * 33));
     }
 
     #[test]
@@ -1863,6 +1970,27 @@ mod tests {
         let (meta, frames) = extract_sampled_frames(&mov, 4, 96, &cancel).unwrap();
         assert_eq!((meta.width, meta.height), (96, 64));
         assert!(!frames.is_empty());
+    }
+
+    #[test]
+    fn a_turned_clip_read_by_ffmpeg_has_the_size_it_shows_when_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let level = dir.path().join("level.mov");
+        let turned = dir.path().join("turned.mov");
+        let source = "testsrc2=size=96x64:rate=10:duration=1";
+        let copied = level.to_string_lossy().into_owned();
+        let turn = ["-display_rotation", "90", "-i", &copied, "-c", "copy"];
+        if !generate(&level, &["-f", "lavfi", "-i", source, "-c:v", "prores_ks"])
+            || !generate(&turned, &turn)
+        {
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        let probed = probe_video_metadata(&turned, &cancel).unwrap();
+        assert_eq!((probed.width, probed.height), (64, 96));
+        let (meta, frames) = extract_sampled_frames(&turned, 1, 96, &cancel).unwrap();
+        assert_eq!((meta.width, meta.height), (64, 96));
+        assert_eq!(frames[0].image.dimensions(), (64, 96));
     }
 
     #[test]
@@ -2003,6 +2131,64 @@ mod tests {
             p_end[2] > 180 && p_end[0] < 80,
             "end should be blue: {p_end:?}"
         );
+    }
+
+    fn turned_movie(quarter_turns: usize) -> Vec<u8> {
+        const ONE: i32 = 0x0001_0000;
+        let [a, b, c, d] = [
+            [ONE, 0, 0, ONE],
+            [0, ONE, -ONE, 0],
+            [-ONE, 0, 0, -ONE],
+            [0, -ONE, ONE, 0],
+        ][quarter_turns];
+        let matrix = [a, b, 0, c, d, 0, 0, 0, 0x4000_0000].map(i32::to_be_bytes);
+        let header = mp4_box(*b"tkhd", &[&[0; 40], matrix.as_flattened(), &[0; 8]]);
+        let handler = mp4_box(*b"hdlr", &[&[0; 8], b"vide", &[0; 13]]);
+        let media = mp4_box(*b"mdia", &[&handler]);
+        mp4_box(*b"moov", &[&mp4_box(BOX_TRACK, &[&header, &media])])
+    }
+
+    #[test]
+    fn a_turn_is_read_from_the_boxes_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phone.mov");
+        for (quarter_turns, degrees) in [(0, 0), (1, 90), (2, 180), (3, 270)] {
+            let file = [mp4_box(*b"free", &[&[0; 5]]), turned_movie(quarter_turns)].concat();
+            std::fs::write(&path, file).unwrap();
+            assert_eq!(mp4_rotation_degrees(&path), degrees);
+        }
+    }
+
+    #[test]
+    fn a_box_whose_size_wraps_around_ends_the_search_for_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crafted.mkv");
+        let frames = [(0, solid_rgb(64, 48, [200, 40, 40]))];
+        write_test_mkv(&path, &frames, None).unwrap();
+        let wrapping = (u64::MAX - 15).to_be_bytes();
+        let crafted = [
+            &*mp4_box(*b"free", &[&[0; 8]]),
+            &1u32.to_be_bytes(),
+            b"free",
+            &wrapping,
+            &std::fs::read(&path).unwrap(),
+        ]
+        .concat();
+        std::fs::write(&path, crafted).unwrap();
+        let (_, decoded) = extract_sampled_frames(&path, 1, 64, &AtomicBool::new(false)).unwrap();
+        assert_eq!(decoded.len(), 1);
+    }
+
+    #[test]
+    fn boxes_beyond_any_real_file_end_the_search_for_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxes.mov");
+        let empty = mp4_box(*b"free", &[]);
+        let turned = |boxes: usize| [empty.repeat(boxes), turned_movie(1)].concat();
+        std::fs::write(&path, turned(200)).unwrap();
+        assert_eq!(mp4_rotation_degrees(&path), 90);
+        std::fs::write(&path, turned(200_000)).unwrap();
+        assert_eq!(mp4_rotation_degrees(&path), 0);
     }
 
     #[test]

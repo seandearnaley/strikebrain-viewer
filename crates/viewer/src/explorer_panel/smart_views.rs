@@ -1,8 +1,6 @@
-//! Quiet collapsible **Smart Views** section rendered in the Explorer sidebar
-//! only when at least one semantic search view is pinned (`STR-69`).
-//!
-//! When no views are pinned, renders nothing so the default sidebar remains
-//! visually identical.
+//! Quiet collapsible **Smart Views** and **Concepts** sections, each rendered
+//! in the Explorer sidebar only while it holds something: a pinned search
+//! (`STR-69`) or a trained concept (`STR-106`).
 
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -48,6 +46,7 @@ impl ExplorerPanel {
             .test_support()
             .role(Role::Button)
             .aria_label("Smart Views")
+            .aria_expanded(!collapsed)
             .w_full()
             .h_7()
             .px_2()
@@ -98,6 +97,7 @@ impl ExplorerPanel {
             v_flex()
                 .id("smart-view-rows")
                 .test_support()
+                .role(Role::List)
                 .w_full()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -282,6 +282,7 @@ impl ExplorerPanel {
             .test_support()
             .role(Role::Button)
             .aria_label("Concepts")
+            .aria_expanded(!collapsed)
             .w_full()
             .h_7()
             .px_2()
@@ -332,6 +333,7 @@ impl ExplorerPanel {
             v_flex()
                 .id("concept-rows")
                 .test_support()
+                .role(Role::List)
                 .w_full()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -629,6 +631,7 @@ mod tests {
                 w.find("smart-view-rows").bounds(),
             );
             assert!(rows.bottom() <= section.bottom());
+            assert_eq!(w.find("smart-views-toggle").expanded(), Some(true));
             let first = w.find(("smart-view", 0usize)).bounds();
             assert_eq!(first.size.height, px(28.), "rows scroll, not shrink");
             let last = ("smart-view", 11usize);
@@ -641,43 +644,84 @@ mod tests {
             w.render_frame(cx);
             let row = w.find(last);
             assert!(row.visible() && row.bounds().bottom() <= section.bottom());
+            w.click("smart-views-toggle", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("smart-views-toggle").expanded(), Some(false));
         })
         .unwrap();
     }
 
-    /// The rename's input held keyboard focus and is gone. The window's
-    /// commands reach the app all the same.
-    #[gpui_kit::test]
-    fn finishing_a_rename_leaves_the_keyboard_with_the_window(cx: &mut TestAppContext) {
-        let (_dir, _state_dir, _state_path, handle, view) = open_smart_view_workspace(cx);
-        let (explorer, state) =
-            cx.read_entity(&view, |v, _| (v.explorer().clone(), v.state().clone()));
-        let id = state.update(cx, |state, cx| {
-            state.pin_smart_view(
-                crate::SavedSmartView {
-                    query: "sunset".into(),
-                    ..crate::SavedSmartView::default()
-                },
-                cx,
-            );
-            state.smart_views()[0].id.clone()
-        });
-        for key in ["enter", "escape"] {
+    /// Opens a rename, types a name and presses Enter or Esc, twice over. The
+    /// rename's input held keyboard focus and is gone: the window's commands
+    /// reach the app all the same.
+    fn rename_twice(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        (row, input): (&'static str, &'static str),
+        rename: impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App),
+    ) {
+        for (typed, key) in [("Golden Hour", "enter"), ("Dusk", "escape")] {
             cx.update_window(handle, |_, w, cx| {
-                explorer.update(cx, |panel, cx| {
-                    panel.begin_smart_view_rename(id.clone(), "sunset".into(), w, cx);
-                });
+                rename(w, cx);
                 w.render_frame(cx);
+                assert!(w.find(input).visible());
+                w.input(typed, cx);
                 w.press(key, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, w, cx| {
                 w.render_frame(cx);
+                assert!(w.try_find(input).is_none(), "{key} ends it");
+                assert_eq!(w.find((row, 0usize)).label(), Some("Golden Hour"), "{key}");
                 assert!(
                     w.is_action_available(&crate::keys::FocusFilter, cx),
                     "{key}"
                 );
             })
             .unwrap();
-            cx.run_until_parked();
         }
+    }
+
+    #[gpui_kit::test]
+    fn enter_saves_a_new_name_and_escape_keeps_the_old_one(cx: &mut TestAppContext) {
+        let (_dir, _state_dir, _state_path, handle, view) = open_smart_view_workspace(cx);
+        let (explorer, state) =
+            cx.read_entity(&view, |v, _| (v.explorer().clone(), v.state().clone()));
+        let (pinned, concept) = state.update(cx, |state, cx| {
+            let view = crate::SavedSmartView {
+                query: "sunset".into(),
+                ..crate::SavedSmartView::default()
+            };
+            state.pin_smart_view(view, cx);
+            let concept = crate::SavedConcept {
+                name: "warm".into(),
+                positives: vec!["warm_sunset.txt".into()],
+                ..crate::SavedConcept::default()
+            };
+            let concept = state.save_concept(concept, cx).unwrap();
+            (state.smart_views()[0].id.clone(), concept)
+        });
+        rename_twice(
+            cx,
+            handle,
+            ("smart-view", "smart-view-rename-input"),
+            |w, cx| {
+                explorer.update(cx, |panel, cx| {
+                    panel.begin_smart_view_rename(pinned.clone(), "sunset".into(), w, cx);
+                });
+            },
+        );
+        rename_twice(
+            cx,
+            handle,
+            ("concept-row", "concept-rename-input"),
+            |w, cx| {
+                explorer.update(cx, |panel, cx| {
+                    panel.begin_concept_rename(concept.clone(), "warm".into(), w, cx);
+                });
+            },
+        );
     }
 
     #[gpui_kit::test]

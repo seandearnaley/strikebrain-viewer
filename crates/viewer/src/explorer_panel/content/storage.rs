@@ -13,8 +13,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, TestSupportExt as _, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 
 use super::ExplorerPanel;
@@ -35,6 +36,18 @@ pub(super) enum Settings {
     Reading,
     Storage(Storage),
     Error(String),
+}
+
+impl Settings {
+    pub(super) fn forget_verifying(&mut self) {
+        if let Self::Storage(storage) = self {
+            for state in [&mut storage.model_verify, &mut storage.media_verify] {
+                if *state == VerifyState::Verifying {
+                    *state = VerifyState::Idle;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -224,22 +237,12 @@ impl ExplorerPanel {
         if self.content.search_settings.profile == profile {
             return;
         }
-        self.content.stop_verify();
         self.content.stop_download();
         let barrier = Self::stop_search(cx);
         self.reset_library_for_profile_switch();
         self.content.search_settings.profile = profile;
         self.content.configured_profile = Some(profile);
-        self.content.installed = self
-            .content
-            .store
-            .as_deref()
-            .is_some_and(|dir| search::installed(dir, profile));
-        self.content.media_installed = self
-            .content
-            .store
-            .as_deref()
-            .is_some_and(|dir| search::media_installed(dir, profile));
+        self.content.read_installed();
         self.state.update(cx, |_, cx| cx.notify());
         self.emit_model_state(cx);
         cx.emit(super::IndexEvent::Reconciled(
@@ -299,6 +302,8 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
+        self.content.stop_verify();
+        self.content.library.begin_reload();
         let settings = self.content.search_settings;
         let thumb_dir = self.content.thumbnail_cache_dir.clone();
         self.content.settings_generation += 1;
@@ -310,12 +315,13 @@ impl ExplorerPanel {
 
         let task = cx.background_spawn(async move {
             barrier.wait_all();
-            search::unload_store(&dir);
+            search::unload_replaced(&dir, settings);
             Storage::read(&dir, settings, thumb_dir.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let storage = task.await;
             let _alive = this.update(cx, |this, cx| {
+                this.content.library.end_reload();
                 this.schedule_library(cx);
                 if this.content.settings.is_none() || this.content.settings_generation != generation
                 {
@@ -345,6 +351,7 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
+        self.content.stop_verify();
         let settings = self.content.search_settings;
         let profile = settings.profile;
         let thumb_dir = self.content.thumbnail_cache_dir.clone();
@@ -660,6 +667,17 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
+    fn file_status(id: &'static str, status: String, color: Hsla) -> impl IntoElement {
+        div()
+            .id(id)
+            .test_support()
+            .role(Role::Status)
+            .aria_label(status.clone())
+            .text_xs()
+            .text_color(color)
+            .child(status)
+    }
+
     fn model_controls(&self, panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let profile = storage.settings.profile;
@@ -720,14 +738,14 @@ impl ExplorerPanel {
                 ModelStatus::Damaged => ("Model files incomplete or damaged".into(), theme.warning),
                 ModelStatus::Missing => (
                     format!(
-                        "{} MB download · {planned_modalities}",
-                        download_bytes.div_ceil(1_000_000)
+                        "{} download · {planned_modalities}",
+                        explorer::format_size(download_bytes)
                     ),
                     theme.muted_foreground,
                 ),
             }
         };
-        let actions = Self::model_actions(panel, storage, core_bytes, downloading);
+        let actions = self.model_actions(panel, storage, core_bytes, downloading);
         h_flex()
             .items_center()
             .justify_between()
@@ -738,73 +756,70 @@ impl ExplorerPanel {
                     .flex_1()
                     .gap_0p5()
                     .child(format!("EmbeddingGemma 2 · {}", profile.label()))
-                    .child(div().text_xs().text_color(detail_color).child(detail)),
+                    .child(Self::file_status("model-status", detail, detail_color)),
             )
             .child(actions)
             .into_any_element()
     }
 
+    fn close_and_download_button(
+        &self,
+        panel: &Entity<Self>,
+        id: &'static str,
+        label: &'static str,
+        start: fn(&mut Self, &mut Context<Self>),
+    ) -> Button {
+        let panel = panel.clone();
+        Button::new(id)
+            .small()
+            .label(label)
+            .disabled(self.content.is_downloading())
+            .on_click(move |_, window, cx| {
+                panel.update(cx, |this, cx| {
+                    this.close_settings(cx);
+                    start(this, cx);
+                });
+                window.close_dialog(cx);
+            })
+    }
+
+    fn repair_button(&self, panel: &Entity<Self>, is_media: bool) -> Button {
+        let (id, label, start): (_, _, fn(&mut Self, &mut Context<Self>)) = if is_media {
+            (
+                "repair-media",
+                "Repair Media Encoder",
+                Self::start_media_repair,
+            )
+        } else {
+            ("repair-model", "Repair Model", Self::start_model_repair)
+        };
+        self.close_and_download_button(panel, id, label, start)
+            .primary()
+    }
+
     fn verify_or_repair_button(
+        &self,
         panel: &Entity<Self>,
         state: &VerifyState,
         is_media: bool,
     ) -> Option<Button> {
-        let verify_id = if is_media {
+        let verify = Button::new(if is_media {
             "verify-media"
         } else {
             "verify-model"
-        };
-        let repair_id = if is_media {
-            "repair-media"
-        } else {
-            "repair-model"
-        };
-        let repair_label = if is_media {
-            "Repair Media"
-        } else {
-            "Repair Model"
-        };
+        })
+        .ghost()
+        .small();
         match state {
-            VerifyState::Corrupted => {
-                let repair_panel = panel.clone();
-                Some(
-                    Button::new(repair_id)
-                        .small()
-                        .primary()
-                        .label(repair_label)
-                        .on_click(move |_, window, cx| {
-                            repair_panel.update(cx, |this, cx| {
-                                this.content.settings = None;
-                                if is_media {
-                                    this.start_media_repair(cx);
-                                } else {
-                                    this.start_model_repair(cx);
-                                }
-                            });
-                            window.close_dialog(cx);
-                        }),
-                )
-            }
-            VerifyState::Verifying => Some(
-                Button::new(verify_id)
-                    .ghost()
-                    .small()
-                    .disabled(true)
-                    .label("Verifying…"),
-            ),
+            VerifyState::Corrupted => Some(self.repair_button(panel, is_media)),
+            VerifyState::Verifying => Some(verify.disabled(true).label("Verifying…")),
             VerifyState::Idle | VerifyState::Error(_) => {
                 let verify_panel = panel.clone();
-                Some(
-                    Button::new(verify_id)
-                        .ghost()
-                        .small()
-                        .label("Verify")
-                        .on_click(move |_, _, cx| {
-                            verify_panel.update(cx, |this, cx| {
-                                this.verify_installed_asset(is_media, cx);
-                            });
-                        }),
-                )
+                Some(verify.label("Verify").on_click(move |_, _, cx| {
+                    verify_panel.update(cx, |this, cx| {
+                        this.verify_installed_asset(is_media, cx);
+                    });
+                }))
             }
             VerifyState::Verified => None,
         }
@@ -822,6 +837,7 @@ impl ExplorerPanel {
     }
 
     fn model_actions(
+        &self,
         panel: &Entity<Self>,
         storage: &Storage,
         core_bytes: u64,
@@ -836,11 +852,7 @@ impl ExplorerPanel {
         match storage.model {
             ModelStatus::Installed => {
                 actions = actions
-                    .children(Self::verify_or_repair_button(
-                        panel,
-                        &storage.model_verify,
-                        false,
-                    ))
+                    .children(self.verify_or_repair_button(panel, &storage.model_verify, false))
                     .child(Self::confirm_remove(
                         panel,
                         Remove::Model,
@@ -850,47 +862,27 @@ impl ExplorerPanel {
                     ));
             }
             ModelStatus::Damaged => {
-                let repair_panel = panel.clone();
-                actions = actions
-                    .child(
-                        Button::new("repair-model")
-                            .small()
-                            .primary()
-                            .label("Repair Model")
-                            .on_click(move |_, window, cx| {
-                                repair_panel.update(cx, |this, cx| {
-                                    this.content.settings = None;
-                                    this.start_model_repair(cx);
-                                });
-                                window.close_dialog(cx);
-                            }),
-                    )
-                    .child(Self::confirm_remove(
-                        panel,
-                        Remove::Model,
-                        "Remove Damaged Files",
-                        0,
-                        "remove-model",
-                    ));
+                actions =
+                    actions
+                        .child(self.repair_button(panel, false))
+                        .child(Self::confirm_remove(
+                            panel,
+                            Remove::Model,
+                            "Remove Damaged Files",
+                            0,
+                            "remove-model",
+                        ));
             }
             ModelStatus::Missing => {
-                let start_panel = panel.clone();
+                let label = if storage.partial == 0 {
+                    "Download Model"
+                } else {
+                    "Resume Download"
+                };
+                let start = Self::start_model_download;
                 actions = actions.child(
-                    Button::new("search-start")
-                        .small()
-                        .primary()
-                        .label(if storage.partial == 0 {
-                            "Download Model"
-                        } else {
-                            "Resume Download"
-                        })
-                        .on_click(move |_, window, cx| {
-                            start_panel.update(cx, |this, cx| {
-                                this.content.settings = None;
-                                this.start_model_download(cx);
-                            });
-                            window.close_dialog(cx);
-                        }),
+                    self.close_and_download_button(panel, "search-start", label, start)
+                        .primary(),
                 );
                 if storage.partial > 0 {
                     actions = actions.child(Self::confirm_remove(
@@ -907,6 +899,7 @@ impl ExplorerPanel {
     }
 
     fn media_actions(
+        &self,
         panel: &Entity<Self>,
         storage: &Storage,
         total: u64,
@@ -921,67 +914,43 @@ impl ExplorerPanel {
         match storage.media {
             ModelStatus::Installed => {
                 actions = actions
-                    .children(Self::verify_or_repair_button(
-                        panel,
-                        &storage.media_verify,
-                        true,
-                    ))
+                    .children(self.verify_or_repair_button(panel, &storage.media_verify, true))
                     .child(Self::confirm_remove(
                         panel,
                         Remove::Media,
-                        "Remove Media",
+                        "Remove Media Encoder",
                         total,
                         "remove-media",
                     ));
             }
             ModelStatus::Damaged => {
-                let repair_panel = panel.clone();
-                actions = actions
-                    .child(
-                        Button::new("repair-media")
-                            .small()
-                            .primary()
-                            .label("Repair Media")
-                            .on_click(move |_, window, cx| {
-                                repair_panel.update(cx, |this, cx| {
-                                    this.content.settings = None;
-                                    this.start_media_repair(cx);
-                                });
-                                window.close_dialog(cx);
-                            }),
-                    )
-                    .child(Self::confirm_remove(
-                        panel,
-                        Remove::Media,
-                        "Remove Damaged Media",
-                        0,
-                        "remove-media",
-                    ));
+                actions =
+                    actions
+                        .child(self.repair_button(panel, true))
+                        .child(Self::confirm_remove(
+                            panel,
+                            Remove::Media,
+                            "Remove Damaged Files",
+                            0,
+                            "remove-media",
+                        ));
             }
             ModelStatus::Missing => {
-                let start_panel = panel.clone();
+                let label = if storage.media_partial == 0 {
+                    "Download Media Encoder"
+                } else {
+                    "Resume Download"
+                };
+                let start = Self::start_media_download;
                 actions = actions.child(
-                    Button::new("download-media")
-                        .small()
-                        .ghost()
-                        .label(if storage.media_partial == 0 {
-                            "Download Media"
-                        } else {
-                            "Resume Media"
-                        })
-                        .on_click(move |_, window, cx| {
-                            start_panel.update(cx, |this, cx| {
-                                this.content.settings = None;
-                                this.start_media_download(cx);
-                            });
-                            window.close_dialog(cx);
-                        }),
+                    self.close_and_download_button(panel, "download-media", label, start)
+                        .ghost(),
                 );
                 if storage.media_partial > 0 {
                     actions = actions.child(Self::confirm_remove(
                         panel,
                         Remove::MediaPartial,
-                        "Discard Media Download",
+                        "Discard Download",
                         storage.media_partial,
                         "discard-media-part",
                     ));
@@ -1026,12 +995,12 @@ impl ExplorerPanel {
                     ("Media encoder incomplete or damaged".into(), theme.warning)
                 }
                 ModelStatus::Missing => (
-                    format!("{} MB download", total.div_ceil(1_000_000)),
+                    format!("{} download", explorer::format_size(total)),
                     theme.muted_foreground,
                 ),
             }
         };
-        let actions = Self::media_actions(panel, storage, total, downloading);
+        let actions = self.media_actions(panel, storage, total, downloading);
         h_flex()
             .items_center()
             .justify_between()
@@ -1041,8 +1010,8 @@ impl ExplorerPanel {
                     .min_w_0()
                     .flex_1()
                     .gap_0p5()
-                    .child("Media encoder")
-                    .child(div().text_xs().text_color(detail_color).child(detail)),
+                    .child("Media Encoder")
+                    .child(Self::file_status("media-status", detail, detail_color)),
             )
             .child(actions)
             .into_any_element()
@@ -1060,7 +1029,7 @@ pub(super) fn open_confirm_dialog(
 ) {
     let (description, ok_text): (&'static str, &'static str) = match action {
         Remove::Model => (
-            "Search will need a new download. Folder indexes are kept.",
+            "Semantic search needs the model downloaded again. Folder indexes are kept.",
             "Remove",
         ),
         Remove::Media => (
@@ -1069,10 +1038,10 @@ pub(super) fn open_confirm_dialog(
         ),
         Remove::Index(_) => (
             "Automatic indexing resumes when this folder is reopened.",
-            "Remove",
+            "Delete",
         ),
         Remove::Partial | Remove::MediaPartial => {
-            ("Saved download progress will be discarded.", "Remove")
+            ("Saved download progress will be discarded.", "Discard")
         }
         Remove::Thumbnails => ("Thumbnails regenerate when folders are browsed.", "Clear"),
     };
@@ -1095,4 +1064,125 @@ pub(super) fn open_confirm_dialog(
                 true
             })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt as _;
+
+    use super::super::tests::{MEDIA, MODEL_AND_MEDIA, Opened, download_nothing};
+    use super::*;
+
+    fn shown(panel: &mut ExplorerPanel) -> &mut Storage {
+        match &mut panel.content.settings {
+            Some(Settings::Storage(storage)) => storage,
+            _ => panic!("Index Settings holds what it read"),
+        }
+    }
+
+    fn open_settings(app: &Opened, cx: &mut TestAppContext) {
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("index-settings", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+    }
+
+    #[gpui_kit::test]
+    fn index_settings_follow_a_download_that_ends_or_pauses(cx: &mut TestAppContext) {
+        let app = Opened::downloading(cx, MODEL_AND_MEDIA);
+        open_settings(&app, cx);
+        app.panel.update(cx, |panel, cx| {
+            panel.content.library.paused = true;
+            assert_eq!(shown(panel).model, ModelStatus::Missing);
+            app.install_model();
+            let generation = panel.content.download_generation;
+            panel.download_event(generation, Ok(None), cx);
+        });
+        cx.run_until_parked();
+        app.panel.update(cx, |panel, _| {
+            assert_eq!(shown(panel).model, ModelStatus::Installed);
+        });
+
+        let app = Opened::downloading(cx, MODEL_AND_MEDIA);
+        open_settings(&app, cx);
+        app.panel.update(cx, |panel, cx| {
+            assert_eq!(shown(panel).partial, 0);
+            let partial = app.store.path().join("gguf-q8-6ea3e3a3.partial");
+            std::fs::create_dir(&partial).unwrap();
+            std::fs::write(partial.join("embeddinggemma-2-Q8_0.gguf.part"), "123").unwrap();
+            panel.cancel_model_download(cx);
+        });
+        cx.run_until_parked();
+        app.panel
+            .update(cx, |panel, _| assert_eq!(shown(panel).partial, 3));
+    }
+
+    #[gpui_kit::test]
+    fn a_model_has_one_size_before_and_after_its_download(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.panel.update(cx, |panel, _| {
+            panel.content.search_settings.media_enabled = false;
+        });
+        let status = |app: &Opened, cx: &mut TestAppContext| {
+            app.panel
+                .update(cx, |panel, cx| panel.storage_operation(None, cx));
+            cx.run_until_parked();
+            cx.update_window(app.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("model-status").label().map(str::to_owned)
+            })
+            .unwrap()
+        };
+        open_settings(&app, cx);
+        let before = "295.5 MB download · Text only";
+        assert_eq!(status(&app, cx).as_deref(), Some(before));
+        app.install_model();
+        let after = "Installed · 295.5 MB · Text only";
+        assert_eq!(status(&app, cx).as_deref(), Some(after));
+    }
+
+    #[gpui_kit::test]
+    fn one_model_file_is_verified_at_a_time(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.install_model();
+        app.install_media_encoder();
+        open_settings(&app, cx);
+        app.panel.update(cx, |panel, cx| {
+            panel.verify_installed_asset(false, cx);
+            assert_eq!(shown(panel).model_verify, VerifyState::Verifying);
+            panel.verify_installed_asset(true, cx);
+            assert_eq!(shown(panel).model_verify, VerifyState::Idle);
+            assert_eq!(shown(panel).media_verify, VerifyState::Verifying);
+
+            let hashing = panel.content.verify_cancel.clone().unwrap();
+            panel.storage_operation(Some(Remove::Media), cx);
+            assert!(hashing.load(Ordering::Relaxed), "its file is going");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn no_repair_is_offered_while_another_file_downloads(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.install_model();
+        open_settings(&app, cx);
+        let repairable = |app: &Opened, cx: &mut TestAppContext| {
+            app.panel.update(cx, |panel, cx| {
+                shown(panel).model_verify = VerifyState::Corrupted;
+                cx.notify();
+            });
+            cx.update_window(app.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("repair-model").disabled() != Some(true)
+            })
+            .unwrap()
+        };
+        assert!(repairable(&app, cx));
+        app.panel
+            .update(cx, |panel, _| download_nothing(panel, MEDIA));
+        assert!(!repairable(&app, cx));
+    }
 }

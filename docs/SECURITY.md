@@ -19,12 +19,13 @@ These principles define the threat model, trust boundaries, privacy rules, and v
 
 ### 2. Containment for Markdown and rich links
 - **Local links stay local:** Markdown links and embedded images resolve relative to the document on screen. Reject scheme escapes, foreign hosts, UNC network paths, and Windows drive-escaped paths that would trigger unintended disk or SMB reads.
+- **An SVG reads no other file:** Refuse an SVG, on the stage, in a thumbnail or in a document, that links to a file, and check the ones embedded in it the same way.
 - **External links only via validated schemes:** Hand off only safe web/mail schemes to OS handlers; never execute local binaries, scripts, or arbitrary URI schemes from document content.
 
 ### 3. Hard resource bounds against exhaustion
 Every untrusted read, decode, cache, and HTTP response carries explicit upper bounds enforced before unbounded allocation:
 
-- **File and buffer caps:** Bound text, Markdown, image, animation, audio (file size and decoded sample buffer), and video inputs; drop oversized or unrenderable items gracefully as unsupported or bounded previews rather than allocating without limit.
+- **File and buffer caps:** Bound text, Markdown, image, animation, audio (file size and decoded sample buffer), and video inputs, and check a picture's decoded size from its header before its pixels are read, stopping an animation whose frames pass the limit together; drop oversized or unrenderable items gracefully as unsupported or bounded previews rather than allocating without limit.
 - **Bounded concurrency and memory:** Cap concurrent thumbnail/decode slots, in-memory image/text/thumbnail/Atlas caches, and HTTP feed replies.
 - **Safe, atomic cache writes:** Write state files, thumbnails, model packs, and update downloads to temporary paths, verify/sync, and rename atomically. Cache cleanup touches only known cache keys and stale temporary files inside its own directory.
 

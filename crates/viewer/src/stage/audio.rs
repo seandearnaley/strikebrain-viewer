@@ -22,6 +22,7 @@ use gpui_kit::{
     canvas, div, point, prelude::*, px, size,
 };
 
+use crate::audio::resample::one_shot_frames;
 use crate::audio::{AudioEngine, DecodedAudio, WaveformPeaks, format_duration_ms};
 use crate::search::SemanticHeatmap;
 use crate::state::AppState;
@@ -94,22 +95,17 @@ impl AudioView {
         name: SharedString,
         file_size: u64,
         decoded: DecodedAudio,
-        start_ms: u64,
+        seek: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        let should_play = self.engine.auto_audition();
-        self.load_track(path, name, file_size, decoded, (start_ms, should_play), cx);
-    }
-
-    pub(crate) fn reload_paused(
-        &mut self,
-        path: Arc<Path>,
-        name: SharedString,
-        file_size: u64,
-        decoded: DecodedAudio,
-        cx: &mut Context<Self>,
-    ) {
-        self.load_track(path, name, file_size, decoded, (0, false), cx);
+        let reloads = self.path.as_ref() == Some(&path) && seek.is_none();
+        let start = if reloads {
+            let position = self.active_playback_ms().map_or(0, |(_, ms)| ms);
+            (position, self.is_playing())
+        } else {
+            (seek.unwrap_or(0), self.engine.auto_audition())
+        };
+        self.load_track(path, name, file_size, decoded, start, cx);
     }
 
     fn load_track(
@@ -243,6 +239,15 @@ impl AudioView {
         cx.notify();
     }
 
+    fn duration_ms(&self, decoded: &DecodedAudio) -> u64 {
+        let now = self.engine.snapshot();
+        if now.path == self.path {
+            now.duration_ms
+        } else {
+            decoded.playable_ms()
+        }
+    }
+
     fn start_playhead_ticker(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         self.playhead_task = Some(cx.spawn(async move |this, cx| {
@@ -296,11 +301,7 @@ impl AudioView {
             return;
         };
         let path = self.path.clone();
-        let duration_ms = if decoded.truncated {
-            decoded.playable_ms()
-        } else {
-            decoded.metadata.duration_ms
-        };
+        let duration_ms = self.duration_ms(&decoded);
         #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
@@ -363,11 +364,7 @@ impl Render for AudioView {
             .is_some_and(|p| snap.path.as_deref() == Some(p));
         let playing = is_active_track && snap.playing;
         let position_ms = if is_active_track { snap.position_ms } else { 0 };
-        let duration_ms = if decoded.truncated {
-            decoded.playable_ms()
-        } else {
-            meta.duration_ms
-        };
+        let duration_ms = self.duration_ms(decoded);
         let progress = if is_active_track {
             snap.progress()
         } else {
@@ -390,16 +387,7 @@ impl Render for AudioView {
         };
 
         let mut tech_specs: Vec<SharedString> = Vec::new();
-        if decoded.truncated && meta.duration_ms > duration_ms && duration_ms > 0 {
-            tech_specs.push(
-                format!(
-                    "Preview {} / {}",
-                    format_duration_ms(duration_ms, false),
-                    format_duration_ms(meta.duration_ms, false)
-                )
-                .into(),
-            );
-        } else if duration_ms > 0 {
+        if duration_ms > 0 {
             tech_specs.push(format_duration_ms(duration_ms, precise).into());
         }
         let sr = meta.sample_rate_label();
@@ -768,7 +756,7 @@ impl Render for AudioView {
                                                     .label(slice_label)
                                                     .small()
                                                     .primary()
-                                                    .tooltip("Find Similar to selected audio slice")
+                                                    .tooltip("Find Similar")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.search_selected_slice(cx);
                                                     })),
@@ -783,7 +771,7 @@ impl Render for AudioView {
                                                     .icon(Icon::new(AssetIcon::Scissors))
                                                     .small()
                                                     .compact()
-                                                    .tooltip("Select audio slice (or Shift-drag)")
+                                                    .tooltip("Select audio slice")
                                                     .accessibility_label("Select audio slice")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.slice_mode = !this.slice_mode;
@@ -798,7 +786,7 @@ impl Render for AudioView {
                                             row.child(slice_btn).child(
                                                 Button::new("stage-find-similar")
                                                     .icon(Icon::new(AssetIcon::Sparkles))
-                                                    .label("Similar")
+                                                    .label("Find Similar")
                                                     .small()
                                                     .ghost()
                                                     .tooltip("Find Similar")
@@ -1157,10 +1145,8 @@ fn paint_waveform_band(
 
 /// Extracts and resamples a normalized audio selection into 16 kHz mono 16-bit PCM.
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "audio slice frame indexing and 16-bit quantization"
+    reason = "16-bit quantization of clamped samples"
 )]
 fn extract_audio_slice_16k_i16(
     path: Option<&Path>,
@@ -1176,23 +1162,7 @@ fn extract_audio_slice_16k_i16(
         };
         crate::audio::decode::decode_mono_slice(path, start_ms, end_ms)?
     } else {
-        let ch = usize::from(decoded.metadata.channels.max(1));
-        let total_frames = decoded.samples.len() / ch;
-        if total_frames == 0 || decoded.metadata.sample_rate == 0 {
-            return Ok(Vec::new());
-        }
-        let s =
-            ((start_frac.clamp(0.0, 1.0) * total_frames as f32).floor() as usize).min(total_frames);
-        let e =
-            ((end_frac.clamp(0.0, 1.0) * total_frames as f32).ceil() as usize).min(total_frames);
-        if e <= s {
-            return Ok(Vec::new());
-        }
-        let inv_ch = 1.0 / (ch as f32);
-        let mono: Vec<f32> = decoded.samples[s * ch..e * ch]
-            .chunks_exact(ch)
-            .map(|frame| frame.iter().copied().sum::<f32>() * inv_ch)
-            .collect();
+        let mono = mix_slice_to_mono(decoded, start_frac, end_frac);
         (decoded.metadata.sample_rate, mono)
     };
     if mono.is_empty() || sr == 0 {
@@ -1208,10 +1178,48 @@ fn extract_audio_slice_16k_i16(
         .collect())
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "audio slice frame indexing"
+)]
+fn mix_slice_to_mono(decoded: &DecodedAudio, start_frac: f32, end_frac: f32) -> Vec<f32> {
+    let ch = usize::from(decoded.metadata.channels.max(1));
+    let total_frames = decoded.samples.len() / ch;
+    let start = (start_frac.clamp(0.0, 1.0) * total_frames as f32).floor() as usize;
+    let end = (end_frac.clamp(0.0, 1.0) * total_frames as f32).ceil() as usize;
+    let used = one_shot_frames(decoded.metadata.sample_rate);
+    let inv_ch = 1.0 / (ch as f32);
+    decoded
+        .samples
+        .chunks_exact(ch)
+        .take(end)
+        .skip(start)
+        .take(used)
+        .map(|frame| frame.iter().sum::<f32>() * inv_ch)
+        .collect()
+}
+
 #[cfg(test)]
 mod slice_tests {
     use super::*;
-    use crate::audio::decode::{decode_audio, decode_for_playback, write_test_wav};
+    use crate::audio::decode::{
+        decode_audio, decode_for_playback, decode_mono_slice, write_test_wav,
+    };
+
+    #[test]
+    fn no_more_of_a_slice_is_read_than_is_searched_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        write_test_wav(&path, 1_000, 1, &vec![900; 40_000], None, None).unwrap();
+        let (_, streamed) = decode_mono_slice(&path, 0, 40_000).unwrap();
+        assert_eq!(streamed.len(), 30_000);
+        let decoded = decode_audio(&path, 32).unwrap();
+        assert_eq!(mix_slice_to_mono(&decoded, 0.0, 1.0).len(), 30_000);
+        assert_eq!(mix_slice_to_mono(&decoded, 0.5, 0.75).len(), 10_000);
+        assert_eq!(mix_slice_to_mono(&decoded, 0.5, 0.5).len(), 0);
+    }
 
     #[test]
     fn extract_audio_slice_resamples_selected_window_to_16k_mono() {

@@ -25,16 +25,17 @@ use gpui_kit::{
 };
 
 use super::Load;
-use crate::audio::AudioEngine;
-use crate::explorer_panel::{IndexEvent, ModelDownloadState, WorkerDone};
+use crate::audio::{AudioEngine, Audition};
+use crate::explorer_panel::{DoneGuard, IndexEvent, ModelDownloadState, WorkerDone};
 use crate::keys::{
     CancelFilter, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, OpenTile, Present,
 };
+use crate::persist::SavedConcept;
 use crate::search::{
     self, Hit, HybridRequest, ModifiedFilter, Order, Query, ResultLimit, Results, SearchMode,
     SearchOptions, SearchScope, SearchSettings, SeedPolarity, SeedTerm, Sensitivity, SizeFilter,
-    graph::load_scope_centroids, slab::CentroidItem,
+    slab::CentroidItem, slab_cache,
 };
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::grid::Grid;
@@ -60,12 +61,14 @@ const MAX_RECENT_QUERIES: usize = 6;
 /// Maximum concurrent positive/negative semantic seeds in a single Stage Search query.
 const MAX_SEEDS: usize = 8;
 
+const NOT_INDEXED: &str = "Index example files before training a concept";
+
 /// Actions emitted by [`StageSearch`] up to [`crate::AppView`].
 pub(crate) enum StageSearchEvent {
     DownloadModel,
     DownloadMedia,
+    RetryDownload,
     CancelDownload,
-    OpenIndexSettings,
 }
 
 struct ThumbWant {
@@ -91,6 +94,10 @@ impl SearchJob {
     /// A worker handles multiple queries. Only the most recent one owns the UI.
     fn accepts(&self, results: &Results) -> bool {
         self.query == results.query
+    }
+
+    fn has_yet_to_answer_past(&self, results: &Results) -> bool {
+        !self.query.is_empty() && !self.accepts(results)
     }
 
     fn request(&mut self, query: &Query, immediate: bool) -> bool {
@@ -130,12 +137,36 @@ impl Drop for SearchJob {
     }
 }
 
-struct DoneGuard(Arc<WorkerDone>);
+#[derive(Default)]
+enum ResultVectors {
+    #[default]
+    Unread,
+    OfIndexed(HashMap<PathBuf, CentroidItem>),
+    NothingIndexed,
+    Unreadable,
+}
 
-impl Drop for DoneGuard {
-    fn drop(&mut self) {
-        self.0.mark_done();
+impl ResultVectors {
+    fn group_alike(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::OfIndexed(vectors), Self::OfIndexed(others)) => {
+                let bits = |item: &CentroidItem| item.centroid.map(f32::to_bits);
+                vectors.len() == others.len()
+                    && vectors
+                        .iter()
+                        .all(|(path, item)| others.get(path).map(bits) == Some(bits(item)))
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Freshness {
+    #[default]
+    Fresh,
+    Refreshing,
+    Stale,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,8 +211,7 @@ pub(crate) struct StageSearch {
     store: Option<PathBuf>,
     settings: SearchSettings,
     audio_engine: AudioEngine,
-    audition_path: Option<Arc<Path>>,
-    audition_task: Option<Task<()>>,
+    audition: Audition,
     focus_handle: FocusHandle,
     input: Entity<InputState>,
     /// Active positive (`+`) and negative (`−`) example seeds for cross-modal
@@ -197,11 +227,8 @@ pub(crate) struct StageSearch {
     order: Order,
     layout: SearchLayout,
     groups: Groups,
-    centroids: Arc<HashMap<PathBuf, CentroidItem>>,
-    centroid_key: Option<(Vec<PathBuf>, crate::ModelProfile, u64)>,
-    centroid_index_rev: u64,
-    centroid_gen: u64,
-    centroid_task: Option<Task<()>>,
+    vectors: ResultVectors,
+    vector_task: Option<Task<()>>,
     recent_queries: Vec<String>,
     scroll: UniformListScrollHandle,
     grid: Option<Grid>,
@@ -215,6 +242,7 @@ pub(crate) struct StageSearch {
     results: Results,
     visible: Vec<Hit>,
     selected: Option<usize>,
+    chosen_by_person: Option<PathBuf>,
     ring: bool,
     hovered: Option<usize>,
     /// Active hover-scrubbing `(card_index, frame_index)` for video search cards.
@@ -225,7 +253,7 @@ pub(crate) struct StageSearch {
     phase1_task: Option<Task<()>>,
     phase1_cancel: Arc<AtomicBool>,
     memory_fts: Arc<Mutex<search::fts::MemoryFts>>,
-    workspace_dirty: bool,
+    freshness: Freshness,
     search_generation: u64,
     last_tree_generation: u64,
     last_roots: Vec<PathBuf>,
@@ -305,9 +333,8 @@ impl StageSearch {
             state,
             store,
             settings,
+            audition: Audition::new(audio_engine.clone()),
             audio_engine,
-            audition_path: None,
-            audition_task: None,
             focus_handle: cx.focus_handle(),
             input,
             seeds: Vec::new(),
@@ -319,11 +346,8 @@ impl StageSearch {
             order: Order::Relevance,
             layout: SearchLayout::Grid,
             groups: Groups::default(),
-            centroids: Arc::new(HashMap::new()),
-            centroid_key: None,
-            centroid_index_rev: 0,
-            centroid_gen: 0,
-            centroid_task: None,
+            vectors: ResultVectors::default(),
+            vector_task: None,
             recent_queries: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             grid: None,
@@ -337,6 +361,7 @@ impl StageSearch {
             results: Results::default(),
             visible: Vec::new(),
             selected: None,
+            chosen_by_person: None,
             ring: false,
             hovered: None,
             scrub: None,
@@ -346,7 +371,7 @@ impl StageSearch {
             phase1_task: None,
             phase1_cancel: Arc::new(AtomicBool::new(false)),
             memory_fts: Arc::new(Mutex::new(search::fts::MemoryFts::new())),
-            workspace_dirty: false,
+            freshness: Freshness::default(),
             search_generation: 0,
             last_tree_generation,
             last_roots,
@@ -372,7 +397,7 @@ impl StageSearch {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
-        let stale = std::mem::take(&mut self.workspace_dirty);
+        let stale = self.freshness == Freshness::Stale;
         if stale || (self.has_active_query(cx) && self.job.is_none() && self.phase1_task.is_none())
         {
             self.run_search(cx);
@@ -406,7 +431,8 @@ impl StageSearch {
     /// Synchronizes active similarity seeds when Back/Forward history jumps
     /// between different `Step::Search` entries.
     pub(crate) fn sync_seeds_from_history(&mut self, seeds: Vec<SeedTerm>, cx: &mut Context<Self>) {
-        if self.seeds != seeds {
+        let left_concept = self.active_concept_id.take().is_some();
+        if left_concept || self.seeds != seeds {
             self.seeds = seeds;
             self.scroll_to_top();
             self.run_search_with(true, true, cx);
@@ -485,6 +511,9 @@ impl StageSearch {
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
                     for path in paths.paths() {
+                        if self.seeds.len() >= MAX_SEEDS {
+                            break;
+                        }
                         if !path.is_file() {
                             continue;
                         }
@@ -557,6 +586,7 @@ impl StageSearch {
         self.visible.clear();
         self.groups.forget();
         self.selected = None;
+        self.chosen_by_person = None;
         self.hovered = None;
         self.scrub = None;
         self.scroll_to_top();
@@ -586,6 +616,7 @@ impl StageSearch {
         self.options = SearchOptions::default();
         self.order = Order::Relevance;
         self.groups.set_mode(ResultGrouping::None);
+        self.read_vectors(cx);
         self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
@@ -726,6 +757,13 @@ impl StageSearch {
         self.recent_queries.truncate(MAX_RECENT_QUERIES);
     }
 
+    pub(super) fn fits_a_smart_view(&self) -> bool {
+        self.active_concept_id.is_none()
+            && self.seeds.iter().all(
+                |term| matches!(&term.target, search::SeedTarget::File(path) if path.is_absolute()),
+            )
+    }
+
     pub(super) fn has_positive_file_seed(&self) -> bool {
         self.seeds.iter().any(|term| {
             term.polarity == SeedPolarity::Positive
@@ -733,7 +771,7 @@ impl StageSearch {
         })
     }
 
-    pub(super) fn active_concept(&self, cx: &App) -> Option<crate::persist::SavedConcept> {
+    pub(super) fn active_concept(&self, cx: &App) -> Option<SavedConcept> {
         let id = self.active_concept_id.as_deref()?;
         self.state
             .read(cx)
@@ -774,10 +812,8 @@ impl StageSearch {
         };
         let profile = self.settings.profile;
         let roots = self.state.read(cx).root_folders();
-        let existing_id = self.active_concept_id.clone().unwrap_or_default();
 
-        self.phase1_cancel.store(true, Ordering::Relaxed);
-        self.search_generation += 1;
+        self.stop_job();
         let generation = self.search_generation;
         self.phase1_task = Some(cx.spawn(async move |this, cx| {
             let trained = cx
@@ -795,8 +831,8 @@ impl StageSearch {
                 this.phase1_task = None;
                 match trained {
                     Ok((Some((weights, bias)), positives, negatives)) => {
-                        let concept = crate::persist::SavedConcept {
-                            id: existing_id,
+                        let concept = SavedConcept {
+                            id: String::new(),
                             name,
                             positives,
                             negatives,
@@ -812,7 +848,7 @@ impl StageSearch {
                         }
                     }
                     Ok((None, _, _)) => {
-                        this.error = Some("Index example files before training a concept".into());
+                        this.error = Some(NOT_INDEXED.into());
                         cx.notify();
                     }
                     Err(err) => {
@@ -838,17 +874,8 @@ impl StageSearch {
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
-        self.seeds = concept
-            .positives
-            .iter()
-            .map(|p| SeedTerm::positive_file(p.clone()))
-            .chain(
-                concept
-                    .negatives
-                    .iter()
-                    .map(|p| SeedTerm::file(p.clone(), SeedPolarity::Negative)),
-            )
-            .collect();
+        self.seeds = examples_as_seeds(&concept);
+        self.chosen_by_person = None;
         self.active_concept_id = Some(concept.id);
         self.scroll_to_top();
         self.run_concept_search(cx);
@@ -878,46 +905,37 @@ impl StageSearch {
         concept.positives.retain(|p| p != &path);
         concept.negatives.retain(|p| p != &path);
         match polarity {
-            SeedPolarity::Positive => concept.positives.push(path),
-            SeedPolarity::Negative => concept.negatives.push(path),
+            SeedPolarity::Positive => concept.positives.push(path.clone()),
+            SeedPolarity::Negative => concept.negatives.push(path.clone()),
         }
         if concept.positives.is_empty() {
             return;
         }
-        self.seeds = concept
-            .positives
-            .iter()
-            .map(|p| SeedTerm::positive_file(p.clone()))
-            .chain(
-                concept
-                    .negatives
-                    .iter()
-                    .map(|p| SeedTerm::file(p.clone(), SeedPolarity::Negative)),
-            )
-            .collect();
         let Some(store) = self.store.clone() else {
             return;
         };
         let profile = self.settings.profile;
         let roots = self.state.read(cx).root_folders();
-        self.phase1_cancel.store(true, Ordering::Relaxed);
-        self.search_generation += 1;
+        self.stop_job();
         let generation = self.search_generation;
         self.phase1_task = Some(cx.spawn(async move |this, cx| {
             let trained = cx
                 .background_spawn(async move {
-                    let res = search::concepts::train_concept_from_roots(
+                    if !has_vector(&store, profile, &roots, &path)? {
+                        return Ok(None);
+                    }
+                    let trained = search::concepts::train_concept_from_roots(
                         &store,
                         profile,
                         &roots,
                         &concept.positives,
                         &concept.negatives,
                     )?;
-                    if let Some((weights, bias)) = res {
-                        concept.weights = weights;
-                        concept.bias = bias;
-                    }
-                    anyhow::Ok(concept)
+                    anyhow::Ok(trained.map(|(weights, bias)| SavedConcept {
+                        weights,
+                        bias,
+                        ..concept
+                    }))
                 })
                 .await;
             drop(this.update(cx, |this, cx| {
@@ -926,10 +944,15 @@ impl StageSearch {
                 }
                 this.phase1_task = None;
                 match trained {
-                    Ok(updated) => {
+                    Ok(Some(updated)) => {
+                        this.seeds = examples_as_seeds(&updated);
                         this.state
                             .update(cx, |state, cx| state.save_concept(updated, cx));
                         this.run_concept_search(cx);
+                    }
+                    Ok(None) => {
+                        this.error = Some(NOT_INDEXED.into());
+                        cx.notify();
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
@@ -982,8 +1005,7 @@ impl StageSearch {
                 if this.search_generation != generation {
                     return;
                 }
-                this.phase1_task = None;
-                this.apply_outcome(outcome.map_err(|e| e.to_string()), cx);
+                this.phase1_landed(outcome.map_err(|e| e.to_string()), cx);
             }));
         }));
         cx.notify();
@@ -1003,20 +1025,20 @@ impl StageSearch {
             || self.groups.mode() != ResultGrouping::None
     }
 
-    pub(super) const fn is_searching(&self) -> bool {
-        self.phase1_task.is_some() || self.results.semantic_pending
+    pub(super) fn is_searching(&self) -> bool {
+        (self.phase1_task.is_some() && self.freshness != Freshness::Refreshing)
+            || self.results.semantic_pending
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.has_yet_to_answer_past(&self.results))
     }
 
     /// Stops background thumbnail reads and any inline hover audition when
     /// leaving Stage Search while keeping the query, results, and scroll warm.
     pub(crate) fn on_hidden(&mut self) {
         self.stop_thumbs();
-        self.audition_task = None;
-        if let Some(path) = self.audition_path.take()
-            && self.audio_engine.is_playing_path(&path)
-        {
-            self.audio_engine.stop();
-        }
+        self.audition.stop();
     }
 
     pub(super) fn toggle_audition(
@@ -1025,47 +1047,31 @@ impl StageSearch {
         start_ms: u64,
         cx: &mut Context<Self>,
     ) {
-        if self.audio_engine.is_playing_path(&path) {
-            self.audio_engine.stop();
-            self.audition_task = None;
-            self.audition_path = None;
-            cx.notify();
-            return;
-        }
-        if let Some(prev) = self.audition_path.take()
-            && self.audio_engine.is_playing_path(&prev)
-        {
-            self.audio_engine.stop();
-        }
-        let engine = self.audio_engine.clone();
-        let decode_path = Arc::clone(&path);
-        self.audition_path = Some(Arc::clone(&path));
-        self.audition_task = Some(cx.spawn(async move |this, cx| {
-            let decoded = cx
-                .background_spawn(async move { crate::audio::decode_audio(&decode_path, 48).ok() })
-                .await;
-            if let Some(decoded) = decoded {
-                engine.load(path, &decoded, start_ms, true);
-                let _alive = this.update(cx, |_, cx| cx.notify());
-            }
-        }));
-        cx.notify();
+        self.audition
+            .toggle(path, start_ms, |this| &mut this.audition, cx);
     }
 
     /// Handles indexing and model lifecycle events forwarded from [`crate::explorer_panel::ExplorerPanel`].
     pub(crate) fn handle_index_event(&mut self, event: &IndexEvent, cx: &mut Context<Self>) {
         match event {
             IndexEvent::Committed(entries) => {
-                self.invalidate_centroids(cx);
                 if let Some(job) = &self.job {
                     let _alive = job
                         .commands
                         .send(search::library::Read::Committed(entries.clone()));
                 }
             }
-            IndexEvent::IndexMoved => {}
+            IndexEvent::IndexMoved => {
+                self.read_vectors(cx);
+                if self.job.is_none()
+                    && (self.active_concept_id.is_some() || !self.seeds.is_empty())
+                {
+                    self.freshness = Freshness::Stale;
+                    self.refresh_if_stale(cx);
+                }
+            }
             IndexEvent::Reconciled(delta) => {
-                self.invalidate_centroids(cx);
+                self.read_vectors(cx);
                 self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                 if let Some(job) = &self.job {
                     let _alive = job
@@ -1076,7 +1082,7 @@ impl StageSearch {
                         self.run_search(cx);
                     }
                 } else {
-                    self.workspace_dirty = true;
+                    self.freshness = Freshness::Stale;
                 }
             }
             IndexEvent::StopSearch(barrier) => {
@@ -1085,7 +1091,7 @@ impl StageSearch {
                 for done in &self.stopping_workers {
                     barrier.register(Arc::clone(done));
                 }
-                self.workspace_dirty = true;
+                self.freshness = Freshness::Stale;
                 cx.notify();
             }
             IndexEvent::ModelState {
@@ -1123,14 +1129,14 @@ impl StageSearch {
                 });
                 if profile_changed {
                     self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
-                    self.invalidate_centroids(cx);
+                    self.read_vectors(cx);
                 }
                 if settings_changed || became_installed || removed || media_changed {
                     self.stop_job();
                     if self.state.read(cx).shows_search() && self.has_active_query(cx) {
                         self.run_search(cx);
                     } else {
-                        self.workspace_dirty = true;
+                        self.freshness = Freshness::Stale;
                     }
                 }
                 cx.notify();
@@ -1141,18 +1147,29 @@ impl StageSearch {
     /// Cancels in-flight query execution while keeping the persistent hybrid
     /// worker thread and in-RAM vector cache warm for the next search.
     fn cancel_active_search(&mut self) {
-        self.phase1_cancel.store(true, Ordering::Relaxed);
-        self.phase1_task = None;
+        self.stop_phase1();
         if let Some(job) = &mut self.job {
             job.cancel_active();
+        }
+    }
+
+    fn stop_phase1(&mut self) {
+        self.phase1_cancel.store(true, Ordering::Relaxed);
+        self.phase1_ended();
+    }
+
+    fn phase1_ended(&mut self) {
+        self.phase1_task = None;
+        if self.freshness == Freshness::Refreshing {
+            self.freshness = Freshness::Fresh;
         }
     }
 
     /// Cancels and drops any active hybrid search worker, keeping its completion
     /// handle until the OS thread exits so destructive removal waits for it.
     fn stop_job(&mut self) {
-        self.phase1_cancel.store(true, Ordering::Relaxed);
-        self.phase1_task = None;
+        self.stop_phase1();
+        self.results.semantic_pending = false;
         self.search_generation += 1;
         self.stopping_workers.retain(|done| !done.is_done());
         if let Some(job) = self.job.take() {
@@ -1179,17 +1196,28 @@ impl StageSearch {
             self.reconcile_scope(&self.last_roots.clone());
         }
 
+        let concept = self.active_concept_id.as_deref();
+        let concept_deleted = concept.is_some_and(|id| {
+            let saved = self.state.read(cx).concepts();
+            saved.iter().all(|concept| concept.id != id)
+        });
+        if concept_deleted {
+            self.active_concept_id = None;
+        }
+
         if !shows_search {
-            if workspace_changed {
-                self.workspace_dirty = true;
+            if workspace_changed || concept_deleted {
+                self.freshness = Freshness::Stale;
             }
             self.capture_browsed_folder(cx);
             return;
         }
-        if workspace_changed || std::mem::take(&mut self.workspace_dirty) {
+        let stale = self.freshness == Freshness::Stale && self.phase1_task.is_none();
+        if workspace_changed || concept_deleted || stale {
             if self.has_active_query(cx) {
                 self.run_search(cx);
             } else {
+                self.freshness = Freshness::Fresh;
                 self.results = Results::default();
                 self.visible.clear();
                 self.selected = None;
@@ -1247,6 +1275,10 @@ impl StageSearch {
     }
 
     fn run_search_with(&mut self, immediate: bool, clear_stale: bool, cx: &mut Context<Self>) {
+        self.freshness = Freshness::Fresh;
+        if clear_stale {
+            self.chosen_by_person = None;
+        }
         if self.active_concept_id.is_some() {
             if clear_stale {
                 self.visible.clear();
@@ -1265,6 +1297,9 @@ impl StageSearch {
             seeds,
             options: self.options,
         };
+        if query.text != self.results.query.text || query.seeds != self.results.query.seeds {
+            self.chosen_by_person = None;
+        }
         if query.is_empty() {
             self.cancel_active_search();
             self.results = Results::default();
@@ -1383,8 +1418,7 @@ impl StageSearch {
                 .await;
             let _alive = this.update(cx, |this, cx| {
                 if this.search_generation == generation {
-                    this.phase1_task = None;
-                    this.apply_outcome(outcome, cx);
+                    this.phase1_landed(outcome, cx);
                 }
             });
         }));
@@ -1481,33 +1515,43 @@ impl StageSearch {
         .detach();
     }
 
+    fn phase1_landed(&mut self, outcome: Result<Results, String>, cx: &mut Context<Self>) {
+        self.phase1_ended();
+        self.apply_outcome(outcome, cx);
+        self.refresh_if_stale(cx);
+    }
+
+    fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
+        if self.freshness == Freshness::Stale
+            && self.phase1_task.is_none()
+            && self.state.read(cx).shows_search()
+            && self.has_active_query(cx)
+        {
+            self.run_search(cx);
+            self.freshness = Freshness::Refreshing;
+        }
+    }
+
     fn apply_outcome(&mut self, outcome: Result<Results, String>, cx: &mut Context<Self>) {
         match outcome {
             Ok(results) => {
-                let previously_selected = self
-                    .selected
-                    .and_then(|ix| self.visible.get(ix))
-                    .map(|hit| hit.path.clone());
                 self.error = None;
                 self.visible = self.order.sorted(&results.hits);
                 if results.query != self.results.query {
                     self.groups.forget();
+                    self.vectors = ResultVectors::Unread;
+                    self.scroll_to_top();
                 }
                 self.results = results;
-                self.selected = previously_selected
-                    .and_then(|path| self.visible.iter().position(|h| h.path == path))
-                    .or_else(|| (!self.visible.is_empty()).then_some(0));
+                self.select_chosen_or_best();
                 self.find_groups();
-                if self.groups.mode() != ResultGrouping::None {
-                    self.ensure_centroids_loaded(cx);
-                }
+                self.read_vectors(cx);
             }
             Err(error) => {
                 if error != "Paused" {
                     self.error = Some(error);
                 }
                 self.results.semantic_pending = false;
-                self.results.complete = true;
             }
         }
         cx.notify();
@@ -1586,14 +1630,8 @@ impl StageSearch {
     fn set_order(&mut self, order: Order, cx: &mut Context<Self>) {
         if self.order != order {
             self.order = order;
-            let current_path = self
-                .selected
-                .and_then(|ix| self.visible.get(ix))
-                .map(|hit| hit.path.clone());
             self.visible = self.order.sorted(&self.results.hits);
-            self.selected = current_path
-                .and_then(|path| self.visible.iter().position(|h| h.path == path))
-                .or_else(|| (!self.visible.is_empty()).then_some(0));
+            self.select_chosen_or_best();
             self.scroll_to_top();
             self.find_groups();
             cx.notify();
@@ -1603,59 +1641,37 @@ impl StageSearch {
     pub(super) fn set_grouping(&mut self, grouping: ResultGrouping, cx: &mut Context<Self>) {
         if self.groups.set_mode(grouping) {
             self.scroll_to_top();
-            if grouping != ResultGrouping::None {
-                self.ensure_centroids_loaded(cx);
-            }
+            self.read_vectors(cx);
             self.find_groups();
             cx.notify();
         }
     }
 
-    fn invalidate_centroids(&mut self, cx: &mut Context<Self>) {
-        self.centroid_index_rev = self.centroid_index_rev.wrapping_add(1);
-        self.centroid_key = None;
-        if self.groups.mode() != ResultGrouping::None {
-            self.ensure_centroids_loaded(cx);
-        }
-    }
-
-    fn ensure_centroids_loaded(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else {
+    fn read_vectors(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self
+            .store
+            .clone()
+            .filter(|_| self.groups.mode() != ResultGrouping::None)
+        else {
+            self.vectors = ResultVectors::Unread;
+            self.vector_task = None;
             return;
         };
         let roots = self.state.read(cx).root_folders();
         let profile = self.settings.profile;
-        let key = (roots.clone(), profile, self.centroid_index_rev);
-        if self.centroid_key.as_ref() == Some(&key) {
-            return;
-        }
-        self.centroid_key = Some(key);
-        self.centroid_gen += 1;
-        let gen_id = self.centroid_gen;
-        self.centroid_task = Some(cx.spawn(async move |this, cx| {
-            let map = cx
-                .background_spawn(async move {
-                    let mut map = HashMap::new();
-                    for root in &roots {
-                        if let Ok(items) =
-                            load_scope_centroids(&store, profile, std::slice::from_ref(root), root)
-                        {
-                            for item in items {
-                                map.insert(item.path.clone(), item);
-                            }
-                        }
-                    }
-                    map
-                })
+        let results = self.visible.clone();
+        self.vector_task = Some(cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move { vectors_of(&results, &store, profile, &roots) })
                 .await;
             let _alive = this.update(cx, |this, cx| {
-                if this.centroid_gen != gen_id {
-                    return;
+                this.vector_task = None;
+                let read = read.unwrap_or(ResultVectors::Unreadable);
+                if !read.group_alike(&this.vectors) {
+                    this.vectors = read;
+                    this.find_groups();
+                    cx.notify();
                 }
-                this.centroid_task = None;
-                this.centroids = Arc::new(map);
-                this.find_groups();
-                cx.notify();
             });
         }));
     }
@@ -1663,9 +1679,25 @@ impl StageSearch {
     /// Finds the groups of the results on screen: a few hundred at most, so
     /// here and now.
     fn find_groups(&mut self) {
-        let paths: Vec<PathBuf> = self.visible.iter().map(|h| h.path.clone()).collect();
-        let found = Arrangement::find(self.groups.mode(), &paths, &self.centroids);
+        let found = if let ResultVectors::OfIndexed(vectors) = &self.vectors {
+            let paths: Vec<PathBuf> = self.visible.iter().map(|h| h.path.clone()).collect();
+            Arrangement::find(self.groups.mode(), &paths, vectors)
+        } else {
+            None
+        };
         self.groups.set_found(found);
+    }
+
+    fn select_chosen_or_best(&mut self) {
+        let chosen = self.chosen_by_person.as_ref();
+        self.selected = chosen
+            .and_then(|path| self.visible.iter().position(|hit| hit.path == *path))
+            .or_else(|| (!self.visible.is_empty()).then_some(0));
+    }
+
+    fn choose(&mut self, index: usize) {
+        self.selected = Some(index);
+        self.chosen_by_person = self.visible.get(index).map(|hit| hit.path.clone());
     }
 
     fn set_layout(&mut self, layout: SearchLayout, cx: &mut Context<Self>) {
@@ -1688,7 +1720,7 @@ impl StageSearch {
         let query_vector = self.results.query_vector.clone();
         let query_text = self.query_text(cx);
         self.record_recent(&query_text);
-        self.selected = Some(index);
+        self.choose(index);
         self.state.update(cx, |state, cx| {
             state.open_search_hit(&path, snippet, timestamp_ms, query_vector, present, cx);
         });
@@ -1746,6 +1778,9 @@ impl StageSearch {
         {
             cx.stop_propagation();
             self.focus_results(window, cx);
+            if let Some(first) = self.selected {
+                self.choose(first);
+            }
         }
     }
 
@@ -1768,6 +1803,8 @@ impl StageSearch {
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.run_search(cx);
+        } else if self.active_concept_id.is_some() {
+            self.clear_active_concept(cx);
         } else if !self.seeds.is_empty() {
             let last = self.seeds.len() - 1;
             self.remove_seed(last, cx);
@@ -1803,7 +1840,7 @@ impl StageSearch {
             }
             None => tile_after(motion, from, self.visible.len(), columns),
         };
-        self.selected = Some(to);
+        self.choose(to);
         self.ring = true;
         self.scroll_to_selected();
         cx.notify();
@@ -2067,6 +2104,66 @@ impl StageSearch {
     }
 }
 
+fn examples_as_seeds(concept: &SavedConcept) -> Vec<SeedTerm> {
+    let of = |paths: &[PathBuf], polarity| {
+        let seeds = paths
+            .iter()
+            .map(|path| SeedTerm::file(path.clone(), polarity));
+        seeds.collect::<Vec<_>>()
+    };
+    let mut examples = of(&concept.positives, SeedPolarity::Positive);
+    examples.extend(of(&concept.negatives, SeedPolarity::Negative));
+    examples
+}
+
+fn has_vector(
+    store: &Path,
+    profile: crate::ModelProfile,
+    roots: &[PathBuf],
+    path: &Path,
+) -> anyhow::Result<bool> {
+    for root in roots.iter().filter(|root| path.starts_with(root)) {
+        let slab = slab_cache::get_or_load(store, profile, root)?;
+        let slab = slab.read().unwrap_or_else(PoisonError::into_inner);
+        if slab.centroid_for(path).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn vectors_of(
+    results: &[Hit],
+    store: &Path,
+    profile: crate::ModelProfile,
+    roots: &[PathBuf],
+) -> anyhow::Result<ResultVectors> {
+    let mut vectors = HashMap::with_capacity(results.len());
+    let mut any_indexed = false;
+    for root in roots {
+        let slab = slab_cache::get_or_load(store, profile, root)?;
+        let slab = slab.read().unwrap_or_else(PoisonError::into_inner);
+        any_indexed |= !slab.is_empty();
+        for hit in results.iter().filter(|hit| hit.path.starts_with(root)) {
+            if let Some(centroid) = slab.centroid_for(&hit.path) {
+                let item = CentroidItem {
+                    path: hit.path.clone(),
+                    kind: hit.kind,
+                    size: hit.size,
+                    modified: hit.modified,
+                    centroid,
+                };
+                vectors.insert(hit.path.clone(), item);
+            }
+        }
+    }
+    Ok(if any_indexed {
+        ResultVectors::OfIndexed(vectors)
+    } else {
+        ResultVectors::NothingIndexed
+    })
+}
+
 fn derive_smart_view_name(query: &str, seeds: &[crate::persist::SavedSeed]) -> String {
     let trimmed = query.trim();
     let first_seed_name = seeds.first().map(|seed| {
@@ -2086,17 +2183,24 @@ fn derive_smart_view_name(query: &str, seeds: &[crate::persist::SavedSeed]) -> S
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
+    use gpui_kit::{
+        AnyWindowHandle, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, ElementId,
+        Entity, ExternalPaths, TestAppContext,
+    };
 
     use crate::stage::grouping::ResultGrouping;
-    use crate::{AppView, Session, StageView};
+    use crate::state::AppState;
+    use crate::testing::{Indexed, along};
+    use crate::{AppView, FolderLayout, Session, StageView};
 
     #[test]
     fn reused_worker_ignores_late_replies_for_previous_query_and_modality() {
         use super::{KindFilter, Query, Results, SearchJob};
 
-        let (commands, _rx) = std::sync::mpsc::channel();
+        let (commands, _rx) = mpsc::channel();
         let mut job = SearchJob {
             commands,
             stop: super::Arc::default(),
@@ -2494,7 +2598,7 @@ mod tests {
         )
         .unwrap();
         let clip_img = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png_bytes);
-        cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&clip_img)));
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_image(&clip_img)));
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             w.click("search-paste-image", cx);
@@ -2627,7 +2731,7 @@ mod tests {
 
         // The same search asked for again, of a worker that has answered it,
         // keeps its results on screen.
-        let (commands, _worker) = std::sync::mpsc::channel();
+        let (commands, _worker) = mpsc::channel();
         search_entity.update(cx, |s, cx| {
             s.banner.core = super::BannerState::Installed;
             s.job = Some(super::SearchJob {
@@ -2702,5 +2806,498 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(cx.read_entity(&search_entity, |s, _| s.groups.topic(0).unwrap().1));
+    }
+
+    struct Trained {
+        files: Indexed,
+        concept: String,
+        handle: AnyWindowHandle,
+        view: Entity<AppView>,
+        search: Entity<super::StageSearch>,
+    }
+
+    impl Trained {
+        fn open(cx: &mut TestAppContext) -> Self {
+            let files = Indexed::new(&[
+                ("pos_a.txt", along(0, 1, 1.0)),
+                ("pos_b.txt", along(0, 1, 0.96)),
+                ("cand.txt", along(0, 2, 0.92)),
+                ("neg.txt", along(3, 4, 1.0)),
+            ]);
+            let (handle, view) = files.open(cx, FolderLayout::Gallery);
+            let search = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
+            let mut trained = Self {
+                files,
+                concept: String::new(),
+                handle,
+                view,
+                search,
+            };
+            trained.similar_to(cx, &["pos_a.txt", "pos_b.txt"]);
+            trained
+                .search
+                .update(cx, super::StageSearch::save_current_concept);
+            cx.run_until_parked();
+            trained.concept = trained.state(cx, |s, _| s.concepts()[0].id.clone());
+            trained
+        }
+
+        fn state<R>(
+            &self,
+            cx: &mut TestAppContext,
+            act: impl FnOnce(&mut AppState, &mut Context<AppState>) -> R,
+        ) -> R {
+            let state = cx.read_entity(&self.view, |v, _| v.state().clone());
+            let result = state.update(cx, act);
+            cx.run_until_parked();
+            result
+        }
+
+        fn similar_to(&self, cx: &mut TestAppContext, names: &[&str]) {
+            let seeds = names.iter().map(|name| self.files.root.join(name));
+            let seeds = seeds.map(super::SeedTerm::positive_file).collect();
+            self.state(cx, |s, cx| s.find_similar_with_seeds(seeds, cx));
+        }
+
+        fn open_concept(&self, cx: &mut TestAppContext) {
+            self.state(cx, |s, cx| s.open_concept(&self.concept, cx));
+        }
+
+        fn label(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) -> Option<String> {
+            let id = id.into();
+            cx.update_window(self.handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.try_find(id)
+                    .map(|found| found.label().unwrap_or_default().to_owned())
+            })
+            .unwrap()
+        }
+
+        fn names(&self, cx: &mut TestAppContext) -> Vec<String> {
+            cx.read_entity(&self.search, |s, _| names_of(s))
+        }
+
+        fn index_event(&self, cx: &mut TestAppContext, event: &super::IndexEvent) {
+            self.search
+                .update(cx, |s, cx| s.handle_index_event(event, cx));
+        }
+    }
+
+    fn names_of(search: &super::StageSearch) -> Vec<String> {
+        let names = search.visible.iter().map(|hit| hit.path.file_name());
+        names
+            .map(|name| name.unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn back_from_a_concept_shows_the_search_before_it(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.similar_to(cx, &["cand.txt"]);
+        trained.open_concept(cx);
+        assert!(trained.label(cx, "search-concept-chip").is_some());
+        cx.update_window(trained.handle, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::keys::GoBack), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(trained.label(cx, "search-concept-chip"), None);
+        assert_eq!(
+            trained.label(cx, "search-seed-chip").as_deref(),
+            Some("Similar to: cand.txt")
+        );
+        assert!(!trained.names(cx).contains(&"cand.txt".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn escape_leaves_a_concept_in_one_step(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.open_concept(cx);
+        cx.update_window(trained.handle, |_, w, cx| {
+            trained.search.update(cx, |s, cx| s.focus_input(w, cx));
+            w.render_frame(cx);
+            w.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(trained.label(cx, "search-concept-chip"), None);
+        assert!(trained.label(cx, "search-idle").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn deleting_the_concept_on_screen_searches_by_its_examples(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.open_concept(cx);
+        trained.state(cx, |s, cx| s.delete_concept(&trained.concept, cx));
+        assert_eq!(
+            trained.label(cx, "search-seed-chip").as_deref(),
+            Some("More like: pos_a.txt")
+        );
+        assert_eq!(trained.names(cx), ["cand.txt"]);
+        trained.search.update(cx, |s, cx| {
+            s.set_kind(super::KindFilter::Text, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(trained.names(cx), ["cand.txt"]);
+    }
+
+    #[gpui_kit::test]
+    fn refining_a_concept_adds_an_indexed_example_and_no_other(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.open_concept(cx);
+        let concept = |cx: &mut TestAppContext| trained.state(cx, |s, _| s.concepts()[0].clone());
+        let refine = |cx: &mut TestAppContext, name: &str, polarity| {
+            let path = trained.files.root.join(name);
+            trained
+                .search
+                .update(cx, |s, cx| s.steer_file_seed(path, polarity, cx));
+            cx.run_until_parked();
+        };
+        let first = concept(cx);
+        refine(cx, "neg.txt", super::SeedPolarity::Negative);
+        let refined = concept(cx);
+        assert_eq!(refined.negatives, [trained.files.root.join("neg.txt")]);
+        assert_ne!(refined.weights, first.weights);
+        assert_eq!(
+            trained.label(cx, "search-concept-chip").as_deref(),
+            Some("Concept: pos_a (+2 / −1)")
+        );
+
+        std::fs::write(trained.files.root.join("unindexed.txt"), "x").unwrap();
+        refine(cx, "unindexed.txt", super::SeedPolarity::Positive);
+        assert_eq!(concept(cx), refined);
+        assert_eq!(
+            trained.label(cx, "search-status").as_deref(),
+            Some("Index example files before training a concept")
+        );
+        let seeds = cx.read_entity(&trained.search, |s, _| s.seeds.len());
+        assert_eq!(seeds, 3, "the search is by the examples kept");
+    }
+
+    #[gpui_kit::test]
+    fn a_concept_shows_files_as_they_are_indexed(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.open_concept(cx);
+        assert!(!trained.names(cx).contains(&"late.txt".to_owned()));
+        trained.files.add(&[("late.txt", along(0, 1, 0.99))]);
+        trained.index_event(cx, &super::IndexEvent::IndexMoved);
+        cx.read_entity(&trained.search, |s, _| {
+            assert!(!s.visible.is_empty(), "the results stay meanwhile");
+            assert!(!s.is_searching(), "and nothing says to wait");
+        });
+        cx.run_until_parked();
+        assert!(trained.names(cx).contains(&"late.txt".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn only_what_can_be_pinned_offers_to_be(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.similar_to(cx, &["cand.txt"]);
+        assert!(trained.label(cx, "search-pin-view").is_some());
+        trained.open_concept(cx);
+        assert_eq!(trained.label(cx, "search-pin-view"), None);
+        let crop = super::SeedTerm::clipboard_image(vec![1, 2, 3]);
+        trained.state(cx, |s, cx| s.find_similar_with_seeds(vec![crop], cx));
+        assert!(trained.label(cx, "search-seed-chip").is_some());
+        assert_eq!(trained.label(cx, "search-pin-view"), None);
+    }
+
+    fn silent_worker(
+        search: &super::StageSearch,
+        cx: &App,
+    ) -> (
+        super::SearchJob,
+        mpsc::Receiver<crate::search::library::Read>,
+    ) {
+        let (commands, asked) = mpsc::channel();
+        let state = search.state.read(cx);
+        let job = super::SearchJob {
+            commands,
+            stop: super::Arc::default(),
+            epoch: super::Arc::default(),
+            done: super::Arc::default(),
+            query: search.results.query.clone(),
+            roots: state.root_folders(),
+            scope: search.scope.clone(),
+            tree_generation: state.staged().0,
+        };
+        (job, asked)
+    }
+
+    #[gpui_kit::test]
+    fn a_concept_that_cannot_be_trained_leaves_search_working(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        std::fs::write(trained.files.root.join("unindexed.txt"), "x").unwrap();
+        trained.similar_to(cx, &["unindexed.txt"]);
+        let _asked = trained.search.update(cx, |s, cx| {
+            let (job, asked) = silent_worker(s, cx);
+            s.job = Some(job);
+            s.save_current_concept(cx);
+            asked
+        });
+        cx.run_until_parked();
+        cx.read_entity(&trained.search, |s, _| {
+            assert!(s.job.is_none(), "a worker whose answers nobody takes");
+            assert!(s.error.is_some());
+            assert!(!s.is_searching());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_exact_search_still_to_be_answered_is_under_way(cx: &mut TestAppContext) {
+        let (_dirs, handle, search) = beach_search(cx);
+        let _asked = search.update(cx, |s, cx| {
+            s.set_mode(super::SearchMode::Exact, cx);
+            s.phase1_task = None;
+            let (job, asked) = silent_worker(s, cx);
+            s.banner.core = super::BannerState::Installed;
+            s.job = Some(job);
+            s.set_kind(super::KindFilter::Images, cx);
+            assert!(s.is_searching());
+            asked
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("search-skeleton").visible());
+            assert!(w.try_find("search-empty").is_none());
+            assert_eq!(w.find("search-status").label(), Some("Searching…"));
+        })
+        .unwrap();
+    }
+
+    fn answer(search: &super::StageSearch, names: &[&str]) -> super::Results {
+        let hits = names.iter().map(|name| super::Hit {
+            path: std::path::Path::new("/found").join(name),
+            ..search.visible[0].clone()
+        });
+        super::Results {
+            query: search.results.query.clone(),
+            hits: hits.collect(),
+            ..super::Results::default()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn better_results_take_the_selection_unless_the_person_moved_it(cx: &mut TestAppContext) {
+        let (_dirs, _handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| {
+            s.apply_outcome(Ok(answer(s, &["a"])), cx);
+            s.apply_outcome(Ok(answer(s, &["b", "a"])), cx);
+            assert_eq!(s.selected, Some(0), "nobody chose a");
+            s.move_selection(super::TileMotion::Next, cx);
+            s.apply_outcome(Ok(answer(s, &["c", "b", "a"])), cx);
+            assert_eq!(s.selected, Some(2), "somebody chose a");
+            s.apply_outcome(Ok(answer(s, &["c", "b"])), cx);
+            assert_eq!(s.selected, Some(0));
+            s.apply_outcome(Ok(answer(s, &["d", "c"])), cx);
+            assert_eq!(s.selected, Some(0), "nobody chose c");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn typing_on_lets_the_selection_go(cx: &mut TestAppContext) {
+        let (_dirs, handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| {
+            let last_of_burst = names_of(s)
+                .iter()
+                .position(|name| name == "beach_burst_3.jpg");
+            for _ in 0..last_of_burst.unwrap() {
+                s.move_selection(super::TileMotion::Next, cx);
+            }
+            assert_eq!(s.selected, last_of_burst);
+        });
+        let mut type_in = |text: &str| {
+            cx.update_window(handle, |_, w, cx| {
+                search.update(cx, |s, cx| s.focus_input(w, cx));
+                w.render_frame(cx);
+                w.press("right", cx);
+                w.input(text, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.read_entity(&search, |s, _| (names_of(s).swap_remove(0), s.selected))
+        };
+        let (best, selected) = type_in("_burst");
+        assert_eq!((best.as_str(), selected), ("beach_burst_1.jpg", Some(0)));
+    }
+
+    #[gpui_kit::test]
+    fn another_tab_scope_or_query_starts_at_the_best_result(cx: &mut TestAppContext) {
+        let (_dirs, handle, search) = beach_search(cx);
+        let at_the_end = |cx: &mut TestAppContext| {
+            search.update(cx, |s, cx| {
+                s.move_selection(super::TileMotion::Last, cx);
+                assert!(s.selected > Some(0));
+                s.selected
+            })
+        };
+        let selected = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.read_entity(&search, |s, _| (s.visible.len() > 1, s.selected))
+        };
+        let last = at_the_end(cx);
+        search.update(cx, |s, cx| s.set_kind(explorer::KindFilter::Images, cx));
+        assert_eq!(selected(cx), (true, Some(0)));
+        search.update(cx, |s, cx| s.set_kind(explorer::KindFilter::All, cx));
+        assert_eq!(selected(cx), (true, Some(0)));
+
+        assert_eq!(at_the_end(cx), last);
+        let scrolled = cx.read_entity(&search, |s, _| s.scroll.clone());
+        cx.update_window(handle, |_, w, cx| {
+            search.update(cx, |s, cx| s.focus_input(w, cx));
+            w.render_frame(cx);
+            w.press("right", cx);
+            w.input("_", cx);
+        })
+        .unwrap();
+        assert_eq!(selected(cx), (true, Some(0)));
+        let handles = cx.read_entity(&search, |s, _| {
+            [&scrolled, &s.scroll].map(|scroll| std::rc::Rc::as_ptr(&scroll.0))
+        });
+        assert_ne!(
+            handles[0], handles[1],
+            "the list is where it was scrolled to"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn results_are_grouped_by_vectors_of_their_own_or_not_yet(cx: &mut TestAppContext) {
+        let (_dirs, _handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| s.set_grouping(ResultGrouping::Topics, cx));
+        cx.run_until_parked();
+        search.update(cx, |s, cx| {
+            assert!(s.groups.found().is_some());
+            let mut other = answer(s, &["new"]);
+            other.query.text = "another".to_owned();
+            s.apply_outcome(Ok(other), cx);
+            assert!(s.groups.found().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn resetting_the_filters_lets_go_of_the_grouping_and_its_message(cx: &mut TestAppContext) {
+        let (_dirs, _handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| s.set_grouping(ResultGrouping::Topics, cx));
+        cx.run_until_parked();
+        search.update(cx, |s, cx| {
+            s.vectors = super::ResultVectors::NothingIndexed;
+            s.reset_filters(cx);
+            assert!(matches!(s.vectors, super::ResultVectors::Unread));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn grouping_reads_the_vectors_of_the_results_alone(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.similar_to(cx, &["pos_a.txt"]);
+        assert_eq!(trained.names(cx), ["pos_b.txt", "cand.txt"]);
+        trained.search.update(cx, |s, cx| {
+            s.set_grouping(ResultGrouping::Stacks, cx);
+        });
+        cx.run_until_parked();
+        cx.read_entity(&trained.search, |s, _| {
+            let super::ResultVectors::OfIndexed(vectors) = &s.vectors else {
+                panic!("the vectors are read");
+            };
+            assert_eq!(vectors.len(), 2);
+        });
+
+        let reading = |cx: &mut TestAppContext| {
+            cx.read_entity(&trained.search, |s, _| s.vector_task.is_some())
+        };
+        for _ in 0..3 {
+            trained.index_event(cx, &super::IndexEvent::Committed(Vec::new()));
+            assert!(!reading(cx), "ten commits a second read nothing");
+        }
+        trained.index_event(cx, &super::IndexEvent::IndexMoved);
+        assert!(reading(cx));
+        cx.run_until_parked();
+        assert!(!reading(cx));
+    }
+
+    #[gpui_kit::test]
+    fn grouping_says_when_the_index_is_missing_or_unreadable(cx: &mut TestAppContext) {
+        let (dirs, handle, search) = beach_search(cx);
+        let group = |cx: &mut TestAppContext| {
+            search.update(cx, |s, cx| {
+                s.set_grouping(ResultGrouping::None, cx);
+                s.set_grouping(ResultGrouping::Topics, cx);
+            });
+            cx.run_until_parked();
+            cx.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                let headers = w.try_find(("search-topic-header", 0usize)).is_some();
+                (headers, w.find("search-status").label().unwrap().to_owned())
+            })
+            .unwrap()
+        };
+        assert_eq!(group(cx), (true, "5 matches".to_owned()));
+        let [root, store] = dirs.each_ref().map(tempfile::TempDir::path);
+        let root = explorer::canonical(root).unwrap();
+        let profile = crate::search::resolve_profile(Some(store), None);
+        let index = crate::search::index_path(store, profile, &root);
+        std::fs::write(&index, "not a database").unwrap();
+        assert_eq!(group(cx), (false, "Couldn't read search index".to_owned()));
+        std::fs::remove_file(&index).unwrap();
+        assert_eq!(
+            group(cx),
+            (false, "5 matches · No indexed files".to_owned())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn pasting_many_files_adds_as_many_as_a_search_takes(cx: &mut TestAppContext) {
+        let (dirs, handle, search) = beach_search(cx);
+        let pasted: Vec<_> = (0..20)
+            .map(|n| dirs[0].path().join(format!("pasted_{n}.txt")))
+            .collect();
+        for path in &pasted {
+            std::fs::write(path, "x").unwrap();
+        }
+        let paths = ClipboardEntry::ExternalPaths(ExternalPaths(pasted.into()));
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![paths],
+            });
+        });
+        cx.update_window(handle, |_, w, cx| {
+            search.update(cx, |s, cx| {
+                assert!(s.paste_clipboard_seed(w, cx));
+                assert_eq!(s.seeds.len(), super::MAX_SEEDS);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn headers_and_badges_say_whether_they_are_open(cx: &mut TestAppContext) {
+        let (_dirs, handle, search) = beach_search(cx);
+        let toggled = |cx: &mut TestAppContext, mode| {
+            search.update(cx, |s, cx| s.set_grouping(mode, cx));
+            cx.run_until_parked();
+            cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            let id: ElementId = cx.read_entity(&search, |s, _| {
+                let slots = &s.groups.layout().unwrap().slots;
+                match slots.iter().find_map(|slot| slot.role.badge()) {
+                    Some((stack, ..)) => ("search-stack-badge", stack).into(),
+                    None => ("search-topic-header", 0usize).into(),
+                }
+            });
+            let mut expanded = || {
+                cx.update_window(handle, |_, w, cx| {
+                    w.render_frame(cx);
+                    let expanded = w.find(id.clone()).expanded();
+                    w.click(id.clone(), cx);
+                    expanded
+                })
+                .unwrap()
+            };
+            [expanded(), expanded()]
+        };
+        let headers = toggled(cx, ResultGrouping::Topics);
+        assert_eq!(headers, [Some(true), Some(false)]);
+        let badges = toggled(cx, ResultGrouping::Stacks);
+        assert_eq!(badges, [Some(false), Some(true)]);
     }
 }

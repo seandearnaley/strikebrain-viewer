@@ -41,9 +41,10 @@ use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CloseWindow,
     CollapseAll, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
     FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView, FolderStorageView,
-    GoBack, GoForward, InstallUpdate, Minimize, NextPane, OpenSearch, PreviousPane, Refresh,
-    Reveal, SelectAllFiles, StartPresenting, ToggleCheckAutomatically, ToggleFullScreen,
-    ToggleRelated, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane, OpenSearch,
+    PreviousPane, Refresh, Reveal, SelectAllFiles, StartPresenting, ToggleCheckAutomatically,
+    ToggleFullScreen, ToggleRelated, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -356,18 +357,14 @@ impl AppView {
                         .update(cx, |stage, cx| stage.forward_index_event(event, window, cx));
                 },
             ),
-            cx.subscribe_in(
-                stage_search,
-                window,
-                |this, _, event: &StageSearchEvent, window, cx| {
-                    this.explorer.update(cx, |panel, cx| match event {
-                        StageSearchEvent::DownloadModel => panel.start_model_download(cx),
-                        StageSearchEvent::DownloadMedia => panel.start_media_download(cx),
-                        StageSearchEvent::CancelDownload => panel.cancel_model_download(cx),
-                        StageSearchEvent::OpenIndexSettings => panel.manage_content(window, cx),
-                    });
-                },
-            ),
+            cx.subscribe(stage_search, |this, _, event: &StageSearchEvent, cx| {
+                this.explorer.update(cx, |panel, cx| match event {
+                    StageSearchEvent::DownloadModel => panel.start_model_download(cx),
+                    StageSearchEvent::DownloadMedia => panel.start_media_download(cx),
+                    StageSearchEvent::RetryDownload => panel.retry_download(cx),
+                    StageSearchEvent::CancelDownload => panel.cancel_model_download(cx),
+                });
+            }),
             cx.observe_in(app_state, window, |this, _, window, cx| {
                 if this.explorer_hidden && this.state.read(cx).is_empty() {
                     this.show_explorer(window, cx);
@@ -935,7 +932,8 @@ impl AppView {
                 // Never the file shown before: it is not on screen.
                 return stage.search().read(cx).selected_path();
             }
-            if let Some(path) = stage.storage_pointed(cx) {
+            let selected = stage.storage_pointed(cx);
+            if let Some(path) = selected.or_else(|| stage.atlas_pointed(cx)) {
                 return Some(path);
             }
         }
@@ -996,8 +994,7 @@ impl AppView {
     /// when no folders are open yet).
     fn open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.read(cx).is_empty() {
-            self.explorer
-                .update(cx, |panel, cx| panel.manage_content(window, cx));
+            window.dispatch_action(Box::new(ManageContentSearch), cx);
             return;
         }
         self.state.update(cx, AppState::open_search);
@@ -1005,7 +1002,7 @@ impl AppView {
 
     fn manage_search(
         &mut self,
-        _: &crate::keys::ManageContentSearch,
+        _: &ManageContentSearch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

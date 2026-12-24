@@ -1,6 +1,6 @@
 //! Background activity in the explorer's footer, and per-folder status in
 //! Index Settings.
-use super::{ActivityBar, ExplorerPanel, QueueState, format_rate, percent};
+use super::{ActivityBar, ExplorerPanel, QueueState, format_percent, format_rate, percent};
 use crate::explorer_panel::content::storage::Remove;
 use crate::explorer_panel::grouped;
 use crate::search::{IndexPhase, StoredIndex};
@@ -45,10 +45,10 @@ impl ExplorerPanel {
             .unwrap_or(source.root.as_os_str())
             .to_string_lossy();
         if let Some(err) = &source.error {
-            (format!("Couldn’t index {name}"), format!("{name} — {err}"))
+            (format!("Couldn't index {name}"), format!("{name} — {err}"))
         } else {
             let skipped = source.counts.as_ref().map_or(0, |r| r.failed);
-            let label = format!("{skipped} skipped in {name}");
+            let label = format!("{} skipped in {name}", grouped(skipped));
             (label.clone(), label)
         }
     }
@@ -58,23 +58,20 @@ impl ExplorerPanel {
             .xsmall()
             .ghost()
             .icon(gpui_kit::component::IconName::RefreshCw)
-            .accessibility_label("Resume indexing")
-            .tooltip("Resume indexing")
+            .accessibility_label("Retry")
+            .tooltip("Retry")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.retry_folder(&root, cx);
             }))
     }
 
-    pub(in crate::explorer_panel) fn library_activity(
+    pub(in crate::explorer_panel) fn library_notice(
         &self,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let library = &self.content.library;
         if library.paused {
             return self.paused_indexing_strip(cx);
-        }
-        if let Some(active_strip) = self.active_indexing_strip(cx) {
-            return Some(active_strip);
         }
         let issue = library.sources.iter().find(|s| {
             !s.dismissed
@@ -105,7 +102,7 @@ impl ExplorerPanel {
                         .xsmall()
                         .ghost()
                         .icon(gpui_kit::component::IconName::Close)
-                        .accessibility_label("Dismiss indexing notice")
+                        .accessibility_label("Dismiss notice")
                         .tooltip("Dismiss notice")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(source) = this.content.library.source(&dismiss) {
@@ -118,19 +115,13 @@ impl ExplorerPanel {
         )
     }
 
-    fn retry_source_button(
-        panel: &Entity<Self>,
-        index: usize,
-        path: &Path,
-        has_stored: bool,
-    ) -> Button {
+    fn retry_source_button(panel: &Entity<Self>, index: usize, path: &Path) -> Button {
         let root = path.to_owned();
         let retry_panel = panel.clone();
-        let button_label = if has_stored { "Resume" } else { "Retry" };
         Button::new(("retry-library", index))
             .small()
             .ghost()
-            .label(button_label)
+            .label("Retry")
             .on_click(move |_, _, cx| {
                 retry_panel.update(cx, |this, cx| this.retry_folder(&root, cx));
             })
@@ -173,7 +164,6 @@ impl ExplorerPanel {
             let path = source.root.as_path();
             let status = source.status(self.indexing_paused());
             let stored_entry = stored.remove(path);
-            let has_stored = stored_entry.is_some();
             list = list.child(Self::index_row(
                 panel,
                 path,
@@ -183,17 +173,17 @@ impl ExplorerPanel {
                 cx,
             ));
             if source.error.is_some() && !self.indexing_paused() {
-                list = list.child(Self::retry_source_button(panel, i, path, has_stored));
+                list = list.child(Self::retry_source_button(panel, i, path));
             }
             if let Some(r) = &source.counts
                 && r.failed > 0
             {
-                list = list.child(format!("{} skipped", r.failed));
+                list = list.child(format!("{} skipped", grouped(r.failed)));
                 for detail in &r.details {
                     list = list.child(gpui_kit::div().text_xs().child(detail.clone()));
                 }
                 if r.failed > r.details.len() {
-                    list = list.child(format!("{} more", r.failed - r.details.len()));
+                    list = list.child(format!("{} more", grouped(r.failed - r.details.len())));
                 }
             }
         }
@@ -307,27 +297,20 @@ impl super::Source {
                 format!("{} indexed", grouped(r.indexed))
             } else {
                 let done = r.indexed + r.failed;
-                let pct = percent(done, r.total);
                 let phase_prefix = match self.phase.as_ref() {
-                    Some(IndexPhase::LoadingModel { label, gpu }) => {
-                        let device = if *gpu { "GPU" } else { "CPU" };
-                        return format!("Loading {label} ({device})…");
-                    }
+                    Some(IndexPhase::LoadingModel { .. }) => return self.phase_summary(),
                     Some(IndexPhase::Finalizing) => return "Finalizing…".into(),
-                    Some(IndexPhase::Reading { kind, .. }) => {
-                        format!("Reading {} · ", kind.plural())
-                    }
-                    Some(IndexPhase::Embedding { kind, gpu }) => {
-                        let device = if *gpu { "GPU" } else { "CPU" };
-                        format!("Embedding {} ({device}) · ", kind.plural())
+                    Some(IndexPhase::Reading { .. } | IndexPhase::Embedding { .. }) => {
+                        format!("{} · ", self.phase_summary())
                     }
                     Some(IndexPhase::Checking) => "Checking · ".into(),
                     Some(IndexPhase::Scanning { .. }) | None => String::new(),
                 };
                 let mut text = format!(
-                    "{phase_prefix}{} / {} ({pct:.0}%)",
+                    "{phase_prefix}{} / {} ({})",
                     grouped(done),
-                    grouped(r.total)
+                    grouped(r.total),
+                    format_percent(percent(done, r.total))
                 );
                 if let Some(rate) = self.files_per_sec() {
                     text.push_str(" · ");

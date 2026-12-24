@@ -2,6 +2,7 @@
 //! `EmbeddingGemma` 2, backed by the bundled `llama.cpp` server (`llama`).
 
 pub(super) mod llama;
+pub(crate) use llama::encode_bmp_for_budget;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -9,7 +10,8 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 use image::RgbImage;
 
-use super::pack::{ComputeMode, ModelProfile, SearchSettings, VisionDetail};
+use super::diagnostics::Journal;
+use super::pack::{SearchSettings, VisionDetail};
 
 /// Output Matryoshka vector width (256d L2-normalized).
 pub(crate) const WIDTH: usize = 256;
@@ -24,13 +26,8 @@ pub(crate) enum ComputeDevice {
 /// Runtime capabilities reported by a loaded [`SearchBackend`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BackendCapabilities {
-    pub profile: ModelProfile,
-    pub compute: ComputeMode,
     pub device: ComputeDevice,
     pub vision_detail: VisionDetail,
-    pub revision: &'static str,
-    pub embedding_dim: usize,
-    pub text: bool,
     pub vision: bool,
     pub audio: bool,
     /// Preferred number of text passages submitted per background actor batch.
@@ -107,7 +104,15 @@ pub(super) fn load_backend(
     store: &Path,
     settings: SearchSettings,
 ) -> Result<Box<dyn SearchBackend>> {
-    Ok(Box::new(llama::LlamaBackend::load(store, settings)?))
+    Journal::run(
+        store,
+        "model_load",
+        None,
+        &AtomicBool::new(false),
+        |log| -> Result<Box<dyn SearchBackend>> {
+            Ok(Box::new(llama::LlamaBackend::load(store, settings, log)?))
+        },
+    )
 }
 
 /// Formats a search query with `EmbeddingGemma` 2's retrieval query prompt.

@@ -55,13 +55,13 @@ impl Query {
 
     /// Terms every visible name contains, lowercased.
     #[must_use]
-    pub fn include(&self) -> &[String] {
+    pub(crate) fn include(&self) -> &[String] {
         &self.include
     }
 
     /// Terms that hide a file, or a folder with everything in it, lowercased.
     #[must_use]
-    pub fn exclude(&self) -> &[String] {
+    pub(crate) fn exclude(&self) -> &[String] {
         &self.exclude
     }
 
@@ -73,7 +73,7 @@ impl Query {
 
     /// Whether `text` (any case) contains every include term and no exclude term.
     #[must_use]
-    pub fn matches(&self, text: &str) -> bool {
+    pub(crate) fn matches(&self, text: &str) -> bool {
         if self.is_empty() {
             return true;
         }
@@ -89,7 +89,7 @@ impl Query {
     }
 
     /// Whether an item passes by its own name and those of the folders above
-    /// it, in any order and any case, as [`filter`] decides for a file: each
+    /// it, in any order and any case, as the filter decides for a file: each
     /// include term is in one of `names`, and no exclude term is in any.
     #[must_use]
     pub fn matches_names(&self, names: impl IntoIterator<Item: AsRef<str>>) -> bool {
@@ -112,32 +112,6 @@ impl Query {
         }
         missing.is_empty()
     }
-
-    /// Whether `text` (any case) contains every include term (ignoring excludes).
-    #[must_use]
-    pub fn matches_included(&self, text: &str) -> bool {
-        if self.include.is_empty() {
-            return true;
-        }
-        let mut lower = String::with_capacity(text.len());
-        push_lowercase(&mut lower, text);
-        self.include
-            .iter()
-            .all(|term| lower.contains(term.as_str()))
-    }
-
-    /// Whether `text` (any case) contains any exclude term.
-    #[must_use]
-    pub fn matches_excluded(&self, text: &str) -> bool {
-        if self.exclude.is_empty() {
-            return false;
-        }
-        let mut lower = String::with_capacity(text.len());
-        push_lowercase(&mut lower, text);
-        self.exclude
-            .iter()
-            .any(|term| lower.contains(term.as_str()))
-    }
 }
 
 /// Which files the kind control lets through.
@@ -146,21 +120,21 @@ pub enum KindFilter {
     /// Every file.
     #[default]
     All,
-    /// Files with an image extension ([`crate::IMAGE_EXTENSIONS`]).
+    /// Files with an image extension ([`is_image_extension`]).
     Images,
-    /// Files with an audio extension ([`crate::AUDIO_EXTENSIONS`]).
+    /// Files with an audio extension ([`is_audio_extension`]).
     Audio,
-    /// Files with a video extension ([`crate::VIDEO_EXTENSIONS`]).
+    /// Files with a video extension ([`is_video_extension`]).
     Video,
     /// Files that are neither images, audio, video, nor a known binary format
-    /// ([`crate::BINARY_EXTENSIONS`]). Files without an extension pass.
+    /// ([`is_binary_extension`]). Files without an extension pass.
     Text,
 }
 
 impl KindFilter {
     /// Whether a file with extension `ext` (no dot, any case) passes.
     #[must_use]
-    pub fn passes(self, ext: &str) -> bool {
+    pub(crate) fn passes(self, ext: &str) -> bool {
         match self {
             Self::All => true,
             Self::Images => is_image_extension(ext),
@@ -233,7 +207,7 @@ static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 impl Visibility {
     /// The inactive filter: every node visible, no folder opened.
     #[must_use]
-    pub fn all() -> Self {
+    pub(crate) fn all() -> Self {
         Self::default()
     }
 
@@ -264,7 +238,7 @@ impl Visibility {
 
     /// Whether a query or a kind other than [`KindFilter::All`] is in force.
     #[must_use]
-    pub fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.sets.is_some()
     }
 
@@ -280,7 +254,7 @@ impl Visibility {
     /// Whether the active filter shows the folder open because something
     /// below it is visible. An inactive filter opens nothing.
     #[must_use]
-    pub fn opens(&self, id: NodeId) -> bool {
+    pub(crate) fn opens(&self, id: NodeId) -> bool {
         self.sets
             .as_ref()
             .is_some_and(|sets| sets.open.contains(id.index()))
@@ -288,7 +262,7 @@ impl Visibility {
 
     /// The visible set as a selection universe: `None` when inactive.
     #[must_use]
-    pub fn universe(&self) -> Option<&FixedBitSet> {
+    pub(crate) fn universe(&self) -> Option<&FixedBitSet> {
         self.sets.as_ref().map(|sets| &sets.visible)
     }
 
@@ -336,7 +310,7 @@ impl Visibility {
 /// Names match in lowercase, as substrings; a term containing `/` never
 /// spans across path separators.
 #[must_use]
-pub fn filter(tree: &Tree, query: &Query, kind: KindFilter) -> Visibility {
+pub(crate) fn filter(tree: &Tree, query: &Query, kind: KindFilter) -> Visibility {
     let Ok(visibility) = run(tree, query, kind, &mut || Ok::<(), Infallible>(()));
     visibility
 }

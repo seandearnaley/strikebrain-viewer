@@ -12,7 +12,7 @@ use image::{Rgb, RgbImage};
 use viewer::keys::ToggleAudioMute;
 use viewer::{AppState, Launch, Session};
 
-use crate::{click, dispatch, node, open_app_with_session, press, read, row, walk_files};
+use crate::{click, dispatch, node, open_app_with_session, press, read, refresh, row, walk_files};
 
 /// Writes a valid pure-Rust Matroska (`.mkv`) fixture with JPEG-encoded video
 /// frames and an optional 16 kHz mono PCM audio track so tests run cleanly on
@@ -485,6 +485,33 @@ fn video_player_continues_silently_after_shorter_audio_track_ends(cx: &mut TestA
         !cx.read_entity(&view, viewer::AppView::stage_probe)
             .video_playing()
     );
+}
+
+#[gpui_kit::test]
+fn a_video_that_changes_on_disk_goes_on_from_where_it_was(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mkv");
+    let seconds = [0, 1_000, 2_000, 3_000].map(|ms| (ms, [60, 90, 220]));
+    write_sample_mkv(&clip, &seconds, true);
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let id = node(cx, &view, "clip.mkv");
+    click(cx, handle, row(id));
+    click(cx, handle, "video-play-toggle");
+    let after = |cx: &mut TestAppContext, frames: usize| {
+        write_sample_mkv(&clip, &seconds[..frames], true);
+        refresh(cx, &view);
+        let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+        assert_eq!(probe.video_frames(), frames, "it was read again");
+        (probe.video_playing(), probe.video_position_ms())
+    };
+    cx.executor().advance_clock(Duration::from_millis(300));
+    assert_eq!(after(cx, 3), (true, 300));
+    click(cx, handle, "video-play-toggle");
+    assert_eq!(after(cx, 2), (false, 300));
 }
 
 #[gpui_kit::test]

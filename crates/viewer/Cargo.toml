@@ -55,7 +55,7 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 # Fast DCT-scaled JPEG decoding and SIMD downscaling for gallery thumbnails.
 jpeg-decoder = { version = "0.3.2", default-features = false }
 fast_image_resize = "6.2.0"
-# Live refresh. The 150 ms window runs on GPUI's timer, which tests drive,
+# Live refresh. Its window runs on GPUI's timer, which tests drive,
 # so neither debouncer crate is used.
 notify = "9.0.0"
 # Compares the running version with the latest release's.
@@ -65,6 +65,9 @@ serde_json.workspace = true
 # The digest of a downloaded update, checked against the one the release
 # gives.
 sha2.workspace = true
+# The parser usvg reads an SVG with, so that the check of an SVG's links
+# sees every link usvg would follow. GPUI already builds this crate.
+roxmltree = { version = "0.21.3", default-features = false, features = ["std"] }
 # HTTP for the update check and download, blocking, run on GPUI's
 # background executor. Its default `rustls` feature pulls in `aws-lc-rs`
 # (extra native build toolchain and licenses deny.toml does not allow) and

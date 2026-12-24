@@ -1,38 +1,43 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::backend::WIDTH;
-use super::results::MediaKind;
-use super::slab::CentroidItem;
+use super::graph::graph_worker_count;
+use super::slab::{CentroidItem, dot};
 
 const COVERAGE_THRESHOLD: f32 = 0.65;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DiffItem {
     pub path: PathBuf,
-    pub kind: MediaKind,
     pub size: u64,
     pub score: f32,
-    pub closest_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Gaps {
+    pub total: usize,
+    pub least_like: Vec<DiffItem>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FolderDiffReport {
     pub folder_a: PathBuf,
     pub folder_b: PathBuf,
-    pub count_a: usize,
-    pub count_b: usize,
-    pub overlap_pct: u8,
-    pub gaps_in_b: Vec<DiffItem>,
-    pub gaps_in_a: Vec<DiffItem>,
+    pub overlap_pct: usize,
+    pub gaps_in_b: Gaps,
+    pub gaps_in_a: Gaps,
     pub outliers_a: Vec<DiffItem>,
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "folder semantic overlap percentage computed over bounded file counts"
-)]
+pub(crate) fn is_as_indexed(path: &Path, size: u64, modified: i64) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && meta.len() == size
+            && super::index::stamp(&meta).is_ok_and(|now| now == modified)
+    })
+}
+
 #[must_use]
 pub(crate) fn compare_folder_centroids(
     folder_a: PathBuf,
@@ -40,85 +45,85 @@ pub(crate) fn compare_folder_centroids(
     folder_b: PathBuf,
     items_b: &[CentroidItem],
     limit: usize,
-) -> FolderDiffReport {
-    let mut covered = 0_usize;
-    let total = items_a.len().saturating_add(items_b.len());
-
-    let mut gaps_in_b = Vec::with_capacity(items_a.len());
-    for a in items_a {
-        let (best_sim, closest) = nearest_in(&a.centroid, items_b);
-        if best_sim >= COVERAGE_THRESHOLD {
-            covered += 1;
-        }
-        gaps_in_b.push(DiffItem {
-            path: a.path.clone(),
-            kind: a.kind,
-            size: a.size,
-            score: best_sim.max(0.0),
-            closest_path: closest,
-        });
-    }
-    gaps_in_b.sort_by(|x, y| {
-        x.score
-            .total_cmp(&y.score)
-            .then_with(|| x.path.cmp(&y.path))
-    });
-    gaps_in_b.truncate(limit);
-
-    let mut gaps_in_a = Vec::with_capacity(items_b.len());
-    for b in items_b {
-        let (best_sim, closest) = nearest_in(&b.centroid, items_a);
-        if best_sim >= COVERAGE_THRESHOLD {
-            covered += 1;
-        }
-        gaps_in_a.push(DiffItem {
-            path: b.path.clone(),
-            kind: b.kind,
-            size: b.size,
-            score: best_sim.max(0.0),
-            closest_path: closest,
-        });
-    }
-    gaps_in_a.sort_by(|x, y| {
-        x.score
-            .total_cmp(&y.score)
-            .then_with(|| x.path.cmp(&y.path))
-    });
-    gaps_in_a.truncate(limit);
-
-    let overlap_pct = if total == 0 {
-        0
-    } else {
-        ((covered as f32 / total as f32) * 100.0)
-            .round()
-            .clamp(0.0, 100.0) as u8
-    };
-
-    let outliers_a = compute_outliers(items_a, limit);
-
-    FolderDiffReport {
+    cancel: &AtomicBool,
+) -> Option<FolderDiffReport> {
+    let (best_a, best_b) = best_scores(items_a, items_b, cancel)?;
+    let gaps_in_b = gaps(items_a, &best_a, limit);
+    let gaps_in_a = gaps(items_b, &best_b, limit);
+    let total = items_a.len() + items_b.len();
+    let covered = total - gaps_in_b.total - gaps_in_a.total;
+    Some(FolderDiffReport {
         folder_a,
         folder_b,
-        count_a: items_a.len(),
-        count_b: items_b.len(),
-        overlap_pct,
+        overlap_pct: (covered * 100).checked_div(total).unwrap_or(0),
         gaps_in_b,
         gaps_in_a,
-        outliers_a,
+        outliers_a: compute_outliers(items_a, limit),
+    })
+}
+
+fn best_scores(
+    a: &[CentroidItem],
+    b: &[CentroidItem],
+    cancel: &AtomicBool,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let rows = a.len().div_ceil(graph_worker_count(a.len())).max(1);
+    let score_rows = |rows: &[CentroidItem]| {
+        let mut best_b = vec![0.0_f32; b.len()];
+        let mut best_a = Vec::with_capacity(rows.len());
+        for item in rows {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut best = 0.0_f32;
+            for (other, best_other) in b.iter().zip(&mut best_b) {
+                let score = dot(&item.centroid, &other.centroid);
+                best = best.max(score);
+                *best_other = best_other.max(score);
+            }
+            best_a.push(best);
+        }
+        Some((best_a, best_b))
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = a
+            .chunks(rows)
+            .map(|rows| scope.spawn(|| score_rows(rows)))
+            .collect();
+        let mut best = (Vec::with_capacity(a.len()), vec![0.0_f32; b.len()]);
+        for worker in workers {
+            let (best_a, best_b) = worker.join().expect("scoring vectors does not panic")?;
+            best.0.extend(best_a);
+            for (best, score) in best.1.iter_mut().zip(best_b) {
+                *best = best.max(score);
+            }
+        }
+        Some(best)
+    })
+}
+
+fn gaps(items: &[CentroidItem], best: &[f32], limit: usize) -> Gaps {
+    let scored = items.iter().zip(best.iter().copied());
+    let missing: Vec<_> = scored
+        .filter(|(_, score)| *score < COVERAGE_THRESHOLD)
+        .collect();
+    Gaps {
+        total: missing.len(),
+        least_like: lowest(missing, limit),
     }
 }
 
-fn nearest_in(vec: &[f32; WIDTH], pool: &[CentroidItem]) -> (f32, Option<PathBuf>) {
-    let mut best = 0.0_f32;
-    let mut closest = None;
-    for item in pool {
-        let sim = dot_256(vec, &item.centroid);
-        if closest.is_none() || sim > best {
-            best = sim;
-            closest = Some(item.path.clone());
-        }
-    }
-    (best, closest)
+fn lowest(mut scored: Vec<(&CentroidItem, f32)>, limit: usize) -> Vec<DiffItem> {
+    scored.sort_by(|(a, score_a), (b, score_b)| {
+        score_a.total_cmp(score_b).then_with(|| a.path.cmp(&b.path))
+    });
+    scored.truncate(limit);
+    let items = scored.into_iter().map(|(item, score)| DiffItem {
+        path: item.path.clone(),
+        size: item.size,
+        score,
+    });
+    items.collect()
 }
 
 fn compute_outliers(items: &[CentroidItem], limit: usize) -> Vec<DiffItem> {
@@ -139,39 +144,22 @@ fn compute_outliers(items: &[CentroidItem], limit: usize) -> Vec<DiffItem> {
         *val /= norm;
     }
 
-    let mut out: Vec<DiffItem> = items
+    let scored = items
         .iter()
-        .map(|item| DiffItem {
-            path: item.path.clone(),
-            kind: item.kind,
-            size: item.size,
-            score: dot_256(&item.centroid, &mean).clamp(0.0, 1.0),
-            closest_path: None,
-        })
-        .collect();
-    out.sort_by(|x, y| {
-        x.score
-            .total_cmp(&y.score)
-            .then_with(|| x.path.cmp(&y.path))
-    });
-    out.truncate(limit);
-    out
-}
-
-#[inline]
-fn dot_256(a: &[f32; WIDTH], b: &[f32; WIDTH]) -> f32 {
-    let mut acc = [0.0_f32; 8];
-    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
-        for i in 0..8 {
-            acc[i] = ca[i].mul_add(cb[i], acc[i]);
-        }
-    }
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7])
+        .map(|item| (item, dot(&item.centroid, &mean).clamp(0.0, 1.0)));
+    lowest(scored.collect(), limit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::results::MediaKind;
+
+    fn compare(a: &[CentroidItem], b: &[CentroidItem], limit: usize) -> FolderDiffReport {
+        let (folder_a, folder_b) = (PathBuf::from("/a"), PathBuf::from("/b"));
+        let go_on = AtomicBool::new(false);
+        compare_folder_centroids(folder_a, a, folder_b, b, limit, &go_on).unwrap()
+    }
 
     fn item(name: &str, axis: usize) -> CentroidItem {
         let mut c = [0.0_f32; WIDTH];
@@ -186,6 +174,75 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_misses_nothing_of_itself() {
+        let files = [0, 5, 9].map(|axis| item(&format!("/a/{axis}.txt"), axis));
+        let report = compare(&files, &files, 10);
+        assert_eq!(report.overlap_pct, 100);
+        assert_eq!(report.gaps_in_a, Gaps::default());
+        assert_eq!(report.gaps_in_b, Gaps::default());
+    }
+
+    #[test]
+    fn every_missing_file_counts_though_few_are_listed() {
+        let gone: Vec<_> = (0..40)
+            .map(|n| item(&format!("/a/{n:02}.txt"), 5))
+            .collect();
+        let report = compare(&gone, &[item("/b/other.txt", 9)], 25);
+        assert_eq!(report.gaps_in_b.total, 40);
+        assert_eq!(report.gaps_in_b.least_like.len(), 25);
+    }
+
+    #[test]
+    fn one_missing_file_is_never_a_full_overlap() {
+        let mut files = vec![item("/a/same.txt", 0); 999];
+        files.push(item("/a/gap.txt", 5));
+        let report = compare(&files, &[item("/b/same.txt", 0)], 25);
+        assert_eq!((report.overlap_pct, report.gaps_in_b.total), (99, 1));
+    }
+
+    #[test]
+    fn each_side_has_its_own_best_whatever_thread_found_it() {
+        let a: Vec<_> = (0..1_000)
+            .map(|n| item(&format!("/a/{n:04}.txt"), n % 200))
+            .collect();
+        let b: Vec<_> = (100..256)
+            .map(|n| item(&format!("/b/{n}.txt"), n))
+            .collect();
+        let report = compare(&a, &b, 1_000);
+        let missing = |gaps: &Gaps| (gaps.total, gaps.least_like[0].path.clone());
+        assert_eq!(missing(&report.gaps_in_b), (500, "/a/0000.txt".into()));
+        assert_eq!(missing(&report.gaps_in_a), (56, "/b/200.txt".into()));
+    }
+
+    #[test]
+    fn a_comparison_told_to_stop_has_no_answer() {
+        let files = [item("/a/x.txt", 0)];
+        let (a, b, stop) = (PathBuf::new(), PathBuf::new(), AtomicBool::new(true));
+        assert_eq!(
+            compare_folder_centroids(a, &files, b, &files, 25, &stop),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_file_as_it_was_indexed_is_as_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one").unwrap();
+        let modified = crate::search::index::stamp(&path.metadata().unwrap()).unwrap();
+        assert!(is_as_indexed(&path, 3, modified));
+        assert!(!is_as_indexed(&path, 4, modified));
+        assert!(!is_as_indexed(&path, 3, modified + 1));
+        assert!(!is_as_indexed(&dir.path().join("gone"), 3, modified));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(!is_as_indexed(&link, 3, modified), "a link holds no copy");
+        }
+    }
+
+    #[test]
     fn compare_folder_centroids_detects_gaps_overlap_and_outliers() {
         let a = vec![
             item("/a/shared1.txt", 0),
@@ -194,13 +251,16 @@ mod tests {
         ];
         let b = vec![item("/b/shared.txt", 0), item("/b/unique_b.txt", 9)];
 
-        let report = compare_folder_centroids(PathBuf::from("/a"), &a, PathBuf::from("/b"), &b, 10);
-        assert_eq!(report.count_a, 3);
-        assert_eq!(report.count_b, 2);
+        let report = compare(&a, &b, 10);
         assert_eq!(report.overlap_pct, 60);
-        assert_eq!(report.gaps_in_b[0].path, PathBuf::from("/a/gap_only_a.txt"));
-        assert!(report.gaps_in_b[0].score < 0.05);
-        assert_eq!(report.gaps_in_a[0].path, PathBuf::from("/b/unique_b.txt"));
+        assert_eq!((report.gaps_in_b.total, report.gaps_in_a.total), (1, 1));
+        let gap = &report.gaps_in_b.least_like[0];
+        assert_eq!(gap.path, PathBuf::from("/a/gap_only_a.txt"));
+        assert!(gap.score < 0.05);
+        assert_eq!(
+            report.gaps_in_a.least_like[0].path,
+            PathBuf::from("/b/unique_b.txt")
+        );
         assert_eq!(
             report.outliers_a[0].path,
             PathBuf::from("/a/gap_only_a.txt")

@@ -19,14 +19,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Bounds, Context, DevicePixels, Entity, IntoElement, MouseButton, ObjectFit, Pixels,
-    Point, Resource, Role, ScrollEvent, SharedString, Size, StyledImage as _, Task,
+    Point, PromptLevel, Role, ScrollEvent, SharedString, Size, StyledImage as _, Task,
     TestSupportExt as _, Window, container_query, div, img, point, prelude::*, px,
 };
 
+use crate::VisionDetail;
+use crate::search::{SeedTerm, backend::encode_bmp_for_budget};
 use crate::theme::TABULAR_FIGURES;
 
 use super::{
     Content, File, Stage,
+    load::read_whole_picture,
+    picture::{Picture, STAGE_PIXEL_BYTES, decode_upright},
     render::{path_key, unsupported},
 };
 
@@ -51,6 +55,13 @@ impl std::fmt::Debug for Zoom {
             .field("crop_mode", &self.crop_mode)
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crop {
+    Unavailable,
+    Offered,
+    Active,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +96,14 @@ impl Zoom {
         self.offset = Point::default();
         self.drag = None;
         self.crop_drag = None;
+    }
+
+    fn crop_of(&self, picture: &Picture) -> Crop {
+        match (picture.vector, self.crop_mode) {
+            (true, _) => Crop::Unavailable,
+            (false, false) => Crop::Offered,
+            (false, true) => Crop::Active,
+        }
     }
 
     pub(super) fn clear_crop(&mut self) {
@@ -181,7 +200,7 @@ impl Stage {
         cx.notify();
     }
 
-    pub(super) fn has_image_hud(&self, window: &Window, cx: &Context<Self>) -> bool {
+    pub(super) fn has_image_hud(&self, cx: &Context<Self>) -> bool {
         if self.asked.presenting
             || self.asked.gallery
             || self.asked.search
@@ -192,8 +211,7 @@ impl Stage {
         let Content::Image(file, _) = &self.content else {
             return false;
         };
-        let resource = Resource::Path(Arc::clone(&file.path));
-        self.images.read(cx).dimensions(&resource, window).is_some()
+        matches!(self.images.read(cx).picture(&file.path), Some(Ok(_)))
     }
 
     pub(super) fn render_image(
@@ -203,16 +221,6 @@ impl Stage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let resource = Resource::Path(Arc::clone(&file.path));
-        let dimensions = self.images.read(cx).dimensions(&resource, window);
-        let muted = cx.theme().muted_foreground;
-        let name = file.name.clone();
-        let picture = img(Arc::clone(&file.path))
-            .image_cache(&self.images)
-            .id(("image", path_key(&file.path)))
-            .size_full()
-            .object_fit(ObjectFit::Contain)
-            .with_fallback(move || unsupported(name.clone(), Some(len), muted));
         let viewport_bounds = Rc::new(Cell::new(Bounds::default()));
         let measured = Rc::clone(&viewport_bounds);
         let viewport = div()
@@ -229,15 +237,28 @@ impl Stage {
             .inset_0()
             .flex()
             .when(!self.asked.presenting, Styled::p_6);
-        let Some(dimensions) = dimensions else {
-            return viewport.child(picture).into_any_element();
+        let picture = match self.images.read(cx).picture(&file.path) {
+            Some(Ok(picture)) => picture.clone(),
+            Some(Err(_)) => {
+                let muted = cx.theme().muted_foreground;
+                return viewport
+                    .child(unsupported(file.name.clone(), Some(len), muted))
+                    .into_any_element();
+            }
+            None => return viewport.into_any_element(),
         };
+        let dimensions = picture.size();
+        let known_dimensions = picture.is_drawn_at_its_own_scale().then_some(dimensions);
+        let crop = self.zoom.crop_of(&picture);
+        let picture = img(picture.image)
+            .id(("image", path_key(&file.path)))
+            .size_full()
+            .object_fit(ObjectFit::Contain);
         let density = window.scale_factor();
         let native = dimensions.to_pixels(density);
         let entity = cx.entity();
         let zoom_scale = self.zoom.scale;
         let zoom_offset = self.zoom.offset;
-        let crop_mode = self.zoom.crop_mode;
         let crop_drag = self.zoom.crop_drag;
         let frame_slot = Rc::clone(&self.zoom.frame);
         let controls = !self.asked.presenting;
@@ -248,7 +269,7 @@ impl Stage {
             path: Arc::clone(&file.path),
             position: self.asked.position,
             back: self.asked.back,
-            meta: format_image_meta(dimensions, &file.name, len),
+            meta: format_image_meta(known_dimensions, &file.name, len),
         };
         viewport
             .child(container_query(move |size, window, cx| {
@@ -272,7 +293,7 @@ impl Stage {
                         drawn,
                         dimensions,
                         viewport_bounds: Rc::clone(&viewport_bounds),
-                        crop_mode,
+                        crop,
                         path: Arc::clone(&crop_path),
                         name: crop_name.clone(),
                     },
@@ -290,7 +311,7 @@ impl Stage {
                             frame,
                             scale,
                             is_fitted,
-                            crop_mode,
+                            crop,
                             &hud_context,
                             window,
                             cx,
@@ -305,7 +326,7 @@ impl Stage {
         window: &Window,
         entity: &Entity<Self>,
     ) -> gpui_kit::Div {
-        let frame = geom.frame;
+        let (frame, crop) = (geom.frame, geom.crop);
         let fit = frame.fit;
         let can_pan =
             geom.drawn.width > frame.viewport.width || geom.drawn.height > frame.viewport.height;
@@ -324,10 +345,10 @@ impl Stage {
             .relative()
             .size_full()
             .overflow_hidden()
-            .when(geom.crop_mode, |el| {
+            .when(crop == Crop::Active, |el| {
                 el.cursor(gpui_kit::CursorStyle::Crosshair)
             })
-            .when(!geom.crop_mode && can_pan, |el| {
+            .when(crop != Crop::Active && can_pan, |el| {
                 el.cursor(gpui_kit::CursorStyle::OpenHand)
             })
             .on_mouse_down(
@@ -335,7 +356,8 @@ impl Stage {
                 window.listener_for(
                     entity,
                     move |stage, event: &gpui_kit::MouseDownEvent, _, cx| {
-                        if stage.zoom.crop_mode || event.modifiers.shift {
+                        let crops = stage.zoom.crop_mode || event.modifiers.shift;
+                        if crops && crop != Crop::Unavailable {
                             stage.zoom.drag = None;
                             stage.zoom.crop_drag = Some((event.position, event.position));
                             cx.notify();
@@ -393,19 +415,24 @@ impl Stage {
             ))
             .on_mouse_up(
                 MouseButton::Left,
-                window.listener_for(entity, move |stage, _, _, cx| {
-                    stage.finish_image_crop(&up_geom, cx);
+                window.listener_for(entity, move |stage, _, window, cx| {
+                    stage.finish_image_crop(&up_geom, window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                window.listener_for(entity, move |stage, _, _, cx| {
-                    stage.finish_image_crop(&up_out_geom, cx);
+                window.listener_for(entity, move |stage, _, window, cx| {
+                    stage.finish_image_crop(&up_out_geom, window, cx);
                 }),
             )
     }
 
-    fn finish_image_crop(&mut self, ctx: &CropCommitContext, cx: &mut Context<Self>) {
+    fn finish_image_crop(
+        &mut self,
+        ctx: &CropCommitContext,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((start, end)) = self.zoom.crop_drag.take() else {
             return;
         };
@@ -419,22 +446,30 @@ impl Stage {
             cx.notify();
             return;
         };
-        let path_owned = ctx.path.to_path_buf();
+        let path = Arc::clone(&ctx.path);
         let label = format!("Crop: {}", ctx.name);
-        self.zoom.crop_task = Some(cx.spawn(async move |this, cx| {
-            let cropped = cx
-                .background_spawn(async move { crop_image_file_to_bmp(&path_owned, rect) })
+        self.zoom.crop_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let seed = cx
+                .background_spawn(async move {
+                    crop_image_file_to_bmp(&path, rect).map(|bmp| SeedTerm::image_crop(label, bmp))
+                })
                 .await;
-            drop(this.update(cx, |stage, cx| {
+            let _alive = this.update_in(cx, |stage, window, cx| {
                 stage.zoom.crop_task = None;
-                if let Ok(bytes) = cropped {
-                    let seed = crate::search::SeedTerm::image_crop(label, bytes);
-                    stage
+                match seed {
+                    Ok(seed) => stage
                         .state
-                        .update(cx, |s, cx| s.find_similar_with_seeds(vec![seed], cx));
+                        .update(cx, |s, cx| s.find_similar_with_seeds(vec![seed], cx)),
+                    Err(err) => drop(window.prompt(
+                        PromptLevel::Warning,
+                        "Couldn't crop picture",
+                        Some(&err.to_string()),
+                        &["OK"],
+                        cx,
+                    )),
                 }
                 cx.notify();
-            }));
+            });
         }));
         cx.notify();
     }
@@ -456,7 +491,7 @@ struct SurfaceGeometry {
     drawn: Size<Pixels>,
     dimensions: Size<DevicePixels>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
-    crop_mode: bool,
+    crop: Crop,
     path: Arc<Path>,
     name: SharedString,
 }
@@ -536,23 +571,20 @@ fn map_crop_rect_to_image_pixels(
     Some((crop_x, crop_y, crop_w, crop_h))
 }
 
-/// Crops `path` to `(x, y, width, height)` and encodes as uncompressed 24-bit BMP.
+/// Crops the picture at `path`, turned as it is drawn, to `(x, y, width,
+/// height)` and encodes that as BMP, no larger than the encoder looks at.
 fn crop_image_file_to_bmp(
     path: &Path,
     (x, y, w, h): (u32, u32, u32, u32),
 ) -> anyhow::Result<Vec<u8>> {
-    use std::io::Cursor;
-    let img = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .decode()?;
+    let (_, bytes) = read_whole_picture(path)?;
+    let img = decode_upright(&bytes, image::guess_format(&bytes)?, STAGE_PIXEL_BYTES)?;
     let cx = x.min(img.width().saturating_sub(1));
     let cy = y.min(img.height().saturating_sub(1));
     let cw = w.max(1).min(img.width().saturating_sub(cx));
     let ch = h.max(1).min(img.height().saturating_sub(cy));
     let cropped = img.crop_imm(cx, cy, cw, ch).to_rgb8();
-    let mut out = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(cropped).write_to(&mut out, image::ImageFormat::Bmp)?;
-    Ok(out.into_inner())
+    encode_bmp_for_budget(&cropped, VisionDetail::Detailed.max_tokens())
 }
 
 fn picture_at(
@@ -643,7 +675,7 @@ fn image_hud(
     frame: Frame,
     scale: f32,
     is_fitted: bool,
-    crop_mode: bool,
+    crop: Crop,
     info: &HudContext,
     window: &Window,
     cx: &gpui_kit::App,
@@ -687,7 +719,7 @@ fn image_hud(
             .child(text)
     });
 
-    let search_btns = hud_search_buttons(stage, &info.path, crop_mode, window, cx);
+    let search_btns = hud_search_buttons(stage, &info.path, crop, window, cx);
 
     let pill = h_flex()
         .id("image-hud")
@@ -741,7 +773,7 @@ fn image_hud(
 fn hud_search_buttons(
     stage: &Entity<Stage>,
     path: &Arc<Path>,
-    crop_mode: bool,
+    crop: Crop,
     window: &Window,
     cx: &gpui_kit::App,
 ) -> Vec<Button> {
@@ -750,47 +782,50 @@ fn hud_search_buttons(
     }
     let theme = cx.theme();
     let similar_path = Arc::clone(path);
-    vec![
-        Button::new("stage-find-similar")
-            .icon(Icon::new(AssetIcon::Sparkles).text_color(theme.muted_foreground))
-            .ghost()
-            .compact()
-            .small()
-            .tooltip("Find Similar")
-            .accessibility_label("Find Similar")
-            .on_click(window.listener_for(stage, move |this, _, _, cx| {
-                this.state
-                    .update(cx, |s, cx| s.find_similar(similar_path.to_path_buf(), cx));
-            })),
+    let find_similar = Button::new("stage-find-similar")
+        .icon(Icon::new(AssetIcon::Sparkles).text_color(theme.muted_foreground))
+        .ghost()
+        .compact()
+        .small()
+        .tooltip("Find Similar")
+        .accessibility_label("Find Similar")
+        .on_click(window.listener_for(stage, move |this, _, _, cx| {
+            this.state
+                .update(cx, |s, cx| s.find_similar(similar_path.to_path_buf(), cx));
+        }));
+    let crop_region = (crop != Crop::Unavailable).then(|| {
         Button::new("stage-crop-search")
-            .icon(Icon::new(AssetIcon::Crop).text_color(if crop_mode {
-                theme.primary
-            } else {
-                theme.muted_foreground
-            }))
+            .icon(
+                Icon::new(AssetIcon::Crop).text_color(if crop == Crop::Active {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                }),
+            )
             .ghost()
             .compact()
             .small()
-            .selected(crop_mode)
-            .tooltip("Crop region to search (or Shift-drag)")
-            .accessibility_label("Crop region to search")
+            .selected(crop == Crop::Active)
+            .tooltip("Crop Region to Search")
+            .accessibility_label("Crop Region to Search")
             .on_click(window.listener_for(stage, move |this, _, _, cx| {
                 this.zoom.crop_mode = !this.zoom.crop_mode;
                 this.zoom.crop_drag = None;
                 cx.notify();
-            })),
-    ]
+            }))
+    });
+    std::iter::once(find_similar).chain(crop_region).collect()
 }
 
 /// Formats crisp image metadata (`3840 × 2160 · PNG · 4.2 MB`).
-fn format_image_meta(dimensions: Size<DevicePixels>, name: &str, len: u64) -> SharedString {
-    let w = dimensions.width.0;
-    let h = dimensions.height.0;
-    let size = format_size(len);
-    match image_format_label(name) {
-        Some(fmt) => format!("{w} × {h} · {fmt} · {size}").into(),
-        None => format!("{w} × {h} · {size}").into(),
-    }
+fn format_image_meta(dimensions: Option<Size<DevicePixels>>, name: &str, len: u64) -> SharedString {
+    let dimensions = dimensions.map(|size| format!("{} × {}", size.width.0, size.height.0));
+    [dimensions, image_format_label(name), Some(format_size(len))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+        .into()
 }
 
 fn image_format_label(name: &str) -> Option<String> {
@@ -811,14 +846,15 @@ mod tests {
     use gpui_kit::{DevicePixels, Size};
 
     use super::{Frame, Zoom, format_image_meta};
+    use crate::stage::picture::fixtures;
     use gpui_kit::{Point, px, size};
 
     #[test]
     fn image_metadata_formats_dimensions_format_and_size() {
-        let dims = Size {
+        let dims = Some(Size {
             width: DevicePixels(3840),
             height: DevicePixels(2160),
-        };
+        });
         assert_eq!(
             format_image_meta(dims, "hero.png", 4 * 1024 * 1024).as_ref(),
             "3840 × 2160 · PNG · 4.0 MB"
@@ -830,6 +866,10 @@ mod tests {
         assert_eq!(
             format_image_meta(dims, "untitled", 512).as_ref(),
             "3840 × 2160 · 512 B"
+        );
+        assert_eq!(
+            format_image_meta(None, "map.svg", 512).as_ref(),
+            "SVG · 512 B"
         );
     }
 
@@ -870,5 +910,33 @@ mod tests {
         let bytes = super::crop_image_file_to_bmp(&path, (8, 4, 20, 12)).unwrap();
         let decoded = image::load_from_memory(&bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (20, 12));
+    }
+
+    #[test]
+    fn a_crop_is_of_the_picture_as_it_is_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turned.jpg");
+        std::fs::write(&path, fixtures::turned_jpeg(80, 40)).unwrap();
+        let half = |top| {
+            let bmp = super::crop_image_file_to_bmp(&path, (0, top, 40, 40)).unwrap();
+            image::load_from_memory(&bmp).unwrap().to_rgb8()
+        };
+        for (top, strong, weak) in [(0, 0, 2), (40, 2, 0)] {
+            let half = half(top);
+            assert_eq!(half.dimensions(), (40, 40));
+            for (x, y) in [(4, 4), (35, 4), (4, 35), (35, 35)] {
+                let pixel = half.get_pixel(x, y);
+                assert!(pixel[strong] > 150 && pixel[weak] < 100, "{top}: {pixel:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_crop_is_no_larger_than_the_encoder_looks_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bmp");
+        fixtures::sparse_bitmap(&path, 4_000);
+        let crop = super::crop_image_file_to_bmp(&path, (0, 0, 4_000, 4_000)).unwrap();
+        assert!(crop.len() < 2 * 1024 * 1024, "{} bytes", crop.len());
     }
 }

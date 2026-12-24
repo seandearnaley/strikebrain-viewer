@@ -17,7 +17,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -33,6 +33,7 @@ use super::{
     BackendCapabilities, ComputeDevice, SearchBackend, WIDTH, format_query, truncate_and_normalize,
 };
 use crate::search::actor::ModelLoadError;
+use crate::search::diagnostics::Journal;
 use crate::search::pack::{self, ComputeMode, SearchSettings};
 
 /// Bundled `llama.cpp` release tag directory used in dev and cache lookups.
@@ -231,27 +232,45 @@ type ChildHandle = Arc<Mutex<Option<Child>>>;
 struct LiveChild {
     id: u64,
     key_dir: PathBuf,
+    settings: SearchSettings,
     abort: Arc<AtomicBool>,
     child: ChildHandle,
 }
 
-static LIVE_CHILDREN: LazyLock<Mutex<Vec<LiveChild>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+struct LiveChildren {
+    quitting: bool,
+    children: Vec<LiveChild>,
+}
+
+static LIVE: Mutex<LiveChildren> = Mutex::new(LiveChildren {
+    quitting: false,
+    children: Vec::new(),
+});
 static LIVE_CHILD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn live() -> MutexGuard<'static, LiveChildren> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn refuse_when_quitting(abort: &AtomicBool) -> Result<()> {
+    if live().quitting {
+        abort.store(true, Ordering::Relaxed);
+        bail!("Search runtime unloading");
+    }
+    Ok(())
+}
 
 fn canonical_dir(dir: &Path) -> PathBuf {
     explorer::canonical(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
-fn kill_live_entries(filter_dir: Option<&Path>) {
-    let target = filter_dir.map(canonical_dir);
-    let matches: Vec<(Arc<AtomicBool>, ChildHandle)> = {
-        let guard = LIVE_CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .iter()
-            .filter(|entry| target.as_deref().is_none_or(|dir| entry.key_dir == dir))
-            .map(|entry| (Arc::clone(&entry.abort), Arc::clone(&entry.child)))
-            .collect()
-    };
+fn kill_live_entries(doomed: impl Fn(&LiveChild) -> bool) {
+    let matches: Vec<(Arc<AtomicBool>, ChildHandle)> = live()
+        .children
+        .iter()
+        .filter(|entry| doomed(entry))
+        .map(|entry| (Arc::clone(&entry.abort), Arc::clone(&entry.child)))
+        .collect();
     for (abort, child_slot) in matches {
         abort.store(true, Ordering::Relaxed);
         if let Some(child) = child_slot
@@ -264,12 +283,16 @@ fn kill_live_entries(filter_dir: Option<&Path>) {
     }
 }
 
-pub(crate) fn terminate_store_processes(store: &Path) {
-    kill_live_entries(Some(&store.join("runtime")));
+/// Kills the server `store` runs for `settings`, and no other of its servers.
+pub(crate) fn terminate_server(store: &Path, settings: SearchSettings) {
+    let key_dir = canonical_dir(&store.join("runtime"));
+    kill_live_entries(|entry| entry.key_dir == key_dir && entry.settings == settings);
 }
 
+/// Kills every server, and lets no other start while the app quits.
 pub(crate) fn terminate_all_processes() {
-    kill_live_entries(None);
+    live().quitting = true;
+    kill_live_entries(|_| true);
 }
 
 fn write_pid_file(dir: &Path, child_pid: u32) -> Option<PathBuf> {
@@ -413,13 +436,47 @@ fn reap_orphaned_servers(key_dir: &Path) {
 struct ManagedProcess {
     live_id: u64,
     abort: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: ChildHandle,
     key_file: PathBuf,
     pid_file: Option<PathBuf>,
     stderr_tail: Arc<Mutex<String>>,
 }
 
 impl ManagedProcess {
+    fn register(
+        mut child: Child,
+        key_dir: &Path,
+        settings: SearchSettings,
+        abort: Arc<AtomicBool>,
+        key_file: PathBuf,
+    ) -> Self {
+        let pid_file = write_pid_file(key_dir, child.id());
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            let _drain = std::thread::Builder::new()
+                .name("llama-stderr".into())
+                .spawn(move || drain_stderr(stderr, &tail));
+        }
+        let live_id = LIVE_CHILD_ID.fetch_add(1, Ordering::Relaxed);
+        let child = Arc::new(Mutex::new(Some(child)));
+        live().children.push(LiveChild {
+            id: live_id,
+            key_dir: canonical_dir(key_dir),
+            settings,
+            abort: Arc::clone(&abort),
+            child: Arc::clone(&child),
+        });
+        Self {
+            live_id,
+            abort,
+            child,
+            key_file,
+            pid_file,
+            stderr_tail,
+        }
+    }
+
     #[cfg(test)]
     fn pid(&self) -> Option<u32> {
         self.child
@@ -466,11 +523,7 @@ impl ManagedProcess {
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
-        self.abort.store(true, Ordering::Relaxed);
-        LIVE_CHILDREN
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|entry| entry.id != self.live_id);
+        live().children.retain(|entry| entry.id != self.live_id);
         let taken = self
             .child
             .lock()
@@ -487,17 +540,17 @@ impl Drop for ManagedProcess {
     }
 }
 
-struct SpawnSpec<'a> {
-    server_bin: &'a Path,
-    model_path: &'a Path,
-    mmproj_path: Option<&'a Path>,
-    key_dir: &'a Path,
-    vision_max_tokens: usize,
+struct ServerSpec {
+    server_bin: PathBuf,
+    model_path: PathBuf,
+    mmproj_path: Option<PathBuf>,
+    key_dir: PathBuf,
+    settings: SearchSettings,
     use_gpu: bool,
 }
 
-fn build_server_command(spec: &SpawnSpec<'_>, port: u16, key_file: &Path) -> Command {
-    let mut cmd = Command::new(spec.server_bin);
+fn build_server_command(spec: &ServerSpec, port: u16, key_file: &Path) -> Command {
+    let mut cmd = Command::new(&spec.server_bin);
     cmd.args([
         "-m",
         &spec.model_path.to_string_lossy(),
@@ -516,11 +569,11 @@ fn build_server_command(spec: &SpawnSpec<'_>, port: u16, key_file: &Path) -> Com
         "--no-warmup",
     ]);
 
-    if let Some(mmproj) = spec.mmproj_path {
+    if let Some(mmproj) = &spec.mmproj_path {
         cmd.arg("-mm")
             .arg(mmproj)
             .arg("--image-max-tokens")
-            .arg(spec.vision_max_tokens.to_string());
+            .arg(spec.settings.vision_detail.max_tokens().to_string());
     }
 
     if spec.use_gpu {
@@ -573,15 +626,16 @@ fn build_server_command(spec: &SpawnSpec<'_>, port: u16, key_file: &Path) -> Com
 }
 
 fn spawn_server(
-    spec: &SpawnSpec<'_>,
+    spec: &ServerSpec,
     abort: Arc<AtomicBool>,
 ) -> Result<(ManagedProcess, String, String)> {
+    refuse_when_quitting(&abort)?;
     let port = pick_ephemeral_port()?;
     let api_key = generate_api_key();
-    let key_file = write_key_file(spec.key_dir, &api_key)?;
+    let key_file = write_key_file(&spec.key_dir, &api_key)?;
     let mut cmd = build_server_command(spec, port, &key_file);
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
             let _removed = fs::remove_file(&key_file);
@@ -590,35 +644,8 @@ fn spawn_server(
         }
     };
 
-    let pid_file = write_pid_file(spec.key_dir, child.id());
-    let stderr_tail = Arc::new(Mutex::new(String::new()));
-    if let Some(stderr) = child.stderr.take() {
-        let tail = Arc::clone(&stderr_tail);
-        let _drain = std::thread::Builder::new()
-            .name("llama-stderr".into())
-            .spawn(move || drain_stderr(stderr, &tail));
-    }
-
-    let live_id = LIVE_CHILD_ID.fetch_add(1, Ordering::Relaxed);
-    let child_arc = Arc::new(Mutex::new(Some(child)));
-    LIVE_CHILDREN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(LiveChild {
-            id: live_id,
-            key_dir: canonical_dir(spec.key_dir),
-            abort: Arc::clone(&abort),
-            child: Arc::clone(&child_arc),
-        });
-
-    let managed = ManagedProcess {
-        live_id,
-        abort,
-        child: child_arc,
-        key_file,
-        pid_file,
-        stderr_tail,
-    };
+    let managed = ManagedProcess::register(child, &spec.key_dir, spec.settings, abort, key_file);
+    refuse_when_quitting(&managed.abort)?;
     let base_url = format!("http://127.0.0.1:{port}");
     Ok((managed, base_url, api_key))
 }
@@ -734,32 +761,10 @@ impl From<PostError> for anyhow::Error {
     }
 }
 
-struct RestartSpec {
-    server_bin: PathBuf,
-    model_path: PathBuf,
-    mmproj_path: Option<PathBuf>,
-    key_dir: PathBuf,
-    vision_max_tokens: usize,
-    use_gpu: bool,
-}
-
-impl RestartSpec {
-    fn as_spawn_spec(&self) -> SpawnSpec<'_> {
-        SpawnSpec {
-            server_bin: &self.server_bin,
-            model_path: &self.model_path,
-            mmproj_path: self.mmproj_path.as_deref(),
-            key_dir: &self.key_dir,
-            vision_max_tokens: self.vision_max_tokens,
-            use_gpu: self.use_gpu,
-        }
-    }
-}
-
 /// Unified `llama.cpp` server-backed multimodal encoder.
 pub(crate) struct LlamaBackend {
     process: Option<ManagedProcess>,
-    restart: Option<RestartSpec>,
+    restart: Option<ServerSpec>,
     agent: Agent,
     embeddings_url: String,
     auth_header: String,
@@ -770,7 +775,7 @@ impl LlamaBackend {
     /// Launches a managed `llama-server` for `settings` against `store`,
     /// automatically falling back from GPU to CPU when `ComputeMode::Auto`
     /// encounters an unusable GPU driver.
-    pub(crate) fn load(store: &Path, settings: SearchSettings) -> Result<Self> {
+    pub(crate) fn load(store: &Path, settings: SearchSettings, log: &Journal) -> Result<Self> {
         let server_bin = resolve_llama_server()?;
         let model_path = pack::model_file(store, settings.profile);
         ensure!(
@@ -780,64 +785,26 @@ impl LlamaBackend {
         );
         let media_ready =
             settings.media_enabled && pack::media_installed_for(store, settings.profile);
-        let mmproj_path = media_ready.then(|| pack::media_file(store, settings.profile));
-        let key_dir = store.join("runtime");
-        reap_orphaned_servers(&key_dir);
-        let agent = local_agent();
-        let abort = Arc::new(AtomicBool::new(false));
-
-        let (process, base_url, api_key, using_gpu) = match settings.compute {
-            ComputeMode::Auto => {
-                let gpu_spec = SpawnSpec {
-                    server_bin: &server_bin,
-                    model_path: &model_path,
-                    mmproj_path: mmproj_path.as_deref(),
-                    key_dir: &key_dir,
-                    vision_max_tokens: settings.vision_detail.max_tokens(),
-                    use_gpu: true,
-                };
-                match Self::start_and_wait(&agent, &gpu_spec, Arc::clone(&abort)) {
-                    Ok((proc, url, key)) => (proc, url, key, true),
-                    Err(gpu_err) => {
-                        ensure!(!abort.load(Ordering::Relaxed), "Search runtime unloading");
-                        let cpu_spec = SpawnSpec {
-                            use_gpu: false,
-                            ..gpu_spec
-                        };
-                        let (proc, url, key) = Self::start_and_wait(&agent, &cpu_spec, abort)
-                            .with_context(|| {
-                                format!("GPU startup failed ({gpu_err:#}) and CPU fallback failed")
-                            })?;
-                        (proc, url, key, false)
-                    }
-                }
-            }
-            ComputeMode::Cpu => {
-                let cpu_spec = SpawnSpec {
-                    server_bin: &server_bin,
-                    model_path: &model_path,
-                    mmproj_path: mmproj_path.as_deref(),
-                    key_dir: &key_dir,
-                    vision_max_tokens: settings.vision_detail.max_tokens(),
-                    use_gpu: false,
-                };
-                let (proc, url, key) = Self::start_and_wait(&agent, &cpu_spec, abort)?;
-                (proc, url, key, false)
-            }
+        let mut spec = ServerSpec {
+            server_bin,
+            model_path,
+            mmproj_path: media_ready.then(|| pack::media_file(store, settings.profile)),
+            key_dir: store.join("runtime"),
+            settings,
+            use_gpu: settings.compute == ComputeMode::Auto,
         };
+        reap_orphaned_servers(&spec.key_dir);
+        let agent = local_agent();
+        let (process, base_url, api_key) = Self::start_or_fall_back(&agent, &mut spec, log)?;
+        let using_gpu = spec.use_gpu;
 
         let caps = BackendCapabilities {
-            profile: settings.profile,
-            compute: settings.compute,
             device: if using_gpu {
                 ComputeDevice::Gpu
             } else {
                 ComputeDevice::Cpu
             },
             vision_detail: settings.vision_detail,
-            revision: settings.profile.revision(),
-            embedding_dim: WIDTH,
-            text: true,
             vision: media_ready,
             audio: media_ready,
             text_batch_size: if using_gpu {
@@ -857,18 +824,9 @@ impl LlamaBackend {
             },
         };
 
-        let restart = RestartSpec {
-            server_bin,
-            model_path,
-            mmproj_path,
-            key_dir,
-            vision_max_tokens: settings.vision_detail.max_tokens(),
-            use_gpu: using_gpu,
-        };
-
         Ok(Self {
             process: Some(process),
-            restart: Some(restart),
+            restart: Some(spec),
             agent,
             embeddings_url: format!("{base_url}/v1/embeddings"),
             auth_header: format!("Bearer {api_key}"),
@@ -876,9 +834,26 @@ impl LlamaBackend {
         })
     }
 
+    fn start_or_fall_back(
+        agent: &Agent,
+        spec: &mut ServerSpec,
+        log: &Journal,
+    ) -> Result<(ManagedProcess, String, String)> {
+        let abort = Arc::new(AtomicBool::new(false));
+        let gpu_error = match Self::start_and_wait(agent, spec, Arc::clone(&abort)) {
+            Err(error) if spec.use_gpu => error,
+            started => return started,
+        };
+        ensure!(!abort.load(Ordering::Relaxed), "Search runtime unloading");
+        log.event("gpu_failed", json!({"error": format!("{gpu_error:#}")}))?;
+        spec.use_gpu = false;
+        Self::start_and_wait(agent, spec, abort)
+            .with_context(|| format!("GPU startup failed ({gpu_error:#}) and CPU fallback failed"))
+    }
+
     fn start_and_wait(
         agent: &Agent,
-        spec: &SpawnSpec<'_>,
+        spec: &ServerSpec,
         abort: Arc<AtomicBool>,
     ) -> Result<(ManagedProcess, String, String)> {
         let (proc, base_url, api_key) = spawn_server(spec, abort)?;
@@ -900,17 +875,27 @@ impl LlamaBackend {
     }
 
     fn try_restart(&mut self) -> Result<bool> {
-        let Some(restart) = &self.restart else {
+        let Some(spec) = &self.restart else {
             return Ok(false);
         };
         self.process = None;
-        let spec = restart.as_spawn_spec();
-        let abort = Arc::new(AtomicBool::new(false));
-        let (proc, base_url, api_key) = Self::start_and_wait(&self.agent, &spec, abort)?;
+        let (proc, base_url, api_key) = Self::start_and_wait(&self.agent, spec, Arc::default())?;
         self.process = Some(proc);
         self.embeddings_url = format!("{base_url}/v1/embeddings");
         self.auth_header = format!("Bearer {api_key}");
         Ok(true)
+    }
+
+    fn restart(&mut self, cancel: &AtomicBool) -> std::result::Result<bool, PostError> {
+        if cancel.load(Ordering::Relaxed) {
+            self.process = None;
+            return Err(PostError::Other(anyhow!("Paused")));
+        }
+        self.try_restart().map_err(|error| {
+            PostError::Other(anyhow::Error::new(ModelLoadError(format!(
+                "Embedding server restart failed: {error:#}"
+            ))))
+        })
     }
 
     #[cfg(test)]
@@ -980,6 +965,7 @@ impl LlamaBackend {
         &mut self,
         input: &Value,
         expected: usize,
+        cancel: &AtomicBool,
     ) -> std::result::Result<Vec<Vec<f32>>, PostError> {
         for attempt in 0..2 {
             match Self::send_embeddings_once(
@@ -994,39 +980,19 @@ impl LlamaBackend {
                 Err(SinglePostError::Transport(err)) => {
                     let crashed = self.child_has_exited();
                     if expected > 1 && !crashed {
-                        if let Err(restart_err) = self.try_restart() {
-                            return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
-                                format!("Embedding server restart failed: {restart_err:#}"),
-                            ))));
-                        }
+                        self.restart(cancel)?;
                         return Err(PostError::BatchRetryable(anyhow!(
                             "Embedding batch request failed: {err}"
                         )));
                     }
-                    if attempt == 0 {
-                        match self.try_restart() {
-                            Ok(true) => continue,
-                            Ok(false) => {}
-                            Err(restart_err) => {
-                                return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
-                                    format!("Embedding server restart failed: {restart_err:#}"),
-                                ))));
-                            }
-                        }
+                    if attempt == 0 && self.restart(cancel)? {
+                        continue;
                     }
                     return Err(PostError::Other(anyhow!("Embedding request failed: {err}")));
                 }
                 Err(SinglePostError::ServerRestartable(status)) => {
-                    if attempt == 0 {
-                        match self.try_restart() {
-                            Ok(true) => continue,
-                            Ok(false) => {}
-                            Err(restart_err) => {
-                                return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
-                                    format!("Embedding server restart failed: {restart_err:#}"),
-                                ))));
-                            }
-                        }
+                    if attempt == 0 && self.restart(cancel)? {
+                        continue;
                     }
                     return Err(PostError::Other(anyhow!(
                         "Embedding request failed: HTTP {status}"
@@ -1047,7 +1013,7 @@ impl LlamaBackend {
     ) -> std::result::Result<Vec<Vec<Vec<f32>>>, PostError> {
         if payloads.len() == 1 {
             return self
-                .post_embeddings_checked(&payloads[0], expected[0])
+                .post_embeddings_checked(&payloads[0], expected[0], cancel)
                 .map(|v| vec![v]);
         }
         let agent = &self.agent;
@@ -1096,27 +1062,19 @@ impl LlamaBackend {
         let Some(err) = first_err else {
             return Ok(ok_vecs);
         };
-        if cancel.load(Ordering::Relaxed) {
-            return Err(PostError::Other(anyhow!("Paused")));
-        }
         match err {
+            SinglePostError::Fatal(_) if cancel.load(Ordering::Relaxed) => {
+                Err(PostError::Other(anyhow!("Paused")))
+            }
             SinglePostError::Fatal(post_err) => Err(post_err),
             SinglePostError::Transport(msg) => {
-                if let Err(restart_err) = self.try_restart() {
-                    return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
-                        format!("Embedding server restart failed: {restart_err:#}"),
-                    ))));
-                }
+                self.restart(cancel)?;
                 Err(PostError::BatchRetryable(anyhow!(
                     "Concurrent embedding batch failed: {msg}"
                 )))
             }
             SinglePostError::ServerRestartable(status) => {
-                if let Err(restart_err) = self.try_restart() {
-                    return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
-                        format!("Embedding server restart failed: {restart_err:#}"),
-                    ))));
-                }
+                self.restart(cancel)?;
                 Err(PostError::BatchRetryable(anyhow!(
                     "Concurrent embedding batch failed: HTTP {status}"
                 )))
@@ -1124,15 +1082,24 @@ impl LlamaBackend {
         }
     }
 
-    fn post_embeddings(&mut self, input: &Value, expected: usize) -> Result<Vec<Vec<f32>>> {
-        self.post_embeddings_checked(input, expected)
+    fn post_embeddings(
+        &mut self,
+        input: &Value,
+        expected: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.post_embeddings_checked(input, expected, cancel)
             .map_err(Into::into)
     }
 
-    fn encode_single_text_with_truncation(&mut self, text: &str) -> Result<Vec<f32>> {
+    fn encode_single_text_with_truncation(
+        &mut self,
+        text: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<f32>> {
         let mut slice = text;
         for _ in 0..6 {
-            match self.post_embeddings_checked(&json!([slice]), 1) {
+            match self.post_embeddings_checked(&json!([slice]), 1, cancel) {
                 Ok(mut vecs) => {
                     return vecs.pop().context("Missing text embedding");
                 }
@@ -1233,7 +1200,7 @@ impl SearchBackend for LlamaBackend {
 
     fn encode_query(&mut self, query: &str) -> Result<Vec<f32>> {
         let formatted = format_query(query);
-        self.encode_single_text_with_truncation(&formatted)
+        self.encode_single_text_with_truncation(&formatted, &AtomicBool::new(false))
     }
 
     fn encode_text_batch(
@@ -1263,7 +1230,7 @@ impl SearchBackend for LlamaBackend {
                     for chunk in wave {
                         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
                         if wave.len() > 1 {
-                            match self.post_embeddings_checked(&json!(chunk), chunk.len()) {
+                            match self.post_embeddings_checked(&json!(chunk), chunk.len(), cancel) {
                                 Ok(vecs) => {
                                     out.extend(vecs);
                                     continue;
@@ -1276,7 +1243,7 @@ impl SearchBackend for LlamaBackend {
                         }
                         for passage in *chunk {
                             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                            out.push(self.encode_single_text_with_truncation(passage)?);
+                            out.push(self.encode_single_text_with_truncation(passage, cancel)?);
                         }
                     }
                 }
@@ -1340,9 +1307,11 @@ impl SearchBackend for LlamaBackend {
                 Err(PostError::BatchRetryable(_)) if wave.len() > 1 => {
                     for chunk in wave {
                         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                        out.extend(
-                            self.post_embeddings(&Value::Array(chunk.to_vec()), chunk.len())?,
-                        );
+                        out.extend(self.post_embeddings(
+                            &Value::Array(chunk.to_vec()),
+                            chunk.len(),
+                            cancel,
+                        )?);
                     }
                 }
                 Err(err) => return Err(err.into()),
@@ -1403,9 +1372,11 @@ impl SearchBackend for LlamaBackend {
                 Err(PostError::BatchRetryable(_)) if wave.len() > 1 => {
                     for chunk in wave {
                         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                        out.extend(
-                            self.post_embeddings(&Value::Array(chunk.to_vec()), chunk.len())?,
-                        );
+                        out.extend(self.post_embeddings(
+                            &Value::Array(chunk.to_vec()),
+                            chunk.len(),
+                            cancel,
+                        )?);
                     }
                 }
                 Err(err) => return Err(err.into()),
@@ -1511,7 +1482,7 @@ pub(crate) fn resize_rgb_pixels(
     Ok(dst.into_vec())
 }
 
-fn encode_bmp_for_budget(rgb: &RgbImage, max_soft_tokens: usize) -> Result<Vec<u8>> {
+pub(crate) fn encode_bmp_for_budget(rgb: &RgbImage, max_soft_tokens: usize) -> Result<Vec<u8>> {
     let resized_owned;
     let (width, height, raw): (u32, u32, &[u8]) = if let Some((tw, th)) =
         downscale_size_for_budget(rgb.width(), rgb.height(), max_soft_tokens)
@@ -1643,7 +1614,7 @@ fn encode_base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::pack::{ModelProfile, VisionDetail};
+    use crate::search::pack::VisionDetail;
     use std::io::Read as _;
 
     #[test]
@@ -1682,6 +1653,18 @@ mod tests {
         assert_eq!(h70 % 48, 0);
         assert!((w70 as usize / 48) * (h70 as usize / 48) <= 70);
         assert!(w70 < w140);
+    }
+
+    const fn gpu_caps(text_batch_size: usize, media_batch_size: usize) -> BackendCapabilities {
+        BackendCapabilities {
+            device: ComputeDevice::Gpu,
+            vision_detail: VisionDetail::Balanced,
+            vision: true,
+            audio: true,
+            text_batch_size,
+            image_batch_size: media_batch_size,
+            audio_batch_size: media_batch_size,
+        }
     }
 
     fn spawn_mock_llama(
@@ -1753,21 +1736,7 @@ mod tests {
     #[test]
     fn mock_http_roundtrip_handles_text_image_audio_auth_and_mrl_normalization() {
         let (url, handle) = spawn_mock_llama("secret-key", 3);
-        let caps = BackendCapabilities {
-            profile: ModelProfile::BalancedQ8,
-            compute: ComputeMode::Auto,
-            device: ComputeDevice::Gpu,
-            vision_detail: VisionDetail::Balanced,
-            revision: ModelProfile::BalancedQ8.revision(),
-            embedding_dim: WIDTH,
-            text: true,
-            vision: true,
-            audio: true,
-            text_batch_size: 32,
-            image_batch_size: 4,
-            audio_batch_size: 4,
-        };
-        let mut backend = LlamaBackend::connect_for_test(&url, "secret-key", caps);
+        let mut backend = LlamaBackend::connect_for_test(&url, "secret-key", gpu_caps(32, 4));
         let cancel = AtomicBool::new(false);
 
         let text_vecs = backend
@@ -1886,21 +1855,8 @@ mod tests {
             seen_lengths
         });
 
-        let caps = BackendCapabilities {
-            profile: ModelProfile::BalancedQ8,
-            compute: ComputeMode::Auto,
-            device: ComputeDevice::Gpu,
-            vision_detail: VisionDetail::Balanced,
-            revision: ModelProfile::BalancedQ8.revision(),
-            embedding_dim: WIDTH,
-            text: true,
-            vision: true,
-            audio: true,
-            text_batch_size: 32,
-            image_batch_size: 4,
-            audio_batch_size: 4,
-        };
-        let mut backend = LlamaBackend::connect_for_test(&format!("http://{addr}"), "k", caps);
+        let mut backend =
+            LlamaBackend::connect_for_test(&format!("http://{addr}"), "k", gpu_caps(32, 4));
         let cancel = AtomicBool::new(false);
         let long_js = "a".repeat(3000);
         let vecs = backend
@@ -1999,21 +1955,8 @@ mod tests {
             }
         });
 
-        let caps = BackendCapabilities {
-            profile: ModelProfile::BalancedQ8,
-            compute: ComputeMode::Auto,
-            device: ComputeDevice::Gpu,
-            vision_detail: VisionDetail::Balanced,
-            revision: ModelProfile::BalancedQ8.revision(),
-            embedding_dim: WIDTH,
-            text: true,
-            vision: true,
-            audio: true,
-            text_batch_size: 2,
-            image_batch_size: 2,
-            audio_batch_size: 2,
-        };
-        let mut backend = LlamaBackend::connect_for_test(&format!("http://{addr}"), "k", caps);
+        let mut backend =
+            LlamaBackend::connect_for_test(&format!("http://{addr}"), "k", gpu_caps(2, 2));
         let cancel = AtomicBool::new(false);
         let inputs: Vec<String> = (0..4).map(|i| format!("item-{i}")).collect();
         let vecs = backend.encode_text_batch(&inputs, &cancel).unwrap();
@@ -2047,5 +1990,142 @@ mod tests {
         assert!(live_pid_file.exists());
         assert!(!dead_pid_file.exists());
         assert!(!dead_key_file.exists());
+    }
+
+    #[cfg(unix)]
+    fn sleeping(store: &Path, settings: SearchSettings) -> ManagedProcess {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let key_dir = store.join("runtime");
+        let key_file = key_dir.join("key");
+        ManagedProcess::register(child, &key_dir, settings, Arc::default(), key_file)
+    }
+
+    #[cfg(unix)]
+    fn scripted(store: &Path, script: &str) -> ServerSpec {
+        use std::os::unix::fs::PermissionsExt as _;
+        let server_bin = store.join("llama-server");
+        fs::write(&server_bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&server_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        ServerSpec {
+            server_bin,
+            model_path: store.join("model"),
+            mmproj_path: None,
+            key_dir: store.join("runtime"),
+            settings: SearchSettings::default(),
+            use_gpu: true,
+        }
+    }
+
+    /// A backend whose server is a `sleep`, reached through a port nothing
+    /// listens on, and the file any server started in its place would write.
+    #[cfg(unix)]
+    fn unreachable_backend(store: &Path) -> (LlamaBackend, PathBuf) {
+        let marker = store.join("started");
+        let port = pick_ephemeral_port().unwrap();
+        let url = format!("http://127.0.0.1:{port}");
+        let mut backend = LlamaBackend::connect_for_test(&url, "k", gpu_caps(2, 2));
+        backend.process = Some(sleeping(store, SearchSettings::default()));
+        backend.restart = Some(scripted(
+            store,
+            &format!("echo started > '{}'", marker.display()),
+        ));
+        (backend, marker)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_kills_the_server_and_starts_none_in_its_place() {
+        let store = tempfile::tempdir().unwrap();
+        let (mut backend, marker) = unreachable_backend(store.path());
+        let server = backend.worker_pid().unwrap();
+        terminate_all_processes();
+        let error = backend.encode_query("sea").unwrap_err();
+        assert!(!marker.exists(), "{error:#}");
+        assert!(error.is::<ModelLoadError>(), "{error:#}");
+        assert!(!process_is_alive(server));
+
+        let late = spawn_server(&scripted(store.path(), "sleep 60"), Arc::default());
+        assert_eq!(late.err().unwrap().to_string(), "Search runtime unloading");
+        assert!(live().children.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_paused_request_starts_no_server_in_place_of_one_that_died() {
+        let store = tempfile::tempdir().unwrap();
+        let (mut backend, marker) = unreachable_backend(store.path());
+        terminate_server(store.path(), SearchSettings::default());
+        let paused = backend.post_embeddings(&json!(["sea"]), 1, &AtomicBool::new(true));
+        assert_eq!(paused.unwrap_err().to_string(), "Paused");
+        assert!(!marker.exists());
+        backend
+            .post_embeddings(&json!(["sea"]), 1, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(marker.exists(), "a server that died otherwise is replaced");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_paused_request_lets_go_of_a_server_that_did_not_answer() {
+        let store = tempfile::tempdir().unwrap();
+        for inputs in [
+            json!(["sea"]),
+            json!(["sea", "sky"]),
+            json!(["a", "b", "c", "d", "e"]),
+        ] {
+            let (mut backend, marker) = unreachable_backend(store.path());
+            let server = backend.worker_pid().unwrap();
+            let expected = inputs.as_array().unwrap().len();
+            let paused = backend.post_embeddings(&inputs, expected, &AtomicBool::new(true));
+            assert_eq!(paused.unwrap_err().to_string(), "Paused");
+            assert!(!process_is_alive(server), "{expected} inputs");
+            assert!(!marker.exists(), "{expected} inputs");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unloading_one_setting_leaves_the_server_of_another_alone() {
+        let store = tempfile::tempdir().unwrap();
+        let old = SearchSettings::default();
+        let new = SearchSettings {
+            compute: ComputeMode::Cpu,
+            ..old
+        };
+        let (old_server, new_server) = (sleeping(store.path(), old), sleeping(store.path(), new));
+        terminate_server(store.path(), old);
+        assert!(old_server.abort.load(Ordering::Relaxed));
+        assert!(!new_server.abort.load(Ordering::Relaxed));
+        assert!(new_server.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gpu_that_fails_is_logged_and_the_cpu_is_tried_instead() {
+        let store = tempfile::tempdir().unwrap();
+        let starts = store.path().join("starts");
+        let script = format!(
+            "echo \"$*\" >> '{}'; echo 'error: no usable GPU' >&2; exit 1",
+            starts.display()
+        );
+        let mut spec = scripted(store.path(), &script);
+        let cancel = AtomicBool::new(false);
+        let error = Journal::run(store.path(), "test", None, &cancel, |log| {
+            LlamaBackend::start_or_fall_back(&local_agent(), &mut spec, log).map(|_| ())
+        })
+        .unwrap_err();
+        let starts = fs::read_to_string(starts).unwrap();
+        let layers: Vec<&str> = starts
+            .lines()
+            .filter_map(|line| line.split_once("-ngl ")?.1.split(' ').next())
+            .collect();
+        assert_eq!(layers, ["99", "0"], "{error:#}");
+        let journal = crate::search::diagnostics_path(store.path());
+        let journal = fs::read_to_string(journal).unwrap();
+        let logged = journal
+            .lines()
+            .find(|line| line.contains("\"gpu_failed\""))
+            .unwrap();
+        assert!(logged.contains("no usable GPU"), "{logged}");
     }
 }

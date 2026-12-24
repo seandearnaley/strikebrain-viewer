@@ -7,12 +7,10 @@
 //! area strictly conserves 100% of the scope's bytes.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use explorer::{
-    SizeMetric, StorageId, StorageKind, StorageReport, StorageSlice, format_storage_size,
-};
+use explorer::{SizeMetric, StorageId, StorageKind, StorageReport, StorageSlice, format_size};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
@@ -26,10 +24,11 @@ use gpui_kit::{
 
 use super::charts::{ClearFilterFn, empty_chart, share_pct};
 use super::treemap;
-use super::{IndexedFiles, StorageView};
+use super::{IndexedFiles, NoFiles, StorageView, drop_in_background, file_name, render_no_files};
 use crate::row::file_icon;
 use crate::search::graph::cluster_topics;
 use crate::search::slab::CentroidItem;
+use crate::stage::Load;
 use crate::theme::{StoragePalette, TABULAR_FIGURES};
 
 const TOPIC_BREAKDOWN_ROW_HEIGHT: f32 = 30.0;
@@ -49,86 +48,67 @@ pub(super) struct TopicTile {
     pub label: SharedString,
     pub bytes: u64,
     pub file_count: usize,
-    pub files: Vec<TopicFileEntry>,
+    pub files: Arc<[TopicFileEntry]>,
     pub is_unindexed: bool,
 }
 
-/// The tiles drawn last, with what they were made of. Finding the topics is
-/// slow: it is done again only when one of these changes, not on each frame.
-struct Drawn {
-    report: Arc<StorageReport>,
-    slice: Arc<StorageSlice>,
+/// What tiles are made of. Finding the topics is slow: it is done again only
+/// when one of these changes, and off the UI thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TilesKey {
+    times_shown: u64,
+    times_read: u64,
     focus: StorageId,
     metric: SizeMetric,
-    centroids: Arc<Vec<CentroidItem>>,
+}
+
+struct Drawn {
+    key: TilesKey,
     tiles: Arc<[TopicTile]>,
 }
 
 /// Owned state for the By Topic treemap mode inside [`StorageView`].
 pub(super) struct TopicsState {
-    pub(super) loading: bool,
-    pub(super) centroids: Arc<Vec<CentroidItem>>,
+    indexed: Option<Result<Arc<[CentroidItem]>, NoFiles>>,
+    times_read: u64,
     pub(super) selected_topic: usize,
     pub(super) hovered_topic: Option<usize>,
     pub(super) breakdown_scroll: UniformListScrollHandle,
-    loaded_key: Option<IndexedFiles>,
+    key: Option<IndexedFiles>,
+    search: Option<Load>,
     drawn: Option<Drawn>,
-    index_rev: u64,
-    gen_id: u64,
-    task: Option<Task<()>>,
+    drawing: Option<Task<()>>,
 }
 
 impl TopicsState {
     pub(super) fn new() -> Self {
         Self {
-            loading: false,
-            centroids: Arc::new(Vec::new()),
+            indexed: None,
+            times_read: 0,
             selected_topic: 0,
             hovered_topic: None,
             breakdown_scroll: UniformListScrollHandle::new(),
-            loaded_key: None,
+            key: None,
+            search: None,
             drawn: None,
-            index_rev: 0,
-            gen_id: 0,
-            task: None,
+            drawing: None,
         }
     }
 
-    pub(super) fn invalidate_index(&mut self) {
-        self.index_rev = self.index_rev.wrapping_add(1);
+    pub(super) fn stop_search(&mut self) {
+        if self.search.take().is_some() {
+            self.key = None;
+        }
+    }
+
+    pub(super) fn forget_tiles(&mut self) {
+        self.drawn = None;
+        self.drawing = None;
     }
 
     #[cfg(test)]
     pub(super) fn tiles_drawn(&self) -> &Arc<[TopicTile]> {
         &self.drawn.as_ref().expect("topics were drawn").tiles
-    }
-
-    fn tiles(
-        &mut self,
-        report: &Arc<StorageReport>,
-        slice: &Arc<StorageSlice>,
-        focus: StorageId,
-        metric: SizeMetric,
-    ) -> Arc<[TopicTile]> {
-        if let Some(drawn) = &self.drawn
-            && Arc::ptr_eq(&drawn.report, report)
-            && Arc::ptr_eq(&drawn.slice, slice)
-            && Arc::ptr_eq(&drawn.centroids, &self.centroids)
-            && (drawn.focus, drawn.metric) == (focus, metric)
-        {
-            return Arc::clone(&drawn.tiles);
-        }
-        let tiles: Arc<[TopicTile]> =
-            build_topic_tiles(report, slice, focus, metric, &self.centroids).into();
-        self.drawn = Some(Drawn {
-            report: Arc::clone(report),
-            slice: Arc::clone(slice),
-            focus,
-            metric,
-            centroids: Arc::clone(&self.centroids),
-            tiles: Arc::clone(&tiles),
-        });
-        tiles
     }
 }
 
@@ -194,7 +174,7 @@ pub(super) fn build_topic_tiles(
             label: cluster.label.into(),
             bytes: cluster_bytes,
             file_count: files.len(),
-            files,
+            files: files.into(),
             is_unindexed: false,
         });
     }
@@ -223,7 +203,7 @@ pub(super) fn build_topic_tiles(
             label: "Unindexed".into(),
             bytes: remaining_budget,
             file_count,
-            files: unindexed_files,
+            files: unindexed_files.into(),
             is_unindexed: true,
         });
     }
@@ -267,39 +247,67 @@ fn collect_scope_files(
 }
 
 impl StorageView {
-    pub(super) fn ensure_topics_loaded(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.indexed_files(self.topics.index_rev, cx) else {
+    fn ensure_topics_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.indexed_files(cx) else {
             return;
         };
-        if self.topics.loaded_key.as_ref() == Some(&key) {
+        let was = self.topics.key.as_ref();
+        if was == Some(&key) {
             return;
         }
-        let was = self.topics.loaded_key.as_ref();
         if !was.is_some_and(|was| key.is_newer(was)) {
-            // Other files altogether.
-            self.topics.centroids = Arc::default();
+            self.topics.indexed = None;
+            self.topics.selected_topic = 0;
+            self.topics.hovered_topic = None;
+        } else if self.topics.search.is_some() {
+            return;
         }
-        self.topics.loaded_key = Some(key.clone());
-        self.topics.gen_id += 1;
-        let gen_id = self.topics.gen_id;
-        let Some(store) = self.search_store.clone() else {
-            self.topics.loading = false;
-            self.topics.centroids = Arc::default();
-            self.topics.task = None;
+        self.topics.key = Some(key.clone());
+        self.topics.search = Some(self.search_index(
+            move |store, _| match key.load(store) {
+                Err(NoFiles::NoneMatch) => Ok(Arc::default()),
+                read => read.map(Arc::from),
+            },
+            |this, indexed, _| {
+                let topics = &mut this.topics;
+                topics.search = None;
+                topics.indexed = Some(indexed);
+                topics.times_read += 1;
+            },
+            cx,
+        ));
+    }
+
+    fn ensure_topics_drawn(
+        &mut self,
+        report: &Arc<StorageReport>,
+        slice: &Arc<StorageSlice>,
+        cx: &Context<Self>,
+    ) {
+        let Some(Ok(indexed)) = &self.topics.indexed else {
             return;
         };
-        self.topics.loading = true;
-        self.topics.task = Some(cx.spawn(async move |this, cx| {
-            let centroids = cx.background_spawn(async move { key.load(&store) }).await;
+        let key = TilesKey {
+            times_shown: self.times_shown,
+            times_read: self.topics.times_read,
+            focus: self.selected,
+            metric: self.metric,
+        };
+        let is_drawn = self.topics.drawn.as_ref().is_some_and(|d| d.key == key);
+        if is_drawn || self.topics.drawing.is_some() {
+            return;
+        }
+        let (report, slice, indexed) = (Arc::clone(report), Arc::clone(slice), Arc::clone(indexed));
+        self.topics.drawing = Some(cx.spawn(async move |this, cx| {
+            let tiles = cx
+                .background_spawn(async move {
+                    build_topic_tiles(&report, &slice, key.focus, key.metric, &indexed).into()
+                })
+                .await;
             let _alive = this.update(cx, |this, cx| {
-                if this.topics.gen_id != gen_id {
-                    return;
-                }
-                this.topics.loading = false;
-                this.topics.task = None;
-                this.topics.centroids = Arc::new(centroids);
-                this.topics.selected_topic = 0;
-                this.topics.hovered_topic = None;
+                this.topics.drawing = None;
+                let was = this.topics.drawn.replace(Drawn { key, tiles });
+                drop_in_background(was.map(|was| was.tiles), cx);
                 cx.notify();
             });
         }));
@@ -313,18 +321,21 @@ impl StorageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_topics_loaded(cx);
-        let scope_total = slice.size(report, self.selected).get(self.metric);
-        let tiles = self.topics.tiles(report, slice, self.selected, self.metric);
-
-        if tiles.is_empty() {
-            self.topics.selected_topic = 0;
-        } else {
-            self.topics.selected_topic = self.topics.selected_topic.min(tiles.len() - 1);
+        if let Some(Err(why)) = self.topics.indexed {
+            return render_no_files(why, "No indexed files in this folder", on_clear_filter, cx);
         }
+        self.ensure_topics_drawn(report, slice, cx);
+        let drawn = self.topics.drawn.as_ref();
+        let tiles = drawn.map_or_else(Arc::default, |drawn| Arc::clone(&drawn.tiles));
+        let scope_total = tiles.iter().map(|tile| tile.bytes).sum();
+        self.topics.selected_topic = self
+            .topics
+            .selected_topic
+            .min(tiles.len().saturating_sub(1));
         let selected_topic = self.topics.selected_topic;
         let hovered_topic = self.topics.hovered_topic;
 
-        let viz = if self.topics.loading && tiles.is_empty() {
+        let viz = if self.topics.drawn.is_none() {
             div()
                 .size_full()
                 .flex()
@@ -382,7 +393,7 @@ fn render_topic_treemap(
     let dark = theme.is_dark();
     let palette = StoragePalette::of(cx);
     let bg = theme.sidebar.opacity(if dark { 0.55 } else { 0.65 });
-    let border = theme.border;
+    let (border, foreground) = (theme.border, theme.foreground);
     let entity = cx.entity();
 
     div()
@@ -409,6 +420,7 @@ fn render_topic_treemap(
                 selected_topic,
                 hovered_topic,
                 &palette,
+                foreground,
                 dark,
                 size.width.as_f32(),
                 size.height.as_f32(),
@@ -429,6 +441,7 @@ fn render_topic_treemap_canvas(
     selected_topic: usize,
     hovered_topic: Option<usize>,
     palette: &StoragePalette,
+    foreground: Hsla,
     dark: bool,
     width: f32,
     height: f32,
@@ -447,6 +460,7 @@ fn render_topic_treemap_canvas(
                 ix == selected_topic,
                 hovered_topic == Some(ix),
                 palette,
+                foreground,
                 dark,
             )
         })
@@ -472,9 +486,15 @@ fn render_topic_tile(
     is_selected: bool,
     is_hovered: bool,
     palette: &StoragePalette,
+    foreground: Hsla,
     dark: bool,
 ) -> AnyElement {
     let pct = share_pct(tile.bytes, scope_total);
+    let text = if tile.is_unindexed {
+        foreground
+    } else {
+        palette.tile_foreground
+    };
     let fill = topic_color(tile, ix, palette);
     let tile_bg = fill.opacity(if is_selected {
         if dark { 0.96 } else { 0.94 }
@@ -489,22 +509,7 @@ fn render_topic_tile(
     let hover_entity = entity.clone();
     let show_label = w >= 46.0 && h >= 22.0;
     let show_meta = w >= 72.0 && h >= 42.0;
-    let meta: SharedString = if tile.file_count > 0 {
-        format!(
-            "{} · {:.1}% · {} {}",
-            format_storage_size(tile.bytes),
-            pct,
-            tile.file_count,
-            if tile.file_count == 1 {
-                "file"
-            } else {
-                "files"
-            }
-        )
-        .into()
-    } else {
-        format!("{} · {:.1}%", format_storage_size(tile.bytes), pct).into()
-    };
+    let meta = topic_tile_meta(tile, pct);
 
     div()
         .id(("topic-tile", ix))
@@ -543,11 +548,11 @@ fn render_topic_tile(
                 .bg(tile_bg)
                 .border_1()
                 .border_color(if is_selected {
-                    palette.tile_foreground.opacity(0.85)
+                    text.opacity(0.85)
                 } else {
-                    palette.tile_foreground.opacity(0.18)
+                    text.opacity(0.18)
                 })
-                .text_color(palette.tile_foreground)
+                .text_color(text)
                 .when(show_label, |card| {
                     card.child(
                         div()
@@ -575,6 +580,25 @@ fn render_topic_tile(
         .into_any_element()
 }
 
+fn topic_tile_meta(tile: &TopicTile, pct: f32) -> SharedString {
+    if tile.file_count > 0 {
+        format!(
+            "{} · {:.1}% · {} {}",
+            format_size(tile.bytes),
+            pct,
+            tile.file_count,
+            if tile.file_count == 1 {
+                "file"
+            } else {
+                "files"
+            }
+        )
+        .into()
+    } else {
+        format!("{} · {:.1}%", format_size(tile.bytes), pct).into()
+    }
+}
+
 fn render_topic_breakdown(
     tile: Option<TopicTile>,
     scope_total: u64,
@@ -594,9 +618,8 @@ fn render_topic_breakdown(
     let palette = StoragePalette::of(cx);
     let swatch = topic_color(&tile, tile.id, &palette);
     let pct = share_pct(tile.bytes, scope_total);
-    let header_meta: SharedString =
-        format!("{} ({pct:.1}%)", format_storage_size(tile.bytes)).into();
-    let files: Arc<[TopicFileEntry]> = tile.files.into();
+    let header_meta: SharedString = format!("{} ({pct:.1}%)", format_size(tile.bytes)).into();
+    let files = Arc::clone(&tile.files);
     let count = files.len();
     let entity = cx.entity();
     let tile_total = tile.bytes;
@@ -741,7 +764,7 @@ fn render_topic_file_row(
                         .text_xs()
                         .font_features(TABULAR_FIGURES.clone())
                         .text_color(theme.foreground)
-                        .child(format_storage_size(file.bytes)),
+                        .child(format_size(file.bytes)),
                 ),
         )
         .into_any_element()
@@ -755,14 +778,6 @@ const fn topic_color(tile: &TopicTile, ix: usize, palette: &StoragePalette) -> H
     }
 }
 
-fn file_name(path: &Path) -> SharedString {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -772,10 +787,14 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, TestAppContext};
 
+    use super::super::tests::Dashboard;
     use super::build_topic_tiles;
+    use crate::explorer_panel::IndexEvent;
     use crate::search::MediaKind;
     use crate::search::backend::WIDTH;
     use crate::search::slab::CentroidItem;
+    use crate::state::LibraryChange;
+    use crate::testing::along;
     use crate::{FolderLayout, Session, StageView};
 
     fn axis_vec(axis: usize) -> [f32; WIDTH] {
@@ -849,6 +868,40 @@ mod tests {
         assert_eq!(empty_index.len(), 1);
         assert!(empty_index[0].is_unindexed);
         assert_eq!(empty_index[0].bytes, total);
+    }
+
+    #[gpui_kit::test]
+    fn the_topic_in_view_stays_when_the_files_or_the_index_change(cx: &mut TestAppContext) {
+        let files = ["a", "b", "c", "d"].map(|name| format!("{name}.txt"));
+        let beach_or_studio = |n: usize| along(n / 2, 4 + n, 0.99);
+        let files: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(n, name)| (&**name, beach_or_studio(n)))
+            .collect();
+        let dashboard = Dashboard::open(cx, &files);
+        dashboard.click(cx, "treemap-by-topic");
+        dashboard.settle(cx);
+        let last = dashboard.update(cx, |storage, _| {
+            let last = storage.topics.drawn.as_ref().unwrap().tiles.len() - 1;
+            storage.topics.selected_topic = last;
+            last
+        });
+        assert!(last > 0, "one topic alone cannot be left");
+        let reads_and_topic = |cx: &mut TestAppContext| {
+            dashboard.settle(cx);
+            dashboard.update(cx, |storage, _| {
+                (storage.topics.times_read, storage.topics.selected_topic)
+            })
+        };
+        assert_eq!(reads_and_topic(cx), (1, last));
+        let listed = LibraryChange::Listed(dashboard.files.root.clone());
+        dashboard.update(cx, |storage, cx| storage.handle_library_change(&listed, cx));
+        assert_eq!(reads_and_topic(cx), (1, last), "the index is as it was");
+        dashboard.update(cx, |storage, cx| {
+            storage.handle_index_event(&IndexEvent::IndexMoved, cx);
+        });
+        assert_eq!(reads_and_topic(cx), (2, last));
     }
 
     #[gpui_kit::test]

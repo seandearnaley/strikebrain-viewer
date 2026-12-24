@@ -215,7 +215,7 @@ fn warning_refresh(message: &SharedString, cx: &App) -> Button {
         .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx))
 }
 
-/// More (…): Search…, Manage Indexes… and Appearance, and with something
+/// More (…): Search…, Index Settings… and Appearance, and with something
 /// `open` the explorer's commands, each showing its key. With `automatic`,
 /// it ends with Check for Updates… and Check Automatically, checked as
 /// `automatic` says.
@@ -250,7 +250,7 @@ fn more(
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
             menu.menu("Search…", Box::new(OpenSearch))
                 .menu(
-                    "Manage Indexes…",
+                    "Index Settings…",
                     Box::new(crate::keys::ManageContentSearch),
                 )
                 .when(open, |menu| {
@@ -561,7 +561,7 @@ fn collapsed_breadcrumbs(
         .compact()
         .icon(Icons::Ellipsis)
         .tooltip("Parent folders")
-        .accessibility_label("Collapsed folders")
+        .accessibility_label("Parent folders")
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
             for (node, name) in &middle {
                 let node = *node;

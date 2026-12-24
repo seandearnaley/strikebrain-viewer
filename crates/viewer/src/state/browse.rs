@@ -149,16 +149,18 @@ impl AppState {
             return;
         }
         let first = self.folder_node(root).is_none();
+        let due = folder.reveal == Reveal::Due;
         let before = self.before();
         match self.install_folder(key, root, tree, false) {
             Ok(map) => {
-                if first {
-                    if let Some(saved) = self
+                if first
+                    && let Some(saved) = self
                         .folder_mut(key)
                         .and_then(|folder| folder.waiting.take())
-                    {
-                        self.restore_folder(&saved);
-                    }
+                {
+                    self.restore_folder(&saved);
+                }
+                if first && due {
                     // The listing so far cannot say that a filter hides the
                     // folder, so it never clears one: the full scan can.
                     if let Some(node) = self.folder_node(root)
@@ -418,6 +420,111 @@ mod tests {
         assert_eq!(now.query, "art");
     }
 
+    /// A launch on `first`, listed as far as its top, and on `late`, which has
+    /// shown nothing yet when the row of `art.txt` in `first` is clicked.
+    fn at_work_before(
+        cx: &mut TestAppContext,
+        base: &Path,
+        late: &Path,
+    ) -> gpui_kit::Entity<AppState> {
+        let first = base.join("first");
+        fs::create_dir_all(&first).unwrap();
+        fs::write(first.join("art.txt"), "").unwrap();
+        let launch = Launch::Folders(vec![first.clone(), late.to_owned()]);
+        let state = cx.new(|cx| AppState::new(launch, cx));
+        state.update(cx, |state, cx| {
+            state.set_query("art", cx);
+            for (key, path) in [(0, first.as_path()), (1, late)] {
+                let folder = state.folder_mut(key).unwrap();
+                folder.scan_task = None;
+                if key == 1 {
+                    folder.slow_task = None;
+                }
+                let generation = folder.generation;
+                state.reconcile_resolved_path(key, generation, path.to_owned(), false, cx);
+            }
+        });
+        cx.executor().advance_clock(super::super::scan::SLOW_SCAN);
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            assert!(state.folder_node(late).is_none(), "it is no row yet");
+            state.move_focus(Motion::Last, cx);
+            assert_eq!(state.focus(), state.listed(&first.join("art.txt")));
+        });
+        state
+    }
+
+    fn land(state: &mut AppState, key: u64, cx: &mut Context<AppState>) {
+        let folder = state.folder(key).unwrap();
+        let (generation, path) = (folder.generation, folder.path.clone());
+        let tree = scan(&path, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
+        state.finish_scan(key, generation, Ok(Arc::new(tree)), cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_folder_takes_nothing_from_a_person_at_work_however_it_first_shows(
+        cx: &mut TestAppContext,
+    ) {
+        for (late, slow, file) in [
+            ("second", true, "art-too.txt"),
+            ("second", false, "art-too.txt"),
+            ("second", false, "hidden-by-the-filter.txt"),
+            ("first/deep", false, "hidden-by-the-filter.txt"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = explorer::canonical(dir.path()).unwrap();
+            let late = base.join(late);
+            fs::create_dir_all(&late).unwrap();
+            fs::write(late.join(file), "").unwrap();
+            let state = at_work_before(cx, &base, &late);
+            state.update(cx, |state, cx| {
+                if slow {
+                    let generation = state.folder(1).unwrap().generation;
+                    state.mark_slow(1, generation, cx);
+                } else if state.folder(1).is_some() {
+                    land(state, 1, cx);
+                } else {
+                    land(state, 0, cx);
+                }
+            });
+            cx.run_until_parked();
+            state.read_with(cx, |state, _| {
+                assert!(state.listed(&late).is_some(), "it shows now");
+                let art = state.listed(&base.join("first/art.txt"));
+                assert_eq!(state.focus(), art, "{late:?} slow: {slow}, {file}");
+                assert_eq!(state.query(), "art");
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_asked_for_inside_a_slow_one_that_ignores_it_gets_the_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = explorer::canonical(dir.path()).unwrap();
+        let ignored = outer.join("ignored");
+        fs::create_dir(&ignored).unwrap();
+        fs::write(outer.join(".gitignore"), "ignored\n").unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        state.update(cx, |state, cx| {
+            state.open_paths(vec![outer.clone(), ignored.clone()], Vec::new(), cx);
+            for (key, path) in [(0, &outer), (1, &ignored)] {
+                let folder = state.folder_mut(key).unwrap();
+                folder.scan_task = None;
+                let generation = folder.generation;
+                state.reconcile_resolved_path(key, generation, path.clone(), false, cx);
+            }
+            assert_eq!(state.folders.len(), 1, "it waits for the outer one");
+            land(state, 0, cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.focus(), state.folder_node(&ignored));
+            assert!(state.focus().is_some());
+        });
+    }
+
     #[gpui_kit::test]
     fn a_slow_folder_added_under_a_filter_gets_the_focus_when_it_shows(cx: &mut TestAppContext) {
         let (now, _) = land_second(cx, true, "art.txt");
@@ -426,6 +533,45 @@ mod tests {
         let (now, _) = land_second(cx, true, "none.txt");
         assert_eq!(now.focus, Path::new("second"));
         assert_eq!(now.query, "", "the filter hid it");
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_the_launch_still_reads_gets_the_focus_once_it_is_added(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = explorer::canonical(dir.path()).unwrap();
+        let (first, second) = (base.join("first"), base.join("second"));
+        fs::create_dir_all(first.join("art")).unwrap();
+        fs::create_dir(&second).unwrap();
+        let other_name = second.join("../second");
+        for added in [&second, &other_name] {
+            let at_launch = vec![first.clone(), second.clone()];
+            let state = cx.new(|cx| AppState::new(Launch::Folders(at_launch), cx));
+            state.update(cx, |state, _| {
+                for folder in &mut state.folders {
+                    folder.scan_task = None;
+                }
+                state.folders[0].pending_resolve = None;
+            });
+            cx.executor().advance_clock(super::super::scan::SLOW_SCAN);
+            cx.run_until_parked();
+            state.update(cx, |state, cx| {
+                state.move_focus(Motion::Last, cx);
+                assert!(state.restore.is_none(), "the person is at work");
+                state.folders[1].pending_resolve = None;
+                state.open_paths(vec![added.clone()], Vec::new(), cx);
+                let asked = state.folders.iter().find(|folder| folder.path != first);
+                assert!(asked.is_some());
+            });
+            cx.run_until_parked();
+            state.update(cx, |state, cx| {
+                let folder = state.folders.iter().find(|f| f.path == second).unwrap();
+                let (key, generation) = (folder.key, folder.generation);
+                let tree = scan(&second, ScanOptions::default(), &AtomicBool::new(false)).unwrap();
+                state.finish_scan(key, generation, Ok(Arc::new(tree)), cx);
+                assert!(state.focus().is_some());
+                assert_eq!(state.focus(), state.folder_node(&second), "{added:?}");
+            });
+        }
     }
 
     #[gpui_kit::test]

@@ -4,6 +4,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const OUTPUT_LIMIT: u64 = 64 * 1024;
+
 #[derive(Debug)]
 pub(super) enum CommandError {
     Io(io::Error),
@@ -81,7 +83,8 @@ fn spawn_reader<R: Read + Send + 'static>(
 ) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buf = Vec::new();
-        let _read = pipe.read_to_end(&mut buf);
+        let _read = pipe.by_ref().take(OUTPUT_LIMIT).read_to_end(&mut buf);
+        let _drained = io::copy(&mut pipe, &mut io::sink());
         let _sent = eof_tx.send(());
         buf
     })
@@ -114,6 +117,17 @@ mod tests {
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains("out"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("err"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_writes_without_end_is_kept_to_the_limit_and_still_finishes() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "/usr/bin/head -c 1048576 /dev/zero; printf done >&2"]);
+        let output = run_with_timeout(&mut cmd, Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len() as u64, OUTPUT_LIMIT);
+        assert_eq!(output.stderr, b"done");
     }
 
     #[test]

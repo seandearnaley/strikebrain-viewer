@@ -1,7 +1,6 @@
-//! Each file is visited at most once per session. A narrow search leaves the
-//! other queues untouched until the user asks for that kind.
+//! Each file is visited at most once per session, one kind of media at a time.
 use anyhow::Context as _;
-use explorer::{Kind, KindFilter, NodeId, Tree, Viewer, is_binary_extension};
+use explorer::{Kind, NodeId, Tree, Viewer, is_binary_extension};
 use std::collections::VecDeque;
 use std::io::Read as _;
 use std::ops::Range;
@@ -9,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::Results;
-use super::results::{MediaKind, Query};
+use super::results::MediaKind;
 
 const ISSUE_LIMIT: usize = 8;
 
@@ -178,44 +177,33 @@ impl<'t> Inventory<'t> {
         }
     }
 
-    fn next_media_kind(&self, kind: KindFilter) -> Option<MediaKind> {
-        let chosen = match kind {
-            KindFilter::Text => MediaKind::Text,
-            KindFilter::Images => MediaKind::Image,
-            KindFilter::Audio => MediaKind::Audio,
-            KindFilter::Video => MediaKind::Video,
-            KindFilter::All => {
-                if let Some(range) = &self.priority_range {
-                    for media in [
-                        MediaKind::Text,
-                        MediaKind::Image,
-                        MediaKind::Audio,
-                        MediaKind::Video,
-                    ] {
-                        if self
-                            .group_ref(media)
-                            .pending
-                            .front()
-                            .is_some_and(|id| range.contains(&id.index()))
-                        {
-                            return Some(media);
-                        }
-                    }
-                }
-                if !self.text.pending.is_empty() {
-                    MediaKind::Text
-                } else if !self.audio.pending.is_empty() {
-                    MediaKind::Audio
-                } else if !self.images.pending.is_empty() {
-                    MediaKind::Image
-                } else if !self.videos.pending.is_empty() {
-                    MediaKind::Video
-                } else {
-                    return None;
+    /// Returns the highest-priority remaining media kind without removing any item.
+    pub(super) fn peek_kind(&self) -> Option<MediaKind> {
+        if let Some(range) = &self.priority_range {
+            for media in [
+                MediaKind::Text,
+                MediaKind::Image,
+                MediaKind::Audio,
+                MediaKind::Video,
+            ] {
+                if self
+                    .group_ref(media)
+                    .pending
+                    .front()
+                    .is_some_and(|id| range.contains(&id.index()))
+                {
+                    return Some(media);
                 }
             }
-        };
-        (!self.group_ref(chosen).pending.is_empty()).then_some(chosen)
+        }
+        [
+            MediaKind::Text,
+            MediaKind::Audio,
+            MediaKind::Image,
+            MediaKind::Video,
+        ]
+        .into_iter()
+        .find(|&media| !self.group_ref(media).pending.is_empty())
     }
 
     pub(super) fn record_file<T>(
@@ -240,31 +228,22 @@ impl<'t> Inventory<'t> {
             Err(error) => {
                 group.failed += 1;
                 if group.details.len() < ISSUE_LIMIT {
-                    group.details.push(format!("{} · {error}", path()));
+                    group.details.push(format!("{} · {error:#}", path()));
                 }
                 Ok(None)
             }
         }
     }
 
-    fn next(&mut self, kind: KindFilter) -> Option<(NodeId<'t>, MediaKind)> {
-        let media = self.next_media_kind(kind)?;
+    fn next(&mut self) -> Option<(NodeId<'t>, MediaKind)> {
+        let media = self.peek_kind()?;
         self.group(media).take().map(|id| (id, media))
-    }
-
-    /// Returns the highest-priority remaining media kind without removing any item.
-    pub(super) fn peek_kind(&self, kind: KindFilter) -> Option<MediaKind> {
-        self.next_media_kind(kind)
     }
 
     /// Pops up to `limit` pending files of the highest-priority remaining kind
     /// so bulk indexing can batch homogeneous items across files.
-    pub(super) fn next_batch(
-        &mut self,
-        kind: KindFilter,
-        limit: usize,
-    ) -> Vec<(NodeId<'t>, MediaKind)> {
-        let Some((first_id, media)) = self.next(kind) else {
+    pub(super) fn next_batch(&mut self, limit: usize) -> Vec<(NodeId<'t>, MediaKind)> {
+        let Some((first_id, media)) = self.next() else {
             return Vec::new();
         };
         let mut batch = Vec::with_capacity(limit.max(1));
@@ -279,14 +258,8 @@ impl<'t> Inventory<'t> {
         batch
     }
 
-    pub(super) fn processing(
-        &self,
-        query: &Query,
-        name: &str,
-        bytes: usize,
-        total: usize,
-    ) -> Results {
-        let mut counts = self.results(query);
+    pub(super) fn processing(&self, name: &str, bytes: usize, total: usize) -> Results {
+        let mut counts = self.results();
         counts.complete = false;
         counts.active_file = Some(
             bytes
@@ -297,37 +270,19 @@ impl<'t> Inventory<'t> {
         counts
     }
 
-    #[cfg(test)]
-    pub(super) fn finished(&self) -> bool {
-        self.images.pending.is_empty()
-            && self.audio.pending.is_empty()
-            && self.videos.pending.is_empty()
-            && self.text.pending.is_empty()
-    }
-
-    pub(super) fn results(&self, query: &Query) -> Results {
-        let mut r = Results {
-            query: query.clone(),
-            ..Results::default()
-        };
-        for (kind, group) in [
-            (KindFilter::Images, &self.images),
-            (KindFilter::Audio, &self.audio),
-            (KindFilter::Video, &self.videos),
-            (KindFilter::Text, &self.text),
-        ] {
-            if query.kind == kind || query.kind == KindFilter::All {
-                r.total += group.total();
-                r.indexed += group.indexed;
-                r.failed += group.failed;
-                r.details.extend(
-                    group
-                        .details
-                        .iter()
-                        .take(ISSUE_LIMIT - r.details.len())
-                        .cloned(),
-                );
-            }
+    pub(super) fn results(&self) -> Results {
+        let mut r = Results::default();
+        for group in [&self.images, &self.audio, &self.videos, &self.text] {
+            r.total += group.total();
+            r.indexed += group.indexed;
+            r.failed += group.failed;
+            r.details.extend(
+                group
+                    .details
+                    .iter()
+                    .take(ISSUE_LIMIT - r.details.len())
+                    .cloned(),
+            );
         }
         r.complete = r.indexed + r.failed == r.total;
         r
@@ -382,19 +337,24 @@ mod tests {
             explorer::scan(tmp.path(), explorer::ScanOptions::default(), &false.into()).unwrap();
         std::fs::remove_file(&gone).unwrap();
         let mut inventory = inventory(&tree);
-        let mut names = |kind| {
-            let mut names = Vec::new();
-            while let Some((id, _)) = inventory.next(kind) {
-                names.push(tree.name(id).to_owned());
-            }
-            names.sort();
+        let mut sorted = Vec::new();
+        while let Some((id, kind)) = inventory.next() {
+            sorted.push((kind, tree.name(id).to_owned()));
+        }
+        let names = |kind| {
+            let mut names: Vec<&str> = sorted
+                .iter()
+                .filter(|(of, _)| *of == kind)
+                .map(|(_, name)| name.as_str())
+                .collect();
+            names.sort_unstable();
             names
         };
-        assert_eq!(names(KindFilter::Images), ["untitled"]);
-        assert_eq!(names(KindFilter::Audio), ["clip"]);
-        assert_eq!(names(KindFilter::Video), ["scene"]);
+        assert_eq!(names(MediaKind::Image), ["untitled"]);
+        assert_eq!(names(MediaKind::Audio), ["clip"]);
+        assert_eq!(names(MediaKind::Video), ["scene"]);
         // One that cannot be read now has its turn, where it is accounted for.
-        assert_eq!(names(KindFilter::Text), ["README", "gone"]);
+        assert_eq!(names(MediaKind::Text), ["README", "gone"]);
     }
 
     #[test]
@@ -402,12 +362,12 @@ mod tests {
         let tree = Tree::from_paths(&["a.png", "b.png", "c.png"]).unwrap();
         let mut inventory = inventory(&tree);
         let totals = |inventory: &Inventory<'_>| {
-            let counts = inventory.results(&Query::default());
+            let counts = inventory.results();
             (counts.indexed, counts.total, counts.complete)
         };
-        let batch = inventory.next_batch(KindFilter::All, 3);
+        let batch = inventory.next_batch(3);
         assert_eq!(totals(&inventory), (0, 3, false));
-        let named = inventory.processing(&Query::default(), "a.png", 1, 2);
+        let named = inventory.processing("a.png", 1, 2);
         assert_eq!(
             (named.total, named.active_file),
             (3, Some("a.png · 50%".into()))
@@ -419,7 +379,7 @@ mod tests {
         let rest = batch[1..].iter().map(|&(id, _)| id);
         inventory.push_front_batch(MediaKind::Image, rest);
         assert_eq!(totals(&inventory), (1, 3, false));
-        while inventory.next(KindFilter::All).is_some() {
+        while inventory.next().is_some() {
             inventory
                 .record_file(MediaKind::Image, Ok(()), String::new)
                 .unwrap();
@@ -431,7 +391,7 @@ mod tests {
     fn a_database_failure_interrupts_the_pass_instead_of_skipping_the_source_file() {
         let tree = Tree::from_paths(&["valid.md"]).unwrap();
         let mut inventory = inventory(&tree);
-        inventory.next(KindFilter::All).unwrap();
+        inventory.next().unwrap();
         let error = rusqlite::Connection::open_in_memory()
             .unwrap()
             .execute("DELETE FROM missing", [])
@@ -439,47 +399,28 @@ mod tests {
         let result =
             inventory.record_file::<()>(MediaKind::Text, Err(error.into()), || "valid.md".into());
         assert!(result.unwrap_err().is::<rusqlite::Error>());
-        assert_eq!(inventory.results(&Query::default()).failed, 0);
+        assert_eq!(inventory.results().failed, 0);
     }
 
     #[test]
-    fn changing_kind_keeps_the_remaining_work_and_bounds_skip_details() {
+    fn failures_of_every_kind_are_counted_and_their_details_bounded() {
         let images: Vec<_> = (0..12).map(|i| format!("image{i}.png")).collect();
         let mut paths: Vec<&str> = images.iter().map(String::as_str).collect();
         paths.extend(["notes.md", "outline.svg", "kick.wav"]);
         let tree = Tree::from_paths(&paths).unwrap();
         let mut inventory = inventory(&tree);
-        let (id, media) = inventory.next(KindFilter::Text).unwrap();
-        assert_eq!(tree.name(id), "notes.md");
-        assert_eq!(media, MediaKind::Text);
-        inventory
-            .record_file::<()>(media, Err(anyhow::anyhow!("unreadable text")), || {
-                tree.path(id)
-            })
-            .unwrap();
-        assert!(inventory.next(KindFilter::Text).is_none());
-        assert!(!inventory.finished());
-        while let Some((id, media)) = inventory.next(KindFilter::All) {
-            assert!(matches!(media, MediaKind::Image | MediaKind::Audio));
+        while let Some((id, media)) = inventory.next() {
+            assert!(!inventory.results().complete);
             inventory
-                .record_file::<()>(media, Err(anyhow::anyhow!("unreadable media")), || {
-                    tree.path(id)
-                })
+                .record_file::<()>(media, Err(anyhow::anyhow!("unreadable")), || tree.path(id))
                 .unwrap();
         }
-        let all = inventory.results(&Query::default());
-        assert!(all.complete && inventory.finished());
+        let all = inventory.results();
+        assert!(all.complete);
         assert_eq!(
             (all.total, all.failed, all.details.len()),
             (14, 14, ISSUE_LIMIT)
         );
-        let text = inventory.results(&Query {
-            text: String::new(),
-            kind: KindFilter::Text,
-            ..Query::default()
-        });
-        assert_eq!((text.total, text.failed), (1, 1));
-        assert_eq!(text.details, ["notes.md · unreadable text"]);
     }
 
     #[test]
@@ -508,15 +449,10 @@ mod tests {
             Inventory::for_source(&tree, NodeId::ROOT, &store, log, &cancel, |_, _| {})
         })
         .unwrap();
-        let results = inventory.results(&Query::default());
+        let results = inventory.results();
         assert_eq!(results.failed, 0);
         assert_eq!(results.total, 3);
-        let images = inventory.results(&Query {
-            text: String::new(),
-            kind: KindFilter::Images,
-            ..Query::default()
-        });
-        assert_eq!(images.total, 3);
+        assert_eq!(inventory.images.pending.len(), 3);
     }
 
     #[test]
@@ -538,26 +474,20 @@ mod tests {
 
         // Even though `a_notes/readme.md` is in the text queue, the active
         // subfolder's images are drained first.
-        let (first, kind1) = inventory.next(KindFilter::All).unwrap();
-        let (second, kind2) = inventory.next(KindFilter::All).unwrap();
+        let (first, kind1) = inventory.next().unwrap();
+        let (second, kind2) = inventory.next().unwrap();
         assert_eq!((tree.name(first), kind1), ("hero1.png", MediaKind::Image));
         assert_eq!((tree.name(second), kind2), ("hero2.png", MediaKind::Image));
 
         // Returning an item to the front preserves order.
         inventory.push_front_batch(MediaKind::Image, [first, second].into_iter());
-        assert_eq!(
-            tree.name(inventory.next(KindFilter::All).unwrap().0),
-            "hero1.png"
-        );
-        assert_eq!(
-            tree.name(inventory.next(KindFilter::All).unwrap().0),
-            "hero2.png"
-        );
+        assert_eq!(tree.name(inventory.next().unwrap().0), "hero1.png");
+        assert_eq!(tree.name(inventory.next().unwrap().0), "hero2.png");
 
         // Once the active subtree is drained, normal text -> image order resumes.
-        let (third, kind3) = inventory.next(KindFilter::All).unwrap();
+        let (third, kind3) = inventory.next().unwrap();
         assert_eq!((tree.name(third), kind3), ("readme.md", MediaKind::Text));
-        let (fourth, kind4) = inventory.next(KindFilter::All).unwrap();
+        let (fourth, kind4) = inventory.next().unwrap();
         assert_eq!((tree.name(fourth), kind4), ("img1.png", MediaKind::Image));
     }
 }

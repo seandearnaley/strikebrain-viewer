@@ -8,14 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use explorer::{KindFilter, NodeId, Tree};
+use explorer::{NodeId, Tree};
 use serde_json::json;
 
 use super::Journal;
 use super::actor::{self, Actor, LiveBackend, ModelLoadError};
 use super::backend::ComputeDevice;
-use super::encoder::{self, BatchEncoded, BatchInput, BatchStage, DecodedImageBatch, StageTiming};
-use super::graph;
+use super::encoder::{
+    self, BatchEncoded, BatchInput, BatchStage, DecodedImageBatch, StageTiming, Undecodable,
+};
 use super::hybrid::{self, HybridRequest};
 use super::index::{self, CheckPolicy, Index, PreparedFile, ProbeOutcome, WarmSnapshot};
 use super::pack::{self, ComputeMode, SearchSettings};
@@ -130,14 +131,12 @@ struct BuildCtx<'a> {
     priority: Option<&'a PriorityFocus>,
     last_priority_dir: Option<PathBuf>,
     log: &'a Journal,
-    query: Query,
     encoded_since_publish: usize,
     slab_changed_since_publish: bool,
     pending_timing: Option<BatchTiming>,
     last_phase: IndexPhase,
     changes: Vec<Entry>,
     slab_batch: Vec<Entry>,
-    committed_paths: Vec<PathBuf>,
     pending_writes: usize,
     last_commit: Instant,
     last_publish: Instant,
@@ -215,9 +214,6 @@ impl<'a> BuildCtx<'a> {
     }
 
     fn flush_slab_batch(&mut self) {
-        if self.slab_batch.is_empty() {
-            return;
-        }
         let batch = std::mem::take(&mut self.slab_batch);
         super::slab_cache::record_commits(self.store, self.settings.profile, self.root, &batch);
     }
@@ -237,7 +233,7 @@ impl<'a> BuildCtx<'a> {
 
     fn maybe_publish(&mut self, inventory: &Inventory<'a>, publish: &mut impl FnMut(Progress)) {
         if self.last_publish.elapsed() >= Duration::from_millis(100) {
-            let mut counts = inventory.results(&self.query);
+            let mut counts = inventory.results();
             counts.complete = false;
             let phase = self.last_phase.clone();
             self.emit_phase(phase, counts, publish);
@@ -253,17 +249,17 @@ impl<'a> BuildCtx<'a> {
         outcome: Result<T>,
     ) -> Result<Option<T>> {
         let abs = self.tree.abs_path(id);
-        let cacheable_failure = outcome
+        let undecodable = outcome
             .as_ref()
             .err()
-            .filter(|err| is_cacheable_decode_failure(err))
-            .map(|err| format!("{err:#}"));
+            .filter(|error| error.is::<Undecodable>())
+            .map(|error| format!("{error:#}"));
         let failed = outcome.is_err();
         let recorded =
             inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?;
         if failed {
             db.keep_unread(&abs)?;
-            if let Some(reason) = cacheable_failure {
+            if let Some(reason) = undecodable {
                 let _cached = db.record_failure(&abs, media, &reason);
             }
         }
@@ -272,9 +268,6 @@ impl<'a> BuildCtx<'a> {
 
     fn record_entry(&mut self, entry: Entry) {
         self.slab_changed_since_publish = true;
-        if self.committed_paths.len() <= graph::INCREMENTAL_NEIGHBOR_MAX {
-            self.committed_paths.push(entry.hit.path.clone());
-        }
         if self.listening.load(Ordering::Relaxed) {
             self.slab_batch.push(entry.clone());
             self.changes.push(entry);
@@ -314,7 +307,7 @@ impl<'a> BuildCtx<'a> {
         let file_name = self.tree.name(id);
         let single_started = Instant::now();
         let outcome = log.processing(relative, || {
-            db.checkpoint(&path, media, false, self.policy, |file| {
+            db.checkpoint(&path, media, self.policy, |file| {
                 let use_gpu = self.use_gpu();
                 let initial_phase = if self.actor.is_loaded() {
                     IndexPhase::Reading {
@@ -329,7 +322,7 @@ impl<'a> BuildCtx<'a> {
                 };
                 self.emit_phase(
                     initial_phase,
-                    inventory.processing(&self.query, file_name, 0, 0),
+                    inventory.processing(file_name, 0, 0),
                     publish,
                 );
                 let actor = Arc::clone(&actor);
@@ -350,7 +343,7 @@ impl<'a> BuildCtx<'a> {
                         };
                         self.last_phase = phase.clone();
                         publish(Progress {
-                            counts: inventory.processing(&self.query, file_name, d, t),
+                            counts: inventory.processing(file_name, d, t),
                             changes: std::mem::take(&mut self.changes),
                             encoded_delta: std::mem::take(&mut self.encoded_since_publish),
                             slab_changed: std::mem::take(&mut self.slab_changed_since_publish),
@@ -418,9 +411,9 @@ impl<'a> BuildCtx<'a> {
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
             let path = self.tree.abs_path(id);
             let relative = path.strip_prefix(self.root)?;
-            let probe = self.log.processing(relative, || {
-                db.probe_file(&path, media, self.policy, Some(warm))
-            })?;
+            let probe = self
+                .log
+                .processing(relative, || db.probe_file(&path, media, self.policy, warm))?;
             match probe {
                 Ok(ProbeOutcome::CachedHit) => {
                     self.record(db, inventory, id, media, Ok(()))?;
@@ -489,7 +482,7 @@ impl<'a> BuildCtx<'a> {
             BatchStage::Reading(file_name) => {
                 if !*emitted_reading || self.last_publish.elapsed() >= Duration::from_millis(100) {
                     *emitted_reading = true;
-                    let mut counts = inventory.results(&self.query);
+                    let mut counts = inventory.results();
                     counts.complete = false;
                     counts.active_file = Some(file_name.to_owned());
                     self.emit_phase(
@@ -503,7 +496,7 @@ impl<'a> BuildCtx<'a> {
                 }
             }
             BatchStage::Embedding => {
-                let mut counts = inventory.results(&self.query);
+                let mut counts = inventory.results();
                 counts.complete = false;
                 if !first_name.is_empty() {
                     counts.active_file = Some(first_name.to_owned());
@@ -513,7 +506,7 @@ impl<'a> BuildCtx<'a> {
             }
             BatchStage::EmbeddingProgress { done, total } => {
                 if self.last_publish.elapsed() >= Duration::from_millis(100) {
-                    let mut counts = inventory.results(&self.query);
+                    let mut counts = inventory.results();
                     counts.complete = false;
                     let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
                     counts.active_file = if first_name.is_empty() {
@@ -663,7 +656,7 @@ impl<'a> BuildCtx<'a> {
         warm: &WarmSnapshot,
         inventory: &mut Inventory<'a>,
     ) -> Result<Vec<Vec<(NodeId<'a>, PreparedFile)>>> {
-        let pulled = inventory.next_batch(KindFilter::Images, IMAGE_PIPELINE_WINDOW);
+        let pulled = inventory.next_batch(IMAGE_PIPELINE_WINDOW);
         let mut batches: Vec<Vec<(NodeId<'a>, PreparedFile)>> = Vec::new();
         let mut current: Vec<(NodeId<'a>, PreparedFile)> = Vec::with_capacity(MEDIA_PULL_BATCH);
         for (id, _) in pulled {
@@ -671,7 +664,7 @@ impl<'a> BuildCtx<'a> {
             let path = self.tree.abs_path(id);
             let relative = path.strip_prefix(self.root)?;
             let probe = self.log.processing(relative, || {
-                db.probe_file(&path, MediaKind::Image, self.policy, Some(warm))
+                db.probe_file(&path, MediaKind::Image, self.policy, warm)
             })?;
             match probe {
                 Ok(ProbeOutcome::CachedHit) => {
@@ -819,7 +812,7 @@ impl<'a> BuildCtx<'a> {
             io_ms,
             infer_ms,
         });
-        let mut counts = inventory.results(&self.query);
+        let mut counts = inventory.results();
         counts.complete = false;
         if !first_name.is_empty() {
             counts.active_file = Some(first_name);
@@ -838,7 +831,7 @@ impl<'a> BuildCtx<'a> {
     ) -> Result<()> {
         loop {
             self.sync_priority(inventory);
-            let Some(next_kind) = inventory.peek_kind(KindFilter::All) else {
+            let Some(next_kind) = inventory.peek_kind() else {
                 break;
             };
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
@@ -860,7 +853,7 @@ impl<'a> BuildCtx<'a> {
                 MediaKind::Image | MediaKind::Audio => MEDIA_PULL_BATCH,
                 MediaKind::Video => 1,
             };
-            let batch = inventory.next_batch(KindFilter::All, pull_limit);
+            let batch = inventory.next_batch(pull_limit);
             self.process_homogeneous_batch(db, warm, inventory, batch, publish)?;
             self.maybe_commit(db)?;
             self.maybe_publish(inventory, publish);
@@ -869,35 +862,6 @@ impl<'a> BuildCtx<'a> {
     }
 }
 
-fn is_cacheable_decode_failure(error: &anyhow::Error) -> bool {
-    if error.downcast_ref::<ModelLoadError>().is_some() {
-        return false;
-    }
-    for cause in error.chain() {
-        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
-            && matches!(
-                io_err.kind(),
-                std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::Interrupted
-                    | std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::NotConnected
-            )
-        {
-            return false;
-        }
-    }
-    let msg = format!("{error:#}");
-    !(msg.contains("Paused")
-        || msg.contains("File changed during indexing")
-        || msg.contains("Embedding request failed")
-        || msg.contains("Embedding batch request failed")
-        || msg.contains("Embedding server"))
-}
 #[expect(
     clippy::too_many_arguments,
     reason = "build accepts the store, settings, listing, cancellation, search listener, optional active-folder focus, and progress sink"
@@ -921,6 +885,7 @@ pub(crate) fn build(
             pack::installed_for(store, settings.profile),
             "Search model has been removed"
         );
+        super::slab_cache::record_pass_began(store, settings.profile, root);
         let mut db = Index::open(store, settings.profile, root)?.with_cancel(Arc::clone(cancel));
         let warm = db.preload_warm()?;
         let media_vectors_enabled =
@@ -942,8 +907,7 @@ pub(crate) fn build(
                     removed: Vec::new(),
                 });
             })?;
-        let query = Query::default();
-        let mut counts = inventory.results(&query);
+        let mut counts = inventory.results();
         counts.complete = false;
         publish(Progress {
             encoded_delta: 0,
@@ -969,14 +933,12 @@ pub(crate) fn build(
             priority,
             last_priority_dir: None,
             log,
-            query: query.clone(),
             encoded_since_publish: 0,
             slab_changed_since_publish: false,
             pending_timing: None,
             last_phase: IndexPhase::Checking,
             changes: Vec::new(),
             slab_batch: Vec::new(),
-            committed_paths: Vec::new(),
             pending_writes: 0,
             last_commit: Instant::now(),
             last_publish: Instant::now(),
@@ -998,7 +960,7 @@ fn finalize_build(
     mut ctx: BuildCtx<'_>,
     publish: &mut impl FnMut(Progress),
 ) -> Result<()> {
-    let pre_counts = inventory.results(&ctx.query);
+    let pre_counts = inventory.results();
     if pre_counts.total >= 250 {
         let mut finalizing = pre_counts;
         finalizing.complete = false;
@@ -1007,29 +969,11 @@ fn finalize_build(
     let removed = if inventory.unreadable {
         Vec::new()
     } else {
-        db.reconcile(KindFilter::All)?
+        db.reconcile()?
     };
-    let refresh = db.wants_graph(graph::MAX_EAGER_GRAPH_FILES)?;
     drop(db);
     super::slab_cache::record_pruned(store, ctx.settings.profile, root, &removed);
-    if refresh && !ctx.cancel.load(Ordering::Relaxed) {
-        let outcome = if removed.is_empty() && !ctx.committed_paths.is_empty() {
-            graph::update_root_neighbors_incremental(
-                store,
-                ctx.settings.profile,
-                root,
-                &ctx.committed_paths,
-                ctx.cancel,
-            )
-        } else {
-            graph::refresh_root_neighbors(store, ctx.settings.profile, root, ctx.cancel)
-        };
-        if let Err(error) = outcome {
-            ctx.log
-                .event("graph_failed", json!({"error": format!("{error:#}")}))?;
-        }
-    }
-    let counts = inventory.results(&ctx.query);
+    let counts = inventory.results();
     ctx.log.event(
         "index_summary",
         json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
@@ -1138,7 +1082,7 @@ mod tests {
             report.to_string(),
         )
         .unwrap();
-        actor::unload_store(&store);
+        actor::unload_store(&store, None);
     }
 
     #[test]
@@ -1283,5 +1227,63 @@ mod tests {
         assert_eq!(focus.snapshot(), Some(PathBuf::from("/tmp/art/cover_art")));
         focus.set(None);
         assert_eq!(focus.snapshot(), None);
+    }
+
+    #[test]
+    fn only_what_a_file_holds_is_kept_as_its_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap().join("library");
+        let store = root.with_file_name("store");
+        std::fs::create_dir(&root).unwrap();
+        let settings = SearchSettings::default();
+        pack::create_sparse_installed(&store);
+        pack::create_sparse_media_for(&store, settings.profile);
+        for (name, bytes) in [
+            ("empty.txt", &b" "[..]),
+            ("latin.txt", b"\xe9t\xe9"),
+            ("broken.png", b"\x89PNG\r\n\x1a\nnot a picture"),
+            ("broken.wav", b"RIFF\x04\0\0\0WAVE"),
+            ("broken.mkv", b"not a film"),
+        ] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
+        let mut last = None;
+        build(
+            &store,
+            settings,
+            &tree,
+            &root,
+            &cancel,
+            &false.into(),
+            None,
+            |progress| last = Some(progress.counts),
+        )
+        .unwrap();
+        let counts = last.unwrap();
+        assert_eq!(
+            (counts.failed, counts.total),
+            (5, 5),
+            "{:?}",
+            counts.details
+        );
+
+        let mut db = Index::open(&store, settings.profile, &root).unwrap();
+        let warm = db.preload_warm().unwrap();
+        let policy = CheckPolicy::from_settings(settings, true);
+        let mut is_kept = |name: &str| {
+            let path = root.join(name);
+            let kind = MediaKind::from_path(&path);
+            let probe = db.probe_file(&path, kind, policy, &warm).unwrap();
+            matches!(probe, ProbeOutcome::CachedFailure(_))
+        };
+        for name in ["empty.txt", "latin.txt", "broken.png", "broken.wav"] {
+            assert!(is_kept(name), "{name}");
+        }
+        assert!(
+            !is_kept("broken.mkv"),
+            "ffmpeg may be installed, or updated"
+        );
     }
 }

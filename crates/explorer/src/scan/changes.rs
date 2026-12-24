@@ -1,20 +1,22 @@
 //! Which changes on disk a new scan would show: the filter a file watcher
-//! puts in front of a rescan, so a busy folder the ignore rules hide (a
-//! build's `target/`, `node_modules/`, `.git/`) never causes one.
+//! puts in front of a rescan, so a busy folder the scan leaves out (a
+//! build's `target/`, `node_modules/`, `.git/`) never causes one. The one
+//! file in `.git` that can is `info/exclude`, which holds ignore rules.
 //!
 //! The decision uses the scan's own rules. A changed path the tree lists
 //! matters: something on screen changed or went. Otherwise the first part
 //! of the path the tree does not list matters only if it still exists and
-//! the walker, with the same ignore rules and filter, would list it. That
-//! asks the walker about one path, reading only the folders on the way to
-//! it, so a burst of changes under one ignored folder costs one small walk.
+//! the same ignore rules and filter would list it. Each such path is asked
+//! about once, and no folder is listed to answer.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use super::{ALWAYS_SKIPPED, ScanOptions, always_skipped, is_special, rules};
+use ignore::IncrementalIgnore;
+
+use super::{ALWAYS_SKIPPED, ScanOptions, entry_kind, matcher};
 use crate::{Kind, NodeId, Tree};
 
 /// Whether a change at any of `changed` can alter what [`super::scan`] of
@@ -23,8 +25,8 @@ use crate::{Kind, NodeId, Tree};
 /// file watcher on that folder's [`Tree::abs_path`] reports them: absolute,
 /// under the folder.
 ///
-/// - A path inside `.git`, or a `.DS_Store`, never matters: the scan skips
-///   both.
+/// - A path inside `.git`, or a `.DS_Store`, does not matter: the scan skips
+///   both. `.git/info/exclude` does while its rules apply.
 /// - A path the tree lists matters, whatever happened to it.
 /// - Otherwise only the first part of the path the tree lacks is asked
 ///   about: if it is gone, nothing the tree shows changed; if it exists, it
@@ -44,6 +46,7 @@ pub fn changes_matter(
     let root = tree.abs_path(folder);
     let root = root.as_path();
     let mut asked: HashSet<PathBuf> = HashSet::new();
+    let mut rules = None;
     for path in changed {
         let Ok(relative) = path.strip_prefix(root) else {
             return true;
@@ -72,10 +75,15 @@ pub fn changes_matter(
         if tree.kind(deepest) != Kind::Dir {
             continue;
         }
-        let first_missing: PathBuf = root.join(names[..=listed].iter().collect::<PathBuf>());
-        if asked.insert(first_missing.clone()) && would_list(root, &first_missing, options) {
+        let first_missing: PathBuf = names[..=listed].iter().collect();
+        if asked.contains(&first_missing) {
+            continue;
+        }
+        let rules = rules.get_or_insert_with(|| matcher(root, options));
+        if would_list(rules, &first_missing) {
             return true;
         }
+        asked.insert(first_missing);
     }
     false
 }
@@ -119,26 +127,13 @@ fn deepest_listed<'t>(tree: &'t Tree, folder: NodeId<'t>, names: &[&OsStr]) -> (
     (node, names.len())
 }
 
-/// Whether a scan of `root` with `options` would list `target`, a path
-/// under it that exists: the same ignore rules and filter as the scan,
-/// walking only the folders on the way to `target`.
-fn would_list(root: &Path, target: &Path, options: ScanOptions) -> bool {
-    if fs::symlink_metadata(target).is_err() {
-        return false;
-    }
-    let depth = target
-        .strip_prefix(root)
-        .map_or(0, |relative| relative.components().count());
-    let mut walker = rules(root, options);
-    let on_the_way = target.to_path_buf();
-    walker
-        .threads(1)
-        .max_depth(Some(depth))
-        .filter_entry(move |entry| !always_skipped(entry) && on_the_way.starts_with(entry.path()));
-    walker
-        .build()
-        .filter_map(Result::ok)
-        .any(|entry| entry.path() == target && !entry.file_type().is_some_and(is_special))
+/// Whether a scan with `rules` would list `entry`, a path relative to their
+/// root in a folder the scan listed: it exists, and nothing hides it.
+fn would_list(rules: &mut IncrementalIgnore, entry: &Path) -> bool {
+    fs::symlink_metadata(rules.root().join(entry))
+        .ok()
+        .and_then(|found| entry_kind(found.file_type()))
+        .is_some_and(|kind| !rules.matched(entry, kind == Kind::Dir).is_ignore())
 }
 
 #[cfg(test)]
@@ -273,6 +268,30 @@ mod tests {
             EVERYTHING,
             &at(&tree, ".git/info/exclude")
         ));
+    }
+
+    #[test]
+    fn a_new_entry_follows_the_ignore_files_of_the_folder_it_is_in() {
+        let (dir, _) = project();
+        touch(dir.path(), "docs/index.md");
+        fs::write(dir.path().join("docs/.gitignore"), "*.tmp\n!keep.log\n").unwrap();
+        fs::write(dir.path().join("src/.ignore"), "*.gen\n").unwrap();
+        let tree = scan(dir.path(), RULES, &AtomicBool::new(false)).unwrap();
+        for (path, listed) in [
+            ("docs/a.tmp", false),
+            ("docs/b.tmp", false),
+            ("docs/drop.log", false),
+            ("docs/keep.log", true),
+            ("src/a.gen", false),
+            ("src/keep.log", false),
+            ("a.tmp", true),
+            ("docs/tmp/a.tmp", true),
+        ] {
+            touch(dir.path(), path);
+            let changed = at(&tree, path);
+            assert_eq!(changes_matter(&tree, RULES, &changed), listed, "{path}");
+            assert!(changes_matter(&tree, EVERYTHING, &changed), "{path}");
+        }
     }
 
     #[test]

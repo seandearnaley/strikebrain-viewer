@@ -66,11 +66,10 @@ impl Explorer {
 fn size_share_bps(tree: &crate::Tree, id: NodeId, bytes: u64) -> Option<u16> {
     let parent = tree.parent(id)?;
     let denom = if tree.is_joined() && parent == NodeId::ROOT {
-        let folders = tree.folders();
-        if folders.len() < 2 {
+        if tree.folders().len() < 2 {
             return None;
         }
-        folders.filter_map(|top| tree.display_size(top)).max()?
+        tree.largest_folder_size()
     } else {
         tree.display_size(parent)?
     };

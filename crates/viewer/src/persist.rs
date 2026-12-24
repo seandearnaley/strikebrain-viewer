@@ -9,18 +9,16 @@
 //! checks relative to it, with `/` separators, so they outlive a tree's
 //! ids; the file on the stage and the top row are saved by their paths on
 //! disk. Checks are stored compactly: a folder whose every file is checked
-//! is one entry. The file carries a schema version: version 1, from before
-//! several folders, still loads, as one folder; a file that is missing,
+//! is one entry. The file carries a schema version: a file that is missing,
 //! unreadable, malformed or of another version is ignored and the app
 //! starts fresh, keeping that file beside the one that replaces it. Writes
 //! go to a temporary file, synced to disk, that is renamed over the old
 //! one, so a reader never sees half a file.
 
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash as _, Hasher as _};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use explorer::{KindFilter, SavedFolder, Sort, ViewSnapshot};
@@ -66,6 +64,18 @@ pub struct SavedView {
     pub tile_size: Option<f32>,
     /// Preferred thumbnail aspect handling inside gallery and folder tiles.
     pub tile_crop: crate::TileCrop,
+}
+
+impl SavedView {
+    /// This view, but for what changed from `before` to `now`.
+    pub(crate) fn keeping_changes(&self, before: &Self, now: &Self) -> Self {
+        Versions {
+            base: before,
+            disk: self,
+            local: now,
+        }
+        .merged()
+    }
 }
 
 /// One persisted file seed inside a [`SavedSmartView`].
@@ -536,25 +546,65 @@ impl Snapshot {
 #[derive(Clone, Debug)]
 pub struct StateStore {
     path: PathBuf,
+    tickets: Arc<AtomicU64>,
     written: Arc<Mutex<Written>>,
     pub(crate) scan_cache: PathBuf,
     pub(crate) search_dir: PathBuf,
     pub(crate) thumbnail_cache: PathBuf,
 }
 
-/// What the store last wrote.
+/// What this copy of the app last wrote. Another copy may have written since.
 #[derive(Debug, Default)]
 struct Written {
     /// The ticket of the last save written or skipped as unchanged.
     ticket: u64,
-    /// The next ticket to hand out.
-    next: u64,
-    /// A hash of the bytes last written or read.
-    hash: Option<u64>,
-    baseline: Option<Saved>,
-    /// The file there holds something the last load could not use: a newer
-    /// build's state, or a damaged one. It is kept, not written over.
-    unusable: bool,
+    /// The state last read or asked for, as saved: not what a merge made of it.
+    asked: Option<Vec<u8>>,
+}
+
+/// What becomes of the file a save finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    Replaced,
+    KeptAside,
+}
+
+impl Written {
+    /// Puts `local` where a read gave `disk`, with what other copies of the
+    /// app put there since. Returns whether it had to `put` anything.
+    fn save(
+        &mut self,
+        local: Vec<u8>,
+        disk: io::Result<Vec<u8>>,
+        put: impl FnOnce(&[u8], Found) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let as_left = |disk: &Vec<u8>| disk.is_empty() || self.asked.as_ref() == Some(disk);
+        match disk {
+            Ok(disk) if as_left(&disk) => put(&local, Found::Replaced)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => put(&local, Found::Replaced)?,
+            Err(_) => put(&local, Found::KeptAside)?,
+            Ok(disk) => match decode(&disk) {
+                None => put(&local, Found::KeptAside)?,
+                Some(theirs) => {
+                    let base = self.asked.as_deref().and_then(decode).unwrap_or_default();
+                    let ours = decode(&local).expect("a state this build wrote is one it reads");
+                    let versions = Versions {
+                        base: &base,
+                        disk: &theirs,
+                        local: &ours,
+                    };
+                    let merged = encode(&versions.merged())?;
+                    if merged == disk {
+                        self.asked = Some(local);
+                        return Ok(false);
+                    }
+                    put(&merged, Found::Replaced)?;
+                }
+            },
+        }
+        self.asked = Some(local);
+        Ok(true)
+    }
 }
 
 impl StateStore {
@@ -567,6 +617,7 @@ impl StateStore {
             scan_cache: path.with_added_extension("smb-listings-v1"),
             thumbnail_cache: path.with_added_extension("thumbnails"),
             path,
+            tickets: Arc::default(),
             written: Arc::default(),
         }
     }
@@ -610,8 +661,8 @@ impl StateStore {
         self.path.with_added_extension("bak")
     }
 
-    /// The files this store writes: the state file, its temporary name and
-    /// its backup.
+    /// The files this store writes: the state file, its temporary name, its
+    /// backup and its lock.
     pub(crate) fn own_files(&self) -> Vec<PathBuf> {
         vec![
             self.path.clone(),
@@ -626,32 +677,22 @@ impl StateStore {
     /// a file that is there and could not be used.
     #[must_use]
     pub fn load(&self) -> Option<Saved> {
-        let bytes = fs::read(&self.path).ok();
-        let saved = bytes.as_deref().and_then(decode);
-        let mut written = self.lock();
-        if let Some(decoded) = &saved {
-            written.hash = bytes.as_deref().map(hash);
-            written.baseline = Some(decoded.clone());
-        }
-        // A folder named by mistake is not moved, and an empty file has
-        // nothing to keep.
-        written.unusable = saved.is_none()
-            && fs::metadata(&self.path).is_ok_and(|file| file.is_file() && file.len() > 0);
-        saved
+        let bytes = fs::read(&self.path).ok()?;
+        let saved = decode(&bytes)?;
+        self.lock().asked = Some(bytes);
+        Some(saved)
     }
 
     /// A ticket for a save about to be taken: saves are written only in
     /// the order their tickets were handed out. Take it on the UI thread
     /// when the snapshot is taken.
     pub(crate) fn ticket(&self) -> u64 {
-        let mut written = self.lock();
-        written.next += 1;
-        written.next
+        self.tickets.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Writes `saved` unless a later save already landed or the file
-    /// already holds the same bytes. Returns whether it wrote. Call it off
-    /// the UI thread.
+    /// Writes `saved`, with what other copies of the app wrote, unless a
+    /// later save already landed or nothing changed. Returns whether it
+    /// wrote. Call it off the UI thread.
     ///
     /// # Errors
     ///
@@ -664,58 +705,30 @@ impl StateStore {
             return Ok(false);
         }
         written.ticket = ticket;
-        let local_bytes = encode(saved)?;
-        let local_hash = hash(&local_bytes);
-        if written.hash == Some(local_hash) {
+        let local = encode(saved)?;
+        if written.asked.as_ref() == Some(&local) {
             return Ok(false);
         }
         let folder = self.path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(folder)?;
         let _file_lock = lock_state_file(&self.lock_file())?;
-
-        let disk_bytes = fs::read(&self.path).ok();
-        let disk_hash = disk_bytes.as_deref().map(hash);
-        let (final_saved, bytes, final_hash) = if disk_hash != written.hash
-            && let Some(disk_saved) = disk_bytes.as_deref().and_then(decode)
-        {
-            written.unusable = false;
-            let merged = merge_concurrent(written.baseline.as_ref(), &disk_saved, saved);
-            let merged_bytes = encode(&merged)?;
-            let merged_hash = hash(&merged_bytes);
-            if Some(merged_hash) == disk_hash {
-                written.hash = Some(merged_hash);
-                written.baseline = Some(merged);
-                return Ok(false);
-            }
-            (merged, merged_bytes, merged_hash)
-        } else {
-            (saved.clone(), local_bytes, local_hash)
-        };
-
-        let temporary = self.temporary();
-        // On disk before the rename, so a crash leaves the old file or the
-        // new one, never an empty one; on failure, no stray temporary file.
-        let replaced = write_synced(&temporary, &bytes)
-            .and_then(|()| self.keep_unusable(&mut written))
-            .and_then(|()| fs::rename(&temporary, &self.path));
-        if let Err(err) = replaced {
-            let _removed = fs::remove_file(&temporary);
-            return Err(err);
-        }
-        written.hash = Some(final_hash);
-        written.baseline = Some(final_saved);
-        Ok(true)
+        written.save(local, fs::read(&self.path), |bytes, found| {
+            let temporary = self.temporary();
+            // On disk before the rename, so a crash leaves the old file or the
+            // new one, never an empty one; on failure, no stray temporary file.
+            let replaced = write_synced(&temporary, bytes)
+                .and_then(|()| self.set_aside(found))
+                .and_then(|()| fs::rename(&temporary, &self.path));
+            replaced.inspect_err(|_| {
+                let _removed = fs::remove_file(&temporary);
+            })
+        })
     }
 
-    /// Moves the state file aside if it could not be used.
-    fn keep_unusable(&self, written: &mut Written) -> io::Result<()> {
-        if written.unusable {
-            match fs::rename(&self.path, self.backup()) {
-                // Removed since: nothing to keep.
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                moved => moved?,
-            }
-            written.unusable = false;
+    fn set_aside(&self, found: Found) -> io::Result<()> {
+        // A folder named by mistake is not moved.
+        if found == Found::KeptAside && self.path.is_file() {
+            fs::rename(&self.path, self.backup())?;
         }
         Ok(())
     }
@@ -736,138 +749,123 @@ fn lock_state_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn pick_field<T: PartialEq + Clone>(base: &T, disk: &T, local: &T) -> T {
-    if local == base {
-        disk.clone()
-    } else {
-        local.clone()
+/// One part of the state three times: as it was, as it is in a file that may
+/// have changed since, and as it is here now.
+struct Versions<'a, T> {
+    base: &'a T,
+    disk: &'a T,
+    local: &'a T,
+}
+
+impl<'a, T> Versions<'a, T> {
+    /// The `part` here if it changed here, and the file's otherwise.
+    fn pick<P: PartialEq>(&self, part: impl Fn(&'a T) -> P) -> P {
+        let local = part(self.local);
+        if local == part(self.base) {
+            part(self.disk)
+        } else {
+            local
+        }
+    }
+
+    fn part<P>(&self, part: impl Fn(&'a T) -> &'a P) -> Versions<'a, P> {
+        Versions {
+            base: part(self.base),
+            disk: part(self.disk),
+            local: part(self.local),
+        }
     }
 }
 
-fn merge_keyed<T, K>(base: &[T], disk: &[T], local: &[T], key: impl Fn(&T) -> &K) -> Vec<T>
-where
-    T: PartialEq + Clone,
-    K: Eq + ?Sized,
-{
+/// What becomes of an entry that did not change here and that another copy
+/// of the app took out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakenOut {
+    ComesBack,
+    StaysOut,
+}
+
+fn merge_lists<T: PartialEq + Clone>(
+    Versions { base, disk, local }: Versions<'_, Vec<T>>,
+    same: impl Fn(&T, &T) -> bool,
+    taken_out: TakenOut,
+) -> Vec<T> {
     if local == base {
-        return disk.to_vec();
+        return disk.clone();
     }
     if disk == base {
-        return local.to_vec();
+        return local.clone();
     }
     let mut merged = Vec::with_capacity(disk.len() + local.len());
-    for d in disk {
-        let dk = key(d);
-        if let Some(l) = local.iter().find(|l| key(l) == dk) {
-            let chosen = match base.iter().find(|b| key(b) == dk) {
-                Some(b) if b == l => d,
-                _ => l,
-            };
-            merged.push(chosen.clone());
-        } else if !base.iter().any(|b| key(b) == dk) {
-            merged.push(d.clone());
+    for theirs in disk {
+        let before = base.iter().find(|entry| same(entry, theirs));
+        match local.iter().find(|entry| same(entry, theirs)) {
+            Some(ours) if before == Some(ours) => merged.push(theirs.clone()),
+            Some(ours) => merged.push(ours.clone()),
+            None if before.is_none() => merged.push(theirs.clone()),
+            None => {}
         }
     }
-    for l in local {
-        let lk = key(l);
-        if !merged.iter().any(|m| key(m) == lk) {
-            merged.push(l.clone());
+    for ours in local {
+        let gone = !disk.iter().any(|entry| same(entry, ours));
+        let stays_out = taken_out == TakenOut::StaysOut && base.contains(ours);
+        if gone && !stays_out {
+            merged.push(ours.clone());
         }
     }
     merged
 }
 
-fn merge_concurrent(baseline: Option<&Saved>, disk: &Saved, local: &Saved) -> Saved {
-    let default_base = Saved::default();
-    let base = baseline.unwrap_or(&default_base);
-    let view = SavedView {
-        folders: merge_keyed(
-            &base.view.folders,
-            &disk.view.folders,
-            &local.view.folders,
-            |f| f.path.as_path(),
-        ),
-        show_ignored: pick_field(
-            &base.view.show_ignored,
-            &disk.view.show_ignored,
-            &local.view.show_ignored,
-        ),
-        current: pick_field(&base.view.current, &disk.view.current, &local.view.current),
-        query: pick_field(&base.view.query, &disk.view.query, &local.view.query),
-        kind: pick_field(&base.view.kind, &disk.view.kind, &local.view.kind),
-        sort: pick_field(&base.view.sort, &disk.view.sort, &local.view.sort),
-        top_row: pick_field(&base.view.top_row, &disk.view.top_row, &local.view.top_row),
-        view: pick_field(&base.view.view, &disk.view.view, &local.view.view),
-        folder_layout: pick_field(
-            &base.view.folder_layout,
-            &disk.view.folder_layout,
-            &local.view.folder_layout,
-        ),
-        tile_size: pick_field(
-            &base.view.tile_size,
-            &disk.view.tile_size,
-            &local.view.tile_size,
-        ),
-        tile_crop: pick_field(
-            &base.view.tile_crop,
-            &disk.view.tile_crop,
-            &local.view.tile_crop,
-        ),
-    };
-    Saved {
-        view,
-        explorer_width: pick_field(
-            &base.explorer_width,
-            &disk.explorer_width,
-            &local.explorer_width,
-        ),
-        explorer_hidden: pick_field(
-            &base.explorer_hidden,
-            &disk.explorer_hidden,
-            &local.explorer_hidden,
-        ),
-        window: pick_field(&base.window, &disk.window, &local.window),
-        check_updates: pick_field(
-            &base.check_updates,
-            &disk.check_updates,
-            &local.check_updates,
-        ),
-        indexing_paused: pick_field(
-            &base.indexing_paused,
-            &disk.indexing_paused,
-            &local.indexing_paused,
-        ),
-        model_profile: pick_field(
-            &base.model_profile,
-            &disk.model_profile,
-            &local.model_profile,
-        ),
-        compute_mode: pick_field(&base.compute_mode, &disk.compute_mode, &local.compute_mode),
-        media_indexing: pick_field(
-            &base.media_indexing,
-            &disk.media_indexing,
-            &local.media_indexing,
-        ),
-        vision_detail: pick_field(
-            &base.vision_detail,
-            &disk.vision_detail,
-            &local.vision_detail,
-        ),
-        last_update_check: pick_field(
-            &base.last_update_check,
-            &disk.last_update_check,
-            &local.last_update_check,
-        ),
-        appearance: pick_field(&base.appearance, &disk.appearance, &local.appearance),
-        smart_views: merge_keyed(
-            &base.smart_views,
-            &disk.smart_views,
-            &local.smart_views,
-            |sv| sv.id.as_str(),
-        ),
-        concepts: merge_keyed(&base.concepts, &disk.concepts, &local.concepts, |c| {
-            c.id.as_str()
-        }),
+impl Versions<'_, SavedView> {
+    fn merged(&self) -> SavedView {
+        let (current, view) = self.pick(|v| (&v.current, v.view));
+        let (query, kind) = self.pick(|v| (&v.query, v.kind));
+        SavedView {
+            folders: merge_lists(
+                self.part(|v| &v.folders),
+                |a, b| a.path == b.path,
+                TakenOut::ComesBack,
+            ),
+            show_ignored: self.pick(|v| v.show_ignored),
+            current: current.clone(),
+            query: query.clone(),
+            kind,
+            sort: self.pick(|v| v.sort),
+            top_row: self.pick(|v| &v.top_row).clone(),
+            view,
+            folder_layout: self.pick(|v| v.folder_layout),
+            tile_size: self.pick(|v| v.tile_size),
+            tile_crop: self.pick(|v| v.tile_crop),
+        }
+    }
+}
+
+impl Versions<'_, Saved> {
+    fn merged(&self) -> Saved {
+        Saved {
+            view: self.part(|s| &s.view).merged(),
+            explorer_width: self.pick(|s| s.explorer_width),
+            explorer_hidden: self.pick(|s| s.explorer_hidden),
+            window: self.pick(|s| &s.window).clone(),
+            check_updates: self.pick(|s| s.check_updates),
+            indexing_paused: self.pick(|s| s.indexing_paused),
+            model_profile: self.pick(|s| s.model_profile),
+            compute_mode: self.pick(|s| s.compute_mode),
+            media_indexing: self.pick(|s| s.media_indexing),
+            vision_detail: self.pick(|s| s.vision_detail),
+            last_update_check: self.pick(|s| s.last_update_check),
+            appearance: self.pick(|s| s.appearance),
+            smart_views: merge_lists(
+                self.part(|s| &s.smart_views),
+                SavedSmartView::same_recipe,
+                TakenOut::StaysOut,
+            ),
+            concepts: merge_lists(
+                self.part(|s| &s.concepts),
+                |a, b| a.id == b.id,
+                TakenOut::StaysOut,
+            ),
+        }
     }
 }
 
@@ -890,12 +888,6 @@ fn split_app_id() -> (&'static str, &'static str, &'static str) {
     let mut parts = APP_ID.splitn(3, '.');
     let mut next = || parts.next().expect("the app id has three parts");
     (next(), next(), next())
-}
-
-fn hash(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
 }
 
 mod format;

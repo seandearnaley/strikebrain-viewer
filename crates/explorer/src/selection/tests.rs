@@ -31,7 +31,15 @@ fn visible_set(tree: &Tree, visible: &[&str]) -> FixedBitSet {
 }
 
 fn selected(tree: &Tree, selection: &Selection) -> Vec<String> {
-    selection.iter().map(|n| tree.path(n)).collect()
+    let files = selection.as_bitset().ones().map(NodeId::from_index);
+    files.map(|n| tree.path(n)).collect()
+}
+
+/// Selects or deselects one file; a folder is left alone.
+fn set_file(selection: &mut Selection, tree: &Tree, id: NodeId, on: bool) {
+    if tree.is_file(id) && selection.is_selected(id) != on {
+        selection.toggle(tree, &all(), id);
+    }
 }
 
 fn sample() -> Tree {
@@ -49,7 +57,6 @@ fn sample() -> Tree {
 fn a_new_selection_is_empty_and_every_node_is_off() {
     let tree = sample();
     let selection = Selection::new(&tree);
-    assert!(selection.is_empty());
     assert_eq!(selection.count(), 0);
     assert_eq!(selection.as_bitset().len(), tree.node_count());
     for node in tree.ids() {
@@ -106,7 +113,7 @@ fn an_empty_folder_is_off_and_stays_off() {
     let empty = id(&tree, "empty");
     selection.toggle(&tree, &all(), empty);
     assert_eq!(selection.check(&tree, &all(), empty), Check::Off);
-    assert!(selection.is_empty());
+    assert_eq!(selection.count(), 0);
 }
 
 #[test]
@@ -129,7 +136,7 @@ fn unchecking_a_folder_under_a_filter_clears_hidden_files_too() {
     let visible = universe(&tree, &["docs/a.md"]);
     assert_eq!(selection.check(&tree, &visible, docs), Check::On);
     selection.toggle(&tree, &visible, docs);
-    assert!(selection.is_empty());
+    assert_eq!(selection.count(), 0);
 }
 
 #[test]
@@ -167,13 +174,12 @@ fn only_hidden_selections_leave_a_folder_off_under_the_filter() {
 #[test]
 fn folders_never_enter_the_selection() {
     let tree = sample();
-    let mut selection = Selection::new(&tree);
-    selection.set_file(&tree, id(&tree, "docs"), true);
-    assert!(selection.is_empty());
+    let mut every_node = FixedBitSet::with_capacity(tree.node_count());
+    every_node.insert_range(..);
+    let selection = Selection::from_bits(&tree, every_node);
     assert!(!selection.is_selected(id(&tree, "docs")));
-    selection.set_file(&tree, id(&tree, "top.txt"), true);
-    selection.set_file(&tree, id(&tree, "top.txt"), true);
-    assert_eq!(selection.count(), 1);
+    assert!(selection.is_selected(id(&tree, "top.txt")));
+    assert_eq!(selection.count(), 4);
 }
 
 #[test]
@@ -184,7 +190,7 @@ fn clear_empties_the_selection() {
     assert_eq!(selection.count(), 4);
     assert_eq!(selection.check(&tree, &all(), NodeId::ROOT), Check::On);
     selection.clear();
-    assert!(selection.is_empty());
+    assert_eq!(selection.count(), 0);
     assert_eq!(selection.as_bitset().len(), tree.node_count());
 }
 
@@ -209,11 +215,8 @@ fn scenario() -> impl Strategy<Value = (Tree, Selection, Option<FixedBitSet>)> {
             let tree = tree_of(&set);
             let mut selection = Selection::new(&tree);
             for node in tree.ids() {
-                selection.set_file(
-                    &tree,
-                    node,
-                    picks.get(node.index()).copied().unwrap_or(false),
-                );
+                let on = picks.get(node.index()).copied().unwrap_or(false);
+                set_file(&mut selection, &tree, node, on);
             }
             let universe = universe.map(|bits| {
                 let mut set = FixedBitSet::with_capacity(tree.node_count());
@@ -311,7 +314,10 @@ proptest! {
             let node = NodeId::new(u32::try_from(pick % tree.node_count()).unwrap());
             let visibility = if under_filter { &filtered } else { &every };
             match pick % 4 {
-                0 => selection.set_file(&tree, node, !selection.is_selected(node)),
+                0 => {
+                    let on = !selection.is_selected(node);
+                    set_file(&mut selection, &tree, node, on);
+                }
                 1 => selection.select_all(&tree, visibility),
                 2 if pick % 8 == 2 => selection.clear(),
                 _ => selection.toggle(&tree, visibility, node),
@@ -337,9 +343,9 @@ proptest! {
             for i in tree.subtree(folder) {
                 let file = NodeId::new(u32::try_from(i).unwrap());
                 if clear {
-                    naive.set_file(&tree, file, false);
+                    set_file(&mut naive, &tree, file, false);
                 } else if in_universe(universe.as_ref(), file) {
-                    naive.set_file(&tree, file, true);
+                    set_file(&mut naive, &tree, file, true);
                 }
             }
             prop_assert_eq!(fast, naive);
@@ -353,11 +359,10 @@ proptest! {
         let mut naive = selection.clone();
         for node in tree.ids() {
             if in_universe(universe.as_ref(), node) {
-                naive.set_file(&tree, node, true);
+                set_file(&mut naive, &tree, node, true);
             }
         }
         prop_assert_eq!(&fast, &naive);
-        prop_assert!(fast.iter().all(|n| tree.is_file(n)));
-        prop_assert_eq!(fast.count(), fast.iter().count());
+        prop_assert!(fast.as_bitset().is_subset(tree.files()));
     }
 }

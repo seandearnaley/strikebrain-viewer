@@ -95,7 +95,7 @@ impl AppState {
 
     /// Starts a job for the filter asked for. With no tree yet, the filter
     /// applies when the tree arrives.
-    fn start_filter(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_filter(&mut self, cx: &mut Context<Self>) {
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };

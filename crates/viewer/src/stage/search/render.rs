@@ -28,12 +28,14 @@ use gpui_kit::component::{
 use gpui_kit::{
     Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, IntoElement, MouseButton,
     MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
-    canvas, container_query, div, img, prelude::*, px, uniform_list,
+    StatefulInteractiveElement, Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas,
+    container_query, div, img, prelude::*, px, uniform_list,
 };
 
-use super::{ActiveDownload, BannerState, SearchLayout, StageSearch, StageSearchEvent};
-use crate::explorer_panel::ModelDownloadState;
+use super::{
+    ActiveDownload, BannerState, ResultVectors, SearchLayout, StageSearch, StageSearchEvent,
+};
+use crate::explorer_panel::{ModelDownloadState, grouped};
 use crate::keys::{SEARCH_INPUT, SEARCH_RESULTS};
 use crate::row::file_icon;
 use crate::search::{
@@ -45,6 +47,7 @@ use crate::stage::gallery::thumbs::Look;
 use crate::stage::grouping::{
     GroupLayout, GroupRow, ResultGrouping, RowMetrics, SlotRole, topic_header,
 };
+use crate::stage::related::relative_parent;
 use crate::theme::TABULAR_FIGURES;
 
 const KINDS: [(KindFilter, &str); 5] = [
@@ -308,7 +311,7 @@ impl StageSearch {
                     .ghost()
                     .icon(Icon::new(polarity_icon).size_3().text_color(accent))
                     .tooltip(polarity_tip)
-                    .accessibility_label(format!("Toggle polarity for {name}"))
+                    .accessibility_label(polarity_tip)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_seed_polarity(ix, cx);
                     })),
@@ -429,14 +432,14 @@ impl StageSearch {
                     .capture_key_down(cx.listener(Self::input_key_down))
                     .child(input),
             )
-            .when(has_input, |row| {
+            .when(has_input && self.fits_a_smart_view(), |row| {
                 row.child(
                     Button::new("search-pin-view")
                         .small()
                         .ghost()
                         .icon(Icons::Pin)
                         .label("Pin")
-                        .tooltip("Pin as Smart View in sidebar")
+                        .tooltip("Pin Smart View")
                         .accessibility_label("Pin Smart View")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pin_current_view(cx);
@@ -452,8 +455,8 @@ impl StageSearch {
                             .ghost()
                             .icon(Icons::BrainCircuit)
                             .label("Concept")
-                            .tooltip("Train Personal Concept from examples")
-                            .accessibility_label("Train Personal Concept")
+                            .tooltip("Train Concept")
+                            .accessibility_label("Train Concept")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_current_concept(cx);
                             })),
@@ -465,8 +468,8 @@ impl StageSearch {
                     .small()
                     .ghost()
                     .icon(Icons::Clipboard)
-                    .tooltip("Paste image or file from clipboard")
-                    .accessibility_label("Paste image to search")
+                    .tooltip("Paste image or file")
+                    .accessibility_label("Paste image or file")
                     .on_click(cx.listener(|this, _, window, cx| {
                         let _pasted = this.paste_clipboard_seed(window, cx);
                     })),
@@ -572,14 +575,10 @@ impl StageSearch {
                             }),
                     );
                 }
-                let settings_entity = entity.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new("Index Settings…").on_click(move |_, _, cx| {
-                            settings_entity
-                                .update(cx, |_, cx| cx.emit(StageSearchEvent::OpenIndexSettings));
-                        }),
-                    )
+                menu.separator().menu(
+                    "Index Settings…",
+                    Box::new(crate::keys::ManageContentSearch),
+                )
             })
     }
 
@@ -599,7 +598,6 @@ impl StageSearch {
             .icon(Icons::ListFilter)
             .label(label.clone())
             .accessibility_label(label)
-            .tooltip("Size, date, and result limit")
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 menu = menu.label("File Size");
                 for size in SizeFilter::ALL {
@@ -738,8 +736,10 @@ impl StageSearch {
 
     fn render_status(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme();
-        if let Some(error) = &self.error {
-            let text: SharedString = error.clone().into();
+        let searches = self.has_active_query(cx);
+        let unreadable = searches && matches!(self.vectors, ResultVectors::Unreadable);
+        let error = self.error.clone().map(SharedString::from);
+        if let Some(text) = error.or(unreadable.then(|| "Couldn't read search index".into())) {
             return Some(
                 div()
                     .id("search-status")
@@ -752,29 +752,36 @@ impl StageSearch {
                     .into_any_element(),
             );
         }
-        if !self.has_active_query(cx) {
+        if !searches {
             return None;
         }
         let count = self.visible.len();
-        let label = if self.is_searching() {
+        let mut label = if self.is_searching() {
             if count == 0 {
                 "Searching…".to_owned()
             } else if count == 1 {
                 "1 match · Refining…".to_owned()
             } else {
-                format!("{count} matches · Refining…")
+                format!("{} matches · Refining…", grouped(count))
             }
         } else if self.results.indexed > 0 {
             if count == 1 {
-                format!("1 match · {} indexed", self.results.indexed)
+                format!("1 match · {} indexed", grouped(self.results.indexed))
             } else {
-                format!("{count} matches · {} indexed", self.results.indexed)
+                format!(
+                    "{} matches · {} indexed",
+                    grouped(count),
+                    grouped(self.results.indexed)
+                )
             }
         } else if count == 1 {
             "1 match".to_owned()
         } else {
-            format!("{count} matches")
+            format!("{} matches", grouped(count))
         };
+        if matches!(self.vectors, ResultVectors::NothingIndexed) {
+            label.push_str(" · No indexed files");
+        }
         let text: SharedString = label.into();
         Some(
             div()
@@ -806,7 +813,7 @@ impl StageSearch {
             }))
             .label(current.label())
             .accessibility_label(format!("Grouping: {}", current.menu_label()))
-            .tooltip("Group results by similarity or topic")
+            .tooltip("Group results")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 menu = menu.label("Group Results");
                 for mode in ResultGrouping::ALL {
@@ -883,14 +890,13 @@ impl StageSearch {
         let (left, right) = match &self.banner.download {
             Some(ActiveDownload {
                 for_media,
-                state: ModelDownloadState::Progress { bytes, status },
-            }) => Self::render_download_progress(
-                self.settings,
-                *for_media,
-                *bytes,
-                status.as_deref(),
-                cx,
-            ),
+                state:
+                    ModelDownloadState::Progress {
+                        bytes,
+                        total,
+                        status,
+                    },
+            }) => Self::render_download_progress(*for_media, *bytes, *total, status.as_deref(), cx),
             Some(ActiveDownload {
                 for_media,
                 state: ModelDownloadState::Error(error),
@@ -918,26 +924,20 @@ impl StageSearch {
     }
 
     fn render_download_progress(
-        settings: crate::SearchSettings,
         for_media: bool,
         bytes: u64,
+        total: u64,
         status: Option<&str>,
         cx: &Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let total = if for_media {
-            search::media_total(settings.profile)
-        } else {
-            search::total(settings.profile, settings.media_enabled)
-        }
-        .max(1);
         let noun = if for_media { "media encoder" } else { "model" };
         let label = status.map_or_else(
             || {
                 format!(
-                    "Downloading {noun} · {} of {} MB",
-                    bytes / 1_000_000,
-                    total.div_ceil(1_000_000)
+                    "Downloading {noun} · {} of {}",
+                    format_size(bytes),
+                    format_size(total)
                 )
             },
             str::to_owned,
@@ -970,7 +970,7 @@ impl StageSearch {
         let right = Button::new("search-cancel-download")
             .xsmall()
             .ghost()
-            .label("Cancel")
+            .label("Pause")
             .on_click(cx.listener(|_, _, _, cx| {
                 cx.emit(StageSearchEvent::CancelDownload);
             }))
@@ -999,12 +999,8 @@ impl StageSearch {
                     .xsmall()
                     .primary()
                     .label("Retry")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(if for_media {
-                            StageSearchEvent::DownloadMedia
-                        } else {
-                            StageSearchEvent::DownloadModel
-                        });
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(StageSearchEvent::RetryDownload);
                     })),
             )
             .child(
@@ -1033,7 +1029,7 @@ impl StageSearch {
         cx: &Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let mb = search::total(settings.profile, settings.media_enabled).div_ceil(1_000_000);
+        let size = search::total(settings.profile, settings.media_enabled);
         let left = h_flex()
             .flex_1()
             .min_w_0()
@@ -1049,8 +1045,9 @@ impl StageSearch {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(format!(
-                        "Semantic model · {} · {mb} MB",
-                        settings.profile.label()
+                        "Semantic model · {} · {}",
+                        settings.profile.label(),
+                        format_size(size)
                     )),
             )
             .into_any_element();
@@ -1087,7 +1084,7 @@ impl StageSearch {
         cx: &Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let theme = cx.theme();
-        let mb = search::media_total(profile).div_ceil(1_000_000);
+        let size = format_size(search::media_total(profile));
         let left = h_flex()
             .flex_1()
             .min_w_0()
@@ -1102,7 +1099,7 @@ impl StageSearch {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Media encoder · {mb} MB")),
+                    .child(format!("Media encoder · {size}")),
             )
             .into_any_element();
         let right = h_flex()
@@ -1167,6 +1164,15 @@ impl StageSearch {
             return container.child(self.render_no_matches(cx));
         }
 
+        let list = self.layout == SearchLayout::List;
+        let container = container
+            .role(if list { Role::List } else { Role::Grid })
+            .aria_label("Search results")
+            .when_some(self.grid.filter(|_| !list), |results, grid| {
+                let groups = self.groups.layout();
+                let rows = groups.map_or(grid.rows, |groups| groups.rows.len());
+                results.aria_row_count(rows).aria_column_count(grid.columns)
+            });
         if self.groups.found().is_some() {
             let entity = cx.entity();
             return container
@@ -1517,7 +1523,10 @@ impl StageSearch {
             return results.find_map(|(ix, role)| self.build_list_row_element(ix, role, pass, cx));
         }
         let cards: Vec<AnyElement> = results
-            .filter_map(|(ix, role)| self.build_grid_card_element(ix, role, grid.tile, pass, cx))
+            .enumerate()
+            .filter_map(|(column, (ix, role))| {
+                self.build_grid_card_element(ix, role, (row, column), grid.tile, pass, cx)
+            })
             .collect();
         Some(
             div()
@@ -1538,6 +1547,7 @@ impl StageSearch {
         &mut self,
         ix: usize,
         role: SlotRole,
+        row_and_column: (usize, usize),
         tile_size: gpui_kit::Size<Pixels>,
         pass: &Pass,
         cx: &Context<Self>,
@@ -1570,6 +1580,7 @@ impl StageSearch {
         Some(Self::render_grid_card(
             CardCtx {
                 index: ix,
+                row_and_column,
                 hit,
                 look,
                 size: tile_size,
@@ -1668,6 +1679,12 @@ impl StageSearch {
             .role(Role::GridCell)
             .aria_label(name)
             .aria_selected(ctx.focus.is_selected())
+            .aria_row_index(ctx.row_and_column.0)
+            .aria_column_index(ctx.row_and_column.1)
+            .when(
+                ctx.focus.is_selected(),
+                StatefulInteractiveElement::aria_active_descendant,
+            )
             .flex_shrink_0()
             .w(ctx.size.width)
             .gap_1p5()
@@ -1741,6 +1758,7 @@ impl StageSearch {
             .role(Role::ListItem)
             .aria_label(name.clone())
             .aria_selected(selected)
+            .when(selected, StatefulInteractiveElement::aria_active_descendant)
             .w_full()
             .h(LIST_ROW_HEIGHT)
             .px_4()
@@ -1876,6 +1894,7 @@ enum CardAudition {
 
 struct CardCtx<'a> {
     index: usize,
+    row_and_column: (usize, usize),
     hit: Hit,
     look: Option<Look>,
     size: gpui_kit::Size<Pixels>,
@@ -2059,7 +2078,7 @@ fn render_list_thumb(look: Option<Look>, ext: &str, cx: &App) -> impl IntoElemen
             .into_any_element(),
         Some(Look::Video { frames, .. }) if !frames.is_empty() => div()
             .size_full()
-            .bg(gpui_kit::black().opacity(0.8))
+            .bg(crate::theme::video_backdrop())
             .flex()
             .items_center()
             .justify_center()
@@ -2249,7 +2268,6 @@ fn render_steering_buttons(
             ("search-more", ix),
             Icons::Plus,
             "More like this",
-            "More like this (+)",
             cx.theme().primary,
             path.clone(),
             SeedPolarity::Positive,
@@ -2259,7 +2277,6 @@ fn render_steering_buttons(
             ("search-less", ix),
             Icons::Minus,
             "Less like this",
-            "Less like this (−)",
             cx.theme().danger,
             path.clone(),
             SeedPolarity::Negative,
@@ -2268,15 +2285,10 @@ fn render_steering_buttons(
         .child(render_similar_button(ix, path, cx))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "compact button helper captures icon, labels, polarity, and path"
-)]
 fn render_steer_button(
     id: (&'static str, usize),
     icon: Icons,
     label: &'static str,
-    tip: &'static str,
     accent: gpui_kit::Hsla,
     path: PathBuf,
     polarity: SeedPolarity,
@@ -2299,7 +2311,7 @@ fn render_steer_button(
         .border_1()
         .border_color(theme.border)
         .hover(move |s| s.border_color(accent).bg(theme.background))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             cx.stop_propagation();
             window.prevent_default();
@@ -2321,7 +2333,7 @@ fn render_similar_button(
         .id(("search-similar", ix))
         .test_support()
         .role(Role::Button)
-        .aria_label("Find similar")
+        .aria_label("Find Similar")
         .flex_shrink_0()
         .size_6()
         .rounded_full()
@@ -2333,7 +2345,7 @@ fn render_similar_button(
         .border_1()
         .border_color(theme.border)
         .hover(move |s| s.border_color(theme.primary).bg(theme.background))
-        .tooltip(|window, cx| Tooltip::new("Find similar").build(window, cx))
+        .tooltip(|window, cx| Tooltip::new("Find Similar").build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             cx.stop_propagation();
             window.prevent_default();
@@ -2382,6 +2394,7 @@ fn render_audition_button(
         })
         .border_1()
         .border_color(if playing { theme.primary } else { theme.border })
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             cx.stop_propagation();
             window.prevent_default();
@@ -2656,7 +2669,7 @@ fn render_video_card_preview(
     div()
         .absolute()
         .inset_0()
-        .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.72 } else { 0.82 }))
+        .bg(crate::theme::video_backdrop())
         .when_some(image, |card, frame| {
             card.child(
                 div()
@@ -2860,6 +2873,7 @@ fn render_search_stack_badge(
         .test_support()
         .role(Role::Button)
         .aria_label(aria)
+        .aria_expanded(expanded)
         .flex_shrink_0()
         .px_1p5()
         .py_0p5()
@@ -2926,21 +2940,4 @@ fn file_ext(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
         .map_or_default(str::to_lowercase)
-}
-
-fn relative_parent(path: &Path, roots: &[PathBuf]) -> SharedString {
-    let parent = path.parent().unwrap_or(path);
-    for root in roots {
-        if let Ok(rel) = parent.strip_prefix(root) {
-            let root_name = folder_name(root);
-            return if rel.as_os_str().is_empty() {
-                root_name.into()
-            } else if roots.len() > 1 {
-                format!("{root_name}/{}", rel.display()).into()
-            } else {
-                rel.display().to_string().into()
-            };
-        }
-    }
-    parent.display().to_string().into()
 }

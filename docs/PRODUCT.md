@@ -9,7 +9,7 @@ Strikebrain Viewer is a fast, local-first native desktop instrument for explorin
 What began as a million-file tree beside a quick stage has matured into a unified multimodal workspace over the same folders:
 
 - **Tree and Stage:** Instant browsing across arbitrary numbers of folders (and standalone files), fast filtering, checking, gallery grids, full-stage viewing, audio/video playback, and distraction-free presentation.
-- **Hybrid and Semantic Discovery:** Instant filename, metadata, and SQLite FTS5 search with zero setup, layered with optional local multimodal embeddings (text, code, images, audio, and video), Find Similar, region-crop and audio-loop slice search, Smart Views, few-shot Personal Concepts, and the Live Companion Rail.
+- **Hybrid and Semantic Discovery:** Instant filename, metadata, and SQLite FTS5 search with zero setup, layered with optional local multimodal embeddings (text, code, images, audio, and video), Find Similar, region-crop and audio-loop slice search, Smart Views, few-shot Concepts, and the Live Companion Rail.
 - **Spatial and Temporal Sensemaking:** A GPU-native 2D Semantic Atlas with Compass axes, geodesic storyboarding, and semantic folder comparison / temporal drift.
 - **Disk-True Storage Analysis:** Progressive storage scanning (including ignored directories, dotfiles, and `.git`), logical vs. allocated sizing, charts, breakdowns, and visual/semantic duplicate inspection.
 
@@ -42,7 +42,7 @@ Never stall the UI or leave the user staring at a blank screen waiting for a mil
 ### 4. Honesty over silent approximation
 Partial, degraded, or failed states are acceptable while work is in flight or when hard limits apply. Disguising them as complete, empty, or healthy is not.
 
-- A partial Storage scan, a capped result pool, a CPU fallback when GPU was requested, an unreadable folder, an unavailable or oversized video soundtrack, a bounded audio buffer, or a failed index read must show its real state clearly rather than looking like "zero matches", "100% scanned", or "GPU active".
+- A partial Storage scan, a capped result pool, a CPU fallback when GPU was requested, an unreadable folder, an unavailable or oversized video soundtrack, or a failed index read must show its real state clearly rather than looking like "zero matches", "100% scanned", or "GPU active".
 - Silent fallback is a bug whenever it changes what the user thinks they are seeing.
 
 ### 5. Design for million-file scale and slow disks from day one
@@ -60,7 +60,7 @@ The ideal Strikebrain Viewer is a single self-contained native binary. Every ext
 - Core workflows must never depend on a user installing third-party host binaries.
 
 ### 7. Keep the default surface quiet; earn every control
-Power must not tax the common case. Advanced capabilities (semantic models, Smart Views, Personal Concepts, Compass, Storage, Companion Rail) stay invisible until invoked or pinned. Launching the app on one folder or opening a single file from Finder must remain immediate, calm, and uncluttered.
+Power must not tax the common case. Advanced capabilities (semantic models, Smart Views, Concepts, Compass, Storage, Companion Rail) stay invisible until invoked or pinned. Launching the app on one folder or opening a single file from Finder must remain immediate, calm, and uncluttered.
 
 ### 8. Respect OS ownership and user state
 - Never silently destroy unreadable or newer-version saved state; preserve a backup (`state.json.bak`) before writing fresh state.

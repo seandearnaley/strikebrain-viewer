@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
+use ignore::{
+    DirEntry, IncrementalIgnore, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState,
+};
 
 use crate::tree::{NO_PARENT, RawTree};
 use crate::{Kind, Tree, TreeError};
@@ -151,14 +153,7 @@ pub fn scan(root: &Path, options: ScanOptions, cancel: &AtomicBool) -> Result<Tr
     scan_observed(root, options, cancel, None)
 }
 
-/// Scans as [`scan`] does. If supplied, `progress` accumulates the number
-/// of entries recorded below the root. Workers add in batches so a UI can
-/// sample the count without synchronizing on every file.
-///
-/// # Errors
-///
-/// The same errors as [`scan`].
-pub fn scan_observed(
+fn scan_observed(
     root: &Path,
     options: ScanOptions,
     cancel: &AtomicBool,
@@ -187,13 +182,15 @@ pub fn scan_observed(
     Ok(tree)
 }
 
-/// Scans as [`scan_observed`] does. On macOS SMB mounts a configured local
-/// cache can reuse directory listings. Progress on those mounts counts names
-/// inspected before the current ignore rules are applied.
+/// Scans as [`scan`] does. If supplied, `progress` accumulates the number
+/// of entries recorded below the root. Workers add in batches so a UI can
+/// sample the count without synchronizing on every file. On macOS SMB mounts
+/// a configured local cache can reuse directory listings. Progress on those
+/// mounts counts names inspected before the current ignore rules are applied.
 ///
 /// # Errors
 ///
-/// The same errors as [`scan_observed`].
+/// The same errors as [`scan`].
 pub fn scan_with_cache(
     root: &Path,
     options: ScanOptions,
@@ -301,6 +298,14 @@ pub(crate) fn rules(root: &Path, options: ScanOptions) -> WalkBuilder {
     }
     builder.follow_links(false);
     builder
+}
+
+/// [`rules`] for single paths relative to `root`, with no walk.
+fn matcher(root: &Path, options: ScanOptions) -> IncrementalIgnore {
+    rules(root, options)
+        .build_matchers()
+        .pop()
+        .expect("one matcher for one root")
 }
 
 /// Whether `root` or a folder above it holds `.git`, a folder or (for a

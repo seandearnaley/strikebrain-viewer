@@ -113,6 +113,38 @@ fn a_preset_still_resolving_shows_after_another_view(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn poles_named_by_files_are_the_files_of_the_folder_shown(cx: &mut TestAppContext) {
+    let mood = ["calm", "energetic", "dark", "bright"];
+    let on_the_poles_of_a = ["w", "x", "y", "z"];
+    let folders = [("a", mood, 0), ("b", mood, 4), ("b", on_the_poles_of_a, 0)];
+    let files: Vec<_> = folders
+        .into_iter()
+        .flat_map(|(folder, names, first_axis)| {
+            let files = names.into_iter().zip(first_axis..);
+            files.map(move |(name, axis)| (format!("{folder}/{name}.txt"), along(axis, 30, 1.)))
+        })
+        .collect();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, vector)| (name.as_str(), vector.clone()))
+        .collect();
+    let files = Indexed::new(&files);
+    let (handle, view) = files.open(cx, FolderLayout::Atlas);
+    let shown = |cx: &mut TestAppContext, folder: &str| {
+        click_row(cx, handle, &view, &files.root.join(folder));
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, cx| {
+            let layout = view.stage().read(cx).atlas().read(cx).layout.clone();
+            (layout.nodes.len(), files_at_the_poles(&layout))
+        })
+    };
+    shown(cx, "a");
+    click(cx, handle, "atlas-mode-compass");
+    cx.run_until_parked();
+    assert_eq!(shown(cx, "b"), (8, mood.map(str::to_owned)));
+}
+
 fn what_can_come_next(order: &[Step]) -> Vec<Step> {
     let events = order.iter().filter(|step| EVENTS.contains(step)).count();
     let mut next = Vec::new();

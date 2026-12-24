@@ -60,11 +60,9 @@ impl AppState {
             format!("Checking for changes · {name}")
         } else if activity.found > 0 {
             format!(
-                "Indexing {name} · {} entries",
+                "Reading {name} · {} entries",
                 crate::explorer_panel::grouped(activity.found)
             )
-        } else if self.folder_node(&folder.path).is_some() {
-            format!("Indexing {name}")
         } else {
             format!("Reading {name}")
         };
@@ -88,7 +86,7 @@ impl AppState {
         self.rescan_all(CacheMode::Rebuild, cx);
     }
 
-    fn rescan_all(&mut self, mode: CacheMode, cx: &mut Context<Self>) {
+    pub(super) fn rescan_all(&mut self, mode: CacheMode, cx: &mut Context<Self>) {
         let keys: Vec<u64> = self.folders.iter().map(|folder| folder.key).collect();
         for key in keys {
             self.scan_folder(key, mode, cx);
@@ -117,9 +115,6 @@ impl AppState {
             return;
         }
         self.show_ignored = !self.show_ignored;
-        if self.has_pending_opens() {
-            self.pending_opens.show_ignored_touched = true;
-        }
         self.rescan_all(CacheMode::Validate, cx);
         cx.notify();
     }
@@ -375,11 +370,13 @@ impl AppState {
         }
         self.selection_changed();
         let settling = self.restore.is_some() || self.restore_top.is_some();
+        let row = self.folder(key)?;
+        let (due, file) = (row.reveal == Reveal::Due, row.file);
         match self.folder_node(&path) {
             // Added while the app runs: its row is the focus row, on screen.
             // Checks saved for it can put a file on a blank stage, a change
             // the person did not make.
-            Some(top) if first && !settling => {
+            Some(top) if first && !settling && (due || file) => {
                 self.reveal(top, cx);
                 self.record(Record::Replace);
             }
@@ -388,13 +385,12 @@ impl AppState {
                 // Added while the app runs, and hidden by the filter in what
                 // was listed so far: the whole tree has a match, or shows
                 // that the filter hides it.
-                let due = self.folder(key).is_some_and(|f| f.reveal == Reveal::Due);
                 if let Some(top) = landed.filter(|_| due) {
                     self.reveal(top, cx);
                 }
             }
         }
-        if let Some(folder) = self.folder_mut(key) {
+        if let Some(folder) = self.folder_mut(key).filter(|_| due) {
             folder.reveal = Reveal::Done;
         }
         let asked = self
@@ -497,6 +493,7 @@ impl AppState {
                     path: other.path.clone(),
                     saved: other.waiting.clone(),
                     place: other.place,
+                    reveal: other.reveal,
                 });
             let asked = self.take_folder(each, cx);
             if let Some(folder) = self.folder_mut(key) {
@@ -520,6 +517,9 @@ impl AppState {
         }
         if removed.shown && !removed.file {
             cx.emit(super::LibraryChange::Removed(removed.path.clone()));
+        }
+        if !removed.file {
+            self.forget_listing(removed.path.clone(), cx);
         }
         std::mem::take(&mut removed.asked_inside)
     }
@@ -683,6 +683,21 @@ mod tests {
 
     use super::os_message;
     use crate::state::{AppState, Launch, StateEvent};
+
+    #[gpui_kit::test]
+    fn a_folder_is_read_not_indexed_while_it_is_listed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![photos]), cx));
+        state.update(cx, |state, _| {
+            let activity = state.folders[0].activity.as_mut().unwrap();
+            activity.slow = true;
+            activity.found = 12_000;
+            let label = state.folder_activity();
+            assert_eq!(label.as_deref(), Some("Reading photos · 12,000 entries"));
+        });
+    }
 
     #[gpui_kit::test]
     fn folders_keep_the_order_they_were_added_in_whichever_scan_lands_first(

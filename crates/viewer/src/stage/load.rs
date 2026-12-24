@@ -32,15 +32,15 @@ pub(crate) const TEXT_LIMIT: u64 = 10 * 1024 * 1024;
 
 const MB: u64 = 1024 * 1024;
 
-/// Pictures larger than this on disk are unsupported: 64 MB. GPUI decodes a
-/// picture whole, at full size: a 64 MB JPEG is some 100 to 200 megapixels,
+/// Pictures larger than this on disk are unsupported: 64 MB. The stage decodes
+/// a picture whole, at full size: a 64 MB JPEG is some 100 to 200 megapixels,
 /// 0.4 to 0.8 GB of pixels, more than the image cache's budget alone (the
 /// cache keeps the picture on the stage whatever its size). Measured in
 /// milestone 3: an 8000 x 6000 photo of 44 MB decodes in 0.6 s to 183 MB.
 pub(crate) const IMAGE_LIMIT: u64 = 64 * MB;
 
 /// GIFs and animated WebP pictures larger than this are unsupported:
-/// 16 MB. GPUI decodes every frame up front, and an animation compresses
+/// 16 MB. Every frame is decoded up front, and an animation compresses
 /// far better than a photo: a 16 MB GIF can hold a thousand frames.
 pub(crate) const ANIMATED_IMAGE_LIMIT: u64 = 16 * MB;
 
@@ -93,7 +93,7 @@ impl Stamp {
 /// What the stage needs to show a file.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Loaded {
-    /// An image. GPUI's image loader reads and decodes it.
+    /// An image, which `stage/images.rs` reads and decodes.
     Image(Stamp),
     /// A decoded audio file ready for the Stage Waveform Player.
     Audio {
@@ -235,8 +235,43 @@ pub(super) fn image_limit(name: &str, head: &[u8]) -> u64 {
     }
 }
 
+pub(super) fn read_whole_picture(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
+    let not_a_file = || io::Error::other("not a regular file");
+    if !fs::metadata(path)?.is_file() {
+        return Err(not_a_file());
+    }
+    let (file, metadata) = open_regular(path)?.ok_or_else(not_a_file)?;
+    let stamp = Stamp::of(&metadata);
+    if stamp.len > IMAGE_LIMIT {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let bytes = read_picture(file, Vec::new(), stamp.len, &name)?;
+    Ok((stamp, bytes.ok_or(io::ErrorKind::FileTooLarge)?))
+}
+
+/// Reads the rest of a picture of `len` bytes after `bytes`, its head, into
+/// the same buffer, sized for the whole file at once: a buffer grown by
+/// doubling leaves the allocator holding every size it passed through, some
+/// 30 MB a photo on macOS. `None` when the file, as read, is past the limit
+/// for a picture named `name`: it grew since its size was read, and is not
+/// decoded.
+pub(super) fn read_picture(
+    file: File,
+    mut bytes: Vec<u8>,
+    len: u64,
+    name: &str,
+) -> io::Result<Option<Vec<u8>>> {
+    let len = usize::try_from(len.min(IMAGE_LIMIT)).unwrap_or(usize::MAX);
+    bytes.reserve_exact(len.saturating_sub(bytes.len()).saturating_add(1));
+    // One byte past the largest limit tells a file that grew since.
+    let rest = (IMAGE_LIMIT + 1).saturating_sub(bytes.len() as u64);
+    file.take(rest).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= image_limit(name, &bytes)).then_some(bytes))
+}
+
 /// Whether a picture may hold many frames: a GIF, by its name or its
-/// content (GPUI decodes by content), or a WebP whose header says it is
+/// content (decoding goes by content), or a WebP whose header says it is
 /// animated (`RIFF`, size, `WEBPVP8X`, chunk size, then flags; bit 1 is
 /// animation).
 fn is_animated(name: &str, head: &[u8]) -> bool {
@@ -332,7 +367,7 @@ mod tests {
                 ..
             }
         ));
-        // An image extension wins; decoding is GPUI's, later.
+        // An image extension wins; decoding comes later.
         assert!(matches!(
             load(&image, "photo.png", Held::default()),
             Loaded::Image(_)
@@ -554,5 +589,49 @@ mod tests {
             Loaded::Unsupported { len: None }
         );
         assert_eq!(stamp(&link), None);
+    }
+
+    /// The file at `path` opened, with its first 8 KB read.
+    fn headed(path: &Path) -> (File, Vec<u8>) {
+        let mut file = File::open(path).unwrap();
+        let mut bytes = Vec::with_capacity(HEAD_LEN);
+        file.by_ref()
+            .take(HEAD_LEN as u64)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        (file, bytes)
+    }
+
+    #[test]
+    fn a_picture_is_read_into_one_buffer_of_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let len = 300_000;
+        let path = write(dir.path(), "large.png", &vec![7; len]);
+        let (file, head) = headed(&path);
+        let bytes = read_picture(file, head, len as u64, "large.png")
+            .unwrap()
+            .expect("within its limit");
+        assert_eq!(bytes.len(), len);
+        assert!(bytes.capacity() <= len + 1, "{}", bytes.capacity());
+    }
+
+    #[test]
+    fn a_picture_past_its_limit_once_read_is_not_decoded() {
+        // A GIF that grew past an animation's limit since its size was
+        // read: the size it was read at is all the reader knew.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "moving.gif", b"GIF89a");
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(ANIMATED_IMAGE_LIMIT + 1)
+            .unwrap();
+        let (file, head) = headed(&path);
+        assert!(
+            read_picture(file, head, 1000, "moving.gif")
+                .unwrap()
+                .is_none()
+        );
     }
 }

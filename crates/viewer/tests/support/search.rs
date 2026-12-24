@@ -86,15 +86,6 @@ pub(crate) fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl I
     cx.run_until_parked();
 }
 
-pub(crate) fn search_scope(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
-    if label == "Contents" {
-        dispatch(cx, handle, viewer::keys::OpenSearch);
-    } else {
-        assert_eq!(label, "File Names", "unknown search scope: {label}");
-        dispatch(cx, handle, viewer::keys::FocusFilter);
-    }
-}
-
 /// Clicks into the Stage Search query input and types `text`.
 pub(crate) fn type_stage_search(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
     cx.update_window(handle, |_, window, cx| {

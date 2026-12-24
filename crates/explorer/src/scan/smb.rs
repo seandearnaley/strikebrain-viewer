@@ -16,7 +16,7 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, open, statat
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::{ALWAYS_SKIPPED, CacheMode, ScanError, ScanOptions, rules, walk_threads};
+use super::{ALWAYS_SKIPPED, CacheMode, ScanError, ScanOptions, matcher, walk_threads};
 use crate::tree::RawTree;
 use crate::{Kind, Tree};
 
@@ -51,13 +51,18 @@ pub(super) fn scan(
 
 pub(super) fn remove_cache(cache: &Path, root: &Path) {
     let key_root = crate::canonical(root).unwrap_or_else(|_| root.to_path_buf());
-    let _removed = fs::remove_file(cache.join(manifest_name(&key_root)));
-    if key_root != root {
-        let _removed_raw = fs::remove_file(cache.join(manifest_name(root)));
+    for key in [key_root.as_path(), root] {
+        let manifest = cache.join(manifest_name(key));
+        let _removed_sizes = fs::remove_file(sizes_beside(&manifest));
+        let _removed_listing = fs::remove_file(manifest);
     }
 }
 
-fn manifest_name(root: &Path) -> String {
+fn sizes_beside(manifest: &Path) -> PathBuf {
+    manifest.with_extension("sizes-v1")
+}
+
+pub(super) fn manifest_name(root: &Path) -> String {
     let key = Sha256::digest(root.as_os_str().as_bytes());
     let mut name = String::with_capacity(69);
     for byte in key {
@@ -290,7 +295,7 @@ pub(super) fn indexed(
         .and_then(|(_, listing)| listing.stamp.as_ref())
     {
         let mut cache = SizeCache {
-            path: manifest.with_extension("sizes-v1"),
+            path: sizes_beside(manifest),
             device: stamp.device,
             inode: stamp.inode,
             same_files: false,
@@ -321,10 +326,7 @@ fn collect(
 ) -> Result<(RawTree, Manifest, usize), ScanError> {
     let mut current = Vec::with_capacity(previous.len());
     let mut reads = 0;
-    let mut matcher = rules(root, options)
-        .build_matchers()
-        .pop()
-        .expect("one matcher for one root");
+    let mut matcher = matcher(root, options);
     let root_name = root
         .file_name()
         .unwrap_or(root.as_os_str())

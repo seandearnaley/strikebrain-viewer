@@ -107,7 +107,7 @@ actions!(
         Collapse,
         /// Toggles the focused row's checkbox.
         ToggleCheck,
-        /// Shows the focused file on the stage. Does nothing on a folder.
+        /// Shows the focused file or folder on the stage, opening the folder.
         ShowFile,
         /// Clears the filter query, from the tree.
         ClearFilter,
@@ -141,8 +141,7 @@ actions!(
         FindInFile,
         /// Opens and focuses the full-width Stage Search view.
         OpenSearch,
-        /// Search the contents of an added folder.
-        /// Manage the optional content-search model.
+        /// Opens Index Settings.
         ManageContentSearch,
         /// Moves keyboard focus to the explorer's tree.
         FocusExplorer,
@@ -503,8 +502,6 @@ const SHOW_IGNORED_TYPED: Option<&str> = if cfg!(target_os = "macos") {
 };
 
 /// Every key binding of the application.
-///
-/// Learning exercise: Sean may rewrite this body; the tests below define it.
 #[must_use]
 pub(crate) fn bindings() -> Vec<KeyBinding> {
     let (explorer, filter) = (Some(EXPLORER), Some(FILTER));

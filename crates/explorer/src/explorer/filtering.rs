@@ -24,8 +24,8 @@ pub struct FilterJob {
 
 impl FilterJob {
     /// Runs the filter. Returns `None` when a newer job, a synchronous
-    /// [`Explorer::set_filter`] or a [`Explorer::replace_tree`] superseded
-    /// this one; the run notices between passes and stops early, so an
+    /// [`Explorer::set_filter`] or a change of the tree superseded this one;
+    /// the run notices between passes and stops early, so an
     /// outdated keystroke costs little.
     #[must_use]
     pub fn run(&self) -> Option<FilterResult> {

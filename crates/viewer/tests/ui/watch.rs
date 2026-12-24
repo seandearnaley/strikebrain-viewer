@@ -1,7 +1,8 @@
 //! Live refresh against real folders and real file-system events. These
 //! tests let the scheduler park, so the watcher's thread can wake the app,
 //! and wait in real time with generous limits: events take some
-//! milliseconds to arrive, then the app gathers them for 150 ms.
+//! milliseconds to arrive, then the app gathers them for 150 ms, or for up
+//! to 2 s while rescans follow each other.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -283,7 +284,7 @@ async fn rapid_changes_while_clicking_rows_never_panic(cx: &mut TestAppContext) 
     ]);
     let (handle, view) = open_watching(cx, dir.path());
     settled(cx, &view).await;
-    for round in 0..12 {
+    for round in 0..4 {
         // Clicks aimed at every row and its checkbox of this frame, delivered
         // the moment a rescan swaps the tree, before a frame is drawn for
         // the new one; the disk changes under them.

@@ -26,7 +26,7 @@ use super::{
     presence_opacity, scaled_popover_shadow,
 };
 use crate::search::atlas::{
-    AtlasLayout, Point2D, QuadTree, project_compass_centroids, resolve_concept_pole,
+    AtlasLayout, ConceptPole, Point2D, QuadTree, project_compass_centroids, resolve_concept_pole,
 };
 use crate::search::backend::WIDTH;
 
@@ -176,7 +176,6 @@ impl CompassState {
         self.projecting = false;
         self.error = None;
         self.atlas_positions.clear();
-        self.pinned_vectors = [None, None, None, None];
     }
 
     pub(super) fn cancel_task(&mut self) {
@@ -405,10 +404,15 @@ impl AtlasView {
                             vectors[ix] = vec;
                             continue;
                         }
-                        let vec =
+                        let pole =
                             resolve_concept_pole(&store, settings, &phrases[ix], nodes, centroids)?;
-                        vectors[ix] = vec;
-                        fresh.push((phrases[ix].clone(), vec));
+                        vectors[ix] = match pole {
+                            ConceptPole::Encoded(vec) => {
+                                fresh.push((phrases[ix].clone(), vec));
+                                vec
+                            }
+                            ConceptPole::FromFileNames(vec) => vec,
+                        };
                     }
                     let projected = project_compass_centroids(
                         centroids,
@@ -505,7 +509,6 @@ impl AtlasView {
                 Button::new("atlas-tool-pan")
                     .icon(Icons::Hand)
                     .label("Pan")
-                    .tooltip("Pan and inspect")
                     .selected(tool == AtlasTool::Pan)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_tool(AtlasTool::Pan, cx);
@@ -515,7 +518,6 @@ impl AtlasView {
                 Button::new("atlas-tool-lasso")
                     .icon(Icons::Lasso)
                     .label("Lasso")
-                    .tooltip("Lasso select (or Shift-drag)")
                     .selected(tool == AtlasTool::Lasso)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_tool(AtlasTool::Lasso, cx);
@@ -537,7 +539,6 @@ impl AtlasView {
                     }),
             )
             .label(bridges_label)
-            .tooltip("Toggle Cross-Modal Bridges overlay")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_bridges(cx);
             }));
@@ -590,7 +591,6 @@ impl AtlasView {
                     theme.muted_foreground
                 }))
                 .label("Timeline")
-                .tooltip("Scrub temporal drift across file modification dates")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_drift(cx);
                 }))
@@ -708,7 +708,7 @@ impl AtlasView {
     /// Four floating semantic pole pills pinned to West, East, South, and North edges.
     ///
     /// The East pole glides left in lockstep with the floating right Inspector, and
-    /// the South pole lifts above the Lasso action pill when active.
+    /// the South pole lifts above the Lasso or storyboard pill when active.
     pub(super) fn render_compass_pole_labels(
         &self,
         inspector_progress: f32,
@@ -738,7 +738,7 @@ impl AtlasView {
         let y_neg: SharedString = format!("↓ {}", self.compass.labels[2]).into();
         let y_pos: SharedString = format!("↑ {}", self.compass.labels[3]).into();
         let east_right = px(OVERLAY_INSET_PX + INSPECTOR_OCCUPIED_PX * inspector_progress);
-        let south_bottom = if self.lasso_selected.is_empty() {
+        let south_bottom = if self.lasso_selected.is_empty() && !self.tells_storyboard() {
             px(OVERLAY_INSET_PX)
         } else {
             px(56.0)
@@ -794,7 +794,6 @@ fn render_concept_axis_menu(
         .outline()
         .icon(Icons::BrainCircuit)
         .label("Concept")
-        .tooltip("Project along a Personal Concept axis")
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
             menu = menu.label("X Axis");
             for concept in &list {

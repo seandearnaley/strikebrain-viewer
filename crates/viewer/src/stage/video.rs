@@ -22,7 +22,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, canvas, div, img, point, prelude::*, px, size,
 };
 
-use crate::audio::{AudioEngine, format_duration_ms};
+use crate::audio::{AudioEngine, DecodedAudio, format_duration_ms};
 use crate::search::SemanticHeatmap;
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
@@ -115,9 +115,16 @@ impl VideoView {
         name: SharedString,
         file_size: u64,
         preview: VideoPreview,
-        start_ms: u64,
+        seek: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        let reloads = self.path.as_ref() == Some(&path) && seek.is_none();
+        let resumes = reloads && self.is_playing();
+        let start_ms = if reloads {
+            self.current_position_ms()
+        } else {
+            seek.unwrap_or(0)
+        };
         if let Some(prev) = &self.path {
             self.engine.unload(prev);
         }
@@ -142,6 +149,9 @@ impl VideoView {
         self.silent_anchor = None;
         self.scrubbing = false;
         self.playhead_task = None;
+        if resumes {
+            self.toggle_play(cx);
+        }
         cx.notify();
     }
 
@@ -208,7 +218,7 @@ impl VideoView {
         };
         self.position_ms = start;
         if let Some(audio) = &preview.audio
-            && start < audio.playable_ms()
+            && start < self.soundtrack_ms(audio)
             && let Some(path) = self.path.as_ref()
         {
             self.engine
@@ -255,7 +265,7 @@ impl VideoView {
         if let Some(audio) = &preview.audio
             && let Some(path) = self.path.as_ref()
         {
-            if clamped < audio.playable_ms() {
+            if clamped < self.soundtrack_ms(audio) {
                 self.silent_playing = false;
                 self.silent_anchor = None;
                 if self.engine.snapshot().path.as_deref() == Some(path.as_ref()) {
@@ -306,6 +316,15 @@ impl VideoView {
                 .is_some_and(|p| self.engine.is_playing_path(p))
     }
 
+    fn soundtrack_ms(&self, audio: &DecodedAudio) -> u64 {
+        let now = self.engine.snapshot();
+        if now.path == self.path {
+            now.duration_ms
+        } else {
+            audio.playable_ms()
+        }
+    }
+
     fn current_position_ms(&self) -> u64 {
         let Some(preview) = self.preview.as_ref() else {
             return 0;
@@ -342,7 +361,7 @@ impl VideoView {
                 let updated = this.update(cx, |view, cx| {
                     let same_track = snap_path.as_deref() == view.path.as_deref();
                     if same_track {
-                        view.position_ms = pos;
+                        view.position_ms = view.position_ms.max(pos);
                     }
                     if !playing {
                         let continue_silently = same_track
@@ -350,10 +369,10 @@ impl VideoView {
                             && view
                                 .preview
                                 .as_ref()
-                                .is_some_and(|p| pos < effective_duration_ms(p));
+                                .is_some_and(|p| view.position_ms < effective_duration_ms(p));
                         if continue_silently {
                             view.silent_playing = true;
-                            view.silent_anchor = Some((engine.now(), pos));
+                            view.silent_anchor = Some((engine.now(), view.position_ms));
                             view.start_silent_ticker(cx);
                         } else {
                             view.playhead_task = None;
@@ -423,14 +442,10 @@ impl VideoView {
     }
 }
 
-/// A soundtrack may exist in the container but be absent or limited in
-/// the preview. Only decoded soundtracks have working volume controls.
+/// A soundtrack may exist in the container but be absent in the preview.
+/// Only decoded soundtracks have working volume controls.
 fn soundtrack_spec(preview: &VideoPreview, file_size: u64) -> Option<String> {
     match &preview.audio {
-        Some(track) if track.truncated => Some(format!(
-            "Audio to {}",
-            format_duration_ms(track.playable_ms(), true)
-        )),
         Some(_) => None,
         None if !preview.metadata.has_audio => Some("Silent".into()),
         None if file_size > crate::audio::AUDIO_FILE_LIMIT => Some("Audio over size limit".into()),
@@ -698,7 +713,7 @@ impl Render for VideoView {
             .min_h(px(220.))
             .w_full()
             .rounded(theme.radius_lg)
-            .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.85 } else { 0.92 }))
+            .bg(crate::theme::video_backdrop())
             .border_1()
             .border_color(theme.border.opacity(0.6))
             .overflow_hidden()
@@ -757,7 +772,7 @@ impl Render for VideoView {
                                             row.child(
                                                 Button::new("stage-find-similar")
                                                     .icon(Icon::new(AssetIcon::Sparkles))
-                                                    .label("Similar")
+                                                    .label("Find Similar")
                                                     .small()
                                                     .ghost()
                                                     .tooltip("Find Similar")
@@ -1020,12 +1035,7 @@ mod tests {
         let mut preview = crate::video::decode_video_preview(&path, &false.into()).unwrap();
         assert_eq!(soundtrack_spec(&preview, 100), None);
         let track = preview.audio.as_mut().unwrap();
-        track.truncated = true;
         track.metadata.duration_ms = 4000;
-        assert_eq!(
-            soundtrack_spec(&preview, 100).as_deref(),
-            Some("Audio to 0:00.1")
-        );
         assert_eq!(effective_duration_ms(&preview), 4000);
         assert_eq!(frame_index_for_time(&preview, 3500), 1);
         preview.audio = None;

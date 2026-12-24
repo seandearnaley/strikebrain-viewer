@@ -84,6 +84,7 @@ const STORAGE_OTHER_VOLUME: Pair = ((30., 8., 72.), (30., 6., 34.));
 
 // Accessible foreground text tokens for storage badges, volume free callout,
 // and extension hidden-bytes column (all >= 4.5:1 WCAG AA on background/sidebar).
+const STORAGE_VISIBLE_TEXT: Pair = ((214., 58., 40.), (214., 70., 72.));
 const STORAGE_IGNORED_TEXT: Pair = ((28., 88., 31.), (34., 90., 66.));
 const STORAGE_GIT_TEXT: Pair = ((274., 56., 43.), (274., 72., 76.));
 const STORAGE_DOTFILE_TEXT: Pair = ((178., 62., 27.), (178., 58., 62.));
@@ -110,6 +111,7 @@ pub(crate) struct StoragePalette {
     pub(crate) dotfile: Hsla,
     pub(crate) free: Hsla,
     pub(crate) other_volume: Hsla,
+    visible_text: Hsla,
     pub(crate) ignored_text: Hsla,
     pub(crate) git_text: Hsla,
     pub(crate) dotfile_text: Hsla,
@@ -141,6 +143,7 @@ impl StoragePalette {
             dotfile: pick(STORAGE_DOTFILE),
             free: pick(STORAGE_FREE),
             other_volume: pick(STORAGE_OTHER_VOLUME),
+            visible_text: pick(STORAGE_VISIBLE_TEXT),
             ignored_text: pick(STORAGE_IGNORED_TEXT),
             git_text: pick(STORAGE_GIT_TEXT),
             dotfile_text: pick(STORAGE_DOTFILE_TEXT),
@@ -163,7 +166,7 @@ impl StoragePalette {
     /// Contrast-checked foreground text colour for one visibility bucket.
     pub(crate) const fn bucket_text(self, bucket: HiddenBucket) -> Hsla {
         match bucket {
-            HiddenBucket::Visible => self.visible,
+            HiddenBucket::Visible => self.visible_text,
             HiddenBucket::Ignored => self.ignored_text,
             HiddenBucket::Git => self.git_text,
             HiddenBucket::Dotfile => self.dotfile_text,
@@ -178,6 +181,15 @@ impl StoragePalette {
         }
     }
 }
+
+pub(crate) fn video_backdrop() -> Hsla {
+    gpui_kit::black().opacity(0.85)
+}
+
+pub(crate) const fn presentation_backdrop() -> Hsla {
+    gpui_kit::black()
+}
+
 /// The primary button: white text on primary blue at 4.5:1 or more. Dark
 /// mode's primary is too light for white text (3.7:1), so its buttons take
 /// light mode's blue, a step darker on hover and press.
@@ -468,10 +480,11 @@ mod tests {
             let sidebar = parse(colors.sidebar);
             let palette = StoragePalette::for_mode(mode);
             for (name, text) in [
-                ("ignored_text", palette.ignored_text),
-                ("git_text", palette.git_text),
-                ("dotfile_text", palette.dotfile_text),
-                ("free_text", palette.free_text),
+                ("visible", palette.bucket_text(HiddenBucket::Visible)),
+                ("ignored", palette.bucket_text(HiddenBucket::Ignored)),
+                ("git", palette.bucket_text(HiddenBucket::Git)),
+                ("dotfile", palette.bucket_text(HiddenBucket::Dotfile)),
+                ("free", palette.free_text),
             ] {
                 assert!(
                     contrast(text, bg) >= 4.5,

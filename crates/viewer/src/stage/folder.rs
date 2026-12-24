@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 
 use crate::columns::{self, Columns};
+use crate::explorer_panel::grouped;
 use crate::stage::grouping::ResultGrouping;
 use crate::state::{AppState, FolderLayout, TileCrop};
 use crate::theme::TABULAR_FIGURES;
@@ -252,16 +253,16 @@ fn layout_switch(layout: FolderLayout, labels: bool) -> impl IntoElement + use<>
 fn toolbar_count(count: usize, folder: Option<FolderToolbar>) -> String {
     if let Some(folder) = folder {
         if count != folder.total {
-            format!("{count} of {} items", folder.total)
+            format!("{} of {} items", grouped(count), grouped(folder.total))
         } else if count == 1 {
             "1 item".into()
         } else {
-            format!("{count} items")
+            format!("{} items", grouped(count))
         }
     } else if count == 1 {
         "1 selected".into()
     } else {
-        format!("{count} selected")
+        format!("{} selected", grouped(count))
     }
 }
 
@@ -286,7 +287,7 @@ fn grouping_button(ctrl: GroupingControl, cx: &App) -> impl IntoElement + use<> 
         )
         .label(active.label())
         .accessibility_label(format!("Grouping: {}", active.menu_label()))
-        .tooltip("Group tiles by similarity or topic")
+        .tooltip("Group Tiles")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
             menu = menu.label("Group Tiles");
             for mode in ResultGrouping::ALL {
@@ -302,9 +303,9 @@ fn grouping_button(ctrl: GroupingControl, cx: &App) -> impl IntoElement + use<> 
 }
 
 fn crop_button(crop: TileCrop, state: Entity<AppState>) -> impl IntoElement + use<> {
-    let (label, tip) = match crop {
-        TileCrop::Fit => ("Fit", "Fit thumbnails inside frame (click for Fill)"),
-        TileCrop::Fill => ("Fill", "Fill tile frames edge-to-edge (click for Fit)"),
+    let label = match crop {
+        TileCrop::Fit => "Fit",
+        TileCrop::Fill => "Fill",
     };
     Button::new("tile-crop")
         .ghost()
@@ -312,7 +313,6 @@ fn crop_button(crop: TileCrop, state: Entity<AppState>) -> impl IntoElement + us
         .compact()
         .label(label)
         .selected(crop == TileCrop::Fill)
-        .tooltip(tip)
         .accessibility_label(label)
         .on_click(move |_, _, cx| state.update(cx, AppState::toggle_tile_crop))
 }
@@ -564,4 +564,24 @@ pub(super) fn names_pass(query: &Query, roots: &[PathBuf], path: &Path) -> bool 
     let above = root.and_then(|root| root.parent()).unwrap_or(Path::new(""));
     let names = path.strip_prefix(above).unwrap_or(path);
     query.matches_names(names.iter().map(OsStr::to_string_lossy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FolderLayout, FolderToolbar, toolbar_count};
+
+    #[test]
+    fn the_toolbar_groups_its_counts() {
+        let folder = |total| {
+            Some(FolderToolbar {
+                layout: FolderLayout::List,
+                total,
+                filtered: false,
+            })
+        };
+        assert_eq!(toolbar_count(1, None), "1 selected");
+        assert_eq!(toolbar_count(1_000, None), "1,000 selected");
+        assert_eq!(toolbar_count(1_000, folder(1_000)), "1,000 items");
+        assert_eq!(toolbar_count(1_000, folder(2_000)), "1,000 of 2,000 items");
+    }
 }

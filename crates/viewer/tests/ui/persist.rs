@@ -96,7 +96,7 @@ struct Seen {
     rows: Vec<String>,
     /// The first row drawn.
     top: Option<String>,
-    open: Vec<String>,
+    open: Vec<Vec<String>>,
     checked: Vec<String>,
     current: Option<String>,
     query: String,
@@ -128,8 +128,17 @@ fn seen(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<AppView>
             title,
             rows: explorer.rows().iter().map(|&id| tree.path(id)).collect(),
             top,
-            open: explorer.open_paths().collect(),
-            checked: explorer.selected_paths().collect(),
+            open: explorer
+                .snapshot()
+                .folders()
+                .into_iter()
+                .map(|folder| folder.open)
+                .collect(),
+            checked: tree
+                .ids()
+                .filter(|&id| explorer.is_selected(id))
+                .map(|id| tree.path(id))
+                .collect(),
             current: state
                 .current()
                 .and_then(|node| Some(tree.path(tree.node(node)?))),
@@ -447,7 +456,7 @@ fn a_saved_folder_that_is_gone_or_a_broken_file_opens_empty(cx: &mut TestAppCont
     assert!(read(&mut cx, &view, AppState::is_empty));
     cx.quit();
     let replaced = std::fs::read_to_string(&path).unwrap();
-    assert!(replaced.contains("\"version\": 2"), "{replaced}");
+    assert!(replaced.contains("\"version\": 3"), "{replaced}");
     let kept = std::fs::read_to_string(state_dir.path().join("state.json.bak"));
     assert_eq!(kept.unwrap(), "{ not json");
 }
@@ -681,9 +690,10 @@ fn a_disk_change_during_the_first_scan_keeps_the_saved_top_row(cx: &mut TestAppC
     let root = explorer::canonical(dir.path()).unwrap();
     let state_dir = tempfile::tempdir().unwrap();
     let path = state_dir.path().join("state.json");
-    // A state file from before several folders.
+    let top_row = root.join("f060.txt");
     let state_file = format!(
-        r#"{{"version":1,"root":{root:?},"sort":{{"key":"size","direction":"descending"}},"first_visible_row":"f060.txt"}}"#
+        r#"{{"version":3,"folders":[{{"root":{root:?},"expanded":[""]}}],
+            "sort":{{"key":"size","direction":"descending"}},"first_visible_row":{top_row:?}}}"#
     );
     let focus_path = |cx: &mut TestAppContext, view: &Entity<AppView>| {
         read(cx, view, |state| {
@@ -714,6 +724,9 @@ fn a_disk_change_during_the_first_scan_keeps_the_saved_top_row(cx: &mut TestAppC
     let mut cx = cx.new_app();
     let (handle, view) = launch_unsettled(&mut cx, &[], &StateStore::at(&path));
     let state = view.read_with(&cx, |view, _| view.state().clone());
+    while read(&mut cx, &view, AppState::scans) == 0 {
+        assert!(cx.executor().tick(), "the launch starts a scan");
+    }
     state.update(&mut cx, AppState::disk_changed);
     cx.run_until_parked();
     assert_eq!(read(&mut cx, &view, AppState::scans), 2);
@@ -748,7 +761,7 @@ fn a_saved_explorer_wider_than_the_window_fits_it(cx: &mut TestAppContext) {
     std::fs::write(
         &path,
         format!(
-            r#"{{"version":1,"root":{root:?},"explorer_width":3000.0,
+            r#"{{"version":3,"folders":[{{"root":{root:?},"expanded":[""]}}],"explorer_width":3000.0,
             "window":{{"state":"windowed","x":0,"y":0,"width":1000,"height":700,"display":null}}}}"#
         ),
     )

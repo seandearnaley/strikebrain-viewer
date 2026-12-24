@@ -287,6 +287,10 @@ fn deep_breadcrumbs_collapse_middle_segments_into_navigable_overflow_menu(cx: &m
         w.render_frame(cx);
         assert_eq!(w.find("breadcrumb-root").label(), Some("workspace"));
         assert!(w.find("breadcrumb-overflow").visible());
+        assert_eq!(
+            w.find("breadcrumb-overflow").label(),
+            Some("Parent folders")
+        );
         assert_eq!(w.find("breadcrumb-parent").label(), Some("stage"));
         let title = w.find("stage-title").bounds();
         let search = w.find("title-search").bounds();

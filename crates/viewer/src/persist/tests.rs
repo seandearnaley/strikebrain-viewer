@@ -11,6 +11,8 @@ use super::{
 };
 use crate::state::{Launch, StageView};
 
+mod two_copies;
+
 /// `text` with each path that starts at `/` made absolute here: as it is on
 /// Unix, on drive `C:` on Windows, where a path needs a drive to be absolute
 /// and the saved state keeps only absolute paths.
@@ -124,7 +126,7 @@ fn a_state_survives_the_trip_through_json() {
     let bytes = encode(&saved).unwrap();
     assert_eq!(decode(&bytes), Some(saved));
     let text = String::from_utf8(bytes).unwrap();
-    assert!(text.contains("\"version\": 2"), "{text}");
+    assert!(text.contains("\"version\": 3"), "{text}");
     assert!(text.contains("\"kind\": \"text\""), "{text}");
     // Paths are saved whole, as JSON strings.
     let json = |path: PathBuf| serde_json::to_string(&path).unwrap();
@@ -151,24 +153,9 @@ fn a_state_survives_the_trip_through_json() {
 }
 
 #[test]
-fn a_state_with_no_update_settings_checks_for_updates() {
-    // No saved state, a file from before updates, and one of version 1.
+fn updates_are_checked_for_until_that_is_turned_off() {
     assert!(Saved::default().check_updates);
-    for before in [&br#"{"version": 2}"#[..], br#"{"version": 1}"#] {
-        let saved = decode(before).unwrap();
-        assert!(!saved.indexing_paused);
-        assert_eq!(saved.compute_mode, crate::ComputeMode::Auto);
-        assert_eq!(saved.media_indexing, crate::MediaIndexing::Enabled);
-        assert_eq!(saved.vision_detail, crate::VisionDetail::Balanced);
-        assert!(saved.check_updates, "{}", String::from_utf8_lossy(before));
-        assert_eq!(saved.last_update_check, None);
-    }
     let off = Saved {
-        indexing_paused: false,
-        model_profile: None,
-        compute_mode: crate::ComputeMode::Auto,
-        media_indexing: crate::MediaIndexing::Enabled,
-        vision_detail: crate::VisionDetail::Balanced,
         check_updates: false,
         ..Saved::default()
     };
@@ -186,51 +173,26 @@ fn a_hidden_explorer_is_saved_and_read_back() {
 }
 
 #[test]
-fn a_state_saved_before_the_gallery_shows_the_file() {
-    let before = absolute(r#"{"version": 2, "folders": [{"root": "/p"}], "current": "/p/a.txt"}"#);
-    let saved = decode(before.as_bytes()).unwrap();
-    assert_eq!(saved.view.view, StageView::File);
-    assert_eq!(saved.view.current, Some(at("/p/a.txt")));
+fn every_way_the_stage_shows_what_it_does_is_saved_except_a_search() {
+    for (shown, saved_as) in [
+        (StageView::File, StageView::File),
+        (StageView::Gallery, StageView::Gallery),
+        (StageView::Folder, StageView::Folder),
+        (StageView::FolderFile, StageView::FolderFile),
+        (StageView::Search, StageView::File),
+    ] {
+        let mut saved = Saved::default();
+        saved.view.current = Some(at("/p/docs"));
+        saved.view.view = shown;
+        let back = decode(&encode(&saved).unwrap()).unwrap().view;
+        assert_eq!((back.view, back.current), (saved_as, saved.view.current));
+    }
 }
 
 #[test]
 fn an_empty_state_survives_too() {
     let saved = Saved::default();
     assert_eq!(decode(&encode(&saved).unwrap()), Some(saved));
-}
-
-#[test]
-fn a_file_of_the_old_one_folder_format_loads_as_one_folder() {
-    let old = absolute(
-        r#"{"version": 1, "root": "/p", "show_ignored": true,
-        "expanded": ["src"], "selected": {"folders": ["docs"], "files": ["README.md"]},
-        "current": "src/main.rs", "query": "q", "kind": "images",
-        "sort": {"key": "type", "direction": "descending"},
-        "first_visible_row": "src", "explorer_width": 280.0}"#,
-    );
-    let saved = decode(old.as_bytes()).unwrap();
-    assert_eq!(
-        saved.view.folders,
-        [SavedFolder {
-            path: at("/p"),
-            // The folder itself shows open, as a folder added does.
-            open: vec![String::new(), "src".into()],
-            selection: SavedSelection {
-                folders: vec!["docs".into()],
-                files: vec!["README.md".into()],
-            },
-        }]
-    );
-    assert_eq!(saved.view.current, Some(at("/p/src/main.rs")));
-    assert_eq!(saved.view.top_row, Some(at("/p/src")));
-    assert!(saved.view.show_ignored);
-    assert_eq!(saved.view.kind, KindFilter::Images);
-    assert_eq!(saved.view.sort.key, SortKey::Type);
-    assert_eq!(saved.explorer_width, Some(280.));
-    assert!(!saved.explorer_hidden);
-    // With no usable root, nothing is relative to anything.
-    let rootless = br#"{"version": 1, "root": "relative", "current": "a.txt"}"#;
-    assert_eq!(decode(rootless), Some(Saved::default()));
 }
 
 /// Linux names a file with any bytes. One folder JSON cannot hold must not
@@ -245,12 +207,27 @@ fn a_path_that_is_not_utf_8_is_left_out_and_the_rest_is_saved() {
     let folders = saved.view.folders.clone();
     saved.view.folders.insert(1, saved_folder(odd.clone()));
     saved.view.current = Some(odd.join("a.txt"));
-    saved.view.top_row = Some(odd);
+    saved.view.top_row = Some(odd.clone());
+    let seed = super::SavedSeed {
+        path: odd.join("a.png"),
+        polarity: crate::SeedPolarity::Positive,
+    };
+    let kept = saved.smart_views[0].seeds.clone();
+    saved.smart_views[0].seeds.push(seed.clone());
+    saved.smart_views[0].scope = Some(odd);
+    saved.smart_views.push(super::SavedSmartView {
+        id: "sv-only-an-odd-seed".into(),
+        seeds: vec![seed],
+        ..super::SavedSmartView::default()
+    });
 
     let back = decode(&encode(&saved).unwrap()).unwrap();
     assert_eq!(back.view.folders, folders);
     assert_eq!((back.view.current, back.view.top_row), (None, None));
     assert_eq!(back.view.query, saved.view.query);
+    assert_eq!(back.smart_views.len(), 1, "one with nothing left is not");
+    assert_eq!(back.smart_views[0].seeds, kept);
+    assert_eq!(back.smart_views[0].scope, None);
 }
 
 #[test]
@@ -258,27 +235,25 @@ fn a_file_that_is_not_a_state_of_a_known_version_is_ignored() {
     let ok = encode(&full(Path::new("/p"))).unwrap();
     let newer = String::from_utf8(ok.clone())
         .unwrap()
-        .replace("\"version\": 2", "\"version\": 3");
+        .replace("\"version\": 3", "\"version\": 4");
+    let older = newer.replace("\"version\": 4", "\"version\": 2");
     for bytes in [
         &b""[..],
         b"{",
         b"[]",
         b"null",
         b"{}",
-        b"{\"version\": 2, \"kind\": 3}",
-        b"{\"version\": 2, \"folders\": 3}",
-        b"{\"version\": 1, \"expanded\": 3}",
+        b"{\"version\": 3, \"kind\": 3}",
+        b"{\"version\": 3, \"folders\": 3}",
         b"\xff\xfe",
         newer.as_bytes(),
+        older.as_bytes(),
     ] {
         assert_eq!(decode(bytes), None, "{}", String::from_utf8_lossy(bytes));
     }
-    // A file missing fields takes their defaults; values that cannot be
-    // used are dropped, not trusted.
-    let sparse = br#"{"version": 2, "folders": [{"root": "relative/path"}], "current": "a.txt", "first_visible_row": "b", "explorer_width": -3, "window": {"state": "windowed", "x": 0, "y": 0, "width": 0, "height": 10, "display": null}, "future": true}"#;
+    // Values that cannot be used are dropped, not trusted.
+    let sparse = br#"{"version": 3, "folders": [{"root": "relative/path"}], "current": "a.txt", "first_visible_row": "b", "explorer_width": -3, "window": {"state": "windowed", "x": 0, "y": 0, "width": 0, "height": 10, "display": null}, "future": true}"#;
     assert_eq!(decode(sparse), Some(Saved::default()));
-    // A file from before the explorer could hide shows it.
-    assert!(!decode(sparse).unwrap().explorer_hidden);
 }
 
 #[test]
@@ -335,17 +310,16 @@ fn names_in(folder: &Path) -> Vec<String> {
 }
 
 #[test]
-fn unknown_enum_values_in_version_2_fall_back_to_defaults_and_keep_the_rest() {
+fn unknown_enum_values_fall_back_to_defaults_and_keep_the_rest() {
     let future = absolute(
         r#"{
-            "version": 2,
+            "version": 3,
             "folders": [{"root": "/work"}],
             "query": "keep-me",
             "folder_layout": "a-layout-of-a-newer-build",
             "tile_crop": "smart-crop",
             "kind": "holograms",
             "view": "split-pane",
-            "file_navigation": "tree-walk",
             "sort": {"key": "modified", "direction": "random"},
             "content_indexing": "scheduled",
             "model_profile": "ultra-fp64",
@@ -479,8 +453,8 @@ fn concurrent_stores_merge_non_conflicting_changes_instead_of_overwriting() {
 
 #[test]
 fn a_state_that_cannot_be_used_is_kept_beside_the_one_that_replaces_it() {
-    let wrong_type = br#"{"version": 2, "folders": 3}"#;
-    for bytes in [&wrong_type[..], b"{\"version\": 3}", b"{", b"\xff\xfe"] {
+    let wrong_type = br#"{"version": 3, "folders": 3}"#;
+    for bytes in [&wrong_type[..], b"{\"version\": 4}", b"{", b"\xff\xfe"] {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::at(dir.path().join("state.json"));
         fs::write(store.path(), bytes).unwrap();
@@ -859,7 +833,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
         let read = loaded.elapsed();
         let mut restored = Explorer::new(Arc::clone(&tree));
         let folder = &saved.view.folders[0];
-        restored.restore_saved_selection(&folder.selection);
+        assert!(restored.restore_folder(folder));
         assert_eq!(restored.selection(), explorer.selection());
         assert_eq!(back.view.folders.len(), 0, "a tree in memory is not saved");
         eprintln!(

@@ -353,7 +353,7 @@ impl Render for Stage {
         } else {
             self.render_content(window, cx)
         };
-        let bar = (!self.has_image_hud(window, cx)
+        let bar = (!self.has_image_hud(cx)
             && (self.asked.position.is_some() || self.asked.back.is_some()))
         .then(|| self.render_bar(cx));
         let theme = cx.theme();
@@ -412,7 +412,7 @@ impl Render for Stage {
         // A presented picture sits on black in either mode, as in a
         // photo viewer; everything else on the stage's surface.
         .bg(if self.presents_image() {
-            gpui_kit::black()
+            crate::theme::presentation_backdrop()
         } else {
             theme.background
         })

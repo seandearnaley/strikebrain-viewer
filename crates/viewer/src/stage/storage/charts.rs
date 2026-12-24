@@ -7,8 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use explorer::{
-    HiddenBucket, SizeMetric, StorageId, StorageKind, StorageReport, StorageSlice,
-    format_storage_size,
+    HiddenBucket, SizeMetric, StorageId, StorageKind, StorageReport, StorageSlice, format_size,
 };
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::Button;
@@ -29,6 +28,7 @@ use gpui_kit::{
 
 use super::treemap::{self, HEADER_HEIGHT, MAX_TILES, TreemapTarget};
 use super::volume::VolumeInfo;
+use crate::explorer_panel::grouped;
 use crate::state::AppState;
 use crate::theme::{StoragePalette, TABULAR_FIGURES};
 
@@ -338,7 +338,7 @@ fn render_treemap_tile(
     let kind = node.kind;
     let name: SharedString = node.name.to_string().into();
     let size_pair = slice.size(report, id);
-    let size_label = format_storage_size(size_pair.get(metric));
+    let size_label = format_size(size_pair.get(metric));
     let pct = format!("{:.1}%", rect.share * 100.0);
     let tip = tile_tooltip(
         &name,
@@ -465,9 +465,9 @@ fn render_others_tile(
     let label: SharedString = if count == 1 {
         "1 other".into()
     } else {
-        format!("{count} others").into()
+        format!("{} others", grouped(count)).into()
     };
-    let size_label = format_storage_size(bytes);
+    let size_label = format_size(bytes);
     let pct = format!("{:.1}%", rect.share * 100.0);
     let tip: SharedString = format!("{label}\n{size_label} ({pct})").into();
     let show_label = rect.w >= 48.0 && rect.h >= 22.0;
@@ -528,8 +528,8 @@ fn tile_tooltip(
     size: explorer::SizePair,
 ) -> SharedString {
     let secondary = match metric {
-        SizeMetric::Allocated => format!("{} logical", format_storage_size(size.logical)),
-        SizeMetric::Logical => format!("{} on disk", format_storage_size(size.allocated)),
+        SizeMetric::Allocated => format!("{} logical", format_size(size.logical)),
+        SizeMetric::Logical => format!("{} on disk", format_size(size.allocated)),
     };
     match tag {
         Some(tag) => format!("{name} ({tag})\n{size_label} ({pct}) · {secondary}"),
@@ -635,11 +635,11 @@ pub(super) fn render_pie(
     let line_color = theme.border;
     let total_label: SharedString = if include_free_space {
         volume.map_or_else(
-            || format_storage_size(slice.size(report, focus).get(metric)),
-            |v| format_storage_size(v.total),
+            || format_size(slice.size(report, focus).get(metric)),
+            |v| format_size(v.total),
         )
     } else {
-        format_storage_size(slice.size(report, focus).get(metric))
+        format_size(slice.size(report, focus).get(metric))
     }
     .into();
     let center_sub: SharedString = if include_free_space && volume.is_some() {
@@ -718,7 +718,7 @@ fn render_pie_canvas(
                 .label(|d| format!("{}  {:.1}%", d.name, d.share_pct).into())
                 .tooltip_name(|d| d.name.clone())
                 .tooltip_value(|d, _, _| {
-                    format!("{} ({:.1}%)", format_storage_size(d.raw_bytes), d.share_pct).into()
+                    format!("{} ({:.1}%)", format_size(d.raw_bytes), d.share_pct).into()
                 }),
         )
         .when(show_center, |wrap| {
@@ -770,7 +770,7 @@ pub(super) fn render_bar(
                 .band(|d| d.name.clone())
                 .value(|d| d.bytes)
                 .fill(|d, _, _, _| d.color)
-                .label(|d| format!("{} ({:.1}%)", format_storage_size(d.raw_bytes), d.share_pct))
+                .label(|d| format!("{} ({:.1}%)", format_size(d.raw_bytes), d.share_pct))
                 .corner_radii(Corners {
                     top_left: px(0.),
                     top_right: px(4.),
@@ -786,11 +786,11 @@ pub(super) fn render_bar(
                         reason = "axis ticks represent non-negative byte counts"
                     )]
                     let bytes = v.max(0.0) as u64;
-                    format_storage_size(bytes)
+                    format_size(bytes)
                 })
                 .tooltip_title(|d| d.name.clone())
                 .tooltip_value(|d, _| {
-                    format!("{} ({:.1}%)", format_storage_size(d.raw_bytes), d.share_pct).into()
+                    format!("{} ({:.1}%)", format_size(d.raw_bytes), d.share_pct).into()
                 }),
         )
         .into_any_element()
@@ -992,7 +992,7 @@ fn size_cell_right(bytes: u64, cx: &App) -> impl IntoElement + use<> {
         .text_xs()
         .font_features(TABULAR_FIGURES.clone())
         .text_color(cx.theme().foreground)
-        .child(format_storage_size(bytes))
+        .child(format_size(bytes))
 }
 
 fn storage_open_handler(
@@ -1058,4 +1058,54 @@ pub(super) fn empty_chart(
             empty.content(EmptyContent::new().child(btn))
         })
         .into_any_element()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+
+    use explorer::{StorageFilter, scan_storage};
+    use gpui_kit::component::ThemeMode;
+
+    use super::*;
+
+    #[test]
+    fn a_pie_with_free_space_is_of_the_disks_own_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.txt"), vec![b'x'; 5_000]).unwrap();
+        let sparse = fs::File::create(dir.path().join("disk.img")).unwrap();
+        sparse.set_len(10 << 20).unwrap();
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let slice = report.slice(&StorageFilter::default());
+        let volume = VolumeInfo {
+            total: 1_000_000,
+            available: 400_000,
+        };
+        let slices = |free_space| -> Vec<(String, u64)> {
+            let palette = StoragePalette::for_mode(ThemeMode::Light);
+            let (metric, volume) = (SizeMetric::Logical, Some(volume));
+            let root = StorageId::ROOT;
+            build_chart_data(&report, &slice, root, metric, volume, free_space, &palette)
+                .iter()
+                .map(|datum| (datum.name.to_string(), datum.raw_bytes))
+                .collect()
+        };
+        let on_disk = report.node(StorageId::ROOT).size.allocated;
+        assert_eq!(
+            slices(true),
+            [
+                ("notes.txt".to_owned(), on_disk),
+                ("Other on volume".to_owned(), 600_000 - on_disk),
+                ("Free space".to_owned(), 400_000),
+            ]
+        );
+        assert_eq!(
+            slices(false),
+            [
+                ("disk.img".to_owned(), 10 << 20),
+                ("notes.txt".to_owned(), 5_000),
+            ]
+        );
+    }
 }

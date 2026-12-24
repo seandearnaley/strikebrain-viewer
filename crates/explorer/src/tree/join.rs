@@ -7,6 +7,7 @@
 //! again, so a join costs a pass over the nodes.
 
 use std::ffi::OsStr;
+use std::sync::OnceLock;
 
 use fixedbitset::FixedBitSet;
 
@@ -126,6 +127,7 @@ impl Tree {
             files,
             child_start,
             child_ids,
+            folder_sizes: OnceLock::new(),
         })
     }
 

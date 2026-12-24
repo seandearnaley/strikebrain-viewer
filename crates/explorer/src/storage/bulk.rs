@@ -4,11 +4,11 @@
 //! to read names, file types, link counts, inode identities, logical lengths,
 //! and allocated disk sizes in one syscall per 64 KB directory chunk. On
 //! filesystems that do not support `getattrlistbulk` (and on Linux/Windows),
-//! it falls back transparently to `std::fs::read_dir` + `symlink_metadata`.
+//! it falls back transparently to `std::fs::read_dir` and each file's metadata.
 
 #[cfg(unix)]
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -31,12 +31,35 @@ pub(super) struct DirEntryMeta {
     pub(super) measured: Option<MeasuredFile>,
 }
 
+impl DirEntryMeta {
+    pub(super) fn native_name(&self) -> Option<Box<OsStr>> {
+        let lossy = self.file_name.to_str().is_none();
+        lossy.then(|| Box::from(self.file_name.as_os_str()))
+    }
+}
+
 /// Measured file sizes and optional Unix hardlink identity.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MeasuredFile {
     pub(super) size: SizePair,
     #[cfg(unix)]
     pub(super) hardlink: Option<(u64, u64)>,
+}
+
+impl MeasuredFile {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            size: SizePair {
+                logical: meta.len(),
+                allocated: allocated_bytes(meta),
+            },
+            #[cfg(unix)]
+            hardlink: {
+                use std::os::unix::fs::MetadataExt as _;
+                (meta.nlink() > 1).then_some((meta.dev(), meta.ino()))
+            },
+        }
+    }
 }
 
 /// Parsed directory listing for storage scanning.
@@ -102,28 +125,7 @@ pub(super) fn allocated_bytes(meta: &fs::Metadata) -> u64 {
 
 /// Measures a single non-directory entry via `symlink_metadata`.
 pub(super) fn measure_file_portable(path: &Path) -> MeasuredFile {
-    fs::symlink_metadata(path).map_or(
-        MeasuredFile {
-            size: SizePair::default(),
-            #[cfg(unix)]
-            hardlink: None,
-        },
-        |meta| {
-            #[cfg(unix)]
-            let hardlink = {
-                use std::os::unix::fs::MetadataExt as _;
-                (meta.nlink() > 1).then_some((meta.dev(), meta.ino()))
-            };
-            MeasuredFile {
-                size: SizePair {
-                    logical: meta.len(),
-                    allocated: allocated_bytes(&meta),
-                },
-                #[cfg(unix)]
-                hardlink,
-            }
-        },
-    )
+    fs::symlink_metadata(path).map_or_default(|meta| MeasuredFile::of(&meta))
 }
 
 /// Reads all entries in `dir_path`, using `getattrlistbulk(2)` on macOS when
@@ -149,26 +151,35 @@ pub(super) fn read_dir_listing(
 
 /// Portable directory listing using `std::fs::read_dir`.
 pub(super) fn read_dir_portable(dir_path: &Path, cancel: &AtomicBool) -> io::Result<DirListing> {
-    let read_dir = fs::read_dir(dir_path)?;
+    collect_listing(fs::read_dir(dir_path)?, cancel)
+}
+
+pub(super) fn collect_listing(
+    listed: impl Iterator<Item = io::Result<fs::DirEntry>>,
+    cancel: &AtomicBool,
+) -> io::Result<DirListing> {
     let mut entries = Vec::new();
 
-    for (ix, entry) in read_dir.enumerate() {
+    for (ix, entry) in listed.enumerate() {
         if ix.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry?;
         let Some(kind) = entry.file_type().ok().and_then(entry_kind) else {
             continue;
         };
+        let listing_has_sizes = cfg!(windows) && kind != Kind::Dir;
+        let measured = listing_has_sizes
+            .then(|| entry.metadata().ok())
+            .flatten()
+            .map(|meta| MeasuredFile::of(&meta));
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().into_owned();
         entries.push(DirEntryMeta {
             file_name,
             name,
             kind,
-            measured: None,
+            measured,
         });
     }
 
@@ -187,7 +198,6 @@ fn read_dir_bulk(
     cancel: &AtomicBool,
     bulk_buf: &mut Vec<u8>,
 ) -> Result<DirListing, BulkError> {
-    use std::ffi::OsStr;
     use std::os::fd::AsFd as _;
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -255,7 +265,7 @@ fn read_dir_bulk(
 #[cfg(target_os = "macos")]
 fn classify_bulk_entry(
     dir_fd: std::os::fd::BorrowedFd<'_>,
-    name_os: &std::ffi::OsStr,
+    name_os: &OsStr,
     entry: dfdu_sys::BulkEntry<'_>,
 ) -> Option<(Kind, Option<MeasuredFile>)> {
     if entry.error == 0 {
@@ -293,7 +303,7 @@ fn classify_bulk_entry(
 #[cfg(target_os = "macos")]
 fn stat_entry_at(
     dir_fd: std::os::fd::BorrowedFd<'_>,
-    name_os: &std::ffi::OsStr,
+    name_os: &OsStr,
 ) -> Option<(Kind, Option<MeasuredFile>)> {
     use rustix::fs::{AtFlags, FileType, statat};
 

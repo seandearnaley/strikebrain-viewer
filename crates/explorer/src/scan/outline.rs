@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ignore::IncrementalIgnore;
 
-use super::{ALWAYS_SKIPPED, ScanError, ScanOptions, entry_kind, rules};
+use super::{ALWAYS_SKIPPED, ScanError, ScanOptions, entry_kind, matcher};
 use crate::tree::RawTree;
 use crate::{Kind, SavedFolder, Tree};
 
@@ -42,9 +42,7 @@ impl DirectoryOutline {
             .to_string_lossy();
         let mut outline = Self {
             root: root.to_owned(),
-            matcher: rules(root, options).build_matchers().pop().ok_or_else(|| {
-                ScanError::Root(std::io::Error::other("no matcher for the scan root"))
-            })?,
+            matcher: matcher(root, options),
             raw: RawTree::new(&name, false)?,
             unread: HashMap::from([(root.to_owned(), 0)]),
         };

@@ -34,7 +34,7 @@ mod search;
 #[path = "../support/search.rs"]
 mod search_support;
 use search_support::{
-    click, current, dispatch, finish_open, open_app_with_session, press, read, row, search_scope,
+    click, current, dispatch, finish_open, open_app_with_session, press, read, row,
     type_stage_search,
 };
 mod sidebar;
@@ -259,9 +259,8 @@ fn checked(cx: &mut TestAppContext, view: &Entity<AppView>) -> Vec<String> {
     read(cx, view, |state| {
         let explorer = state.explorer().expect("a tree is on screen");
         let tree = explorer.tree();
-        explorer
-            .selection()
-            .iter()
+        tree.ids()
+            .filter(|&id| explorer.is_selected(id))
             .map(|id| {
                 let top = tree.folder_of(id).expect("a file is a top-level entry's");
                 if top == id {

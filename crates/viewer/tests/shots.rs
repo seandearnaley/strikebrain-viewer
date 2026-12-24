@@ -228,6 +228,82 @@ fn folder(name: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
+type NameAxisCosine = (&'static str, usize, f32);
+
+fn indexed_folder(
+    store: &Path,
+    name: &str,
+    files: &[NameAxisCosine],
+) -> (tempfile::TempDir, PathBuf) {
+    let texts: Vec<_> = files.iter().map(|(name, ..)| (*name, *name)).collect();
+    let (dir, root) = folder(name, &texts);
+    let root = explorer::canonical(&root).expect("the folder exists");
+    for (at, (name, ..)) in files.iter().enumerate() {
+        let side = 720 - u32::try_from(at).expect("a few files") * 40;
+        match name.rsplit_once('.').expect("a file has an extension").1 {
+            "png" => std::fs::write(root.join(name), photo(side, side * 2 / 3)),
+            "jpg" => std::fs::write(root.join(name), photo_jpeg(side, side * 2 / 3)),
+            _ => std::fs::write(root.join(name), name.repeat(300)),
+        }
+        .expect("write the file");
+    }
+    index(store, &root, files).expect("index the files");
+    (dir, root)
+}
+
+fn index(store: &Path, root: &Path, files: &[NameAxisCosine]) -> anyhow::Result<()> {
+    use sha2::Digest as _;
+    const WIDTH: usize = 256;
+    let profile = viewer::ModelProfile::BalancedQ8;
+    let revision: String = profile.revision().chars().take(8).collect();
+    let indexes = store.join(format!(
+        "indexes/gguf-{}-{revision}-{WIDTH}-v4",
+        profile.id()
+    ));
+    std::fs::create_dir_all(&indexes)?;
+    let key = hex::encode(sha2::Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let db = rusqlite::Connection::open(indexes.join(format!("{key}.sqlite")))?;
+    db.execute_batch(
+        "CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+             media_kind INTEGER NOT NULL, audio_vec INTEGER NOT NULL, vision_tokens INTEGER,
+             vectors BLOB NOT NULL, spans_ms BLOB) WITHOUT ROWID;
+         CREATE TABLE index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID",
+    )?;
+    for (key, value) in [
+        ("profile_id", profile.id().to_owned()),
+        ("revision", profile.revision().to_owned()),
+        ("dim", WIDTH.to_string()),
+        ("schema_version", "3".to_owned()),
+    ] {
+        db.execute(
+            "INSERT INTO index_meta VALUES(?, ?)",
+            [key.to_owned(), value],
+        )?;
+    }
+    for (name, axis, cos) in files {
+        let meta = root.join(name).metadata()?;
+        let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+        let mut vector = [half::f16::ZERO; WIDTH];
+        vector[*axis] = half::f16::from_f32(*cos);
+        vector[axis + 1] = half::f16::from_f32((1.0 - cos * cos).sqrt());
+        let bytes: Vec<u8> = vector.iter().flat_map(|part| part.to_le_bytes()).collect();
+        let extension = Path::new(name).extension();
+        let is_picture = extension.is_some_and(|ext| ext == "png" || ext == "jpg");
+        db.execute(
+            "INSERT INTO files(path, size, mtime, media_kind, audio_vec, vectors)
+             VALUES(?, ?, ?, ?, 0, ?)",
+            rusqlite::params![
+                name,
+                i64::try_from(meta.len())?,
+                i64::try_from(modified.as_nanos())?,
+                i64::from(is_picture),
+                bytes
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Sets a folder's permissions: 0o000 makes it unreadable.
 fn chmod(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1558,6 +1634,77 @@ fn main() {
                 &dir,
                 "storage-top-files-light",
             ));
+        }
+
+        let index_store = tempfile::tempdir().expect("a folder for the index");
+        let (_trip, trip) = indexed_folder(
+            index_store.path(),
+            "Trip",
+            &[
+                ("beach/dawn_beach.png", 0, 1.0),
+                ("beach/dawn_beach_copy.jpg", 0, 0.995),
+                ("beach/dawn_beach_edit.jpg", 0, 0.98),
+                ("beach/noon_beach.jpg", 0, 0.8),
+                ("forest/pine_forest.png", 10, 1.0),
+                ("forest/pine_forest_small.jpg", 10, 0.99),
+                ("forest/misty_forest.jpg", 10, 0.75),
+                ("notes/packing_list.md", 20, 1.0),
+                ("notes/packing_list_old.md", 20, 0.99),
+                ("notes/route_plan.md", 20, 0.7),
+            ],
+        );
+        std::fs::write(trip.join("notes/tickets.pdf"), vec![9_u8; 60_000]).expect("write the pdf");
+        let (_backup, backup) = indexed_folder(
+            index_store.path(),
+            "Backup",
+            &[
+                ("dawn_beach.png", 0, 1.0),
+                ("packing_list.md", 20, 1.0),
+                ("city_night.jpg", 30, 1.0),
+            ],
+        );
+        let mut icx = context();
+        let (ihandle, iview) = open_with(
+            &mut icx,
+            Launch::Folders(vec![trip.clone(), backup]),
+            size(px(1100.), px(680.)),
+            Session {
+                search_dir: Some(index_store.path().to_owned()),
+                folder_layout: viewer::FolderLayout::Storage,
+                ..Session::default()
+            },
+        );
+        let trip_row = folder_row(&mut icx, &iview, &trip);
+        icx.update_window(ihandle, |_, window, cx| window.click(trip_row, cx))
+            .expect("select the indexed folder");
+        icx.run_until_parked();
+        for (tab, shot, shows) in [
+            (0_usize, "storage-by-topic", "storage-topic-treemap"),
+            (3, "storage-duplicates", "duplicates-summary"),
+            (4, "storage-compare", "compare-gaps-b"),
+        ] {
+            icx.update_window(ihandle, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .within("storage-tabs-wrap")
+                    .click(ElementId::from(tab), cx);
+                window.render_frame(cx);
+                if tab == 0 {
+                    window.click("treemap-by-topic", cx);
+                }
+            })
+            .expect("open a tab that reads the index");
+            written.push(save(
+                &mut icx,
+                ihandle,
+                mode,
+                &dir,
+                &format!("{shot}-{suffix}"),
+            ));
+            icx.update_window(ihandle, |_, window, _| {
+                assert!(window.find(shows).visible(), "{shot} read the index");
+            })
+            .expect("look for what the tab shows");
         }
 
         // STR-59: active external file drag overlay highlight in light & dark mode.

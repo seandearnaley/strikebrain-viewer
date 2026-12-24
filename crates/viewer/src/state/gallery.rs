@@ -13,6 +13,8 @@
 //! is, so it survives the gallery changing around it; while the gallery
 //! shows it is always a checked file.
 
+use std::hash::{BuildHasher as _, RandomState};
+
 use explorer::HeldNode;
 use gpui_kit::{Context, SharedString};
 
@@ -21,7 +23,8 @@ use super::{AppState, StateEvent};
 use crate::menus::APP_NAME;
 
 /// Which content the stage shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StageView {
     /// One file fills the pane: `current`, or nothing.
     #[default]
@@ -79,6 +82,10 @@ pub(crate) fn clamp_tile_size(size: f32) -> f32 {
     } else {
         TILE_SIZE_DEFAULT
     }
+}
+
+fn fresh_id(kind: &str) -> String {
+    format!("{kind}-{:016x}", RandomState::new().hash_one(kind))
 }
 
 /// A keyboard movement over the tiles, in gallery order.
@@ -230,34 +237,17 @@ impl AppState {
         &self.smart_views
     }
 
-    /// Pins a semantic Smart View in the sidebar, updating in place if an
-    /// identical search recipe is already pinned.
+    /// Pins a semantic Smart View in the sidebar, unless an identical search
+    /// recipe is already pinned.
     pub fn pin_smart_view(
         &mut self,
         mut view: crate::persist::SavedSmartView,
         cx: &mut Context<Self>,
     ) {
-        if !view.has_criteria() {
+        if !view.has_criteria() || self.smart_views.iter().any(|v| v.same_recipe(&view)) {
             return;
         }
-        if let Some(existing) = self.smart_views.iter_mut().find(|v| v.same_recipe(&view)) {
-            if !view.name.trim().is_empty() {
-                existing.name = view.name;
-            }
-            cx.notify();
-            return;
-        }
-        if view.id.trim().is_empty() || self.smart_views.iter().any(|v| v.id == view.id) {
-            let mut n = self.smart_views.len() + 1;
-            loop {
-                let candidate = format!("smart-view-{n}");
-                if !self.smart_views.iter().any(|v| v.id == candidate) {
-                    view.id = candidate;
-                    break;
-                }
-                n += 1;
-            }
-        }
+        view.id = fresh_id("smart-view");
         self.smart_views.push(view);
         cx.notify();
     }
@@ -342,15 +332,7 @@ impl AppState {
             cx.notify();
             return Some(id);
         }
-        let mut n = self.concepts.len() + 1;
-        loop {
-            let candidate = format!("concept-{n}");
-            if !self.concepts.iter().any(|c| c.id == candidate) {
-                concept.id = candidate;
-                break;
-            }
-            n += 1;
-        }
+        concept.id = fresh_id("concept");
         if concept.name.trim().is_empty() {
             concept.name = format!("Concept {}", self.concepts.len() + 1);
         }
@@ -808,7 +790,51 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{AppContext as _, TestAppContext};
+
     use super::{TileMotion, tile_after};
+    use crate::persist::{SavedConcept, SavedSmartView};
+    use crate::state::{AppState, Launch};
+
+    fn sunset() -> SavedSmartView {
+        SavedSmartView {
+            name: "sunset".into(),
+            query: "sunset".into(),
+            ..SavedSmartView::default()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn pinning_a_renamed_smart_view_again_keeps_its_name(cx: &mut TestAppContext) {
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        state.update(cx, |state, cx| {
+            state.pin_smart_view(sunset(), cx);
+            let id = state.smart_views()[0].id.clone();
+            state.rename_smart_view(&id, "Golden Hour", cx);
+            state.pin_smart_view(sunset(), cx);
+            let names: Vec<&str> = state.smart_views().iter().map(|v| &*v.name).collect();
+            assert_eq!(names, ["Golden Hour"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn no_two_copies_of_the_app_give_out_the_same_id(cx: &mut TestAppContext) {
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+            state.update(cx, |state, cx| {
+                state.pin_smart_view(sunset(), cx);
+                assert!(ids.insert(state.smart_views()[0].id.clone()));
+                let concept = SavedConcept {
+                    positives: vec!["/art/a.png".into()],
+                    ..SavedConcept::default()
+                };
+                let id = state.save_concept(concept, cx).unwrap();
+                assert_eq!(state.concepts()[0].id, id);
+                assert!(ids.insert(id));
+            });
+        }
+    }
 
     #[test]
     fn left_and_right_run_through_the_rows_and_stop_at_the_ends() {

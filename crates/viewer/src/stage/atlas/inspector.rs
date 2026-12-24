@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use explorer::format_storage_size;
+use explorer::format_size;
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::base::{
     Align, POPUP_PRIORITY, Placement, Positioner, Presence, PresenceSample, Transition,
@@ -58,12 +58,8 @@ impl AtlasView {
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_owned();
-        let meta: SharedString = format!(
-            "{} · {}",
-            kind_label(node.kind),
-            format_storage_size(node.size),
-        )
-        .into();
+        let meta: SharedString =
+            format!("{} · {}", kind_label(node.kind), format_size(node.size)).into();
         let cluster_name: Option<SharedString> = self
             .layout
             .clusters
@@ -156,12 +152,8 @@ impl AtlasView {
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_owned();
-        let meta: SharedString = format!(
-            "{} · {}",
-            kind_label(node.kind),
-            format_storage_size(node.size),
-        )
-        .into();
+        let meta: SharedString =
+            format!("{} · {}", kind_label(node.kind), format_size(node.size)).into();
         let cluster_name: Option<SharedString> = self
             .layout
             .clusters
@@ -525,7 +517,7 @@ fn render_inspector_actions(
                 .xsmall()
                 .outline()
                 .icon(Icons::Sparkles)
-                .label("Similar")
+                .label("Find Similar")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.find_similar_node(idx, cx);
                 })),
@@ -535,7 +527,6 @@ fn render_inspector_actions(
                 .xsmall()
                 .icon(Icons::Route)
                 .label(bridge_label)
-                .tooltip("Build geodesic storyboard between two files")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.trigger_bridge_node(idx, cx);
                 }));
@@ -551,6 +542,7 @@ fn render_inspector_actions(
                 .ghost()
                 .label("Reveal")
                 .tooltip(REVEAL)
+                .accessibility_label(REVEAL)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
         )
 }
@@ -566,6 +558,7 @@ fn render_compass_pole_pins(idx: usize, cx: &Context<AtlasView>) -> impl IntoEle
                 .compact()
                 .label(pole.short_label())
                 .tooltip(format!("Set as Compass {} pole", pole.short_label()))
+                .accessibility_label(format!("Set as Compass {} pole", pole.short_label()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.pin_node_as_compass_pole(idx, pole, window, cx);
                 })),
@@ -599,7 +592,7 @@ fn render_preview(look: Option<Look>, ext: &str, cx: &App) -> AnyElement {
             .into_any_element(),
         Some(Look::Video { frames, .. }) if !frames.is_empty() => div()
             .size_full()
-            .bg(gpui_kit::black().opacity(0.85))
+            .bg(crate::theme::video_backdrop())
             .flex()
             .items_center()
             .justify_center()
@@ -664,7 +657,7 @@ fn render_hover_peek_preview(look: Option<Look>, cx: &App) -> Option<AnyElement>
             div()
                 .w_full()
                 .h(px(108.))
-                .bg(gpui_kit::black().opacity(0.85))
+                .bg(crate::theme::video_backdrop())
                 .border_b_1()
                 .border_color(theme.border.opacity(0.6))
                 .flex()

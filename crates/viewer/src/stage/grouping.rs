@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::{ActiveTheme as _, Icon, VirtualListScrollHandle, h_flex};
@@ -107,7 +108,8 @@ impl Arrangement {
 }
 
 fn find_stacks(paths: &[PathBuf], centroids: &HashMap<PathBuf, CentroidItem>) -> Vec<Stack> {
-    let found = detect_near_duplicates(&indexed_items(paths, centroids), STACK_THRESHOLD);
+    let items = indexed_items(paths, centroids);
+    let found = detect_near_duplicates(&items, STACK_THRESHOLD, &AtomicBool::new(false));
     let group_of: HashMap<&Path, usize> = found
         .iter()
         .enumerate()
@@ -317,11 +319,6 @@ impl GroupLayout {
     /// Whether `slot` is in the first row of tiles.
     pub(crate) fn is_in_first_row(&self, slot: usize) -> bool {
         self.tile_row_of(slot) == 0
-    }
-
-    /// How many rows hold tiles.
-    pub(crate) fn tile_row_count(&self) -> usize {
-        self.tile_rows.len()
     }
 
     /// The slots of the rows in `rows`, then of the row below and the row
@@ -582,6 +579,7 @@ pub(crate) fn topic_header(
         .test_support()
         .role(Role::Button)
         .aria_label(label.clone())
+        .aria_expanded(!closed)
         .w_full()
         .h(HEADER_HEIGHT)
         .px_4()

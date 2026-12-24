@@ -786,13 +786,13 @@ fn more_is_on_the_bar_with_nothing_open_where_there_is_no_menu_bar(cx: &mut Test
         })
         .unwrap();
     if cfg!(target_os = "macos") {
-        assert_eq!(names, ["Search…", "Manage Indexes…", "Appearance"]);
+        assert_eq!(names, ["Search…", "Index Settings…", "Appearance"]);
     } else {
         assert_eq!(
             names,
             [
                 "Search…",
-                "Manage Indexes…",
+                "Index Settings…",
                 "Appearance",
                 "Check for Updates…",
                 "Check Automatically"
@@ -1033,7 +1033,7 @@ fn more_ends_with_the_update_commands_where_there_is_no_menu_bar(cx: &mut TestAp
         .collect();
     let explorers = [
         "Search…",
-        "Manage Indexes…",
+        "Index Settings…",
         "Expand All",
         "Collapse All",
         "Show Ignored",
@@ -1059,7 +1059,7 @@ fn a_window_without_an_updater_keeps_the_saved_update_settings(cx: &mut TestAppC
     let state_file = state.path().join("state.json");
     std::fs::write(
         &state_file,
-        r#"{"version": 2, "check_updates": false, "last_update_check": 7}"#,
+        r#"{"version": 3, "check_updates": false, "last_update_check": 7}"#,
     )
     .unwrap();
     cx.update(|cx| {

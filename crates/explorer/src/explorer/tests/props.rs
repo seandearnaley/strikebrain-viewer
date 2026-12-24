@@ -1,11 +1,12 @@
 //! Property tests: the explorer after random steps, against models that
 //! share none of its state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use proptest::prelude::*;
 
+use super::folders::generated;
 use crate::sort::DisplayOrder;
 use crate::tree::tests::{path_sets, tree_of};
 use crate::{
@@ -193,6 +194,18 @@ impl Model {
     }
 }
 
+/// A view of one folder per set, `/r/f0` first, all closed.
+fn joined(sets: &[BTreeMap<String, u64>]) -> Explorer {
+    let mut explorer = Explorer::empty();
+    for (ix, set) in sets.iter().enumerate() {
+        explorer
+            .add_folder(&generated(&format!("f{ix}"), set), ix, None)
+            .unwrap();
+    }
+    explorer.collapse_all();
+    explorer
+}
+
 /// Plays `steps` on the explorer and on a model of its open state.
 fn play(explorer: &mut Explorer, steps: &[Step]) -> Model {
     let tree = Arc::clone(explorer.tree());
@@ -262,7 +275,7 @@ enum Op {
     /// Runs a kept job, possibly again, and applies its result.
     Run(usize),
     SetFilter(&'static str, KindFilter),
-    /// Swaps in one of the generated trees.
+    /// Rescans the folder, which now holds one of the generated sets.
     Replace(usize),
     /// Applies a result made by another explorer.
     Foreign(&'static str),
@@ -303,7 +316,7 @@ proptest! {
             prop_assert_eq!(explorer.can_open(id), model.can_open(id), "{:?}", id);
         }
         let stored: Vec<String> = model.stored.iter().map(|&id| model.tree.path(id)).collect();
-        prop_assert_eq!(explorer.open_paths().collect::<Vec<_>>(), stored);
+        prop_assert_eq!(explorer.snapshot().folder(NodeId::ROOT).open, stored);
         for (index, &id) in explorer.rows().iter().enumerate() {
             let row = explorer.row(index).unwrap();
             prop_assert_eq!(
@@ -342,16 +355,16 @@ proptest! {
     }
 
     #[test]
-    fn replacing_the_tree_carries_checks_and_open_folders_by_path(
-        old in path_sets(),
-        new in path_sets(),
+    fn a_rescan_carries_checks_and_open_folders_by_path(
+        sets in prop::collection::vec(path_sets(), 1..4),
+        rescanned in (0_usize..3, path_sets()),
         picks in prop::collection::vec(any::<bool>(), 200),
         (text, kind) in (prop::sample::select(&TEXTS[..]), prop::sample::select(&KINDS[..])),
     ) {
-        let mut explorer = Explorer::new(Arc::new(tree_of(&old)));
-        let tree = Arc::clone(explorer.tree());
-        for id in tree.ids().filter(|id| picks.get(id.index()).copied().unwrap_or(false)) {
-            if tree.kind(id).is_folder() {
+        let mut explorer = joined(&sets);
+        let old = Arc::clone(explorer.tree());
+        for id in old.ids().filter(|id| picks.get(id.index()).copied().unwrap_or(false)) {
+            if old.kind(id).is_folder() {
                 explorer.set_open(id, true);
             } else {
                 explorer.toggle_check(id);
@@ -359,36 +372,46 @@ proptest! {
         }
         // A filter shown at the time leaves the stored state alone.
         explorer.set_filter(text, kind);
-        let open: BTreeSet<String> = explorer.open_paths().collect();
-        let checked: BTreeSet<String> = explorer.selected_paths().collect();
-        let full_folders = explorer.snapshot().selection().folders;
+        let mut expected = explorer.snapshot().folders();
+        let (pick, set) = rescanned;
+        let pick = pick % sets.len();
+        let rescan = generated(&format!("f{pick}"), &set);
+        let top = old.folders().nth(pick).unwrap();
+        explorer.replace_folder(top, &rescan, None).unwrap();
 
-        explorer.replace_tree(Arc::new(tree_of(&new)));
-        let tree = explorer.tree();
-        let kept = |paths: &BTreeSet<String>, wanted: fn(Kind) -> bool| -> BTreeSet<String> {
-            paths
-                .iter()
-                .filter(|path| tree.find(path).is_some_and(|id| wanted(tree.kind(id))))
-                .cloned()
-                .collect()
+        // What is still there, by its path in the new scan, and every file now
+        // in a folder that was fully checked. The other folders are untouched.
+        let still = |path: &str, wanted: fn(Kind) -> bool| {
+            rescan.find(path).filter(|&id| wanted(rescan.kind(id)))
         };
-        prop_assert_eq!(
-            explorer.open_paths().collect::<BTreeSet<_>>(),
-            kept(&open, |kind| kind == Kind::Dir)
-        );
-        // The checked files that are still files, and every file now in a
-        // folder that was fully checked, as a saved state restores it.
-        let mut expected = kept(&checked, Kind::is_file);
-        for folder in &full_folders {
-            let found = if folder.is_empty() { Some(NodeId::ROOT) } else { tree.find(folder) };
-            for id in found.filter(|&id| !tree.is_file(id)).map(|id| tree.subtree(id)).into_iter().flatten() {
-                let node = NodeId::from_index(id);
-                if tree.is_file(node) {
-                    expected.insert(tree.path(node));
-                }
-            }
+        let before = expected.remove(pick);
+        let open: Vec<NodeId> = before
+            .open
+            .iter()
+            .filter_map(|path| still(path, |kind| kind == Kind::Dir))
+            .collect();
+        let mut checked: BTreeSet<NodeId> = before
+            .selection
+            .files
+            .iter()
+            .filter_map(|path| still(path, Kind::is_file))
+            .collect();
+        for folder in before.selection.folders.iter().filter_map(|path| still(path, Kind::is_folder)) {
+            checked.extend(rescan.subtree(folder).map(NodeId::from_index).filter(|&id| rescan.is_file(id)));
         }
-        prop_assert_eq!(explorer.selected_paths().collect::<BTreeSet<_>>(), expected);
+        let tree = explorer.tree();
+        let top = tree.folders().nth(pick).unwrap();
+        for id in rescan.ids() {
+            let node = NodeId::from_index(top.index() + id.index());
+            prop_assert_eq!(explorer.is_selected(node), checked.contains(&id), "{}", tree.path(node));
+        }
+        let mut after = explorer.snapshot().folders();
+        let rescanned = after.remove(pick);
+        prop_assert_eq!(
+            rescanned.open.iter().map(|path| rescan.find(path).unwrap()).collect::<BTreeSet<_>>(),
+            open.into_iter().collect::<BTreeSet<_>>()
+        );
+        prop_assert_eq!(after, expected);
         prop_assert_eq!(
             explorer.visibility(),
             &filter(tree, &Query::parse(text), kind)
@@ -396,43 +419,42 @@ proptest! {
     }
 
     #[test]
-    fn saved_paths_restore_the_same_view(set in path_sets(), steps in steps()) {
-        let mut explorer = Explorer::new(Arc::new(tree_of(&set)));
+    fn saved_folders_restore_the_same_view(
+        sets in prop::collection::vec(path_sets(), 1..4),
+        steps in steps(),
+    ) {
+        let mut explorer = joined(&sets);
         play(&mut explorer, &steps);
+        let saved = explorer.snapshot().folders();
         explorer.set_filter("", KindFilter::All);
-        let mut restored = Explorer::new(Arc::new(tree_of(&set)));
+        let mut restored = joined(&sets);
         restored.set_sort(explorer.sort());
-        restored.restore_open(explorer.open_paths());
-        restored.restore_selection(explorer.selected_paths());
+        for folder in &saved {
+            prop_assert!(restored.restore_folder(folder));
+        }
         prop_assert_eq!(restored.rows(), explorer.rows());
+        prop_assert_eq!(restored.selection(), explorer.selection());
         prop_assert_eq!(
             restored.gallery().collect::<Vec<_>>(),
             explorer.gallery().collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn a_snapshot_restores_the_same_view(set in path_sets(), steps in steps()) {
-        let mut explorer = Explorer::new(Arc::new(tree_of(&set)));
-        play(&mut explorer, &steps);
-        let snapshot = explorer.snapshot();
-        let saved = snapshot.selection();
-        let mut restored = Explorer::new(Arc::new(tree_of(&set)));
-        restored.set_sort(explorer.sort());
-        restored.restore_open(snapshot.open_paths());
-        restored.restore_saved_selection(&saved);
-        prop_assert_eq!(restored.selection(), explorer.selection());
-        prop_assert_eq!(snapshot.open_paths(), explorer.open_paths().collect::<Vec<_>>());
         // Canonical: no entry lies inside a saved folder, and a folder is
         // listed only when every one of its files is checked.
         let tree = restored.tree();
-        for folder in &saved.folders {
-            let id = tree.find(folder).unwrap_or(NodeId::ROOT);
-            let range = tree.subtree(id);
-            prop_assert!(range.clone().filter(|&i| tree.files().contains(i)).all(|i| explorer.selection().is_selected(NodeId::new(u32::try_from(i).unwrap()))));
-            for other in saved.folders.iter().chain(&saved.files).filter(|&p| p != folder) {
-                let inner = tree.find(other).unwrap_or(NodeId::ROOT).index();
-                prop_assert!(!(range.start < inner && inner < range.end), "{other} lies inside {folder}");
+        for (top, saved) in tree.folders().zip(&saved) {
+            let find = |path: &str| tree.find_from(top, path).unwrap();
+            let checks = &saved.selection;
+            for folder in &checks.folders {
+                let range = tree.subtree(find(folder));
+                prop_assert!(
+                    range
+                        .clone()
+                        .map(NodeId::from_index)
+                        .all(|id| !tree.is_file(id) || explorer.is_selected(id))
+                );
+                for other in checks.folders.iter().chain(&checks.files).filter(|&p| p != folder) {
+                    prop_assert!(!range.contains(&find(other).index()), "{other} lies inside {folder}");
+                }
             }
         }
     }
@@ -442,8 +464,8 @@ proptest! {
         sets in prop::collection::vec(path_sets(), 1..4),
         ops in ops(),
     ) {
-        let trees: Vec<Arc<Tree>> = sets.iter().map(|set| Arc::new(tree_of(set))).collect();
-        let mut explorer = Explorer::new(Arc::clone(&trees[0]));
+        let scans: Vec<Arc<Tree>> = sets.iter().map(|set| generated("f0", set)).collect();
+        let mut explorer = joined(&sets[..1]);
         let mut other = Explorer::new(Arc::new(Tree::from_paths(&["x/1.txt", "y.txt"]).unwrap()));
         let mut kept: Vec<Kept> = Vec::new();
         // The step after which only the newest job's result may apply.
@@ -477,7 +499,9 @@ proptest! {
                 }
                 Op::Replace(k) => {
                     newest = at;
-                    explorer.replace_tree(Arc::clone(&trees[k % trees.len()]));
+                    let tree = Arc::clone(explorer.tree());
+                    let top = tree.folders().next().unwrap();
+                    explorer.replace_folder(top, &scans[k % scans.len()], None).unwrap();
                 }
                 Op::Foreign(text) => {
                     if let Some(result) = other.filter_job(text, KindFilter::All).run() {

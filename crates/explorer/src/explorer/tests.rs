@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use super::{Explorer, RowView};
-use crate::{Check, Direction, Kind, KindFilter, NodeId, Sort, SortKey, Tree};
+use crate::{
+    Check, Direction, Kind, KindFilter, NodeId, SavedFolder, SavedSelection, Sort, SortKey, Tree,
+};
 
 fn explorer(paths: &[&str]) -> Explorer {
     Explorer::new(Arc::new(Tree::from_paths(paths).unwrap()))
@@ -421,76 +423,6 @@ fn a_superseded_job_stops_without_a_result() {
 }
 
 #[test]
-fn replacing_the_tree_carries_checks_and_open_folders_by_path() {
-    let mut explorer = explorer(&SAMPLE);
-    explorer.toggle_folder(id(&explorer, "docs"));
-    explorer.toggle_check(id(&explorer, "docs/b.md"));
-    explorer.toggle_check(id(&explorer, "top.txt"));
-    let held = |explorer: &Explorer, path| explorer.tree().hold(id(explorer, path));
-    let old_b = held(&explorer, "docs/b.md");
-
-    let new = Tree::from_paths(&["docs/b.md", "docs/new.md", "src/main.rs", "zz.txt"]).unwrap();
-    let map = explorer.replace_tree(Arc::new(new));
-    let new_b = held(&explorer, "docs/b.md");
-    assert_eq!(map.get(old_b), Some(new_b));
-    let new_root = explorer.tree().hold(NodeId::ROOT);
-    assert_eq!(map.get(new_root), None, "held in the new tree, not the old");
-    assert_eq!(gallery(&explorer), ["docs/b.md"]);
-    assert_eq!(
-        rows(&explorer),
-        ["docs", "docs/b.md", "docs/new.md", "src", "zz.txt"]
-    );
-}
-
-#[test]
-fn a_rescan_checks_files_added_to_a_fully_checked_folder() {
-    // As a saved state restores a fully checked folder: every file in it.
-    let mut explorer = explorer(&["full/a.txt", "full/sub/b.txt", "part/c.txt", "part/d.txt"]);
-    explorer.toggle_check(id(&explorer, "full"));
-    explorer.toggle_check(id(&explorer, "part/c.txt"));
-    let new = Tree::from_paths(&[
-        "full/a.txt",
-        "full/sub/b.txt",
-        "full/sub/new.txt",
-        "full/new.txt",
-        "part/c.txt",
-        "part/d.txt",
-        "part/new.txt",
-    ])
-    .unwrap();
-    explorer.replace_tree(Arc::new(new));
-    let mut checked = gallery(&explorer);
-    checked.sort();
-    assert_eq!(
-        checked,
-        [
-            "full/a.txt",
-            "full/new.txt",
-            "full/sub/b.txt",
-            "full/sub/new.txt",
-            "part/c.txt"
-        ]
-    );
-
-    // Everything checked: a file added anywhere is checked too.
-    explorer.select_all();
-    let more = Tree::from_paths(&["full/a.txt", "part/c.txt", "elsewhere/e.txt"]).unwrap();
-    explorer.replace_tree(Arc::new(more));
-    assert_eq!(explorer.check(NodeId::ROOT), Check::On);
-}
-
-#[test]
-fn a_filter_result_for_the_old_tree_is_rejected() {
-    let mut explorer = explorer(&SAMPLE);
-    let stale = explorer.filter_job("md", KindFilter::All).run().unwrap();
-    let new = Tree::from_paths(&["a.md", "b.rs"]).unwrap();
-    explorer.replace_tree(Arc::new(new));
-    // The query asked for applies to the new tree; the old result does not.
-    assert_eq!(rows(&explorer), ["a.md"]);
-    assert!(!explorer.apply_filter(stale));
-}
-
-#[test]
 fn a_filter_result_from_another_explorer_is_rejected() {
     let mut a = explorer(&["x/1.txt", "x/2.txt", "y.txt"]);
     let job = a.filter_job("1", KindFilter::All);
@@ -505,63 +437,49 @@ fn a_filter_result_from_another_explorer_is_rejected() {
     assert_eq!(b.check(NodeId::ROOT), Check::Off);
 }
 
-#[test]
-fn a_result_for_a_previous_tree_is_rejected_whenever_it_is_run() {
-    let mut explorer = explorer(&SAMPLE);
-    let finished = explorer.filter_job("md", KindFilter::All).run().unwrap();
-    let pending = explorer.filter_job("rs", KindFilter::All);
-    explorer.replace_tree(Arc::new(Tree::from_paths(&["a.md", "b.rs"]).unwrap()));
-    assert!(!explorer.apply_filter(finished));
-    // A job made for the old tree and run after the swap gives nothing.
-    assert!(pending.run().is_none());
-    // A job made for the new tree applies.
-    let fresh = explorer.filter_job("md", KindFilter::All).run().unwrap();
-    assert!(explorer.apply_filter(fresh));
-    assert_eq!(rows(&explorer), ["a.md"]);
+/// The open folders and checks of a tree of one scan.
+fn saved(explorer: &Explorer) -> SavedFolder {
+    explorer.snapshot().folder(NodeId::ROOT)
+}
+
+fn checks(folders: &[&str], files: &[&str]) -> SavedSelection {
+    let owned = |paths: &[&str]| paths.iter().map(|&path| path.to_owned()).collect();
+    SavedSelection {
+        folders: owned(folders),
+        files: owned(files),
+    }
 }
 
 #[test]
-fn replacing_the_tree_reruns_the_filter_last_asked_for() {
-    let mut explorer = explorer(&["a/x.md", "b/y.md", "c.txt"]);
-    explorer.set_filter("md", KindFilter::All);
-    explorer.toggle_folder(id(&explorer, "a"));
-    assert_eq!(rows(&explorer), ["a", "b", "b/y.md"]);
-    // Asked for but not applied yet when the new tree arrives.
-    let pending = explorer.filter_job("y", KindFilter::All);
-    let new = Tree::from_paths(&["a/x.md", "b/y.md", "b/z.md", "c.txt"]).unwrap();
-    explorer.replace_tree(Arc::new(new));
-    assert!(pending.run().is_none());
-    assert_eq!(rows(&explorer), ["b", "b/y.md"]);
-    // With the applied query unchanged, the closed folder stays closed.
-    explorer.set_filter("md", KindFilter::All);
-    explorer.toggle_folder(id(&explorer, "a"));
-    let newer = Tree::from_paths(&["a/x.md", "a/w.md", "b/y.md"]).unwrap();
-    explorer.replace_tree(Arc::new(newer));
-    assert_eq!(rows(&explorer), ["a", "b", "b/y.md"]);
-}
-
-#[test]
-fn saved_paths_restore_open_folders_and_checks() {
-    let mut saved = explorer(&SAMPLE);
-    saved.toggle_folder(id(&saved, "docs"));
-    saved.toggle_folder(id(&saved, "docs/deep"));
-    saved.toggle_check(id(&saved, "docs/deep/c.png"));
-    saved.toggle_check(id(&saved, "top.txt"));
-    let open: Vec<String> = saved.open_paths().collect();
-    let selected: Vec<String> = saved.selected_paths().collect();
-    assert_eq!(open, ["docs", "docs/deep"]);
-    assert_eq!(selected, ["docs/deep/c.png", "top.txt"]);
+fn a_saved_folder_restores_what_is_still_there() {
+    let mut view = explorer(&SAMPLE);
+    view.toggle_folder(id(&view, "docs"));
+    view.toggle_folder(id(&view, "docs/deep"));
+    view.toggle_check(id(&view, "docs/a.md"));
+    view.toggle_check(id(&view, "top.txt"));
+    let mut saved = saved(&view);
+    assert_eq!(saved.open, ["docs", "docs/deep"]);
+    assert_eq!(saved.selection, checks(&[], &["docs/a.md", "top.txt"]));
 
     // The folder changed meanwhile: `top.txt` is gone, `src` became a file.
-    let mut restored = explorer(&["docs/a.md", "docs/deep/c.png", "src", "new.txt"]);
+    let mut restored = explorer(&[
+        "docs/a.md",
+        "docs/deep/c.png",
+        "open/x.txt",
+        "src",
+        "new.txt",
+    ]);
     restored.toggle_check(id(&restored, "new.txt"));
-    let mut open = open;
-    open.extend(["src".to_owned(), "missing/".to_owned(), "../x".to_owned()]);
-    let mut selected = selected;
-    selected.extend(["docs".to_owned(), String::new()]);
-    restored.restore_open(&open);
-    restored.restore_selection(selected.iter().map(String::as_str));
-    assert_eq!(gallery(&restored), ["docs/deep/c.png"]);
+    restored.toggle_folder(id(&restored, "open"));
+    saved
+        .open
+        .extend(["src", "missing", "../x"].map(str::to_owned));
+    saved
+        .selection
+        .files
+        .extend(["docs", ""].map(str::to_owned));
+    assert!(restored.restore_folder(&saved));
+    assert_eq!(gallery(&restored), ["docs/a.md"]);
     assert_eq!(
         rows(&restored),
         [
@@ -569,20 +487,16 @@ fn saved_paths_restore_open_folders_and_checks() {
             "docs/deep",
             "docs/deep/c.png",
             "docs/a.md",
+            "open",
             "new.txt",
             "src"
         ]
     );
-    assert_eq!(
-        restored.open_paths().collect::<Vec<_>>(),
-        ["docs", "docs/deep"]
-    );
+    assert_eq!(self::saved(&restored).open, ["docs", "docs/deep"]);
 }
 
 #[test]
 fn a_snapshot_saves_fully_checked_folders_as_one_entry() {
-    use crate::SavedSelection;
-
     let mut view = explorer(&[
         "a/x.txt",
         "a/y.txt",
@@ -593,7 +507,7 @@ fn a_snapshot_saves_fully_checked_folders_as_one_entry() {
         "top.txt",
     ]);
     let none = view.snapshot();
-    assert!(none.selection().is_empty());
+    assert_eq!(none.folder(NodeId::ROOT), SavedFolder::default());
     assert!(format!("{none:?}").contains("selected: 0"));
 
     view.toggle_check(id(&view, "a"));
@@ -601,27 +515,18 @@ fn a_snapshot_saves_fully_checked_folders_as_one_entry() {
     view.toggle_check(id(&view, "top.txt"));
     view.toggle_folder(id(&view, "b"));
     let snapshot = view.snapshot();
-    assert_eq!(
-        snapshot.selection(),
-        SavedSelection {
-            folders: vec!["a".into(), "b/deep".into()],
-            files: vec!["top.txt".into()],
-        }
-    );
-    assert_eq!(snapshot.open_paths(), ["b"]);
-    assert!(Arc::ptr_eq(snapshot.tree(), view.tree()));
+    let before = SavedFolder {
+        path: "".into(),
+        open: vec!["b".into()],
+        selection: checks(&["a", "b/deep"], &["top.txt"]),
+    };
+    assert_eq!(snapshot.folder(NodeId::ROOT), before);
 
     // A change after the snapshot does not reach it.
     view.select_all();
-    assert_eq!(snapshot.selection().folders.len(), 2);
+    assert_eq!(snapshot.folder(NodeId::ROOT), before);
     // Everything checked is the root alone.
-    assert_eq!(
-        view.snapshot().selection(),
-        SavedSelection {
-            folders: vec![String::new()],
-            files: vec![],
-        }
-    );
+    assert_eq!(saved(&view).selection, checks(&[""], &[]));
 }
 
 #[test]
@@ -639,36 +544,28 @@ fn a_compact_selection_restores_the_same_checks() {
         &["b/deep/1.txt", "top.txt"],
         &["a", "b"],
         &["b/deep", "b/z.txt", "a/x.txt"],
+        &[""],
     ] {
-        let mut saved = explorer(&paths);
+        let mut view = explorer(&paths);
         for path in pick {
-            saved.toggle_check(id(&saved, path));
+            view.toggle_check(id(&view, path));
         }
-        let compact = saved.snapshot().selection();
         let mut restored = explorer(&paths);
         restored.toggle_check(id(&restored, "a/y.txt"));
-        restored.restore_saved_selection(&compact);
-        assert_eq!(gallery(&restored), gallery(&saved), "{pick:?}");
+        assert!(restored.restore_folder(&saved(&view)));
+        assert_eq!(gallery(&restored), gallery(&view), "{pick:?}");
     }
-    // Everything, through the root's entry.
-    let mut saved = explorer(&paths);
-    saved.select_all();
-    let mut restored = explorer(&paths);
-    restored.restore_saved_selection(&saved.snapshot().selection());
-    assert_eq!(restored.selection().count(), paths.len());
 }
 
 #[test]
 fn a_saved_folder_checks_what_it_holds_when_restored() {
-    use crate::SavedSelection;
-
     let mut restored = explorer(&["a/old.txt", "a/new.txt", "a/sub/more.txt", "b.txt", "c/"]);
-    restored.restore_saved_selection(&SavedSelection {
+    assert!(restored.restore_folder(&SavedFolder {
         // A file named as a folder, a folder named as a file, an empty
         // folder and paths that are gone are skipped.
-        folders: vec!["a".into(), "b.txt".into(), "c".into(), "gone".into()],
-        files: vec!["c".into(), "gone.txt".into()],
-    });
+        selection: checks(&["a", "b.txt", "c", "gone"], &["c", "gone.txt"]),
+        ..SavedFolder::default()
+    }));
     assert_eq!(
         gallery(&restored),
         ["a/sub/more.txt", "a/new.txt", "a/old.txt"]
@@ -677,7 +574,7 @@ fn a_saved_folder_checks_what_it_holds_when_restored() {
 }
 
 #[test]
-fn open_paths_are_the_stored_open_folders_only() {
+fn a_snapshot_holds_the_stored_open_folders_only() {
     use std::path::PathBuf;
 
     use crate::tree::RawTree;
@@ -689,67 +586,11 @@ fn open_paths_are_the_stored_open_folders_only() {
     raw.set_kind(locked, Kind::Unreadable);
     let mut explorer = Explorer::new(Arc::new(raw.build(PathBuf::from("/root")).unwrap()));
     explorer.expand_all();
-    assert_eq!(explorer.open_paths().collect::<Vec<_>>(), ["dir"]);
+    assert_eq!(saved(&explorer).open, ["dir"]);
     // Closing under a filter is temporary and not saved.
     explorer.set_filter("f", KindFilter::All);
     explorer.collapse_all();
-    assert_eq!(explorer.open_paths().collect::<Vec<_>>(), ["dir"]);
-}
-
-#[test]
-fn the_file_on_the_stage_follows_its_path_or_the_nearest_surviving_gallery_file() {
-    const PATHS: [&str; 5] = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
-    /// Replaces the tree with `left` and returns where `current` went.
-    fn replace(view: &mut Explorer, current: &str, left: &[&str]) -> Option<String> {
-        let current = view.tree().hold(id(view, current));
-        let new = Arc::new(Tree::from_paths(left).unwrap());
-        let (map, carried) = view.replace_tree_carrying(new, current);
-        if let Some(same) = map.get(current) {
-            assert_eq!(carried, Some(same));
-        }
-        carried.map(|held| view.tree().path(view.tree().node(held).unwrap()))
-    }
-
-    // Still there, checked or not: the same path.
-    let mut view = explorer(&PATHS);
-    assert_eq!(
-        replace(&mut view, "c.txt", &PATHS).as_deref(),
-        Some("c.txt")
-    );
-
-    // Display order e d c b a; everything but `c` checked.
-    let mut view = explorer(&PATHS);
-    for path in ["a.txt", "b.txt", "d.txt", "e.txt"] {
-        view.toggle_check(id(&view, path));
-    }
-    view.set_sort(Sort {
-        key: SortKey::Name,
-        direction: Direction::Descending,
-    });
-    // An unchecked file goes to the next gallery file after it. `u`, new
-    // and never checked, keeps the root partly checked, so files that
-    // appear stay unchecked.
-    assert_eq!(
-        replace(
-            &mut view,
-            "c.txt",
-            &["a.txt", "b.txt", "d.txt", "e.txt", "u.txt"]
-        )
-        .as_deref(),
-        Some("b.txt")
-    );
-    // `d` is deleted with `b`: the next survivor after it is `a`.
-    assert_eq!(
-        replace(&mut view, "d.txt", &["a.txt", "e.txt", "u.txt"]).as_deref(),
-        Some("a.txt")
-    );
-    // Nothing after `a` survives: the last survivor before it.
-    assert_eq!(
-        replace(&mut view, "a.txt", &["e.txt", "u.txt", "z.txt"]).as_deref(),
-        Some("e.txt")
-    );
-    // No gallery file survives: `z` is not checked.
-    assert_eq!(replace(&mut view, "e.txt", &["z.txt"]), None);
+    assert_eq!(saved(&explorer).open, ["dir"]);
 }
 
 #[test]

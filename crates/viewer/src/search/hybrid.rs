@@ -22,8 +22,8 @@ use super::index;
 use super::library::{Read, ReconcileDelta};
 use super::pack::{self, ModelProfile, SearchSettings};
 use super::results::{
-    Hit, LIMIT, MatchProvenance, MediaKind, Query, SearchOptions, SeedPolarity, SeedTarget,
-    unix_now_ns,
+    FileFilter, Hit, LIMIT, MatchProvenance, MediaKind, Query, SearchOptions, SeedPolarity,
+    SeedTarget, unix_now_ns,
 };
 use super::slab::{VectorSlab, combine_rocchio};
 use super::{Entry, Results};
@@ -374,29 +374,6 @@ fn matches_word_boundary(name: &str, lower_token: &str) -> bool {
     false
 }
 
-fn filter_hits_metadata(mut hits: Vec<Hit>, options: SearchOptions, limit: usize) -> Vec<Hit> {
-    if !options.has_metadata_filters() {
-        hits.truncate(limit);
-        return hits;
-    }
-    let now_ns = unix_now_ns();
-    hits.retain_mut(|hit| {
-        if (hit.size == 0 || hit.modified == 0)
-            && let Ok(meta) = std::fs::symlink_metadata(&hit.path)
-        {
-            if hit.size == 0 {
-                hit.size = meta.len();
-            }
-            if hit.modified == 0 {
-                hit.modified = fts::file_stamp(&meta);
-            }
-        }
-        options.matches_metadata(hit.size, hit.modified, now_ns)
-    });
-    hits.truncate(limit);
-    hits
-}
-
 /// Scores vector entries against `query_vec` with the balanced similarity
 /// threshold, returning hits ordered by descending cosine score with the
 /// matched segment [`super::SegmentSpan`] when present.
@@ -410,15 +387,10 @@ pub(crate) fn rank_semantic(
     let slab = VectorSlab::from_entries(entries.iter().cloned());
     slab.rank_semantic(
         query_vec,
-        kind,
+        kind.into(),
         super::Sensitivity::Balanced.semantic_min_score(),
         limit,
     )
-}
-
-#[cfg(test)]
-pub(super) fn max_cosine(vectors: &[half::f16], query_vec: &[f32]) -> f32 {
-    super::slab::best_cosine_slice(vectors, query_vec).0
 }
 
 struct RrfAcc {
@@ -551,8 +523,8 @@ pub(crate) fn fuse_rrf_with_similar(
     ranked.into_iter().map(|acc| acc.hit).collect()
 }
 
-/// Runs FTS5 across every `(root, sub_scope)` pair in scope and merges hits by
-/// BM25 score across roots. Uses the on-disk SQLite FTS5 index where populated
+/// Runs FTS5 across every `(root, sub_scope)` pair in scope and interleaves the
+/// roots' hits by rank. Uses the on-disk SQLite FTS5 index where populated
 /// and falls back to `memory_fts` (populated lazily in RAM with zero disk writes)
 /// so full-text content search works immediately even without the semantic model.
 #[expect(
@@ -572,56 +544,30 @@ pub(crate) fn query_fts_with_memory(
     if query.kind == KindFilter::Images || query.text.trim().is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let fetch_limit = if query.options.has_metadata_filters() {
-        limit.saturating_mul(16).max(2_048)
-    } else {
-        limit
-    };
-    let mut lists: Vec<Vec<FtsHit>> = Vec::with_capacity(scopes.len());
-    for (root, sub_scope) in scopes {
-        if cancel.load(AtomicOrdering::Relaxed) {
-            break;
-        }
-        let mut hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
-            mem.sync_scope(store, profile, tree, root, sub_scope, cancel)?;
+    let filter = FileFilter::new(query.kind, query.options);
+    fts::every_word_else_any(&query.text, filter, limit, |search| {
+        let mut lists: Vec<Vec<FtsHit>> = Vec::with_capacity(scopes.len());
+        for (root, sub_scope) in scopes {
             if cancel.load(AtomicOrdering::Relaxed) {
                 break;
             }
-            mem.query_scope(
-                store,
-                profile,
-                root,
-                sub_scope,
-                &query.text,
-                query.kind,
-                fetch_limit,
-            )?
-        } else if let Some(store) = store {
-            fts::query_root(
-                store,
-                profile,
-                root,
-                sub_scope,
-                &query.text,
-                query.kind,
-                fetch_limit,
-            )?
-        } else {
-            Vec::new()
-        };
-        if query.options.has_metadata_filters() {
-            let now_ns = unix_now_ns();
-            hits.retain(|item| {
-                query
-                    .options
-                    .matches_metadata(item.hit.size, item.hit.modified, now_ns)
-            });
+            let hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
+                mem.sync_scope(store, profile, tree, root, sub_scope, cancel)?;
+                if cancel.load(AtomicOrdering::Relaxed) {
+                    break;
+                }
+                mem.query_scope(store, profile, root, sub_scope, search)?
+            } else if let Some(store) = store {
+                fts::query_disk(store, profile, root, sub_scope, search, None)?
+            } else {
+                Vec::new()
+            };
+            if !hits.is_empty() {
+                lists.push(hits);
+            }
         }
-        if !hits.is_empty() {
-            lists.push(hits);
-        }
-    }
-    Ok(fts::interleave_ranked_fts(lists, limit))
+        Ok(fts::interleave_ranked_fts(lists, limit))
+    })
 }
 
 /// Executes Phase 1 lexical search (in-memory filename/path + multi-root FTS5)
@@ -684,11 +630,7 @@ pub(crate) fn phase1_lexical_live(
         Some(memory_fts),
         cancel,
     )?;
-    let fused = filter_hits_metadata(
-        fuse_rrf(&filenames, &fts_hits, &[], signal_depth),
-        query.options,
-        limit,
-    );
+    let fused = fuse_rrf(&filenames, &fts_hits, &[], limit);
     Ok((filenames, fts_hits, fused))
 }
 
@@ -721,7 +663,7 @@ fn score_seed_algebra(
     negatives: &[Vec<f32>],
     text_anchor: Option<&[f32]>,
     excluded: &[PathBuf],
-    kind: KindFilter,
+    filter: FileFilter,
     min_score: f32,
     limit: usize,
 ) -> Vec<Hit> {
@@ -729,12 +671,12 @@ fn score_seed_algebra(
         return Vec::new();
     }
     if positives.len() == 1 && negatives.is_empty() {
-        return slab.rank_similar_excluding(&positives[0], excluded, kind, min_score, limit);
+        return slab.rank_similar_excluding(&positives[0], excluded, filter, min_score, limit);
     }
     let Some(combined) = combine_rocchio(positives, negatives, text_anchor) else {
         return Vec::new();
     };
-    slab.rank_similar_excluding(&combined, excluded, kind, min_score, limit)
+    slab.rank_similar_excluding(&combined, excluded, filter, min_score, limit)
 }
 
 /// Executes a zero-re-encode "Find Similar" / multi-seed query directly against
@@ -819,7 +761,7 @@ pub(crate) fn find_similar_cached(
             &negatives,
             None,
             &excluded,
-            query.kind,
+            FileFilter::new(query.kind, query.options),
             query.options.sensitivity.similar_min_score(),
             signal_depth,
         );
@@ -828,11 +770,7 @@ pub(crate) fn find_similar_cached(
     } else {
         (Vec::new(), 0, None)
     };
-    let fused = filter_hits_metadata(
-        fuse_rrf_with_similar(&filenames, &fts_hits, &[], &similar, signal_depth),
-        query.options,
-        limit,
-    );
+    let fused = fuse_rrf_with_similar(&filenames, &fts_hits, &[], &similar, limit);
     Ok(Results {
         query: query.clone(),
         hits: fused,
@@ -847,8 +785,7 @@ pub(crate) fn find_similar_cached(
 
 /// Fast zero-inference nearest-neighbor lookup for the Stage Related rail
 /// (`STR-65`, `STR-103`): scores directly off the shared resident `VectorSlab`
-/// cache across single- and multi-root workspaces in sub-millisecond time,
-/// falling back to precomputed SQLite `neighbors` only if needed.
+/// cache across single- and multi-root workspaces in sub-millisecond time.
 pub(crate) fn find_related_cached(
     store: &Path,
     profile: ModelProfile,
@@ -861,56 +798,7 @@ pub(crate) fn find_related_cached(
         return Ok(Vec::new());
     }
     let min_score = super::results::Sensitivity::Balanced.similar_min_score();
-    let hits = super::slab_cache::related_hits(store, profile, roots, target, min_score, limit)?;
-    if !hits.is_empty() || cancel.load(AtomicOrdering::Relaxed) {
-        return Ok(hits);
-    }
-    if roots.len() == 1
-        && let Ok(warm) = index::read_neighbors(store, profile, &roots[0], target, limit)
-        && !warm.is_empty()
-    {
-        return Ok(warm_neighbor_hits(warm));
-    }
-    Ok(Vec::new())
-}
-
-fn warm_neighbor_hits(warm: Vec<(PathBuf, f32)>) -> Vec<Hit> {
-    let min_score = super::results::Sensitivity::Balanced.similar_min_score();
-    let mut hits = Vec::with_capacity(warm.len());
-    for (path, score) in warm {
-        if score < min_score {
-            continue;
-        }
-        let (size, modified) = std::fs::metadata(&path).map_or((0, 0), |meta| {
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .and_then(|d| i64::try_from(d.as_nanos()).ok())
-                .unwrap_or(0);
-            (meta.len(), modified)
-        });
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "cosine score clamped to 0..=1 maps to integer percentage"
-        )]
-        let pct = (score.clamp(0.0, 1.0) * 100.0).round() as u8;
-        hits.push(Hit {
-            kind: MediaKind::from_path(&path),
-            path,
-            size,
-            modified,
-            provenance: MatchProvenance {
-                semantic: true,
-                score_pct: Some(pct),
-                ..MatchProvenance::default()
-            },
-            snippet: None,
-            span: None,
-        });
-    }
-    hits
+    super::slab_cache::related_hits(store, profile, roots, target, min_score, limit)
 }
 
 /// Multi-root vector cache backing Phase 2 semantic scoring via [`VectorSlab`].
@@ -952,6 +840,15 @@ impl MultiRootVectors {
 
     const fn indexed_count(&self, kind: KindFilter) -> usize {
         self.slab.indexed_count(kind)
+    }
+
+    fn rank_text(&self, vector: &[f32], query: &Query) -> Vec<Hit> {
+        self.slab.rank_semantic(
+            vector,
+            FileFilter::new(query.kind, query.options),
+            query.options.sensitivity.semantic_min_score(),
+            query.options.limit.count().max(SIGNAL_LIMIT),
+        )
     }
 }
 
@@ -996,10 +893,13 @@ enum CommandOutcome {
     Idle,
     /// Enter was pressed: a query waiting for typing to pause goes on now.
     Flushed,
-    RunQuery {
-        immediate: bool,
-    },
+    RunQuery(NextQuery),
     SilentRefresh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NextQuery {
+    immediate: bool,
 }
 
 impl HybridSession {
@@ -1219,36 +1119,26 @@ impl HybridSession {
         };
         let indexed = vec_store.indexed_count(query.kind);
         let text_anchor = self.text_vector(query);
-        let vec_depth = if query.options.has_metadata_filters() {
-            vec_store.slab.len().max(signal_depth)
-        } else {
-            signal_depth
-        };
-        let mut similar_hits = score_seed_algebra(
+        let filter = FileFilter::new(query.kind, query.options);
+        let similar_hits = score_seed_algebra(
             &vec_store.slab,
             positives,
             negatives,
             text_anchor,
             excluded,
-            query.kind,
+            filter,
             query.options.sensitivity.similar_min_score(),
-            vec_depth,
+            signal_depth,
         );
-        if query.options.has_metadata_filters() {
-            similar_hits = filter_hits_metadata(similar_hits, query.options, signal_depth);
-        }
         let mut text_semantic = Vec::new();
         if let Some(vector) = text_anchor.filter(|_| !positives.is_empty()) {
             text_semantic = vec_store.slab.rank_semantic(
                 vector,
-                query.kind,
+                filter,
                 query.options.sensitivity.semantic_min_score(),
-                vec_depth,
+                signal_depth,
             );
             text_semantic.retain(|hit| !excluded.contains(&hit.path));
-            if query.options.has_metadata_filters() {
-                text_semantic = filter_hits_metadata(text_semantic, query.options, signal_depth);
-            }
         }
         (indexed, similar_hits, text_semantic)
     }
@@ -1292,17 +1182,8 @@ impl HybridSession {
         let query_vector = algebra_query_vector(&positives, &negatives, self.text_vector(query));
         let (indexed, similar_hits, text_semantic) =
             self.score_similar_signals(query, &positives, &negatives, &excluded, signal_depth);
-        let fused = filter_hits_metadata(
-            fuse_rrf_with_similar(
-                &filenames,
-                &fts_hits,
-                &text_semantic,
-                &similar_hits,
-                signal_depth,
-            ),
-            query.options,
-            limit,
-        );
+        let fused =
+            fuse_rrf_with_similar(&filenames, &fts_hits, &text_semantic, &similar_hits, limit);
         self.last_filenames = filenames;
         self.last_fts_hits = fts_hits;
         let out = Results {
@@ -1339,18 +1220,18 @@ impl HybridSession {
         cancel: &Arc<AtomicBool>,
         log: Option<&Journal>,
         publish: &mut impl FnMut(Results),
-    ) -> Result<bool> {
+    ) -> Result<Option<NextQuery>> {
         ensure!(!cancel.load(AtomicOrdering::Relaxed), "Paused");
         let started_epoch = self.current_epoch();
         if query.is_empty() {
             self.last_filenames.clear();
             self.last_fts_hits.clear();
             self.last_published_signature = (0, Vec::new());
-            return Ok(false);
+            return Ok(None);
         }
         if query.has_seeds() {
             self.run_similar_query(query, cancel, log, publish)?;
-            return Ok(false);
+            return Ok(None);
         }
 
         let will_run_semantic = self.wants_text_vector(query);
@@ -1362,24 +1243,27 @@ impl HybridSession {
             log,
             publish,
         )? {
-            return Ok(false);
+            return Ok(None);
         }
         if !will_run_semantic {
-            return Ok(false);
+            return Ok(None);
         }
 
         // Smart typing debounce: coalesce rapid keystrokes before calling the
         // GPU/CPU query encoder, while executing filter/mode/Enter immediately.
         let needs_encode = self.text_vector(query).is_none();
-        if !immediate && needs_encode && self.debounce_before_semantic(commands, query)? {
-            return Ok(true);
+        if !immediate
+            && needs_encode
+            && let Some(next) = self.debounce_before_semantic(commands, query)?
+        {
+            return Ok(Some(next));
         }
         if self.is_superseded(cancel, started_epoch) {
-            return Ok(false);
+            return Ok(None);
         }
 
         self.run_phase2(query, cancel, started_epoch, log, publish)?;
-        Ok(false)
+        Ok(None)
     }
 
     /// Runs Phase 1a (instant filenames) and Phase 1b (FTS5 / memory lexical),
@@ -1424,14 +1308,9 @@ impl HybridSession {
             && query.kind != KindFilter::Images
             && !query.text.trim().is_empty();
         if !filenames.is_empty() && (will_run_fts || will_run_semantic) {
-            let quick = filter_hits_metadata(
-                fuse_rrf(&filenames, &[], &[], signal_depth),
-                query.options,
-                limit,
-            );
             publish(Results {
                 query: query.clone(),
-                hits: quick,
+                hits: fuse_rrf(&filenames, &[], &[], limit),
                 indexed: indexed_now,
                 total: indexed_now,
                 complete: false,
@@ -1459,18 +1338,9 @@ impl HybridSession {
             return Ok(false);
         }
 
-        let lexical_fused = if query.options.mode.includes_lexical() {
-            filter_hits_metadata(
-                fuse_rrf(&filenames, &fts_hits, &[], signal_depth),
-                query.options,
-                limit,
-            )
-        } else {
-            Vec::new()
-        };
         let phase1_results = Results {
             query: query.clone(),
-            hits: lexical_fused,
+            hits: fuse_rrf(&filenames, &fts_hits, &[], limit),
             indexed: indexed_now,
             total: indexed_now,
             complete: !will_run_semantic,
@@ -1501,20 +1371,30 @@ impl HybridSession {
         &mut self,
         commands: &Receiver<Read>,
         current_query: &mut Query,
-    ) -> Result<bool> {
+    ) -> Result<Option<NextQuery>> {
         let deadline = Instant::now() + TYPING_SEMANTIC_DEBOUNCE;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match commands.recv_timeout(remaining) {
                 Ok(cmd) => match self.apply_commands(cmd, commands, current_query)? {
-                    CommandOutcome::RunQuery { .. } => return Ok(true),
-                    CommandOutcome::Flushed => return Ok(false),
+                    CommandOutcome::RunQuery(next) => return Ok(Some(next)),
+                    CommandOutcome::Flushed => return Ok(None),
                     CommandOutcome::SilentRefresh | CommandOutcome::Idle => {}
                 },
                 Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => return Ok(false),
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    fn fuse_with_lexical(&self, query: &Query, mut semantic: Vec<Hit>) -> Vec<Hit> {
+        let limit = query.options.limit.count();
+        if query.options.mode.includes_lexical() {
+            fuse_rrf(&self.last_filenames, &self.last_fts_hits, &semantic, limit)
+        } else {
+            semantic.truncate(limit);
+            semantic
+        }
     }
 
     fn run_phase2(
@@ -1545,46 +1425,15 @@ impl HybridSession {
         if self.is_superseded(cancel, started_epoch) {
             return Ok(());
         }
-        let limit = query.options.limit.count();
-        let signal_depth = limit.max(SIGNAL_LIMIT);
         self.encode_text(query)?;
         if self.is_superseded(cancel, started_epoch) {
             return Ok(());
         }
         let vec_store = self.vectors.as_ref().expect("vector cache loaded");
         let text_vector = self.text_vector(query);
-        let vec_depth = if query.options.has_metadata_filters() {
-            vec_store.slab.len().max(signal_depth)
-        } else {
-            signal_depth
-        };
-        let semantic_hits = text_vector.map_or_else(Vec::new, |vector| {
-            let hits = vec_store.slab.rank_semantic(
-                vector,
-                query.kind,
-                query.options.sensitivity.semantic_min_score(),
-                vec_depth,
-            );
-            if query.options.has_metadata_filters() {
-                filter_hits_metadata(hits, query.options, signal_depth)
-            } else {
-                hits
-            }
-        });
-        let fused = if query.options.mode.includes_lexical() {
-            filter_hits_metadata(
-                fuse_rrf(
-                    &self.last_filenames,
-                    &self.last_fts_hits,
-                    &semantic_hits,
-                    signal_depth,
-                ),
-                query.options,
-                limit,
-            )
-        } else {
-            filter_hits_metadata(semantic_hits.clone(), query.options, limit)
-        };
+        let semantic_hits = text_vector.map_or_default(|vector| vec_store.rank_text(vector, query));
+        let semantic = semantic_hits.len();
+        let fused = self.fuse_with_lexical(query, semantic_hits);
         let indexed = vec_store.indexed_count(query.kind);
         let entries_len = vec_store.slab.len();
         let query_vector = text_vector.map(Arc::from);
@@ -1605,7 +1454,7 @@ impl HybridSession {
                 "hybrid_phase2",
                 json!({
                     "entries": entries_len,
-                    "semantic": semantic_hits.len(),
+                    "semantic": semantic,
                     "ms": phase2_start.elapsed().as_millis(),
                 }),
             )?;
@@ -1636,58 +1485,20 @@ impl HybridSession {
             let qvec = algebra_query_vector(&positives, &negatives, self.text_vector(query));
             let (_, similar, text_sem) =
                 self.score_similar_signals(query, &positives, &negatives, &excluded, signal_depth);
-            (
-                filter_hits_metadata(
-                    fuse_rrf_with_similar(
-                        &self.last_filenames,
-                        &self.last_fts_hits,
-                        &text_sem,
-                        &similar,
-                        signal_depth,
-                    ),
-                    query.options,
-                    limit,
-                ),
-                qvec,
-            )
+            let fused = fuse_rrf_with_similar(
+                &self.last_filenames,
+                &self.last_fts_hits,
+                &text_sem,
+                &similar,
+                limit,
+            );
+            (fused, qvec)
         } else {
             let Some(vector) = self.text_vector(query) else {
                 return;
             };
-            let vec_depth = if query.options.has_metadata_filters() {
-                vec_store.slab.len().max(signal_depth)
-            } else {
-                signal_depth
-            };
-            let semantic_hits = {
-                let hits = vec_store.slab.rank_semantic(
-                    vector,
-                    query.kind,
-                    query.options.sensitivity.semantic_min_score(),
-                    vec_depth,
-                );
-                if query.options.has_metadata_filters() {
-                    filter_hits_metadata(hits, query.options, signal_depth)
-                } else {
-                    hits
-                }
-            };
-            let qvec = Some(Arc::from(vector));
-            let hits = if query.options.mode.includes_lexical() {
-                filter_hits_metadata(
-                    fuse_rrf(
-                        &self.last_filenames,
-                        &self.last_fts_hits,
-                        &semantic_hits,
-                        signal_depth,
-                    ),
-                    query.options,
-                    limit,
-                )
-            } else {
-                filter_hits_metadata(semantic_hits, query.options, limit)
-            };
-            (hits, qvec)
+            let hits = self.fuse_with_lexical(query, vec_store.rank_text(vector, query));
+            (hits, Some(Arc::from(vector)))
         };
         let signature = (indexed, fused.iter().map(|h| h.path.clone()).collect());
         if signature == self.last_published_signature {
@@ -1769,12 +1580,12 @@ impl HybridSession {
         }
         if let Some((next, immediate)) = next_query {
             *current_query = next;
-            return Ok(CommandOutcome::RunQuery {
+            return Ok(CommandOutcome::RunQuery(NextQuery {
                 immediate: immediate || flushed,
-            });
+            }));
         }
         if reconciled_changed {
-            return Ok(CommandOutcome::RunQuery { immediate: true });
+            return Ok(CommandOutcome::RunQuery(NextQuery { immediate: true }));
         }
         self.pending_commit_refresh |= committed_any;
         if flushed {
@@ -1806,8 +1617,10 @@ impl HybridSession {
     ) -> Result<()> {
         let mut immediate = true;
         loop {
-            if self.run_query(&mut query, immediate, commands, cancel, log, publish)? {
-                immediate = false;
+            if let Some(next) =
+                self.run_query(&mut query, immediate, commands, cancel, log, publish)?
+            {
+                immediate = next.immediate;
                 continue;
             }
             immediate = loop {
@@ -1829,7 +1642,7 @@ impl HybridSession {
                     }
                 };
                 match self.apply_commands(command, commands, &mut query)? {
-                    CommandOutcome::RunQuery { immediate } => break immediate,
+                    CommandOutcome::RunQuery(next) => break next.immediate,
                     _ if self.awaits_encoding(&query) => break true,
                     CommandOutcome::SilentRefresh => self.refresh_from_committed(&query, publish),
                     CommandOutcome::Flushed | CommandOutcome::Idle => {}
@@ -2279,40 +2092,6 @@ mod tests {
     }
 
     #[test]
-    fn f16_max_cosine_stays_within_0_001_of_f32_baseline() {
-        // Deterministic pseudo-random normalized 256-dim query and passage vectors.
-        let make_norm = |seed: u64| -> Vec<f32> {
-            let mut state = seed;
-            let mut v = Vec::with_capacity(WIDTH);
-            for _ in 0..WIDTH {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "deterministic test vector generator"
-                )]
-                let x = ((state >> 33) as f32) / (u32::MAX as f32) * 2.0 - 1.0;
-                v.push(x);
-            }
-            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            for x in &mut v {
-                *x /= norm;
-            }
-            v
-        };
-        let query = make_norm(42);
-        let doc = make_norm(99);
-        let expected: f32 = query.iter().zip(&doc).map(|(a, b)| a * b).sum();
-        let half_doc = index::f32_to_f16(&doc);
-        let actual = max_cosine(&half_doc, &query);
-        assert!(
-            (actual - expected).abs() < 0.001,
-            "f16 cosine drift too large: expected {expected}, got {actual}"
-        );
-    }
-
-    #[test]
     fn incremental_reconcile_updates_and_prunes_in_memory_without_sqlite_reload() {
         let root = PathBuf::from("/workspace");
         let keep = root.join("keep.md");
@@ -2496,14 +2275,12 @@ mod tests {
                 let mut db = Index::open(store.path(), profile, &root).unwrap();
                 for (name, kind, _, _) in cases {
                     vectors.push(
-                        db.checkpoint(
+                        db.checkpoint_and_read(
                             &root.join(name),
                             kind,
-                            true,
                             index::CheckPolicy::default(),
                             |_| Ok(encoder::EncodedFile::vectors_only(unit_vec(0))),
                         )
-                        .unwrap()
                         .unwrap()
                         .hit,
                     );
@@ -3043,10 +2820,28 @@ mod tests {
         let went_on_early = (0..20).any(|_| {
             tx.send(Read::Flush).unwrap();
             let started = Instant::now();
-            assert!(!session.debounce_before_semantic(&rx, &mut query).unwrap());
+            let next = session.debounce_before_semantic(&rx, &mut query).unwrap();
+            assert_eq!(next, None);
             started.elapsed() < TYPING_SEMANTIC_DEBOUNCE
         });
         assert!(went_on_early);
+    }
+
+    #[test]
+    fn a_filter_picked_while_typing_settles_is_not_made_to_wait_as_typing_is() {
+        let store = tempfile::tempdir().unwrap();
+        let mut query = Query::default();
+        let mut session = session_with_model(store.path(), &query);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for immediate in [true, false] {
+            tx.send(Read::Query {
+                query: Query::default(),
+                immediate,
+            })
+            .unwrap();
+            let next = session.debounce_before_semantic(&rx, &mut query).unwrap();
+            assert_eq!(next, Some(NextQuery { immediate }));
+        }
     }
 
     #[test]
@@ -3207,6 +3002,117 @@ mod tests {
         if let Some(neg_pos) = paths.iter().position(|p| p == &near_neg) {
             assert!(neg_pos > 0);
         }
+    }
+
+    #[test]
+    fn a_date_filter_finds_the_one_recent_document_among_thousands_that_match_better() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, root) = (dir.path().join("store"), dir.path().join("library"));
+        let profile = ModelProfile::default();
+        let mut index = Index::open(&store, profile, &root).unwrap();
+        index.begin_batch().unwrap();
+        for n in 0..3_300 {
+            let name = format!("old-{n}.md");
+            index.upsert_text_for_test(&name, 6, 1, "report").unwrap();
+        }
+        let long = format!("report{}", " filler".repeat(50));
+        let now = unix_now_ns();
+        index
+            .upsert_text_for_test("new.md", 400, now, &long)
+            .unwrap();
+        index.commit_batch().unwrap();
+        drop(index);
+        let query = Query {
+            text: "report".into(),
+            options: SearchOptions {
+                modified: super::super::results::ModifiedFilter::Day,
+                ..SearchOptions::default()
+            },
+            ..Query::default()
+        };
+        let (_, hits, _) = phase1_lexical(
+            Some(&store),
+            profile,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            None,
+            &query,
+        )
+        .unwrap();
+        let paths: Vec<_> = hits.iter().map(|item| item.hit.path.clone()).collect();
+        assert_eq!(paths, [root.join("new.md")]);
+    }
+
+    #[test]
+    fn a_size_filter_finds_the_one_large_file_among_hundreds_more_similar() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let mut vectors = Vec::new();
+        let seed = root.join("seed.png");
+        std::fs::write(&seed, "seed").unwrap();
+        vectors.push((seed.clone(), unit_vec(0)));
+        for n in 0..260 {
+            let small = root.join(format!("small-{n}.png"));
+            std::fs::write(&small, "small").unwrap();
+            vectors.push((small, unit_vec(0)));
+        }
+        let large = root.join("large.png");
+        let file = std::fs::File::create(&large).unwrap();
+        file.set_len(2 * 1024 * 1024).unwrap();
+        vectors.push((large.clone(), blend_vec(0, 1, 0.8)));
+        let vectors: Vec<_> = vectors
+            .iter()
+            .map(|(path, vector)| (path.as_path(), vector.clone(), Vec::new()))
+            .collect();
+        super::super::seed_vectors_for_test(store.path(), &root, &vectors).unwrap();
+        let query = Query {
+            seeds: vec![super::super::results::SeedTerm::positive_file(seed)],
+            options: SearchOptions {
+                size: crate::search::SizeFilter::Between1And50Mb,
+                ..SearchOptions::default()
+            },
+            ..Query::default()
+        };
+        let found = find_similar_cached(
+            Some(store.path()),
+            super::super::resolve_profile(Some(store.path()), None),
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            None,
+            &query,
+            &mut fts::MemoryFts::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let paths: Vec<_> = found.hits.iter().map(|hit| hit.path.clone()).collect();
+        assert_eq!(paths, [large]);
+    }
+
+    #[test]
+    fn a_document_with_any_of_the_words_shows_only_where_none_anywhere_has_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let roots = ["a", "b"].map(|name| dir.path().join(name));
+        let profile = ModelProfile::default();
+        for (root, body) in roots.iter().zip(["quarterly revenue report", "report"]) {
+            let mut index = Index::open(&store, profile, root).unwrap();
+            index.upsert_text_for_test("note.md", 9, 1, body).unwrap();
+        }
+        let found = |text: &str| {
+            let query = Query {
+                text: text.into(),
+                ..Query::default()
+            };
+            let all = SearchScope::AllFolders;
+            let (_, hits, _) =
+                phase1_lexical(Some(&store), profile, &roots, &all, None, &query).unwrap();
+            let paths = hits.into_iter().map(|item| item.hit.path);
+            paths.collect::<Vec<_>>()
+        };
+        let notes = roots.each_ref().map(|root| root.join("note.md"));
+        assert_eq!(found("quarterly report"), notes[..1]);
+        assert_eq!(found("missing report"), notes);
     }
 
     #[test]

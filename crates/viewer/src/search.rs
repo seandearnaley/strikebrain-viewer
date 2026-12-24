@@ -51,20 +51,21 @@ use anyhow::Result;
 /// Unloads any resident shared encoders for `store` and removes the local model
 /// weights for `profile`.
 pub(crate) fn remove_model(store: &Path, profile: ModelProfile) -> Result<()> {
-    actor::unload_store(store);
+    actor::unload_store(store, None);
     pack::remove_model_for(store, profile)
 }
 
 /// Unloads any resident shared encoders for `store` and removes the multimodal
 /// projector (`mmproj`) paired with `profile`.
 pub(crate) fn remove_media(store: &Path, profile: ModelProfile) -> Result<()> {
-    actor::unload_store(store);
+    actor::unload_store(store, None);
     pack::remove_media_for(store, profile)
 }
 
-/// Unloads any resident shared encoders for `store` (used when switching settings).
-pub(crate) fn unload_store(store: &Path) {
-    actor::unload_store(store);
+/// Unloads any resident shared encoders for `store` but the one for `settings`,
+/// to which the app has switched.
+pub(crate) fn unload_replaced(store: &Path, settings: SearchSettings) {
+    actor::unload_store(store, Some(settings));
 }
 
 /// Unloads every resident `llama-server` worker across all stores (called on quit).
@@ -197,10 +198,10 @@ fn with_encoder_unloaded(
     cancel: &AtomicBool,
     install: impl FnOnce(&Journal) -> Result<PathBuf>,
 ) -> Result<PathBuf> {
-    actor::unload_store(store);
-    let installed = Journal::run(store, task, None, cancel, install);
-    actor::unload_store(store);
-    installed
+    actor::unload_store(store, None);
+    let installed = Journal::run(store, task, None, cancel, install)?;
+    actor::unload_store(store, None);
+    Ok(installed)
 }
 
 pub(crate) fn store(state: Option<&crate::StateStore>) -> Option<PathBuf> {
@@ -238,7 +239,7 @@ pub(crate) fn seed_vectors_for_test(
     let policy = index::CheckPolicy::default();
     for (path, vecs, spans) in entries {
         let kind = MediaKind::from_path(path);
-        db.checkpoint(path, kind, false, policy, |_| {
+        db.checkpoint(path, kind, policy, |_| {
             Ok(encoder::EncodedFile {
                 vectors: vecs.clone(),
                 text: None,

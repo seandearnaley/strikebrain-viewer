@@ -2,8 +2,8 @@
 //!
 //! Top to bottom, the spec's regions: filter input and kind control
 //! (`filter_bar.rs`), column header (`columns/header.rs`), the tree with a
-//! selection bar floating over it (`selection_bar.rs`), Smart Views
-//! (`smart_views.rs`), and a footer with what is being indexed and the way
+//! selection bar floating over it (`selection_bar.rs`), Smart Views and
+//! Concepts (`smart_views.rs`), and a footer with what is being indexed and the way
 //! to Index Settings (`content/`). The pane
 //! starts at the filter: its commands are in the window's title bar
 //! (`title_bar.rs`). With no folder the pane shows only "Add Folder".
@@ -31,21 +31,22 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EventEmitter,
     FocusHandle, Focusable, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
     ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px,
-    uniform_list,
+    TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window, canvas, div, point,
+    prelude::*, px, uniform_list,
 };
 
+use crate::context_menu::MenuHandler;
 use crate::drag::DraggedItems;
 
 use crate::keys::{
     AddFolder, ClearFilter, Collapse, EXPLORER, EXPLORER_BODY, Expand, FocusFirst, FocusLast,
-    FocusNext, FocusNextPage, FocusPrevious, FocusPreviousPage, RemoveFolder, ShowFile,
-    ToggleCheck,
+    FocusNext, FocusNextPage, FocusPrevious, FocusPreviousPage, ManageContentSearch, RemoveFolder,
+    ShowFile, ToggleCheck,
 };
 use crate::row::TreeRow;
 use crate::state::{AppState, DrawnRow, Motion, RowAction, StateEvent};
 
-pub(crate) use content::{IndexEvent, ModelDownloadState, WorkerDone};
+pub(crate) use content::{DoneGuard, IndexEvent, ModelDownloadState, WorkerDone};
 use selection_bar::SelectionBar;
 pub(crate) use selection_bar::grouped;
 
@@ -314,11 +315,15 @@ impl ExplorerPanel {
 
     /// Esc in the tree: clears the filter, the query and the kind.
     fn clear_filter(&mut self, _: &ClearFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_everything(window, cx);
+        let row = self.state.read(cx).focus_index();
+        self.after_key(row, cx);
+    }
+
+    fn show_everything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, AppState::clear_filter);
         self.filter
             .update(cx, |input, cx| input.set_value("", window, cx));
-        let row = self.state.read(cx).focus_index();
-        self.after_key(row, cx);
     }
 
     fn after_key(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
@@ -571,19 +576,7 @@ impl ExplorerPanel {
                 let is_hovered = hovered == Some(index);
                 // Focused as the ring shows it: after a key press.
                 let shown = is_hovered || (ring && focus == Some(node));
-                let reindex: Option<crate::context_menu::MenuHandler> = row
-                    .kind
-                    .is_folder()
-                    .then(|| explorer.tree().abs_path(id))
-                    .filter(|path| self.can_reindex(path, cx))
-                    .map(|path| {
-                        let panel = panel.clone();
-                        Rc::new(move |cx: &mut App| {
-                            let _alive =
-                                panel.update(cx, |this, cx| this.reindex_folder(&path, cx));
-                        }) as crate::context_menu::MenuHandler
-                    });
-                let menu_state = state_entity.clone();
+                let (menu_state, menu_panel) = (state_entity.clone(), panel.clone());
                 TreeRow::new(
                     &row,
                     cx.listener(move |this, action: &RowAction, window, cx| {
@@ -601,19 +594,29 @@ impl ExplorerPanel {
                         .then(|| DraggedItems::for_node(state_entity.clone(), node, folder)),
                 )
                 .context_menu(move |menu, _, cx| {
-                    crate::context_menu::build_node_menu(
-                        menu,
-                        &menu_state,
-                        node,
-                        reindex.clone(),
-                        cx,
-                    )
+                    let reindex = Self::reindex_handler(&menu_panel, node, cx);
+                    crate::context_menu::build_node_menu(menu, &menu_state, node, reindex, cx)
                 })
                 .when(folder, |row| {
                     row.tooltip(state.folder_tooltip(node)).removable(shown)
                 })
             })
             .collect()
+    }
+
+    fn reindex_handler(panel: &WeakEntity<Self>, node: HeldNode, cx: &App) -> Option<MenuHandler> {
+        let shown = panel.upgrade()?;
+        let this = shown.read(cx);
+        let tree = this.state.read(cx).explorer()?.tree();
+        let folder = tree.node(node).filter(|id| tree.kind(*id).is_folder())?;
+        let path = tree.abs_path(folder);
+        if !this.can_reindex(&path, cx) {
+            return None;
+        }
+        let panel = panel.clone();
+        Some(Rc::new(move |cx| {
+            let _alive = panel.update(cx, |this, cx| this.reindex_folder(&path, cx));
+        }))
     }
 
     /// The tree, with the selection bar floating over its bottom while
@@ -805,7 +808,7 @@ impl ExplorerPanel {
                                 .small()
                                 .label("Clear filter")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_filter(&ClearFilter, window, cx);
+                                    this.show_everything(window, cx);
                                 })),
                         ),
                     ),
@@ -813,13 +816,14 @@ impl ExplorerPanel {
             .into_any_element()
     }
     /// Quiet status and settings footer at the bottom of the sidebar: live
-    /// indexing/folder activity on the left and a muted Indexes pill on the
-    /// right that opens the native Index Settings dialog.
+    /// indexing/folder activity on the left and a muted Index Settings pill on
+    /// the right.
     fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let status = self
-            .library_activity(cx)
+            .active_indexing_strip(cx)
             .or_else(|| self.download_activity(cx))
+            .or_else(|| self.library_notice(cx))
             .or_else(|| {
                 self.state.read(cx).folder_activity().map(|label| {
                     crate::title_bar::activity_label("folder-activity", label, cx)
@@ -879,11 +883,13 @@ impl ExplorerPanel {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Indexes"),
+                            .child("Index Settings"),
                     )
-                    .tooltip("Index Settings…")
-                    .accessibility_label("Indexes")
-                    .on_click(cx.listener(|this, _, window, cx| this.manage_content(window, cx))),
+                    .tooltip("Index Settings")
+                    .accessibility_label("Index Settings")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ManageContentSearch), cx);
+                    }),
             )
     }
 }
@@ -958,10 +964,10 @@ fn drop_indicator_for(
     }
 
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    for (row_ix, &id) in rows.iter().enumerate() {
-        if tree.parent(id) == Some(NodeId::ROOT)
-            && let Some(slot) = tops.iter().position(|&top| top == id)
-        {
+    for (slot, &top) in tops.iter().enumerate() {
+        // Whatever the sort, a folder's rows follow those of the folders before it.
+        let row_ix = rows.partition_point(|&row| row < top);
+        if rows.get(row_ix) == Some(&top) {
             if let Some(prev) = spans.last_mut() {
                 prev.2 = row_ix;
             }
