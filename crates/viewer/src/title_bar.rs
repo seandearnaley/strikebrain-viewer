@@ -26,6 +26,7 @@
 //! the rule is the stage part's left border rather than the explorer
 //! part's right one: there it continues the divider exactly.
 
+use explorer::{HeldNode, NodeId};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -515,8 +516,7 @@ fn crumb_separator(cx: &App) -> impl IntoElement + use<> {
 fn crumb_link(
     id: &'static str,
     name: String,
-    generation: u64,
-    node: explorer::NodeId,
+    node: HeldNode,
     state: gpui_kit::Entity<AppState>,
     max_width: Pixels,
     cx: &App,
@@ -535,7 +535,7 @@ fn crumb_link(
         .text_color(theme.muted_foreground)
         .hover(move |s| s.text_color(hover))
         .on_click(move |_, _, cx| {
-            state.update(cx, |state, cx| state.navigate(generation, node, cx));
+            state.update(cx, |state, cx| state.navigate(node, cx));
         })
         .child(name)
 }
@@ -543,17 +543,16 @@ fn crumb_link(
 fn collapsed_breadcrumbs(
     state: &gpui_kit::Entity<AppState>,
     tree: &explorer::Tree,
-    ancestors: &[explorer::NodeId],
-    generation: u64,
+    ancestors: &[NodeId],
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let len = ancestors.len();
     let root = ancestors[0];
     let parent = ancestors[len - 2];
     let current = ancestors[len - 1];
-    let middle: Vec<(explorer::NodeId, String)> = ancestors[1..len - 2]
+    let middle: Vec<(HeldNode, String)> = ancestors[1..len - 2]
         .iter()
-        .map(|&node| (node, tree.name(node).to_owned()))
+        .map(|&id| (tree.hold(id), tree.name(id).to_owned()))
         .collect();
     let menu_state = state.clone();
     let overflow = Button::new("breadcrumb-overflow")
@@ -571,7 +570,7 @@ fn collapsed_breadcrumbs(
                     PopupMenuItem::new(name.clone())
                         .icon(Icons::Folder)
                         .on_click(move |_, _, cx| {
-                            nav.update(cx, |s, cx| s.navigate(generation, node, cx));
+                            nav.update(cx, |s, cx| s.navigate(node, cx));
                         }),
                 );
             }
@@ -586,8 +585,7 @@ fn collapsed_breadcrumbs(
         .child(crumb_link(
             "breadcrumb-root",
             tree.name(root).to_owned(),
-            generation,
-            root,
+            tree.hold(root),
             state.clone(),
             px(140.),
             cx,
@@ -598,8 +596,7 @@ fn collapsed_breadcrumbs(
         .child(crumb_link(
             "breadcrumb-parent",
             tree.name(parent).to_owned(),
-            generation,
-            parent,
+            tree.hold(parent),
             state.clone(),
             px(160.),
             cx,
@@ -626,35 +623,34 @@ fn breadcrumbs(
 ) -> gpui_kit::AnyElement {
     use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
     let model = state.read(cx);
-    let Some((tree, id)) = model
-        .explorer()
-        .zip(model.current())
+    let Some((explorer, id)) = model
+        .current_node()
         .filter(|_| !model.shows_gallery() && !model.shows_search())
     else {
         return title.into_any_element();
     };
-    let generation = model.staged().0;
-    let mut ancestors: Vec<_> = std::iter::successors(Some(id), |id| tree.tree().parent(*id))
-        .take_while(|id| *id != explorer::NodeId::ROOT)
+    let tree = explorer.tree();
+    let mut ancestors: Vec<_> = std::iter::successors(Some(id), |id| tree.parent(*id))
+        .take_while(|id| *id != NodeId::ROOT)
         .collect();
     if ancestors.len() <= 1 {
         return title.into_any_element();
     }
     ancestors.reverse();
-    let names: Vec<&str> = ancestors.iter().map(|&n| tree.tree().name(n)).collect();
+    let names: Vec<&str> = ancestors.iter().map(|&n| tree.name(n)).collect();
     if should_collapse_breadcrumbs(&names, available_width.as_f32()) {
-        return collapsed_breadcrumbs(state, tree.tree(), &ancestors, generation, cx);
+        return collapsed_breadcrumbs(state, tree, &ancestors, cx);
     }
-    let items = ancestors.into_iter().map(|node| {
-        let item = BreadcrumbItem::new(tree.tree().name(node).to_owned())
+    let items = ancestors.into_iter().map(|ancestor| {
+        let item = BreadcrumbItem::new(tree.name(ancestor).to_owned())
             .min_w_0()
             .truncate();
-        if node == id {
+        if ancestor == id {
             return item;
         }
-        let state = state.clone();
+        let (state, node) = (state.clone(), tree.hold(ancestor));
         item.on_click(move |_, _, cx| {
-            state.update(cx, |state, cx| state.navigate(generation, node, cx));
+            state.update(cx, |state, cx| state.navigate(node, cx));
         })
     });
     Breadcrumb::new()

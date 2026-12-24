@@ -13,7 +13,7 @@
 //! is, so it survives the gallery changing around it; while the gallery
 //! shows it is always a checked file.
 
-use explorer::NodeId;
+use explorer::{HeldNode, NodeId};
 use gpui_kit::{Context, SharedString};
 
 use super::history::Record;
@@ -98,15 +98,6 @@ pub(crate) enum TileMotion {
     PageDown(usize),
     First,
     Last,
-}
-
-/// A tile as one frame drew it: which tree and which file. A click
-/// reaches a frame's listeners before the next frame is drawn, so the tree
-/// may have been replaced or the file unchecked by then.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DrawnTile {
-    tree: u64,
-    id: NodeId,
 }
 
 /// Where `motion` takes tile focus from `from`, in a gallery of `len`
@@ -580,26 +571,16 @@ impl AppState {
         (self.tree_generation, self.gallery_changes)
     }
 
-    /// The tile of `id` as the frame being drawn shows it.
-    pub(crate) fn drawn_tile(&self, id: NodeId) -> DrawnTile {
-        DrawnTile {
-            tree: self.tree_generation,
-            id,
-        }
-    }
-
     /// A click on a drawn tile: opens its file in the file view. Does
     /// nothing and returns false when the tile is gone since it was drawn.
-    pub(crate) fn open_tile(&mut self, tile: DrawnTile, cx: &mut Context<Self>) -> bool {
-        let still_drawn = tile.tree == self.tree_generation
-            && self
-                .explorer
-                .as_ref()
-                .is_some_and(|explorer| explorer.is_selected(tile.id));
-        if still_drawn {
-            self.open(tile.id, cx);
+    pub(crate) fn open_tile(&mut self, tile: HeldNode, cx: &mut Context<Self>) -> bool {
+        let explorer = self.explorer.as_ref();
+        let id = self.on_screen(tile);
+        let checked = id.filter(|&id| explorer.is_some_and(|e| e.is_selected(id)));
+        if let Some(id) = checked {
+            self.open(id, cx);
         }
-        still_drawn
+        checked.is_some()
     }
 
     /// Enter in the gallery: opens the focused tile's file.
@@ -633,11 +614,12 @@ impl AppState {
     pub fn show_gallery(&mut self, cx: &mut Context<Self>) -> bool {
         if self.view == StageView::FolderFile
             && !self.presenting
-            && let Some(parent) = self
-                .current
-                .and_then(|id| self.explorer.as_ref()?.tree().parent(id))
+            && let Some(parent) = self.current_node().and_then(|(explorer, current)| {
+                let tree = explorer.tree();
+                Some(tree.hold(tree.parent(current)?))
+            })
         {
-            self.navigate(self.tree_generation, parent, cx);
+            self.navigate(parent, cx);
             return true;
         }
         let shown = self.open_gallery(cx);

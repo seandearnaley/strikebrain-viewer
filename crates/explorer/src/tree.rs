@@ -15,6 +15,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use fixedbitset::FixedBitSet;
@@ -118,6 +119,7 @@ impl std::error::Error for TreeError {}
 /// cloneable::<explorer::Tree>();
 /// ```
 pub struct Tree {
+    stamp: u64,
     /// The scanned folders the tree holds, in id order: the root alone for
     /// a scan or a tree from paths, each top-level folder for a joined tree.
     folders: Box<[Folder]>,
@@ -141,6 +143,30 @@ pub struct Tree {
     child_start: Vec<u32>,
     /// Every folder's children, in canonical order.
     child_ids: Vec<NodeId>,
+}
+
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+
+fn next_stamp() -> u64 {
+    NEXT_STAMP.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+/// A node to use later, when the tree on view may be another one: only
+/// [`Tree::node`] gives it back, and only in the tree it was held in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeldNode {
+    tree: u64,
+    node: NodeId,
+}
+
+impl HeldNode {
+    pub(crate) const fn new(tree: u64, id: NodeId) -> Self {
+        Self { tree, node: id }
+    }
+
+    pub(crate) fn node_in(self, tree: u64) -> Option<NodeId> {
+        (self.tree == tree).then_some(self.node)
+    }
 }
 
 /// One scanned folder inside a [`Tree`]: its top node, where it is on disk,
@@ -289,6 +315,21 @@ impl Tree {
         let after = self.folders.partition_point(|folder| folder.top <= id);
         let folder = self.folders.get(after.checked_sub(1)?)?;
         (id.index() < self.end[folder.top.index()] as usize).then_some(folder)
+    }
+
+    #[must_use]
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    #[must_use]
+    pub fn hold(&self, id: NodeId) -> HeldNode {
+        HeldNode::new(self.stamp, id)
+    }
+
+    #[must_use]
+    pub fn node(&self, held: HeldNode) -> Option<NodeId> {
+        held.node_in(self.stamp)
     }
 
     /// Number of nodes, the root included. Never zero.

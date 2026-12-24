@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use explorer::{Check, Kind, NodeId};
+use explorer::{Check, HeldNode, Kind};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClipboardItem, Entity};
 
@@ -21,19 +21,18 @@ pub(crate) type MenuHandler = Rc<dyn Fn(&mut App)>;
 pub(crate) fn build_node_menu(
     mut menu: PopupMenu,
     state: &Entity<AppState>,
-    generation: u64,
-    id: NodeId,
+    node: HeldNode,
     on_reindex: Option<MenuHandler>,
     cx: &App,
 ) -> PopupMenu {
     let model = state.read(cx);
-    if model.staged().0 != generation {
-        return menu;
-    }
     let Some(explorer) = model.explorer() else {
         return menu;
     };
     let tree = explorer.tree();
+    let Some(id) = tree.node(node) else {
+        return menu;
+    };
     let kind = tree.kind(id);
     let path = tree.abs_path(id);
     let on_disk = path.is_absolute();
@@ -71,15 +70,14 @@ pub(crate) fn build_node_menu(
     menu = add_selection_item(
         menu,
         state,
-        generation,
-        id,
+        node,
         multi_count
             .is_none()
             .then_some((check, explorer.can_check(id))),
     );
 
     if kind == Kind::Dir {
-        menu = add_subtree_items(menu, state, generation, id);
+        menu = add_subtree_items(menu, state, node);
     }
 
     if let Some(reindex) = on_reindex {
@@ -94,7 +92,7 @@ pub(crate) fn build_node_menu(
             .separator()
             .item(
                 PopupMenuItem::new("Remove from Sidebar").on_click(move |_, _, cx| {
-                    state.update(cx, |s, cx| s.remove_folder_checked(generation, id, cx));
+                    state.update(cx, |s, cx| s.remove_held_folder(node, cx));
                 }),
             );
     }
@@ -135,8 +133,7 @@ fn add_copy_item(
 fn add_selection_item(
     menu: PopupMenu,
     state: &Entity<AppState>,
-    generation: u64,
-    id: NodeId,
+    node: HeldNode,
     single: Option<(Check, bool)>,
 ) -> PopupMenu {
     let menu = menu.separator();
@@ -156,30 +153,25 @@ fn add_selection_item(
                 PopupMenuItem::new(label)
                     .disabled(!can_check)
                     .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.toggle_check_node(generation, id, cx));
+                        state.update(cx, |s, cx| s.toggle_check_node(node, cx));
                     }),
             )
         }
     }
 }
 
-fn add_subtree_items(
-    menu: PopupMenu,
-    state: &Entity<AppState>,
-    generation: u64,
-    id: NodeId,
-) -> PopupMenu {
+fn add_subtree_items(menu: PopupMenu, state: &Entity<AppState>, node: HeldNode) -> PopupMenu {
     let expand_state = state.clone();
     let collapse_state = state.clone();
     menu.separator()
         .item(
             PopupMenuItem::new("Expand Subtree").on_click(move |_, _, cx| {
-                expand_state.update(cx, |s, cx| s.expand_subtree(generation, id, cx));
+                expand_state.update(cx, |s, cx| s.expand_subtree(node, cx));
             }),
         )
         .item(
             PopupMenuItem::new("Collapse Subtree").on_click(move |_, _, cx| {
-                collapse_state.update(cx, |s, cx| s.collapse_subtree(generation, id, cx));
+                collapse_state.update(cx, |s, cx| s.collapse_subtree(node, cx));
             }),
         )
 }

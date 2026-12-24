@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use explorer::{Check, NodeId};
+use explorer::{Check, HeldNode, NodeId};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, ThemeStyled as _, h_flex};
 use gpui_kit::{
@@ -38,12 +38,9 @@ impl ExternalDragProbe {
 #[derive(Clone, Debug)]
 pub(crate) struct DraggedItems {
     state: Entity<AppState>,
-    generation: u64,
-    id: Option<NodeId>,
+    node: Option<HeldNode>,
     fallback_path: Option<PathBuf>,
-    /// When dragging a top-level folder row in the explorer, its top-level node
-    /// id so dropping it inside the explorer tree reorders it (`STR-53`).
-    reorder_folder: Option<NodeId>,
+    top_level_folder: bool,
 }
 
 struct ResolvedDrag {
@@ -57,46 +54,34 @@ impl DraggedItems {
     #[must_use]
     pub(crate) fn for_node(
         state: Entity<AppState>,
-        generation: u64,
-        id: NodeId,
+        node: HeldNode,
         top_level_folder: bool,
     ) -> Self {
         Self {
             state,
-            generation,
-            id: Some(id),
+            node: Some(node),
             fallback_path: None,
-            reorder_folder: top_level_folder.then_some(id),
+            top_level_folder,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn started_in(mut self, generation: u64) -> Self {
-        self.generation = generation;
-        self
-    }
-
-    /// The top-level folder this drag moves inside the explorer. `None` once
-    /// the tree it was started in is gone: its ids name other rows now.
     pub(crate) fn reordered_folder(&self, cx: &App) -> Option<NodeId> {
-        self.reorder_folder
-            .filter(|_| self.state.read(cx).staged().0 == self.generation)
+        let folder = self.node.filter(|_| self.top_level_folder)?;
+        self.state.read(cx).explorer()?.tree().node(folder)
     }
 
     /// Builds a drag handle for a Stage Search hit.
     #[must_use]
     pub(crate) fn for_search_hit(
         state: Entity<AppState>,
-        generation: u64,
         path: PathBuf,
-        node_id: Option<NodeId>,
+        node: Option<HeldNode>,
     ) -> Self {
         Self {
             state,
-            generation,
-            id: node_id,
+            node,
             fallback_path: Some(path),
-            reorder_folder: None,
+            top_level_folder: false,
         }
     }
 
@@ -107,8 +92,8 @@ impl DraggedItems {
     /// unchecked item carries only that item.
     fn resolve(&self, cx: &App) -> Option<ResolvedDrag> {
         let state = self.state.read(cx);
-        if let (Some(id), Some(explorer)) = (self.id, state.explorer())
-            && state.staged().0 == self.generation
+        if let (Some(node), Some(explorer)) = (self.node, state.explorer())
+            && let Some(id) = explorer.tree().node(node)
         {
             let tree = explorer.tree();
             if explorer.check(id) == Check::On {
@@ -146,7 +131,7 @@ impl DraggedItems {
             } else {
                 Vec::new()
             };
-            if !entries.is_empty() || self.reorder_folder.is_some() {
+            if !entries.is_empty() || self.top_level_folder {
                 return Some(ResolvedDrag {
                     entries,
                     label,
@@ -268,22 +253,35 @@ fn file_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::DraggedItems;
+    use crate::state::{AppState, Launch};
+
+    fn folders(state: &AppState) -> Vec<String> {
+        let tree = state.explorer().unwrap().tree();
+        let name = |top| tree.name(top).to_owned();
+        tree.folders().map(name).collect()
+    }
 
     #[gpui_kit::test]
-    fn a_folder_drag_ends_with_the_tree_it_started_in(cx: &mut TestAppContext) {
+    fn a_folder_dragged_while_its_tree_is_replaced_moves_nothing(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let root = explorer::canonical(dir.path()).unwrap();
-        let (_, view) = crate::testing::open_app(cx, root, crate::Session::default());
-        cx.update(|cx| {
-            let state = view.read(cx).state().clone();
-            let (generation, _) = state.read(cx).staged();
-            let top = state.read(cx).explorer().unwrap().rows()[0];
-            let drag = DraggedItems::for_node(state, generation, top, true);
-            assert_eq!(drag.reordered_folder(cx), Some(top));
-            assert_eq!(drag.started_in(generation + 1).reordered_folder(cx), None);
+        let roots = ["a", "b", "c"].map(|name| dir.path().join(name));
+        for root in &roots {
+            std::fs::create_dir(root).unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(roots.to_vec()), cx));
+        cx.run_until_parked();
+        let drag = state.read_with(cx, |shown, _| {
+            let tree = shown.explorer().unwrap().tree();
+            let first = tree.hold(tree.folders().next().unwrap());
+            DraggedItems::for_node(state.clone(), first, true)
         });
+        let dragged = |cx: &mut TestAppContext| cx.update(|cx| drag.reordered_folder(cx));
+        let first = dragged(cx).unwrap();
+        assert!(state.update(cx, |state, cx| state.move_folder(first, 3, cx)));
+        assert_eq!(state.read_with(cx, |s, _| folders(s)), ["b", "c", "a"]);
+        assert_eq!(dragged(cx), None, "b now has the id a had");
     }
 }

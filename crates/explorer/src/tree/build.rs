@@ -12,7 +12,7 @@ use std::sync::Arc;
 use fixedbitset::FixedBitSet;
 
 use super::names::{NameArena, extension_of};
-use super::{Folder, Kind, Tree, TreeError, canonical_order, to_u32};
+use super::{Folder, Kind, Tree, TreeError, canonical_order, next_stamp, to_u32};
 use crate::NodeId;
 use crate::bits::Ranks;
 use crate::parallel::sort_each;
@@ -217,6 +217,7 @@ impl RawTree {
 
         let (child_start, child_ids) = children_by_id(&parent);
         let tree = Tree {
+            stamp: next_stamp(),
             folders: Box::new([Folder {
                 partial: false,
                 top: NodeId::ROOT,

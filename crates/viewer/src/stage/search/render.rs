@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use explorer::{Check, KindFilter, NodeId, format_size};
+use explorer::{Check, HeldNode, KindFilter, format_size};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState, RoleOverride};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
@@ -1499,7 +1499,6 @@ impl StageSearch {
         Pass {
             ring: self.ring && self.focus_handle.is_focused(window),
             any_selected: state.selected_count() > 0,
-            generation: state.staged().0,
             roots: state.root_folders(),
             state: self.state.clone(),
         }
@@ -1580,7 +1579,6 @@ impl StageSearch {
                 stack: role,
                 audition: audition_state,
                 scrub_index,
-                generation: pass.generation,
                 node_info,
                 roots: &pass.roots,
                 state_entity: &pass.state,
@@ -1629,7 +1627,6 @@ impl StageSearch {
                 show_similar,
                 stack: role,
                 audition: audition_state,
-                generation: pass.generation,
                 node_info,
                 roots: &pass.roots,
                 state_entity: &pass.state,
@@ -1638,11 +1635,12 @@ impl StageSearch {
         ))
     }
 
-    fn node_check_info(&self, path: &Path, cx: &App) -> Option<(NodeId, Check)> {
+    fn node_check_info(&self, path: &Path, cx: &App) -> Option<(HeldNode, Check)> {
         let state = self.state.read(cx);
         let explorer = state.explorer()?;
-        let id = explorer.tree().find_abs(path)?;
-        Some((id, explorer.check(id)))
+        let tree = explorer.tree();
+        let id = tree.find_abs(path)?;
+        Some((tree.hold(id), explorer.check(id)))
     }
 
     fn render_grid_card(ctx: CardCtx<'_>, cx: &Context<Self>) -> AnyElement {
@@ -1654,14 +1652,13 @@ impl StageSearch {
         let caption = render_card_caption(name.clone(), parent, badge, cx);
         let menu_state = ctx.state_entity.clone();
         let menu_search = cx.entity();
-        let menu_node = ctx.node_info.map(|(id, _)| (id, ctx.generation));
+        let menu_node = ctx.node_info.map(|(node, _)| node);
         let menu_path = ctx.hit.path;
         let drag = menu_path.is_absolute().then(|| {
             crate::drag::DraggedItems::for_search_hit(
                 menu_state.clone(),
-                ctx.generation,
                 menu_path.clone(),
-                ctx.node_info.map(|(id, _)| id),
+                menu_node,
             )
         });
 
@@ -1707,7 +1704,6 @@ impl StageSearch {
                 state,
                 ctx.reveal_check,
                 ctx.state_entity.clone(),
-                ctx.generation,
                 id,
                 cx,
             )
@@ -1725,14 +1721,13 @@ impl StageSearch {
             .map(|snip| format!("L{} · {}", snip.line, snip.text.trim()));
         let menu_state = ctx.state_entity.clone();
         let menu_search = cx.entity();
-        let menu_node = ctx.node_info.map(|(id, _)| (id, ctx.generation));
+        let menu_node = ctx.node_info.map(|(node, _)| node);
         let menu_path = ctx.hit.path;
         let drag = menu_path.is_absolute().then(|| {
             crate::drag::DraggedItems::for_search_hit(
                 menu_state.clone(),
-                ctx.generation,
                 menu_path.clone(),
-                ctx.node_info.map(|(id, _)| id),
+                menu_node,
             )
         });
         let hover = theme
@@ -1814,7 +1809,6 @@ fn render_list_size(size: u64, cx: &Context<StageSearch>) -> impl IntoElement {
 struct Pass {
     ring: bool,
     any_selected: bool,
-    generation: u64,
     roots: Vec<PathBuf>,
     state: gpui_kit::Entity<crate::state::AppState>,
 }
@@ -1891,8 +1885,7 @@ struct CardCtx<'a> {
     stack: SlotRole,
     audition: Option<CardAudition>,
     scrub_index: Option<usize>,
-    generation: u64,
-    node_info: Option<(NodeId, Check)>,
+    node_info: Option<(HeldNode, Check)>,
     roots: &'a [PathBuf],
     state_entity: &'a gpui_kit::Entity<crate::state::AppState>,
 }
@@ -1906,8 +1899,7 @@ struct RowCtx<'a> {
     show_similar: bool,
     stack: SlotRole,
     audition: Option<CardAudition>,
-    generation: u64,
-    node_info: Option<(NodeId, Check)>,
+    node_info: Option<(HeldNode, Check)>,
     roots: &'a [PathBuf],
     state_entity: &'a gpui_kit::Entity<crate::state::AppState>,
 }
@@ -1921,7 +1913,6 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
             check,
             ctx.reveal_check,
             ctx.state_entity.clone(),
-            ctx.generation,
             id,
             cx,
         )
@@ -2204,14 +2195,12 @@ fn build_hit_context_menu(
     menu: gpui_kit::component::menu::PopupMenu,
     state: &gpui_kit::Entity<crate::state::AppState>,
     search: &gpui_kit::Entity<StageSearch>,
-    node: Option<(NodeId, u64)>,
+    node: Option<HeldNode>,
     path: &Path,
     cx: &App,
 ) -> gpui_kit::component::menu::PopupMenu {
     let menu = match node {
-        Some((id, gen_id)) => {
-            crate::context_menu::build_node_menu(menu, state, gen_id, id, None, cx)
-        }
+        Some(node) => crate::context_menu::build_node_menu(menu, state, node, None, cx),
         None => crate::context_menu::build_path_menu(menu, state, path.to_path_buf()),
     };
     append_steering_menu_items(menu, search, path)
@@ -2747,8 +2736,7 @@ fn render_hit_checkbox(
     check: Check,
     show: bool,
     state: gpui_kit::Entity<crate::state::AppState>,
-    generation: u64,
-    node_id: NodeId,
+    node: HeldNode,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -2773,7 +2761,7 @@ fn render_hit_checkbox(
         .tab_stop(false)
         .on_change(move |_, _, _, cx| {
             cx.stop_propagation();
-            state.update(cx, |s, cx| s.toggle_check_node(generation, node_id, cx));
+            state.update(cx, |s, cx| s.toggle_check_node(node, cx));
         })
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             cx.stop_propagation();

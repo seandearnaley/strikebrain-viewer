@@ -432,7 +432,6 @@ fn sort_button(sort: Sort, show_label: bool, state: Entity<AppState>) -> impl In
 #[derive(Clone, Copy)]
 pub(super) struct DetailsRow {
     pub(super) id: NodeId,
-    pub(super) generation: u64,
     pub(super) columns: Columns,
     pub(super) focused: bool,
 }
@@ -446,11 +445,11 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
 ) -> impl IntoElement + use<F> {
     let DetailsRow {
         id,
-        generation,
         columns,
         focused,
     } = row;
     let tree = e.tree();
+    let node = tree.hold(id);
     let menu_state = state.clone();
     let name = tree.name(id).to_owned();
     let ext = tree.extension(id);
@@ -468,7 +467,7 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     let muted = cx.theme().muted_foreground;
     let hover = cx.theme().muted;
     let drag = (tree.is_joined() || tree.root_path().is_absolute())
-        .then(|| crate::drag::DraggedItems::for_node(state.clone(), generation, id, false));
+        .then(|| crate::drag::DraggedItems::for_node(state.clone(), node, false));
     columns::line()
         .id(("folder-entry", id.index()))
         .test_support()
@@ -514,7 +513,7 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
                 .external_drag_payload(crate::drag::external_payload)
         })
         .context_menu(move |menu, _, cx| {
-            crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
+            crate::context_menu::build_node_menu(menu, &menu_state, node, None, cx)
         })
 }
 

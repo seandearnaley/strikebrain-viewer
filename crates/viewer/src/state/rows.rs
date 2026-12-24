@@ -1,21 +1,12 @@
 //! Moving over the rows: pointer presses on drawn rows, keyboard focus,
 //! opening and closing folders, and the sort.
 
-use explorer::{NodeId, SortKey};
+use explorer::{HeldNode, NodeId, SortKey};
 use gpui_kit::Context;
 
 use super::{AppState, DrawnRow, Motion, RowAction, StateEvent};
 
 impl AppState {
-    /// The row at `ix`, showing `id`, as the frame being drawn shows it.
-    pub(crate) fn drawn_row(&self, ix: usize, id: NodeId) -> DrawnRow {
-        DrawnRow {
-            tree: self.tree_generation,
-            ix,
-            id,
-        }
-    }
-
     /// A press on a drawn row: focuses the row, then does `action` on it.
     /// Does nothing and returns false when the row is no longer on screen
     /// as it was drawn: the tree was replaced, or the rows changed under it.
@@ -25,36 +16,36 @@ impl AppState {
         action: RowAction,
         cx: &mut Context<Self>,
     ) -> bool {
-        let still_drawn = row.tree == self.tree_generation
-            && self
-                .explorer
-                .as_ref()
-                .is_some_and(|explorer| explorer.rows().get(row.ix) == Some(&row.id));
-        if !still_drawn {
+        let explorer = self.explorer.as_ref();
+        let drawn_there = explorer.and_then(|explorer| {
+            let id = explorer.tree().node(row.node)?;
+            (explorer.rows().get(row.ix) == Some(&id)).then_some(id)
+        });
+        let Some(id) = drawn_there else {
             return false;
-        }
+        };
         let previous_focus = self.focus;
-        self.use_browsed_row(row.id);
-        self.set_focus(row.id, row.ix);
+        self.use_browsed_row(id);
+        self.set_focus(id, row.ix);
         match action {
             RowAction::Show => {
-                self.selection_anchor = Some(row.id);
-                self.show(row.id, cx);
+                self.selection_anchor = Some(id);
+                self.show(id, cx);
             }
             RowAction::Open => {
-                self.selection_anchor = Some(row.id);
-                self.open_row(row.id, cx);
+                self.selection_anchor = Some(id);
+                self.open_row(id, cx);
             }
             RowAction::ToggleCheck => {
-                self.selection_anchor = Some(row.id);
-                self.toggle_check(row.id, cx);
+                self.selection_anchor = Some(id);
+                self.toggle_check(id, cx);
             }
             RowAction::RangeCheck => {
-                let anchor = self.selection_anchor.or(previous_focus).unwrap_or(row.id);
-                self.range_check(anchor, row.id, cx);
+                let anchor = self.selection_anchor.or(previous_focus).unwrap_or(id);
+                self.range_check(anchor, id, cx);
             }
-            RowAction::ToggleOpen => self.toggle_folder(row.id, cx),
-            RowAction::Remove => self.remove_folder(row.id, cx),
+            RowAction::ToggleOpen => self.toggle_folder(id, cx),
+            RowAction::Remove => self.remove_folder(id, cx),
         }
         cx.notify();
         true
@@ -173,11 +164,11 @@ impl AppState {
         }
     }
 
-    /// Opens `id` and every readable folder under it, guarded by tree generation.
-    pub(crate) fn expand_subtree(&mut self, generation: u64, id: NodeId, cx: &mut Context<Self>) {
-        if generation != self.tree_generation {
+    /// Opens `node` and every readable folder under it.
+    pub(crate) fn expand_subtree(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        let Some(id) = self.on_screen(node) else {
             return;
-        }
+        };
         if let Some(explorer) = self.explorer.as_mut() {
             explorer.expand_subtree(id);
             self.read_open_directory(id);
@@ -185,28 +176,21 @@ impl AppState {
         }
     }
 
-    /// Closes `id` and every folder under it, guarded by tree generation.
-    pub(crate) fn collapse_subtree(&mut self, generation: u64, id: NodeId, cx: &mut Context<Self>) {
-        if generation != self.tree_generation {
+    /// Closes `node` and every folder under it.
+    pub(crate) fn collapse_subtree(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        let Some(id) = self.on_screen(node) else {
             return;
-        }
+        };
         if let Some(explorer) = self.explorer.as_mut() {
             explorer.collapse_subtree(id);
             self.rows_replaced(cx);
         }
     }
 
-    /// Removes a top-level folder or standalone file, guarded by tree generation.
-    pub(crate) fn remove_folder_checked(
-        &mut self,
-        generation: u64,
-        id: NodeId,
-        cx: &mut Context<Self>,
-    ) {
-        if generation != self.tree_generation {
-            return;
+    pub(crate) fn remove_held_folder(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        if let Some(id) = self.on_screen(node) {
+            self.remove_folder(id, cx);
         }
-        self.remove_folder(id, cx);
     }
 
     /// The active sort order.

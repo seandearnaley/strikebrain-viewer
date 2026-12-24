@@ -29,16 +29,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use explorer::{Explorer, IdMap, KindFilter, NodeId, Sort, Tree};
+use explorer::{Explorer, HeldNode, IdMap, KindFilter, NodeId, Sort, Tree};
 use gpui_kit::component::history::History;
 use gpui_kit::{Context, EventEmitter, Result, Task};
 
 use crate::persist::{SavedConcept, SavedSmartView, SavedView};
 use folders::{AskedFiles, Folder, PendingOpens, Places};
-pub(crate) use gallery::{DrawnTile, TileMotion, clamp_tile_size, tile_after};
 pub use gallery::{
     FolderLayout, StageView, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
 };
+pub(crate) use gallery::{TileMotion, clamp_tile_size, tile_after};
 use history::{Record, Step};
 use restore::Pending;
 use watch::Watching;
@@ -109,15 +109,14 @@ pub(crate) enum Motion {
     Last,
 }
 
-/// A row as one frame drew it: which tree, where, and which node. Input
-/// reaches a frame's listeners before the next frame is drawn, so by then
-/// the rows or the whole tree may have changed; [`AppState`] acts on a drawn
-/// row only while it is still that row.
+/// A row as one frame drew it: where, and which node. Input reaches a
+/// frame's listeners before the next frame is drawn, so by then the rows may
+/// have changed; [`AppState`] acts on a drawn row only while it is still
+/// that row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DrawnRow {
-    tree: u64,
-    ix: usize,
-    id: NodeId,
+    pub(crate) ix: usize,
+    pub(crate) node: HeldNode,
 }
 
 /// What a pointer press or an assistive-technology action asks of a row.
@@ -605,6 +604,14 @@ impl AppState {
             focus_before: before.focus,
         });
         cx.notify();
+    }
+
+    pub(crate) fn current_node(&self) -> Option<(&Explorer, NodeId)> {
+        self.explorer.as_ref().zip(self.current)
+    }
+
+    fn on_screen(&self, node: HeldNode) -> Option<NodeId> {
+        self.explorer.as_ref()?.tree().node(node)
     }
 
     /// Call whenever the tree on screen is replaced or removed.
