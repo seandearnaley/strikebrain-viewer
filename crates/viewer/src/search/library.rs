@@ -99,6 +99,7 @@ pub(crate) enum IndexPhase {
 
 pub(crate) struct Progress {
     pub encoded_delta: usize,
+    pub slab_changed: bool,
     pub timing: Option<BatchTiming>,
     pub phase: IndexPhase,
     pub counts: Results,
@@ -116,6 +117,7 @@ pub(crate) enum ReconcileDelta {
 }
 
 struct BuildCtx<'a> {
+    store: &'a Path,
     tree: &'a Tree,
     top: NodeId,
     root: &'a Path,
@@ -129,9 +131,12 @@ struct BuildCtx<'a> {
     log: &'a Journal,
     query: Query,
     encoded_since_publish: usize,
+    slab_changed_since_publish: bool,
     pending_timing: Option<BatchTiming>,
     last_phase: IndexPhase,
     changes: Vec<Entry>,
+    slab_batch: Vec<Entry>,
+    committed_paths: Vec<PathBuf>,
     pending_writes: usize,
     last_commit: Instant,
     last_publish: Instant,
@@ -195,6 +200,7 @@ impl BuildCtx<'_> {
         self.last_phase = phase.clone();
         publish(Progress {
             encoded_delta: std::mem::take(&mut self.encoded_since_publish),
+            slab_changed: std::mem::take(&mut self.slab_changed_since_publish),
             timing: self.pending_timing.take(),
             phase,
             counts,
@@ -204,11 +210,20 @@ impl BuildCtx<'_> {
         self.last_publish = Instant::now();
     }
 
+    fn flush_slab_batch(&mut self) {
+        if self.slab_batch.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.slab_batch);
+        super::slab_cache::record_commits(self.store, self.settings.profile, self.root, &batch);
+    }
+
     fn maybe_commit(&mut self, db: &mut Index) -> Result<()> {
         if self.pending_writes >= COMMIT_BATCH_FILES
             || self.last_commit.elapsed() >= COMMIT_BATCH_MAX_AGE
         {
             db.commit_batch()?;
+            self.flush_slab_batch();
             db.begin_batch()?;
             self.pending_writes = 0;
             self.last_commit = Instant::now();
@@ -245,8 +260,15 @@ impl BuildCtx<'_> {
     }
 
     fn record_entry(&mut self, entry: Entry) {
+        self.slab_changed_since_publish = true;
+        if self.committed_paths.len() <= graph::INCREMENTAL_NEIGHBOR_MAX {
+            self.committed_paths.push(entry.hit.path.clone());
+        }
         if self.listening.load(Ordering::Relaxed) {
+            self.slab_batch.push(entry.clone());
             self.changes.push(entry);
+        } else {
+            self.slab_batch.push(entry);
         }
     }
 
@@ -262,6 +284,7 @@ impl BuildCtx<'_> {
         // Commit open batch writes first so per-segment `partial_text` checkpoints
         // commit immediately on disk and survive mid-file pause/resume.
         db.commit_batch()?;
+        self.flush_slab_batch();
         self.pending_writes = 0;
         self.last_commit = Instant::now();
 
@@ -317,6 +340,7 @@ impl BuildCtx<'_> {
                             counts: inventory.processing(&self.query, file_name, d, t),
                             changes: std::mem::take(&mut self.changes),
                             encoded_delta: std::mem::take(&mut self.encoded_since_publish),
+                            slab_changed: std::mem::take(&mut self.slab_changed_since_publish),
                             timing: self.pending_timing.take(),
                             phase,
                             removed: Vec::new(),
@@ -343,6 +367,7 @@ impl BuildCtx<'_> {
                 infer_ms: elapsed,
             });
             self.record_entry(entry);
+            self.flush_slab_batch();
         }
         Ok(())
     }
@@ -496,6 +521,7 @@ impl BuildCtx<'_> {
         // Release SQLite's `BEGIN IMMEDIATE` write lock before performing disk
         // decoding and HTTP inference so Atlas / Search never contend on SQLite.
         db.commit_batch()?;
+        self.flush_slab_batch();
         self.pending_writes = 0;
         self.last_commit = Instant::now();
 
@@ -604,6 +630,7 @@ impl BuildCtx<'_> {
             }
         }
         db.commit_batch()?;
+        self.flush_slab_batch();
         self.pending_writes = 0;
         self.last_commit = Instant::now();
         Ok(committed)
@@ -669,6 +696,7 @@ impl BuildCtx<'_> {
     ) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
         db.commit_batch()?;
+        self.flush_slab_batch();
         self.pending_writes = 0;
         self.last_commit = Instant::now();
 
@@ -895,6 +923,7 @@ pub(crate) fn build(
             Inventory::for_source(tree, top, store, log, cancel, |scanned, total| {
                 publish(Progress {
                     encoded_delta: 0,
+                    slab_changed: false,
                     timing: None,
                     phase: IndexPhase::Scanning { scanned, total },
                     counts: Results {
@@ -910,6 +939,7 @@ pub(crate) fn build(
         counts.complete = false;
         publish(Progress {
             encoded_delta: 0,
+            slab_changed: false,
             timing: None,
             phase: IndexPhase::Checking,
             counts,
@@ -919,6 +949,7 @@ pub(crate) fn build(
 
         db.begin_batch()?;
         let mut ctx = BuildCtx {
+            store,
             tree,
             top,
             root,
@@ -932,15 +963,19 @@ pub(crate) fn build(
             log,
             query: query.clone(),
             encoded_since_publish: 0,
+            slab_changed_since_publish: false,
             pending_timing: None,
             last_phase: IndexPhase::Checking,
             changes: Vec::new(),
+            slab_batch: Vec::new(),
+            committed_paths: Vec::new(),
             pending_writes: 0,
             last_commit: Instant::now(),
             last_publish: Instant::now(),
         };
         ctx.drain_inventory(&mut db, &warm, &mut inventory, &mut publish)?;
         db.commit_batch()?;
+        ctx.flush_slab_batch();
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
         std::fs::read_dir(root)?;
         finalize_build(store, root, db, &inventory, ctx, &mut publish)
@@ -968,21 +1003,33 @@ fn finalize_build(
     };
     let refresh = db.wants_graph(graph::MAX_EAGER_GRAPH_FILES)?;
     drop(db);
-    if refresh
-        && !ctx.cancel.load(Ordering::Relaxed)
-        && let Err(error) =
+    super::slab_cache::record_pruned(store, ctx.settings.profile, root, &removed);
+    if refresh && !ctx.cancel.load(Ordering::Relaxed) {
+        let outcome = if removed.is_empty() && !ctx.committed_paths.is_empty() {
+            graph::update_root_neighbors_incremental(
+                store,
+                ctx.settings.profile,
+                root,
+                &ctx.committed_paths,
+                ctx.cancel,
+            )
+        } else {
             graph::refresh_root_neighbors(store, ctx.settings.profile, root, ctx.cancel)
-    {
-        ctx.log
-            .event("graph_failed", json!({"error": format!("{error:#}")}))?;
+        };
+        if let Err(error) = outcome {
+            ctx.log
+                .event("graph_failed", json!({"error": format!("{error:#}")}))?;
+        }
     }
     let counts = inventory.results(&ctx.query);
     ctx.log.event(
         "index_summary",
         json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
     )?;
+    let slab_changed = ctx.slab_changed_since_publish || !removed.is_empty();
     publish(Progress {
         encoded_delta: ctx.encoded_since_publish,
+        slab_changed,
         timing: ctx.pending_timing.take(),
         phase: IndexPhase::Finalizing,
         counts,

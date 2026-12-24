@@ -456,13 +456,13 @@ impl AtlasView {
                     }
                 }
             }
-            IndexEvent::Committed(entries) if !entries.is_empty() => {
+            IndexEvent::IndexMoved
+            | IndexEvent::Reconciled(crate::search::library::ReconcileDelta::ReloadAll) => {
                 self.invalidate_index(cx);
             }
-            IndexEvent::Reconciled(_) => {
-                self.invalidate_index(cx);
-            }
-            _ => {}
+            IndexEvent::Committed(_)
+            | IndexEvent::Reconciled(crate::search::library::ReconcileDelta::Pruned(_))
+            | IndexEvent::StopSearch(_) => {}
         }
     }
 

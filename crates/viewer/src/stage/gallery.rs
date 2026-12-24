@@ -371,11 +371,17 @@ impl Gallery {
                     self.invalidate_centroids(cx);
                 }
             }
-            crate::explorer_panel::IndexEvent::Committed(_)
-            | crate::explorer_panel::IndexEvent::Reconciled(_) => {
+            crate::explorer_panel::IndexEvent::IndexMoved
+            | crate::explorer_panel::IndexEvent::Reconciled(
+                crate::search::library::ReconcileDelta::ReloadAll,
+            ) => {
                 self.invalidate_centroids(cx);
             }
-            crate::explorer_panel::IndexEvent::StopSearch(_) => {}
+            crate::explorer_panel::IndexEvent::Committed(_)
+            | crate::explorer_panel::IndexEvent::Reconciled(
+                crate::search::library::ReconcileDelta::Pruned(_),
+            )
+            | crate::explorer_panel::IndexEvent::StopSearch(_) => {}
         }
     }
 

@@ -397,6 +397,13 @@ pub(crate) struct VectorSlab {
     live_vectors: usize,
 }
 
+pub(crate) struct SlabFileSegments {
+    pub size: u64,
+    pub modified: i64,
+    pub vectors: Vec<f16>,
+    pub spans: Vec<SegmentSpan>,
+}
+
 impl VectorSlab {
     /// Builds a slab from an iterator of [`Entry`] values, deduplicating by path.
     pub(crate) fn from_entries(entries: impl IntoIterator<Item = Entry>) -> Self {
@@ -874,9 +881,20 @@ impl VectorSlab {
     /// by path for kNN graph construction, duplicate clustering, topic grouping,
     /// and 2D Atlas projection.
     pub(crate) fn centroid_items(&self) -> Vec<CentroidItem> {
+        self.centroid_items_matching(|_| true)
+    }
+
+    pub(crate) fn centroid_items_in_scope(&self, scope: &Path) -> Vec<CentroidItem> {
+        self.centroid_items_matching(|path| path.starts_with(scope))
+    }
+
+    fn centroid_items_matching(&self, predicate: impl Fn(&Path) -> bool) -> Vec<CentroidItem> {
         let mut items = Vec::with_capacity(self.positions.len());
         let mut scratch = [0.0_f32; WIDTH];
         for (idx, record) in self.files.iter().enumerate() {
+            if !predicate(&record.hit.path) {
+                continue;
+            }
             let c_start = idx * WIDTH;
             let c_slice = &self.centroids[c_start..c_start + WIDTH];
             c_slice.convert_to_f32_slice(&mut scratch);
@@ -891,6 +909,48 @@ impl VectorSlab {
         }
         items.sort_by(|a, b| a.path.cmp(&b.path));
         items
+    }
+
+    pub(crate) fn entries_in_scope(&self, scope: &Path) -> Vec<Entry> {
+        let mut out = Vec::with_capacity(self.files.len());
+        for record in &self.files {
+            if !record.hit.path.starts_with(scope) {
+                continue;
+            }
+            let start = record.vec_start * WIDTH;
+            let end = (record.vec_start + record.vec_count) * WIDTH;
+            out.push(Entry {
+                hit: record.hit.clone(),
+                vectors: self.vectors[start..end].to_vec(),
+                spans: record.spans.clone(),
+            });
+        }
+        out
+    }
+
+    pub(crate) fn file_segments(&self, path: &Path) -> Option<SlabFileSegments> {
+        let &file_idx = self.positions.get(path)?;
+        let record = self.files.get(file_idx)?;
+        if record.vec_count == 0 {
+            return None;
+        }
+        let start = record.vec_start * WIDTH;
+        let end = (record.vec_start + record.vec_count) * WIDTH;
+        Some(SlabFileSegments {
+            size: record.hit.size,
+            modified: record.hit.modified,
+            vectors: self.vectors[start..end].to_vec(),
+            spans: record.spans.clone(),
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.vectors.len() * size_of::<f16>()
+            + self.centroids.len() * size_of::<f16>()
+            + self.codes.len() * size_of::<BinaryCode>()
+            + self.vec_owner.len() * size_of::<u32>()
+            + self.files.len() * 160
     }
 
     #[cfg(test)]
