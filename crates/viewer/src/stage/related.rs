@@ -76,6 +76,8 @@ pub(super) struct RelatedQuery {
 pub(crate) struct RelatedRail {
     state: Entity<AppState>,
     target: Option<Arc<Path>>,
+    active_moment: Option<SharedString>,
+    last_moment_bucket: Option<(Arc<Path>, u64)>,
     hits: Vec<Hit>,
     loading: bool,
     generation: u64,
@@ -111,6 +113,8 @@ impl RelatedRail {
         Self {
             state,
             target: None,
+            active_moment: None,
+            last_moment_bucket: None,
             hits: Vec::new(),
             loading: false,
             generation: 0,
@@ -129,6 +133,8 @@ impl RelatedRail {
         }
         self.generation += 1;
         self.target = None;
+        self.active_moment = None;
+        self.last_moment_bucket = None;
         self.hits.clear();
         self.loading = false;
         self.load = None;
@@ -156,6 +162,8 @@ impl RelatedRail {
         self.generation += 1;
         let gen_id = self.generation;
         self.target = Some(Arc::clone(&path));
+        self.active_moment = None;
+        self.last_moment_bucket = None;
         self.hits.clear();
         self.stop_thumbs();
         let Some(store) = query.store else {
@@ -197,6 +205,80 @@ impl RelatedRail {
         });
         self.load = Some(NeighborLoad { _task: task, stop });
         cx.notify();
+    }
+
+    /// Re-ranks related neighbors live for the active playback timestamp or scroll fraction.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "coarse bucket key for 2-second / 5%-scroll live companion debounce"
+    )]
+    pub(crate) fn sync_moment(
+        &mut self,
+        path: &Arc<Path>,
+        moment: search::slab_cache::MomentQuery,
+        query: RelatedQuery,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.target.as_deref() != Some(path.as_ref()) {
+            return;
+        }
+        let bucket = match moment {
+            search::slab_cache::MomentQuery::TimeMs(ms) => ms / 2_000,
+            search::slab_cache::MomentQuery::Fraction(f) => {
+                1_000_000 + (f.clamp(0.0, 1.0) * 20.0).round() as u64
+            }
+        };
+        if self
+            .last_moment_bucket
+            .as_ref()
+            .is_some_and(|(p, b)| p.as_ref() == path.as_ref() && *b == bucket)
+        {
+            return;
+        }
+        self.last_moment_bucket = Some((Arc::clone(path), bucket));
+        let Some(store) = query.store else {
+            return;
+        };
+        let profile = query.profile;
+        let roots = query.roots;
+        self.generation += 1;
+        let gen_id = self.generation;
+        let stop = Arc::new(AtomicBool::new(false));
+        let query_path = Arc::clone(path);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    search::slab_cache::related_hits_for_moment(
+                        &store,
+                        profile,
+                        &roots,
+                        &query_path,
+                        moment,
+                        0.15,
+                        RELATED_LIMIT,
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .await;
+            let _alive = this.update_in(cx, |this, window, cx| {
+                if this.generation != gen_id {
+                    return;
+                }
+                this.load = None;
+                if let Some((hits, label)) = outcome {
+                    this.active_moment = label.map(SharedString::from);
+                    if !hits.is_empty() {
+                        this.hits = hits;
+                        this.pump_thumbs(window, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        });
+        self.load = Some(NeighborLoad { _task: task, stop });
     }
 
     fn stop_thumbs(&mut self) {
@@ -333,7 +415,24 @@ impl RelatedRail {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .child("Related"),
-                    ),
+                    )
+                    .when_some(self.active_moment.clone(), |row, moment| {
+                        row.child(
+                            div()
+                                .id("related-moment-badge")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(moment.clone())
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme.primary.opacity(0.14))
+                                .font_features(TABULAR_FIGURES.clone())
+                                .text_size(px(10.))
+                                .text_color(theme.primary)
+                                .child(moment),
+                        )
+                    }),
             )
             .child(
                 h_flex()

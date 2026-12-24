@@ -169,6 +169,11 @@ impl VideoView {
         }
     }
 
+    pub(crate) fn active_playback_ms(&self) -> Option<(Arc<Path>, u64)> {
+        let path = self.path.as_ref()?;
+        Some((Arc::clone(path), self.current_position_ms()))
+    }
+
     fn release_frames(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.preview.take() {
             for frame in old.frames {

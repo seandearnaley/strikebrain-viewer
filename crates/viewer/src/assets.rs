@@ -39,7 +39,9 @@ icon_assets!(
         Layers,
         Image,
         Clipboard,
-        BrainCircuit
+        BrainCircuit,
+        Crop,
+        Scissors
     ]
 );
 
