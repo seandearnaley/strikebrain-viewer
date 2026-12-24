@@ -25,7 +25,7 @@ lint: comments
     {{ if os() == "macos" { "cargo clippy -p viewer --test shots" } else { "" } }}
 
 # Lines of Rust that hold a comment. It only goes down.
-comment_budget := "8521"
+comment_budget := "8499"
 
 # Fails when the Rust sources hold more comments than `comment_budget`, or fewer until it is lowered.
 comments:
@@ -128,7 +128,14 @@ fetch-llama:
     #!/usr/bin/env bash
     set -euo pipefail
     out="target/llama/b13591"
-    if [ -x "$out/llama-server" ] && [ -e "$out/libggml-metal.1.dylib" ]; then
+    manifest="target/llama/b13591.sha256"
+    if [ -f "$manifest" ] \
+        && [ -x "$out/llama-server" ] \
+        && [ -e "$out/libggml-metal.1.dylib" ] \
+        && grep -q '  llama-server$' "$manifest" \
+        && grep -q '  libggml-metal\.1\.dylib$' "$manifest" \
+        && grep -q '  LICENSE$' "$manifest" \
+        && (cd "$out" && shasum -a 256 -c ../b13591.sha256 > /dev/null 2>&1); then
         exit 0
     fi
     url="https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-macos-arm64.tar.gz"
@@ -139,7 +146,7 @@ fetch-llama:
     echo "$sha  $work/llama.tgz" | shasum -a 256 -c -
     tar -xzf "$work/llama.tgz" -C "$work"
     src="$work/llama-b13591"
-    rm -rf "$out"
+    rm -rf "$out" "$manifest"
     mkdir -p "$out"
     cp -a \
         "$src/llama-server" \
@@ -150,13 +157,22 @@ fetch-llama:
         "$src"/libggml*.dylib \
         "$src/LICENSE" \
         "$out/"
+    (cd "$out" && LC_ALL=C shasum -a 256 -- *) > "$work/b13591.sha256"
+    mv "$work/b13591.sha256" "$manifest"
 
 [linux]
 fetch-llama:
     #!/usr/bin/env bash
     set -euo pipefail
     out="target/llama/b13591"
-    if [ -x "$out/llama-server" ] && [ -e "$out/libggml-vulkan.so" ]; then
+    manifest="target/llama/b13591.sha256"
+    if [ -f "$manifest" ] \
+        && [ -x "$out/llama-server" ] \
+        && [ -e "$out/libggml-vulkan.so" ] \
+        && grep -q '  llama-server$' "$manifest" \
+        && grep -q '  libggml-vulkan\.so$' "$manifest" \
+        && grep -q '  LICENSE$' "$manifest" \
+        && (cd "$out" && sha256sum -c ../b13591.sha256 > /dev/null 2>&1); then
         exit 0
     fi
     url="https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-ubuntu-vulkan-x64.tar.gz"
@@ -167,7 +183,7 @@ fetch-llama:
     echo "$sha  $work/llama.tgz" | sha256sum -c -
     tar -xzf "$work/llama.tgz" -C "$work"
     src="$work/llama-b13591"
-    rm -rf "$out"
+    rm -rf "$out" "$manifest"
     mkdir -p "$out"
     cp -a \
         "$src/llama-server" \
@@ -178,6 +194,8 @@ fetch-llama:
         "$src"/libggml*.so* \
         "$src/LICENSE" \
         "$out/"
+    (cd "$out" && LC_ALL=C sha256sum -- *) > "$work/b13591.sha256"
+    mv "$work/b13591.sha256" "$manifest"
 
 [windows]
 [extension(".ps1")]
@@ -186,7 +204,30 @@ fetch-llama:
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $true
     $out = Join-Path (Get-Location) 'target\llama\b13591'
-    if ((Test-Path (Join-Path $out 'llama-server.exe')) -and (Test-Path (Join-Path $out 'ggml-vulkan.dll'))) { exit 0 }
+    $manifest = Join-Path (Get-Location) 'target\llama\b13591.sha256'
+    if ((Test-Path $manifest) -and (Test-Path (Join-Path $out 'llama-server.exe')) -and (Test-Path (Join-Path $out 'ggml-vulkan.dll'))) {
+        $lines = Get-Content $manifest | Where-Object { $_.Trim() -ne '' }
+        $valid = ($lines.Count -ge 4)
+        $hasServer = $false
+        $hasVulkan = $false
+        foreach ($line in $lines) {
+            if ($line -match '^([0-9a-f]{64})  (.+)$') {
+                $expectedHash = $Matches[1]
+                $relName = $Matches[2]
+                if ($relName -eq 'llama-server.exe') { $hasServer = $true }
+                if ($relName -eq 'ggml-vulkan.dll') { $hasVulkan = $true }
+                $filePath = Join-Path $out $relName
+                if (!(Test-Path $filePath) -or ((Get-FileHash -Algorithm SHA256 $filePath).Hash.ToLowerInvariant() -ne $expectedHash)) {
+                    $valid = $false
+                    break
+                }
+            } else {
+                $valid = $false
+                break
+            }
+        }
+        if ($valid -and $hasServer -and $hasVulkan) { exit 0 }
+    }
     $url = 'https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-win-vulkan-x64.zip'
     $expected = 'ee319ee4347f85de82fd573bd95b830d840bad110103da71d184f7e4807e0440'
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ("llama-" + [System.Guid]::NewGuid().ToString('N'))
@@ -197,7 +238,7 @@ fetch-llama:
         $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
         if ($actual -ne $expected) { throw "llama.cpp SHA-256 mismatch: got $actual, expected $expected" }
         Expand-Archive -Path $zip -DestinationPath $work -Force
-        Remove-Item -Recurse -Force $out -ErrorAction Ignore
+        Remove-Item -Recurse -Force $out, $manifest -ErrorAction Ignore
         New-Item -ItemType Directory -Force $out | Out-Null
         $patterns = @(
             'llama-server.exe',
@@ -212,6 +253,12 @@ fetch-llama:
         foreach ($pattern in $patterns) {
             Get-ChildItem -Path $work -Filter $pattern -File | Copy-Item -Destination $out
         }
+        $sums = Get-ChildItem -Path $out -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+        }
+        $tmpManifest = Join-Path $work 'b13591.sha256'
+        Set-Content -Path $tmpManifest -Value $sums -Encoding utf8NoBOM
+        Move-Item -Path $tmpManifest -Destination $manifest -Force
     } finally {
         Remove-Item -Recurse -Force $work -ErrorAction Ignore
     }

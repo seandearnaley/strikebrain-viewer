@@ -215,9 +215,12 @@ jobs:
           sudo apt-get install -y ./target/release/bundle/*.deb
           strikebrain-viewer --version | grep -Fx "strikebrain-viewer $VERSION"
           /usr/lib/strikebrain-viewer/llama/llama-server --version
+          test -e /usr/lib/strikebrain-viewer/llama/libggml-vulkan.so
+          ! LD_LIBRARY_PATH=/usr/lib/strikebrain-viewer/llama ldd /usr/lib/strikebrain-viewer/llama/libggml-vulkan.so | grep -q "not found"
           tar -xzf target/release/bundle/*.tar.gz -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/strikebrain-viewer-$VERSION-linux-$(uname -m)/bin/strikebrain-viewer" --version | grep -Fx "strikebrain-viewer $VERSION"
           "$RUNNER_TEMP/strikebrain-viewer-$VERSION-linux-$(uname -m)/lib/strikebrain-viewer/llama/llama-server" --version
+          test -e "$RUNNER_TEMP/strikebrain-viewer-$VERSION-linux-$(uname -m)/lib/strikebrain-viewer/llama/libggml-vulkan.so"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux
@@ -315,6 +318,7 @@ jobs:
           $version
           if ($version.Trim() -cne "strikebrain-viewer $env:VERSION") { throw "unexpected installed version: $version" }
           & "$app\llama\llama-server.exe" --version
+          if (!(Test-Path "$app\llama\ggml-vulkan.dll")) { throw 'installed package is missing ggml-vulkan.dll' }
           $exe.VersionInfo | Format-List ProductName, ProductVersion, FileDescription
           $viewer = Start-Process $exe -PassThru
           try {
@@ -333,6 +337,7 @@ jobs:
           $version = & $portable --version | Out-String
           if ($version.Trim() -cne "strikebrain-viewer $env:VERSION") { throw "unexpected portable version: $version" }
           & (Join-Path $portable.DirectoryName 'llama\llama-server.exe') --version
+          if (!(Test-Path (Join-Path $portable.DirectoryName 'llama\ggml-vulkan.dll'))) { throw 'portable zip is missing ggml-vulkan.dll' }
           $uninstaller = Get-Item "$app\unins000.exe"
           $files = $setup, $exe, $uninstaller, $portable
           $files | ForEach-Object { Get-AuthenticodeSignature $_ } |

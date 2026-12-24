@@ -80,19 +80,17 @@ const MAX_SEED_VIDEO_FRAMES: usize = 6;
 const MAX_SEED_AUDIO_WINDOWS: usize = 6;
 const MAX_SEED_TEXT_PASSAGES: usize = 8;
 
-/// Preferred text passage batch size per `llama-server` request.
 pub(super) const fn passage_batch_size(settings: SearchSettings) -> usize {
     match settings.compute {
-        ComputeMode::Auto => 16,
-        ComputeMode::Cpu => 4,
+        ComputeMode::Auto => 32,
+        ComputeMode::Cpu => 8,
     }
 }
 
-/// Preferred multimodal item batch size (images or audio windows) per request.
 pub(super) const fn media_batch_size(settings: SearchSettings) -> usize {
     match settings.compute {
-        ComputeMode::Auto => 4,
-        ComputeMode::Cpu => 2,
+        ComputeMode::Auto => 8,
+        ComputeMode::Cpu => 4,
     }
 }
 

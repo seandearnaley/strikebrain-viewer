@@ -29,6 +29,8 @@ SignTool=sign
 ; Installed by versions 0.2.0 to 0.3.0, and used by none since. An update
 ; removes only what it is told to.
 Type: files; Name: "{app}\onnxruntime.dll"
+; Prune stale DLLs from previous llama.cpp upgrades before installing the current runtime.
+Type: filesandordirs; Name: "{app}\llama"
 
 [Files]
 ; signonce: with a sign tool, the executable is signed where it lies before

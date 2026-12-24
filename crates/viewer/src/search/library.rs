@@ -12,6 +12,7 @@ use serde_json::json;
 
 use super::Journal;
 use super::actor::{self, Actor, LiveBackend, ModelLoadError};
+use super::backend::ComputeDevice;
 use super::encoder::{self, BatchEncoded, BatchInput, BatchStage, DecodedImageBatch, StageTiming};
 use super::graph;
 use super::hybrid::{self, HybridRequest};
@@ -26,12 +27,8 @@ const TEXT_PULL_BATCH: usize = 16;
 /// Byte cap per cross-file text batch so large 30–64 KB documents commit and
 /// increment progress every ~0.5–1.0 s instead of stalling on 2 MB megabatches.
 const TEXT_BATCH_MAX_BYTES: u64 = 96 * 1024;
-/// Match `media_batch_size(Auto)` so the first batch hits GPU/CPU promptly,
-/// SMB read latency stays bounded, and UI progress updates twice as often.
-const MEDIA_PULL_BATCH: usize = 4;
-/// Images probed per overlapped prefetch window (6 × 4-image GPU micro-batches)
-/// so background SMB/disk decoding stays continuously ahead of Metal/Vulkan.
-const IMAGE_PIPELINE_WINDOW: usize = 24;
+const MEDIA_PULL_BATCH: usize = 8;
+const IMAGE_PIPELINE_WINDOW: usize = 32;
 /// Bounded in-flight pre-decoded image batches between I/O workers and GPU.
 const IMAGE_PREFETCH_SLOTS: usize = 2;
 /// Audio files above this size (~60 s uncompressed WAV or long compressed tracks)
@@ -143,8 +140,11 @@ struct BuildCtx<'a> {
 }
 
 impl BuildCtx<'_> {
-    const fn use_gpu(&self) -> bool {
-        matches!(self.settings.compute, ComputeMode::Auto)
+    fn use_gpu(&self) -> bool {
+        self.actor.active_device().map_or_else(
+            || matches!(self.settings.compute, ComputeMode::Auto),
+            |device| device == ComputeDevice::Gpu,
+        )
     }
 
     fn record_timing(&mut self, sample: BatchTiming) {
@@ -298,12 +298,13 @@ impl BuildCtx<'_> {
             media_vectors_enabled: self.policy.media_vectors_enabled,
         };
         let log = self.log;
-        let use_gpu = self.use_gpu();
+        let actor = Arc::clone(&self.actor);
         let profile_label = self.settings.profile.label();
         let file_name = self.tree.name(id);
         let single_started = Instant::now();
         let outcome = log.processing(relative, || {
             db.checkpoint(&path, media, false, self.policy, |file| {
+                let use_gpu = self.use_gpu();
                 let initial_phase = if self.actor.is_loaded() {
                     IndexPhase::Reading {
                         kind: media,
@@ -320,19 +321,20 @@ impl BuildCtx<'_> {
                     inventory.processing(&self.query, file_name, 0, 0),
                     publish,
                 );
-                let actor = Arc::clone(&self.actor);
+                let actor = Arc::clone(&actor);
                 let cancel = self.cancel;
+                let default_gpu = matches!(self.settings.compute, ComputeMode::Auto);
                 encoder::encode_file(&actor, file, &target, cancel, log, |d, t| {
                     if t == 0 || self.last_publish.elapsed() >= Duration::from_millis(100) {
+                        let gpu = actor
+                            .active_device()
+                            .map_or(default_gpu, |dev| dev == ComputeDevice::Gpu);
                         let phase = if actor.is_loaded() {
-                            IndexPhase::Embedding {
-                                kind: media,
-                                gpu: use_gpu,
-                            }
+                            IndexPhase::Embedding { kind: media, gpu }
                         } else {
                             IndexPhase::LoadingModel {
                                 label: profile_label,
-                                gpu: use_gpu,
+                                gpu,
                             }
                         };
                         self.last_phase = phase.clone();

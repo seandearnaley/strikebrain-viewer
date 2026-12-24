@@ -7,6 +7,7 @@
 //! `libclang` build dependencies, and instant OS RAM/VRAM reclamation when the
 //! worker process terminates on idle timeout or quit.
 
+use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher as _, Hasher as _};
@@ -16,14 +17,13 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
 use fast_image_resize::{FilterType as FirFilter, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder as _, RgbImage};
+use image::RgbImage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -32,6 +32,7 @@ use ureq::Agent;
 use super::{
     BackendCapabilities, ComputeDevice, SearchBackend, WIDTH, format_query, truncate_and_normalize,
 };
+use crate::search::actor::ModelLoadError;
 use crate::search::pack::{self, ComputeMode, SearchSettings};
 
 /// Bundled `llama.cpp` release tag directory used in dev and cache lookups.
@@ -46,10 +47,12 @@ const PATCH_SIZE: usize = 16;
 const POOL_KERNEL: usize = 3;
 const SIDE_MULT: usize = PATCH_SIZE * POOL_KERNEL;
 
-const GPU_TEXT_BATCH: usize = 16;
+const GPU_TEXT_BATCH: usize = 8;
 const CPU_TEXT_BATCH: usize = 4;
-const GPU_MEDIA_BATCH: usize = 4;
+const GPU_MEDIA_BATCH: usize = 2;
 const CPU_MEDIA_BATCH: usize = 2;
+const GPU_SLOTS: usize = 4;
+const CPU_SLOTS: usize = 2;
 
 /// Maximum estimated tokens submitted in a single `/v1/embeddings` HTTP call.
 /// Keeps every request under ~0.2–1.2 s so pause/cancel and interactive search
@@ -114,9 +117,7 @@ fn partition_text_subbatches(
 
 static KEY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Resolves the bundled or developer `llama-server` executable without touching
-/// the network.
-pub(crate) fn resolve_llama_server(store: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_llama_server() -> Result<PathBuf> {
     if let Some(override_path) = std::env::var_os("LLAMA_SERVER_PATH")
         && !override_path.is_empty()
     {
@@ -136,7 +137,6 @@ pub(crate) fn resolve_llama_server(store: &Path) -> Result<PathBuf> {
         #[cfg(target_os = "macos")]
         {
             candidates.push(exe_dir.join(LLAMA_SERVER_BIN));
-            candidates.push(exe_dir.join("../Helpers/llama").join(LLAMA_SERVER_BIN));
         }
         #[cfg(target_os = "linux")]
         {
@@ -145,15 +145,11 @@ pub(crate) fn resolve_llama_server(store: &Path) -> Result<PathBuf> {
                     .join("../lib/strikebrain-viewer/llama")
                     .join(LLAMA_SERVER_BIN),
             );
-            candidates.push(exe_dir.join("llama").join(LLAMA_SERVER_BIN));
-            candidates.push(exe_dir.join(LLAMA_SERVER_BIN));
         }
         #[cfg(target_os = "windows")]
         {
             candidates.push(exe_dir.join("llama").join(LLAMA_SERVER_BIN));
-            candidates.push(exe_dir.join(LLAMA_SERVER_BIN));
         }
-        // Local cargo dev / test layouts (`target/<profile>/...` -> `target/llama/b13591/`).
         for ancestor in exe_dir.ancestors().skip(1).take(6) {
             candidates.push(
                 ancestor
@@ -162,21 +158,6 @@ pub(crate) fn resolve_llama_server(store: &Path) -> Result<PathBuf> {
                     .join(LLAMA_SERVER_BIN),
             );
         }
-    }
-
-    candidates.push(
-        store
-            .join("runtime")
-            .join(LLAMA_VERSION_DIR)
-            .join(LLAMA_SERVER_BIN),
-    );
-    if let Some(dirs) = crate::persist::project_dirs() {
-        candidates.push(
-            dirs.cache_dir()
-                .join("llama")
-                .join(LLAMA_VERSION_DIR)
-                .join(LLAMA_SERVER_BIN),
-        );
     }
 
     if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
@@ -245,13 +226,208 @@ fn local_agent() -> Agent {
         .new_agent()
 }
 
+type ChildHandle = Arc<Mutex<Option<Child>>>;
+
+struct LiveChild {
+    id: u64,
+    key_dir: PathBuf,
+    abort: Arc<AtomicBool>,
+    child: ChildHandle,
+}
+
+static LIVE_CHILDREN: LazyLock<Mutex<Vec<LiveChild>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static LIVE_CHILD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn canonical_dir(dir: &Path) -> PathBuf {
+    explorer::canonical(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn kill_live_entries(filter_dir: Option<&Path>) {
+    let target = filter_dir.map(canonical_dir);
+    let matches: Vec<(Arc<AtomicBool>, ChildHandle)> = {
+        let guard = LIVE_CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .iter()
+            .filter(|entry| target.as_deref().is_none_or(|dir| entry.key_dir == dir))
+            .map(|entry| (Arc::clone(&entry.abort), Arc::clone(&entry.child)))
+            .collect()
+    };
+    for (abort, child_slot) in matches {
+        abort.store(true, Ordering::Relaxed);
+        if let Some(child) = child_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            let _killed = child.kill();
+        }
+    }
+}
+
+pub(crate) fn terminate_store_processes(store: &Path) {
+    kill_live_entries(Some(&store.join("runtime")));
+}
+
+pub(crate) fn terminate_all_processes() {
+    kill_live_entries(None);
+}
+
+fn write_pid_file(dir: &Path, child_pid: u32) -> Option<PathBuf> {
+    fs::create_dir_all(dir).ok()?;
+    let owner_pid = std::process::id();
+    let path = dir.join(format!("llama-pid-{owner_pid}-{child_pid}.txt"));
+    fs::write(&path, format!("{owner_pid}\n{child_pid}\n")).ok()?;
+    Some(path)
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let pid_str = pid.to_string();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(pid_str.as_str()))
+}
+
+#[cfg(unix)]
+fn is_llama_server_process(pid: u32) -> bool {
+    let Ok(output) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .contains("llama-server")
+}
+
+#[cfg(windows)]
+fn is_llama_server_process(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let pid_str = pid.to_string();
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let mut cols = line.split_whitespace();
+        let is_llama = cols
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("llama-server.exe"));
+        is_llama && cols.next() == Some(pid_str.as_str())
+    })
+}
+
+#[cfg(unix)]
+fn terminate_orphan_pid(pid: u32) {
+    let _term = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+fn terminate_orphan_pid(pid: u32) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _kill = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn reap_orphaned_servers(key_dir: &Path) {
+    let Ok(entries) = fs::read_dir(key_dir) else {
+        return;
+    };
+    let current_pid = std::process::id();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(rest) = name
+            .strip_prefix("llama-pid-")
+            .and_then(|s| s.strip_suffix(".txt"))
+            && let Some((owner_s, child_s)) = rest.split_once('-')
+            && let (Ok(owner), Ok(child)) = (owner_s.parse::<u32>(), child_s.parse::<u32>())
+        {
+            if owner == current_pid {
+                continue;
+            }
+            if !process_is_alive(owner) {
+                if is_llama_server_process(child) {
+                    terminate_orphan_pid(child);
+                }
+                let _removed = fs::remove_file(&path);
+            }
+        } else if let Some(rest) = name
+            .strip_prefix("llama-key-")
+            .and_then(|s| s.strip_suffix(".txt"))
+            && let Some((owner_s, _)) = rest.split_once('-')
+            && let Ok(owner) = owner_s.parse::<u32>()
+            && owner != current_pid
+            && !process_is_alive(owner)
+        {
+            let _removed = fs::remove_file(&path);
+        }
+    }
+}
+
 struct ManagedProcess {
-    child: Child,
+    live_id: u64,
+    abort: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
     key_file: PathBuf,
+    pid_file: Option<PathBuf>,
     stderr_tail: Arc<Mutex<String>>,
 }
 
 impl ManagedProcess {
+    fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut guard = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+
     fn stderr_excerpt(&self) -> String {
         let guard = self
             .stderr_tail
@@ -281,9 +457,24 @@ impl ManagedProcess {
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
-        let _killed = self.child.kill();
-        let _reaped = self.child.wait();
+        self.abort.store(true, Ordering::Relaxed);
+        LIVE_CHILDREN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|entry| entry.id != self.live_id);
+        let taken = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut child) = taken {
+            let _killed = child.kill();
+            let _reaped = child.wait();
+        }
         let _removed = fs::remove_file(&self.key_file);
+        if let Some(pid_file) = &self.pid_file {
+            let _removed_pid = fs::remove_file(pid_file);
+        }
     }
 }
 
@@ -372,7 +563,10 @@ fn build_server_command(spec: &SpawnSpec<'_>, port: u16, key_file: &Path) -> Com
     cmd
 }
 
-fn spawn_server(spec: &SpawnSpec<'_>) -> Result<(ManagedProcess, String, String)> {
+fn spawn_server(
+    spec: &SpawnSpec<'_>,
+    abort: Arc<AtomicBool>,
+) -> Result<(ManagedProcess, String, String)> {
     let port = pick_ephemeral_port()?;
     let api_key = generate_api_key();
     let key_file = write_key_file(spec.key_dir, &api_key)?;
@@ -387,6 +581,7 @@ fn spawn_server(spec: &SpawnSpec<'_>) -> Result<(ManagedProcess, String, String)
         }
     };
 
+    let pid_file = write_pid_file(spec.key_dir, child.id());
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     if let Some(stderr) = child.stderr.take() {
         let tail = Arc::clone(&stderr_tail);
@@ -395,9 +590,24 @@ fn spawn_server(spec: &SpawnSpec<'_>) -> Result<(ManagedProcess, String, String)
             .spawn(move || drain_stderr(stderr, &tail));
     }
 
+    let live_id = LIVE_CHILD_ID.fetch_add(1, Ordering::Relaxed);
+    let child_arc = Arc::new(Mutex::new(Some(child)));
+    LIVE_CHILDREN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(LiveChild {
+            id: live_id,
+            key_dir: canonical_dir(spec.key_dir),
+            abort: Arc::clone(&abort),
+            child: Arc::clone(&child_arc),
+        });
+
     let managed = ManagedProcess {
-        child,
+        live_id,
+        abort,
+        child: child_arc,
         key_file,
+        pid_file,
         stderr_tail,
     };
     let base_url = format!("http://127.0.0.1:{port}");
@@ -425,14 +635,17 @@ fn drain_stderr(stderr: std::process::ChildStderr, tail: &Mutex<String>) {
 fn wait_until_ready(
     agent: &Agent,
     base_url: &str,
-    managed: &mut ManagedProcess,
+    managed: &ManagedProcess,
     timeout: Duration,
 ) -> Result<()> {
     let health_url = format!("{base_url}/health");
     let started = Instant::now();
     let gate = (Mutex::new(()), Condvar::new());
     loop {
-        if let Some(status) = managed.child.try_wait()? {
+        if managed.abort.load(Ordering::Relaxed) {
+            bail!("Search runtime unloading");
+        }
+        if let Some(status) = managed.try_wait()? {
             let detail = managed.stderr_excerpt();
             if detail.is_empty() {
                 bail!("llama-server exited early with status {status}");
@@ -482,6 +695,12 @@ struct ServerErrorBody {
     kind: Option<String>,
     n_prompt_tokens: Option<usize>,
     n_ctx: Option<usize>,
+}
+
+enum SinglePostError {
+    Transport(String),
+    ServerRestartable(u16),
+    Fatal(PostError),
 }
 
 enum PostError {
@@ -543,7 +762,7 @@ impl LlamaBackend {
     /// automatically falling back from GPU to CPU when `ComputeMode::Auto`
     /// encounters an unusable GPU driver.
     pub(crate) fn load(store: &Path, settings: SearchSettings) -> Result<Self> {
-        let server_bin = resolve_llama_server(store)?;
+        let server_bin = resolve_llama_server()?;
         let model_path = pack::model_file(store, settings.profile);
         ensure!(
             pack::installed_for(store, settings.profile) && model_path.is_file(),
@@ -554,7 +773,9 @@ impl LlamaBackend {
             settings.media_enabled && pack::media_installed_for(store, settings.profile);
         let mmproj_path = media_ready.then(|| pack::media_file(store, settings.profile));
         let key_dir = store.join("runtime");
+        reap_orphaned_servers(&key_dir);
         let agent = local_agent();
+        let abort = Arc::new(AtomicBool::new(false));
 
         let (process, base_url, api_key, using_gpu) = match settings.compute {
             ComputeMode::Auto => {
@@ -566,14 +787,15 @@ impl LlamaBackend {
                     vision_max_tokens: settings.vision_detail.max_tokens(),
                     use_gpu: true,
                 };
-                match Self::start_and_wait(&agent, &gpu_spec) {
+                match Self::start_and_wait(&agent, &gpu_spec, Arc::clone(&abort)) {
                     Ok((proc, url, key)) => (proc, url, key, true),
                     Err(gpu_err) => {
+                        ensure!(!abort.load(Ordering::Relaxed), "Search runtime unloading");
                         let cpu_spec = SpawnSpec {
                             use_gpu: false,
                             ..gpu_spec
                         };
-                        let (proc, url, key) = Self::start_and_wait(&agent, &cpu_spec)
+                        let (proc, url, key) = Self::start_and_wait(&agent, &cpu_spec, abort)
                             .with_context(|| {
                                 format!("GPU startup failed ({gpu_err:#}) and CPU fallback failed")
                             })?;
@@ -590,7 +812,7 @@ impl LlamaBackend {
                     vision_max_tokens: settings.vision_detail.max_tokens(),
                     use_gpu: false,
                 };
-                let (proc, url, key) = Self::start_and_wait(&agent, &cpu_spec)?;
+                let (proc, url, key) = Self::start_and_wait(&agent, &cpu_spec, abort)?;
                 (proc, url, key, false)
             }
         };
@@ -648,26 +870,34 @@ impl LlamaBackend {
     fn start_and_wait(
         agent: &Agent,
         spec: &SpawnSpec<'_>,
+        abort: Arc<AtomicBool>,
     ) -> Result<(ManagedProcess, String, String)> {
-        let (mut proc, base_url, api_key) = spawn_server(spec)?;
-        wait_until_ready(agent, &base_url, &mut proc, STARTUP_TIMEOUT)?;
+        let (proc, base_url, api_key) = spawn_server(spec, abort)?;
+        wait_until_ready(agent, &base_url, &proc, STARTUP_TIMEOUT)?;
         Ok((proc, base_url, api_key))
     }
 
-    fn child_has_exited(&mut self) -> bool {
+    const fn slots(&self) -> usize {
+        match self.caps.device {
+            ComputeDevice::Gpu => GPU_SLOTS,
+            ComputeDevice::Cpu => CPU_SLOTS,
+        }
+    }
+
+    fn child_has_exited(&self) -> bool {
         self.process
-            .as_mut()
-            .is_some_and(|proc| matches!(proc.child.try_wait(), Ok(Some(_))))
+            .as_ref()
+            .is_some_and(|proc| matches!(proc.try_wait(), Ok(Some(_))))
     }
 
     fn try_restart(&mut self) -> Result<bool> {
         let Some(restart) = &self.restart else {
             return Ok(false);
         };
-        // Drop old child first so its key file and handle are cleaned up.
         self.process = None;
         let spec = restart.as_spawn_spec();
-        let (proc, base_url, api_key) = Self::start_and_wait(&self.agent, &spec)?;
+        let abort = Arc::new(AtomicBool::new(false));
+        let (proc, base_url, api_key) = Self::start_and_wait(&self.agent, &spec, abort)?;
         self.process = Some(proc);
         self.embeddings_url = format!("{base_url}/v1/embeddings");
         self.auth_header = format!("Bearer {api_key}");
@@ -690,77 +920,199 @@ impl LlamaBackend {
         }
     }
 
-    fn post_embeddings_checked(
-        &mut self,
+    fn send_embeddings_once(
+        agent: &Agent,
+        url: &str,
+        auth_header: &str,
         input: &Value,
         expected: usize,
-    ) -> std::result::Result<Vec<Vec<f32>>, PostError> {
+    ) -> std::result::Result<Vec<Vec<f32>>, SinglePostError> {
         let payload = json!({
             "model": "embeddinggemma-2",
             "input": input,
         });
         let body = serde_json::to_vec(&payload)
             .context("Serialize embedding request")
-            .map_err(PostError::Other)?;
+            .map_err(|e| SinglePostError::Fatal(PostError::Other(e)))?;
+        let mut response = agent
+            .post(url)
+            .header("Authorization", auth_header)
+            .header("Content-Type", "application/json")
+            .send(&body)
+            .map_err(|err| SinglePostError::Transport(err.to_string()))?;
+        let status = response.status().as_u16();
+        if status >= 400 {
+            let raw = response.body_mut().read_to_string().unwrap_or_default();
+            return match classify_http_error(status, &raw, expected) {
+                Some(err) => Err(SinglePostError::Fatal(err)),
+                None => Err(SinglePostError::ServerRestartable(status)),
+            };
+        }
+        let mut parsed: EmbeddingResponse =
+            serde_json::from_reader(response.body_mut().as_reader()).map_err(|e| {
+                SinglePostError::Fatal(PostError::Other(anyhow!("Parse embedding response: {e}")))
+            })?;
+        if parsed.data.len() != expected {
+            return Err(SinglePostError::Fatal(PostError::Other(anyhow!(
+                "Embedding server returned {} vectors for {expected} inputs",
+                parsed.data.len()
+            ))));
+        }
+        parsed.data.sort_by_key(|item| item.index);
+        parsed
+            .data
+            .into_iter()
+            .map(|item| truncate_and_normalize(&item.embedding, WIDTH))
+            .collect::<Result<Vec<_>>>()
+            .map_err(|e| SinglePostError::Fatal(PostError::Other(e)))
+    }
+
+    fn post_embeddings_checked(
+        &mut self,
+        input: &Value,
+        expected: usize,
+    ) -> std::result::Result<Vec<Vec<f32>>, PostError> {
         for attempt in 0..2 {
-            let send_res = self
-                .agent
-                .post(&self.embeddings_url)
-                .header("Authorization", &self.auth_header)
-                .header("Content-Type", "application/json")
-                .send(&body);
-            let mut response = match send_res {
-                Ok(resp) => resp,
-                Err(err) => {
+            match Self::send_embeddings_once(
+                &self.agent,
+                &self.embeddings_url,
+                &self.auth_header,
+                input,
+                expected,
+            ) {
+                Ok(vecs) => return Ok(vecs),
+                Err(SinglePostError::Fatal(err)) => return Err(err),
+                Err(SinglePostError::Transport(err)) => {
                     let crashed = self.child_has_exited();
                     if expected > 1 && !crashed {
-                        // A multi-item request timed out or dropped while the
-                        // server is still alive: restart to cancel in-flight GPU
-                        // work and let the caller split/isolate the batch.
-                        let _restarted = self.try_restart();
+                        if let Err(restart_err) = self.try_restart() {
+                            return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
+                                format!("Embedding server restart failed: {restart_err:#}"),
+                            ))));
+                        }
                         return Err(PostError::BatchRetryable(anyhow!(
                             "Embedding batch request failed: {err}"
                         )));
                     }
-                    if attempt == 0 && matches!(self.try_restart(), Ok(true)) {
-                        continue;
+                    if attempt == 0 {
+                        match self.try_restart() {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(restart_err) => {
+                                return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
+                                    format!("Embedding server restart failed: {restart_err:#}"),
+                                ))));
+                            }
+                        }
                     }
                     return Err(PostError::Other(anyhow!("Embedding request failed: {err}")));
                 }
-            };
-            let status = response.status().as_u16();
-            if status >= 400 {
-                let raw = response.body_mut().read_to_string().unwrap_or_default();
-                if let Some(err) = classify_http_error(status, &raw, expected) {
-                    return Err(err);
+                Err(SinglePostError::ServerRestartable(status)) => {
+                    if attempt == 0 {
+                        match self.try_restart() {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(restart_err) => {
+                                return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
+                                    format!("Embedding server restart failed: {restart_err:#}"),
+                                ))));
+                            }
+                        }
+                    }
+                    return Err(PostError::Other(anyhow!(
+                        "Embedding request failed: HTTP {status}"
+                    )));
                 }
-                if attempt == 0 && matches!(self.try_restart(), Ok(true)) {
-                    continue;
-                }
-                return Err(PostError::Other(anyhow!(
-                    "Embedding request failed: HTTP {status}"
-                )));
             }
-            let mut parsed: EmbeddingResponse =
-                serde_json::from_reader(response.body_mut().as_reader())
-                    .map_err(|e| PostError::Other(anyhow!("Parse embedding response: {e}")))?;
-            if parsed.data.len() != expected {
-                return Err(PostError::Other(anyhow!(
-                    "Embedding server returned {} vectors for {expected} inputs",
-                    parsed.data.len()
-                )));
-            }
-            parsed.data.sort_by_key(|item| item.index);
-            return parsed
-                .data
-                .into_iter()
-                .map(|item| truncate_and_normalize(&item.embedding, WIDTH))
-                .collect::<Result<Vec<_>>>()
-                .map_err(PostError::Other);
         }
         Err(PostError::Other(anyhow!(
             "Embedding request failed after server restart"
         )))
+    }
+
+    fn post_embeddings_wave(
+        &mut self,
+        payloads: &[Value],
+        expected: &[usize],
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Vec<Vec<Vec<f32>>>, PostError> {
+        if payloads.len() == 1 {
+            return self
+                .post_embeddings_checked(&payloads[0], expected[0])
+                .map(|v| vec![v]);
+        }
+        let agent = &self.agent;
+        let url = self.embeddings_url.as_str();
+        let auth = self.auth_header.as_str();
+        let results: Vec<std::result::Result<Vec<Vec<f32>>, SinglePostError>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = payloads
+                    .iter()
+                    .zip(expected)
+                    .map(|(input, &exp)| {
+                        scope.spawn(move || {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err(SinglePostError::Fatal(PostError::Other(anyhow!(
+                                    "Paused"
+                                ))));
+                            }
+                            Self::send_embeddings_once(agent, url, auth, input, exp)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(SinglePostError::Fatal(PostError::Other(anyhow!(
+                                "Concurrent embedding worker panicked"
+                            ))))
+                        })
+                    })
+                    .collect()
+            });
+
+        let mut ok_vecs = Vec::with_capacity(results.len());
+        let mut first_err: Option<SinglePostError> = None;
+        for res in results {
+            match res {
+                Ok(v) => ok_vecs.push(v),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        let Some(err) = first_err else {
+            return Ok(ok_vecs);
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PostError::Other(anyhow!("Paused")));
+        }
+        match err {
+            SinglePostError::Fatal(post_err) => Err(post_err),
+            SinglePostError::Transport(msg) => {
+                if let Err(restart_err) = self.try_restart() {
+                    return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
+                        format!("Embedding server restart failed: {restart_err:#}"),
+                    ))));
+                }
+                Err(PostError::BatchRetryable(anyhow!(
+                    "Concurrent embedding batch failed: {msg}"
+                )))
+            }
+            SinglePostError::ServerRestartable(status) => {
+                if let Err(restart_err) = self.try_restart() {
+                    return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
+                        format!("Embedding server restart failed: {restart_err:#}"),
+                    ))));
+                }
+                Err(PostError::BatchRetryable(anyhow!(
+                    "Concurrent embedding batch failed: HTTP {status}"
+                )))
+            }
+        }
     }
 
     fn post_embeddings(&mut self, input: &Value, expected: usize) -> Result<Vec<Vec<f32>>> {
@@ -882,14 +1234,36 @@ impl SearchBackend for LlamaBackend {
         let subbatches =
             partition_text_subbatches(formatted_passages, max_items, MAX_TEXT_BATCH_TOKENS);
         let mut out = Vec::with_capacity(formatted_passages.len());
-        for chunk in subbatches {
+        let wave_width = self.slots();
+        for wave in subbatches.chunks(wave_width) {
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            match self.post_embeddings_checked(&json!(chunk), chunk.len()) {
-                Ok(vecs) => out.extend(vecs),
+            let payloads: Vec<Value> = wave.iter().map(|chunk| json!(chunk)).collect();
+            let expected: Vec<usize> = wave.iter().map(|chunk| chunk.len()).collect();
+            match self.post_embeddings_wave(&payloads, &expected, cancel) {
+                Ok(batches) => {
+                    for vecs in batches {
+                        out.extend(vecs);
+                    }
+                }
                 Err(PostError::ExceedContext { .. } | PostError::BatchRetryable(_)) => {
-                    for passage in chunk {
+                    for chunk in wave {
                         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                        out.push(self.encode_single_text_with_truncation(passage)?);
+                        if wave.len() > 1 {
+                            match self.post_embeddings_checked(&json!(chunk), chunk.len()) {
+                                Ok(vecs) => {
+                                    out.extend(vecs);
+                                    continue;
+                                }
+                                Err(
+                                    PostError::ExceedContext { .. } | PostError::BatchRetryable(_),
+                                ) => {}
+                                Err(PostError::Other(err)) => return Err(err),
+                            }
+                        }
+                        for passage in *chunk {
+                            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                            out.push(self.encode_single_text_with_truncation(passage)?);
+                        }
                     }
                 }
                 Err(PostError::Other(err)) => return Err(err),
@@ -912,23 +1286,53 @@ impl SearchBackend for LlamaBackend {
             return Ok(Vec::new());
         }
         let budget = max_soft_tokens.clamp(16, self.caps.vision_detail.max_tokens());
-        let chunk_size = self.caps.image_batch_size.max(1);
-        let mut out = Vec::with_capacity(images.len());
-        for chunk in images.chunks(chunk_size) {
+        let prepared: Vec<Value> = if images.len() == 1 {
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            let mut items = Vec::with_capacity(chunk.len());
-            for rgb in chunk {
-                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                let png = encode_fast_png_for_budget(rgb, budget)?;
-                let data_uri = format!("data:image/png;base64,{}", encode_base64(&png));
-                items.push(json!({
-                    "content": [{
-                        "type": "image_url",
-                        "image_url": { "url": data_uri }
-                    }]
-                }));
+            vec![prepare_image_item(images[0], budget)?]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = images
+                    .iter()
+                    .map(|&rgb| {
+                        scope.spawn(move || {
+                            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                            prepare_image_item(rgb, budget)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err(anyhow!("Image payload preparation panicked")))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+        };
+        let chunk_size = self.caps.image_batch_size.max(1);
+        let chunks: Vec<&[Value]> = prepared.chunks(chunk_size).collect();
+        let mut out = Vec::with_capacity(images.len());
+        let wave_width = self.slots();
+        for wave in chunks.chunks(wave_width) {
+            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+            let payloads: Vec<Value> = wave.iter().map(|c| Value::Array(c.to_vec())).collect();
+            let expected: Vec<usize> = wave.iter().map(|c| c.len()).collect();
+            match self.post_embeddings_wave(&payloads, &expected, cancel) {
+                Ok(batches) => {
+                    for vecs in batches {
+                        out.extend(vecs);
+                    }
+                }
+                Err(PostError::BatchRetryable(_)) if wave.len() > 1 => {
+                    for chunk in wave {
+                        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                        out.extend(
+                            self.post_embeddings(&Value::Array(chunk.to_vec()), chunk.len())?,
+                        );
+                    }
+                }
+                Err(err) => return Err(err.into()),
             }
-            out.extend(self.post_embeddings(&Value::Array(items), chunk.len())?);
         }
         Ok(out)
     }
@@ -945,26 +1349,53 @@ impl SearchBackend for LlamaBackend {
         if clips_16k_mono.is_empty() {
             return Ok(Vec::new());
         }
-        let chunk_size = self.caps.audio_batch_size.max(1);
-        let mut out = Vec::with_capacity(clips_16k_mono.len());
-        for chunk in clips_16k_mono.chunks(chunk_size) {
+        let prepared: Vec<Value> = if clips_16k_mono.len() == 1 {
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            let mut items = Vec::with_capacity(chunk.len());
-            for pcm in chunk {
-                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                ensure!(!pcm.is_empty(), "Empty audio input");
-                let wav = write_wav_16k_mono(pcm)?;
-                items.push(json!({
-                    "content": [{
-                        "type": "input_audio",
-                        "input_audio": {
-                            "data": encode_base64(&wav),
-                            "format": "wav"
-                        }
-                    }]
-                }));
+            vec![prepare_audio_item(clips_16k_mono[0])?]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = clips_16k_mono
+                    .iter()
+                    .map(|&pcm| {
+                        scope.spawn(move || {
+                            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                            prepare_audio_item(pcm)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err(anyhow!("Audio payload preparation panicked")))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+        };
+        let chunk_size = self.caps.audio_batch_size.max(1);
+        let chunks: Vec<&[Value]> = prepared.chunks(chunk_size).collect();
+        let mut out = Vec::with_capacity(clips_16k_mono.len());
+        let wave_width = self.slots();
+        for wave in chunks.chunks(wave_width) {
+            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+            let payloads: Vec<Value> = wave.iter().map(|c| Value::Array(c.to_vec())).collect();
+            let expected: Vec<usize> = wave.iter().map(|c| c.len()).collect();
+            match self.post_embeddings_wave(&payloads, &expected, cancel) {
+                Ok(batches) => {
+                    for vecs in batches {
+                        out.extend(vecs);
+                    }
+                }
+                Err(PostError::BatchRetryable(_)) if wave.len() > 1 => {
+                    for chunk in wave {
+                        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                        out.extend(
+                            self.post_embeddings(&Value::Array(chunk.to_vec()), chunk.len())?,
+                        );
+                    }
+                }
+                Err(err) => return Err(err.into()),
             }
-            out.extend(self.post_embeddings(&Value::Array(items), chunk.len())?);
         }
         Ok(out)
     }
@@ -1013,9 +1444,35 @@ pub(crate) fn downscale_size_for_budget(
     (tw < width || th < height).then_some((tw, th))
 }
 
-/// Resizes a tightly packed RGB8 pixel buffer using SIMD (`fast_image_resize`),
-/// selecting `Box` area averaging for steep >= 4× downscales and `CatmullRom`
-/// otherwise.
+thread_local! {
+    static RGB_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+}
+
+fn prepare_image_item(rgb: &RgbImage, budget: usize) -> Result<Value> {
+    let bmp = encode_bmp_for_budget(rgb, budget)?;
+    let data_uri = format!("data:image/bmp;base64,{}", encode_base64(&bmp));
+    Ok(json!({
+        "content": [{
+            "type": "image_url",
+            "image_url": { "url": data_uri }
+        }]
+    }))
+}
+
+fn prepare_audio_item(pcm: &[f32]) -> Result<Value> {
+    ensure!(!pcm.is_empty(), "Empty audio input");
+    let wav = write_wav_16k_mono(pcm)?;
+    Ok(json!({
+        "content": [{
+            "type": "input_audio",
+            "input_audio": {
+                "data": encode_base64(&wav),
+                "format": "wav"
+            }
+        }]
+    }))
+}
+
 pub(crate) fn resize_rgb_pixels(
     src_w: u32,
     src_h: u32,
@@ -1032,14 +1489,15 @@ pub(crate) fn resize_rgb_pixels(
         FirFilter::CatmullRom
     };
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
-    let mut resizer = Resizer::new();
-    resizer
-        .resize(&src, &mut dst, &options)
-        .map_err(|e| anyhow!("SIMD resize image for embedding: {e}"))?;
+    RGB_RESIZER.with(|cell| {
+        cell.borrow_mut()
+            .resize(&src, &mut dst, &options)
+            .map_err(|e| anyhow!("SIMD resize image for embedding: {e}"))
+    })?;
     Ok(dst.into_vec())
 }
 
-fn encode_fast_png_for_budget(rgb: &RgbImage, max_soft_tokens: usize) -> Result<Vec<u8>> {
+fn encode_bmp_for_budget(rgb: &RgbImage, max_soft_tokens: usize) -> Result<Vec<u8>> {
     let resized_owned;
     let (width, height, raw): (u32, u32, &[u8]) = if let Some((tw, th)) =
         downscale_size_for_budget(rgb.width(), rgb.height(), max_soft_tokens)
@@ -1049,14 +1507,53 @@ fn encode_fast_png_for_budget(rgb: &RgbImage, max_soft_tokens: usize) -> Result<
     } else {
         (rgb.width(), rgb.height(), rgb.as_raw())
     };
+    encode_rgb24_bmp(width, height, raw)
+}
 
-    let mut png = Vec::with_capacity((width as usize * height as usize * 3) / 2 + 128);
-    let encoder =
-        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, PngFilter::NoFilter);
-    encoder
-        .write_image(raw, width, height, ExtendedColorType::Rgb8)
-        .context("Encode fast PNG for embedding")?;
-    Ok(png)
+fn encode_rgb24_bmp(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>> {
+    let w = usize::try_from(width).context("BMP width overflow")?;
+    let h = usize::try_from(height).context("BMP height overflow")?;
+    ensure!(w > 0 && h > 0, "Empty image dimensions");
+    let src_stride = w.checked_mul(3).context("BMP row stride overflow")?;
+    ensure!(rgb.len() >= src_stride * h, "Truncated RGB buffer");
+    let row_stride = (src_stride + 3) & !3;
+    let pixel_bytes = row_stride.checked_mul(h).context("BMP size overflow")?;
+    let total_bytes = 54usize
+        .checked_add(pixel_bytes)
+        .context("BMP size overflow")?;
+    let file_size = u32::try_from(total_bytes).context("BMP exceeds 4 GB limit")?;
+    let image_size = u32::try_from(pixel_bytes).context("BMP image exceeds 4 GB limit")?;
+    let width_i32 = i32::try_from(width).context("BMP width exceeds i32")?;
+    let height_i32 = i32::try_from(height).context("BMP height exceeds i32")?;
+    let pad = row_stride - src_stride;
+
+    let mut bmp = Vec::with_capacity(total_bytes);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0_u32.to_le_bytes());
+    bmp.extend_from_slice(&54_u32.to_le_bytes());
+    bmp.extend_from_slice(&40_u32.to_le_bytes());
+    bmp.extend_from_slice(&width_i32.to_le_bytes());
+    bmp.extend_from_slice(&height_i32.to_le_bytes());
+    bmp.extend_from_slice(&1_u16.to_le_bytes());
+    bmp.extend_from_slice(&24_u16.to_le_bytes());
+    bmp.extend_from_slice(&0_u32.to_le_bytes());
+    bmp.extend_from_slice(&image_size.to_le_bytes());
+    bmp.extend_from_slice(&0_u32.to_le_bytes());
+    bmp.extend_from_slice(&0_u32.to_le_bytes());
+    bmp.extend_from_slice(&0_u32.to_le_bytes());
+    bmp.extend_from_slice(&0_u32.to_le_bytes());
+
+    for y in (0..h).rev() {
+        let row = &rgb[y * src_stride..(y + 1) * src_stride];
+        for px in row.as_chunks::<3>().0 {
+            bmp.push(px[2]);
+            bmp.push(px[1]);
+            bmp.push(px[0]);
+        }
+        bmp.resize(bmp.len() + pad, 0);
+    }
+    Ok(bmp)
 }
 
 /// Wraps 16 kHz mono float32 PCM samples in `[-1.0, 1.0]` as a standard 16-bit
@@ -1286,7 +1783,7 @@ mod tests {
             captured[1]["input"][0]["content"][0]["image_url"]["url"]
                 .as_str()
                 .unwrap()
-                .starts_with("data:image/png;base64,")
+                .starts_with("data:image/bmp;base64,")
         );
         assert_eq!(
             captured[2]["input"][0]["content"][0]["input_audio"]["format"],
@@ -1423,5 +1920,118 @@ mod tests {
             let total_tokens: usize = chunk.iter().map(|s| estimate_text_tokens(s)).sum();
             assert!(chunk.len() == 1 || total_tokens <= MAX_TEXT_BATCH_TOKENS);
         }
+    }
+
+    #[test]
+    fn bmp_encoder_roundtrips_odd_dimensions_losslessly_through_image_decoder() {
+        let mut img = RgbImage::new(65, 33);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let r = u8::try_from((x * 3) % 256).unwrap();
+            let g = u8::try_from((y * 7) % 256).unwrap();
+            let b = u8::try_from((x + y) % 256).unwrap();
+            *px = image::Rgb([r, g, b]);
+        }
+        let bmp = encode_bmp_for_budget(&img, 140).unwrap();
+        let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(decoded, img);
+    }
+
+    #[test]
+    fn concurrent_slot_dispatch_runs_multiple_http_batches_in_parallel_and_preserves_order() {
+        use std::sync::Barrier;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let both_in_flight = Arc::new(Barrier::new(2));
+        let barrier = Arc::clone(&both_in_flight);
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let gate = Arc::clone(&barrier);
+                workers.push(std::thread::spawn(move || {
+                    let payload = read_mock_json(&mut stream);
+                    gate.wait();
+                    let inputs = payload["input"].as_array().unwrap();
+                    let data: Vec<Value> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, val)| {
+                            let tag: usize = val
+                                .as_str()
+                                .unwrap()
+                                .strip_prefix("item-")
+                                .unwrap()
+                                .parse()
+                                .unwrap();
+                            let mut emb = vec![0.0_f32; WIDTH];
+                            emb[tag % WIDTH] = 1.0;
+                            json!({"index": idx, "embedding": emb})
+                        })
+                        .collect();
+                    let reply = serde_json::to_vec(&json!({"data": data})).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.write_all(&reply).unwrap();
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+
+        let caps = BackendCapabilities {
+            profile: ModelProfile::BalancedQ8,
+            compute: ComputeMode::Auto,
+            device: ComputeDevice::Gpu,
+            vision_detail: VisionDetail::Balanced,
+            revision: ModelProfile::BalancedQ8.revision(),
+            embedding_dim: WIDTH,
+            text: true,
+            vision: true,
+            audio: true,
+            text_batch_size: 2,
+            image_batch_size: 2,
+            audio_batch_size: 2,
+        };
+        let mut backend = LlamaBackend::connect_for_test(&format!("http://{addr}"), "k", caps);
+        let cancel = AtomicBool::new(false);
+        let inputs: Vec<String> = (0..4).map(|i| format!("item-{i}")).collect();
+        let vecs = backend.encode_text_batch(&inputs, &cancel).unwrap();
+        server.join().unwrap();
+        assert_eq!(vecs.len(), 4);
+        for (i, v) in vecs.iter().enumerate() {
+            assert!(
+                (v[i] - 1.0).abs() < 1e-5,
+                "slot {i} preserved exact ordering"
+            );
+        }
+    }
+
+    #[test]
+    fn orphan_pid_and_key_files_for_dead_owner_are_reaped_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_owner = std::process::id();
+        let dead_owner = 999_999_991_u32;
+        let fake_child = 999_999_992_u32;
+        let live_pid_file = dir.path().join(format!("llama-pid-{live_owner}-12345.txt"));
+        let dead_pid_file = dir
+            .path()
+            .join(format!("llama-pid-{dead_owner}-{fake_child}.txt"));
+        let dead_key_file = dir.path().join(format!("llama-key-{dead_owner}-1.txt"));
+        fs::write(&live_pid_file, format!("{live_owner}\n12345\n")).unwrap();
+        fs::write(&dead_pid_file, format!("{dead_owner}\n{fake_child}\n")).unwrap();
+        fs::write(&dead_key_file, "stale-key\n").unwrap();
+
+        reap_orphaned_servers(dir.path());
+
+        assert!(live_pid_file.exists());
+        assert!(!dead_pid_file.exists());
+        assert!(!dead_key_file.exists());
     }
 }
