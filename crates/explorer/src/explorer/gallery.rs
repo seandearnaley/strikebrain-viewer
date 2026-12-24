@@ -25,7 +25,7 @@ enum Files<'a> {
     /// Display order is id order: the selection's set bits from `at` on.
     InIdOrder { set: &'a FixedBitSet, at: usize },
     /// The explorer's list in display order.
-    Listed(slice::Iter<'a, NodeId>),
+    Listed(slice::Iter<'a, NodeId<'static>>),
 }
 
 impl fmt::Debug for Gallery<'_> {
@@ -34,10 +34,10 @@ impl fmt::Debug for Gallery<'_> {
     }
 }
 
-impl Iterator for Gallery<'_> {
-    type Item = NodeId;
+impl<'a> Iterator for Gallery<'a> {
+    type Item = NodeId<'a>;
 
-    fn next(&mut self) -> Option<NodeId> {
+    fn next(&mut self) -> Option<NodeId<'a>> {
         match &mut self.files {
             Files::InIdOrder { set, at } => {
                 let found = bits::next_one(set, *at)?;
@@ -98,7 +98,7 @@ impl Explorer {
     /// The gallery file after `id` in display order. `id` need not be in
     /// the gallery: from any node this is the first checked file after it.
     #[must_use]
-    pub fn gallery_next(&self, id: NodeId) -> Option<NodeId> {
+    pub fn gallery_next(&self, id: NodeId) -> Option<NodeId<'_>> {
         match self.listed() {
             None => {
                 bits::next_one(self.selection.as_bitset(), id.index() + 1).map(NodeId::from_index)
@@ -114,7 +114,7 @@ impl Explorer {
     /// The gallery file before `id` in display order. `id` need not be in
     /// the gallery: from any node this is the last checked file before it.
     #[must_use]
-    pub fn gallery_previous(&self, id: NodeId) -> Option<NodeId> {
+    pub fn gallery_previous(&self, id: NodeId) -> Option<NodeId<'_>> {
         match self.listed() {
             None => bits::prev_one(self.selection.as_bitset(), id.index()).map(NodeId::from_index),
             Some(list) => {
@@ -133,13 +133,18 @@ impl Explorer {
     /// The checked files in display order, made on first use after a
     /// change; `None` under the tree's own order, where id order is display
     /// order and the selection's bits answer directly.
-    fn listed(&self) -> Option<&[NodeId]> {
+    fn listed(&self) -> Option<&[NodeId<'static>]> {
         let pre_order = self.order.pre_order()?;
         Some(self.gallery.get_or_init(|| {
             let count = self.selection.count();
             if count.saturating_mul(SORT_BELOW) < pre_order.len() {
                 // Few checked files: sorting them beats a pass over the tree.
-                let mut files: Vec<NodeId> = self.selection.iter().collect();
+                let mut files: Vec<NodeId<'static>> = self
+                    .selection
+                    .as_bitset()
+                    .ones()
+                    .map(NodeId::from_index)
+                    .collect();
                 files.sort_unstable_by_key(|&file| self.order.position(file));
                 files.into_boxed_slice()
             } else {

@@ -5,7 +5,7 @@ use super::{Check, Selection};
 use crate::tree::tests::{path_sets, tree_of};
 use crate::{NodeId, Tree, Visibility};
 
-fn id(tree: &Tree, path: &str) -> NodeId {
+fn id<'t>(tree: &'t Tree, path: &str) -> NodeId<'t> {
     tree.find(path).unwrap()
 }
 

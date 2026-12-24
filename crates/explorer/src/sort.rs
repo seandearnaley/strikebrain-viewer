@@ -119,9 +119,9 @@ pub(crate) struct DisplayOrder {
 #[derive(Clone, Debug)]
 struct Permuted {
     /// Laid out like the tree's children: folder by folder in id order.
-    children: Vec<NodeId>,
+    children: Vec<NodeId<'static>>,
     /// Every node in depth-first display order, the root first.
-    pre_order: Vec<NodeId>,
+    pre_order: Vec<NodeId<'static>>,
     /// Each node's index in `pre_order`.
     position: Vec<u32>,
 }
@@ -187,9 +187,9 @@ impl DisplayOrder {
     }
 
     /// The folder's children in display order.
-    pub(crate) fn children<'a>(&'a self, tree: &'a Tree, id: NodeId) -> &'a [NodeId] {
+    pub(crate) fn children<'a>(&'a self, tree: &'a Tree, id: NodeId) -> &'a [NodeId<'static>] {
         match &self.permuted {
-            None => tree.children(id),
+            None => &tree.child_ids()[tree.child_range(id)],
             Some(permuted) => &permuted.children[tree.child_range(id)],
         }
     }
@@ -204,7 +204,7 @@ impl DisplayOrder {
 
     /// Every node in fully expanded display order, or `None` when that is
     /// id order.
-    pub(crate) fn pre_order(&self) -> Option<&[NodeId]> {
+    pub(crate) fn pre_order(&self) -> Option<&[NodeId<'static>]> {
         self.permuted
             .as_ref()
             .map(|permuted| permuted.pre_order.as_slice())
@@ -250,7 +250,7 @@ fn type_keys(tree: &Tree) -> Vec<u64> {
 
 /// Every node in depth-first order over `children` (laid out like the
 /// tree's), the root first. An explicit stack, so depth cannot overflow it.
-fn pre_order(tree: &Tree, children: &[NodeId]) -> Vec<NodeId> {
+fn pre_order(tree: &Tree, children: &[NodeId<'static>]) -> Vec<NodeId<'static>> {
     let mut order = Vec::with_capacity(tree.node_count());
     order.push(NodeId::ROOT);
     let mut stack = vec![children[tree.child_range(NodeId::ROOT)].iter()];

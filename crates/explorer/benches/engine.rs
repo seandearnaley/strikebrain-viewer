@@ -149,11 +149,9 @@ fn filter(c: &mut Criterion) {
 
 fn check(c: &mut Criterion) {
     let mut group = c.benchmark_group("check");
-    let mut explorer = Explorer::new(million());
-    let top = explorer
-        .tree()
-        .find("Top 0")
-        .expect("the synthetic tree has it");
+    let tree = million();
+    let mut explorer = Explorer::new(Arc::clone(&tree));
+    let top = tree.find("Top 0").expect("the synthetic tree has it");
     group.bench_function("root of 1M files, check then clear", |b| {
         b.iter(|| explorer.toggle_check(black_box(NodeId::ROOT)));
     });
@@ -173,13 +171,11 @@ fn check(c: &mut Criterion) {
 fn rows(c: &mut Criterion) {
     let mut group = c.benchmark_group("rows");
     group.sample_size(50);
-    let mut explorer = Explorer::new(million());
+    let tree = million();
+    let mut explorer = Explorer::new(Arc::clone(&tree));
     explorer.expand_all();
     assert_eq!(explorer.rows().len(), 1_001_010);
-    let top = explorer
-        .tree()
-        .find("Top 0")
-        .expect("the synthetic tree has it");
+    let top = tree.find("Top 0").expect("the synthetic tree has it");
     group.bench_function("toggle a folder, 1M rows", |b| {
         b.iter(|| explorer.toggle_folder(black_box(top)));
     });
@@ -297,12 +293,11 @@ fn other(c: &mut Criterion) {
     });
 
     explorer.clear_selection();
-    let first = explorer
-        .tree()
+    let tree = Arc::clone(explorer.tree());
+    let first = tree
         .find("Top 0/dir0/file0.txt")
         .expect("the synthetic tree has it");
-    let last = explorer
-        .tree()
+    let last = tree
         .find("Top 9/dir99/file999.json")
         .expect("the synthetic tree has it");
     explorer.toggle_check(first);

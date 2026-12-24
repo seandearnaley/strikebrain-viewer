@@ -19,14 +19,14 @@ enum Place {
     /// Before the top-level folder at this index, or last.
     At(usize),
     /// In place of this top-level folder.
-    For(NodeId),
+    For(NodeId<'static>),
 }
 
 /// Where a top-level folder of a new join comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     /// A top-level folder of the tree on view, as it is.
-    Kept(NodeId),
+    Kept(NodeId<'static>),
     /// The folder just scanned.
     Scanned,
 }
@@ -89,7 +89,7 @@ impl Explorer {
         folder: &Tree,
         current: Option<HeldNode>,
     ) -> Result<(IdMap, Option<HeldNode>), TreeError> {
-        let (plan, carried) = self.plan(folder, Place::For(top));
+        let (plan, carried) = self.plan(folder, Place::For(top.detach()));
         let (map, current, _) = self.rejoin(&plan, Some(folder), carried, current)?;
         Ok((map, current))
     }
@@ -155,13 +155,20 @@ impl Explorer {
     /// every top-level folder on view except the one it replaces and those
     /// it lists, which it takes in. Also gives each old node whose state
     /// goes to `folder` with its node there.
-    fn plan(&self, folder: &Tree, place: Place) -> (Vec<Source>, Vec<(NodeId, NodeId)>) {
+    fn plan(
+        &self,
+        folder: &Tree,
+        place: Place,
+    ) -> (Vec<Source>, Vec<(NodeId<'static>, NodeId<'static>)>) {
         let takes_in = folder.root_path().is_absolute() && folder.kind(NodeId::ROOT) == Kind::Dir;
         // Every top-level entry the scan lists leaves, whatever it is: a
         // folder, or a file opened on its own.
         let listed = |top: NodeId| {
             let path = self.tree.abs_path(top);
-            folder.find_abs(&path).filter(|_| takes_in)
+            folder
+                .find_abs(&path)
+                .filter(|_| takes_in)
+                .map(NodeId::detach)
         };
         let tops = self.tops();
         let (mut plan, mut carried) = (Vec::new(), Vec::new());
@@ -188,9 +195,9 @@ impl Explorer {
 
     /// The top-level folders a change keeps or replaces: those of a joined
     /// tree, or the root of one that is not.
-    fn tops(&self) -> Vec<NodeId> {
+    fn tops(&self) -> Vec<NodeId<'static>> {
         if self.tree.is_joined() {
-            self.tree.folders().collect()
+            self.tree.folders().map(NodeId::detach).collect()
         } else {
             vec![NodeId::ROOT]
         }
@@ -206,7 +213,7 @@ impl Explorer {
         scanned: Option<&Tree>,
         carried: Vec<(NodeId, NodeId)>,
         current: Option<HeldNode>,
-    ) -> Result<(IdMap, Option<HeldNode>, Option<NodeId>), TreeError> {
+    ) -> Result<(IdMap, Option<HeldNode>, Option<NodeId<'static>>), TreeError> {
         let parts: Vec<(&Tree, NodeId)> = plan
             .iter()
             .filter_map(|source| match *source {
@@ -220,7 +227,7 @@ impl Explorer {
         for (source, &top) in plan.iter().zip(tree.children(NodeId::ROOT)) {
             match *source {
                 Source::Kept(old) => kept.push((old, top)),
-                Source::Scanned => added = Some(top),
+                Source::Scanned => added = Some(top.detach()),
             }
         }
         let merged = added.map_or_else(Vec::new, |added| {

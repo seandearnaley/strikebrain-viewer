@@ -213,7 +213,7 @@ impl Selection {
     }
 
     /// The selected files in id order.
-    pub fn iter(&self) -> impl Iterator<Item = NodeId> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = NodeId<'_>> + '_ {
         self.bits.ones().map(NodeId::from_index)
     }
 

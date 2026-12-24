@@ -459,7 +459,7 @@ impl AppState {
         self.current
     }
 
-    pub(crate) fn current_node(&self) -> Option<(&Explorer, NodeId)> {
+    pub(crate) fn current_node(&self) -> Option<(&Explorer, NodeId<'_>)> {
         let explorer = self.explorer.as_ref()?;
         Some((explorer, explorer.tree().node(self.current?)?))
     }

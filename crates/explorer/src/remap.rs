@@ -134,7 +134,7 @@ impl IdMap {
             .map(|new| HeldNode::new(self.new_tree, new))
     }
 
-    pub(crate) fn new_id(&self, old: NodeId) -> Option<NodeId> {
+    pub(crate) fn new_id(&self, old: NodeId) -> Option<NodeId<'static>> {
         match self.new_of_old.get(old.index()) {
             Some(&id) if id != GONE => Some(NodeId::new(id)),
             _ => None,
@@ -180,7 +180,7 @@ mod tests {
         let new =
             Tree::from_paths(&["a/x.txt", "a/new.txt", "b.txt", "kind", "z/y", "added/"]).unwrap();
         let map = IdMap::new(&old, &new);
-        let at = |tree: &Tree, path: &str| tree.find(path).unwrap();
+        let at = |tree: &Tree, path: &str| tree.find(path).unwrap().detach();
         for path in ["", "a", "a/x.txt", "b.txt", "z", "z/y"] {
             let became = map.get(old.hold(at(&old, path)));
             assert_eq!(became, Some(new.hold(at(&new, path))), "{path}");

@@ -149,7 +149,10 @@ impl ViewSnapshot {
 /// file of a tree that is not joined is), then the other checked files.
 /// Each scanned folder counts on its own, so the root of a joined tree is
 /// never one. Opens only partly checked folders.
-pub(super) fn compact(tree: &Tree, selection: &Selection) -> (Vec<NodeId>, Vec<NodeId>) {
+pub(super) fn compact<'t>(
+    tree: &'t Tree,
+    selection: &Selection,
+) -> (Vec<NodeId<'t>>, Vec<NodeId<'t>>) {
     let (mut folders, mut files) = (Vec::new(), Vec::new());
     for top in tree.folders() {
         compact_from(tree, selection, top, &mut folders, &mut files);
@@ -158,12 +161,12 @@ pub(super) fn compact(tree: &Tree, selection: &Selection) -> (Vec<NodeId>, Vec<N
 }
 
 /// [`compact`] for the subtree of `top`, added to `folders` and `files`.
-fn compact_from(
-    tree: &Tree,
+fn compact_from<'t>(
+    tree: &'t Tree,
     selection: &Selection,
-    top: NodeId,
-    folders: &mut Vec<NodeId>,
-    files: &mut Vec<NodeId>,
+    top: NodeId<'t>,
+    folders: &mut Vec<NodeId<'t>>,
+    files: &mut Vec<NodeId<'t>>,
 ) {
     // An outline may list just one checked file in a directory with unseen
     // descendants. Only checked paths can carry across or be persisted.
@@ -208,7 +211,7 @@ fn compact_from(
 }
 
 /// The stored open folders among `open`, in id order.
-fn open_ids<'a>(tree: &'a Tree, open: &'a FixedBitSet) -> impl Iterator<Item = NodeId> + 'a {
+fn open_ids<'a>(tree: &'a Tree, open: &'a FixedBitSet) -> impl Iterator<Item = NodeId<'a>> + 'a {
     open.ones()
         .map(NodeId::from_index)
         .filter(move |&id| id != NodeId::ROOT && tree.kind(id) == Kind::Dir)
@@ -340,11 +343,11 @@ fn check_saved(tree: &Tree, from: NodeId, saved: &SavedSelection, checked: &mut 
 /// folders on the way to some path, looking each child's path up in a hash
 /// set, so the cost is the children of those folders, not a search per
 /// path.
-fn find_all<S: AsRef<str>>(
-    tree: &Tree,
-    from: NodeId,
+fn find_all<'t, S: AsRef<str>>(
+    tree: &'t Tree,
+    from: NodeId<'t>,
     paths: impl IntoIterator<Item = S>,
-) -> Vec<NodeId> {
+) -> Vec<NodeId<'t>> {
     let paths: Vec<S> = paths.into_iter().collect();
     let wanted: HashSet<&str> = paths
         .iter()

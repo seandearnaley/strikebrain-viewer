@@ -248,7 +248,7 @@ impl RawTree {
 }
 
 /// Each node's children in ascending id order, which is canonical order.
-pub(super) fn children_by_id(parent: &[NodeId]) -> (Vec<u32>, Vec<NodeId>) {
+pub(super) fn children_by_id(parent: &[NodeId]) -> (Vec<u32>, Vec<NodeId<'static>>) {
     let n = parent.len();
     let mut start = vec![0_u32; n + 1];
     for p in parent.iter().skip(1) {

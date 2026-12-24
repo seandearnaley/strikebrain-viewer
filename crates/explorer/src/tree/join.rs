@@ -116,7 +116,7 @@ impl Tree {
 
     /// The folder that the scanned folder at `top` becomes when joined
     /// with its top at `at`: its path, and its sizes, shared.
-    fn folder_part(&self, top: NodeId, at: NodeId) -> Folder {
+    fn folder_part(&self, top: NodeId, at: NodeId<'static>) -> Folder {
         let folder = self
             .folders
             .iter()

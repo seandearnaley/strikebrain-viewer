@@ -93,7 +93,7 @@ Workspace settings:
 
 ### Tree
 
-A scan produces one immutable `Tree`, shared as `Arc<Tree>`. Nodes are numbered in depth-first pre-order. `NodeId` wraps a `u32`. The root folder is id 0.
+A scan produces one immutable `Tree`, shared as `Arc<Tree>`. Nodes are numbered in depth-first pre-order. `NodeId` wraps a `u32` and borrows its tree. The root folder is id 0.
 
 The explorer shows a joined tree: the scanned folders as its top-level folders, and files opened on their own as top-level files, in the order they were added, under a root of its own that is no folder on disk and never a row. A file opened on its own is scanned as a tree of one node and joined as a folder is; its subtree is its own id. Each folder's nodes keep their order and come one folder after another, so ids stay pre-order and a subtree stays one id range; selection, filter, sort and rows work on it unchanged. Joining copies each column in bulk with its ids shifted and sorts nothing again. The tree keeps, for each scanned folder, its top node, its absolute path and its sizes; `abs_path`, `find_abs` and `folder_of` answer by folder. A `Tree::from_paths` fixture is a tree of one folder whose path is empty.
 
@@ -117,7 +117,7 @@ Invariants. Each is a property test.
 3. Ids follow canonical order: within a folder, folders first, then natural name order ascending. The one exception is the root of a joined tree, whose children are its top-level entries in the order joined.
 4. `size[folder]` equals the sum of `size` over the files in its range.
 
-Ids are stable for the life of one `Tree`. Sorting never changes them. A rescan produces a new `Tree` with new ids; state is carried across by path.
+Ids are stable for the life of one `Tree`. Sorting never changes them. A rescan produces a new `Tree` with new ids; state is carried across by path. An id borrows its tree, so it cannot be kept in a callback, a drag or a view. What is kept is a `HeldNode` (`Tree::hold`): the id with its tree's stamp, which `Tree::node` gives back in that tree and in no other. `AppState` takes and gives `HeldNode`s, so a press or a drop on a tree since replaced does nothing.
 
 ### Scan
 
@@ -210,9 +210,9 @@ One entity, `AppState`, owns:
 
 - the folders asked for, and the files opened on their own, in the order added: each with its canonical path, its latest scan, its watcher (a folder's; a file opened on its own has none), why it could not be read, and its part of a saved view waiting for its scan
 - `explorer: Explorer`, over the folders and files on screen
-- `current: Option<NodeId>`: the file on the stage
+- `current: Option<HeldNode>`: the file on the stage
 - `view`: which of the stage's views shows, the gallery or the file view
-- `tile: Option<NodeId>`: the tile with keyboard focus in the gallery
+- `tile: Option<HeldNode>`: the tile with keyboard focus in the gallery
 - `focus_row: usize`: the keyboard row in the tree
 - `presenting: bool`
 - `history`: the stage's history, the Kit's `History` of steps, for Back and Forward (see Milestone 8, Back and forward)

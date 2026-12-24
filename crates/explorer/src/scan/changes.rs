@@ -88,7 +88,7 @@ fn names(relative: &Path) -> Option<Vec<&str>> {
 /// The deepest node on the way down `names` from `folder` and how many
 /// names it took to reach it: `names.len()` when the tree lists the whole
 /// path.
-fn deepest_listed(tree: &Tree, folder: NodeId, names: &[&str]) -> (NodeId, usize) {
+fn deepest_listed<'t>(tree: &'t Tree, folder: NodeId<'t>, names: &[&str]) -> (NodeId<'t>, usize) {
     let mut node = folder;
     for (depth, name) in names.iter().enumerate() {
         let child = tree

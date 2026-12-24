@@ -119,11 +119,11 @@ impl Folder {
 
 #[derive(Clone, Copy)]
 pub(super) enum Entries<'a> {
-    All(&'a [NodeId]),
+    All(&'a [NodeId<'a>]),
     Filtered(&'a Tree, &'a [HeldNode]),
 }
 
-impl Entries<'_> {
+impl<'a> Entries<'a> {
     pub(super) fn len(self) -> usize {
         match self {
             Self::All(ids) => ids.len(),
@@ -131,14 +131,14 @@ impl Entries<'_> {
         }
     }
 
-    pub(super) fn get(self, ix: usize) -> Option<NodeId> {
+    pub(super) fn get(self, ix: usize) -> Option<NodeId<'a>> {
         match self {
             Self::All(ids) => ids.get(ix).copied(),
             Self::Filtered(tree, shown) => tree.node(*shown.get(ix)?),
         }
     }
 
-    pub(super) fn from(self, start: usize) -> impl Iterator<Item = NodeId> {
+    pub(super) fn from(self, start: usize) -> impl Iterator<Item = NodeId<'a>> {
         (start..self.len()).map_while(move |ix| self.get(ix))
     }
 
@@ -463,8 +463,8 @@ fn sort_button(sort: Sort, show_label: bool, state: Entity<AppState>) -> impl In
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct DetailsRow {
-    pub(super) id: NodeId,
+pub(super) struct DetailsRow<'a> {
+    pub(super) id: NodeId<'a>,
     pub(super) columns: Columns,
     pub(super) focused: bool,
 }
@@ -472,7 +472,7 @@ pub(super) struct DetailsRow {
 pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     e: &Explorer,
     state: &Entity<AppState>,
-    row: DetailsRow,
+    row: DetailsRow<'_>,
     open: F,
     cx: &App,
 ) -> impl IntoElement + use<F> {

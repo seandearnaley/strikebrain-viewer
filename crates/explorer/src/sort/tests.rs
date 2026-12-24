@@ -227,7 +227,12 @@ fn sorts() -> impl Strategy<Value = Sort> {
 }
 
 /// Every node, depth first over the display order.
-fn naive_pre_order(tree: &Tree, order: &DisplayOrder, node: NodeId, out: &mut Vec<NodeId>) {
+fn naive_pre_order<'t>(
+    tree: &'t Tree,
+    order: &'t DisplayOrder,
+    node: NodeId<'t>,
+    out: &mut Vec<NodeId<'t>>,
+) {
     out.push(node);
     for &child in order.children(tree, node) {
         naive_pre_order(tree, order, child, out);

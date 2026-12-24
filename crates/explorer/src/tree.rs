@@ -127,7 +127,7 @@ pub struct Tree {
     /// Lowercased names, each followed by `'\0'`, for the filter.
     haystack: NameArena,
     /// The root's entry is the root itself.
-    parent: Vec<NodeId>,
+    parent: Vec<NodeId<'static>>,
     /// The subtree of `id` is `id..end[id]`.
     end: Vec<u32>,
     depth: Vec<u16>,
@@ -142,7 +142,7 @@ pub struct Tree {
     /// Children of `id` are `child_ids[child_start[id]..child_start[id + 1]]`.
     child_start: Vec<u32>,
     /// Every folder's children, in canonical order.
-    child_ids: Vec<NodeId>,
+    child_ids: Vec<NodeId<'static>>,
 }
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
@@ -151,20 +151,20 @@ fn next_stamp() -> u64 {
     NEXT_STAMP.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
-/// A node to use later, when the tree on view may be another one: only
-/// [`Tree::node`] gives it back, and only in the tree it was held in.
+/// A node to use later: only [`Tree::node`] gives it back, and only in its own tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HeldNode {
     tree: u64,
-    node: NodeId,
+    node: NodeId<'static>,
 }
 
 impl HeldNode {
     pub(crate) const fn new(tree: u64, id: NodeId) -> Self {
-        Self { tree, node: id }
+        let node = id.detach();
+        Self { tree, node }
     }
 
-    pub(crate) fn node_in(self, tree: u64) -> Option<NodeId> {
+    pub(crate) fn node_in<'tree>(self, tree: u64) -> Option<NodeId<'tree>> {
         (self.tree == tree).then_some(self.node)
     }
 
@@ -179,7 +179,7 @@ impl HeldNode {
 #[derive(Clone, Debug)]
 struct Folder {
     /// The folder's node; the folder is this node's subtree.
-    top: NodeId,
+    top: NodeId<'static>,
     /// Only directories opened so far have been listed.
     partial: bool,
     /// The top node's absolute path; for a tree from paths, its path
@@ -213,10 +213,10 @@ impl Tree {
     /// may be empty. Every file has size 0.
     ///
     /// ```
-    /// # use explorer::{NodeId, Tree};
+    /// # use explorer::Tree;
     /// let tree = Tree::from_paths(&["src/main.rs", "docs/", "README.md"]).unwrap();
     /// assert_eq!(tree.node_count(), 5);
-    /// assert_eq!(tree.path(NodeId::new(1)), "docs");
+    /// assert_eq!(tree.ids().map(|id| tree.path(id)).nth(1).unwrap(), "docs");
     /// ```
     ///
     /// # Errors
@@ -304,20 +304,20 @@ impl Tree {
     /// The top node of each scanned folder the tree holds, in id order: the
     /// root for a scan or a tree from paths; each top-level folder for a
     /// joined tree.
-    pub fn folders(&self) -> impl ExactSizeIterator<Item = NodeId> + '_ {
+    pub fn folders(&self) -> impl ExactSizeIterator<Item = NodeId<'_>> + '_ {
         self.folders.iter().map(|folder| folder.top)
     }
 
     /// The top-level folder at `path`, exactly: one of [`Tree::folders`].
     #[must_use]
-    pub fn folder_at(&self, path: &Path) -> Option<NodeId> {
+    pub fn folder_at(&self, path: &Path) -> Option<NodeId<'_>> {
         self.folders().find(|&top| self.abs_path(top) == path)
     }
 
     /// The top node of the scanned folder holding `id`. `None` for the root
     /// of a joined tree, which no folder holds.
     #[must_use]
-    pub fn folder_of(&self, id: NodeId) -> Option<NodeId> {
+    pub fn folder_of(&self, id: NodeId) -> Option<NodeId<'_>> {
         self.folder_holding(id).map(|folder| folder.top)
     }
 
@@ -339,7 +339,7 @@ impl Tree {
     }
 
     #[must_use]
-    pub fn node(&self, held: HeldNode) -> Option<NodeId> {
+    pub fn node(&self, held: HeldNode) -> Option<NodeId<'_>> {
         held.node_in(self.stamp)
     }
 
@@ -350,7 +350,7 @@ impl Tree {
     }
 
     /// Every id, in canonical order.
-    pub fn ids(&self) -> impl DoubleEndedIterator<Item = NodeId> + ExactSizeIterator + use<> {
+    pub fn ids(&self) -> impl DoubleEndedIterator<Item = NodeId<'_>> + ExactSizeIterator {
         (0..to_u32(self.node_count())).map(NodeId::new)
     }
 
@@ -387,7 +387,7 @@ impl Tree {
 
     /// The parent folder, or `None` for the root.
     #[must_use]
-    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+    pub fn parent(&self, id: NodeId) -> Option<NodeId<'_>> {
         (id != NodeId::ROOT).then(|| self.parent[id.index()])
     }
 
@@ -566,13 +566,13 @@ impl Tree {
 
     /// The folder's children in canonical order; empty for a file.
     #[must_use]
-    pub fn children(&self, id: NodeId) -> &[NodeId] {
+    pub fn children(&self, id: NodeId) -> &[NodeId<'_>] {
         &self.child_ids[self.child_range(id)]
     }
 
     /// Every folder's children, folder by folder in id order, each folder's
     /// in canonical order.
-    pub(crate) fn child_ids(&self) -> &[NodeId] {
+    pub(crate) fn child_ids(&self) -> &[NodeId<'static>] {
         &self.child_ids
     }
 
@@ -651,14 +651,14 @@ impl Tree {
     /// folders of one name it finds in the first; [`Tree::find_abs`] tells
     /// them apart.
     #[must_use]
-    pub fn find(&self, path: &str) -> Option<NodeId> {
+    pub fn find(&self, path: &str) -> Option<NodeId<'_>> {
         self.find_from(NodeId::ROOT, path)
     }
 
     /// The node at `path` below `from`, as [`Tree::path_from`] writes it.
     /// `""` is `from` itself.
     #[must_use]
-    pub fn find_from(&self, from: NodeId, path: &str) -> Option<NodeId> {
+    pub fn find_from<'a>(&'a self, from: NodeId<'a>, path: &str) -> Option<NodeId<'a>> {
         let mut node = from;
         for part in path.split('/').filter(|part| !part.is_empty()) {
             node = self.child_named(node, part)?;
@@ -670,7 +670,7 @@ impl Tree {
     /// folder whose path holds it. `None` for a path in no folder of the
     /// tree, or one the tree does not list.
     #[must_use]
-    pub fn find_abs(&self, path: &Path) -> Option<NodeId> {
+    pub fn find_abs(&self, path: &Path) -> Option<NodeId<'_>> {
         self.folders.iter().find_map(|folder| {
             let below = path.strip_prefix(&folder.path).ok()?;
             let mut node = folder.top;
@@ -685,7 +685,7 @@ impl Tree {
     }
 
     /// The node and its ancestors up to, but not including, `from`.
-    fn ancestry(&self, from: NodeId, id: NodeId) -> Vec<NodeId> {
+    fn ancestry<'a>(&'a self, from: NodeId, id: NodeId<'a>) -> Vec<NodeId<'a>> {
         let mut chain = Vec::with_capacity(usize::from(self.depth(id)));
         let mut node = id;
         while node != from {
@@ -699,7 +699,7 @@ impl Tree {
 
     /// The child of `folder` named exactly `name`, walking siblings in id
     /// order.
-    fn child_named(&self, folder: NodeId, name: &str) -> Option<NodeId> {
+    fn child_named(&self, folder: NodeId, name: &str) -> Option<NodeId<'_>> {
         let stop = self.end[folder.index()];
         let mut child = folder.index() + 1;
         while child < stop as usize {

@@ -17,7 +17,7 @@ pub(crate) fn flatten(
     order: &DisplayOrder,
     shown: impl Fn(NodeId) -> bool,
     open: impl Fn(NodeId) -> bool,
-    rows: &mut Vec<NodeId>,
+    rows: &mut Vec<NodeId<'static>>,
 ) {
     rows.clear();
     let mut stack = vec![order.children(tree, NodeId::ROOT).iter()];
