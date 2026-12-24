@@ -119,7 +119,7 @@ impl AppState {
             });
         let waits_for_sizes = self.sort.key == SortKey::Size && !tree.has_sizes();
         if current.is_some() {
-            self.current = current;
+            self.current = current.map(|id| tree.hold(id));
             if matches!(pending.view, StageView::Folder | StageView::FolderFile) {
                 self.view = pending.view;
             }
@@ -144,10 +144,11 @@ impl AppState {
                 let id = explorer.tree().find_abs(top)?;
                 Some((id, explorer.row_of(id)?))
             });
-            saved.or_else(|| Some((*explorer.rows().first()?, 0)))
+            let (id, row) = saved.or_else(|| Some((*explorer.rows().first()?, 0)))?;
+            Some((explorer.tree().hold(id), row))
         });
-        if let Some((id, row)) = found {
-            self.set_focus(id, row);
+        if let Some((node, row)) = found {
+            self.set_focus(node, row);
         }
         self.rows_replaced(cx);
         if let Some((_, row)) = found {
@@ -170,9 +171,15 @@ impl AppState {
             .restore_top
             .clone()
             .or_else(|| pending.and_then(|pending| pending.top_row.clone()))
-            .or_else(|| on_disk(explorer?.tree().abs_path(self.top_node()?)));
+            .or_else(|| {
+                let tree = explorer?.tree();
+                on_disk(tree.abs_path(tree.node(self.top_row()?.1)?))
+            });
         let current = match (explorer, self.current) {
-            (Some(explorer), Some(id)) => on_disk(explorer.tree().abs_path(id)),
+            (Some(explorer), Some(node)) => {
+                let tree = explorer.tree();
+                tree.node(node).and_then(|id| on_disk(tree.abs_path(id)))
+            }
             _ => pending.and_then(|pending| pending.current.clone()),
         };
         let sort = self.sort;

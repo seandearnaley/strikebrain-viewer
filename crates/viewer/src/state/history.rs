@@ -44,9 +44,9 @@ impl AppState {
         if self.view == StageView::Gallery && self.gallery_len() >= 2 {
             return Some(Step::Gallery);
         }
-        let explorer = self.explorer.as_ref()?;
+        let tree = self.explorer.as_ref()?.tree();
         Some(Step::Entry(
-            explorer.tree().abs_path(self.current?),
+            tree.abs_path(tree.node(self.current?)?),
             self.fragment.clone(),
             self.view,
         ))
@@ -147,18 +147,14 @@ impl AppState {
         self.fragment = None;
         match step {
             Step::Entry(path, fragment, view) => {
-                let id = self
-                    .explorer
-                    .as_ref()
-                    .and_then(|explorer| explorer.tree().find_abs(&path));
-                if let Some(id) = id {
-                    self.use_browsed_row(id);
-                    self.open_entry(id, cx);
+                if let Some(node) = self.node_on_disk(&path) {
+                    self.use_browsed_row(node);
+                    self.open_entry(node, cx);
                     if self.view == StageView::File && view == StageView::FolderFile {
                         self.view = view;
                     }
                     self.fragment = fragment;
-                    self.reveal(id, cx);
+                    self.reveal(node, cx);
                 }
                 cx.emit(StateEvent::CurrentMoved);
             }

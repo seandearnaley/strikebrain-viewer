@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use explorer::{
-    CacheMode, Explorer, IdMap, Kind, NodeId, SavedFolder, ScanError, ScanOptions, SortKey, Tree,
+    CacheMode, Explorer, HeldNode, IdMap, Kind, SavedFolder, ScanError, ScanOptions, SortKey, Tree,
     TreeError, read_sizes,
 };
 use gpui_kit::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
@@ -45,7 +45,8 @@ impl AppState {
             .to_string_lossy();
         let label = if matches!(activity.phase, ScanPhase::Sizes { on_screen: true })
             && self.explorer.as_ref().is_some_and(|e| {
-                e.folder_at(&folder.path)
+                e.tree()
+                    .folder_at(&folder.path)
                     .is_some_and(|id| e.tree().display_size(id).is_some())
             }) {
             format!("Verifying saved sizes · {name}")
@@ -134,7 +135,8 @@ impl AppState {
         };
         self.explorer.as_ref().is_some_and(|explorer| {
             let tree = explorer.tree();
-            tree.kind(top) == Kind::Dir && tree.size(top).is_some()
+            tree.node(top)
+                .is_some_and(|top| tree.kind(top) == Kind::Dir && tree.size(top).is_some())
         })
     }
 
@@ -413,10 +415,7 @@ impl AppState {
         unreadable: bool,
     ) -> Result<IdMap, TreeError> {
         let (map, current) = self.join(key, old, tree, unreadable)?;
-        self.current = current;
-        self.focus = self.focus.and_then(|focus| map.get(focus));
-        self.tile = self.tile.and_then(|tile| map.get(tile));
-        self.tree_replaced();
+        self.carry(&map, current);
         Ok(map)
     }
 
@@ -430,7 +429,7 @@ impl AppState {
         old: &Path,
         tree: &Tree,
         unreadable: bool,
-    ) -> Result<(IdMap, Option<NodeId>), TreeError> {
+    ) -> Result<(IdMap, Option<HeldNode>), TreeError> {
         let at = self
             .folders
             .iter()
@@ -446,19 +445,21 @@ impl AppState {
         let explorer = self
             .explorer
             .get_or_insert_with(|| fresh.unwrap_or_else(Explorer::empty));
-        let Some(top) = explorer.folder_at(old) else {
+        let on_screen = Arc::clone(explorer.tree());
+        let Some(top) = on_screen.folder_at(old) else {
             // Before the next folder on screen, by its place in the tree:
             // one this scan takes in has left the list, not the tree yet.
             let index = {
-                let mut tops = explorer.tree().folders();
+                let mut tops = on_screen.folders();
                 let last = tops.len();
+                let next = next.and_then(|next| on_screen.node(next));
                 next.and_then(|next| tops.position(|top| top == next))
                     .unwrap_or(last)
             };
             return explorer.add_folder(tree, index, current);
         };
         if unreadable
-            && explorer.tree().kind(top) == Kind::Dir
+            && on_screen.kind(top) == Kind::Dir
             && let Some(folder) = folders.get_mut(at)
             && folder.waiting.is_none()
         {
@@ -592,10 +593,9 @@ impl AppState {
             // Synchronous: this runs once.
             explorer.set_filter(&self.query, self.kind);
         }
-        self.focus = explorer.rows().first().copied();
+        self.focus = explorer.rows().first().map(|&id| explorer.tree().hold(id));
         self.focus_row = 0;
         self.explorer = Some(explorer);
-        self.tree_replaced();
         self.current = None;
         self.selected = 0;
     }
@@ -725,7 +725,8 @@ mod tests {
             assert_eq!(names, [name(&a), name(&b)]);
             // The launch settles at the top, on the first folder's row,
             // though the second landed first and took focus then.
-            assert_eq!(state.focus(), tree.folders().next());
+            let first = tree.folders().next().unwrap();
+            assert_eq!(state.focus, Some(tree.hold(first)));
         });
         cx.run_until_parked();
         assert_eq!(tops.borrow().last(), Some(&0));
@@ -767,7 +768,7 @@ mod tests {
         assert_eq!(events.borrow().last(), Some(&Listed(root.clone())));
         state.update(cx, |s, cx| {
             let top = s.folder_node(&root).unwrap();
-            s.remove_folder(top, cx);
+            s.remove_held_folder(top, cx);
         });
         cx.run_until_parked();
         assert_eq!(events.borrow().last(), Some(&Removed(root)));

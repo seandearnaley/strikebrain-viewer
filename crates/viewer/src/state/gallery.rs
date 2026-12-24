@@ -481,8 +481,8 @@ impl AppState {
             path: path.to_owned(),
             query_vector,
         });
-        if let Some(id) = self.explorer.as_ref().and_then(|e| e.tree().find_abs(path)) {
-            self.show(id, cx);
+        if let Some(node) = self.node_on_disk(path) {
+            self.show(node, cx);
             self.pending_match = pending_match;
             self.pending_seek = pending_seek;
             self.pending_heatmap = pending_heatmap;
@@ -549,7 +549,7 @@ impl AppState {
         if self.shows_gallery() {
             return Some("Gallery".into());
         }
-        Some(self.name(self.current?)?.to_owned().into())
+        Some(self.name(self.current()?)?.to_owned().into())
     }
 
     /// The window's title: the stage's, or the application's name while the
@@ -562,25 +562,26 @@ impl AppState {
     /// The tile with keyboard focus while the gallery shows.
     #[must_use]
     pub fn tile(&self) -> Option<NodeId> {
-        self.tile
+        self.on_screen(self.tile?)
     }
 
     /// Counts changes to what the gallery holds and in which order: the
     /// checks, the sort and the tree. The gallery redraws when it moves.
     pub(crate) fn gallery_version(&self) -> (u64, u64) {
-        (self.tree_generation, self.gallery_changes)
+        (self.tree_stamp(), self.gallery_changes)
     }
 
     /// A click on a drawn tile: opens its file in the file view. Does
     /// nothing and returns false when the tile is gone since it was drawn.
     pub(crate) fn open_tile(&mut self, tile: HeldNode, cx: &mut Context<Self>) -> bool {
-        let explorer = self.explorer.as_ref();
-        let id = self.on_screen(tile);
-        let checked = id.filter(|&id| explorer.is_some_and(|e| e.is_selected(id)));
-        if let Some(id) = checked {
-            self.open(id, cx);
+        let still_drawn = self.explorer.as_ref().is_some_and(|explorer| {
+            let id = explorer.tree().node(tile);
+            id.is_some_and(|id| explorer.is_selected(id))
+        });
+        if still_drawn {
+            self.open(tile, cx);
         }
-        checked.is_some()
+        still_drawn
     }
 
     /// Enter in the gallery: opens the focused tile's file.
@@ -592,15 +593,15 @@ impl AppState {
         }
     }
 
-    /// Opens the checked file `id` in the file view.
-    fn open(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    /// Opens the checked file `node` in the file view.
+    fn open(&mut self, node: HeldNode, cx: &mut Context<Self>) {
         self.fragment = None;
         self.pending_link = None;
         self.pending_match = None;
         self.pending_seek = None;
         self.pending_heatmap = None;
-        self.current = Some(id);
-        self.set_tile(Some(id));
+        self.current = Some(node);
+        self.set_tile(Some(node));
         self.view = StageView::File;
         self.record(Record::Add);
         cx.emit(StateEvent::CurrentMoved);
@@ -614,9 +615,9 @@ impl AppState {
     pub fn show_gallery(&mut self, cx: &mut Context<Self>) -> bool {
         if self.view == StageView::FolderFile
             && !self.presenting
-            && let Some(parent) = self.current_node().and_then(|(explorer, current)| {
-                let tree = explorer.tree();
-                Some(tree.hold(tree.parent(current)?))
+            && let Some(parent) = self.current.and_then(|current| {
+                let tree = self.explorer.as_ref()?.tree();
+                Some(tree.hold(tree.parent(tree.node(current)?)?))
             })
         {
             self.navigate(parent, cx);
@@ -654,22 +655,26 @@ impl AppState {
             return None;
         }
         let explorer = self.explorer.as_ref()?;
+        let tree = explorer.tree();
         let len = explorer.gallery_len();
         let from = self
             .tile
-            .and_then(|tile| explorer.gallery_position(tile))
+            .and_then(|tile| explorer.gallery_position(tree.node(tile)?))
             .unwrap_or(0);
         let to = tile_after(motion, from, len, columns);
-        self.tile = explorer.gallery_from(to).next();
+        self.tile = explorer.gallery_from(to).next().map(|id| tree.hold(id));
         self.tile_at = to;
         cx.notify();
         self.tile.map(|_| to)
     }
 
-    /// Moves tile focus to the checked file `id`.
+    /// Moves tile focus to the checked file `node`.
     pub(crate) fn focus_tile(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        if self.shows_gallery() {
-            self.set_tile(Some(id));
+        if self.shows_gallery()
+            && let Some(explorer) = self.explorer.as_ref()
+        {
+            let node = explorer.tree().hold(id);
+            self.set_tile(Some(node));
             cx.notify();
         }
     }
@@ -681,11 +686,13 @@ impl AppState {
             .map_or(0, explorer::Explorer::gallery_len)
     }
 
-    /// The checked file nearest `id`: itself when checked, else the next
+    /// The checked file nearest `node`: itself when checked, else the next
     /// checked file after it, else the one before, else the first.
-    pub(super) fn nearest_tile(&self, id: Option<NodeId>) -> Option<NodeId> {
+    pub(super) fn nearest_tile(&self, node: Option<HeldNode>) -> Option<HeldNode> {
         let explorer = self.explorer.as_ref()?;
-        id.and_then(|id| {
+        let tree = explorer.tree();
+        node.and_then(|node| {
+            let id = tree.node(node)?;
             if explorer.is_selected(id) {
                 Some(id)
             } else {
@@ -695,17 +702,21 @@ impl AppState {
             }
         })
         .or_else(|| explorer.gallery().next())
+        .map(|id| tree.hold(id))
     }
 
     /// Puts tile focus on `tile` and remembers where it stands in the
     /// gallery.
-    pub(super) fn set_tile(&mut self, tile: Option<NodeId>) {
+    pub(super) fn set_tile(&mut self, tile: Option<HeldNode>) {
         self.tile = tile;
         let at = self
             .explorer
             .as_ref()
             .zip(tile)
-            .and_then(|(explorer, tile)| explorer.gallery_position(tile));
+            .and_then(|(explorer, tile)| {
+                let id = explorer.tree().node(tile)?;
+                explorer.gallery_position(id)
+            });
         self.tile_at = at.unwrap_or_default();
     }
 
@@ -714,7 +725,7 @@ impl AppState {
     /// with one; a blank stage with none. The gallery's focus follows the
     /// file on the stage when the gallery was not showing or the change
     /// moved that file; otherwise it stays where it was.
-    pub(super) fn show_for_checks(&mut self, before: Option<NodeId>, cx: &mut Context<Self>) {
+    pub(super) fn show_for_checks(&mut self, before: Option<HeldNode>, cx: &mut Context<Self>) {
         if self.view == StageView::Search {
             return;
         }
@@ -724,7 +735,10 @@ impl AppState {
                 self.view = StageView::File;
             }
             1 => {
-                self.current = self.explorer.as_ref().and_then(|e| e.gallery().next());
+                self.current = self
+                    .explorer
+                    .as_ref()
+                    .and_then(|e| Some(e.tree().hold(e.gallery().next()?)));
                 self.view = StageView::File;
             }
             _ => {
@@ -748,10 +762,12 @@ impl AppState {
         let len = self.gallery_len();
         if (self.view == StageView::Gallery && len < 2)
             || (self.view == StageView::Folder
-                && !self.current.is_some_and(|id| {
-                    self.explorer
-                        .as_ref()
-                        .is_some_and(|e| e.tree().kind(id).is_folder())
+                && !self.current.is_some_and(|current| {
+                    self.explorer.as_ref().is_some_and(|e| {
+                        let tree = e.tree();
+                        tree.node(current)
+                            .is_some_and(|id| tree.kind(id).is_folder())
+                    })
                 }))
         {
             self.view = StageView::File;
@@ -760,11 +776,15 @@ impl AppState {
             self.tile = None;
             return;
         };
-        if let Some(at) = self.tile.and_then(|tile| explorer.gallery_position(tile)) {
+        let tree = explorer.tree();
+        if let Some(at) = self
+            .tile
+            .and_then(|tile| explorer.gallery_position(tree.node(tile)?))
+        {
             self.tile_at = at;
         } else {
             let at = self.tile_at.min(len.saturating_sub(1));
-            self.tile = explorer.gallery_from(at).next();
+            self.tile = explorer.gallery_from(at).next().map(|id| tree.hold(id));
             self.tile_at = at;
         }
     }

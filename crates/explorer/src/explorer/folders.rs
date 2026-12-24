@@ -7,12 +7,11 @@
 //! with the new scan by name, as a refresh does. Checks, open folders and
 //! the file on the stage carry across by path.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use super::Explorer;
 use crate::remap::IdMap;
-use crate::{Kind, NodeId, Tree, TreeError};
+use crate::{HeldNode, Kind, NodeId, Tree, TreeError};
 
 /// Where a scanned folder goes in a new join.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +59,8 @@ impl Explorer {
         &mut self,
         folder: &Tree,
         at: usize,
-        current: Option<NodeId>,
-    ) -> Result<(IdMap, Option<NodeId>), TreeError> {
+        current: Option<HeldNode>,
+    ) -> Result<(IdMap, Option<HeldNode>), TreeError> {
         let (plan, carried) = self.plan(folder, Place::At(at));
         let (map, current, added) = self.rejoin(&plan, Some(folder), carried, current)?;
         if let Some(added) = added {
@@ -88,8 +87,8 @@ impl Explorer {
         &mut self,
         top: NodeId,
         folder: &Tree,
-        current: Option<NodeId>,
-    ) -> Result<(IdMap, Option<NodeId>), TreeError> {
+        current: Option<HeldNode>,
+    ) -> Result<(IdMap, Option<HeldNode>), TreeError> {
         let (plan, carried) = self.plan(folder, Place::For(top));
         let (map, current, _) = self.rejoin(&plan, Some(folder), carried, current)?;
         Ok((map, current))
@@ -101,8 +100,8 @@ impl Explorer {
     pub fn remove_folder(
         &mut self,
         top: NodeId,
-        current: Option<NodeId>,
-    ) -> (IdMap, Option<NodeId>) {
+        current: Option<HeldNode>,
+    ) -> (IdMap, Option<HeldNode>) {
         let plan: Vec<Source> = self
             .tops()
             .into_iter()
@@ -120,8 +119,8 @@ impl Explorer {
         &mut self,
         top: NodeId,
         to: usize,
-        current: Option<NodeId>,
-    ) -> Option<(IdMap, Option<NodeId>)> {
+        current: Option<HeldNode>,
+    ) -> Option<(IdMap, Option<HeldNode>)> {
         let mut tops = self.tops();
         let from = tops.iter().position(|&each| each == top)?;
         let clamped = to.min(tops.len());
@@ -141,7 +140,11 @@ impl Explorer {
 
     /// [`Explorer::rejoin`] for a plan that only keeps folders: the tree
     /// can only shrink, so it always fits.
-    fn keep_only(&mut self, plan: &[Source], current: Option<NodeId>) -> (IdMap, Option<NodeId>) {
+    fn keep_only(
+        &mut self,
+        plan: &[Source],
+        current: Option<HeldNode>,
+    ) -> (IdMap, Option<HeldNode>) {
         let (map, current, _) = self
             .rejoin(plan, None, Vec::new(), current)
             .expect("fewer nodes than the tree on view fit");
@@ -202,8 +205,8 @@ impl Explorer {
         plan: &[Source],
         scanned: Option<&Tree>,
         carried: Vec<(NodeId, NodeId)>,
-        current: Option<NodeId>,
-    ) -> Result<(IdMap, Option<NodeId>, Option<NodeId>), TreeError> {
+        current: Option<HeldNode>,
+    ) -> Result<(IdMap, Option<HeldNode>, Option<NodeId>), TreeError> {
         let parts: Vec<(&Tree, NodeId)> = plan
             .iter()
             .filter_map(|source| match *source {
@@ -227,17 +230,11 @@ impl Explorer {
                 .collect()
         });
         let map = IdMap::rejoined(&self.tree, &tree, &kept, merged);
-        let current = current.and_then(|current| self.carry_current(&map, current));
+        let current = current
+            .and_then(|current| self.carry_current(&map, current))
+            .map(|current| tree.hold(current));
         self.install_tree(Arc::new(tree), &map);
         Ok((map, current, added))
-    }
-
-    /// The top-level folder at `path`, exactly: one of [`Tree::folders`].
-    #[must_use]
-    pub fn folder_at(&self, path: &Path) -> Option<NodeId> {
-        self.tree
-            .folders()
-            .find(|&top| self.tree.abs_path(top) == path)
     }
 }
 

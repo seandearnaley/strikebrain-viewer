@@ -16,7 +16,9 @@ use fixedbitset::FixedBitSet;
 use crate::remap::IdMap;
 use crate::rows::flatten;
 use crate::sort::DisplayOrder;
-use crate::{Check, Kind, KindFilter, NodeId, Query, Selection, Sort, Tree, Visibility, filter};
+use crate::{
+    Check, HeldNode, Kind, KindFilter, NodeId, Query, Selection, Sort, Tree, Visibility, filter,
+};
 
 mod filtering;
 mod folders;
@@ -421,10 +423,12 @@ impl Explorer {
     pub fn replace_tree_carrying(
         &mut self,
         tree: Arc<Tree>,
-        current: NodeId,
-    ) -> (IdMap, Option<NodeId>) {
+        current: HeldNode,
+    ) -> (IdMap, Option<HeldNode>) {
         let map = IdMap::new(&self.tree, &tree);
-        let carried = self.carry_current(&map, current);
+        let carried = self
+            .carry_current(&map, current)
+            .map(|carried| tree.hold(carried));
         self.install_tree(tree, &map);
         (map, carried)
     }
@@ -432,9 +436,10 @@ impl Explorer {
     /// Where `current` goes across `map`, from the tree still on view: its
     /// own new id if it maps, else the nearest gallery file that maps, the
     /// first after it in display order, else the last before it.
-    fn carry_current(&self, map: &IdMap, current: NodeId) -> Option<NodeId> {
-        let survives = |file: &NodeId| map.get(*file).is_some();
-        map.get(current).or_else(|| {
+    fn carry_current(&self, map: &IdMap, current: HeldNode) -> Option<NodeId> {
+        let current = self.tree.node(current)?;
+        let survives = |file: &NodeId| map.new_id(*file).is_some();
+        map.new_id(current).or_else(|| {
             let after =
                 std::iter::successors(self.gallery_next(current), |&file| self.gallery_next(file))
                     .find(survives);
@@ -444,7 +449,7 @@ impl Explorer {
                 })
                 .find(survives)
             });
-            nearest.and_then(|old| map.get(old))
+            nearest.and_then(|old| map.new_id(old))
         })
     }
 
@@ -456,7 +461,7 @@ impl Explorer {
         let n = tree.node_count();
         let (full, _) = saved::compact(&self.tree, &self.selection);
         let mut checked = map.carry(self.selection.as_bitset(), n);
-        for folder in full.into_iter().filter_map(|folder| map.get(folder)) {
+        for folder in full.into_iter().filter_map(|folder| map.new_id(folder)) {
             if !tree.is_file(folder) {
                 checked.insert_range(tree.subtree(folder));
             }

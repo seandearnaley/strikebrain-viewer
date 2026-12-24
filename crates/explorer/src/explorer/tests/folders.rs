@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::tree::tests::folder_at;
 use crate::{
-    Check, Direction, Explorer, KindFilter, NodeId, SavedFolder, SavedSelection, Sort, SortKey,
-    Tree,
+    Check, Direction, Explorer, HeldNode, KindFilter, NodeId, SavedFolder, SavedSelection, Sort,
+    SortKey, Tree,
 };
 
 /// `path`, which starts at `/`, made absolute here: on drive `C:` on
@@ -44,6 +44,10 @@ fn at(explorer: &Explorer, path: &str) -> NodeId {
         .unwrap_or_else(|| panic!("no node at {path:?}"))
 }
 
+fn held(explorer: &Explorer, path: &str) -> HeldNode {
+    explorer.tree().hold(at(explorer, path))
+}
+
 /// An explorer of `/w/b` and then `/w/a`, both open.
 fn two_folders() -> Explorer {
     let mut explorer = Explorer::empty();
@@ -71,10 +75,13 @@ fn folders_keep_the_order_they_were_added_in_and_open_when_added() {
     assert!(explorer.is_open(b));
     assert!(explorer.can_open(b));
     assert_eq!(
-        explorer.folder_at(Path::new(&abs("/w/a"))),
+        explorer.tree().folder_at(Path::new(&abs("/w/a"))),
         Some(at(&explorer, "/w/a"))
     );
-    assert_eq!(explorer.folder_at(Path::new(&abs("/w/a/docs"))), None);
+    assert_eq!(
+        explorer.tree().folder_at(Path::new(&abs("/w/a/docs"))),
+        None
+    );
 
     // A sort reorders inside each folder; the folders stay as added.
     explorer.set_sort(Sort {
@@ -128,11 +135,11 @@ fn removing_a_folder_takes_its_checks_and_moves_the_stage_on() {
         explorer.toggle_check(file);
     }
     let b = at(&explorer, "/w/b");
-    let (map, current) = explorer.remove_folder(b, Some(z));
+    let (map, current) = explorer.remove_folder(b, Some(explorer.tree().hold(z)));
     assert_eq!(rows(&explorer), ["a", "a/docs", "a/readme.md"]);
     assert_eq!(gallery(&explorer), ["a/docs/guide.md"]);
-    assert_eq!(map.get(x), None);
-    assert_eq!(current, Some(at(&explorer, "/w/a/docs/guide.md")));
+    assert_eq!(map.new_id(x), None);
+    assert_eq!(current, Some(held(&explorer, "/w/a/docs/guide.md")));
 
     let a = at(&explorer, "/w/a");
     let (_, current) = explorer.remove_folder(a, current);
@@ -153,9 +160,11 @@ fn a_rescan_of_one_folder_carries_its_view_and_leaves_the_others_alone() {
 
     let b = at(&explorer, "/w/b");
     let rescan = folder("/w/b", &["z.txt", "src/x.rs", "src/y.rs", "new/n.txt"]);
-    let (map, current) = explorer.replace_folder(b, &rescan, Some(readme)).unwrap();
-    assert_eq!(map.get(b), Some(at(&explorer, "/w/b")));
-    assert_eq!(current, Some(at(&explorer, "/w/a/readme.md")));
+    let (map, current) = explorer
+        .replace_folder(b, &rescan, Some(explorer.tree().hold(readme)))
+        .unwrap();
+    assert_eq!(map.new_id(b), Some(at(&explorer, "/w/b")));
+    assert_eq!(current, Some(held(&explorer, "/w/a/readme.md")));
     // The fully checked folder takes the file added to it.
     assert_eq!(
         gallery(&explorer),
@@ -181,7 +190,7 @@ fn a_rescan_of_one_folder_carries_its_view_and_leaves_the_others_alone() {
     let (_, current) = explorer.replace_folder(a, &locked, current).unwrap();
     assert_eq!(rows(&explorer)[4..], ["a"]);
     // The file on the stage went with it: the checked file before it.
-    assert_eq!(current, Some(at(&explorer, "/w/b/src/y.rs")));
+    assert_eq!(current, Some(held(&explorer, "/w/b/src/y.rs")));
     assert!(!explorer.can_open(at(&explorer, "/w/a")));
 }
 
@@ -212,7 +221,9 @@ fn a_folder_added_around_open_folders_takes_them_in_with_their_view() {
             "top.txt",
         ],
     );
-    let (map, current) = explorer.add_folder(&outer, 3, Some(b)).unwrap();
+    let (map, current) = explorer
+        .add_folder(&outer, 3, Some(explorer.tree().hold(b)))
+        .unwrap();
     let tree = explorer.tree();
     assert_eq!(
         tree.folders()
@@ -220,8 +231,8 @@ fn a_folder_added_around_open_folders_takes_them_in_with_their_view() {
             .collect::<Vec<_>>(),
         [PathBuf::from(abs("/w/q")), PathBuf::from(abs("/w/p"))]
     );
-    assert_eq!(current, Some(at(&explorer, "/w/p/inner/b.txt")));
-    assert_eq!(map.get(b), current);
+    assert_eq!(current, Some(held(&explorer, "/w/p/inner/b.txt")));
+    assert_eq!(map.new_id(b), Some(at(&explorer, "/w/p/inner/b.txt")));
     // Checks and open folders came along; a folder that was fully checked
     // takes the file the outer scan found in it.
     assert_eq!(
@@ -272,7 +283,7 @@ fn a_rescan_that_now_lists_an_open_folder_takes_it_in() {
     assert_eq!(explorer.tree().folders().len(), 2);
     // Readable now, its rescan lists the other folder: one copy of x.txt.
     let d = at(&explorer, "/w/d");
-    let x = at(&explorer, "/w/d/sub/x.txt");
+    let x = held(&explorer, "/w/d/sub/x.txt");
     let readable = folder("/w/d", &["sub/x.txt", "top.txt"]);
     let (map, current) = explorer.replace_folder(d, &readable, Some(x)).unwrap();
     let tree = explorer.tree();
@@ -285,7 +296,7 @@ fn a_rescan_that_now_lists_an_open_folder_takes_it_in() {
     assert_eq!(rows(&explorer), ["d", "d/sub", "d/sub/x.txt", "d/top.txt"]);
     assert_eq!(gallery(&explorer), ["d/sub/x.txt"]);
     assert_eq!(current, map.get(x));
-    assert_eq!(current, Some(at(&explorer, "/w/d/sub/x.txt")));
+    assert_eq!(current, Some(held(&explorer, "/w/d/sub/x.txt")));
 }
 
 #[test]
@@ -299,7 +310,7 @@ fn replacing_a_view_of_one_scan_with_a_joined_tree_maps_its_root_to_its_folder()
     ])
     .unwrap();
     let map = explorer.replace_tree(Arc::new(joined));
-    assert_eq!(map.get(NodeId::ROOT), Some(at(&explorer, "/w/a")));
+    assert_eq!(map.new_id(NodeId::ROOT), Some(at(&explorer, "/w/a")));
     assert_eq!(gallery(&explorer), ["a/x.txt", "a/y.txt"]);
 }
 
@@ -464,7 +475,7 @@ fn replacing_a_joined_tree_pairs_its_folders_by_place() {
         .unwrap(),
     ));
     let map = explorer.replace_tree(Arc::clone(other.tree()));
-    assert_eq!(map.get(x), Some(at(&explorer, "/w/b/src/x.rs")));
+    assert_eq!(map.new_id(x), Some(at(&explorer, "/w/b/src/x.rs")));
     assert_eq!(gallery(&explorer), ["b/src/x.rs"]);
 }
 
@@ -480,7 +491,7 @@ fn a_tree_that_is_not_joined_becomes_one_folder_when_another_is_added() {
         .unwrap();
     let tree = explorer.tree();
     assert!(tree.is_joined());
-    assert_eq!(tree.path(map.get(a).unwrap()), "/docs/a.md");
+    assert_eq!(tree.path(map.new_id(a).unwrap()), "/docs/a.md");
     assert_eq!(rows(&explorer), ["", "new", "new/n.txt"]);
 }
 
@@ -583,7 +594,7 @@ proptest::proptest! {
             };
             let expected = crate::remap::IdMap::new(&old, explorer.tree());
             for node in old.ids() {
-                proptest::prop_assert_eq!(map.get(node), expected.get(node), "{}", old.path(node));
+                proptest::prop_assert_eq!(map.new_id(node), expected.new_id(node), "{}", old.path(node));
             }
         }
     }
@@ -606,7 +617,7 @@ fn a_folder_added_takes_in_a_file_opened_on_its_own_with_its_check() {
     assert_eq!(explorer.tree().folders().count(), 1);
     let b = explorer.tree().find_abs(&root.join("notes/b.txt")).unwrap();
     assert!(explorer.is_selected(b));
-    assert_eq!(map.get(top), Some(b));
+    assert_eq!(map.new_id(top), Some(b));
 }
 
 #[test]
@@ -637,18 +648,33 @@ fn move_folder_reorders_top_level_folders_and_preserves_checks_and_current() {
         )
         .unwrap();
 
-    let a_file = explorer.tree().find_abs(&a_root.join("a.txt")).unwrap();
-    let c_file = explorer.tree().find_abs(&c_root.join("c.txt")).unwrap();
+    let tree = Arc::clone(explorer.tree());
+    let a_file = tree.find_abs(&a_root.join("a.txt")).unwrap();
+    let c_file = tree.find_abs(&c_root.join("c.txt")).unwrap();
     explorer.toggle_check(a_file);
     explorer.toggle_check(c_file);
-    let top_c = explorer.tree().find_abs(&c_root).unwrap();
+    let top_c = tree.find_abs(&c_root).unwrap();
     // Moving a non-top-level node or moving to the same index is a no-op.
-    assert!(explorer.move_folder(a_file, 0, Some(a_file)).is_none());
-    assert!(explorer.move_folder(top_c, 2, Some(a_file)).is_none());
-    assert!(explorer.move_folder(top_c, 99, Some(a_file)).is_none());
+    assert!(
+        explorer
+            .move_folder(a_file, 0, Some(explorer.tree().hold(a_file)))
+            .is_none()
+    );
+    assert!(
+        explorer
+            .move_folder(top_c, 2, Some(explorer.tree().hold(a_file)))
+            .is_none()
+    );
+    assert!(
+        explorer
+            .move_folder(top_c, 99, Some(explorer.tree().hold(a_file)))
+            .is_none()
+    );
 
     // Move gamma to the front (index 0): order becomes gamma, alpha, beta.
-    let (map, current) = explorer.move_folder(top_c, 0, Some(a_file)).unwrap();
+    let (map, current) = explorer
+        .move_folder(top_c, 0, Some(explorer.tree().hold(a_file)))
+        .unwrap();
     let order: Vec<&str> = explorer
         .tree()
         .folders()
@@ -657,8 +683,8 @@ fn move_folder_reorders_top_level_folders_and_preserves_checks_and_current() {
     assert_eq!(order, vec!["gamma", "alpha", "beta"]);
     let new_a = explorer.tree().find_abs(&a_root.join("a.txt")).unwrap();
     let new_c = explorer.tree().find_abs(&c_root.join("c.txt")).unwrap();
-    assert_eq!(current, Some(new_a));
-    assert_eq!(map.get(a_file), Some(new_a));
+    assert_eq!(current, Some(explorer.tree().hold(new_a)));
+    assert_eq!(map.new_id(a_file), Some(new_a));
     assert!(explorer.is_selected(new_a));
     assert!(explorer.is_selected(new_c));
 
@@ -686,5 +712,5 @@ fn move_folder_reorders_top_level_folders_and_preserves_checks_and_current() {
         .collect();
     assert_eq!(order, vec!["alpha", "beta", "gamma"]);
     let final_a = explorer.tree().find_abs(&a_root.join("a.txt")).unwrap();
-    assert_eq!(current, Some(final_a));
+    assert_eq!(current, Some(explorer.tree().hold(final_a)));
 }

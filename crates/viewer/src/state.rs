@@ -25,7 +25,7 @@ mod rows;
 mod scan;
 mod watch;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -187,7 +187,7 @@ pub(crate) enum StateEvent {
 /// [`StateEvent::RowsMoved`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Before {
-    top: Option<(usize, NodeId)>,
+    top: Option<(usize, HeldNode)>,
     rows: usize,
     focus: Option<usize>,
 }
@@ -226,12 +226,8 @@ pub struct AppState {
     next_key: u64,
     /// The tree of the folders on screen; `None` before the first lands.
     explorer: Option<Explorer>,
-    /// Bumped whenever the tree on screen is replaced or removed, so a row
-    /// drawn for an older tree is recognised. A count, not the tree's
-    /// address, which a new tree can reuse.
-    tree_generation: u64,
     /// The file on the stage.
-    current: Option<NodeId>,
+    current: Option<HeldNode>,
     /// Which of the stage's views shows: the gallery or the file.
     view: StageView,
     folder_layout: FolderLayout,
@@ -256,7 +252,7 @@ pub struct AppState {
     /// Whether the collapsible Related rail is open beside the Stage file view.
     related_open: bool,
     /// The tile with keyboard focus in the gallery, by node.
-    tile: Option<NodeId>,
+    tile: Option<HeldNode>,
     /// Where `tile` was last seen in the gallery: where its focus goes if
     /// its file goes.
     tile_at: usize,
@@ -267,13 +263,13 @@ pub struct AppState {
     history: History<Step>,
     /// The keyboard focus row, by node so it survives row changes. Always a
     /// row on screen, or `None` when there are no rows.
-    focus: Option<NodeId>,
+    focus: Option<HeldNode>,
     /// Where `focus` was last seen in the rows; checked before use.
     focus_row: usize,
     /// How many files are checked, kept so a frame need not count them.
     selected: usize,
     /// The row from which Shift-click extends a range selection.
-    selection_anchor: Option<NodeId>,
+    selection_anchor: Option<HeldNode>,
     presenting: bool,
     /// The filter text asked for, as typed. The tree shows it once its
     /// background job lands.
@@ -362,7 +358,6 @@ impl AppState {
             places: Places::default(),
             next_key: 0,
             explorer: None,
-            tree_generation: 0,
             current: None,
             view: StageView::File,
             folder_layout: options.folder_layout,
@@ -461,13 +456,22 @@ impl AppState {
     /// The file on the stage.
     #[must_use]
     pub fn current(&self) -> Option<NodeId> {
-        self.current
+        self.current_node().map(|(_, id)| id)
     }
 
-    /// The file on the stage with the tree it belongs to: while this stays
-    /// the same, so does what the stage shows.
+    pub(crate) fn current_node(&self) -> Option<(&Explorer, NodeId)> {
+        let explorer = self.explorer.as_ref()?;
+        Some((explorer, explorer.tree().node(self.current?)?))
+    }
+
+    pub(crate) fn tree_stamp(&self) -> u64 {
+        self.explorer.as_ref().map_or(0, |e| e.tree().stamp())
+    }
+
+    /// The tree on screen and the file on the stage: while this stays the
+    /// same, so does what the stage shows.
     pub(crate) fn staged(&self) -> (u64, Option<NodeId>) {
-        (self.tree_generation, self.current)
+        (self.tree_stamp(), self.current())
     }
 
     /// Where the file on the stage sits in the gallery, counting from 1,
@@ -479,14 +483,14 @@ impl AppState {
         if self.view == StageView::FolderFile {
             return None;
         }
-        let at = explorer.gallery_position(self.current?)?;
+        let at = explorer.gallery_position(explorer.tree().node(self.current?)?)?;
         Some((at + 1, explorer.gallery_len()))
     }
 
     /// The keyboard focus row's node.
     #[must_use]
     pub fn focus(&self) -> Option<NodeId> {
-        self.focus
+        self.on_screen(self.focus?)
     }
 
     /// The path a command about one file or folder acts on: the file on
@@ -502,14 +506,16 @@ impl AppState {
         } else {
             self.focus.or(self.current)
         }?;
-        Some(self.explorer.as_ref()?.tree().abs_path(node))
+        let tree = self.explorer.as_ref()?.tree();
+        Some(tree.abs_path(tree.node(node)?))
     }
 
     /// The keyboard focus row's index in the rows. Linear in the rows only
     /// when the rows changed since focus last moved.
     #[must_use]
     pub fn focus_index(&self) -> Option<usize> {
-        let (explorer, focus) = (self.explorer.as_ref()?, self.focus?);
+        let explorer = self.explorer.as_ref()?;
+        let focus = explorer.tree().node(self.focus?)?;
         if explorer.rows().get(self.focus_row) == Some(&focus) {
             Some(self.focus_row)
         } else {
@@ -561,15 +567,11 @@ impl AppState {
 
     /// The row at the top of the tree's scroll and its node, if the tree
     /// view has laid it out.
-    fn top_row(&self) -> Option<(usize, NodeId)> {
-        let rows = self.explorer.as_ref()?.rows();
+    fn top_row(&self) -> Option<(usize, HeldNode)> {
+        let explorer = self.explorer.as_ref()?;
+        let rows = explorer.rows();
         let at = (self.top_row.as_ref()?)(rows.len())?;
-        Some((at, *rows.get(at)?))
-    }
-
-    /// The node of the row at the top of the tree's scroll.
-    fn top_node(&self) -> Option<NodeId> {
-        self.top_row().map(|(_, id)| id)
+        Some((at, explorer.tree().hold(*rows.get(at)?)))
     }
 
     /// What the tree shows now, before a change of folders.
@@ -594,8 +596,9 @@ impl AppState {
         }
         self.settle_focus();
         self.record(Record::Replace);
-        let top = before.top.and_then(|(from, id)| {
-            let to = self.explorer.as_ref()?.row_of(map.get(id)?)?;
+        let top = before.top.and_then(|(from, node)| {
+            let explorer = self.explorer.as_ref()?;
+            let to = explorer.row_of(explorer.tree().node(map.get(node)?)?)?;
             Some((from, to))
         });
         cx.emit(StateEvent::RowsMoved {
@@ -606,22 +609,29 @@ impl AppState {
         cx.notify();
     }
 
-    pub(crate) fn current_node(&self) -> Option<(&Explorer, NodeId)> {
-        self.explorer.as_ref().zip(self.current)
+    fn carry(&mut self, map: &IdMap, current: Option<HeldNode>) {
+        self.current = current;
+        self.focus = self.focus.and_then(|focus| map.get(focus));
+        self.tile = self.tile.and_then(|tile| map.get(tile));
+        self.selection_anchor = None;
+    }
+
+    fn set_focus(&mut self, node: HeldNode, row: usize) {
+        self.focus = Some(node);
+        self.focus_row = row;
     }
 
     fn on_screen(&self, node: HeldNode) -> Option<NodeId> {
         self.explorer.as_ref()?.tree().node(node)
     }
 
-    /// Call whenever the tree on screen is replaced or removed.
-    fn tree_replaced(&mut self) {
-        self.tree_generation += 1;
-        self.selection_anchor = None;
+    fn is_on_screen(&self, node: HeldNode) -> bool {
+        let explorer = self.explorer.as_ref();
+        explorer.is_some_and(|e| e.tree().node(node).is_some())
     }
 
-    fn set_focus(&mut self, id: NodeId, row: usize) {
-        self.focus = Some(id);
-        self.focus_row = row;
+    fn node_on_disk(&self, path: &Path) -> Option<HeldNode> {
+        let tree = self.explorer.as_ref()?.tree();
+        Some(tree.hold(tree.find_abs(path)?))
     }
 }
