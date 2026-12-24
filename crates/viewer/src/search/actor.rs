@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use image::RgbImage;
 
-use super::backend::{self, SearchBackend};
+use super::backend::{self, ComputeDevice, SearchBackend};
 use super::pack::{self, SearchSettings};
 
-/// Default inactivity window before the resident worker process unloads.
 pub(super) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const UNLOAD_QUIT_DEADLINE: Duration = Duration::from_secs(2);
+const UNLOAD_STORE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Marker error indicating that loading the local model runtime failed, so
 /// background indexing should stop the pass rather than skip individual files.
@@ -49,6 +50,8 @@ pub(super) trait ActorBackend: Send + 'static {
     fn load(store: &Path, settings: SearchSettings) -> Result<Self>
     where
         Self: Sized;
+
+    fn device(&self) -> ComputeDevice;
 
     fn encode_query(&mut self, text: &str) -> Result<Vec<f32>>;
 
@@ -98,6 +101,10 @@ impl ActorBackend for LiveBackend {
             _lease: lease,
             backend,
         })
+    }
+
+    fn device(&self) -> ComputeDevice {
+        self.backend.capabilities().device
     }
 
     fn encode_query(&mut self, text: &str) -> Result<Vec<f32>> {
@@ -231,6 +238,7 @@ struct QueueState {
     background: VecDeque<Work>,
     lifecycle: WorkerLifecycle,
     loaded: bool,
+    active_device: Option<ComputeDevice>,
     load_count: u64,
     unload_count: u64,
     unload_requested: bool,
@@ -245,12 +253,20 @@ impl QueueState {
             background: VecDeque::new(),
             lifecycle: WorkerLifecycle::Stopped,
             loaded: false,
+            active_device: None,
             load_count: 0,
             unload_count: 0,
             unload_requested: false,
             unload_ack: 0,
             idle_timeout,
         }
+    }
+
+    fn drain_queued(&mut self) -> Vec<Work> {
+        let mut drained = Vec::with_capacity(self.interactive.len() + self.background.len());
+        drained.extend(self.interactive.drain(..));
+        drained.extend(self.background.drain(..));
+        drained
     }
 
     fn pop_next(&mut self) -> Option<Work> {
@@ -282,11 +298,16 @@ impl<B: ActorBackend> Actor<B> {
         self.settings
     }
 
-    /// Returns whether the resident backend process is currently loaded and
-    /// ready to accept inference requests without a cold startup pause.
     pub(super) fn is_loaded(&self) -> bool {
         let (lock, _) = &*self.inner;
         lock.lock().unwrap_or_else(PoisonError::into_inner).loaded
+    }
+
+    pub(super) fn active_device(&self) -> Option<ComputeDevice> {
+        let (lock, _) = &*self.inner;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_device
     }
 
     fn ensure_worker(&self, state: &mut QueueState) -> Result<()> {
@@ -412,26 +433,67 @@ impl<B: ActorBackend> Actor<B> {
         rx.recv().context("Search encoder worker stopped")?
     }
 
-    /// Synchronously unloads any resident worker (and its `use.lock` lease) so
-    /// model removal, repair, settings changes, or app quit release resources.
+    #[cfg(test)]
     pub(super) fn unload_and_wait(&self) {
+        self.unload_and_wait_timeout(UNLOAD_STORE_DEADLINE, false);
+    }
+
+    pub(super) fn unload_and_wait_timeout(&self, deadline: Duration, force_kill: bool) {
         let (lock, cv) = &*self.inner;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(
-            state.lifecycle,
-            WorkerLifecycle::Stopped | WorkerLifecycle::Shutdown
-        ) || (!state.loaded
-            && state.lifecycle != WorkerLifecycle::Busy
-            && state.interactive.is_empty()
-            && state.background.is_empty())
-        {
-            return;
+        let (target_ack, drained, is_busy) = {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let drained = state.drain_queued();
+            if matches!(
+                state.lifecycle,
+                WorkerLifecycle::Stopped | WorkerLifecycle::Shutdown
+            ) || (!state.loaded && state.lifecycle != WorkerLifecycle::Busy)
+            {
+                drop(state);
+                for work in drained {
+                    work.fail(anyhow!("Search runtime unloading"));
+                }
+                return;
+            }
+            let target_ack = state.unload_ack + 1;
+            state.unload_requested = true;
+            let is_busy = state.lifecycle == WorkerLifecycle::Busy;
+            cv.notify_all();
+            (target_ack, drained, is_busy)
+        };
+        for work in drained {
+            work.fail(anyhow!("Search runtime unloading"));
         }
-        let target_ack = state.unload_ack + 1;
-        state.unload_requested = true;
-        cv.notify_all();
+        if force_kill && is_busy {
+            backend::llama::terminate_store_processes(&self.store);
+        }
+        let started = Instant::now();
+        let mut killed = force_kill && is_busy;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
         while state.unload_ack < target_ack && state.lifecycle != WorkerLifecycle::Shutdown {
-            state = cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+            let elapsed = started.elapsed();
+            if elapsed >= deadline {
+                if !killed {
+                    drop(state);
+                    backend::llama::terminate_store_processes(&self.store);
+                    return;
+                }
+                break;
+            }
+            let wait_for = if !killed && elapsed >= Duration::from_millis(200) {
+                drop(state);
+                backend::llama::terminate_store_processes(&self.store);
+                killed = true;
+                state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                continue;
+            } else {
+                deadline
+                    .saturating_sub(elapsed)
+                    .min(Duration::from_millis(200))
+            };
+            let (guard, _) = cv
+                .wait_timeout(state, wait_for)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
         }
     }
 
@@ -458,6 +520,7 @@ fn drop_backend<B: ActorBackend>(
 ) {
     if backend.take().is_some() {
         state.loaded = false;
+        state.active_device = None;
         if count_unload {
             state.unload_count += 1;
         }
@@ -525,9 +588,11 @@ fn worker_loop<B: ActorBackend>(
                 .unwrap_or_else(|_| Err(anyhow!("Search encoder panicked while loading")));
             match loaded {
                 Ok(loaded) => {
+                    let device = loaded.device();
                     backend = Some(loaded);
                     let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     state.loaded = true;
+                    state.active_device = Some(device);
                     state.load_count += 1;
                 }
                 Err(error) => {
@@ -579,18 +644,19 @@ pub(super) fn unload_store(store: &Path) {
             .collect()
     };
     for actor in actors {
-        actor.unload_and_wait();
+        actor.unload_and_wait_timeout(UNLOAD_STORE_DEADLINE, false);
     }
+    backend::llama::terminate_store_processes(store);
 }
 
-/// Unloads every resident worker across all stores (called on application quit).
 pub(super) fn unload_all() {
+    backend::llama::terminate_all_processes();
     let actors: Vec<_> = {
         let map = ACTORS.lock().unwrap_or_else(PoisonError::into_inner);
         map.values().cloned().collect()
     };
     for actor in actors {
-        actor.unload_and_wait();
+        actor.unload_and_wait_timeout(UNLOAD_QUIT_DEADLINE, true);
     }
 }
 
@@ -603,12 +669,14 @@ mod tests {
 
     struct FakeHooks {
         order: Arc<Mutex<Vec<String>>>,
+        device: ComputeDevice,
         block_first_bg: Option<(Arc<Barrier>, Arc<Barrier>)>,
         unload_tx: Option<mpsc::Sender<()>>,
     }
 
     struct FakeBackend {
         order: Arc<Mutex<Vec<String>>>,
+        device: ComputeDevice,
         block_first_bg: Option<(Arc<Barrier>, Arc<Barrier>)>,
         unload_tx: Option<mpsc::Sender<()>>,
     }
@@ -627,9 +695,14 @@ mod tests {
             let hooks = guard.as_ref().expect("fake hooks configured");
             Ok(Self {
                 order: Arc::clone(&hooks.order),
+                device: hooks.device,
                 block_first_bg: hooks.block_first_bg.clone(),
                 unload_tx: hooks.unload_tx.clone(),
             })
+        }
+
+        fn device(&self) -> ComputeDevice {
+            self.device
         }
 
         fn encode_query(&mut self, text: &str) -> Result<Vec<f32>> {
@@ -702,6 +775,7 @@ mod tests {
         let _serial = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         *FAKE_HOOK.lock().unwrap() = Some(FakeHooks {
             order: Arc::default(),
+            device: ComputeDevice::Gpu,
             block_first_bg: None,
             unload_tx: None,
         });
@@ -731,6 +805,7 @@ mod tests {
         let release = Arc::new(Barrier::new(2));
         *FAKE_HOOK.lock().unwrap() = Some(FakeHooks {
             order: Arc::clone(&order),
+            device: ComputeDevice::Cpu,
             block_first_bg: Some((Arc::clone(&entered), Arc::clone(&release))),
             unload_tx: None,
         });
@@ -777,12 +852,14 @@ mod tests {
 
         let (loaded, loads, unloads) = actor.metrics();
         assert!(loaded);
+        assert_eq!(actor.active_device(), Some(ComputeDevice::Cpu));
         assert_eq!(loads, 1);
         assert_eq!(unloads, 0);
 
         actor.unload_and_wait();
         let (loaded, loads, unloads) = actor.metrics();
         assert!(!loaded);
+        assert_eq!(actor.active_device(), None);
         assert_eq!(loads, 1);
         assert_eq!(unloads, 1);
 
@@ -802,6 +879,7 @@ mod tests {
         let (unload_tx, unload_rx) = mpsc::channel();
         *FAKE_HOOK.lock().unwrap() = Some(FakeHooks {
             order,
+            device: ComputeDevice::Gpu,
             block_first_bg: None,
             unload_tx: Some(unload_tx),
         });
@@ -830,5 +908,46 @@ mod tests {
         assert_eq!(unloads, 1);
 
         actor.shutdown();
+    }
+
+    #[test]
+    fn unload_fails_queued_work_immediately_and_respects_hard_deadline() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *FAKE_HOOK.lock().unwrap() = Some(FakeHooks {
+            order: Arc::default(),
+            device: ComputeDevice::Gpu,
+            block_first_bg: Some((Arc::clone(&entered), Arc::clone(&release))),
+            unload_tx: None,
+        });
+        let actor = Arc::new(Actor::<FakeBackend>::new(
+            PathBuf::from("test-store-deadline"),
+            SearchSettings::default(),
+            Duration::from_secs(60),
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let a0 = Arc::clone(&actor);
+        let c0 = Arc::clone(&cancel);
+        let t0 = std::thread::spawn(move || a0.encode_passages(vec!["bg-0".into()], &c0));
+        entered.wait();
+
+        let a1 = Arc::clone(&actor);
+        let c1 = Arc::clone(&cancel);
+        let t1 = std::thread::spawn(move || a1.encode_passages(vec!["bg-1".into()], &c1));
+        let (lock, _) = &*actor.inner;
+        while lock.lock().unwrap().background.is_empty() {
+            std::thread::yield_now();
+        }
+
+        let started = Instant::now();
+        actor.unload_and_wait_timeout(Duration::from_millis(40), true);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        t1.join().unwrap().unwrap_err();
+
+        release.wait();
+        let _ok = t0.join().unwrap();
+        actor.shutdown();
+        *FAKE_HOOK.lock().unwrap() = None;
     }
 }
