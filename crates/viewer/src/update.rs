@@ -14,6 +14,8 @@
 //! running app's and runs it, and it relaunches the app; on Linux, `linux`
 //! opens the `.deb` with `xdg-open`.
 
+#[cfg(any(target_os = "macos", windows, test))]
+mod command;
 pub(crate) mod download;
 mod feed;
 mod install;
@@ -26,17 +28,85 @@ pub(crate) mod test_server;
 #[cfg(any(windows, test))]
 mod windows;
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, Task};
+use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 pub(crate) use download::updates_dir;
 use feed::{Asset, Release};
 pub use install::Owner;
+
+const RETRY_FILE: &str = "retry.json";
+const MAX_BACKOFF_DAYS: u64 = 7;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RetryState {
+    last_failure: Option<u64>,
+    consecutive_failures: u32,
+}
+
+impl RetryState {
+    fn wait_secs(self) -> u64 {
+        if self.consecutive_failures == 0 {
+            return 0;
+        }
+        let shift = (self.consecutive_failures - 1).min(3);
+        let days = (1_u64 << shift).min(MAX_BACKOFF_DAYS);
+        days * DAY.as_secs()
+    }
+
+    fn blocks_automatic(self, now: u64) -> bool {
+        self.last_failure
+            .is_some_and(|last| last <= now && now - last < self.wait_secs())
+    }
+
+    fn record_failure(&mut self, now: u64) {
+        self.last_failure = Some(now);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1).min(8);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn load_retry(updates_dir: Option<&Path>) -> RetryState {
+    let Some(dir) = updates_dir else {
+        return RetryState::default();
+    };
+    fs::read(dir.join(RETRY_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_retry(updates_dir: Option<&Path>, retry: RetryState) {
+    let Some(dir) = updates_dir else {
+        return;
+    };
+    let path = dir.join(RETRY_FILE);
+    if retry.consecutive_failures == 0 {
+        let _removed = fs::remove_file(path);
+        return;
+    }
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&retry) else {
+        return;
+    };
+    let tmp = dir.join(format!("{RETRY_FILE}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() {
+        let _renamed = fs::rename(&tmp, &path);
+        let _cleaned = fs::remove_file(&tmp);
+    }
+}
 
 /// How long after launch the first automatic check waits, so it does not
 /// compete with the first scans.
@@ -181,6 +251,7 @@ struct Swap {
     /// Who signed the running app, whose requirement the copy must satisfy
     /// again before it moves in.
     signer: macos::Signer,
+    lease: Option<macos::OfferLease>,
     /// The disk image the copy came from, which opens if the swap does not
     /// happen.
     image: PathBuf,
@@ -227,6 +298,7 @@ pub(crate) struct Updater {
     /// day after it too, so a release whose file fails to download is not
     /// downloaded again every hour.
     last_attempt: Option<u64>,
+    retry: RetryState,
     /// Set when the updater goes, so a download under way stops.
     cancel: Arc<AtomicBool>,
     /// The step of the check under way.
@@ -251,6 +323,7 @@ impl Updater {
             owner,
             updates_dir,
         } = options;
+        let retry = load_retry(updates_dir.as_deref());
         Self {
             feed,
             running,
@@ -262,6 +335,7 @@ impl Updater {
             page: None,
             plan: None,
             last_attempt: None,
+            retry,
             cancel: Arc::default(),
             step: None,
             _schedule: schedule(cx),
@@ -373,47 +447,43 @@ impl Updater {
         }
     }
 
-    /// Checks the staged copy again on the background executor, as
-    /// **Restart to Update** asks for it: it may have sat beside the app
-    /// for days. Meanwhile the update is verifying again, so the button
-    /// goes and no check starts.
     #[cfg(target_os = "macos")]
-    fn swap_in(&mut self, swap: Swap, cx: &mut Context<Self>) {
+    fn swap_in(&mut self, mut swap: Swap, cx: &mut Context<Self>) {
         self.phase = Phase::Verifying {
             version: swap.version.clone(),
         };
         cx.notify();
-        let (staged, signer) = (swap.staged.clone(), swap.signer.clone());
+        let (installed, staged, signer) = (
+            swap.installed.clone(),
+            swap.staged.clone(),
+            swap.signer.clone(),
+        );
         let version = swap.version.clone();
-        let checking =
-            cx.background_spawn(async move { macos::check_staged(&staged, &signer, &version) });
+        let mut lease = swap.lease.take();
+        let checking = cx.background_spawn(async move {
+            let result = macos::check_staged(&installed, &staged, &signer, &version, &mut lease);
+            (result, lease)
+        });
         self.step = Some(cx.spawn(async move |this, cx| {
-            let checked = checking.await;
+            let (checked, lease) = checking.await;
+            swap.lease = lease;
             this.update(cx, |this, cx| this.swapped(checked, swap, cx))
                 .unwrap_or_default();
         }));
     }
 
-    /// The second check's end. Where it passed and the swap worked, the app
-    /// relaunches as the new version. Otherwise the install failed, for a
-    /// reason the root view gives, and the disk image, checked against the
-    /// release again, opens so the person can install it; an image that is
-    /// no longer the release's is removed, and the release page opens in
-    /// its place. A copy with a broken signature is removed, and the old app
-    /// is still in place. A swap that failed has put the old app back, or,
-    /// if that failed too, left it in the staging folder, which the reason
-    /// names.
     #[cfg(target_os = "macos")]
     fn swapped(&mut self, checked: Result<(), macos::Error>, swap: Swap, cx: &mut Context<Self>) {
         let Swap {
             version,
             installed,
             staged,
+            lease,
             image,
             asset,
             ..
         } = swap;
-        match checked.and_then(|()| macos::swap(&installed, &staged)) {
+        match checked.and_then(|()| macos::swap(&installed, &staged, lease)) {
             Ok(()) => {
                 cx.set_restart_path(installed);
                 cx.restart();
@@ -517,17 +587,13 @@ impl Updater {
         }
     }
 
-    /// Ends an install that failed after its button was pressed, for
-    /// `reason`, which the root view gives, as the answer to a manual check
-    /// asked for meanwhile too. With `page`, the release's page opens,
-    /// where the person can install the update by hand. As for a check
-    /// that failed, the next attempt waits a day.
     fn install_failed(&mut self, reason: String, page: bool, cx: &mut Context<Self>) {
         self.asked = false;
-        self.last_attempt = Some(now(cx));
+        let current = now(cx);
+        self.last_attempt = Some(current);
+        self.retry.record_failure(current);
+        save_retry(self.updates_dir.as_deref(), self.retry);
         if page {
-            // The install's reason is the one to give; a page refused too
-            // adds nothing to it.
             let _opened = self.open_page(cx);
         }
         cx.emit(UpdateEvent::InstallFailed(reason.clone()));
@@ -547,14 +613,12 @@ impl Updater {
         Ok(())
     }
 
-    /// The automatic check, when automatic checks are on and both the last
-    /// check that found the app up to date and the last attempt are a day
-    /// old or more by the calendar.
     fn check_if_due(&mut self, cx: &mut Context<Self>) {
         let now = now(cx);
         if self.settings.automatic
             && !recent(self.settings.last_check, now)
             && !recent(self.last_attempt, now)
+            && !self.retry.blocks_automatic(now)
         {
             self.check(false, cx);
         }
@@ -628,12 +692,6 @@ impl Updater {
         }
     }
 
-    /// Checks the downloaded disk image `image` of `version` on the
-    /// background executor, staging its app where the bundle can be
-    /// replaced, then offers it: **Restart to Update** for a bundle that
-    /// can be replaced, **Install Update**, which opens the image, for one
-    /// that cannot. Another owner's file, which tests download on a Mac,
-    /// is installed from the release page, as elsewhere.
     #[cfg(target_os = "macos")]
     fn verify(
         &mut self,
@@ -649,10 +707,11 @@ impl Updater {
             _ => return self.make_offer(version, How::Install, Plan::Page, cx),
         };
         let release = version.clone();
+        let offer_id = macos::offer_key(&release, &asset.sha256);
         self.phase = Phase::Verifying { version };
         cx.notify();
         let verifying = cx.background_spawn(async move {
-            macos::prepare(&image, &release, replace)
+            macos::prepare(&image, &release, &offer_id, replace)
                 .map(|prepared| (prepared, image))
                 .map_err(|error| error.to_string())
         });
@@ -730,6 +789,7 @@ impl Updater {
                     installed,
                     staged,
                     signer,
+                    lease,
                 },
                 image,
             )) => {
@@ -738,6 +798,7 @@ impl Updater {
                     installed,
                     staged,
                     signer,
+                    lease: Some(lease),
                     image,
                     asset,
                 });
@@ -806,8 +867,20 @@ impl Updater {
             }
         }
         match phase {
-            Phase::Idle => self.settings.last_check = Some(now(cx)),
-            Phase::Ready(_) => self.settings.last_check = None,
+            Phase::Idle => {
+                self.settings.last_check = Some(now(cx));
+                self.retry.clear();
+                save_retry(self.updates_dir.as_deref(), self.retry);
+            }
+            Phase::Ready(_) => {
+                self.settings.last_check = None;
+                self.retry.clear();
+                save_retry(self.updates_dir.as_deref(), self.retry);
+            }
+            Phase::Failed(_) => {
+                self.retry.record_failure(now(cx));
+                save_retry(self.updates_dir.as_deref(), self.retry);
+            }
             _ => {}
         }
         self.phase = phase;
@@ -1041,6 +1114,7 @@ mod tests {
             installed,
             staged,
             signer: super::macos::Signer::made_up(),
+            lease: None,
             image,
             asset: asset(name, b"the newer release"),
         }
@@ -1120,5 +1194,40 @@ mod tests {
         assert!(!recent(Some(0), now));
         // A check after now, as a clock set back leaves it, checks again.
         assert!(!recent(Some(now + 1), now));
+    }
+
+    #[test]
+    fn retry_backoff_grows_up_to_seven_days_and_persists_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_764_158_400;
+        let day = DAY.as_secs();
+        let mut retry = super::RetryState::default();
+        assert!(!retry.blocks_automatic(now));
+
+        retry.record_failure(now);
+        assert_eq!(retry.wait_secs(), day);
+        assert!(retry.blocks_automatic(now + day - 1));
+        assert!(!retry.blocks_automatic(now + day));
+        assert!(!retry.blocks_automatic(now - 1));
+
+        retry.record_failure(now);
+        assert_eq!(retry.wait_secs(), 2 * day);
+        retry.record_failure(now);
+        assert_eq!(retry.wait_secs(), 4 * day);
+        retry.record_failure(now);
+        assert_eq!(retry.wait_secs(), 7 * day);
+        retry.record_failure(now);
+        assert_eq!(retry.wait_secs(), 7 * day);
+
+        super::save_retry(Some(tmp.path()), retry);
+        assert_eq!(super::load_retry(Some(tmp.path())), retry);
+
+        retry.clear();
+        super::save_retry(Some(tmp.path()), retry);
+        assert_eq!(
+            super::load_retry(Some(tmp.path())),
+            super::RetryState::default()
+        );
+        assert!(!tmp.path().join(super::RETRY_FILE).exists());
     }
 }

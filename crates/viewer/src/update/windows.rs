@@ -31,9 +31,15 @@ use std::path::PathBuf;
 use std::process::Command;
 #[cfg(windows)]
 use std::process::Stdio;
+use std::time::Duration;
 
 #[cfg(windows)]
+use super::command::{CommandError, run_with_timeout};
+#[cfg(windows)]
 use super::install::Owner;
+
+#[cfg(windows)]
+const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a step failed.
 #[derive(Debug)]
@@ -48,6 +54,7 @@ pub(crate) enum Error {
     /// PowerShell failed; with the first line it wrote.
     #[cfg(windows)]
     Failed(String),
+    TimedOut(&'static str, Duration),
 }
 
 impl fmt::Display for Error {
@@ -59,6 +66,9 @@ impl fmt::Display for Error {
             Self::Run(program, error) => write!(f, "{program} did not run: {error}"),
             #[cfg(windows)]
             Self::Failed(said) => write!(f, "powershell failed: {said}"),
+            Self::TimedOut(program, timeout) => {
+                write!(f, "{program} timed out after {}s", timeout.as_secs())
+            }
         }
     }
 }
@@ -178,9 +188,11 @@ fn running_publisher() -> Result<Option<String>, Error> {
 /// subject of the identity it validated. Runs PowerShell.
 #[cfg(windows)]
 fn publisher(file: &Path) -> Result<Option<String>, Error> {
-    let output = powershell(&powershell_path()?, file)
-        .output()
-        .map_err(|error| Error::Run(POWERSHELL, error))?;
+    let mut cmd = powershell(&powershell_path()?, file);
+    let output = run_with_timeout(&mut cmd, POWERSHELL_TIMEOUT).map_err(|error| match error {
+        CommandError::Io(err) => Error::Run(POWERSHELL, err),
+        CommandError::TimedOut(timeout) => Error::TimedOut(POWERSHELL, timeout),
+    })?;
     if !output.status.success() {
         let said = first_line(&output.stderr).unwrap_or_else(|| output.status.to_string());
         return Err(Error::Failed(said));
@@ -370,6 +382,10 @@ mod tests {
         assert_eq!(
             Error::NotThisApp.to_string(),
             "the update is not signed as this app"
+        );
+        assert_eq!(
+            Error::TimedOut("powershell", Duration::from_secs(30)).to_string(),
+            "powershell timed out after 30s"
         );
     }
 
