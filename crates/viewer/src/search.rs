@@ -35,7 +35,7 @@ pub(crate) use pack::{
     media_installed_for as media_installed, media_partial_bytes_for as media_partial_bytes,
     media_status_for as media_status, media_total_for as media_total,
     partial_bytes_for as partial_bytes, resolve_profile, status_for as model_status,
-    total_for as total,
+    total_for as total, verify_media_for as verify_media, verify_model_for as verify_model,
 };
 pub(crate) use results::{
     Hit, MediaKind, ModifiedFilter, Order, Query, ResultLimit, SearchOptions, SeedTarget, SeedTerm,
@@ -120,6 +120,47 @@ pub(crate) fn install_model(
             emit(match p {
                 pack::Progress::Download(bytes) => DownloadEvent::Progress(bytes),
                 pack::Progress::Verify => DownloadEvent::Status("Verifying model…".into()),
+            });
+        })
+    })
+}
+
+pub(crate) fn repair_model(
+    store: &Path,
+    profile: ModelProfile,
+    include_media: bool,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(DownloadEvent),
+) -> Result<PathBuf> {
+    with_encoder_unloaded(store, "model_repair", cancel, |log| {
+        log.event(
+            "model_setup",
+            json!({"repair": true, "profile": profile.id(), "include_media": include_media}),
+        )?;
+        pack::repair_for(store, profile, include_media, cancel, |p| {
+            emit(match p {
+                pack::Progress::Download(bytes) => DownloadEvent::Progress(bytes),
+                pack::Progress::Verify => DownloadEvent::Status("Verifying model…".into()),
+            });
+        })
+    })
+}
+
+pub(crate) fn repair_media(
+    store: &Path,
+    profile: ModelProfile,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(DownloadEvent),
+) -> Result<PathBuf> {
+    with_encoder_unloaded(store, "media_model_repair", cancel, |log| {
+        log.event(
+            "media_model_setup",
+            json!({"repair": true, "profile": profile.id()}),
+        )?;
+        pack::repair_media(store, profile, cancel, |p| {
+            emit(match p {
+                pack::Progress::Download(bytes) => DownloadEvent::Progress(bytes),
+                pack::Progress::Verify => DownloadEvent::Status("Verifying media encoder…".into()),
             });
         })
     })

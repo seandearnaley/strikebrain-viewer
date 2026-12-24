@@ -1732,12 +1732,9 @@ impl HybridSession {
                         self.seed_cache
                             .remove(&SeedTarget::File(entry.hit.path.clone()));
                     }
-                    let has_non_image = delta.iter().any(|e| e.hit.kind != MediaKind::Image);
+                    self.memory_fts.on_committed(&delta);
                     if let Some(vec_store) = self.vectors.as_mut() {
                         vec_store.include(delta);
-                    }
-                    if has_non_image {
-                        self.memory_fts.clear();
                     }
                     committed_any = true;
                 }
@@ -1745,7 +1742,7 @@ impl HybridSession {
                     for p in &paths {
                         self.seed_cache.remove(&SeedTarget::File(p.clone()));
                     }
-                    self.memory_fts.clear();
+                    self.memory_fts.on_pruned(&paths);
                     if let Some(vec_store) = self.vectors.as_mut() {
                         if vec_store.remove_paths(&paths) {
                             reconciled_changed = true;

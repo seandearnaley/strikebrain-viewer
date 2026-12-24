@@ -79,6 +79,7 @@ pub(crate) struct RelatedRail {
     active_moment: Option<SharedString>,
     last_moment_bucket: Option<(Arc<Path>, u64)>,
     hits: Vec<Hit>,
+    error: Option<SharedString>,
     loading: bool,
     generation: u64,
     load: Option<NeighborLoad>,
@@ -116,6 +117,7 @@ impl RelatedRail {
             active_moment: None,
             last_moment_bucket: None,
             hits: Vec::new(),
+            error: None,
             loading: false,
             generation: 0,
             load: None,
@@ -128,7 +130,7 @@ impl RelatedRail {
 
     /// Clears active results and cancels any in-flight neighbor or thumbnail loads.
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.target.is_none() && self.hits.is_empty() && !self.loading {
+        if self.target.is_none() && self.hits.is_empty() && self.error.is_none() && !self.loading {
             return;
         }
         self.generation += 1;
@@ -136,6 +138,7 @@ impl RelatedRail {
         self.active_moment = None;
         self.last_moment_bucket = None;
         self.hits.clear();
+        self.error = None;
         self.loading = false;
         self.load = None;
         self.stop_thumbs();
@@ -165,6 +168,7 @@ impl RelatedRail {
         self.active_moment = None;
         self.last_moment_bucket = None;
         self.hits.clear();
+        self.error = None;
         self.stop_thumbs();
         let Some(store) = query.store else {
             self.loading = false;
@@ -179,7 +183,7 @@ impl RelatedRail {
         let cancel = Arc::clone(&stop);
         let query_path = Arc::clone(&path);
         let task = cx.spawn_in(window, async move |this, cx| {
-            let hits = cx
+            let result = cx
                 .background_spawn(async move {
                     search::hybrid::find_related_cached(
                         &store,
@@ -189,7 +193,7 @@ impl RelatedRail {
                         RELATED_LIMIT,
                         &cancel,
                     )
-                    .unwrap_or_default()
+                    .map_err(|err| format!("{err:#}"))
                 })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
@@ -198,8 +202,17 @@ impl RelatedRail {
                 }
                 this.loading = false;
                 this.load = None;
-                this.hits = hits;
-                this.pump_thumbs(window, cx);
+                match result {
+                    Ok(hits) => {
+                        this.error = None;
+                        this.hits = hits;
+                        this.pump_thumbs(window, cx);
+                    }
+                    Err(err) => {
+                        this.hits.clear();
+                        this.error = Some(err.into());
+                    }
+                }
                 cx.notify();
             });
         });
@@ -645,6 +658,28 @@ impl Render for RelatedRail {
                 .items_center()
                 .justify_center()
                 .child(Spinner::new().small().color(theme.primary))
+                .into_any_element()
+        } else if self.error.is_some() {
+            div()
+                .id("related-error")
+                .test_support()
+                .flex_1()
+                .flex()
+                .child(
+                    Empty::new().header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(
+                                        Icon::new(Icons::TriangleAlert)
+                                            .size_4()
+                                            .text_color(theme.warning),
+                                    ),
+                            )
+                            .title(EmptyTitle::new().child("Couldn't read search index")),
+                    ),
+                )
                 .into_any_element()
         } else if self.hits.is_empty() {
             div()

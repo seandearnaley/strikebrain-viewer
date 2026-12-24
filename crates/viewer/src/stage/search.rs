@@ -707,6 +707,9 @@ impl StageSearch {
             .map_or(SearchScope::AllFolders, SearchScope::Folder);
         self.options.mode = view.mode;
         self.options.sensitivity = view.sensitivity;
+        self.options.size = SizeFilter::Any;
+        self.options.modified = ModifiedFilter::Any;
+        self.options.limit = ResultLimit::default();
         self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
