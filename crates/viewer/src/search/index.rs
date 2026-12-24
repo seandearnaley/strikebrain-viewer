@@ -127,9 +127,16 @@ struct WarmFile {
 pub(super) struct WarmSnapshot {
     files: HashMap<String, WarmFile>,
     text_docs: HashMap<String, (i64, i64, Option<i64>)>,
+    failed_files: HashMap<String, (i64, i64, i64, String)>,
 }
 
 impl WarmSnapshot {
+    fn failed_reason(&self, key: &str, size: i64, stamp: i64, kind: MediaKind) -> Option<&str> {
+        self.failed_files
+            .get(key)
+            .filter(|&&(s, m, k, _)| s == size && m == stamp && k == kind as i64)
+            .map(|(_, _, _, reason)| reason.as_str())
+    }
     fn matches_file(
         &self,
         key: &str,
@@ -181,6 +188,7 @@ pub(super) struct PreparedFile {
 /// Outcome of probing a file against the current index and related ancestor indexes.
 pub(super) enum ProbeOutcome {
     CachedHit,
+    CachedFailure(String),
     ReusedRelated(Entry),
     NeedsEncode(PreparedFile),
 }
@@ -352,6 +360,7 @@ impl Index {
              CREATE TABLE IF NOT EXISTS neighbors(src TEXT NOT NULL, dst TEXT NOT NULL, score REAL NOT NULL, PRIMARY KEY(src,dst)) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS idx_neighbors_dst ON neighbors(dst);
              CREATE TABLE IF NOT EXISTS atlas_coords(scope TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, cluster_id INTEGER, x REAL, y REAL, PRIMARY KEY(scope,path)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS failed_files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, media_kind INTEGER NOT NULL, reason TEXT NOT NULL) WITHOUT ROWID;
              CREATE TEMP TABLE seen(path TEXT PRIMARY KEY, keep_vectors INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;",
         )?;
         migrate_atlas_coords_scope(&tx)?;
@@ -477,7 +486,22 @@ impl Index {
                 text_docs.insert(key, (row.get(1)?, row.get(2)?, row.get(3)?));
             }
         }
-        Ok(WarmSnapshot { files, text_docs })
+        let mut failed_files = HashMap::new();
+        {
+            let mut stmt = self
+                .db
+                .prepare("SELECT path, size, mtime, media_kind, reason FROM failed_files")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                failed_files.insert(key, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
+            }
+        }
+        Ok(WarmSnapshot {
+            files,
+            text_docs,
+            failed_files,
+        })
     }
 
     pub(super) fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
@@ -530,6 +554,10 @@ impl Index {
             };
             tx.execute(
                 "DELETE FROM partial_text WHERE (?1 = '' OR substr(path,1,length(?1)) = ?1)",
+                [&prefix],
+            )?;
+            tx.execute(
+                "DELETE FROM failed_files WHERE NOT EXISTS (SELECT 1 FROM seen WHERE seen.path=failed_files.path) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
                 [&prefix],
             )?;
             fts::reconcile_text(&tx, &prefix)?;
@@ -677,9 +705,20 @@ impl Index {
                 }
                 return Ok(ProbeOutcome::CachedHit);
             }
+            if let Some(reason) = snapshot.failed_reason(key, size, stamp, kind) {
+                self.db
+                    .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
+                    .execute([key])?;
+                return Ok(ProbeOutcome::CachedFailure(reason.to_owned()));
+            }
         } else if self.mark_fast_hit(key, size, stamp, kind, policy)? {
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             return Ok(ProbeOutcome::CachedHit);
+        } else if let Some(reason) = self.cached_failure(key, size, stamp, kind)? {
+            self.db
+                .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
+                .execute([key])?;
+            return Ok(ProbeOutcome::CachedFailure(reason));
         }
 
         if let Some(stored) = self
@@ -823,6 +862,62 @@ impl Index {
             vectors,
             spans: encoded.spans,
         })
+    }
+
+    fn cached_failure(
+        &self,
+        key: &str,
+        size: i64,
+        stamp: i64,
+        kind: MediaKind,
+    ) -> Result<Option<String>> {
+        self.db
+            .prepare_cached(
+                "SELECT reason FROM failed_files WHERE path=?1 AND size=?2 AND mtime=?3 AND media_kind=?4",
+            )?
+            .query_row(params![key, size, stamp, kind as i64], |row| row.get(0))
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub(super) fn record_failure(&self, path: &Path, kind: MediaKind, reason: &str) -> Result<()> {
+        let Some(key) = path.strip_prefix(&self.root)?.to_str() else {
+            return Ok(());
+        };
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        if !meta.is_file() {
+            return Ok(());
+        }
+        let (Ok(size), Ok(stamp)) = (i64::try_from(meta.len()), stamp(&meta)) else {
+            return Ok(());
+        };
+        let has_vectors: i64 = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE path=?1 AND size=?2 AND mtime=?3)",
+            )?
+            .query_row(params![key, size, stamp], |row| row.get(0))?;
+        if has_vectors != 0 {
+            return Ok(());
+        }
+        let clipped = if reason.len() > 240 {
+            reason
+                .get(..reason.floor_char_boundary(240))
+                .unwrap_or(reason)
+        } else {
+            reason
+        };
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO failed_files(path, size, mtime, media_kind, reason) VALUES(?,?,?,?,?)",
+            )?
+            .execute(params![key, size, stamp, kind as i64, clipped])?;
+        self.db
+            .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
+            .execute([key])?;
+        Ok(())
     }
 
     /// Keeps what is stored of a file that could not be read this time, as
@@ -1102,6 +1197,9 @@ impl Index {
             forget_graph(&self.db)?;
         }
         // Its place in every Atlas scope was for what the file held before.
+        self.db
+            .prepare_cached("DELETE FROM failed_files WHERE path = ?")?
+            .execute([key])?;
         self.db
             .prepare_cached("DELETE FROM atlas_coords WHERE path = ?")?
             .execute([key])?;
@@ -2933,6 +3031,45 @@ mod library_tests {
         ));
         assert!(matches!(
             db.probe_file(&clip, MediaKind::Video, fast, Some(&warm))
+                .unwrap(),
+            ProbeOutcome::NeedsEncode(_)
+        ));
+    }
+
+    #[test]
+    fn persistent_decode_failure_skips_unchanged_file_and_retries_after_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("lib");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&root).unwrap();
+        let broken = root.join("broken.png");
+        fs::write(&broken, b"not a valid png").unwrap();
+
+        let profile = ModelProfile::BalancedQ8;
+        let policy = CheckPolicy::default();
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        db.begin_batch().unwrap();
+        assert!(matches!(
+            db.probe_file(&broken, MediaKind::Image, policy, None)
+                .unwrap(),
+            ProbeOutcome::NeedsEncode(_)
+        ));
+        db.record_failure(&broken, MediaKind::Image, "invalid png header")
+            .unwrap();
+        db.commit_batch().unwrap();
+        drop(db);
+
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        let warm = db.preload_warm().unwrap();
+        assert!(matches!(
+            db.probe_file(&broken, MediaKind::Image, policy, Some(&warm))
+                .unwrap(),
+            ProbeOutcome::CachedFailure(ref reason) if reason == "invalid png header"
+        ));
+
+        fs::write(&broken, b"replaced with longer valid bytes").unwrap();
+        assert!(matches!(
+            db.probe_file(&broken, MediaKind::Image, policy, Some(&warm))
                 .unwrap(),
             ProbeOutcome::NeedsEncode(_)
         ));

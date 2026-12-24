@@ -226,7 +226,7 @@ pub(super) enum AtlasTool {
 
 enum AtlasMessage {
     Progress(AtlasFrame),
-    Ready(Box<AtlasLayout>),
+    Ready(Result<Box<AtlasLayout>, String>),
 }
 
 /// The nodes the sidebar's filter lets through.
@@ -257,6 +257,7 @@ pub(crate) struct AtlasView {
     index_rev: u64,
     loaded_key: Option<AtlasKey>,
     pub(super) loading: bool,
+    load_error: Option<SharedString>,
     pub(super) progress: Option<(usize, usize)>,
     /// Shared with the frame being painted and with projections under way.
     pub(super) layout: Arc<AtlasLayout>,
@@ -367,6 +368,7 @@ impl AtlasView {
             index_rev: 0,
             loaded_key: None,
             loading: false,
+            load_error: None,
             progress: None,
             layout: Arc::default(),
             shown: None,
@@ -1010,6 +1012,7 @@ impl AtlasView {
         let gen_id = self.gen_id;
         self.loaded_key = Some(key);
         self.loading = true;
+        self.load_error = None;
         self.progress = None;
 
         let profile = self.search_settings.profile;
@@ -1023,8 +1026,11 @@ impl AtlasView {
                     let _sent = progress_tx.unbounded_send(AtlasMessage::Progress(frame));
                 });
             if !cancel.load(Ordering::Relaxed) {
-                let layout = result.unwrap_or_default();
-                let _sent = tx.unbounded_send(AtlasMessage::Ready(Box::new(layout)));
+                let msg = match result {
+                    Ok(layout) => Ok(Box::new(layout)),
+                    Err(err) => Err(format!("{err:#}")),
+                };
+                let _sent = tx.unbounded_send(AtlasMessage::Ready(msg));
             }
         }));
 
@@ -1046,8 +1052,14 @@ impl AtlasView {
                             cx.notify();
                             true
                         }
-                        AtlasMessage::Ready(layout) => {
+                        AtlasMessage::Ready(Ok(layout)) => {
+                            view.load_error = None;
                             view.finish_load(*layout, cx);
+                            false
+                        }
+                        AtlasMessage::Ready(Err(err)) => {
+                            view.load_error = Some(err.into());
+                            view.finish_load(AtlasLayout::default(), cx);
                             false
                         }
                     }
@@ -1239,6 +1251,8 @@ impl Render for AtlasView {
         self.pump_thumbnails(&detailed, window, cx);
         let body: AnyElement = if self.loading && self.layout.nodes.is_empty() {
             render_loading(self.progress, cx)
+        } else if self.load_error.is_some() {
+            render_error(cx)
         } else if self.layout.nodes.is_empty() {
             render_empty(cx)
         } else {
@@ -1310,6 +1324,47 @@ fn render_loading(progress: Option<(usize, usize)>, cx: &App) -> AnyElement {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
+        )
+        .into_any_element()
+}
+
+fn render_error(cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .id("atlas-error")
+        .test_support()
+        .flex_1()
+        .size_full()
+        .flex()
+        .child(
+            Empty::new()
+                .header(
+                    EmptyHeader::new()
+                        .media(
+                            EmptyMedia::new()
+                                .with_variant(EmptyMediaVariant::Icon)
+                                .child(
+                                    Icon::new(Icons::TriangleAlert)
+                                        .size_4()
+                                        .text_color(theme.warning),
+                                ),
+                        )
+                        .title(EmptyTitle::new().child("Couldn't read search index")),
+                )
+                .content(
+                    EmptyContent::new().child(
+                        Button::new("atlas-open-indexing")
+                            .outline()
+                            .small()
+                            .label("Index Settings…")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::keys::ManageContentSearch),
+                                    cx,
+                                );
+                            }),
+                    ),
+                ),
         )
         .into_any_element()
 }

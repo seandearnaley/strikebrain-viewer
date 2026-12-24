@@ -2,6 +2,8 @@
 //! destructive confirmations in `AlertDialog`. Filesystem work stays on the
 //! background executor, including deletion of a large model.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _};
@@ -35,11 +37,23 @@ pub(super) enum Settings {
     Error(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum VerifyState {
+    #[default]
+    Idle,
+    Verifying,
+    Verified,
+    Corrupted,
+    Error(String),
+}
+
 pub(super) struct Storage {
     settings: SearchSettings,
     model: ModelStatus,
+    model_verify: VerifyState,
     partial: u64,
     media: ModelStatus,
+    media_verify: VerifyState,
     media_partial: u64,
     indexes: Vec<search::StoredIndex>,
     log: Option<PathBuf>,
@@ -59,8 +73,10 @@ impl Storage {
                 .try_exists()?
                 .then(|| search::diagnostics_path(dir)),
             model: search::model_status(dir, profile),
+            model_verify: VerifyState::Idle,
             partial: search::partial_bytes(dir, profile)?,
             media: search::media_status(dir, profile),
+            media_verify: VerifyState::Idle,
             media_partial: search::media_partial_bytes(dir, profile)?,
             indexes: search::catalog(dir, profile)?,
             thumbnails: thumb_dir.map(disk_cache::disk_usage),
@@ -146,8 +162,60 @@ impl ExplorerPanel {
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.content.stop_verify();
         self.content.settings = None;
         cx.notify();
+    }
+
+    fn verify_installed_asset(&mut self, is_media: bool, cx: &mut Context<Self>) {
+        let Some(dir) = self.content.store.clone() else {
+            return;
+        };
+        let profile = self.content.search_settings.profile;
+        self.content.stop_verify();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.content.verify_cancel = Some(Arc::clone(&cancel));
+        let generation = self.content.settings_generation;
+        if let Some(Settings::Storage(storage)) = self.content.settings.as_mut() {
+            if is_media {
+                storage.media_verify = VerifyState::Verifying;
+            } else {
+                storage.model_verify = VerifyState::Verifying;
+            }
+        }
+        cx.notify();
+        let bg_cancel = Arc::clone(&cancel);
+        let task = cx.background_spawn(async move {
+            if is_media {
+                search::verify_media(&dir, profile, &bg_cancel)
+            } else {
+                search::verify_model(&dir, profile, &bg_cancel)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _alive = this.update(cx, |this, cx| {
+                if cancel.load(Ordering::Relaxed) || this.content.settings_generation != generation
+                {
+                    return;
+                }
+                this.content.verify_cancel = None;
+                let state = match outcome {
+                    Ok(true) => VerifyState::Verified,
+                    Ok(false) => VerifyState::Corrupted,
+                    Err(err) => VerifyState::Error(format!("{err:#}")),
+                };
+                if let Some(Settings::Storage(storage)) = this.content.settings.as_mut() {
+                    if is_media {
+                        storage.media_verify = state;
+                    } else {
+                        storage.model_verify = state;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Switches the active `EmbeddingGemma` 2 precision profile, unloads any
@@ -156,6 +224,7 @@ impl ExplorerPanel {
         if self.content.search_settings.profile == profile {
             return;
         }
+        self.content.stop_verify();
         self.content.stop_download();
         let barrier = Self::stop_search(cx);
         self.reset_library_for_profile_switch();
@@ -388,7 +457,6 @@ impl ExplorerPanel {
                     .small()
                     .ghost()
                     .label("Show Diagnostic Log")
-                    .tooltip("Local indexing and search activity")
                     .on_click(move |_, _, cx| cx.reveal_path(&path))
             }));
 
@@ -432,8 +500,8 @@ impl ExplorerPanel {
                         cx,
                     ))
                     .child(Self::media_toggle(panel, settings.media_enabled))
-                    .child(Self::model_controls(panel, storage, cx))
-                    .children(show_media_row.then(|| Self::media_controls(panel, storage, cx))),
+                    .child(self.model_controls(panel, storage, cx))
+                    .children(show_media_row.then(|| self.media_controls(panel, storage, cx))),
             )
             .children(storage.thumbnails.map(|bytes| {
                 v_flex()
@@ -592,10 +660,12 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
-    fn model_controls(panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
+    fn model_controls(&self, panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let profile = storage.settings.profile;
         let core_bytes = search::core_total(profile);
+        let downloading = self.content.is_downloading_core(profile);
+        let download_err = self.content.download_error_for_core(profile);
         let media_active =
             storage.settings.media_enabled && storage.media == ModelStatus::Installed;
         let installed_bytes = if storage.media == ModelStatus::Installed {
@@ -617,24 +687,47 @@ impl ExplorerPanel {
         } else {
             "Text only"
         };
-        let (detail, detail_color) = match storage.model {
-            ModelStatus::Installed => (
-                format!(
-                    "Installed · {} · {active_modalities}",
-                    explorer::format_size(installed_bytes)
+        let (detail, detail_color) = if downloading {
+            ("Downloading…".to_owned(), theme.muted_foreground)
+        } else if let Some(err) = download_err {
+            (err.to_owned(), theme.danger)
+        } else {
+            match storage.model {
+                ModelStatus::Installed => match &storage.model_verify {
+                    VerifyState::Corrupted => (
+                        "Checksum mismatch — repair required".to_owned(),
+                        theme.warning,
+                    ),
+                    VerifyState::Error(err) => (err.clone(), theme.warning),
+                    VerifyState::Verified => (
+                        format!(
+                            "Installed · {} · {active_modalities} · Verified",
+                            explorer::format_size(installed_bytes)
+                        ),
+                        theme.muted_foreground,
+                    ),
+                    VerifyState::Verifying => {
+                        ("Verifying model…".to_owned(), theme.muted_foreground)
+                    }
+                    VerifyState::Idle => (
+                        format!(
+                            "Installed · {} · {active_modalities}",
+                            explorer::format_size(installed_bytes)
+                        ),
+                        theme.muted_foreground,
+                    ),
+                },
+                ModelStatus::Damaged => ("Model files incomplete or damaged".into(), theme.warning),
+                ModelStatus::Missing => (
+                    format!(
+                        "{} MB download · {planned_modalities}",
+                        download_bytes.div_ceil(1_000_000)
+                    ),
+                    theme.muted_foreground,
                 ),
-                theme.muted_foreground,
-            ),
-            ModelStatus::Damaged => ("Model files incomplete or damaged".into(), theme.warning),
-            ModelStatus::Missing => (
-                format!(
-                    "{} MB download · {planned_modalities}",
-                    download_bytes.div_ceil(1_000_000)
-                ),
-                theme.muted_foreground,
-            ),
+            }
         };
-        let actions = Self::model_actions(panel, storage, core_bytes);
+        let actions = Self::model_actions(panel, storage, core_bytes, downloading);
         h_flex()
             .items_center()
             .justify_between()
@@ -651,17 +744,110 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
-    fn model_actions(panel: &Entity<Self>, storage: &Storage, core_bytes: u64) -> AnyElement {
+    fn verify_or_repair_button(
+        panel: &Entity<Self>,
+        state: &VerifyState,
+        is_media: bool,
+    ) -> Option<Button> {
+        let verify_id = if is_media {
+            "verify-media"
+        } else {
+            "verify-model"
+        };
+        let repair_id = if is_media {
+            "repair-media"
+        } else {
+            "repair-model"
+        };
+        let repair_label = if is_media {
+            "Repair Media"
+        } else {
+            "Repair Model"
+        };
+        match state {
+            VerifyState::Corrupted => {
+                let repair_panel = panel.clone();
+                Some(
+                    Button::new(repair_id)
+                        .small()
+                        .primary()
+                        .label(repair_label)
+                        .on_click(move |_, window, cx| {
+                            repair_panel.update(cx, |this, cx| {
+                                this.content.settings = None;
+                                if is_media {
+                                    this.start_media_repair(cx);
+                                } else {
+                                    this.start_model_repair(cx);
+                                }
+                            });
+                            window.close_dialog(cx);
+                        }),
+                )
+            }
+            VerifyState::Verifying => Some(
+                Button::new(verify_id)
+                    .ghost()
+                    .small()
+                    .disabled(true)
+                    .label("Verifying…"),
+            ),
+            VerifyState::Idle | VerifyState::Error(_) => {
+                let verify_panel = panel.clone();
+                Some(
+                    Button::new(verify_id)
+                        .ghost()
+                        .small()
+                        .label("Verify")
+                        .on_click(move |_, _, cx| {
+                            verify_panel.update(cx, |this, cx| {
+                                this.verify_installed_asset(is_media, cx);
+                            });
+                        }),
+                )
+            }
+            VerifyState::Verified => None,
+        }
+    }
+
+    fn pause_download_button(panel: &Entity<Self>, id: &'static str) -> Button {
+        let pause_panel = panel.clone();
+        Button::new(id)
+            .small()
+            .outline()
+            .label("Pause")
+            .on_click(move |_, _, cx| {
+                pause_panel.update(cx, Self::cancel_model_download);
+            })
+    }
+
+    fn model_actions(
+        panel: &Entity<Self>,
+        storage: &Storage,
+        core_bytes: u64,
+        downloading: bool,
+    ) -> AnyElement {
         let mut actions = h_flex().items_center().gap_2().flex_wrap();
+        if downloading {
+            return actions
+                .child(Self::pause_download_button(panel, "pause-model-download"))
+                .into_any_element();
+        }
         match storage.model {
             ModelStatus::Installed => {
-                actions = actions.child(Self::confirm_remove(
-                    panel,
-                    Remove::Model,
-                    "Remove Model",
-                    core_bytes,
-                    "remove-model",
-                ));
+                actions = actions
+                    .children(Self::verify_or_repair_button(
+                        panel,
+                        &storage.model_verify,
+                        false,
+                    ))
+                    .child(Self::confirm_remove(
+                        panel,
+                        Remove::Model,
+                        "Remove Model",
+                        core_bytes,
+                        "remove-model",
+                    ));
             }
             ModelStatus::Damaged => {
                 let repair_panel = panel.clone();
@@ -674,7 +860,7 @@ impl ExplorerPanel {
                             .on_click(move |_, window, cx| {
                                 repair_panel.update(cx, |this, cx| {
                                     this.content.settings = None;
-                                    this.start_model_download(cx);
+                                    this.start_model_repair(cx);
                                 });
                                 window.close_dialog(cx);
                             }),
@@ -720,30 +906,33 @@ impl ExplorerPanel {
         actions.into_any_element()
     }
 
-    fn media_controls(panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        let total = search::media_total(storage.settings.profile);
-        let (detail, detail_color) = match storage.media {
-            ModelStatus::Installed => (
-                format!("Installed · {}", explorer::format_size(total)),
-                theme.muted_foreground,
-            ),
-            ModelStatus::Damaged => ("Media encoder incomplete or damaged".into(), theme.warning),
-            ModelStatus::Missing => (
-                format!("{} MB download", total.div_ceil(1_000_000)),
-                theme.muted_foreground,
-            ),
-        };
+    fn media_actions(
+        panel: &Entity<Self>,
+        storage: &Storage,
+        total: u64,
+        downloading: bool,
+    ) -> AnyElement {
         let mut actions = h_flex().items_center().gap_2().flex_wrap();
+        if downloading {
+            return actions
+                .child(Self::pause_download_button(panel, "pause-media-download"))
+                .into_any_element();
+        }
         match storage.media {
             ModelStatus::Installed => {
-                actions = actions.child(Self::confirm_remove(
-                    panel,
-                    Remove::Media,
-                    "Remove Media",
-                    total,
-                    "remove-media",
-                ));
+                actions = actions
+                    .children(Self::verify_or_repair_button(
+                        panel,
+                        &storage.media_verify,
+                        true,
+                    ))
+                    .child(Self::confirm_remove(
+                        panel,
+                        Remove::Media,
+                        "Remove Media",
+                        total,
+                        "remove-media",
+                    ));
             }
             ModelStatus::Damaged => {
                 let repair_panel = panel.clone();
@@ -756,7 +945,7 @@ impl ExplorerPanel {
                             .on_click(move |_, window, cx| {
                                 repair_panel.update(cx, |this, cx| {
                                     this.content.settings = None;
-                                    this.start_media_download(cx);
+                                    this.start_media_repair(cx);
                                 });
                                 window.close_dialog(cx);
                             }),
@@ -799,6 +988,50 @@ impl ExplorerPanel {
                 }
             }
         }
+        actions.into_any_element()
+    }
+
+    fn media_controls(&self, panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let profile = storage.settings.profile;
+        let total = search::media_total(profile);
+        let downloading = self.content.is_downloading_media(profile);
+        let download_err = self.content.download_error_for_media(profile);
+        let (detail, detail_color) = if downloading {
+            ("Downloading…".to_owned(), theme.muted_foreground)
+        } else if let Some(err) = download_err {
+            (err.to_owned(), theme.danger)
+        } else {
+            match storage.media {
+                ModelStatus::Installed => match &storage.media_verify {
+                    VerifyState::Corrupted => (
+                        "Checksum mismatch — repair required".to_owned(),
+                        theme.warning,
+                    ),
+                    VerifyState::Error(err) => (err.clone(), theme.warning),
+                    VerifyState::Verified => (
+                        format!("Installed · {} · Verified", explorer::format_size(total)),
+                        theme.muted_foreground,
+                    ),
+                    VerifyState::Verifying => (
+                        "Verifying media encoder…".to_owned(),
+                        theme.muted_foreground,
+                    ),
+                    VerifyState::Idle => (
+                        format!("Installed · {}", explorer::format_size(total)),
+                        theme.muted_foreground,
+                    ),
+                },
+                ModelStatus::Damaged => {
+                    ("Media encoder incomplete or damaged".into(), theme.warning)
+                }
+                ModelStatus::Missing => (
+                    format!("{} MB download", total.div_ceil(1_000_000)),
+                    theme.muted_foreground,
+                ),
+            }
+        };
+        let actions = Self::media_actions(panel, storage, total, downloading);
         h_flex()
             .items_center()
             .justify_between()

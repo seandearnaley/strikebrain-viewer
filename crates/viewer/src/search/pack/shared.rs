@@ -37,6 +37,16 @@ pub(in crate::search) fn install(
     base: &Path,
     target: InstallTarget,
     cancel: &AtomicBool,
+    report: impl FnMut(Progress),
+) -> Result<PathBuf> {
+    install_with_force(base, target, false, cancel, report)
+}
+
+pub(in crate::search) fn install_with_force(
+    base: &Path,
+    target: InstallTarget,
+    force: bool,
+    cancel: &AtomicBool,
     mut report: impl FnMut(Progress),
 ) -> Result<PathBuf> {
     let key = (base.to_owned(), target);
@@ -67,7 +77,7 @@ pub(in crate::search) fn install(
         return Ok(super::target_dir(base, target));
     }
     let _owner = Owner(key.clone());
-    let result = super::install_target_files(base, target, cancel, |p| {
+    let result = super::install_target_files(base, target, force, cancel, |p| {
         if let Some(observers) = active().get_mut(&key) {
             observers.last = Some(p);
             observers

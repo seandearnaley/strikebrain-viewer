@@ -244,8 +244,6 @@ impl<'a> BuildCtx<'a> {
         }
     }
 
-    /// Counts how `id` went. Whatever kept it from being read or encoded
-    /// this time, what is stored of it stays while it is still that file's.
     fn record<T>(
         &self,
         db: &Index,
@@ -254,11 +252,20 @@ impl<'a> BuildCtx<'a> {
         media: MediaKind,
         outcome: Result<T>,
     ) -> Result<Option<T>> {
+        let abs = self.tree.abs_path(id);
+        let cacheable_failure = outcome
+            .as_ref()
+            .err()
+            .filter(|err| is_cacheable_decode_failure(err))
+            .map(|err| format!("{err:#}"));
         let failed = outcome.is_err();
         let recorded =
             inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?;
         if failed {
-            db.keep_unread(&self.tree.abs_path(id))?;
+            db.keep_unread(&abs)?;
+            if let Some(reason) = cacheable_failure {
+                let _cached = db.record_failure(&abs, media, &reason);
+            }
         }
         Ok(recorded)
     }
@@ -417,6 +424,12 @@ impl<'a> BuildCtx<'a> {
             match probe {
                 Ok(ProbeOutcome::CachedHit) => {
                     self.record(db, inventory, id, media, Ok(()))?;
+                    self.pending_writes += 1;
+                }
+                Ok(ProbeOutcome::CachedFailure(reason)) => {
+                    inventory.record_file::<()>(media, Err(anyhow::anyhow!(reason)), || {
+                        self.tree.path_from(self.top, id)
+                    })?;
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::ReusedRelated(entry)) => {
@@ -665,6 +678,14 @@ impl<'a> BuildCtx<'a> {
                     self.record(db, inventory, id, MediaKind::Image, Ok(()))?;
                     self.pending_writes += 1;
                 }
+                Ok(ProbeOutcome::CachedFailure(reason)) => {
+                    inventory.record_file::<()>(
+                        MediaKind::Image,
+                        Err(anyhow::anyhow!(reason)),
+                        || self.tree.path_from(self.top, id),
+                    )?;
+                    self.pending_writes += 1;
+                }
                 Ok(ProbeOutcome::ReusedRelated(entry)) => {
                     self.record(db, inventory, id, MediaKind::Image, Ok(()))?;
                     self.record_entry(entry);
@@ -848,6 +869,35 @@ impl<'a> BuildCtx<'a> {
     }
 }
 
+fn is_cacheable_decode_failure(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<ModelLoadError>().is_some() {
+        return false;
+    }
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+            )
+        {
+            return false;
+        }
+    }
+    let msg = format!("{error:#}");
+    !(msg.contains("Paused")
+        || msg.contains("File changed during indexing")
+        || msg.contains("Embedding request failed")
+        || msg.contains("Embedding batch request failed")
+        || msg.contains("Embedding server"))
+}
 #[expect(
     clippy::too_many_arguments,
     reason = "build accepts the store, settings, listing, cancellation, search listener, optional active-folder focus, and progress sink"

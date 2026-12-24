@@ -184,6 +184,8 @@ pub(crate) fn build_query(raw: &str) -> Option<(String, Option<String>)> {
 }
 
 struct ScopeOverlay {
+    canonical_root: PathBuf,
+    canonical_scope: PathBuf,
     /// Relative keys whose on-disk `text_docs` row matches the current file's `(size, mtime)`.
     valid_disk: HashSet<String>,
     /// Whether the on-disk `text_docs` table has deleted or modified rows outside `valid_disk`.
@@ -200,6 +202,8 @@ struct ScopeOverlay {
 pub(crate) struct MemoryFts {
     scopes: HashMap<(PathBuf, PathBuf), ScopeOverlay>,
     kinds: HashMap<HeldNode, MediaKind>,
+    #[cfg(test)]
+    sync_count: u64,
 }
 
 impl MemoryFts {
@@ -207,6 +211,8 @@ impl MemoryFts {
         Self {
             scopes: HashMap::new(),
             kinds: HashMap::new(),
+            #[cfg(test)]
+            sync_count: 0,
         }
     }
 
@@ -236,6 +242,62 @@ impl MemoryFts {
         self.scopes.clear();
     }
 
+    /// Promotes committed non-image entries into cached overlays without full scope rebuilds.
+    pub(crate) fn on_committed(&mut self, committed: &[super::Entry]) {
+        if self.scopes.is_empty() || committed.is_empty() {
+            return;
+        }
+        for entry in committed {
+            if entry.hit.kind == MediaKind::Image {
+                continue;
+            }
+            let path = &entry.hit.path;
+            for ((root, scope), overlay) in &mut self.scopes {
+                if !path.starts_with(scope) && !path.starts_with(&overlay.canonical_scope) {
+                    continue;
+                }
+                let Some(rel_key) = path
+                    .strip_prefix(root)
+                    .or_else(|_| path.strip_prefix(&overlay.canonical_root))
+                    .ok()
+                    .and_then(Path::to_str)
+                else {
+                    continue;
+                };
+                overlay.valid_disk.insert(rel_key.to_owned());
+                if let Some(delta_db) = &overlay.delta_db {
+                    let _deleted = delete_text(delta_db, rel_key);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_pruned(&mut self, pruned: &[PathBuf]) {
+        if self.scopes.is_empty() || pruned.is_empty() {
+            return;
+        }
+        for path in pruned {
+            for ((root, scope), overlay) in &mut self.scopes {
+                if !path.starts_with(scope) && !path.starts_with(&overlay.canonical_scope) {
+                    continue;
+                }
+                let Some(rel_key) = path
+                    .strip_prefix(root)
+                    .or_else(|_| path.strip_prefix(&overlay.canonical_root))
+                    .ok()
+                    .and_then(Path::to_str)
+                else {
+                    continue;
+                };
+                overlay.valid_disk.remove(rel_key);
+                overlay.has_stale_disk = true;
+                if let Some(delta_db) = &overlay.delta_db {
+                    let _deleted = delete_text(delta_db, rel_key);
+                }
+            }
+        }
+    }
+
     pub(crate) fn sync_scope(
         &mut self,
         store: Option<&Path>,
@@ -249,10 +311,14 @@ impl MemoryFts {
         if self.scopes.contains_key(&key) {
             return Ok(());
         }
-        let canonical_scope = explorer::canonical(scope).ok();
+        #[cfg(test)]
+        {
+            self.sync_count += 1;
+        }
+        let canonical_scope = explorer::canonical(scope).unwrap_or_else(|_| scope.to_owned());
         let Some(top) = tree
             .find_abs(scope)
-            .or_else(|| canonical_scope.as_deref().and_then(|c| tree.find_abs(c)))
+            .or_else(|| tree.find_abs(&canonical_scope))
         else {
             return Ok(());
         };
@@ -333,6 +399,8 @@ impl MemoryFts {
         self.scopes.insert(
             key,
             ScopeOverlay {
+                canonical_root: tree_root,
+                canonical_scope,
                 valid_disk,
                 has_stale_disk,
                 delta_db,
@@ -1125,5 +1193,86 @@ mod tests {
                 Path::new("/lib/z_disk_2.md"),
             ]
         );
+    }
+
+    #[test]
+    fn on_committed_and_on_pruned_update_overlapping_scopes_without_rebuilding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap().join("repo");
+        let sub = root.join("sub");
+        let store = explorer::canonical(tmp.path()).unwrap().join("store");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&store).unwrap();
+
+        let top_file = root.join("top.md");
+        let sub_file = sub.join("nested.md");
+        fs::write(&top_file, "common token alpine ridge").unwrap();
+        fs::write(&sub_file, "common token glacier valley").unwrap();
+
+        let profile = ModelProfile::BalancedQ8;
+        let cancel = AtomicBool::new(false);
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
+        let mut memory = MemoryFts::new();
+        for scope in [&root, &sub] {
+            memory
+                .sync_scope(Some(&store), profile, &tree, &root, scope, &cancel)
+                .unwrap();
+        }
+        assert_eq!(memory.sync_count, 2);
+
+        let mut index = Index::open(&store, profile, &root).unwrap();
+        let meta = fs::symlink_metadata(&sub_file).unwrap();
+        let rel = sub_file.strip_prefix(&root).unwrap().to_str().unwrap();
+        index
+            .upsert_text_for_test(
+                rel,
+                i64::try_from(meta.len()).unwrap(),
+                file_stamp(&meta),
+                "common token glacier valley",
+            )
+            .unwrap();
+        drop(index);
+
+        let committed = vec![super::super::Entry {
+            hit: Hit {
+                path: sub_file.clone(),
+                kind: MediaKind::Text,
+                size: meta.len(),
+                modified: file_stamp(&meta),
+                provenance: MatchProvenance::default(),
+                snippet: None,
+                span: None,
+            },
+            vectors: Vec::new(),
+            spans: Vec::new(),
+        }];
+        memory.on_committed(&committed);
+        for scope in [&root, &sub] {
+            memory
+                .sync_scope(Some(&store), profile, &tree, &root, scope, &cancel)
+                .unwrap();
+        }
+        assert_eq!(memory.sync_count, 2);
+
+        let hits_in = |mem: &MemoryFts, scope: &Path, q: &str| {
+            mem.query_scope(Some(&store), profile, &root, scope, q, KindFilter::Text, 10)
+                .unwrap()
+        };
+        let root_paths: HashSet<PathBuf> = hits_in(&memory, &root, "common")
+            .into_iter()
+            .map(|h| h.hit.path)
+            .collect();
+        assert_eq!(
+            root_paths,
+            HashSet::from([top_file.clone(), sub_file.clone()])
+        );
+        assert_eq!(hits_in(&memory, &sub, "glacier")[0].hit.path, sub_file);
+
+        memory.on_pruned(std::slice::from_ref(&sub_file));
+        assert!(hits_in(&memory, &sub, "glacier").is_empty());
+        let remaining = hits_in(&memory, &root, "common");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].hit.path, top_file);
+        assert_eq!(memory.sync_count, 2);
     }
 }

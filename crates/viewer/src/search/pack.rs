@@ -662,6 +662,85 @@ pub(super) fn install_for(
     Ok(core_dir)
 }
 
+/// Verifies installed core model assets by SHA-256 without deleting on mismatch.
+pub(crate) fn verify_model_for(
+    base: &Path,
+    profile: ModelProfile,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    verify_installed_assets(&model_dir(base, profile), profile.core_assets(), cancel)
+}
+
+pub(crate) fn verify_media_for(
+    base: &Path,
+    profile: ModelProfile,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    let pack = profile.media_pack();
+    verify_installed_assets(&media_dir(base, pack), pack.assets(), cancel)
+}
+
+fn verify_installed_assets(dir: &Path, assets: &[Asset], cancel: &AtomicBool) -> Result<bool> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for asset in assets {
+        let path = dir.join(asset.local);
+        if !path.is_file() {
+            return Ok(false);
+        }
+        if !matches_digest(&path, asset, cancel)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn repair_for(
+    base: &Path,
+    profile: ModelProfile,
+    include_media: bool,
+    cancel: &AtomicBool,
+    mut report: impl FnMut(Progress),
+) -> Result<PathBuf> {
+    let core_bytes = core_total_for(profile);
+    let core_dir = shared::install_with_force(
+        base,
+        InstallTarget::Core(profile),
+        true,
+        cancel,
+        &mut report,
+    )?;
+    if include_media {
+        shared::install_with_force(
+            base,
+            InstallTarget::Media(profile.media_pack()),
+            true,
+            cancel,
+            |p| match p {
+                Progress::Download(n) => report(Progress::Download(core_bytes + n)),
+                Progress::Verify => report(Progress::Verify),
+            },
+        )?;
+    }
+    Ok(core_dir)
+}
+
+pub(super) fn repair_media(
+    base: &Path,
+    profile: ModelProfile,
+    cancel: &AtomicBool,
+    report: impl FnMut(Progress),
+) -> Result<PathBuf> {
+    shared::install_with_force(
+        base,
+        InstallTarget::Media(profile.media_pack()),
+        true,
+        cancel,
+        report,
+    )
+}
+
 /// Downloads and verifies only the multimodal media projector paired with `profile`.
 pub(super) fn install_media(
     base: &Path,
@@ -680,15 +759,16 @@ pub(super) fn install_media(
 fn install_target_files(
     base: &Path,
     target: InstallTarget,
+    force: bool,
     cancel: &AtomicBool,
     mut report: impl FnMut(Progress),
 ) -> Result<PathBuf> {
     let dest = target_dir(base, target);
-    if target_installed(base, target) {
+    if !force && target_installed(base, target) {
         return Ok(dest);
     }
     let _lock = locked(base)?;
-    if target_installed(base, target) {
+    if !force && target_installed(base, target) {
         return Ok(dest);
     }
 
@@ -710,13 +790,42 @@ fn install_target_files(
     };
 
     let staging = stage_for(base, target);
-    fs::create_dir_all(&staging)?;
-    let remaining = total_bytes.saturating_sub(partial_bytes_target(base, target)?);
+    let url_for = |asset: &Asset| format!("{base_url}/{revision}/{}", asset.remote);
+    install_assets_into(
+        base,
+        &staging,
+        &dest,
+        &base.join(damaged_name),
+        assets,
+        total_bytes.saturating_sub(partial_bytes_target(base, target)?),
+        url_for,
+        cancel,
+        &mut report,
+    )?;
+    Ok(dest)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal staging helper shared by production install/repair and small-fixture tests"
+)]
+fn install_assets_into(
+    base: &Path,
+    staging: &Path,
+    dest: &Path,
+    damaged: &Path,
+    assets: &[Asset],
+    remaining_bytes: u64,
+    url_for: impl Fn(&Asset) -> String,
+    cancel: &AtomicBool,
+    report: &mut impl FnMut(Progress),
+) -> Result<()> {
+    fs::create_dir_all(staging)?;
     let free = fs4::available_space(base)?;
     ensure!(
-        free >= remaining,
+        free >= remaining_bytes,
         "Free another {} MB to download the model",
-        remaining.saturating_sub(free).div_ceil(1_000_000)
+        remaining_bytes.saturating_sub(free).div_ceil(1_000_000)
     );
 
     let agent = download::agent();
@@ -731,7 +840,7 @@ fn install_target_files(
             report(Progress::Verify);
             verify(&path, asset, cancel)?;
         } else {
-            let url = format!("{base_url}/{revision}/{}", asset.remote);
+            let url = url_for(asset);
             fetch(&agent, &url, asset, &path, cancel, |p| match p {
                 Progress::Download(n) => report(Progress::Download(done + n)),
                 Progress::Verify => report(p),
@@ -740,8 +849,7 @@ fn install_target_files(
         done += asset.size;
     }
 
-    publish_target(base, &staging, &dest, &base.join(damaged_name))?;
-    Ok(dest)
+    publish_target(base, staging, dest, damaged)
 }
 
 fn publish_target(base: &Path, staging: &Path, dest: &Path, damaged: &Path) -> Result<()> {
@@ -846,10 +954,13 @@ fn fetch(
     Ok(())
 }
 
-fn verify(path: &Path, asset: &Asset, cancel: &AtomicBool) -> Result<()> {
+fn matches_digest(path: &Path, asset: &Asset, cancel: &AtomicBool) -> Result<bool> {
     let mut hash = Sha256::new();
     let mut input = File::open(path)?;
     let length = input.metadata()?.len();
+    if length != asset.size {
+        return Ok(false);
+    }
     let mut buffer = vec![0; BLOCK];
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
@@ -859,8 +970,11 @@ fn verify(path: &Path, asset: &Asset, cancel: &AtomicBool) -> Result<()> {
         }
         hash.update(&buffer[..read]);
     }
-    drop(input);
-    if length != asset.size || hex::encode(hash.finalize()) != asset.digest {
+    Ok(hex::encode(hash.finalize()) == asset.digest)
+}
+
+fn verify(path: &Path, asset: &Asset, cancel: &AtomicBool) -> Result<()> {
+    if !matches_digest(path, asset, cancel)? {
         fs::remove_file(path)?;
         bail!(
             "{} failed verification. Resume to download {} MB again.",
@@ -989,5 +1103,56 @@ mod tests {
         assert_ne!(namespaces[0], namespaces[1]);
         assert_ne!(namespaces[1], namespaces[2]);
         assert_ne!(namespaces[0], namespaces[2]);
+    }
+
+    #[test]
+    fn same_size_mutation_is_detected_and_repaired_while_cancelled_repair_preserves_pack() {
+        let base = tempfile::tempdir().unwrap();
+        let dest = base.path().join("fixture-pack");
+        let staging = base.path().join("fixture-pack.partial");
+        let damaged = base.path().join("fixture-pack.damaged");
+        fs::create_dir_all(&dest).unwrap();
+        let file = dest.join(TEST.local);
+        fs::write(&file, b"abcdeX").unwrap();
+
+        let assets = std::slice::from_ref(&TEST);
+        assert_eq!(check_dir_status(&dest, assets), ModelStatus::Installed);
+        assert!(!verify_installed_assets(&dest, assets, &AtomicBool::new(false)).unwrap());
+        assert_eq!(fs::read(&file).unwrap(), b"abcdeX");
+
+        let server = Server::start();
+        server.route("/fixture.bin", Reply::ok(b"abcdef"));
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = install_assets_into(
+            base.path(),
+            &staging,
+            &dest,
+            &damaged,
+            assets,
+            TEST.size,
+            |_| server.url("/fixture.bin"),
+            &cancelled,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(cancel_err.to_string().contains("Paused"));
+        assert_eq!(fs::read(&file).unwrap(), b"abcdeX");
+
+        let run = AtomicBool::new(false);
+        install_assets_into(
+            base.path(),
+            &staging,
+            &dest,
+            &damaged,
+            assets,
+            TEST.size,
+            |_| server.url("/fixture.bin"),
+            &run,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"abcdef");
+        assert!(verify_installed_assets(&dest, assets, &run).unwrap());
+        assert!(!staging.exists());
     }
 }

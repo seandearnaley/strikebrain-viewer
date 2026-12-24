@@ -21,8 +21,12 @@ enum DownloadKind {
     Core {
         profile: ModelProfile,
         include_media: bool,
+        repair: bool,
     },
-    Media(ModelProfile),
+    Media {
+        profile: ModelProfile,
+        repair: bool,
+    },
 }
 
 /// Live model download progress reported to both the sidebar footer and the
@@ -163,6 +167,7 @@ pub(super) struct Content {
     download_state: Option<ModelDownloadState>,
     /// What `download_state` is about: kept after a failure, which it names.
     download_kind: Option<DownloadKind>,
+    verify_cancel: Option<Arc<AtomicBool>>,
     search_listening: bool,
 }
 
@@ -201,7 +206,14 @@ impl Content {
             download_generation: 0,
             download_state: None,
             download_kind: None,
+            verify_cancel: None,
             search_listening: false,
+        }
+    }
+
+    pub(super) fn stop_verify(&mut self) {
+        if let Some(cancel) = self.verify_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -213,7 +225,45 @@ impl Content {
     }
 
     fn downloads_media(&self) -> bool {
-        matches!(self.download_kind, Some(DownloadKind::Media(_)))
+        matches!(self.download_kind, Some(DownloadKind::Media { .. }))
+    }
+
+    pub(super) fn is_downloading_core(&self, profile: ModelProfile) -> bool {
+        self.download.is_some()
+            && matches!(
+                self.download_kind,
+                Some(DownloadKind::Core { profile: p, .. }) if p == profile
+            )
+    }
+
+    pub(super) fn is_downloading_media(&self, profile: ModelProfile) -> bool {
+        self.download.is_some()
+            && matches!(
+                self.download_kind,
+                Some(DownloadKind::Media { profile: p, .. }) if p == profile
+            )
+    }
+
+    pub(super) fn download_error_for_core(&self, profile: ModelProfile) -> Option<&str> {
+        let ModelDownloadState::Error(msg) = self.download_state.as_ref()? else {
+            return None;
+        };
+        matches!(
+            self.download_kind,
+            Some(DownloadKind::Core { profile: p, .. }) if p == profile
+        )
+        .then_some(msg.as_str())
+    }
+
+    pub(super) fn download_error_for_media(&self, profile: ModelProfile) -> Option<&str> {
+        let ModelDownloadState::Error(msg) = self.download_state.as_ref()? else {
+            return None;
+        };
+        matches!(
+            self.download_kind,
+            Some(DownloadKind::Media { profile: p, .. }) if p == profile
+        )
+        .then_some(msg.as_str())
     }
 }
 
@@ -263,6 +313,19 @@ impl ExplorerPanel {
             DownloadKind::Core {
                 profile: settings.profile,
                 include_media: settings.media_enabled,
+                repair: false,
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn start_model_repair(&mut self, cx: &mut Context<Self>) {
+        let settings = self.content.search_settings;
+        self.start_download(
+            DownloadKind::Core {
+                profile: settings.profile,
+                include_media: false,
+                repair: true,
             },
             cx,
         );
@@ -272,7 +335,20 @@ impl ExplorerPanel {
     /// projector (`mmproj`) for the active profile.
     pub(crate) fn start_media_download(&mut self, cx: &mut Context<Self>) {
         self.start_download(
-            DownloadKind::Media(self.content.search_settings.profile),
+            DownloadKind::Media {
+                profile: self.content.search_settings.profile,
+                repair: false,
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn start_media_repair(&mut self, cx: &mut Context<Self>) {
+        self.start_download(
+            DownloadKind::Media {
+                profile: self.content.search_settings.profile,
+                repair: true,
+            },
             cx,
         );
     }
@@ -303,14 +379,29 @@ impl ExplorerPanel {
                     DownloadKind::Core {
                         profile,
                         include_media,
+                        repair: false,
                     } => search::install_model(&store, profile, include_media, &cancel, |event| {
                         let _alive = updates.unbounded_send(Ok(Some(event)));
                     }),
-                    DownloadKind::Media(profile) => {
-                        search::install_media(&store, profile, &cancel, |event| {
-                            let _alive = updates.unbounded_send(Ok(Some(event)));
-                        })
-                    }
+                    DownloadKind::Core {
+                        profile,
+                        include_media,
+                        repair: true,
+                    } => search::repair_model(&store, profile, include_media, &cancel, |event| {
+                        let _alive = updates.unbounded_send(Ok(Some(event)));
+                    }),
+                    DownloadKind::Media {
+                        profile,
+                        repair: false,
+                    } => search::install_media(&store, profile, &cancel, |event| {
+                        let _alive = updates.unbounded_send(Ok(Some(event)));
+                    }),
+                    DownloadKind::Media {
+                        profile,
+                        repair: true,
+                    } => search::repair_media(&store, profile, &cancel, |event| {
+                        let _alive = updates.unbounded_send(Ok(Some(event)));
+                    }),
                 };
                 let _done = tx.unbounded_send(outcome.map(|_| None).map_err(|e| format!("{e:#}")));
             });
@@ -392,13 +483,14 @@ impl ExplorerPanel {
                     Some(DownloadKind::Core {
                         profile,
                         include_media,
+                        ..
                     }) if profile == active_profile => {
                         self.content.installed = true;
                         if include_media {
                             self.content.media_installed = true;
                         }
                     }
-                    Some(DownloadKind::Media(profile)) if profile == active_profile => {
+                    Some(DownloadKind::Media { profile, .. }) if profile == active_profile => {
                         self.content.media_installed = true;
                         self.requeue_library_for_settings();
                     }
@@ -432,8 +524,9 @@ impl ExplorerPanel {
                     Some(DownloadKind::Core {
                         profile,
                         include_media,
+                        ..
                     }) => search::total(profile, include_media),
-                    Some(DownloadKind::Media(profile)) => search::media_total(profile),
+                    Some(DownloadKind::Media { profile, .. }) => search::media_total(profile),
                     None => 0,
                 };
                 if status.is_some() || total == 0 {
@@ -513,7 +606,10 @@ mod tests {
         let (_, view) = crate::testing::open_app(cx, root, session);
         let panel = cx.read_entity(&view, |view, _| view.explorer().clone());
         panel.update(cx, |panel, _| {
-            let kind = DownloadKind::Media(ModelProfile::default());
+            let kind = DownloadKind::Media {
+                profile: ModelProfile::default(),
+                repair: false,
+            };
             panel.content.download_kind = Some(kind);
             panel.content.download = Some(DownloadJob {
                 kind,
