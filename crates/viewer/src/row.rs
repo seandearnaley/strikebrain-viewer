@@ -22,8 +22,8 @@
 use std::rc::Rc;
 
 use explorer::{
-    Check, Kind, NodeId, RowView, format_size, is_audio_extension, is_binary_extension,
-    is_image_extension, is_video_extension,
+    Check, Kind, RowView, format_size, is_audio_extension, is_binary_extension, is_image_extension,
+    is_video_extension,
 };
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState, RoleOverride};
@@ -89,7 +89,7 @@ type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) ->
 /// One row, built fresh each frame from the engine's row view.
 #[derive(IntoElement)]
 pub(crate) struct TreeRow {
-    id: NodeId,
+    index: usize,
     depth: u16,
     kind: Kind,
     name: SharedString,
@@ -129,7 +129,7 @@ impl TreeRow {
             (_, false, _) => Disclosure::Leaf,
         };
         Self {
-            id: row.id,
+            index: row.id.index(),
             depth: row.depth,
             kind: row.kind,
             name: row.name.to_owned().into(),
@@ -248,7 +248,7 @@ impl RenderOnce for TreeRow {
         let drag = self.drag.clone();
 
         let row = div()
-            .id(("row", self.id.index()))
+            .id(("row", self.index))
             .test_support()
             .role(Role::TreeItem)
             .aria_label(self.name.clone())

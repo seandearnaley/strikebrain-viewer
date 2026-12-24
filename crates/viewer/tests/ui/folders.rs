@@ -7,8 +7,8 @@ use viewer::keys::{Refresh, ToggleShowIgnored};
 use viewer::{AppState, AppView, Launch};
 
 use crate::{
-    current, folder, labels, name_of, node, node_at, not_found, open_app, press, read, row,
-    rows_now, type_query, under,
+    current, folder, labels, name_of, node, node_at, not_found, open_app, press, read, refresh,
+    row, rows_now, type_query, under,
 };
 
 /// Two folders: `one` holding a.txt and docs/, `two` holding b.md.
@@ -43,7 +43,6 @@ fn a_folder_row_shows_its_remove_button_while_hovered(cx: &mut TestAppContext) {
         node_at(cx, &view, one.path()),
         node_at(cx, &view, two.path()),
     );
-    let a = node(cx, &view, "a.txt");
     assert!(!shows_remove(cx, handle, top_one));
     assert!(!shows_remove(cx, handle, top_two));
 
@@ -61,6 +60,18 @@ fn a_folder_row_shows_its_remove_button_while_hovered(cx: &mut TestAppContext) {
         assert!(window.within(row(top_one)).try_find("size").is_some());
     })
     .unwrap();
+
+    refresh(cx, &view);
+    let (top_one, top_two) = (
+        node_at(cx, &view, one.path()),
+        node_at(cx, &view, two.path()),
+    );
+    let a = node(cx, &view, "a.txt");
+    assert!(
+        shows_remove(cx, handle, top_two),
+        "the pointer is still there"
+    );
+    assert!(!shows_remove(cx, handle, top_one));
 
     // A file's row has none, hovered or not.
     cx.update_window(handle, |_, window, cx| window.hover(row(a), cx))

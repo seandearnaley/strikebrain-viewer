@@ -1059,3 +1059,27 @@ fn reopening_the_same_gallery_image_fits_it_again(cx: &mut TestAppContext) {
     press(cx, handle, "enter");
     assert_eq!(bounds(cx), fitted);
 }
+
+#[gpui_kit::test]
+fn a_hovered_tile_keeps_its_checkbox_through_a_rescan(cx: &mut TestAppContext) {
+    let dir = files(2);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let top = node(cx, &view, "");
+    click(cx, handle, row(top));
+    let tile = node(cx, &view, "f000.rs").index();
+    let shows_checkbox = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("tile-check", tile)).is_some()
+        })
+        .unwrap()
+    };
+    assert!(!shows_checkbox(cx));
+    cx.update_window(handle, |_, window, cx| {
+        window.hover(("folder-entry", tile), cx);
+    })
+    .unwrap();
+    assert!(shows_checkbox(cx));
+    refresh(cx, &view);
+    assert!(shows_checkbox(cx));
+}

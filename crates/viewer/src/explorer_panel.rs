@@ -86,9 +86,8 @@ pub(crate) struct ExplorerPanel {
     /// Whether the focus ring shows: set by a key press that moves or lands
     /// focus in the tree, cleared by any pointer press in the pane.
     ring: bool,
-    /// The row under the pointer, which shows its remove button if it is
-    /// a top-level folder's.
-    hovered: Option<NodeId>,
+    /// Which `("row", index)` element the pointer is over.
+    hovered_row: Option<usize>,
     content: content::Content,
     smart_views: smart_views::SmartViewsUi,
     _subscriptions: [Subscription; 4],
@@ -193,7 +192,7 @@ impl ExplorerPanel {
             tree_bounds: Rc::new(Cell::new(Bounds::default())),
             drop_indicator: None,
             ring: false,
-            hovered: None,
+            hovered_row: None,
             content,
             smart_views: smart_views::SmartViewsUi::default(),
             _subscriptions: subscriptions,
@@ -429,15 +428,14 @@ impl ExplorerPanel {
         }
     }
 
-    /// The pointer entered or left the row of `id`.
-    fn hover(&mut self, id: NodeId, hovered: bool, cx: &mut Context<Self>) {
-        let now = match (hovered, self.hovered) {
-            (true, _) => Some(id),
-            (false, Some(was)) if was == id => None,
+    fn hover(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
+        let now = match (hovered, self.hovered_row) {
+            (true, _) => Some(index),
+            (false, Some(was)) if was == index => None,
             (false, was) => was,
         };
-        if now != self.hovered {
-            self.hovered = now;
+        if now != self.hovered_row {
+            self.hovered_row = now;
             cx.notify();
         }
     }
@@ -560,7 +558,7 @@ impl ExplorerPanel {
         let (current, focus, hovered, any_selected) = (
             state.current(),
             state.focus(),
-            self.hovered,
+            self.hovered_row,
             state.selected_count() > 0,
         );
         range
@@ -570,7 +568,8 @@ impl ExplorerPanel {
                 let node = explorer.tree().hold(id);
                 let drawn = DrawnRow { ix, node };
                 let folder = state.is_folder_row(id);
-                let is_hovered = hovered == Some(id);
+                let index = id.index();
+                let is_hovered = hovered == Some(index);
                 // Focused as the ring shows it: after a key press.
                 let shown = is_hovered || (ring && focus == Some(id));
                 let reindex: Option<crate::context_menu::MenuHandler> = row
@@ -596,7 +595,7 @@ impl ExplorerPanel {
                 .reveal_check(is_hovered || any_selected)
                 .focused(focus == Some(id), ring)
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.hover(id, *hovered, cx);
+                    this.hover(index, *hovered, cx);
                 }))
                 .drag(
                     (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute())

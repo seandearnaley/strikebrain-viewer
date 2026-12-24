@@ -190,7 +190,7 @@ fn rank_filenames(
             if excluded.as_ref().is_some_and(|dir| path.starts_with(dir)) {
                 continue;
             }
-            let media_kind = memory.classify(id, &path);
+            let media_kind = memory.classify(tree.hold(id), &path);
             if !media_kind.matches_filter(query.kind)
                 || (query.kind == KindFilter::Text && is_binary_extension(ext))
             {
