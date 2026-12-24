@@ -6,6 +6,7 @@
 mod external;
 
 use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -289,11 +290,181 @@ fn frame_rate(frames: usize, over_ms: u64) -> Option<f32> {
     (1.0..=240.0).contains(&rate).then_some(rate)
 }
 
-/// Fast header-only probe reading video container metadata without decoding frames.
+fn mp4_rotation_degrees(path: &Path) -> u16 {
+    let Ok(mut file) = open_video(path) else {
+        return 0;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return 0;
+    };
+    mp4_rotation_from_reader(&mut file, 0, len).unwrap_or(0)
+}
+
+fn mp4_rotation_from_reader(file: &mut File, start: u64, end: u64) -> Option<u16> {
+    let mut pos = start;
+    let mut hdr = [0u8; 16];
+    while pos + 8 <= end {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut hdr[..8]).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_len) = if size32 == 1 {
+            if pos + 16 > end {
+                break;
+            }
+            file.read_exact(&mut hdr[8..16]).ok()?;
+            let size64 = u64::from_be_bytes([
+                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+            ]);
+            (size64, 16u64)
+        } else if size32 == 0 {
+            (end.saturating_sub(pos), 8u64)
+        } else {
+            (u64::from(size32), 8u64)
+        };
+        if box_size < header_len || pos + box_size > end {
+            break;
+        }
+        let body_start = pos + header_len;
+        let body_end = pos + box_size;
+        if &kind == b"moov"
+            && let Some(rot) = scan_moov_rotation(file, body_start, body_end)
+        {
+            return Some(rot);
+        }
+        pos = body_end;
+    }
+    None
+}
+
+const BOX_TRACK: u32 = 0x7472_616B;
+
+fn scan_moov_rotation(file: &mut File, start: u64, end: u64) -> Option<u16> {
+    let mut pos = start;
+    let mut hdr = [0u8; 8];
+    while pos + 8 <= end {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut hdr).ok()?;
+        let size = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let kind = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if size < 8 || pos + size > end {
+            break;
+        }
+        if kind == BOX_TRACK
+            && let Some(rot) = scan_track_rotation(file, pos + 8, pos + size)
+        {
+            return Some(rot);
+        }
+        pos += size;
+    }
+    None
+}
+
+fn scan_track_rotation(file: &mut File, start: u64, end: u64) -> Option<u16> {
+    let mut pos = start;
+    let mut hdr = [0u8; 8];
+    let mut rotation: Option<u16> = None;
+    let mut is_video = false;
+    while pos + 8 <= end {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut hdr).ok()?;
+        let size = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if size < 8 || pos + size > end {
+            break;
+        }
+        if &kind == b"tkhd" && size >= 84 {
+            let body_len = usize::try_from((size - 8).min(104)).ok()?;
+            let mut buf = vec![0u8; body_len];
+            file.read_exact(&mut buf).ok()?;
+            let version = buf[0];
+            let matrix_off = if version == 1 { 52 } else { 40 };
+            if buf.len() >= matrix_off + 20 {
+                let a = i32::from_be_bytes([
+                    buf[matrix_off],
+                    buf[matrix_off + 1],
+                    buf[matrix_off + 2],
+                    buf[matrix_off + 3],
+                ]);
+                let b = i32::from_be_bytes([
+                    buf[matrix_off + 4],
+                    buf[matrix_off + 5],
+                    buf[matrix_off + 6],
+                    buf[matrix_off + 7],
+                ]);
+                let c = i32::from_be_bytes([
+                    buf[matrix_off + 12],
+                    buf[matrix_off + 13],
+                    buf[matrix_off + 14],
+                    buf[matrix_off + 15],
+                ]);
+                let d = i32::from_be_bytes([
+                    buf[matrix_off + 16],
+                    buf[matrix_off + 17],
+                    buf[matrix_off + 18],
+                    buf[matrix_off + 19],
+                ]);
+                rotation = Some(rotation_from_matrix(a, b, c, d));
+            }
+        } else if &kind == b"mdia" {
+            is_video = mdia_is_video(file, pos + 8, pos + size);
+        }
+        pos += size;
+    }
+    is_video.then_some(rotation).flatten()
+}
+
+fn mdia_is_video(file: &mut File, start: u64, end: u64) -> bool {
+    let mut pos = start;
+    let mut hdr = [0u8; 8];
+    while pos + 8 <= end {
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
+            return false;
+        }
+        let size = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if size < 8 || pos + size > end {
+            return false;
+        }
+        if &kind == b"hdlr" && size >= 20 {
+            let mut handler_box = [0u8; 12];
+            if file.read_exact(&mut handler_box).is_ok() {
+                return &handler_box[8..12] == b"vide";
+            }
+        }
+        pos += size;
+    }
+    false
+}
+
+const fn rotation_from_matrix(a: i32, b: i32, c: i32, d: i32) -> u16 {
+    if a == 0 && b > 0 && c < 0 && d == 0 {
+        90
+    } else if a < 0 && b == 0 && c == 0 && d < 0 {
+        180
+    } else if a == 0 && b < 0 && c > 0 && d == 0 {
+        270
+    } else {
+        0
+    }
+}
+
+fn apply_rotation(img: RgbImage, degrees: u16) -> RgbImage {
+    match degrees {
+        90 => image::imageops::rotate90(&img),
+        180 => image::imageops::rotate180(&img),
+        270 => image::imageops::rotate270(&img),
+        _ => img,
+    }
+}
+
 pub(crate) fn probe_video_metadata(path: &Path, cancel: &AtomicBool) -> Result<VideoMetadata> {
     if let Ok(mut format) = open_container(path, open_video(path)?)
-        && let Ok((meta, _, _, _)) = read_container_info(format.as_mut())
+        && let Ok((mut meta, _, _, _)) = read_container_info(format.as_mut())
     {
+        if matches!(mp4_rotation_degrees(path), 90 | 270) {
+            std::mem::swap(&mut meta.width, &mut meta.height);
+        }
         return Ok(meta);
     }
     external::Request::new(cancel, 0).probe(path)
@@ -344,9 +515,7 @@ pub(crate) fn extract_sampled_frames(
         Vec::new()
     };
 
-    // Some MP4s have only a handful of keyframes. A successful seek can
-    // still leave a large part of the preview frozen. Prefer the fallback
-    // only if it improves coverage and keep native samples if unavailable.
+    let mut used_external = false;
     let gap = largest_gap(&frames, meta.duration_ms);
     if frames.is_empty()
         || (target == MAX_STAGE_FRAMES && meta.duration_ms > 15_000 && gap > meta.duration_ms / 4)
@@ -355,13 +524,26 @@ pub(crate) fn extract_sampled_frames(
             external::Request::new(cancel, target).frames(path, meta.duration_ms, target, max_dim);
         if frames.is_empty() {
             frames = fallback?;
+            used_external = true;
         } else if let Ok(samples) = fallback
             && largest_gap(&samples, meta.duration_ms) < gap
         {
             frames = samples;
+            used_external = true;
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "Media request cancelled");
+
+    let rotation = mp4_rotation_degrees(path);
+    if !used_external && rotation != 0 {
+        for frame in &mut frames {
+            let owned = std::mem::replace(&mut frame.image, RgbImage::new(0, 0));
+            frame.image = apply_rotation(owned, rotation);
+        }
+    }
+    if matches!(rotation, 90 | 270) {
+        std::mem::swap(&mut meta.width, &mut meta.height);
+    }
 
     if let Some(first) = frames.first()
         && (meta.width == 0 || meta.height == 0)
@@ -1821,5 +2003,21 @@ mod tests {
             p_end[2] > 180 && p_end[0] < 80,
             "end should be blue: {p_end:?}"
         );
+    }
+
+    #[test]
+    fn mp4_tkhd_rotation_matrix_detects_phone_orientations() {
+        assert_eq!(rotation_from_matrix(0x0001_0000, 0, 0, 0x0001_0000), 0);
+        assert_eq!(rotation_from_matrix(0, 0x0001_0000, -0x0001_0000, 0), 90);
+        assert_eq!(rotation_from_matrix(-0x0001_0000, 0, 0, -0x0001_0000), 180);
+        assert_eq!(rotation_from_matrix(0, -0x0001_0000, 0x0001_0000, 0), 270);
+
+        let img = RgbImage::from_fn(4, 2, |x, y| {
+            Rgb([u8::try_from(x).unwrap(), u8::try_from(y).unwrap(), 0])
+        });
+        let rot90 = apply_rotation(img.clone(), 90);
+        assert_eq!((rot90.width(), rot90.height()), (2, 4));
+        let rot270 = apply_rotation(img, 270);
+        assert_eq!((rot270.width(), rot270.height()), (2, 4));
     }
 }

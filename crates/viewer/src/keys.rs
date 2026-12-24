@@ -252,14 +252,10 @@ actions!(
         FindPrevious,
         /// Closes the active in-file Find bar and returns focus to the Stage.
         CloseFind,
-        /// Toggles play/pause in the Stage audio waveform player.
-        ToggleAudioPlay,
         /// Toggles loop mode in the Stage audio waveform player.
         ToggleAudioLoop,
         /// Toggles mute in the Stage audio waveform player.
         ToggleAudioMute,
-        /// Toggles Auto-Audition mode for sample library navigation.
-        ToggleAutoAudition,
         /// Esc in the Semantic Atlas: clears lasso, closes inspector, or focuses explorer.
         AtlasDismiss,
     ]

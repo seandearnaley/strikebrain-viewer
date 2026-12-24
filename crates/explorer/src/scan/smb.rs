@@ -49,6 +49,14 @@ pub(super) fn scan(
     indexed(&root, options, cancel, progress, &manifest, mode).map(|(tree, _)| tree)
 }
 
+pub(super) fn remove_cache(cache: &Path, root: &Path) {
+    let key_root = crate::canonical(root).unwrap_or_else(|_| root.to_path_buf());
+    let _removed = fs::remove_file(cache.join(manifest_name(&key_root)));
+    if key_root != root {
+        let _removed_raw = fs::remove_file(cache.join(manifest_name(root)));
+    }
+}
+
 fn manifest_name(root: &Path) -> String {
     let key = Sha256::digest(root.as_os_str().as_bytes());
     let mut name = String::with_capacity(69);

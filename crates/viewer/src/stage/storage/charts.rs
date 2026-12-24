@@ -81,13 +81,18 @@ fn build_chart_data(
     include_free_space: bool,
     palette: &StoragePalette,
 ) -> Vec<ChartDatum> {
-    let children = slice.children_sorted(report, focus, metric);
-    let folder_bytes = slice.size(report, focus).get(metric);
     let vol_total = if include_free_space {
         volume.map(|v| v.total).filter(|&t| t > 0)
     } else {
         None
     };
+    let effective_metric = if vol_total.is_some() {
+        SizeMetric::Allocated
+    } else {
+        metric
+    };
+    let children = slice.children_sorted(report, focus, effective_metric);
+    let folder_bytes = slice.size(report, focus).get(effective_metric);
     let denom = vol_total.unwrap_or(folder_bytes);
     if denom == 0 {
         return Vec::new();
@@ -103,7 +108,7 @@ fn build_chart_data(
     let mut shown = 0_usize;
     for (ix, &child_id) in children.iter().enumerate() {
         let node = report.node(child_id);
-        let bytes = slice.size(report, child_id).get(metric);
+        let bytes = slice.size(report, child_id).get(effective_metric);
         if bytes == 0 {
             continue;
         }

@@ -180,7 +180,11 @@ fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Resul
         Viewer::Image => Loaded::Image(stamp),
         Viewer::Audio if stamp.len > crate::audio::AUDIO_FILE_LIMIT => unsupported,
         Viewer::Audio => {
-            match crate::audio::decode_audio(path, crate::audio::decode::STAGE_WAVEFORM_BINS) {
+            match crate::audio::decode_audio_cancellable(
+                path,
+                crate::audio::decode::STAGE_WAVEFORM_BINS,
+                stop,
+            ) {
                 Ok(decoded) => Loaded::Audio {
                     stamp,
                     decoded: Box::new(decoded),

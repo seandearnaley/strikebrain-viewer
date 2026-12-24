@@ -202,12 +202,10 @@ impl AudioEngine {
         let ch = usize::from(decoded.metadata.channels).max(1);
         let playable_frames = (decoded.samples.len() / ch) as u64;
         let sample_rate = decoded.metadata.sample_rate.max(1);
-        // A video hands off to the silent clock at the end of its actual
-        // samples, even if the track metadata describes a longer recording.
-        let duration_ms = if allow_loop {
-            decoded.metadata.duration_ms
-        } else {
+        let duration_ms = if !allow_loop || decoded.truncated {
             decoded.playable_ms()
+        } else {
+            decoded.metadata.duration_ms
         };
         let start_frame = start_ms
             .saturating_mul(u64::from(sample_rate))

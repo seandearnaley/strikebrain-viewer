@@ -211,6 +211,14 @@ pub fn scan_with_cache(
     scan_observed(root, options, cancel, progress)
 }
 
+/// Removes any cached SMB directory listing stored for `root` inside `cache`.
+pub fn remove_smb_cache(cache: &Path, root: &Path) {
+    #[cfg(target_os = "macos")]
+    smb::remove_cache(cache, root);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (cache, root);
+}
+
 /// What to scan: `root` made absolute and canonical, so the tree's root is
 /// named after the real folder or file (not `.` or `..`) and a root that is
 /// a symlink is its target; with its size when it is a regular file.

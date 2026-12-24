@@ -4,17 +4,19 @@
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoderOptions, well_known};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTag};
+use symphonia::core::units::Time;
 use symphonia_opus::OpusDecoder;
 
 fn open_audio(path: &Path) -> Result<File> {
@@ -257,13 +259,501 @@ fn complete_metadata(meta: &mut AudioMetadata, riff: &AudioMetadata, path: &Path
     }
 }
 
-/// Decodes an audio file into interleaved `f32` PCM samples, technical +
-/// musical metadata, and `bins` waveform peak/RMS buckets.
 pub(crate) fn decode_audio(path: &Path, bins: usize) -> Result<DecodedAudio> {
-    decode_bounded(path, bins, MAX_PLAYBACK_SAMPLES)
+    let never = AtomicBool::new(false);
+    decode_bounded(path, bins, MAX_PLAYBACK_SAMPLES, &never)
 }
 
-fn decode_bounded(path: &Path, bins: usize, sample_limit: usize) -> Result<DecodedAudio> {
+pub(crate) fn decode_audio_cancellable(
+    path: &Path,
+    bins: usize,
+    cancel: &AtomicBool,
+) -> Result<DecodedAudio> {
+    decode_bounded(path, bins, MAX_PLAYBACK_SAMPLES, cancel)
+}
+
+pub(crate) fn decode_waveform_peaks_streaming(
+    path: &Path,
+    bins: usize,
+    cancel: &AtomicBool,
+) -> Result<(AudioMetadata, WaveformPeaks)> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Audio decode cancelled");
+    let bins = bins.max(1);
+    let mut file = open_audio(path)?;
+    let riff_meta = inspect_riff(&mut file)?;
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("probe audio: {e}"))?;
+
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| anyhow!("no audio track found"))?;
+    let track_id = track.id;
+    let hinted_frames = track.num_frames;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(symphonia::core::codecs::CodecParameters::audio)
+        .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
+        .clone();
+
+    let mut meta = AudioMetadata {
+        sample_rate: params.sample_rate.unwrap_or(0),
+        channels: params
+            .channels
+            .as_ref()
+            .map_or(0, |c| u16::try_from(c.count()).unwrap_or(u16::MAX)),
+        bits_per_sample: params.bits_per_sample.or(params.bits_per_coded_sample),
+        codec: codec_label(params.codec).to_owned(),
+        ..AudioMetadata::default()
+    };
+    if let Some(rev) = format.metadata().current() {
+        apply_metadata_revision(&mut meta, rev);
+    }
+
+    let mut decoder = codec_registry()
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
+        .map_err(|e| anyhow!("create audio decoder: {e}"))?;
+
+    let hinted_ms = match (hinted_frames, meta.sample_rate) {
+        (Some(frames), sr) if sr > 0 => frames.saturating_mul(1000) / u64::from(sr),
+        _ => 0,
+    };
+
+    if hinted_ms > 30_000
+        && let Some(total_frames) = hinted_frames
+        && total_frames > bins as u64 * 256
+        && let Some(peaks) = sample_peaks_by_seek(
+            format.as_mut(),
+            decoder.as_mut(),
+            track_id,
+            total_frames,
+            bins,
+            &mut meta,
+            cancel,
+        )?
+    {
+        if let Some(rev) = format.metadata().current() {
+            apply_metadata_revision(&mut meta, rev);
+        }
+        complete_metadata(&mut meta, &riff_meta, path);
+        if meta.sample_rate > 0 {
+            meta.duration_ms = total_frames.saturating_mul(1000) / u64::from(meta.sample_rate);
+        }
+        return Ok((meta, peaks));
+    }
+
+    let (peaks, total_frames) = stream_peaks_all_packets(
+        format.as_mut(),
+        decoder.as_mut(),
+        track_id,
+        hinted_frames,
+        bins,
+        &mut meta,
+        cancel,
+    )?;
+
+    if let Some(rev) = format.metadata().current() {
+        apply_metadata_revision(&mut meta, rev);
+    }
+    complete_metadata(&mut meta, &riff_meta, path);
+    let final_frames = if total_frames > 0 {
+        total_frames
+    } else {
+        hinted_frames.unwrap_or(0)
+    };
+    if meta.sample_rate > 0 {
+        meta.duration_ms = final_frames.saturating_mul(1000) / u64::from(meta.sample_rate);
+    }
+    Ok((meta, peaks))
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "stratified waveform peak sampling over bounded thumbnail bins"
+)]
+fn sample_peaks_by_seek(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    decoder: &mut dyn symphonia::core::codecs::audio::AudioDecoder,
+    track_id: u32,
+    total_frames: u64,
+    bins: usize,
+    meta: &mut AudioMetadata,
+    cancel: &AtomicBool,
+) -> Result<Option<WaveformPeaks>> {
+    let mut buckets = Vec::with_capacity(bins);
+    let mut scratch = Vec::new();
+    let window_frames = (total_frames / bins as u64).clamp(512, 4096) as usize;
+
+    for bin in 0..bins {
+        ensure!(!cancel.load(Ordering::Relaxed), "Audio decode cancelled");
+        let secs = if meta.sample_rate > 0 {
+            (bin as f64 / bins as f64) * (total_frames as f64 / f64::from(meta.sample_rate))
+        } else {
+            return Ok(None);
+        };
+        let Some(time) = Time::try_from_secs_f64(secs) else {
+            return Ok(None);
+        };
+        if format
+            .seek(
+                SeekMode::Coarse,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(track_id),
+                },
+            )
+            .is_err()
+        {
+            if bin == 0 {
+                return Ok(None);
+            }
+            buckets.push((0.0, 0.0));
+            continue;
+        }
+        decoder.reset();
+
+        let mut peak = 0.0_f32;
+        let mut sum_sq = 0.0_f64;
+        let mut count = 0_usize;
+        for _ in 0..8 {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("Audio decode cancelled");
+            }
+            let Ok(Some(packet)) = format.next_packet() else {
+                break;
+            };
+            if packet.track_id != track_id {
+                continue;
+            }
+            let Ok(audio_buf) = decoder.decode(&packet) else {
+                continue;
+            };
+            if audio_buf.frames() == 0 {
+                continue;
+            }
+            let spec = audio_buf.spec();
+            if meta.sample_rate == 0 {
+                meta.sample_rate = spec.rate();
+            }
+            let ch = spec.channels().count().max(1);
+            if meta.channels == 0 {
+                meta.channels = u16::try_from(ch).unwrap_or(u16::MAX);
+            }
+            scratch.clear();
+            audio_buf.copy_to_vec_interleaved::<f32>(&mut scratch);
+            let inv_ch = 1.0 / (ch as f32);
+            for frame in scratch.chunks_exact(ch) {
+                let mut mono = 0.0_f32;
+                for &s in frame {
+                    let abs = s.abs();
+                    if abs > peak {
+                        peak = abs;
+                    }
+                    mono += s;
+                }
+                mono *= inv_ch;
+                sum_sq += f64::from(mono) * f64::from(mono);
+                count += 1;
+                if count >= window_frames {
+                    break;
+                }
+            }
+            if count >= window_frames {
+                break;
+            }
+        }
+        if count == 0 && bin == 0 {
+            return Ok(None);
+        }
+        let rms = if count > 0 {
+            (sum_sq / count as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        buckets.push((peak.clamp(0.0, 1.0), rms.clamp(0.0, 1.0)));
+    }
+    Ok(Some(WaveformPeaks { buckets }))
+}
+
+fn stream_peaks_all_packets(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    decoder: &mut dyn symphonia::core::codecs::audio::AudioDecoder,
+    track_id: u32,
+    hinted_frames: Option<u64>,
+    bins: usize,
+    meta: &mut AudioMetadata,
+    cancel: &AtomicBool,
+) -> Result<(WaveformPeaks, u64)> {
+    const STREAM_CHUNKS: usize = 512;
+    let target_bins = hinted_frames
+        .filter(|&n| n > 0)
+        .map_or(STREAM_CHUNKS, |_| bins);
+    let mut peaks = vec![0.0_f32; target_bins];
+    let mut sum_sqs = vec![0.0_f64; target_bins];
+    let mut counts = vec![0_u64; target_bins];
+    let mut scratch = Vec::new();
+    let mut total_frames: u64 = 0;
+    let mut dynamic = DynamicPeakStream::new(STREAM_CHUNKS);
+
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "Audio decode cancelled");
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => {
+                if total_frames > 0 {
+                    break;
+                }
+                return Err(anyhow!("read audio packet: {err}"));
+            }
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let audio_buf = match decoder.decode(&packet) {
+            Ok(buf) => buf,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(anyhow!("decode audio packet: {err}")),
+        };
+        if audio_buf.frames() == 0 {
+            continue;
+        }
+        let spec = audio_buf.spec();
+        if meta.sample_rate == 0 {
+            meta.sample_rate = spec.rate();
+        }
+        let ch = spec.channels().count().max(1);
+        if meta.channels == 0 {
+            meta.channels = u16::try_from(ch).unwrap_or(u16::MAX);
+        }
+        scratch.clear();
+        audio_buf.copy_to_vec_interleaved::<f32>(&mut scratch);
+
+        if let Some(known_total) = hinted_frames.filter(|&n| n > 0) {
+            accumulate_known_total_peaks(
+                &scratch,
+                ch,
+                bins,
+                known_total,
+                &mut peaks,
+                &mut sum_sqs,
+                &mut counts,
+                &mut total_frames,
+            );
+        } else {
+            dynamic.push(&scratch, ch, &mut total_frames);
+        }
+    }
+
+    let chunk_peaks = dynamic.finish();
+    Ok((
+        finalize_streamed_peaks(
+            hinted_frames.is_some_and(|n| n > 0),
+            bins,
+            &peaks,
+            &sum_sqs,
+            &counts,
+            &chunk_peaks,
+        ),
+        total_frames,
+    ))
+}
+
+struct DynamicPeakStream {
+    cap: usize,
+    chunks: Vec<(f32, f64, u64)>,
+    cur_peak: f32,
+    cur_sq: f64,
+    cur_count: u64,
+    chunk_span: u64,
+}
+
+impl DynamicPeakStream {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            chunks: Vec::new(),
+            cur_peak: 0.0,
+            cur_sq: 0.0,
+            cur_count: 0,
+            chunk_span: 256,
+        }
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "channel count averages bounded audio frames"
+    )]
+    fn push(&mut self, scratch: &[f32], ch: usize, total_frames: &mut u64) {
+        let inv_ch = 1.0 / (ch as f32);
+        for frame in scratch.chunks_exact(ch) {
+            let mut mono = 0.0_f32;
+            for &s in frame {
+                let abs = s.abs();
+                if abs > self.cur_peak {
+                    self.cur_peak = abs;
+                }
+                mono += s;
+            }
+            mono *= inv_ch;
+            self.cur_sq += f64::from(mono) * f64::from(mono);
+            self.cur_count += 1;
+            *total_frames = total_frames.saturating_add(1);
+            if self.cur_count >= self.chunk_span {
+                self.chunks
+                    .push((self.cur_peak, self.cur_sq, self.cur_count));
+                self.cur_peak = 0.0;
+                self.cur_sq = 0.0;
+                self.cur_count = 0;
+                if self.chunks.len() >= self.cap * 2 {
+                    self.chunks = collapse_peak_chunks(&self.chunks, self.cap);
+                    self.chunk_span = self.chunk_span.saturating_mul(2);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<(f32, f64, u64)> {
+        if self.cur_count > 0 {
+            self.chunks
+                .push((self.cur_peak, self.cur_sq, self.cur_count));
+        }
+        self.chunks
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    reason = "tight streaming peak accumulator updating caller-owned bins"
+)]
+fn accumulate_known_total_peaks(
+    scratch: &[f32],
+    ch: usize,
+    bins: usize,
+    known_total: u64,
+    peaks: &mut [f32],
+    sum_sqs: &mut [f64],
+    counts: &mut [u64],
+    total_frames: &mut u64,
+) {
+    let inv_ch = 1.0 / (ch as f32);
+    for frame in scratch.chunks_exact(ch) {
+        let idx = ((u128::from(*total_frames) * bins as u128) / u128::from(known_total))
+            .min((bins - 1) as u128) as usize;
+        let mut mono = 0.0_f32;
+        for &s in frame {
+            let abs = s.abs();
+            if abs > peaks[idx] {
+                peaks[idx] = abs;
+            }
+            mono += s;
+        }
+        mono *= inv_ch;
+        sum_sqs[idx] += f64::from(mono) * f64::from(mono);
+        counts[idx] += 1;
+        *total_frames = total_frames.saturating_add(1);
+    }
+}
+
+fn collapse_peak_chunks(chunks: &[(f32, f64, u64)], cap: usize) -> Vec<(f32, f64, u64)> {
+    let mut merged = Vec::with_capacity(cap);
+    for pair in chunks.chunks(2) {
+        let (p0, s0, c0) = pair[0];
+        let (p1, s1, c1) = pair.get(1).copied().unwrap_or((0.0, 0.0, 0));
+        merged.push((p0.max(p1), s0 + s1, c0 + c1));
+    }
+    merged
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "finalizing normalized per-bin RMS waveform amplitudes"
+)]
+fn finalize_streamed_peaks(
+    has_known_total: bool,
+    bins: usize,
+    peaks: &[f32],
+    sum_sqs: &[f64],
+    counts: &[u64],
+    chunk_peaks: &[(f32, f64, u64)],
+) -> WaveformPeaks {
+    if has_known_total {
+        let buckets = (0..bins)
+            .map(|i| {
+                let rms = if counts[i] > 0 {
+                    (sum_sqs[i] / counts[i] as f64).sqrt() as f32
+                } else {
+                    0.0
+                };
+                (peaks[i].clamp(0.0, 1.0), rms.clamp(0.0, 1.0))
+            })
+            .collect();
+        return WaveformPeaks { buckets };
+    }
+    if chunk_peaks.is_empty() {
+        return WaveformPeaks {
+            buckets: vec![(0.0, 0.0); bins],
+        };
+    }
+    let m = chunk_peaks.len();
+    let buckets = (0..bins)
+        .map(|b| {
+            let start = (b * m) / bins;
+            let end = (((b + 1) * m) / bins).max(start + 1).min(m);
+            let mut pk = 0.0_f32;
+            let mut sq = 0.0_f64;
+            let mut cnt = 0_u64;
+            for &(p, s, c) in &chunk_peaks[start..end] {
+                pk = pk.max(p);
+                sq += s;
+                cnt += c;
+            }
+            let rms = if cnt > 0 {
+                (sq / cnt as f64).sqrt() as f32
+            } else {
+                0.0
+            };
+            (pk.clamp(0.0, 1.0), rms.clamp(0.0, 1.0))
+        })
+        .collect();
+    WaveformPeaks { buckets }
+}
+
+fn decode_bounded(
+    path: &Path,
+    bins: usize,
+    sample_limit: usize,
+    cancel: &AtomicBool,
+) -> Result<DecodedAudio> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Audio decode cancelled");
     let mut file = open_audio(path)?;
     let riff_meta = inspect_riff(&mut file)?;
 
@@ -318,6 +808,7 @@ fn decode_bounded(path: &Path, bins: usize, sample_limit: usize) -> Result<Decod
         hinted_frames,
         &mut meta,
         sample_limit,
+        cancel,
     )?;
 
     if let Some(rev) = format.metadata().current() {
@@ -533,6 +1024,7 @@ fn decode_track_packets(
     hinted_frames: Option<u64>,
     meta: &mut AudioMetadata,
     sample_limit: usize,
+    cancel: &AtomicBool,
 ) -> Result<(Vec<f32>, u64, bool)> {
     let mut samples = Vec::new();
     let mut scratch = Vec::new();
@@ -548,6 +1040,7 @@ fn decode_track_packets(
     }
 
     loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "Audio decode cancelled");
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
@@ -1001,7 +1494,7 @@ mod tests {
         for (limit, duration, truncated) in
             [(1601, 50, true), (3200, 100, false), (3201, 100, false)]
         {
-            let decoded = decode_bounded(&path, 8, limit).unwrap();
+            let decoded = decode_bounded(&path, 8, limit, &AtomicBool::new(false)).unwrap();
             assert_eq!(decoded.metadata.duration_ms, 100);
             assert_eq!(decoded.playable_ms(), duration);
             assert_eq!(decoded.truncated, truncated);
@@ -1098,5 +1591,36 @@ mod tests {
         assert_eq!(format_duration_ms(450, false), "0:00");
         assert_eq!(format_duration_ms(84_000, false), "1:24");
         assert_eq!(format_duration_ms(3_661_000, false), "1:01:01");
+    }
+
+    #[test]
+    fn streaming_waveform_peaks_matches_full_decode_and_honours_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("tone.wav");
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            reason = "test waveform signal"
+        )]
+        let pcm: Vec<i16> = (0..16_000)
+            .map(|i| {
+                let env = if i < 8_000 { 0.25 } else { 0.9 };
+                ((2.0 * PI * 440.0 * i as f32 / 16_000.0).sin() * 30_000.0 * env) as i16
+            })
+            .collect();
+        write_test_wav(&wav, 16_000, 1, &pcm, None, None).unwrap();
+
+        let full = decode_audio(&wav, 32).unwrap();
+        let (meta, streamed) =
+            decode_waveform_peaks_streaming(&wav, 32, &AtomicBool::new(false)).unwrap();
+        assert_eq!(meta.duration_ms, full.metadata.duration_ms);
+        assert_eq!(streamed.buckets.len(), 32);
+        assert!(streamed.buckets[24].0 > streamed.buckets[4].0 * 2.0);
+        for (a, b) in streamed.buckets.iter().zip(&full.peaks.buckets) {
+            assert!((a.0 - b.0).abs() < 0.05);
+            assert!((a.1 - b.1).abs() < 0.05);
+        }
+
+        decode_waveform_peaks_streaming(&wav, 32, &AtomicBool::new(true)).unwrap_err();
     }
 }

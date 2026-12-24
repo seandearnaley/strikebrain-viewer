@@ -494,15 +494,55 @@ fn is_web_or_mail(url: &str) -> bool {
     })
 }
 
-/// Where the Markdown view loads the image at `url` from, for a file in
-/// `folder`. See the module docs.
 fn image_source(folder: Option<&Path>, url: &SharedUri) -> ImageSource {
     if let Some(image) = data_url_image(url) {
         return ImageSource::Image(image);
     }
     match folder.zip(relative_path(url)) {
-        Some((folder, path)) => folder.join(path).into(),
+        Some((folder, path)) => {
+            let direct = folder.join(path);
+            if !direct.exists()
+                && path.contains('%')
+                && let Some(decoded) = percent_decode_utf8(path)
+                && let Some(safe) = relative_path(&decoded)
+            {
+                let candidate = folder.join(safe);
+                if candidate.exists() {
+                    return candidate.into();
+                }
+            }
+            direct.into()
+        }
         None => url.clone().into(),
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_nibble(bytes[i + 1]);
+            let lo = hex_nibble(bytes[i + 2]);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -592,6 +632,16 @@ mod tests {
             panic!("a relative path loads from a file");
         };
         assert_eq!(&*path, Path::new("/repo/docs/img/a.png"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let spaced = tmp.path().join("my photo.png");
+        std::fs::write(&spaced, b"x").unwrap();
+        let ImageSource::Resource(Resource::Path(decoded)) =
+            source(Some(tmp.path()), "my%20photo.png")
+        else {
+            panic!("percent-encoded relative image resolves when decoded path exists");
+        };
+        assert_eq!(&*decoded, spaced.as_path());
 
         let ImageSource::Image(image) = source(folder, "data:image/png;base64,iVBORw0KGgo=") else {
             panic!("a data URL carries its image");

@@ -7,24 +7,25 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gpui_kit::RenderImage;
 
-use super::decode::{AudioMetadata, WaveformPeaks, decode_audio, probe_audio_metadata};
+use super::decode::{
+    AudioMetadata, WaveformPeaks, decode_waveform_peaks_streaming, probe_audio_metadata,
+};
 use crate::stage::gallery::disk_cache::{CachedFrame, DiskCache, bucket_px, fit_bgra_to_image};
 use crate::stage::load::Stamp;
 
 /// Number of vertical bars rendered in a gallery waveform thumbnail.
 const THUMB_BINS: usize = 72;
 
-/// Loads or renders a cached waveform thumbnail for an audio file, returning
-/// the GPUI [`RenderImage`] and basic [`AudioMetadata`] (duration, BPM, key)
-/// for duration/spec badges on gallery and search tiles.
 pub(crate) fn waveform_thumbnail_cached(
     path: &Path,
     stamp: Stamp,
     fit: (u32, u32),
     cache: Option<&DiskCache>,
+    stop: &AtomicBool,
 ) -> Option<(Arc<RenderImage>, AudioMetadata)> {
     if let Some(cache) = cache
         && let Some((image, _)) = cache.get(path, stamp, fit)
@@ -33,11 +34,11 @@ pub(crate) fn waveform_thumbnail_cached(
         return Some((image, meta));
     }
 
-    let decoded = decode_audio(path, THUMB_BINS).ok()?;
+    let (metadata, peaks) = decode_waveform_peaks_streaming(path, THUMB_BINS, stop).ok()?;
     let bucket = bucket_px(fit).clamp(128, 384);
     let width = bucket;
     let height = (bucket * 3 / 4).max(64);
-    let bgra = render_waveform_bgra(&decoded.peaks, width, height);
+    let bgra = render_waveform_bgra(&peaks, width, height);
 
     if let Some(cache) = cache {
         cache.put(
@@ -54,7 +55,7 @@ pub(crate) fn waveform_thumbnail_cached(
     }
 
     let (image, _) = fit_bgra_to_image(width, height, true, bgra, fit)?;
-    Some((image, decoded.metadata))
+    Some((image, metadata))
 }
 
 /// Renders mirrored peak (soft outer envelope) + RMS (vivid inner core)
@@ -164,17 +165,20 @@ mod tests {
         write_test_wav(&wav, 16_000, 1, &pcm, None, None).unwrap();
         let stamp = crate::stage::load::stamp(&wav).unwrap();
 
+        let stop = AtomicBool::new(false);
         let (img1, meta1) =
-            waveform_thumbnail_cached(&wav, stamp, (170, 120), Some(&cache)).unwrap();
+            waveform_thumbnail_cached(&wav, stamp, (170, 120), Some(&cache), &stop).unwrap();
         assert_eq!(meta1.duration_ms, 1000);
         assert_eq!(meta1.bpm, Some(124));
         assert_eq!(meta1.musical_key.as_deref(), Some("Dm"));
         assert!(img1.size(0).width.0 > 0);
 
-        // Second call hits the persistent disk cache cleanly.
         let (img2, meta2) =
-            waveform_thumbnail_cached(&wav, stamp, (170, 120), Some(&cache)).unwrap();
+            waveform_thumbnail_cached(&wav, stamp, (170, 120), Some(&cache), &stop).unwrap();
         assert_eq!(meta2.duration_ms, 1000);
         assert_eq!(img2.size(0), img1.size(0));
+
+        let cancelled = AtomicBool::new(true);
+        assert!(waveform_thumbnail_cached(&wav, stamp, (170, 120), None, &cancelled).is_none());
     }
 }

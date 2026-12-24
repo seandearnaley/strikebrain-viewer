@@ -5,7 +5,6 @@
 //! Readers open the DB read-only and degrade cleanly when opening a pre-FTS5
 //! index that has not yet been migrated by a writer.
 
-use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::Read as _;
@@ -14,7 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
-use explorer::{Kind, KindFilter, NodeId, Tree, compare_names, is_binary_extension};
+use explorer::{
+    Kind, KindFilter, NodeId, Tree, compare_names, is_audio_extension, is_binary_extension,
+    is_image_extension, is_video_extension,
+};
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
 use super::index::index_path;
@@ -29,8 +31,6 @@ const SNIPPET_CHARS: usize = 120;
 #[derive(Clone, Debug)]
 pub(crate) struct FtsHit {
     pub hit: Hit,
-    /// SQLite `bm25()` score (more negative = better match).
-    pub bm25: f64,
 }
 
 /// Migrates a per-root index DB in-place to include `text_docs`, `text_fts`,
@@ -214,6 +214,17 @@ impl MemoryFts {
 
     pub(super) fn classify(&mut self, id: NodeId, path: &Path) -> MediaKind {
         *self.kinds.entry(id).or_insert_with(|| {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default();
+            let may_be_media = ext.is_empty()
+                || is_image_extension(ext)
+                || is_audio_extension(ext)
+                || is_video_extension(ext);
+            if !may_be_media {
+                return MediaKind::Text;
+            }
             if path.is_absolute()
                 && let Ok(kind) = super::inventory::sniff(path)
             {
@@ -355,48 +366,71 @@ impl MemoryFts {
                 None => Ok(Vec::new()),
             };
         };
-        let mut hits = Vec::new();
+        let mut lists: Vec<Vec<FtsHit>> = Vec::with_capacity(2);
         if !overlay.valid_disk.is_empty()
             && let Some(store) = store
         {
             let allowed = overlay.has_stale_disk.then_some(&overlay.valid_disk);
-            hits.extend(query_root_filtered(
-                store, profile, root, scope, raw_query, kind, limit, allowed,
-            )?);
+            let disk_hits =
+                query_root_filtered(store, profile, root, scope, raw_query, kind, limit, allowed)?;
+            if !disk_hits.is_empty() {
+                lists.push(disk_hits);
+            }
         }
         if let Some(delta_db) = &overlay.delta_db {
-            hits.extend(query_connection(
-                delta_db, root, scope, raw_query, kind, limit, None,
-            )?);
+            let delta_hits = query_connection(delta_db, root, scope, raw_query, kind, limit, None)?;
+            if !delta_hits.is_empty() {
+                lists.push(delta_hits);
+            }
         }
-        if hits.len() > 1 {
-            hits.sort_by(|a, b| {
-                a.bm25
-                    .partial_cmp(&b.bm25)
-                    .unwrap_or(CmpOrdering::Equal)
-                    .then_with(|| {
-                        let a_name = a
-                            .hit
-                            .path
-                            .file_name()
-                            .and_then(std::ffi::OsStr::to_str)
-                            .unwrap_or_default();
-                        let b_name = b
-                            .hit
-                            .path
-                            .file_name()
-                            .and_then(std::ffi::OsStr::to_str)
-                            .unwrap_or_default();
-                        compare_names(a_name, b_name)
-                    })
-                    .then_with(|| a.hit.path.cmp(&b.hit.path))
-            });
-            let mut seen = HashSet::new();
-            hits.retain(|h| seen.insert(h.hit.path.clone()));
-            hits.truncate(limit);
-        }
-        Ok(hits)
+        Ok(interleave_ranked_fts(lists, limit))
     }
+}
+
+pub(super) fn interleave_ranked_fts(mut lists: Vec<Vec<FtsHit>>, limit: usize) -> Vec<FtsHit> {
+    if limit == 0 || lists.is_empty() {
+        return Vec::new();
+    }
+    if lists.len() == 1 {
+        let mut only = lists.pop().unwrap_or_default();
+        only.truncate(limit);
+        return only;
+    }
+    let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(limit.min(lists.iter().map(Vec::len).sum()));
+    for rank in 0..max_len {
+        let mut tier: Vec<FtsHit> = Vec::with_capacity(lists.len());
+        for list in &mut lists {
+            if rank < list.len() {
+                tier.push(list[rank].clone());
+            }
+        }
+        tier.sort_by(|a, b| {
+            let a_name = a
+                .hit
+                .path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            let b_name = b
+                .hit
+                .path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            compare_names(a_name, b_name).then_with(|| a.hit.path.cmp(&b.hit.path))
+        });
+        for item in tier {
+            if seen.insert(item.hit.path.clone()) {
+                out.push(item);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn document_limit(media: MediaKind) -> u64 {
@@ -669,7 +703,6 @@ fn run_match(
         }
         let size = u64::try_from(row.get::<_, i64>(1)?)?;
         let modified: i64 = row.get(2)?;
-        let bm25: f64 = row.get(4)?;
         let snippet = if media_kind == MediaKind::Text {
             Some(locate_match(db, row.get(3)?, fts_expr, raw_query)?)
         } else {
@@ -688,7 +721,6 @@ fn run_match(
                 snippet,
                 span: None,
             },
-            bm25,
         });
         if out.len() >= limit {
             break;
@@ -1065,9 +1097,35 @@ mod tests {
         assert_eq!(edited_hits.len(), 1);
         assert_eq!(edited_hits[0].hit.path, edited);
 
-        // Newly added file matches via the in-memory delta overlay.
         let added_hits = search("velvet");
         assert_eq!(added_hits.len(), 1);
         assert_eq!(added_hits[0].hit.path, added);
+    }
+
+    #[test]
+    fn interleave_ranked_fts_preserves_top_rank_across_separate_databases() {
+        let make = |name: &str| FtsHit {
+            hit: Hit {
+                path: PathBuf::from(name),
+                kind: MediaKind::Text,
+                size: 10,
+                modified: 1,
+                provenance: MatchProvenance::default(),
+                snippet: None,
+                span: None,
+            },
+        };
+        let disk = vec![make("/lib/z_disk_1.md"), make("/lib/z_disk_2.md")];
+        let delta = vec![make("/lib/a_fresh.md")];
+        let merged = interleave_ranked_fts(vec![disk, delta], 10);
+        let paths: Vec<&Path> = merged.iter().map(|h| h.hit.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                Path::new("/lib/a_fresh.md"),
+                Path::new("/lib/z_disk_1.md"),
+                Path::new("/lib/z_disk_2.md"),
+            ]
+        );
     }
 }

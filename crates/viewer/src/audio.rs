@@ -7,8 +7,8 @@ pub(crate) mod resample;
 pub(crate) mod thumb;
 
 pub(crate) use decode::{
-    AUDIO_FILE_LIMIT, DecodedAudio, WaveformPeaks, decode_audio, format_duration_ms,
-    probe_audio_metadata,
+    AUDIO_FILE_LIMIT, DecodedAudio, WaveformPeaks, decode_audio, decode_audio_cancellable,
+    format_duration_ms, probe_audio_metadata,
 };
 pub(crate) use player::AudioEngine;
 pub use player::AudioOutput;

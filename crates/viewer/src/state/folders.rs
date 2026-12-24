@@ -153,6 +153,13 @@ pub(super) struct AskedFile {
     place: Place,
 }
 
+struct StandingIndex {
+    any_pending_resolve: bool,
+    exact_state: HashMap<PathBuf, (bool, bool)>,
+    unshown_dirs: Vec<PathBuf>,
+    errored_roots: std::collections::HashSet<PathBuf>,
+}
+
 /// Where a file asked for stands.
 #[derive(Clone, Copy, Debug)]
 enum Standing {
@@ -910,21 +917,21 @@ impl AppState {
         }
         let mut shown = false;
         let waiting = std::mem::take(&mut self.asked_files);
+        let mut snap = self.build_standing_index();
         for asked in &waiting {
             let mut ready = true;
             let mut files = Vec::with_capacity(asked.files.len());
             for file in &asked.files {
                 let path = &file.path;
-                match self.standing(path) {
+                match self.standing_fast(path, &snap) {
                     Standing::Listed => {}
                     Standing::Waits => ready = false,
                     Standing::Unlisted => {
-                        // Its folder landed and does not list it (its ignore
-                        // rules hide it): a row of its own, shown once read.
                         let files = waiting.iter().flat_map(|asked| &asked.files);
                         let same = files.filter(|other| other.path == *path);
                         let first = self.places.first_of(same.map(|other| other.place));
                         self.open_file(path.clone(), first.unwrap_or(file.place), cx);
+                        snap = self.build_standing_index();
                         ready = false;
                     }
                     Standing::Forgotten => continue,
@@ -937,7 +944,7 @@ impl AppState {
                 continue;
             }
             for AskedFile { path, .. } in &files {
-                let Some(id) = self.listed(path) else {
+                let Some(id) = self.listed_fast(path, &snap) else {
                     continue;
                 };
                 if asked.check {
@@ -951,6 +958,69 @@ impl AppState {
         }
         if shown {
             self.record(Record::Add);
+        }
+    }
+
+    fn build_standing_index(&self) -> StandingIndex {
+        let mut any_pending_resolve = false;
+        let mut exact_state: HashMap<PathBuf, (bool, bool)> =
+            HashMap::with_capacity(self.folders.len());
+        let mut unshown_dirs: Vec<PathBuf> = Vec::new();
+        let mut errored_roots: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
+        for folder in &self.folders {
+            if folder.pending_resolve.is_some() {
+                any_pending_resolve = true;
+            }
+            if folder.error.is_some() {
+                errored_roots.insert(folder.path.clone());
+            }
+            if !folder.shown && !folder.file {
+                unshown_dirs.push(folder.path.clone());
+            }
+            let entry = exact_state
+                .entry(folder.path.clone())
+                .or_insert((false, false));
+            entry.0 |= !folder.shown;
+            entry.1 |= folder.awaits_tree();
+        }
+        StandingIndex {
+            any_pending_resolve,
+            exact_state,
+            unshown_dirs,
+            errored_roots,
+        }
+    }
+
+    fn listed_fast(&self, path: &Path, snap: &StandingIndex) -> Option<NodeId> {
+        let explorer = self.explorer.as_ref()?;
+        let id = explorer.tree().find_abs(path)?;
+        if snap.errored_roots.is_empty() {
+            return Some(id);
+        }
+        let top = explorer.tree().folder_of(id).unwrap_or(id);
+        let root_path = explorer.tree().abs_path(top);
+        (!snap.errored_roots.contains(&root_path)).then_some(id)
+    }
+
+    fn standing_fast(&self, path: &Path, snap: &StandingIndex) -> Standing {
+        if self.listed_fast(path, snap).is_some() {
+            return Standing::Listed;
+        }
+        if snap.any_pending_resolve {
+            return Standing::Waits;
+        }
+        if let Some(&(unshown, awaits)) = snap.exact_state.get(path) {
+            return if unshown || awaits {
+                Standing::Waits
+            } else {
+                Standing::Forgotten
+            };
+        }
+        if snap.unshown_dirs.iter().any(|dir| path.starts_with(dir)) {
+            Standing::Waits
+        } else {
+            Standing::Unlisted
         }
     }
 
@@ -1105,6 +1175,13 @@ impl AppState {
             .any(|folder| folder.path == path && !folder.file)
         {
             cx.emit(super::LibraryChange::Removed(path.clone()));
+            if let Some(cache) = self.scan_cache.clone() {
+                let removed_path = path.clone();
+                cx.background_spawn(async move {
+                    explorer::remove_smb_cache(&cache, &removed_path);
+                })
+                .detach();
+            }
         }
         let mut removed_batches = Vec::new();
         self.folders.retain_mut(|folder| {

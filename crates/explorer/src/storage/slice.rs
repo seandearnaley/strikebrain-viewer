@@ -254,7 +254,9 @@ impl StorageReport {
                 let size = filter
                     .bucket
                     .map_or(stat.size, |bucket| stat.buckets.get(bucket));
-                if filter.bucket.is_some() && size.logical == 0 && size.allocated == 0 {
+                let files = stat.files_for(filter.bucket);
+                if filter.bucket.is_some() && files == 0 && size.logical == 0 && size.allocated == 0
+                {
                     return None;
                 }
                 Some((stat, size))
@@ -263,7 +265,7 @@ impl StorageReport {
         list.sort_by(|(a, sa), (b, sb)| {
             sb.get(metric)
                 .cmp(&sa.get(metric))
-                .then_with(|| b.files.cmp(&a.files))
+                .then_with(|| b.files_for(filter.bucket).cmp(&a.files_for(filter.bucket)))
                 .then_with(|| compare_names(&a.ext, &b.ext))
         });
         list
