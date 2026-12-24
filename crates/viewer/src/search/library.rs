@@ -2,8 +2,9 @@
 //! starts with a SQLite snapshot and receives newly committed entries as it runs.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::Receiver;
+use std::sync::{self, Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -21,6 +22,11 @@ use super::pack::{self, ComputeMode, SearchSettings};
 use super::results::MediaKind;
 use super::{Entry, Inventory, Query, Results};
 
+mod prefetch;
+#[cfg(test)]
+mod prefetch_model;
+use prefetch::prefetched;
+
 const COMMIT_BATCH_FILES: usize = 16;
 const COMMIT_BATCH_MAX_AGE: Duration = Duration::from_millis(500);
 const TEXT_PULL_BATCH: usize = 16;
@@ -29,8 +35,6 @@ const TEXT_PULL_BATCH: usize = 16;
 const TEXT_BATCH_MAX_BYTES: u64 = 96 * 1024;
 const MEDIA_PULL_BATCH: usize = 8;
 const IMAGE_PIPELINE_WINDOW: usize = 32;
-/// Bounded in-flight pre-decoded image batches between I/O workers and GPU.
-const IMAGE_PREFETCH_SLOTS: usize = 2;
 /// Audio files above this size (~60 s uncompressed WAV or long compressed tracks)
 /// run through single-file checkpointing so partial windows survive pause/resume.
 const AUDIO_RESUMABLE_MIN_BYTES: u64 = 12 * 1024 * 1024;
@@ -844,54 +848,6 @@ impl<'a> BuildCtx<'a> {
     }
 }
 
-/// Prepares `batches` in order on another thread, a few ahead of `consume`,
-/// which takes each with what was made of it and says whether to go on.
-/// Gives back the batches it did not take.
-fn prefetched<T: Send, P: Send>(
-    batches: Vec<T>,
-    prepare: impl Fn(&T) -> P + Send,
-    mut consume: impl FnMut(T, P) -> Result<bool>,
-) -> (Vec<T>, Result<()>) {
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel(IMAGE_PREFETCH_SLOTS);
-        let stop = &stop;
-        let producer = scope.spawn(move || {
-            let mut batches = batches.into_iter();
-            while !stop.load(Ordering::Relaxed)
-                && let Some(batch) = batches.next()
-            {
-                let prepared = prepare(&batch);
-                if tx.send((batch, prepared)).is_err() {
-                    break;
-                }
-            }
-            batches.collect::<Vec<T>>()
-        });
-        let (mut left, mut outcome) = (Vec::new(), Ok(()));
-        // Until the producer hangs up, so that no batch it had ready is lost.
-        for (batch, prepared) in &rx {
-            if stop.load(Ordering::Relaxed) {
-                left.push(batch);
-                continue;
-            }
-            match consume(batch, prepared) {
-                Ok(true) => {}
-                Ok(false) => stop.store(true, Ordering::Relaxed),
-                Err(error) => {
-                    stop.store(true, Ordering::Relaxed);
-                    outcome = Err(error);
-                }
-            }
-        }
-        match producer.join() {
-            Ok(rest) => left.extend(rest),
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-        (left, outcome)
-    })
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "build accepts the store, settings, listing, cancellation, search listener, optional active-folder focus, and progress sink"
@@ -1064,29 +1020,6 @@ mod tests {
     use super::*;
     use crate::search::encoder::WIDTH;
     use crate::search::pack::{ComputeMode, ModelProfile, VisionDetail};
-
-    #[test]
-    fn batches_made_ready_and_not_used_all_come_back_in_order() {
-        // Stopping at any point, however the two threads happen to meet.
-        for round in 0..400 {
-            let stop_at = round % 6;
-            let mut used = Vec::new();
-            let (left, outcome) = prefetched(
-                (0..8).collect(),
-                |batch| batch * 10,
-                |batch, ready| {
-                    assert_eq!(ready, batch * 10);
-                    used.push(batch);
-                    Ok(batch != stop_at)
-                },
-            );
-            outcome.unwrap();
-            assert_eq!(used, (0..=stop_at).collect::<Vec<_>>());
-            assert_eq!(left, (stop_at + 1..8).collect::<Vec<_>>());
-        }
-        let (_, outcome) = prefetched(vec![1, 2], |_| (), |_, ()| anyhow::bail!("Paused"));
-        assert_eq!(outcome.unwrap_err().to_string(), "Paused");
-    }
 
     fn bench_settings(store: &Path) -> SearchSettings {
         let profile = match std::env::var("STRIKEBRAIN_BENCH_PROFILE").ok().as_deref() {

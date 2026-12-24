@@ -97,6 +97,8 @@ embed-resource = "3.0.12"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+# Runs the prefetch pipeline through every order its two threads can take.
+shuttle = "0.9.12"
 # Refresh and Show ignored tests scan real folders.
 tempfile.workspace = true
 
