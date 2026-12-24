@@ -8,8 +8,6 @@ Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
 - Never invent an API. GPUI is pre-1.0 and evolves rapidly. Before using a call, read its current docs or source. Do not translate from memory, React, CSS or older GPUI examples.
 - Sources, in order: the vendored source under `~/.cargo/registry/src/*/` (`gpui-kit-1.0.0`, which holds `open_window`, `init`, `driver` and the `test` module; `gpui-0.3.0`; `gpui-base-1.0.0`; `gpui-component-1.0.0`), then `https://gpui-kit.com/llms.txt` (append `.md` to any page).
 - Where the installed skills under `.claude/skills` or gpui-kit.com disagree with these Rules or with the vendored 1.0.0 source, the Rules and the source win. The website describes the Kit's main branch, not 1.0.0.
-- `crates/explorer` has no UI dependency. Keep it that way.
-- UI code depends on `gpui-kit` only. Never add a GPUI crate directly.
 - The toolchain and gpui-kit are pinned exactly; upgrading either is its own change. Other crates use caret requirements, with Cargo.lock committed.
 - No taglines or helper text in the interface. If a screen needs them, fix the layout.
 - Prefer the framework's primitive over a custom one. Add a crate only when the standard library and current dependencies do not cover the need.
@@ -148,7 +146,7 @@ On this machine, a step that takes several times longer than these is a defect. 
 
 ## Hot reload
 
-Not available. `gpui` 0.3.0 has a `hot-reload` feature, but it only applies patches when the app is launched by the Dioxus CLI with `dx serve --hot-patch`; without `dx` it logs a warning and does nothing. `gpui-kit` 1.0.0 does not re-export the feature, and the Rules forbid the direct `gpui` dependency that would turn it on. Rebuild and restart instead.
+Not available. `gpui` 0.3.0 has a `hot-reload` feature, but it only applies patches when the app is launched by the Dioxus CLI with `dx serve --hot-patch`; without `dx` it logs a warning and does nothing. `gpui-kit` 1.0.0 does not re-export the feature, and `crates/explorer/tests/dependencies.rs` fails on the direct `gpui` dependency that would turn it on. Rebuild and restart instead.
 
 ## Known gaps
 
