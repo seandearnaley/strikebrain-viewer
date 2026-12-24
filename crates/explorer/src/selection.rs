@@ -34,8 +34,7 @@ pub enum Check {
 /// The checked files: one bit per node, set only for files and symlinks.
 /// There is no cap on how many.
 ///
-/// A selection is sized for its tree, so there is no empty default; make
-/// one with [`Selection::new`].
+/// A selection is sized for its tree, so there is no empty default.
 ///
 /// ```compile_fail
 /// let selection = explorer::Selection::default();
@@ -80,7 +79,7 @@ impl fmt::Debug for Selection {
 impl Selection {
     /// An empty selection sized for `tree`.
     #[must_use]
-    pub fn new(tree: &Tree) -> Self {
+    pub(crate) fn new(tree: &Tree) -> Self {
         Self::from_set(FixedBitSet::with_capacity(tree.node_count()))
     }
 
@@ -110,7 +109,7 @@ impl Selection {
     ///
     /// If the selection or the visibility was made for another tree.
     #[must_use]
-    pub fn check(&self, tree: &Tree, visibility: &Visibility, id: NodeId) -> Check {
+    pub(crate) fn check(&self, tree: &Tree, visibility: &Visibility, id: NodeId) -> Check {
         self.assert_sized_for(tree, visibility);
         if tree.is_file(id) {
             return if self.is_selected(id) {
@@ -150,16 +149,8 @@ impl Selection {
 
     /// Whether the file `id` is selected. Always false for a folder.
     #[must_use]
-    pub fn is_selected(&self, id: NodeId) -> bool {
+    pub(crate) fn is_selected(&self, id: NodeId) -> bool {
         self.bits.contains(id.index())
-    }
-
-    /// Selects or deselects the file `id`. A folder is left alone.
-    pub fn set_file(&mut self, tree: &Tree, id: NodeId, on: bool) {
-        if tree.is_file(id) {
-            self.bits.set(id.index(), on);
-            self.changed();
-        }
     }
 
     /// The click on a checkbox: flips a file; a folder that is
@@ -169,7 +160,7 @@ impl Selection {
     /// # Panics
     ///
     /// If the selection or the visibility was made for another tree.
-    pub fn toggle(&mut self, tree: &Tree, visibility: &Visibility, id: NodeId) {
+    pub(crate) fn toggle(&mut self, tree: &Tree, visibility: &Visibility, id: NodeId) {
         if tree.is_file(id) {
             self.bits.toggle(id.index());
         } else if self.check(tree, visibility, id) == Check::On {
@@ -187,7 +178,7 @@ impl Selection {
     /// # Panics
     ///
     /// If the selection or the visibility was made for another tree.
-    pub fn select_all(&mut self, tree: &Tree, visibility: &Visibility) {
+    pub(crate) fn select_all(&mut self, tree: &Tree, visibility: &Visibility) {
         self.assert_sized_for(tree, visibility);
         let universe = visibility.universe_files(tree);
         bits::or_range(&mut self.bits, universe, tree.subtree(NodeId::ROOT));
@@ -195,7 +186,7 @@ impl Selection {
     }
 
     /// Deselects everything.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.bits.clear();
         self.changed();
     }
@@ -206,20 +197,9 @@ impl Selection {
         self.bits.count_ones(..)
     }
 
-    /// Whether nothing is selected.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.bits.is_clear()
-    }
-
-    /// The selected files in id order.
-    pub fn iter(&self) -> impl Iterator<Item = NodeId<'_>> + '_ {
-        self.bits.ones().map(NodeId::from_index)
-    }
-
     /// The selection as one bit per node.
     #[must_use]
-    pub fn as_bitset(&self) -> &FixedBitSet {
+    pub(crate) fn as_bitset(&self) -> &FixedBitSet {
         &self.bits
     }
 

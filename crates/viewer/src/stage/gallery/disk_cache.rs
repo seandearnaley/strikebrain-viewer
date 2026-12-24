@@ -61,9 +61,6 @@ const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 /// pruned during bounded eviction sweeps.
 const STALE_TMP_AGE: Duration = Duration::from_secs(300);
 
-/// Run bounded eviction check every N writes under normal budgets.
-const EVICT_CADENCE: u64 = 64;
-
 /// Target fill watermark after LRU eviction (90% of cap) so eviction does not
 /// thrash on every subsequent write.
 const EVICT_WATERMARK_NUM: u64 = 9;
@@ -98,7 +95,10 @@ impl Drop for EvictGuard<'_> {
 pub(crate) struct DiskCache {
     dir: PathBuf,
     max_bytes: u64,
-    writes: AtomicU64,
+    /// The bytes written this session, and how many there will be once the
+    /// budget may be spent: the entries are counted again only then.
+    written: AtomicU64,
+    counts_again_at: AtomicU64,
     evicting: AtomicBool,
 }
 
@@ -162,7 +162,8 @@ impl DiskCache {
         Self {
             dir,
             max_bytes,
-            writes: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            counts_again_at: AtomicU64::new(0),
             evicting: AtomicBool::new(false),
         }
     }
@@ -244,12 +245,9 @@ impl DiskCache {
             let _removed = fs::remove_file(&tmp);
             return;
         }
-        // Check the budget on the very first write of every session (`writes == 0`)
-        // as well as every `EVICT_CADENCE` writes so short sessions never let the
-        // persistent cache grow unbounded across restarts.
-        let writes = self.writes.fetch_add(1, Ordering::Relaxed);
-        let small_budget = self.max_bytes <= 4 * 1024 * 1024;
-        if small_budget || writes.is_multiple_of(EVICT_CADENCE) {
+        let len = payload.len() as u64;
+        let written = self.written.fetch_add(len, Ordering::Relaxed) + len;
+        if written > self.counts_again_at.load(Ordering::Relaxed) {
             self.evict_if_needed();
         }
     }
@@ -265,28 +263,30 @@ impl DiskCache {
             return;
         }
         let _guard = EvictGuard(&self.evicting);
+        let written = self.written.load(Ordering::Relaxed);
+        let target = self.max_bytes.saturating_mul(EVICT_WATERMARK_NUM) / EVICT_WATERMARK_DEN;
+        let room = self.evict(target).unwrap_or(self.max_bytes - target);
+        self.counts_again_at
+            .store(written.saturating_add(room), Ordering::Relaxed);
+    }
 
-        let Ok(mut entries) = collect_entries(&self.dir, true) else {
-            return;
-        };
+    /// Evicts down to `target` if the budget is spent, and returns the room
+    /// left in it.
+    fn evict(&self, target: u64) -> io::Result<u64> {
+        let mut entries = collect_entries(&self.dir, true)?;
         let mut total: u64 = entries.iter().map(|e| e.bytes).sum();
-        if total <= self.max_bytes {
-            return;
-        }
-        entries.sort_by_key(|e| e.modified);
-        let target = if self.max_bytes <= 4 * 1024 * 1024 {
-            self.max_bytes
-        } else {
-            self.max_bytes.saturating_mul(EVICT_WATERMARK_NUM) / EVICT_WATERMARK_DEN
-        };
-        for entry in entries {
-            if total <= target {
-                break;
-            }
-            if fs::remove_file(&entry.path).is_ok() {
-                total = total.saturating_sub(entry.bytes);
+        if total > self.max_bytes {
+            entries.sort_by_key(|e| e.modified);
+            for entry in entries {
+                if total <= target {
+                    break;
+                }
+                if fs::remove_file(&entry.path).is_ok() {
+                    total = total.saturating_sub(entry.bytes);
+                }
             }
         }
+        Ok(self.max_bytes.saturating_sub(total))
     }
 
     fn entry_path(
@@ -305,7 +305,7 @@ impl DiskCache {
         hasher.update(modified_nanos.to_le_bytes());
         hasher.update(bucket_px(fit).to_le_bytes());
         if matches!(kind, EntryKind::VideoStrip) {
-            // Never mistake a legacy poster slot for a complete strip.
+            // A video named x.png is looked up as a picture first.
             hasher.update(b"video-strip-v1");
         }
         let digest = hex::encode(hasher.finalize());
@@ -378,8 +378,8 @@ fn lower_hex(name: &str, len: usize) -> bool {
     name.len() == len && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// A shard contains only its own SHA-256 keys. New temporary names include
-/// the same key so a stale writer can be distinguished from unrelated files.
+/// A shard contains only its own SHA-256 keys. Temporary names include the
+/// same key so a stale writer can be distinguished from unrelated files.
 fn owned_name(name: &str, shard: &str) -> Option<bool> {
     let (digest, temporary) = if let Some(digest) = name.strip_suffix(".sbt") {
         (digest, false)
@@ -829,6 +829,26 @@ mod tests {
     }
 
     #[test]
+    fn every_write_leaves_the_cache_within_its_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = DiskCache::with_budget(tmp.path().join("thumbs"), 50_000);
+        let source = tmp.path().join("img.png");
+        fs::write(&source, b"img").unwrap();
+        let stamp = Stamp::of(&fs::metadata(&source).unwrap());
+        let frame = CachedFrame {
+            width: 32,
+            height: 32,
+            whole: true,
+            bgra: &[9; 32 * 32 * 4],
+        };
+        for bucket in 1..=40 {
+            cache.put(&source, stamp, (bucket * 64, 64), frame);
+            assert!(disk_usage(&cache.dir) <= 50_000, "after {bucket} writes");
+        }
+        assert!(disk_usage(&cache.dir) > 40_000, "it stays in use");
+    }
+
+    #[test]
     fn maintenance_only_removes_owned_entries_in_the_right_shard() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("thumbs");
@@ -936,8 +956,6 @@ mod tests {
         let cache_dir = tmp.path().join("thumbs");
         let shard = cache_dir.join("00");
         fs::create_dir_all(&shard).unwrap();
-        // Seed 6 MB of older cached entries under a 5 MB (> 4 MB) normal budget so
-        // `small_budget` is false and eviction depends on the session write counter.
         let budget = 5 * 1024 * 1024;
         let chunk = vec![0u8; 1024 * 1024];
         for i in 0..6u64 {

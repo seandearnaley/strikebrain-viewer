@@ -3,14 +3,15 @@
 
 use std::f32::consts::PI;
 use std::path::Path;
+use std::time::Duration;
 
 use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, InputEvent as _, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, InputEvent as _, TestAppContext};
 use viewer::keys::{FocusNext, ToggleAudioLoop, ToggleAudioMute};
 use viewer::{AppState, FolderLayout, Launch, Session};
 
-use crate::{click, dispatch, node, open_app_with_session, press, read, row, walk_files};
+use crate::{click, dispatch, node, open_app_with_session, press, read, refresh, row, walk_files};
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -314,6 +315,27 @@ fn audio_folder_gallery_renders_cached_waveform_tiles_and_inline_audition(cx: &m
     press(cx, handle, "secondary-2");
     assert_eq!(read(cx, &view, AppState::folder_layout), FolderLayout::List);
     assert!(!plays(cx));
+    let loaded_ms = cx
+        .read_entity(&view, viewer::AppView::stage_probe)
+        .audio_duration_ms();
+    assert_eq!(loaded_ms, 0, "the file is let go");
+}
+
+fn a_finished_audition_can_be_heard_again(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    let shown = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, _| {
+            let button = w.find(("search-audition", 0usize));
+            button.label().map(str::to_owned)
+        })
+        .expect("the window is open")
+    };
+    assert_eq!(shown(cx).as_deref(), Some("Stop audition"));
+    cx.executor().advance_clock(Duration::from_millis(700));
+    assert_eq!(shown(cx).as_deref(), Some("Audition clip"));
+    cx.update_window(handle, |_, w, cx| w.click(("search-audition", 0usize), cx))
+        .expect("the window is open");
+    assert_eq!(shown(cx).as_deref(), Some("Stop audition"));
 }
 
 #[gpui_kit::test]
@@ -390,6 +412,7 @@ fn stage_search_audio_pill_metadata_fts_and_inline_audition(cx: &mut TestAppCont
             .audio_engine_playing(),
         "inline search audition must start playback"
     );
+    a_finished_audition_can_be_heard_again(cx, handle);
 
     // Leaving Stage Search for a non-audio file must stop the inline audition.
     let note_id = node(cx, &view, "tempo_128bpm.md");
@@ -475,6 +498,37 @@ fn returning_from_search_and_gallery_reloads_unchanged_audio_player(cx: &mut Tes
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_sound_that_changes_on_disk_goes_on_from_where_it_was(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("take.wav");
+    let write = |ms| write_sample_wav(&wav, 48_000, ms, 110.0, None, None);
+    write(2_000);
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let take = node(cx, &view, "take.wav");
+    click(cx, handle, row(take));
+    let after = |cx: &mut TestAppContext, ms| {
+        write(ms);
+        refresh(cx, &view);
+        let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+        assert_eq!(
+            probe.audio_duration_ms(),
+            u64::from(ms),
+            "it was read again"
+        );
+        (probe.audio_playing(), probe.audio_position_ms())
+    };
+    cx.executor().advance_clock(Duration::from_millis(500));
+    assert_eq!(after(cx, 3_000), (true, 500));
+    click(cx, handle, "audio-play-toggle");
+    assert_eq!(after(cx, 1_000), (false, 500));
+    assert_eq!(after(cx, 400), (false, 400), "no further than its end");
 }
 
 #[gpui_kit::test]

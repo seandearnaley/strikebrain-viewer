@@ -39,7 +39,7 @@ pub enum Direction {
 impl Direction {
     /// The other direction.
     #[must_use]
-    pub fn flipped(self) -> Self {
+    fn flipped(self) -> Self {
         match self {
             Self::Ascending => Self::Descending,
             Self::Descending => Self::Ascending,

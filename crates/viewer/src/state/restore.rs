@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use explorer::{Explorer, SavedFolder, SortKey};
+use explorer::{CacheMode, Explorer, SavedFolder, SortKey};
 use gpui_kit::Context;
 
 use super::history::Record;
@@ -46,6 +46,41 @@ impl AppState {
             view: view.view,
         });
         view.folders
+    }
+
+    /// What of a view the person may choose before a launch is planned.
+    pub(super) fn chosen(&self) -> SavedView {
+        SavedView {
+            show_ignored: self.show_ignored,
+            query: self.query.clone(),
+            kind: self.kind,
+            sort: self.sort,
+            folder_layout: self.folder_layout,
+            tile_size: Some(self.tile_size),
+            tile_crop: self.tile_crop,
+            ..SavedView::default()
+        }
+    }
+
+    /// Takes `view` as [`AppState::take_view`] does, but for what was chosen
+    /// since `before`, and shows a tree already on screen that way.
+    pub(super) fn take_view_keeping_choices(
+        &mut self,
+        before: &SavedView,
+        view: &SavedView,
+        cx: &mut Context<Self>,
+    ) -> Vec<SavedFolder> {
+        let now = self.chosen();
+        let waiting = self.take_view(view.keeping_changes(before, &now));
+        self.set_sort(self.sort, cx);
+        if (&self.query, self.kind) != (&now.query, now.kind) {
+            self.start_filter(cx);
+            cx.emit(StateEvent::FilterSynced);
+        }
+        if self.show_ignored != now.show_ignored {
+            self.rescan_all(CacheMode::Validate, cx);
+        }
+        waiting
     }
 
     /// The explorer the first tree joins: with the sort, saved or last
@@ -91,8 +126,7 @@ impl AppState {
         }
         // Files asked for record their own step as they show; the saved
         // view they replace is never on screen.
-        let asked_show = self.asked_files.iter().any(|asked| self.shows_now(asked));
-        if !asked_show {
+        if !self.asked_files_show_next() {
             self.record(Record::Replace);
         }
     }

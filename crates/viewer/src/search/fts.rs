@@ -2,8 +2,6 @@
 //!
 //! Uses an external-content FTS5 virtual table backed by `text_docs` so full
 //! document text is stored once and kept synchronized via explicit triggers.
-//! Readers open the DB read-only and degrade cleanly when opening a pre-FTS5
-//! index that has not yet been migrated by a writer.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
@@ -14,14 +12,14 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
 use explorer::{
-    HeldNode, Kind, KindFilter, Tree, compare_names, is_audio_extension, is_binary_extension,
+    HeldNode, Kind, Tree, compare_names, is_audio_extension, is_binary_extension,
     is_image_extension, is_video_extension,
 };
-use rusqlite::{Connection, OpenFlags, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
-use super::index::index_path;
+use super::index::open_reader;
 use super::pack::ModelProfile;
-use super::results::{Hit, MatchProvenance, MediaKind, Snippet};
+use super::results::{FileFilter, Hit, MatchProvenance, MediaKind, Snippet};
 use crate::stage::load::{TEXT_LIMIT, open_regular};
 
 /// Maximum characters included in a search result snippet excerpt.
@@ -33,8 +31,7 @@ pub(crate) struct FtsHit {
     pub hit: Hit,
 }
 
-/// Migrates a per-root index DB in-place to include `text_docs`, `text_fts`,
-/// and synchronization triggers. Safe to call on existing pre-FTS5 databases.
+/// Adds `text_docs`, `text_fts` and their synchronization triggers.
 pub(super) fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS text_docs(
@@ -43,7 +40,7 @@ pub(super) fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
              size INTEGER NOT NULL,
              mtime INTEGER NOT NULL,
              content TEXT NOT NULL,
-             media_kind INTEGER
+             media_kind INTEGER NOT NULL
          );
          CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(
              content,
@@ -62,17 +59,7 @@ pub(super) fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
              INSERT INTO text_fts(rowid, content) VALUES (new.id, new.content);
          END;",
     )?;
-    if !has_media_kind(tx)? {
-        tx.execute_batch("ALTER TABLE text_docs ADD COLUMN media_kind INTEGER")?;
-    }
     Ok(())
-}
-
-fn has_media_kind(db: &Connection) -> Result<bool> {
-    Ok(db
-        .prepare("SELECT * FROM text_docs LIMIT 0")?
-        .column_index("media_kind")
-        .is_ok())
 }
 
 /// Inserts or updates a text document's FTS5 row. Uses `ON CONFLICT DO UPDATE`
@@ -120,11 +107,11 @@ pub(super) fn delete_text(db: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Deletes `text_docs` rows inside `prefix` that were not seen in this pass.
-pub(super) fn reconcile_text(db: &Connection, prefix: &str) -> Result<()> {
+/// Deletes `text_docs` rows that were not seen in this pass.
+pub(super) fn reconcile_text(db: &Connection) -> Result<()> {
     db.execute(
-        "DELETE FROM text_docs WHERE path NOT IN (SELECT path FROM seen) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
-        [prefix],
+        "DELETE FROM text_docs WHERE path NOT IN (SELECT path FROM seen)",
+        [],
     )?;
     Ok(())
 }
@@ -181,6 +168,38 @@ pub(crate) fn build_query(raw: &str) -> Option<(String, Option<String>)> {
     let and_query = terms.join(" ");
     let or_query = (terms.len() > 1).then(|| terms.join(" OR "));
     Some((and_query, or_query))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TextSearch<'a> {
+    typed: &'a str,
+    match_expr: &'a str,
+    filter: FileFilter,
+    limit: usize,
+}
+
+pub(crate) fn every_word_else_any(
+    typed: &str,
+    filter: FileFilter,
+    limit: usize,
+    mut ask: impl FnMut(TextSearch<'_>) -> Result<Vec<FtsHit>>,
+) -> Result<Vec<FtsHit>> {
+    let Some((every, any)) = build_query(typed) else {
+        return Ok(Vec::new());
+    };
+    let mut ask = |match_expr: &str| {
+        ask(TextSearch {
+            typed,
+            match_expr,
+            filter,
+            limit,
+        })
+    };
+    let hits = ask(&every)?;
+    match any {
+        Some(any) if hits.is_empty() => ask(&any),
+        _ => Ok(hits),
+    }
 }
 
 struct ScopeOverlay {
@@ -368,7 +387,7 @@ impl MemoryFts {
             }
             let size = i64::try_from(meta.len())?;
             let stamp = file_stamp(&meta);
-            if let Some(&(old_size, old_stamp, Some(kind))) = disk_rows.get(rel_key)
+            if let Some(&(old_size, old_stamp, kind)) = disk_rows.get(rel_key)
                 && (size, stamp) == (old_size, old_stamp)
                 && meta.len() <= document_limit(kind)
             {
@@ -409,26 +428,17 @@ impl MemoryFts {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "scoped FTS5 query threads store, profile, root, scope, raw query, kind filter, and limit"
-    )]
     pub(crate) fn query_scope(
         &self,
         store: Option<&Path>,
         profile: ModelProfile,
         root: &Path,
         scope: &Path,
-        raw_query: &str,
-        kind: KindFilter,
-        limit: usize,
+        search: TextSearch<'_>,
     ) -> Result<Vec<FtsHit>> {
-        if limit == 0 || kind == KindFilter::Images {
-            return Ok(Vec::new());
-        }
         let Some(overlay) = self.scopes.get(&(root.to_owned(), scope.to_owned())) else {
             return match store {
-                Some(store) => query_root(store, profile, root, scope, raw_query, kind, limit),
+                Some(store) => query_disk(store, profile, root, scope, search, None),
                 None => Ok(Vec::new()),
             };
         };
@@ -437,19 +447,18 @@ impl MemoryFts {
             && let Some(store) = store
         {
             let allowed = overlay.has_stale_disk.then_some(&overlay.valid_disk);
-            let disk_hits =
-                query_root_filtered(store, profile, root, scope, raw_query, kind, limit, allowed)?;
+            let disk_hits = query_disk(store, profile, root, scope, search, allowed)?;
             if !disk_hits.is_empty() {
                 lists.push(disk_hits);
             }
         }
         if let Some(delta_db) = &overlay.delta_db {
-            let delta_hits = query_connection(delta_db, root, scope, raw_query, kind, limit, None)?;
+            let delta_hits = query_connection(delta_db, root, scope, search, None)?;
             if !delta_hits.is_empty() {
                 lists.push(delta_hits);
             }
         }
-        Ok(interleave_ranked_fts(lists, limit))
+        Ok(interleave_ranked_fts(lists, search.limit))
     }
 }
 
@@ -536,7 +545,7 @@ pub(super) fn read_document(
     (!text.trim().is_empty()).then_some(text)
 }
 
-type DiskInventory = HashMap<String, (i64, i64, Option<MediaKind>)>;
+type DiskInventory = HashMap<String, (i64, i64, MediaKind)>;
 
 fn disk_inventory(
     store: &Path,
@@ -544,18 +553,9 @@ fn disk_inventory(
     root: &Path,
     scope: &Path,
 ) -> Result<DiskInventory> {
-    let db_path = index_path(store, profile, root);
-    if !db_path.try_exists()? {
+    let Some(db) = open_reader(store, profile, root)? else {
         return Ok(HashMap::new());
-    }
-    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _timeout = db.busy_timeout(std::time::Duration::from_secs(5));
-    if !db.table_exists(None, "text_docs")?
-        || !db.table_exists(None, "text_fts")?
-        || !has_media_kind(&db)?
-    {
-        return Ok(HashMap::new());
-    }
+    };
     let relative = scope
         .strip_prefix(root)
         .context("Search scope outside index root")?
@@ -579,9 +579,7 @@ fn disk_inventory(
     let mut out = HashMap::new();
     while let Some(row) = rows.next()? {
         let key: String = row.get(0)?;
-        let kind = row
-            .get::<_, Option<i64>>(3)?
-            .map(|k| MediaKind::from_db(Some(k), None, Path::new(&key)));
+        let kind = MediaKind::from_db(row.get(3)?)?;
         out.insert(key, (row.get(1)?, row.get(2)?, kind));
     }
     Ok(out)
@@ -616,134 +614,85 @@ fn read_text_file(abs: &Path) -> Option<(i64, i64, String)> {
     Some((size, file_stamp(&meta), text))
 }
 
-/// Queries a single root's SQLite FTS5 index within `scope` (which must equal
-/// `root` or be a descendant of `root`). Returns BM25-ranked hits with snippets
-/// and 1-based line / byte-offset locations (for text documents) or lexical tag
-/// matches (for audio metadata).
+#[cfg(test)]
 pub(crate) fn query_root(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
     scope: &Path,
     raw_query: &str,
-    kind: KindFilter,
+    kind: explorer::KindFilter,
     limit: usize,
 ) -> Result<Vec<FtsHit>> {
-    query_root_filtered(store, profile, root, scope, raw_query, kind, limit, None)
+    every_word_else_any(raw_query, kind.into(), limit, |search| {
+        query_disk(store, profile, root, scope, search, None)
+    })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal FTS5 query helper forwards store, profile, root, scope, query, kind filter, limit, and overlay filter"
-)]
-fn query_root_filtered(
+/// Queries a single root's SQLite FTS5 index within `scope` (which must equal
+/// `root` or be a descendant of `root`). Returns BM25-ranked hits with snippets
+/// and 1-based line / byte-offset locations (for text documents) or lexical tag
+/// matches (for audio metadata).
+pub(crate) fn query_disk(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
     scope: &Path,
-    raw_query: &str,
-    kind: KindFilter,
-    limit: usize,
+    search: TextSearch<'_>,
     allowed: Option<&HashSet<String>>,
 ) -> Result<Vec<FtsHit>> {
-    if limit == 0 || kind == KindFilter::Images {
+    let Some(db) = open_reader(store, profile, root)? else {
         return Ok(Vec::new());
-    }
-    let db_path = index_path(store, profile, root);
-    if !db_path.try_exists()? {
-        return Ok(Vec::new());
-    }
-    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _timeout = db.busy_timeout(std::time::Duration::from_secs(5));
-    if !db.table_exists(None, "text_fts")? || !db.table_exists(None, "text_docs")? {
-        return Ok(Vec::new());
-    }
-    query_connection(&db, root, scope, raw_query, kind, limit, allowed)
+    };
+    query_connection(&db, root, scope, search, allowed)
 }
 
 fn query_connection(
     db: &Connection,
     root: &Path,
     scope: &Path,
-    raw_query: &str,
-    kind: KindFilter,
-    limit: usize,
+    search: TextSearch<'_>,
     allowed: Option<&HashSet<String>>,
 ) -> Result<Vec<FtsHit>> {
-    if limit == 0 || kind == KindFilter::Images {
+    if search.limit == 0 {
         return Ok(Vec::new());
     }
-    let Some((primary, fallback)) = build_query(raw_query) else {
-        return Ok(Vec::new());
-    };
     let relative = scope
         .strip_prefix(root)
         .context("Search scope outside index root")?
         .to_str()
         .context("Invalid search scope")?;
-    let mut hits = run_match(
-        db, root, relative, &primary, raw_query, kind, limit, allowed,
-    )?;
-    if hits.is_empty()
-        && let Some(or_query) = fallback
-    {
-        hits = run_match(
-            db, root, relative, &or_query, raw_query, kind, limit, allowed,
-        )?;
-    }
-    Ok(hits)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal SQLite FTS5 match runner forwards query, kind filter, limit, and allowed-key filter"
-)]
-fn run_match(
-    db: &Connection,
-    root: &Path,
-    relative: &str,
-    fts_expr: &str,
-    raw_query: &str,
-    kind: KindFilter,
-    limit: usize,
-    allowed: Option<&HashSet<String>>,
-) -> Result<Vec<FtsHit>> {
-    let limit_i64 = if allowed.is_some() || kind != KindFilter::All {
+    let limit_i64 = if allowed.is_some() || !search.filter.admits_every_file() {
         i64::MAX
     } else {
-        i64::try_from(limit).unwrap_or(i64::MAX)
-    };
-    let media = if has_media_kind(db)? {
-        "d.media_kind"
-    } else {
-        "NULL"
+        i64::try_from(search.limit).unwrap_or(i64::MAX)
     };
     let mut stmt;
     let mut rows = if relative.is_empty() {
-        stmt = db.prepare(&format!(
-            "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, {media}
+        stmt = db.prepare(
+            "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, d.media_kind
              FROM text_fts
              JOIN text_docs d ON d.id = text_fts.rowid
              WHERE text_fts MATCH ?1
              ORDER BY rank, d.path
-             LIMIT ?2"
-        ))?;
-        stmt.query(params![fts_expr, limit_i64])?
+             LIMIT ?2",
+        )?;
+        stmt.query(params![search.match_expr, limit_i64])?
     } else {
         let separator = std::path::MAIN_SEPARATOR;
         let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
         let low = format!("{relative}{separator}");
         let high = format!("{relative}{after}");
-        stmt = db.prepare(&format!(
-            "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, {media}
+        stmt = db.prepare(
+            "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, d.media_kind
              FROM text_fts
              JOIN text_docs d ON d.id = text_fts.rowid
              WHERE text_fts MATCH ?1
                AND d.path >= ?2 AND d.path < ?3
              ORDER BY rank, d.path
-             LIMIT ?4"
-        ))?;
-        stmt.query(params![fts_expr, low, high, limit_i64])?
+             LIMIT ?4",
+        )?;
+        stmt.query(params![search.match_expr, low, high, limit_i64])?
     };
 
     let mut out = Vec::new();
@@ -763,14 +712,19 @@ fn run_match(
             "Invalid cached FTS path"
         );
         let full_path = root.join(&rel_path);
-        let media_kind = MediaKind::from_db(row.get(5)?, None, &full_path);
-        if !media_kind.matches_filter(kind) {
-            continue;
-        }
+        let media_kind = MediaKind::from_db(row.get(5)?)?;
         let size = u64::try_from(row.get::<_, i64>(1)?)?;
         let modified: i64 = row.get(2)?;
+        if !search.filter.admits(media_kind, size, modified) {
+            continue;
+        }
         let snippet = if media_kind == MediaKind::Text {
-            Some(locate_match(db, row.get(3)?, fts_expr, raw_query)?)
+            Some(locate_match(
+                db,
+                row.get(3)?,
+                search.match_expr,
+                search.typed,
+            )?)
         } else {
             None
         };
@@ -788,7 +742,7 @@ fn run_match(
                 span: None,
             },
         });
-        if out.len() >= limit {
+        if out.len() >= search.limit {
             break;
         }
     }
@@ -914,6 +868,8 @@ fn collapse_whitespace(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use explorer::KindFilter;
+
     use super::*;
     use crate::search::index::Index;
 
@@ -971,8 +927,10 @@ mod tests {
             let prefix = "preface\u{1e}\u{1f}\nscafeteria\n🦀 more text\n";
             let body = format!("{prefix}{word}{rest}");
             upsert_text(&tx, "note.md", 1, 2, MediaKind::Text, &body).unwrap();
-            let hits =
-                query_connection(&tx, root, root, query, KindFilter::Text, 10, None).unwrap();
+            let hits = every_word_else_any(query, KindFilter::Text.into(), 10, |search| {
+                query_connection(&tx, root, root, search, None)
+            })
+            .unwrap();
             assert_eq!(hits.len(), 1, "{query}");
             let hit = hits[0].hit.snippet.as_ref().unwrap();
             assert_eq!(hit.line, 4, "{query} in {body}");
@@ -986,62 +944,24 @@ mod tests {
     }
 
     #[test]
-    fn existing_full_text_rows_survive_the_kind_migration_and_backfill() {
+    fn text_read_as_one_kind_is_not_current_as_another() {
         let mut db = Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
-        tx.execute_batch(
-            "CREATE TABLE text_docs(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
-             size INTEGER NOT NULL, mtime INTEGER NOT NULL, content TEXT NOT NULL);",
-        )
-        .unwrap();
         ensure_schema(&tx).unwrap();
-        tx.execute(
-            "INSERT INTO text_docs(path,size,mtime,content) VALUES('sound',1,2,'tempo')",
-            [],
-        )
-        .unwrap();
-        ensure_schema(&tx).unwrap();
-        assert!(!has_current_text(&tx, "sound", 1, 2, MediaKind::Audio).unwrap());
         upsert_text(&tx, "sound", 1, 2, MediaKind::Audio, "tempo").unwrap();
         assert!(has_current_text(&tx, "sound", 1, 2, MediaKind::Audio).unwrap());
         assert!(!has_current_text(&tx, "sound", 1, 2, MediaKind::Text).unwrap());
-        let root = Path::new("root");
-        let hits = query_connection(&tx, root, root, "tempo", KindFilter::Audio, 1, None).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].hit.kind, MediaKind::Audio);
-        assert!(hits[0].hit.snippet.is_none());
     }
 
     #[test]
-    fn fts_schema_migrates_updates_reconciles_and_passes_integrity_check() {
+    fn an_updated_document_loses_its_old_words_and_passes_the_integrity_check() {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("store");
         let root = tmp.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir_all(root.join("docs")).unwrap();
 
-        // Simulate a legacy pre-FTS5 index database with only `files` and `source`.
         let profile = ModelProfile::BalancedQ8;
-        let db_path = index_path(&store, profile, &root);
-        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-        {
-            let legacy = Connection::open(&db_path).unwrap();
-            legacy
-                .execute_batch(
-                    "CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, vectors BLOB NOT NULL) WITHOUT ROWID;
-                     CREATE TABLE source(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-                     INSERT INTO source VALUES(1, 'repo');",
-                )
-                .unwrap();
-        }
-        // Read-only query on pre-migrated DB returns empty cleanly without error.
-        assert!(
-            query_root(&store, profile, &root, &root, "hybrid", KindFilter::All, 10)
-                .unwrap()
-                .is_empty()
-        );
-
-        // Opening via Index migrates seamlessly and adds FTS5 triggers.
         let mut index = Index::open(&store, profile, &root).unwrap();
         let a = root.join("src").join("engine.rs");
         let b = root.join("docs").join("guide.md");
@@ -1134,7 +1054,7 @@ mod tests {
         fs::write(&edited, "crimson revised edition longer").unwrap();
         fs::remove_file(&deleted).unwrap();
         let added = root.join("added.md");
-        fs::write(&added, "velvet telescope notes").unwrap();
+        fs::write(&added, "steady velvet telescope notes").unwrap();
 
         let cancel = AtomicBool::new(false);
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
@@ -1144,9 +1064,10 @@ mod tests {
             .unwrap();
 
         let search = |q: &str| {
-            memory
-                .query_scope(Some(&store), profile, &root, &root, q, KindFilter::All, 10)
-                .unwrap()
+            every_word_else_any(q, KindFilter::All.into(), 10, |search| {
+                memory.query_scope(Some(&store), profile, &root, &root, search)
+            })
+            .unwrap()
         };
 
         // Unchanged disk row matches cleanly from disk.
@@ -1166,6 +1087,11 @@ mod tests {
         let added_hits = search("velvet");
         assert_eq!(added_hits.len(), 1);
         assert_eq!(added_hits[0].hit.path, added);
+
+        let with_both_words = search("steady harbor");
+        assert_eq!(with_both_words.len(), 1);
+        assert_eq!(with_both_words[0].hit.path, kept);
+        assert_eq!(search("missing steady").len(), 2);
     }
 
     #[test]
@@ -1255,8 +1181,10 @@ mod tests {
         assert_eq!(memory.sync_count, 2);
 
         let hits_in = |mem: &MemoryFts, scope: &Path, q: &str| {
-            mem.query_scope(Some(&store), profile, &root, scope, q, KindFilter::Text, 10)
-                .unwrap()
+            every_word_else_any(q, KindFilter::Text.into(), 10, |search| {
+                mem.query_scope(Some(&store), profile, &root, scope, search)
+            })
+            .unwrap()
         };
         let root_paths: HashSet<PathBuf> = hits_in(&memory, &root, "common")
             .into_iter()

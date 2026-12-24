@@ -594,11 +594,7 @@ impl TreeRow {
             .state(state)
             .tab_stop(false)
             .disabled(!self.checkable)
-            .when(show && !self.checkable, |check| {
-                check.opacity(0.45).tooltip(|window, cx| {
-                    build_tooltip("Folder selection is available after indexing", window, cx)
-                })
-            })
+            .when(show && !self.checkable, |check| check.opacity(0.45))
             .on_change(move |_, _, window, cx| {
                 cx.stop_propagation();
                 on_event(&RowAction::ToggleCheck, window, cx);

@@ -11,5 +11,7 @@ avoid-breaking-exported-api = false
 disallowed-methods = [
     { path = "std::fs::canonicalize", reason = "on Windows it adds a `\\\\?\\` prefix the app would show; call `explorer::canonical`" },
     { path = "std::path::Path::canonicalize", reason = "on Windows it adds a `\\\\?\\` prefix the app would show; call `explorer::canonical`" },
+    { path = "f32::mul_add", reason = "the x86-64 builds cannot count on the processor having it, so there each one is a call into the C library and no loop with one is vectorised; write `a * b + c`" },
+    { path = "f64::mul_add", reason = "the x86-64 builds cannot count on the processor having it, so there each one is a call into the C library and no loop with one is vectorised; write `a * b + c`" },
     { path = "std::thread::sleep", reason = "a real sleep slows tests and hides races; wait on an executor timer or advance the test clock" },
 ]

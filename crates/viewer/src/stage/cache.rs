@@ -5,8 +5,8 @@
 //! each text its length in bytes and a budget of 32 MB. The image cache
 //! holds at most 8 images and 512 MB of decoded pixels: an image's cost is
 //! known only once it is decoded, so it comes in at no cost and is given
-//! its cost then ([`Lru::set_cost`]), which may evict others, but never the
-//! image on the stage. Making room evicts the entries used longest ago and
+//! its cost then ([`Lru::set_cost`]), which may evict others, but never an
+//! image on screen. Making room evicts the entries used longest ago and
 //! hands them back, so the caller can release what they hold (an image's
 //! GPU texture). The gallery's tiles keep tens of thousands of entries, so
 //! the keys are also kept in the order of use: finding the oldest is a
@@ -85,17 +85,17 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     /// recently used entries until the new one fits. A value that costs
     /// more than the whole budget is not kept; it comes straight back.
     pub(crate) fn insert(&mut self, key: K, value: V, cost: usize) -> Vec<V> {
-        self.insert_keeping(key, value, cost, None)
+        self.insert_keeping(key, value, cost, |_| false)
     }
 
-    /// Stores `value` as [`Lru::insert`] does, but never evicts `keep` to
-    /// make room.
+    /// Stores `value` as [`Lru::insert`] does, but never evicts what `keep`
+    /// holds on to.
     pub(crate) fn insert_keeping(
         &mut self,
         key: K,
         value: V,
         cost: usize,
-        keep: Option<&K>,
+        keep: impl Fn(&K) -> bool,
     ) -> Vec<V> {
         let mut evicted: Vec<V> = self.remove(&key).into_iter().collect();
         if cost > self.budget {
@@ -103,7 +103,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
             return evicted;
         }
         while self.used + cost > self.budget || self.entries.len() >= self.max_len {
-            let Some(oldest) = self.oldest(keep) else {
+            let Some(oldest) = self.oldest(&keep) else {
                 break;
             };
             evicted.extend(self.remove(&oldest));
@@ -123,18 +123,22 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 
     /// Gives the entry for `key` the cost it turned out to have, then
-    /// evicts the entries used longest ago, `key` among them but never
-    /// `keep`, until the costs fit the budget or only `keep` is left.
-    /// Returns what it evicted.
-    pub(crate) fn set_cost(&mut self, key: &K, cost: usize, keep: Option<&K>) -> Vec<V> {
+    /// makes room, `key` itself among what may go. Returns what it evicted.
+    pub(crate) fn set_cost(&mut self, key: &K, cost: usize, keep: impl Fn(&K) -> bool) -> Vec<V> {
         let Some(slot) = self.entries.get_mut(key) else {
             return Vec::new();
         };
         self.used = self.used - slot.cost + cost;
         slot.cost = cost;
+        self.make_room(keep)
+    }
+
+    /// Evicts the entries used longest ago until the costs fit the budget
+    /// or only what `keep` holds on to is left. Returns what it evicted.
+    pub(crate) fn make_room(&mut self, keep: impl Fn(&K) -> bool) -> Vec<V> {
         let mut evicted = Vec::new();
         while self.used > self.budget {
-            let Some(oldest) = self.oldest(keep) else {
+            let Some(oldest) = self.oldest(&keep) else {
                 break;
             };
             evicted.extend(self.remove(&oldest));
@@ -142,9 +146,8 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         evicted
     }
 
-    /// The key used longest ago, other than `keep`.
-    fn oldest(&self, keep: Option<&K>) -> Option<K> {
-        self.order.values().find(|key| Some(*key) != keep).cloned()
+    fn oldest(&self, keep: impl Fn(&K) -> bool) -> Option<K> {
+        self.order.values().find(|key| !keep(key)).cloned()
     }
 
     /// Takes the entry for `key` out.
@@ -172,7 +175,8 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         self.entries.len()
     }
 
-    /// What the entries cost together; never more than the budget.
+    /// What the entries cost together: more than the budget only while what
+    /// was kept is.
     pub(crate) fn used(&self) -> usize {
         self.used
     }
@@ -225,24 +229,28 @@ mod tests {
         for key in ["a", "b", "c", "d"] {
             cache.insert(key, key, 0);
         }
-        assert_eq!(cache.set_cost(&"a", 4, None), Vec::<&str>::new());
-        assert_eq!(cache.set_cost(&"b", 4, None), Vec::<&str>::new());
+        assert_eq!(cache.set_cost(&"a", 4, |_| false), Vec::<&str>::new());
+        assert_eq!(cache.set_cost(&"b", 4, |_| false), Vec::<&str>::new());
         // c needs room: a, used longest ago, goes.
-        assert_eq!(cache.set_cost(&"c", 4, None), ["a"]);
+        assert_eq!(cache.set_cost(&"c", 4, |_| false), ["a"]);
         assert_eq!(cache.used(), 8);
         // d is on the stage and larger than the whole budget: kept, and
         // everything else goes.
-        let mut evicted = cache.set_cost(&"d", 12, Some(&"d"));
+        let on_stage = |key: &&str| *key == "d";
+        let mut evicted = cache.set_cost(&"d", 12, on_stage);
         evicted.sort_unstable();
         assert_eq!(evicted, ["b", "c"]);
         assert_eq!((cache.len(), cache.used()), (1, 12));
         // A neighbour decoded next to it is not kept: the stage's image is.
         assert_eq!(
-            cache.insert_keeping("e", "e", 0, Some(&"d")),
+            cache.insert_keeping("e", "e", 0, on_stage),
             Vec::<&str>::new()
         );
-        assert_eq!(cache.set_cost(&"e", 1, Some(&"d")), ["e"]);
+        assert_eq!(cache.set_cost(&"e", 1, on_stage), ["e"]);
         assert!(cache.peek(&"d").is_some());
+        // Off the stage, it goes too.
+        assert_eq!(cache.make_room(|_| false), ["d"]);
+        assert_eq!((cache.len(), cache.used()), (0, 0));
     }
 
     #[test]

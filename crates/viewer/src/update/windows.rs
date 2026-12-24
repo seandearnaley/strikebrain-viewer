@@ -75,6 +75,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(windows)]
+impl Error {
+    fn condemns_the_installer(&self) -> bool {
+        matches!(self, Self::NotReleased | Self::NotThisApp)
+    }
+}
+
 /// Reads who validly signed the file named by `STRIKEBRAIN_VIEWER_SIGNED`:
 /// the subject of its signing certificate, as UTF-8 bytes on standard
 /// output, and nothing when its signature's status is not `Valid`. Stops
@@ -140,7 +147,7 @@ pub(crate) fn owner() -> Owner {
 #[cfg(windows)]
 pub(crate) fn check(installer: &Path) -> Result<(), Error> {
     let checked = check_against_running(installer);
-    if checked.is_err() {
+    if checked.as_ref().is_err_and(Error::condemns_the_installer) {
         let _removed = std::fs::remove_file(installer);
     }
     checked

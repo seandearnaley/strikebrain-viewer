@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 
 use super::backend::WIDTH;
+use super::slab::dot;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum GeodesicMode {
@@ -55,8 +56,7 @@ fn slerp_waypoints(
 ) -> Vec<usize> {
     let a = &centroids[start];
     let b = &centroids[end];
-    let dot = dot_256(a, b).clamp(-1.0, 1.0);
-    let omega = dot.acos();
+    let omega = dot(a, b).clamp(-1.0, 1.0).acos();
     let sin_omega = omega.sin();
 
     let mut path = Vec::with_capacity(steps);
@@ -73,11 +73,11 @@ fn slerp_waypoints(
             let wa = ((1.0 - t) * omega).sin() / sin_omega;
             let wb = (t * omega).sin() / sin_omega;
             for i in 0..WIDTH {
-                target[i] = wa.mul_add(a[i], wb * b[i]);
+                target[i] = wa * a[i] + wb * b[i];
             }
         } else {
             for i in 0..WIDTH {
-                target[i] = (1.0 - t).mul_add(a[i], t * b[i]);
+                target[i] = (1.0 - t) * a[i] + t * b[i];
             }
         }
         let norm = target.iter().map(|&v| v * v).sum::<f32>().sqrt();
@@ -93,7 +93,7 @@ fn slerp_waypoints(
             if used.contains(&idx) {
                 continue;
             }
-            let sim = dot_256(&target, vec);
+            let sim = dot(&target, vec);
             if sim > best_sim {
                 best_sim = sim;
                 best_idx = Some(idx);
@@ -215,17 +215,6 @@ fn manifold_shortest_path(
     }
     sampled.dedup();
     Some(sampled)
-}
-
-#[inline]
-fn dot_256(a: &[f32; WIDTH], b: &[f32; WIDTH]) -> f32 {
-    let mut acc = [0.0_f32; 8];
-    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
-        for i in 0..8 {
-            acc[i] = ca[i].mul_add(cb[i], acc[i]);
-        }
-    }
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7])
 }
 
 #[cfg(test)]

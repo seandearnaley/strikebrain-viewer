@@ -13,7 +13,7 @@
 //! | `check` | check or clear a folder of 1 M files in 1 ms |
 //! | `rows` | expand or collapse with 1 M visible rows in 16 ms |
 //! | `folders` | a 6,000-file folder added to a 1 M-entry tree, its rows on screen, in 100 ms |
-//! | `other` | none: sort, tree replacement, gallery questions (each first one after a change remakes the gallery list) |
+//! | `other` | none: sort, gallery questions (each first one after a change remakes the gallery list) |
 
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use criterion::{BatchSize, Criterion, SamplingMode, criterion_group, criterion_main};
 use explorer::{
-    Direction, Explorer, KindFilter, NodeId, ScanOptions, Sort, SortKey, Tree, read_sizes, scan,
+    Check, Direction, Explorer, KindFilter, NodeId, ScanOptions, Sort, SortKey, Tree, read_sizes,
+    scan,
 };
 
 /// Extensions the synthetic files cycle through.
@@ -44,6 +45,15 @@ fn million() -> Arc<Tree> {
     }
     let paths: Vec<(&str, u64)> = owned.iter().map(|(p, s)| (p.as_str(), *s)).collect();
     Arc::new(Tree::from_paths_with_sizes(&paths).expect("the paths are valid and distinct"))
+}
+
+/// A chain of 50 folders with 1,000,000 files at the bottom: every folder of
+/// the chain spans every file.
+fn deep_chain() -> Arc<Tree> {
+    let prefix = vec!["d"; 50].join("/");
+    let owned: Vec<String> = (0..1_000_000).map(|i| format!("{prefix}/f{i}")).collect();
+    let paths: Vec<&str> = owned.iter().map(String::as_str).collect();
+    Arc::new(Tree::from_paths(&paths).expect("the paths are valid and distinct"))
 }
 
 /// The folder named by `EXPLORER_SCAN_ROOT`, if set.
@@ -165,6 +175,34 @@ fn check(c: &mut Criterion) {
     group.bench_function("root state of 1M files under a filter", |b| {
         b.iter(|| explorer.check(black_box(NodeId::ROOT)));
     });
+
+    let tree = deep_chain();
+    let mut explorer = Explorer::new(Arc::clone(&tree));
+    let (chain, files): (Vec<NodeId>, Vec<NodeId>) =
+        tree.ids().skip(1).partition(|&id| !tree.is_file(id));
+    // Every other file checked, so every folder is mixed.
+    for &file in files.iter().step_by(2) {
+        explorer.toggle_check(file);
+    }
+    let last = *files.last().expect("a million files");
+    let frame = |explorer: &Explorer| chain.iter().all(|&id| explorer.check(id) == Check::Mixed);
+    for (name, text) in [("all files", ""), ("under a filter", "f1")] {
+        explorer.set_filter(text, KindFilter::All);
+        assert!(frame(&explorer), "the counts are of mixed folders");
+        group.bench_function(format!("states of 50 nested folders, {name}"), |b| {
+            b.iter(|| frame(black_box(&explorer)));
+        });
+        // The first frame after a click also remakes the running counts.
+        group.bench_function(
+            format!("click, then states of 50 nested folders, {name}"),
+            |b| {
+                b.iter(|| {
+                    explorer.toggle_check(black_box(last));
+                    frame(&explorer)
+                });
+            },
+        );
+    }
     group.finish();
 }
 
@@ -274,26 +312,18 @@ fn other(c: &mut Criterion) {
         ("size", SortKey::Size),
     ] {
         // Alternates directions, so every call sorts.
-        let mut direction = Direction::Descending;
+        let mut sort = Sort {
+            key,
+            direction: Direction::Descending,
+        };
         group.bench_function(format!("sort 1M by {name}"), |b| {
             b.iter(|| {
-                direction = direction.flipped();
-                explorer.set_sort(Sort { key, direction });
+                sort = sort.clicked(key);
+                explorer.set_sort(sort);
             });
         });
     }
 
-    explorer.set_sort(Sort::default());
-    explorer.select_all();
-    explorer.expand_all();
-    let twin = million();
-    let mut next = [Arc::clone(&twin), Arc::clone(&tree)].into_iter().cycle();
-    group.bench_function("replace a 1M tree, all checked and open", |b| {
-        b.iter(|| explorer.replace_tree(next.next().expect("the cycle never ends")));
-    });
-
-    explorer.clear_selection();
-    let tree = Arc::clone(explorer.tree());
     let first = tree
         .find("Top 0/dir0/file0.txt")
         .expect("the synthetic tree has it");

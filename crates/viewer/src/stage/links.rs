@@ -75,7 +75,7 @@ impl Stage {
                     .update(cx, |s, cx| s.follow_document(path, file, fragment, cx)),
                 Err(err) => drop(window.prompt(
                     PromptLevel::Warning,
-                    "Couldn’t open link",
+                    "Couldn't open link",
                     Some(&err.to_string()),
                     &["OK"],
                     cx,

@@ -48,7 +48,6 @@ pub enum ModelProfile {
     CompactQ4,
     /// 8-bit GGUF (~310 MB text + optional 555 MB Q8 media projector; default).
     #[default]
-    #[serde(alias = "compact-q8")]
     BalancedQ8,
     /// Full unquantized BF16 GGUF (~558 MB text + optional 982 MB BF16 media projector).
     FullBf16,
@@ -114,7 +113,7 @@ impl ModelProfile {
     /// audio, and video embeddings survive intact when switching image detail.
     pub(super) fn index_namespace(self, width: usize) -> String {
         let rev_short: String = self.revision().chars().take(8).collect();
-        format!("gguf-{}-{rev_short}-{width}-v3", self.id())
+        format!("gguf-{}-{rev_short}-{width}-v4", self.id())
     }
 
     const fn base_url(self) -> &'static str {
@@ -824,8 +823,8 @@ fn install_assets_into(
     let free = fs4::available_space(base)?;
     ensure!(
         free >= remaining_bytes,
-        "Free another {} MB to download the model",
-        remaining_bytes.saturating_sub(free).div_ceil(1_000_000)
+        "Free another {} to download the model",
+        explorer::format_size(remaining_bytes.saturating_sub(free))
     );
 
     let agent = download::agent();
@@ -857,7 +856,7 @@ fn publish_target(base: &Path, staging: &Path, dest: &Path, damaged: &Path) -> R
         let readers = File::create(base.join("use.lock"))?;
         readers
             .try_lock()
-            .context("Close active content searches before repairing the model")?;
+            .context("Stop searching and indexing before repairing the model")?;
         Some(readers)
     } else {
         None
@@ -894,8 +893,8 @@ fn fetch(
     let available = fs4::available_space(&partial)?;
     ensure!(
         available >= remaining,
-        "Free another {} MB to resume",
-        (remaining.saturating_sub(available)).div_ceil(1_000_000)
+        "Free another {} to resume",
+        explorer::format_size(remaining.saturating_sub(available))
     );
     report(Progress::Download(size));
     if remaining > 0 {
@@ -977,9 +976,9 @@ fn verify(path: &Path, asset: &Asset, cancel: &AtomicBool) -> Result<()> {
     if !matches_digest(path, asset, cancel)? {
         fs::remove_file(path)?;
         bail!(
-            "{} failed verification. Resume to download {} MB again.",
+            "{} failed verification. Resume to download {} again.",
             asset.local,
-            asset.size.div_ceil(1_000_000)
+            explorer::format_size(asset.size)
         );
     }
     Ok(())
@@ -1035,16 +1034,6 @@ mod tests {
         assert!(err.to_string().contains("failed verification"));
         assert!(!dest.exists());
         assert!(!part_path(&dest).exists());
-    }
-
-    #[test]
-    fn legacy_compact_q8_alias_deserializes_to_balanced_q8() {
-        let parsed: ModelProfile = serde_json::from_str("\"compact-q8\"").unwrap();
-        assert_eq!(parsed, ModelProfile::BalancedQ8);
-        let q4: ModelProfile = serde_json::from_str("\"compact-q4\"").unwrap();
-        assert_eq!(q4, ModelProfile::CompactQ4);
-        let bf16: ModelProfile = serde_json::from_str("\"full-bf16\"").unwrap();
-        assert_eq!(bf16, ModelProfile::FullBf16);
     }
 
     #[test]

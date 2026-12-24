@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
-use std::io::{Cursor, Read as _};
+use std::io::{self, Cursor, Read as _, Seek as _};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
@@ -19,6 +19,7 @@ use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, ImageDecoder as _, ImageFormat, ImageReader, RgbImage};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+use symphonia::core::errors::Error as SymphoniaError;
 
 use super::actor::{Actor, LiveBackend, ModelLoadError};
 pub(super) use super::backend::WIDTH;
@@ -26,8 +27,10 @@ use super::backend::llama::{downscale_size_for_budget, estimate_text_tokens, res
 use super::index::PreparedFile;
 use super::pack::{ComputeMode, SearchSettings};
 use super::results::{MediaKind, SegmentSpan};
+use crate::audio::decode::AudioMetadata;
 use crate::audio::resample::{AudioWindow, decode_mono_16k_from_file, window_pcm_16k};
 use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT, open_regular};
+use crate::stage::picture::{THUMBNAIL_PIXEL_BYTES, decode_within, scales_within_limits};
 
 /// Maximum raw byte window per text passage for normal English/code prose.
 pub(super) const PASSAGE_TARGET_BYTES: usize = 2048;
@@ -67,8 +70,6 @@ pub(super) const STRUCTURED_MAX_PASSAGES: usize = 12;
 /// intra-file progress updates smoothly every ~0.5–1.0 s.
 const FLUSH_BATCH_MAX_TOKENS: usize = 3_072;
 
-/// Cap on raw decoded buffer bytes inside `jpeg-decoder` so malformed headers
-/// cannot allocate unbounded memory.
 const MAX_DECODE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum representative keyframes encoded per video file for semantic search.
@@ -129,25 +130,74 @@ pub(super) enum BatchStage<'a> {
     EmbeddingProgress { done: usize, total: usize },
 }
 
-/// Persistent values in `files.audio_vec`. Old value 1 only meant that the
-/// module was enabled, so verify those rows once on the next audio pass.
+/// Persistent values in `files.audio_vec`. Only `Pending` is tried again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Soundtrack {
     Pending = 0,
-    Indexed = 2,
-    Silent = 3,
-    OverLimit = 4,
+    Indexed = 1,
+    Silent = 2,
+    OverLimit = 3,
+    Undecodable = 4,
 }
 
 impl Soundtrack {
-    pub(super) fn from_db(value: Option<i64>) -> Self {
+    pub(super) const fn from_db(value: i64) -> Self {
         match value {
-            Some(2) => Self::Indexed,
-            Some(3) => Self::Silent,
-            Some(4) => Self::OverLimit,
+            1 => Self::Indexed,
+            2 => Self::Silent,
+            3 => Self::OverLimit,
+            4 => Self::Undecodable,
             _ => Self::Pending,
         }
     }
+}
+
+/// Marker error: it is what the file holds that cannot be indexed, so the same
+/// bytes would fail again. Any other failure is one that may pass.
+#[derive(Debug)]
+pub(super) struct Undecodable(anyhow::Error);
+
+impl Undecodable {
+    fn mark(error: anyhow::Error) -> anyhow::Error {
+        anyhow::Error::new(Self(error))
+    }
+
+    fn because(reason: &'static str) -> anyhow::Error {
+        Self::mark(anyhow::Error::msg(reason))
+    }
+
+    fn mark_unless_unread(error: anyhow::Error) -> anyhow::Error {
+        if error.chain().any(is_read_failure) {
+            error
+        } else {
+            Self::mark(error)
+        }
+    }
+}
+
+impl std::fmt::Display for Undecodable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Undecodable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+fn is_read_failure(cause: &(dyn std::error::Error + 'static)) -> bool {
+    let read = match cause.downcast_ref::<SymphoniaError>() {
+        Some(SymphoniaError::IoError(error)) => Some(error),
+        _ => cause.downcast_ref::<io::Error>(),
+    };
+    read.is_some_and(|error| {
+        !matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+        )
+    })
 }
 
 /// Output of encoding one local file: normalized vectors, optional extracted
@@ -218,7 +268,7 @@ fn decode_oriented_rgb_bytes(bytes: &[u8], max_soft_tokens: usize) -> Result<Rgb
         return Ok(rgb);
     }
 
-    let image = DynamicImage::from_decoder(decoder)?;
+    let image = decode_within(decoder, THUMBNAIL_PIXEL_BYTES)?;
     let (orig_w, orig_h) = (image.width(), image.height());
     ensure!(orig_w > 0 && orig_h > 0, "Empty image dimensions");
     let rgb = image.into_rgb8();
@@ -242,7 +292,7 @@ fn decode_jpeg_fast(
     let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
     dec.set_max_decoding_buffer_size(MAX_DECODE_BUFFER_BYTES);
     dec.read_info().ok()?;
-    let info = dec.info()?;
+    let info = dec.info().filter(|&info| scales_within_limits(info))?;
     if !matches!(
         info.pixel_format,
         jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
@@ -717,12 +767,15 @@ pub(super) fn encode_text_files_batch(
         |input| {
             let (mut file, opened) =
                 open_regular(&input.prepared.path)?.context("File is no longer readable")?;
-            let text = read_utf8_document(&mut file)?;
+            let text = read_utf8_document(&mut file).map_err(Undecodable::mark_unless_unread)?;
             let passages: Vec<String> = split_passages(&text)
                 .into_iter()
                 .map(|(chunk, _)| format_passage(input.relative, chunk))
                 .collect();
-            ensure!(!passages.is_empty(), "Empty text file");
+            ensure!(
+                !passages.is_empty(),
+                Undecodable::because("Empty text file")
+            );
             Ok(ReadText {
                 opened,
                 text,
@@ -898,9 +951,10 @@ pub(super) fn decode_image_files_batch(
         |input| {
             let (file, opened) =
                 open_regular(&input.prepared.path)?.context("File is no longer readable")?;
-            let bytes = read_image_bytes(file)?;
+            let bytes = read_image_bytes(file).map_err(Undecodable::mark_unless_unread)?;
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            let rgb = decode_oriented_rgb_bytes(&bytes, max_soft_tokens)?;
+            let rgb =
+                decode_oriented_rgb_bytes(&bytes, max_soft_tokens).map_err(Undecodable::mark)?;
             Ok(DecodedImg {
                 opened,
                 digest,
@@ -1018,12 +1072,27 @@ struct DecodedAudioFile {
     windows: Vec<AudioWindow>,
 }
 
+fn fail_if_unreadable(file: &mut File) -> io::Result<()> {
+    let _head = file.read(&mut [0])?;
+    file.rewind()
+}
+
+fn decode_audio_windows(mut file: File, path: &Path) -> Result<(AudioMetadata, Vec<AudioWindow>)> {
+    fail_if_unreadable(&mut file).context("Read audio file")?;
+    let (meta, pcm_16k) =
+        decode_mono_16k_from_file(file, path).map_err(Undecodable::mark_unless_unread)?;
+    let windows = window_pcm_16k(&pcm_16k);
+    ensure!(
+        !windows.is_empty(),
+        Undecodable::because("Empty audio file")
+    );
+    Ok((meta, windows))
+}
+
 fn decode_audio_input(input: &BatchInput<'_>) -> Result<DecodedAudioFile> {
     let (file, opened) =
         open_regular(&input.prepared.path)?.context("File is no longer readable")?;
-    let (meta, pcm_16k) = decode_mono_16k_from_file(file, input.relative)?;
-    let windows = window_pcm_16k(&pcm_16k);
-    ensure!(!windows.is_empty(), "Empty audio file");
+    let (meta, windows) = decode_audio_windows(file, input.relative)?;
     let fts_text = meta.fts_text();
     Ok(DecodedAudioFile {
         opened,
@@ -1222,7 +1291,7 @@ where
     // that file, and shifts nobody else's.
     let work = |item: &T| {
         catch_unwind(AssertUnwindSafe(|| work(item)))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("The decoder failed on this file")))
+            .unwrap_or_else(|_| Err(Undecodable::because("The decoder failed on this file")))
     };
     let workers = decode_worker_count(items.len());
     if workers <= 1 || items.len() <= 1 {
@@ -1301,12 +1370,7 @@ pub(super) fn encode_file(
     )?;
     progress(0, 0);
     match target.kind {
-        MediaKind::Image => {
-            let tokens = target.settings.vision_detail.max_tokens();
-            let rgb = decode_oriented_rgb(source.file, tokens)?;
-            let vectors = actor.encode_image(rgb, tokens, cancel)?;
-            Ok(EncodedFile::vectors_only(vectors))
-        }
+        MediaKind::Image => unreachable!("images are encoded in batches, not one by one"),
         MediaKind::Audio => {
             encode_audio_file(actor, source, cancel, target.relative_path, log, progress)
         }
@@ -1325,10 +1389,13 @@ fn encode_text_file(
     log: &super::Journal,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<EncodedFile> {
-    let text = read_utf8_document(&mut source.file)?;
+    let text = read_utf8_document(&mut source.file).map_err(Undecodable::mark_unless_unread)?;
     let minified = is_minified_text(&text);
     let passages = split_passages(&text);
-    ensure!(!passages.is_empty(), "Empty text file");
+    ensure!(
+        !passages.is_empty(),
+        Undecodable::because("Empty text file")
+    );
 
     let cache_passages = text.len() as u64 > super::index::PASSAGE_CACHE_MIN;
     let mut vectors = Vec::with_capacity(passages.len() * WIDTH);
@@ -1456,13 +1523,14 @@ fn video_audio_windows(
     {
         return (Soundtrack::OverLimit, Vec::new());
     }
-    if enabled && let Ok((_, pcm)) = decode_mono_16k_from_file(file, path) {
-        let windows = window_pcm_16k(&pcm);
-        if !windows.is_empty() {
-            return (Soundtrack::Indexed, windows);
-        }
+    if !enabled {
+        return (Soundtrack::Pending, Vec::new());
     }
-    (Soundtrack::Pending, Vec::new())
+    match decode_audio_windows(file, path) {
+        Ok((_, windows)) => (Soundtrack::Indexed, windows),
+        Err(error) if error.is::<Undecodable>() => (Soundtrack::Undecodable, Vec::new()),
+        Err(_) => (Soundtrack::Pending, Vec::new()),
+    }
 }
 
 #[expect(
@@ -1702,9 +1770,7 @@ fn encode_audio_file(
     mut progress: impl FnMut(usize, usize),
 ) -> Result<EncodedFile> {
     let (file, cache) = source.into_parts();
-    let (meta, pcm_16k) = decode_mono_16k_from_file(file, relative_path)?;
-    let windows = window_pcm_16k(&pcm_16k);
-    ensure!(!windows.is_empty(), "Empty audio file");
+    let (meta, windows) = decode_audio_windows(file, relative_path)?;
 
     let total_windows = windows.len();
     let cache_windows = total_windows > 1;
@@ -1945,7 +2011,10 @@ mod tests {
         assert_eq!(windows[0].end_ms, 100);
         std::fs::write(&path, b"unsupported codec").unwrap();
         assert_eq!(probe(false, true).0, Soundtrack::Silent);
-        assert_eq!(probe(true, true).0, Soundtrack::Pending);
+        assert_eq!(probe(true, true).0, Soundtrack::Undecodable);
+        let unreadable = File::options().write(true).open(&path).unwrap();
+        let (status, _) = video_audio_windows(unreadable, &path, true, true);
+        assert_eq!(status, Soundtrack::Pending, "the probe hides a failed read");
         let file = File::create(&path).unwrap();
         file.set_len(crate::audio::AUDIO_FILE_LIMIT).unwrap();
         assert_eq!(probe(true, false).0, Soundtrack::Pending);
@@ -1957,7 +2026,6 @@ mod tests {
                 .to_string()
                 .contains("size limit")
         );
-        assert_eq!(Soundtrack::from_db(Some(1)), Soundtrack::Pending);
     }
 
     #[test]
@@ -2019,6 +2087,20 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_too_large_once_decoded_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bmp");
+        crate::stage::picture::fixtures::sparse_bitmap(&path, 13_400);
+        let Err(refused) = decode_oriented_rgb(File::open(&path).unwrap(), 140) else {
+            panic!("it was decoded");
+        };
+        assert!(
+            matches!(refused.downcast_ref(), Some(image::ImageError::Limits(_))),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn dct_jpeg_decode_downscales_and_applies_exif_orientation() {
         let width = 1920_u32;
         let height = 1080_u32;
@@ -2052,5 +2134,36 @@ mod tests {
         let bottom = rgb.get_pixel(192, 700);
         assert!(top[0] > 150 && top[2] < 100, "top={top:?}");
         assert!(bottom[2] > 150 && bottom[0] < 100, "bottom={bottom:?}");
+    }
+
+    #[test]
+    fn only_a_failure_of_the_content_is_marked_undecodable() {
+        let marked = |error| Undecodable::mark_unless_unread(error).is::<Undecodable>();
+        let io = |code| io::Error::from_raw_os_error(code);
+        assert!(!marked(io(5).into()));
+        assert!(!marked(anyhow::Error::new(io(5)).context("Read text file")));
+        let packet = SymphoniaError::IoError(io(5));
+        assert!(!marked(
+            anyhow::Error::new(packet).context("read audio packet")
+        ));
+        let cut_short = io::Error::from(io::ErrorKind::UnexpectedEof);
+        assert!(marked(SymphoniaError::IoError(cut_short).into()));
+        assert!(marked(SymphoniaError::Unsupported("codec").into()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        crate::audio::decode::write_test_wav(&path, 16_000, 1, &[0; 800], None, None).unwrap();
+        let unreadable = File::options().write(true).open(&path).unwrap();
+        let error = decode_audio_windows(unreadable, &path).unwrap_err();
+        assert!(!error.is::<Undecodable>(), "{error:#}");
+        let timeout = anyhow::anyhow!("Media tool timed out");
+        assert!(!timeout.is::<Undecodable>());
+
+        let latin = || {
+            let decoded = String::from_utf8(vec![0xe9]).context("Unsupported text encoding");
+            decoded.unwrap_err()
+        };
+        let marked = Undecodable::mark(latin());
+        assert_eq!(format!("{marked:#}"), format!("{:#}", latin()));
     }
 }

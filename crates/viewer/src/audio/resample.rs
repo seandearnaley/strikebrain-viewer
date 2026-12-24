@@ -16,6 +16,10 @@ pub(crate) const TARGET_SAMPLE_RATE: u32 = 16_000;
 /// Maximum clip duration encoded as a single one-shot vector: 30.0 s.
 pub(crate) const ONE_SHOT_MAX_SAMPLES: usize = 30 * TARGET_SAMPLE_RATE as usize;
 
+pub(crate) fn one_shot_frames(sample_rate: u32) -> usize {
+    ONE_SHOT_MAX_SAMPLES / TARGET_SAMPLE_RATE as usize * sample_rate as usize
+}
+
 /// Segment duration for long (>30 s) recordings: 25.0 s.
 pub(crate) const WINDOW_SAMPLES: usize = 25 * TARGET_SAMPLE_RATE as usize;
 

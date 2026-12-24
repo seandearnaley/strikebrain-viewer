@@ -1,7 +1,6 @@
 //! One local SQLite database per source and encoder revision. A file's
 //! vectors and identifying metadata commit together, including on pause.
 mod related;
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
@@ -10,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
-use explorer::KindFilter;
 use half::f16;
 use half::slice::HalfFloatSliceExt as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
@@ -20,28 +18,13 @@ use super::encoder::{EncodedFile, Soundtrack, WIDTH};
 use super::fts;
 use super::pack::{ModelProfile, SearchSettings, VisionDetail};
 use super::results::{MatchProvenance, MediaKind, SegmentSpan, SemanticHeatmap};
+use super::slab_cache::KeepingVectors;
 use super::{Entry, Hit};
 use crate::stage::load::open_regular;
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Storage encoding of vector blobs in SQLite (`NULL`/`0` = legacy `f32`, `1` = compact `f16`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum VecFormat {
-    F32 = 0,
-    F16 = 1,
-}
-
-impl VecFormat {
-    fn from_db(raw: Option<i64>) -> Result<Self> {
-        match raw {
-            None | Some(0) => Ok(Self::F32),
-            Some(1) => Ok(Self::F16),
-            Some(_) => anyhow::bail!("Unsupported vector format in search index"),
-        }
-    }
-}
 
 pub(super) fn f32_to_f16(values: &[f32]) -> Vec<f16> {
     let mut out = vec![f16::ZERO; values.len()];
@@ -51,11 +34,17 @@ pub(super) fn f32_to_f16(values: &[f32]) -> Vec<f16> {
 
 pub(super) struct StoredVectors {
     pub bytes: Vec<u8>,
-    pub fmt: VecFormat,
     pub spans: Option<Vec<u8>>,
-    pub soundtrack: Soundtrack,
-    pub media_kind: Option<i64>,
-    pub vision_tokens: Option<i64>,
+    pub encoded_as: EncodedAs,
+}
+
+/// What a stored file was encoded as, which a pass compares with what it would
+/// encode the file as now.
+#[derive(Clone, Copy)]
+pub(super) struct EncodedAs {
+    media_kind: i64,
+    soundtrack: Soundtrack,
+    vision_tokens: Option<i64>,
 }
 
 /// Cache validation policy for a background indexing pass or checkpoint lookup.
@@ -78,29 +67,20 @@ impl CheckPolicy {
         }
     }
 
-    pub(super) const fn vision_tokens_for(self, kind: MediaKind) -> Option<usize> {
-        match kind {
-            MediaKind::Image => Some(self.image_vision_tokens),
-            MediaKind::Video => Some(self.video_vision_tokens),
-            MediaKind::Text | MediaKind::Audio => None,
-        }
+    fn vision_tokens_for(self, kind: MediaKind) -> Option<i64> {
+        let tokens = match kind {
+            MediaKind::Image => self.image_vision_tokens,
+            MediaKind::Video => self.video_vision_tokens,
+            MediaKind::Text | MediaKind::Audio => return None,
+        };
+        i64::try_from(tokens).ok()
     }
 
-    fn matches_stored(self, kind: MediaKind, stored: &StoredVectors) -> bool {
-        let require_audio_vec = kind == MediaKind::Video && self.media_vectors_enabled;
-        if stored.media_kind.is_some_and(|k| k != kind as i64) {
-            return false;
-        }
-        if require_audio_vec && stored.soundtrack == Soundtrack::Pending {
-            return false;
-        }
-        if let Some(expected) = self.vision_tokens_for(kind)
-            && let Some(actual) = stored.vision_tokens
-            && usize::try_from(actual).ok() != Some(expected)
-        {
-            return false;
-        }
-        true
+    fn accepts(self, kind: MediaKind, stored: EncodedAs) -> bool {
+        let wants_soundtrack = kind == MediaKind::Video && self.media_vectors_enabled;
+        stored.media_kind == kind as i64
+            && stored.vision_tokens == self.vision_tokens_for(kind)
+            && !(wants_soundtrack && stored.soundtrack == Soundtrack::Pending)
     }
 }
 
@@ -117,16 +97,14 @@ impl Default for CheckPolicy {
 struct WarmFile {
     size: i64,
     mtime: i64,
-    media_kind: Option<i64>,
-    soundtrack: Soundtrack,
-    vision_tokens: Option<i64>,
+    encoded_as: EncodedAs,
 }
 
 /// Preloaded in-memory inventory of cached `files` and `text_docs` rows so warm
 /// re-index passes skip per-file SQLite `SELECT` round-trips.
 pub(super) struct WarmSnapshot {
     files: HashMap<String, WarmFile>,
-    text_docs: HashMap<String, (i64, i64, Option<i64>)>,
+    text_docs: HashMap<String, (i64, i64, i64)>,
     failed_files: HashMap<String, (i64, i64, i64, String)>,
 }
 
@@ -145,34 +123,15 @@ impl WarmSnapshot {
         kind: MediaKind,
         policy: CheckPolicy,
     ) -> bool {
-        let Some(row) = self.files.get(key) else {
-            return false;
-        };
-        if row.size != size || row.mtime != stamp {
-            return false;
-        }
-        if row.media_kind.is_some_and(|k| k != kind as i64) {
-            return false;
-        }
-        if kind == MediaKind::Video
-            && policy.media_vectors_enabled
-            && row.soundtrack == Soundtrack::Pending
-        {
-            return false;
-        }
-        if let Some(expected) = policy.vision_tokens_for(kind)
-            && let Some(actual) = row.vision_tokens
-            && usize::try_from(actual).ok() != Some(expected)
-        {
-            return false;
-        }
-        true
+        self.files.get(key).is_some_and(|row| {
+            row.size == size && row.mtime == stamp && policy.accepts(kind, row.encoded_as)
+        })
     }
 
     fn has_lexical(&self, key: &str, size: i64, stamp: i64, kind: MediaKind) -> bool {
         self.text_docs
             .get(key)
-            .is_some_and(|&(s, m, k)| s == size && m == stamp && k == Some(kind as i64))
+            .is_some_and(|&row| row == (size, stamp, kind as i64))
     }
 }
 
@@ -244,9 +203,6 @@ pub(super) struct Index {
     related: related::Related,
     cancel: Arc<AtomicBool>,
     in_batch: bool,
-    /// Files stored in this session: the neighbour graph was of the files
-    /// before them.
-    stored: Cell<bool>,
 }
 
 impl Drop for Index {
@@ -343,6 +299,9 @@ impl Index {
         fs::create_dir_all(index_dir(base, profile))?;
         let path = index_path(base, profile, root);
         let lock = index_lock(&path)?;
+        if is_of_another_version(&path)? {
+            delete_index(&path)?;
+        }
         lock.lock_shared()?;
         let mut db = Connection::open(path)?;
         db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
@@ -354,69 +313,48 @@ impl Index {
         )?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, vectors BLOB NOT NULL) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS partial_text(path TEXT NOT NULL, digest BLOB NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(path,digest)) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS neighbors(src TEXT NOT NULL, dst TEXT NOT NULL, score REAL NOT NULL, PRIMARY KEY(src,dst)) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS idx_neighbors_dst ON neighbors(dst);
-             CREATE TABLE IF NOT EXISTS atlas_coords(scope TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, cluster_id INTEGER, x REAL, y REAL, PRIMARY KEY(scope,path)) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS failed_files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, media_kind INTEGER NOT NULL, reason TEXT NOT NULL) WITHOUT ROWID;
-             CREATE TEMP TABLE seen(path TEXT PRIMARY KEY, keep_vectors INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;",
+            "CREATE TABLE IF NOT EXISTS files(
+                 path TEXT PRIMARY KEY,
+                 size INTEGER NOT NULL,
+                 mtime INTEGER NOT NULL,
+                 media_kind INTEGER NOT NULL,
+                 audio_vec INTEGER NOT NULL,
+                 vision_tokens INTEGER,
+                 vectors BLOB NOT NULL,
+                 spans_ms BLOB
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS partial_text(
+                 path TEXT NOT NULL,
+                 digest BLOB NOT NULL,
+                 vector BLOB NOT NULL,
+                 PRIMARY KEY(path, digest)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS index_meta(
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS atlas_coords(
+                 scope TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 x REAL NOT NULL,
+                 y REAL NOT NULL,
+                 PRIMARY KEY(scope, path)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS failed_files(
+                 path TEXT PRIMARY KEY,
+                 size INTEGER NOT NULL,
+                 mtime INTEGER NOT NULL,
+                 media_kind INTEGER NOT NULL,
+                 reason TEXT NOT NULL,
+                 app_version TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TEMP TABLE seen(
+                 path TEXT PRIMARY KEY,
+                 keep_vectors INTEGER NOT NULL DEFAULT 1
+             ) WITHOUT ROWID;",
         )?;
-        migrate_atlas_coords_scope(&tx)?;
         verify_or_seed_meta(&tx, profile)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-        )?;
-        if tx
-            .prepare("SELECT * FROM files")?
-            .column_index("image")
-            .is_err()
-        {
-            tx.execute_batch("ALTER TABLE files ADD COLUMN image INTEGER")?;
-        }
-        if tx
-            .prepare("SELECT * FROM files")?
-            .column_index("vec_fmt")
-            .is_err()
-        {
-            tx.execute_batch("ALTER TABLE files ADD COLUMN vec_fmt INTEGER")?;
-        }
-        if tx
-            .prepare("SELECT * FROM files")?
-            .column_index("media_kind")
-            .is_err()
-        {
-            tx.execute_batch("ALTER TABLE files ADD COLUMN media_kind INTEGER")?;
-        }
-        if tx
-            .prepare("SELECT * FROM files")?
-            .column_index("spans_ms")
-            .is_err()
-        {
-            tx.execute_batch("ALTER TABLE files ADD COLUMN spans_ms BLOB")?;
-        }
-        if tx
-            .prepare("SELECT * FROM files")?
-            .column_index("audio_vec")
-            .is_err()
-        {
-            tx.execute_batch("ALTER TABLE files ADD COLUMN audio_vec INTEGER")?;
-        }
-        if tx
-            .prepare("SELECT * FROM files")?
-            .column_index("vision_tokens")
-            .is_err()
-        {
-            tx.execute_batch("ALTER TABLE files ADD COLUMN vision_tokens INTEGER")?;
-        }
-        if tx
-            .prepare("SELECT * FROM partial_text")?
-            .column_index("vec_fmt")
-            .is_err()
-        {
-            tx.execute_batch("ALTER TABLE partial_text ADD COLUMN vec_fmt INTEGER")?;
-        }
         tx.execute(
             "INSERT OR IGNORE INTO source VALUES(1,?)",
             [root.to_string_lossy().as_ref()],
@@ -430,7 +368,6 @@ impl Index {
             related: related::Related::new(base, profile, root),
             cancel: Arc::default(),
             in_batch: false,
-            stored: Cell::new(false),
         })
     }
 
@@ -468,9 +405,11 @@ impl Index {
                     WarmFile {
                         size: row.get(1)?,
                         mtime: row.get(2)?,
-                        media_kind: row.get(3)?,
-                        soundtrack: Soundtrack::from_db(row.get(4)?),
-                        vision_tokens: row.get(5)?,
+                        encoded_as: EncodedAs {
+                            media_kind: row.get(3)?,
+                            soundtrack: Soundtrack::from_db(row.get(4)?),
+                            vision_tokens: row.get(5)?,
+                        },
                     },
                 );
             }
@@ -488,10 +427,10 @@ impl Index {
         }
         let mut failed_files = HashMap::new();
         {
-            let mut stmt = self
-                .db
-                .prepare("SELECT path, size, mtime, media_kind, reason FROM failed_files")?;
-            let mut rows = stmt.query([])?;
+            let mut stmt = self.db.prepare(
+                "SELECT path, size, mtime, media_kind, reason FROM failed_files WHERE app_version = ?",
+            )?;
+            let mut rows = stmt.query([APP_VERSION])?;
             while let Some(row) = rows.next()? {
                 let key: String = row.get(0)?;
                 failed_files.insert(key, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
@@ -514,91 +453,27 @@ impl Index {
         read_entries(&self.db, &self.root, &self.root)
     }
 
-    /// Only evict unseen rows for media whose inventory finished in this session.
-    /// Returns the absolute paths pruned from the index so readers can reconcile
-    /// incrementally without reloading SQLite.
-    pub(super) fn reconcile(&mut self, kind: KindFilter) -> Result<Vec<PathBuf>> {
-        self.reconcile_scope(&self.root.clone(), kind)
-    }
-
-    pub(super) fn reconcile_scope(
-        &mut self,
-        scope: &Path,
-        kind: KindFilter,
-    ) -> Result<Vec<PathBuf>> {
+    /// Evicts the rows of files this session has not seen, once the inventory
+    /// is finished. Returns the absolute paths pruned from the index so readers
+    /// can reconcile incrementally without reloading SQLite.
+    pub(super) fn reconcile(&mut self) -> Result<Vec<PathBuf>> {
         self.commit_batch()?;
-        let relative = scope
-            .strip_prefix(&self.root)?
-            .to_str()
-            .context("Invalid search scope")?;
-        let prefix = if relative.is_empty() {
-            String::new()
-        } else {
-            format!("{relative}{}", std::path::MAIN_SEPARATOR)
-        };
         let tx = self.db.transaction()?;
-        let removed_keys = if kind == KindFilter::All {
-            let stale = {
-                let mut stmt = tx.prepare(
-                    "DELETE FROM files
-                     WHERE NOT EXISTS (SELECT 1 FROM seen WHERE seen.path=files.path AND keep_vectors)
-                       AND (?1 = '' OR substr(path,1,length(?1)) = ?1)
-                     RETURNING path",
-                )?;
-                let mut rows = stmt.query([&prefix])?;
-                let mut stale = Vec::new();
-                while let Some(row) = rows.next()? {
-                    stale.push(row.get::<_, String>(0)?);
-                }
-                stale
-            };
-            tx.execute(
-                "DELETE FROM partial_text WHERE (?1 = '' OR substr(path,1,length(?1)) = ?1)",
-                [&prefix],
+        let removed_keys = {
+            let mut stmt = tx.prepare(
+                "DELETE FROM files
+                 WHERE NOT EXISTS (SELECT 1 FROM seen WHERE seen.path=files.path AND keep_vectors)
+                 RETURNING path",
             )?;
-            tx.execute(
-                "DELETE FROM failed_files WHERE NOT EXISTS (SELECT 1 FROM seen WHERE seen.path=failed_files.path) AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
-                [&prefix],
-            )?;
-            fts::reconcile_text(&tx, &prefix)?;
-            stale
-        } else {
-            let stale = {
-                let mut stmt = tx.prepare(
-                    "SELECT path, image, media_kind FROM files
-                     WHERE NOT EXISTS (SELECT 1 FROM seen WHERE seen.path=files.path AND keep_vectors)
-                       AND (?1 = '' OR substr(path,1,length(?1)) = ?1)",
-                )?;
-                let mut rows = stmt.query([&prefix])?;
-                let mut stale = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let key: &str = row.get_ref(0)?.as_str()?;
-                    let row_kind = MediaKind::from_db(
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<bool>>(1)?,
-                        Path::new(key),
-                    );
-                    if row_kind.matches_filter(kind) {
-                        stale.push(key.to_owned());
-                    }
-                }
-                stale
-            };
-            for key in &stale {
-                tx.prepare_cached("DELETE FROM files WHERE path = ?")?
-                    .execute([key])?;
-                tx.prepare_cached(
-                    "DELETE FROM text_docs WHERE path=?1 AND NOT EXISTS (SELECT 1 FROM seen WHERE path=?1)",
-                )?.execute([key])?;
-            }
-            stale
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
         };
-        if !removed_keys.is_empty() {
-            forget_graph(&tx)?;
-        }
+        tx.execute_batch(
+            "DELETE FROM partial_text;
+             DELETE FROM failed_files WHERE path NOT IN (SELECT path FROM seen);",
+        )?;
+        fts::reconcile_text(&tx)?;
         for key in &removed_keys {
-            tx.prepare_cached("DELETE FROM neighbors WHERE src = ?1 OR dst = ?1")?
-                .execute([key])?;
             tx.prepare_cached("DELETE FROM atlas_coords WHERE path = ?1")?
                 .execute([key])?;
         }
@@ -642,15 +517,30 @@ impl Index {
         path: &Path,
         encode: impl FnOnce(File) -> Result<Vec<f32>>,
     ) -> Result<Entry> {
-        Ok(self
-            .checkpoint(
-                path,
-                MediaKind::from_path(path),
-                true,
-                CheckPolicy::default(),
-                |source| encode(source.file).map(EncodedFile::vectors_only),
-            )?
-            .expect("search requests the vectors on a cache hit"))
+        self.checkpoint_and_read(
+            path,
+            MediaKind::from_path(path),
+            CheckPolicy::default(),
+            |source| encode(source.file).map(EncodedFile::vectors_only),
+        )
+    }
+
+    /// Checkpoints `path`, and reads what is stored of it if that was a cache hit.
+    #[cfg(test)]
+    pub(super) fn checkpoint_and_read(
+        &mut self,
+        path: &Path,
+        kind: MediaKind,
+        policy: CheckPolicy,
+        encode: impl FnOnce(SourceFile) -> Result<EncodedFile>,
+    ) -> Result<Entry> {
+        if let Some(fresh) = self.checkpoint(path, kind, policy, encode)? {
+            return Ok(fresh);
+        }
+        self.cached()?
+            .into_iter()
+            .find(|entry| entry.hit.path == path)
+            .context("A cache hit is stored")
     }
 
     /// Indexes a media file's header metadata/tags into SQLite FTS5 without
@@ -676,7 +566,7 @@ impl Index {
         Ok(())
     }
 
-    /// Probes one file against the warm in-memory snapshot (or SQLite) and any
+    /// Probes one file against the warm in-memory snapshot and any
     /// overlapping ancestor index, returning [`ProbeOutcome::NeedsEncode`] only
     /// when fresh model inference is required.
     pub(super) fn probe_file(
@@ -684,7 +574,7 @@ impl Index {
         path: &Path,
         kind: MediaKind,
         policy: CheckPolicy,
-        warm: Option<&WarmSnapshot>,
+        warm: &WarmSnapshot,
     ) -> Result<ProbeOutcome> {
         let key = path
             .strip_prefix(&self.root)?
@@ -695,53 +585,38 @@ impl Index {
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
 
-        if let Some(snapshot) = warm {
-            if snapshot.matches_file(key, size, stamp, kind, policy) {
-                self.db
-                    .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
-                    .execute([key])?;
-                if kind != MediaKind::Image && !snapshot.has_lexical(key, size, stamp, kind) {
-                    backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
-                }
-                return Ok(ProbeOutcome::CachedHit);
+        if warm.matches_file(key, size, stamp, kind, policy) {
+            self.db
+                .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
+                .execute([key])?;
+            if kind != MediaKind::Image && !warm.has_lexical(key, size, stamp, kind) {
+                backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             }
-            if let Some(reason) = snapshot.failed_reason(key, size, stamp, kind) {
-                self.db
-                    .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
-                    .execute([key])?;
-                return Ok(ProbeOutcome::CachedFailure(reason.to_owned()));
-            }
-        } else if self.mark_fast_hit(key, size, stamp, kind, policy)? {
-            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             return Ok(ProbeOutcome::CachedHit);
-        } else if let Some(reason) = self.cached_failure(key, size, stamp, kind)? {
+        }
+        if let Some(reason) = warm.failed_reason(key, size, stamp, kind) {
             self.db
                 .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
                 .execute([key])?;
-            return Ok(ProbeOutcome::CachedFailure(reason));
+            return Ok(ProbeOutcome::CachedFailure(reason.to_owned()));
         }
 
         if let Some(stored) = self
             .related
             .find(path, size, stamp)
-            .filter(|s| policy.matches_stored(kind, s))
+            .filter(|stored| policy.accepts(kind, stored.encoded_as))
         {
-            let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
+            let vectors = decode_vectors(&stored.bytes)?;
             let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
-            let compact = if stored.fmt == VecFormat::F16 {
-                stored.bytes
-            } else {
-                encode_f16_bytes(&vectors)
-            };
             self.store(
                 key,
                 size,
                 stamp,
-                &compact,
+                &stored.bytes,
                 kind,
                 stored.spans.as_deref(),
-                stored.soundtrack,
-                stored.vision_tokens,
+                stored.encoded_as.soundtrack,
+                stored.encoded_as.vision_tokens,
             )?;
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             self.db
@@ -801,9 +676,6 @@ impl Index {
         );
         let bytes = encode_f16_bytes(&vectors);
         let span_bytes = encode_spans(&encoded.spans);
-        let vision_tokens = policy
-            .vision_tokens_for(prepared.kind)
-            .and_then(|v| i64::try_from(v).ok());
         self.store(
             &prepared.key,
             prepared.size,
@@ -812,7 +684,7 @@ impl Index {
             prepared.kind,
             span_bytes.as_deref(),
             encoded.soundtrack,
-            vision_tokens,
+            policy.vision_tokens_for(prepared.kind),
         )?;
         if let Some(text) = encoded.text {
             if text.trim().is_empty() {
@@ -864,22 +736,6 @@ impl Index {
         })
     }
 
-    fn cached_failure(
-        &self,
-        key: &str,
-        size: i64,
-        stamp: i64,
-        kind: MediaKind,
-    ) -> Result<Option<String>> {
-        self.db
-            .prepare_cached(
-                "SELECT reason FROM failed_files WHERE path=?1 AND size=?2 AND mtime=?3 AND media_kind=?4",
-            )?
-            .query_row(params![key, size, stamp, kind as i64], |row| row.get(0))
-            .optional()
-            .map_err(Into::into)
-    }
-
     pub(super) fn record_failure(&self, path: &Path, kind: MediaKind, reason: &str) -> Result<()> {
         let Some(key) = path.strip_prefix(&self.root)?.to_str() else {
             return Ok(());
@@ -911,9 +767,9 @@ impl Index {
         };
         self.db
             .prepare_cached(
-                "INSERT OR REPLACE INTO failed_files(path, size, mtime, media_kind, reason) VALUES(?,?,?,?,?)",
+                "INSERT OR REPLACE INTO failed_files(path, size, mtime, media_kind, reason, app_version) VALUES(?,?,?,?,?,?)",
             )?
-            .execute(params![key, size, stamp, kind as i64, clipped])?;
+            .execute(params![key, size, stamp, kind as i64, clipped, APP_VERSION])?;
         self.db
             .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
             .execute([key])?;
@@ -957,21 +813,6 @@ impl Index {
         Ok(())
     }
 
-    /// Whether the neighbour graph is to be found again: files came, changed
-    /// or left since it was. Never for more than `most` files, nor for one
-    /// alone.
-    pub(super) fn wants_graph(&self, most: usize) -> Result<bool> {
-        let files: i64 = self
-            .db
-            .query_row("SELECT count(*) FROM files", [], |row| row.get(0))?;
-        let is_current: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM index_meta WHERE key = ?1)",
-            [GRAPH_IS_CURRENT],
-            |row| row.get(0),
-        )?;
-        Ok(!is_current && (2..=most).contains(&usize::try_from(files)?))
-    }
-
     fn mark_fast_hit(
         &self,
         key: &str,
@@ -980,25 +821,23 @@ impl Index {
         kind: MediaKind,
         policy: CheckPolicy,
     ) -> Result<bool> {
-        let require_audio_vec = kind == MediaKind::Video && policy.media_vectors_enabled;
-        let expected_vision = policy
-            .vision_tokens_for(kind)
-            .and_then(|v| i64::try_from(v).ok());
-        let fast_hit_sql = "INSERT OR IGNORE INTO seen(path) SELECT path FROM files
-             WHERE path=?1 AND size=?2 AND mtime=?3 AND (media_kind IS NULL OR media_kind=?4)
-             AND (NOT ?5 OR audio_vec IN (?6, ?7, ?8))
-             AND (?9 IS NULL OR vision_tokens IS NULL OR vision_tokens=?9)";
-        let matched = self.db.prepare_cached(fast_hit_sql)?.execute(params![
-            key,
-            size,
-            stamp,
-            kind as i64,
-            require_audio_vec,
-            Soundtrack::Indexed as i64,
-            Soundtrack::Silent as i64,
-            Soundtrack::OverLimit as i64,
-            expected_vision,
-        ])?;
+        let wants_soundtrack = kind == MediaKind::Video && policy.media_vectors_enabled;
+        let matched = self
+            .db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO seen(path) SELECT path FROM files
+                 WHERE path=?1 AND size=?2 AND mtime=?3 AND media_kind=?4
+                 AND vision_tokens IS ?5 AND NOT (?6 AND audio_vec=?7)",
+            )?
+            .execute(params![
+                key,
+                size,
+                stamp,
+                kind as i64,
+                policy.vision_tokens_for(kind),
+                wants_soundtrack,
+                Soundtrack::Pending as i64,
+            ])?;
         Ok(matched != 0)
     }
 
@@ -1009,7 +848,6 @@ impl Index {
         &mut self,
         path: &Path,
         kind: MediaKind,
-        read_cached: bool,
         policy: CheckPolicy,
         encode: impl FnOnce(SourceFile) -> Result<EncodedFile>,
     ) -> Result<Option<Entry>> {
@@ -1030,38 +868,26 @@ impl Index {
             snippet: None,
             span: None,
         };
-        if !read_cached && self.mark_fast_hit(key, size, stamp, kind, policy)? {
+        if self.mark_fast_hit(key, size, stamp, kind, policy)? {
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             return Ok(None);
         }
-        let reusable = |stored: &StoredVectors| policy.matches_stored(kind, stored);
-        let own = if read_cached {
-            lookup(&self.db, key, size, stamp)?.filter(reusable)
-        } else {
-            None
-        };
-        let (vectors, spans) = if let Some(stored) = own {
-            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
-            let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
+        let (vectors, spans) = if let Some(stored) = self
+            .related
+            .find(path, size, stamp)
+            .filter(|stored| policy.accepts(kind, stored.encoded_as))
+        {
+            let vectors = decode_vectors(&stored.bytes)?;
             let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
-            (vectors, spans)
-        } else if let Some(stored) = self.related.find(path, size, stamp).filter(reusable) {
-            let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
-            let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
-            let compact = if stored.fmt == VecFormat::F16 {
-                stored.bytes
-            } else {
-                encode_f16_bytes(&vectors)
-            };
             self.store(
                 key,
                 size,
                 stamp,
-                &compact,
+                &stored.bytes,
                 kind,
                 stored.spans.as_deref(),
-                stored.soundtrack,
-                stored.vision_tokens,
+                stored.encoded_as.soundtrack,
+                stored.encoded_as.vision_tokens,
             )?;
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             (vectors, spans)
@@ -1126,9 +952,6 @@ impl Index {
         );
         let bytes = encode_f16_bytes(&vectors);
         let span_bytes = encode_spans(&encoded.spans);
-        let vision_tokens = policy
-            .vision_tokens_for(kind)
-            .and_then(|v| i64::try_from(v).ok());
         self.store(
             key,
             size,
@@ -1137,7 +960,7 @@ impl Index {
             kind,
             span_bytes.as_deref(),
             encoded.soundtrack,
-            vision_tokens,
+            policy.vision_tokens_for(kind),
         )?;
         if let Some(text) = encoded.text {
             if text.trim().is_empty() {
@@ -1166,36 +989,25 @@ impl Index {
         soundtrack: Soundtrack,
         vision_tokens: Option<i64>,
     ) -> Result<()> {
-        let is_image = kind == MediaKind::Image;
         // Only a replacement can leave old text behind. Cached pictures
         // should never take a write lock on the full-text database.
-        if is_image {
+        if kind == MediaKind::Image {
             fts::delete_text(&self.db, key)?;
         }
         self.db
             .prepare_cached(
-                "INSERT OR REPLACE INTO files(path,size,mtime,vectors,image,vec_fmt,media_kind,spans_ms,audio_vec,vision_tokens) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO files(path,size,mtime,vectors,media_kind,spans_ms,audio_vec,vision_tokens) VALUES(?,?,?,?,?,?,?,?)",
             )?
             .execute(params![
                 key,
                 size,
                 stamp,
                 bytes,
-                is_image,
-                VecFormat::F16 as i64,
                 kind as i64,
                 spans_ms,
                 soundtrack as i64,
                 vision_tokens,
             ])?;
-        // Invalidate only this file's neighbor rows so finalize_build can
-        // refresh changed nodes incrementally instead of rewriting the whole graph.
-        self.db
-            .prepare_cached("DELETE FROM neighbors WHERE src = ?1 OR dst = ?1")?
-            .execute([key])?;
-        if !self.stored.replace(true) {
-            forget_graph(&self.db)?;
-        }
         // Its place in every Atlas scope was for what the file held before.
         self.db
             .prepare_cached("DELETE FROM failed_files WHERE path = ?")?
@@ -1227,14 +1039,14 @@ pub(super) struct SegmentCache<'db> {
 impl SegmentCache<'_> {
     /// Looks up a previously encoded segment/passage vector by arbitrary SHA-256 digest.
     pub(super) fn cached_digest(&self, digest: &[u8]) -> Result<Option<Vec<f32>>> {
-        let found: Option<(Vec<u8>, Option<i64>)> = self
+        let found: Option<Vec<u8>> = self
             .db
-            .prepare_cached("SELECT vector, vec_fmt FROM partial_text WHERE path=? AND digest=?")?
-            .query_row(params![self.key, digest], |r| Ok((r.get(0)?, r.get(1)?)))
+            .prepare_cached("SELECT vector FROM partial_text WHERE path=? AND digest=?")?
+            .query_row(params![self.key, digest], |row| row.get(0))
             .optional()?;
         found
-            .map(|(bytes, raw_fmt)| {
-                let half_vec = decode_vectors(&bytes, VecFormat::from_db(raw_fmt)?)?;
+            .map(|bytes| {
+                let half_vec = decode_vectors(&bytes)?;
                 let mut out = vec![0.0_f32; half_vec.len()];
                 half_vec.convert_to_f32_slice(&mut out);
                 Ok(out)
@@ -1244,12 +1056,20 @@ impl SegmentCache<'_> {
 
     /// Persists one encoded segment/passage vector by arbitrary SHA-256 digest.
     pub(super) fn store_digest(&self, digest: &[u8], vector: &[f32]) -> Result<()> {
+        let index = Path::new(self.db.path().unwrap_or_default());
+        let writing = KeepingVectors::begin(index);
+        self.write_digest(digest, vector)?;
+        writing.end();
+        Ok(())
+    }
+
+    fn write_digest(&self, digest: &[u8], vector: &[f32]) -> Result<()> {
         let bytes = encode_f16_bytes(&f32_to_f16(vector));
         self.db
             .prepare_cached(
-                "INSERT OR REPLACE INTO partial_text(path,digest,vector,vec_fmt) VALUES(?,?,?,?)",
+                "INSERT OR REPLACE INTO partial_text(path,digest,vector) VALUES(?,?,?)",
             )?
-            .execute(params![self.key, digest, bytes, VecFormat::F16 as i64])?;
+            .execute(params![self.key, digest, bytes])?;
         Ok(())
     }
 }
@@ -1313,26 +1133,34 @@ impl<'db> SourceFile<'db> {
     }
 }
 
+/// Opens `root`'s index to read it, unless there is none, or none of this
+/// profile and version.
+pub(super) fn open_reader(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+) -> Result<Option<Connection>> {
+    let path = index_path(store, profile, root);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    // The first reader may arrive between SQLite creating the file and committing its schema.
+    let readable = db.table_exists(None, "files")? && meta_matches(&db, profile)?;
+    Ok(readable.then_some(db))
+}
+
 pub(super) fn library_entries(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
     scope: &Path,
 ) -> Result<Vec<Entry>> {
-    let path = index_path(store, profile, root);
-    if !path.try_exists()? {
-        return Ok(Vec::new());
+    match open_reader(store, profile, root)? {
+        Some(db) => read_entries(&db, root, scope),
+        None => Ok(Vec::new()),
     }
-    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-    // The first reader may arrive between SQLite creating the file and committing its schema.
-    if !db.table_exists(None, "files")? {
-        return Ok(Vec::new());
-    }
-    if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
-        return Ok(Vec::new());
-    }
-    read_entries(&db, root, scope)
 }
 
 /// Stored segment vectors and optional timestamp spans read for a single file.
@@ -1356,18 +1184,9 @@ pub(super) fn read_file_segments(
     let Some(key) = relative.to_str() else {
         return Ok(None);
     };
-    let db_path = index_path(store, profile, root);
-    if !db_path.try_exists()? {
+    let Some(db) = open_reader(store, profile, root)? else {
         return Ok(None);
-    }
-    let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-    if !db.table_exists(None, "files")? {
-        return Ok(None);
-    }
-    if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
-        return Ok(None);
-    }
+    };
     let Ok(meta) = fs::metadata(path) else {
         return Ok(None);
     };
@@ -1379,7 +1198,7 @@ pub(super) fn read_file_segments(
     let Some(stored) = lookup(&db, key, size, stamp)? else {
         return Ok(None);
     };
-    let vectors = decode_vectors(&stored.bytes, stored.fmt)?;
+    let vectors = decode_vectors(&stored.bytes)?;
     let spans = decode_spans(stored.spans.as_deref(), vectors.len() / WIDTH)?;
     Ok(Some(FileSegments { vectors, spans }))
 }
@@ -1401,130 +1220,13 @@ pub(super) fn read_file_vectors(
     Ok(Some(f32s))
 }
 
-/// Persisted cluster assignment and optional 2D Atlas projection coordinate
-/// stored in the root SQLite index (`STR-66`, Phase 3 Atlas readiness).
+/// Persisted 2D Atlas projection coordinate stored in the root SQLite index
+/// (`STR-66`, Phase 3 Atlas readiness).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AtlasCoord {
     pub path: PathBuf,
-    pub cluster_id: Option<i64>,
-    pub x: Option<f32>,
-    pub y: Option<f32>,
-}
-
-/// Reads precomputed top-k semantic neighbors for `path` from `root`'s SQLite
-/// `neighbors` table (returning live files ordered by descending cosine score).
-pub(crate) fn read_neighbors(
-    store: &Path,
-    profile: ModelProfile,
-    root: &Path,
-    path: &Path,
-    limit: usize,
-) -> Result<Vec<(PathBuf, f32)>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let Ok(relative) = path.strip_prefix(root) else {
-        return Ok(Vec::new());
-    };
-    let Some(key) = relative.to_str() else {
-        return Ok(Vec::new());
-    };
-    let db_path = index_path(store, profile, root);
-    if !db_path.try_exists()? {
-        return Ok(Vec::new());
-    }
-    let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-    if !db.table_exists(None, "neighbors")? || !db.table_exists(None, "files")? {
-        return Ok(Vec::new());
-    }
-    if db.table_exists(None, "index_meta")? {
-        if !meta_matches(&db, profile)? {
-            return Ok(Vec::new());
-        }
-        let current: bool = db
-            .query_row(
-                "SELECT 1 FROM index_meta WHERE key = ?1",
-                [GRAPH_IS_CURRENT],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !current {
-            return Ok(Vec::new());
-        }
-    }
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = db.prepare(
-        "SELECT n.dst, n.score
-         FROM neighbors n
-         INNER JOIN files f ON f.path = n.dst
-         WHERE n.src = ?1
-         ORDER BY n.score DESC, n.dst ASC
-         LIMIT ?2",
-    )?;
-    let mut rows = stmt.query(params![key, limit_i64])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let dst: String = row.get(0)?;
-        let sim: f64 = row.get(1)?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "cosine similarity in [-1, 1] fits f32 cleanly"
-        )]
-        out.push((root.join(dst), sim as f32));
-    }
-    Ok(out)
-}
-
-/// Persists outgoing top-k kNN edges for each `src` path in `edges` into
-/// `root`'s SQLite `neighbors` table in a single WAL transaction.
-pub(crate) fn write_neighbors(
-    store: &Path,
-    profile: ModelProfile,
-    root: &Path,
-    edges: &[(PathBuf, Vec<(PathBuf, f32)>)],
-) -> Result<()> {
-    if edges.is_empty() {
-        return Ok(());
-    }
-    let mut index = Index::open(store, profile, root)?;
-    let tx = index
-        .db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    for (src, list) in edges {
-        let Ok(src_rel) = src.strip_prefix(root) else {
-            continue;
-        };
-        let Some(src_key) = src_rel.to_str() else {
-            continue;
-        };
-        tx.prepare_cached("DELETE FROM neighbors WHERE src = ?1")?
-            .execute([src_key])?;
-        for (dst, score) in list {
-            let Ok(dst_rel) = dst.strip_prefix(root) else {
-                continue;
-            };
-            let Some(dst_key) = dst_rel.to_str() else {
-                continue;
-            };
-            if dst_key == src_key {
-                continue;
-            }
-            tx.prepare_cached(
-                "INSERT OR REPLACE INTO neighbors(src, dst, score) VALUES(?1, ?2, ?3)",
-            )?
-            .execute(params![src_key, dst_key, f64::from(*score)])?;
-        }
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO index_meta(key, value) VALUES(?1, '')",
-        [GRAPH_IS_CURRENT],
-    )?;
-    tx.commit()?;
-    drop(index);
-    super::slab_cache::refresh_stamp(store, profile, root);
-    Ok(())
+    pub x: f32,
+    pub y: f32,
 }
 
 fn atlas_scope_key(root: &Path, scope: &Path) -> String {
@@ -1538,52 +1240,7 @@ fn atlas_scope_key(root: &Path, scope: &Path) -> String {
     parts.join("/")
 }
 
-fn migrate_atlas_coords_scope(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    if tx
-        .prepare("SELECT * FROM atlas_coords LIMIT 0")?
-        .column_index("scope")
-        .is_ok()
-    {
-        return Ok(());
-    }
-    tx.execute_batch(
-        "ALTER TABLE atlas_coords RENAME TO atlas_coords_legacy;
-         CREATE TABLE atlas_coords(
-             scope TEXT NOT NULL DEFAULT '',
-             path TEXT NOT NULL,
-             cluster_id INTEGER,
-             x REAL,
-             y REAL,
-             PRIMARY KEY(scope, path)
-         ) WITHOUT ROWID;
-         INSERT INTO atlas_coords(scope, path, cluster_id, x, y)
-         SELECT '', path, cluster_id, x, y FROM atlas_coords_legacy;
-         DROP TABLE atlas_coords_legacy;",
-    )?;
-    Ok(())
-}
-
-pub(crate) fn neighbor_source_count(
-    store: &Path,
-    profile: ModelProfile,
-    root: &Path,
-) -> Result<usize> {
-    let db_path = index_path(store, profile, root);
-    if !db_path.try_exists()? {
-        return Ok(0);
-    }
-    let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-    if !db.table_exists(None, "neighbors")? {
-        return Ok(0);
-    }
-    let count: i64 = db.query_row("SELECT count(DISTINCT src) FROM neighbors", [], |r| {
-        r.get(0)
-    })?;
-    Ok(usize::try_from(count).unwrap_or(0))
-}
-
-/// Reads persisted cluster assignments and 2D Atlas coordinates from `root`'s
+/// Reads persisted 2D Atlas coordinates from `root`'s
 /// SQLite `atlas_coords` table for `scope` (empty if not yet populated).
 pub(crate) fn read_atlas_coords(
     store: &Path,
@@ -1591,68 +1248,30 @@ pub(crate) fn read_atlas_coords(
     root: &Path,
     scope: &Path,
 ) -> Result<Vec<AtlasCoord>> {
-    let db_path = index_path(store, profile, root);
-    if !db_path.try_exists()? {
+    let Some(db) = open_reader(store, profile, root)? else {
         return Ok(Vec::new());
-    }
-    let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-    if !db.table_exists(None, "atlas_coords")? || !db.table_exists(None, "files")? {
-        return Ok(Vec::new());
-    }
-    if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
-        return Ok(Vec::new());
-    }
-    let scope_key = atlas_scope_key(root, scope);
-    let has_scope = db
-        .prepare("SELECT * FROM atlas_coords LIMIT 0")?
-        .column_index("scope")
-        .is_ok();
-    if !has_scope && !scope_key.is_empty() {
-        return Ok(Vec::new());
-    }
+    };
     let mut out = Vec::new();
-    let mut stmt = if has_scope {
-        db.prepare(
-            "SELECT a.path, a.cluster_id, a.x, a.y
-             FROM atlas_coords a
-             INNER JOIN files f ON f.path = a.path
-             WHERE a.scope = ?1
-             ORDER BY a.path ASC",
-        )?
-    } else {
-        db.prepare(
-            "SELECT a.path, a.cluster_id, a.x, a.y
-             FROM atlas_coords a
-             INNER JOIN files f ON f.path = a.path
-             ORDER BY a.path ASC",
-        )?
-    };
-    let mut rows = if has_scope {
-        stmt.query([scope_key.as_str()])?
-    } else {
-        stmt.query([])?
-    };
+    let mut stmt = db.prepare(
+        "SELECT a.path, a.x, a.y
+         FROM atlas_coords a
+         INNER JOIN files f ON f.path = a.path
+         WHERE a.scope = ?1
+         ORDER BY a.path ASC",
+    )?;
+    let mut rows = stmt.query([atlas_scope_key(root, scope)])?;
     while let Some(row) = rows.next()? {
         let rel: String = row.get(0)?;
-        let cluster_id: Option<i64> = row.get(1)?;
-        let x: Option<f64> = row.get(2)?;
-        let y: Option<f64> = row.get(3)?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "normalized 2D atlas coordinates fit f32 cleanly"
-        )]
         out.push(AtlasCoord {
             path: root.join(rel),
-            cluster_id,
-            x: x.map(|v| v as f32),
-            y: y.map(|v| v as f32),
+            x: row.get(1)?,
+            y: row.get(2)?,
         });
     }
     Ok(out)
 }
 
-/// Persists cluster assignments and/or 2D Atlas coordinates into `root`'s
+/// Persists 2D Atlas coordinates into `root`'s
 /// SQLite `atlas_coords` table under `scope` transactionally.
 pub(crate) fn write_atlas_coords(
     store: &Path,
@@ -1669,6 +1288,7 @@ pub(crate) fn write_atlas_coords(
     let tx = index
         .db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let writing = KeepingVectors::begin(&index_path(store, profile, root));
     for item in coords {
         let Ok(rel) = item.path.strip_prefix(root) else {
             continue;
@@ -1677,19 +1297,13 @@ pub(crate) fn write_atlas_coords(
             continue;
         };
         tx.prepare_cached(
-            "INSERT OR REPLACE INTO atlas_coords(scope, path, cluster_id, x, y) VALUES(?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO atlas_coords(scope, path, x, y) VALUES(?1, ?2, ?3, ?4)",
         )?
-        .execute(params![
-            scope_key,
-            key,
-            item.cluster_id,
-            item.x.map(f64::from),
-            item.y.map(f64::from),
-        ])?;
+        .execute(params![scope_key, key, item.x, item.y])?;
     }
     tx.commit()?;
     drop(index);
-    super::slab_cache::refresh_stamp(store, profile, root);
+    writing.end();
     Ok(())
 }
 
@@ -1728,25 +1342,29 @@ fn expected_meta(profile: ModelProfile) -> [(&'static str, String); 4] {
     ]
 }
 
-/// In `index_meta` while the neighbour graph is of the files as they are
-/// stored. Whether it has rows says nothing: files may have no neighbours.
-const GRAPH_IS_CURRENT: &str = "graph_is_current";
+fn is_of_another_version(path: &Path) -> Result<bool> {
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    Ok(db.table_exists(None, "index_meta")?
+        && stored_meta(&db, "schema_version")?.is_some_and(|found| found != SCHEMA_VERSION))
+}
 
-fn forget_graph(db: &Connection) -> Result<()> {
-    db.execute("DELETE FROM index_meta WHERE key = ?1", [GRAPH_IS_CURRENT])?;
-    Ok(())
+fn stored_meta(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT value FROM index_meta WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn verify_or_seed_meta(tx: &rusqlite::Transaction<'_>, profile: ModelProfile) -> Result<()> {
     for (key, expected) in expected_meta(profile) {
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT value FROM index_meta WHERE key = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match existing {
+        match stored_meta(tx, key)? {
             Some(found) => ensure!(
                 found == expected,
                 "Search index metadata mismatch for {key}: expected {expected}, found {found}"
@@ -1764,16 +1382,7 @@ fn verify_or_seed_meta(tx: &rusqlite::Transaction<'_>, profile: ModelProfile) ->
 
 fn meta_matches(db: &Connection, profile: ModelProfile) -> Result<bool> {
     for (key, expected) in expected_meta(profile) {
-        let existing: Option<String> = db
-            .query_row(
-                "SELECT value FROM index_meta WHERE key = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(found) = existing
-            && found != expected
-        {
+        if stored_meta(db, key)? != Some(expected) {
             return Ok(false);
         }
     }
@@ -1785,32 +1394,7 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
         .strip_prefix(root)?
         .to_str()
         .context("Invalid search scope")?;
-    // A read-only search can open a pre-upgrade index before its writer migrates it.
-    let columns = db.prepare("SELECT * FROM files")?;
-    let image = if columns.column_index("image").is_ok() {
-        "image"
-    } else {
-        "NULL"
-    };
-    let vec_fmt = if columns.column_index("vec_fmt").is_ok() {
-        "vec_fmt"
-    } else {
-        "0"
-    };
-    let media_kind = if columns.column_index("media_kind").is_ok() {
-        "media_kind"
-    } else {
-        "NULL"
-    };
-    let spans_ms = if columns.column_index("spans_ms").is_ok() {
-        "spans_ms"
-    } else {
-        "NULL"
-    };
-    drop(columns);
-    let select = format!(
-        "SELECT path, vectors, size, mtime, {image}, {vec_fmt}, {media_kind}, {spans_ms} FROM files"
-    );
+    let select = "SELECT path, vectors, size, mtime, media_kind, spans_ms FROM files";
     let mut stmt;
     let mut rows = if relative.is_empty() {
         stmt = db.prepare(&format!("{select} ORDER BY path"))?;
@@ -1839,14 +1423,9 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
             "Invalid cached search path"
         );
         let path = root.join(relative);
-        let fmt = VecFormat::from_db(row.get::<_, Option<i64>>(5)?)?;
-        let kind = MediaKind::from_db(
-            row.get::<_, Option<i64>>(6)?,
-            row.get::<_, Option<bool>>(4)?,
-            &path,
-        );
-        let vectors = decode_vectors(&row.get::<_, Vec<u8>>(1)?, fmt)?;
-        let raw_spans: Option<Vec<u8>> = row.get(7)?;
+        let kind = MediaKind::from_db(row.get(4)?)?;
+        let vectors = decode_vectors(&row.get::<_, Vec<u8>>(1)?)?;
+        let raw_spans: Option<Vec<u8>> = row.get(5)?;
         let spans = decode_spans(raw_spans.as_deref(), vectors.len() / WIDTH)?;
         entries.push(Entry {
             hit: Hit {
@@ -1866,37 +1445,21 @@ fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>
 }
 
 fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<StoredVectors>> {
-    let columns = db.prepare_cached("SELECT * FROM files")?;
-    let optional = |name: &'static str| {
-        if columns.column_index(name).is_ok() {
-            name
-        } else {
-            "NULL"
-        }
-    };
-    // Only fixed schema column names enter SQL. Older indexes may lack any
-    // of these fields, including those opened read-only for a related root.
-    let sql = format!(
-        "SELECT vectors, {}, {}, {}, {}, {} FROM files WHERE path=? AND size=? AND mtime=?",
-        optional("vec_fmt"),
-        optional("spans_ms"),
-        optional("audio_vec"),
-        optional("media_kind"),
-        optional("vision_tokens"),
-    );
-    drop(columns);
-    let mut stmt = db.prepare_cached(&sql)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT vectors, spans_ms, media_kind, audio_vec, vision_tokens FROM files WHERE path=? AND size=? AND mtime=?",
+    )?;
     let mut rows = stmt.query(params![key, size, stamp])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
     Ok(Some(StoredVectors {
         bytes: row.get(0)?,
-        fmt: VecFormat::from_db(row.get(1)?)?,
-        spans: row.get(2)?,
-        soundtrack: Soundtrack::from_db(row.get(3)?),
-        media_kind: row.get(4)?,
-        vision_tokens: row.get(5)?,
+        spans: row.get(1)?,
+        encoded_as: EncodedAs {
+            media_kind: row.get(2)?,
+            soundtrack: Soundtrack::from_db(row.get(3)?),
+            vision_tokens: row.get(4)?,
+        },
     }))
 }
 
@@ -1922,36 +1485,20 @@ fn backfill_lexical(
     }
 }
 
-fn decode_vectors(bytes: &[u8], fmt: VecFormat) -> Result<Vec<f16>> {
-    match fmt {
-        VecFormat::F32 => {
-            ensure!(
-                !bytes.is_empty() && bytes.len().is_multiple_of(WIDTH * 4),
-                "Damaged search index"
-            );
-            Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f16::from_f32(f32::from_le_bytes(*b)))
-                .collect())
-        }
-        VecFormat::F16 => {
-            ensure!(
-                !bytes.is_empty() && bytes.len().is_multiple_of(WIDTH * 2),
-                "Damaged search index"
-            );
-            Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| f16::from_le_bytes(*b))
-                .collect())
-        }
-    }
+fn decode_vectors(bytes: &[u8]) -> Result<Vec<f16>> {
+    ensure!(
+        !bytes.is_empty() && bytes.len().is_multiple_of(WIDTH * 2),
+        "Damaged search index"
+    );
+    Ok(bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f16::from_le_bytes(*b))
+        .collect())
 }
 
-fn stamp(meta: &Metadata) -> Result<i64> {
+pub(super) fn stamp(meta: &Metadata) -> Result<i64> {
     let nanos = match meta.modified()?.duration_since(UNIX_EPOCH) {
         Ok(since) => i128::try_from(since.as_nanos())?,
         Err(before) => -i128::try_from(before.duration().as_nanos())?,
@@ -1975,7 +1522,7 @@ mod tests {
         let profile = ModelProfile::BalancedQ8;
         let mut index = Index::open(tmp.path(), profile, &root).unwrap();
         index
-            .checkpoint(&path, MediaKind::Text, true, CheckPolicy::default(), |s| {
+            .checkpoint(&path, MediaKind::Text, CheckPolicy::default(), |s| {
                 s.passage("first", || Ok(vec![1.; WIDTH]))?;
                 anyhow::bail!("Interrupted")
             })
@@ -1988,7 +1535,7 @@ mod tests {
         );
         let mut index = Index::open(tmp.path(), profile, &root).unwrap();
         let full = index
-            .checkpoint(&path, MediaKind::Text, true, CheckPolicy::default(), |s| {
+            .checkpoint(&path, MediaKind::Text, CheckPolicy::default(), |s| {
                 let (mut v, reused) =
                     s.passage("first", || panic!("completed passage re-encoded"))?;
                 assert!(reused);
@@ -2023,6 +1570,8 @@ mod tests {
         let mut index = Index::open(tmp.path(), ModelProfile::BalancedQ8, &root).unwrap();
         let saved = index.vectors(&path, |_| Ok(vec![1.; WIDTH])).unwrap();
         assert_eq!(saved.hit.modified, -10_000_000_000);
+        drop(index);
+        let mut index = Index::open(tmp.path(), ModelProfile::BalancedQ8, &root).unwrap();
         assert_eq!(
             index
                 .vectors(&path, |_| panic!("unchanged file was encoded"))
@@ -2085,12 +1634,12 @@ mod tests {
         for path in [&first, &second] {
             index.vectors(path, |_| Ok(vec![0.25; WIDTH])).unwrap();
         }
-        index.reconcile(KindFilter::All).unwrap();
+        index.reconcile().unwrap();
         drop(index);
         fs::remove_file(&first).unwrap();
         let mut index = Index::open(&store, profile, &root).unwrap();
         index.vectors(&second, |_| panic!("cached")).unwrap();
-        index.reconcile(KindFilter::All).unwrap();
+        index.reconcile().unwrap();
         drop(index);
         fs::remove_dir_all(&root).unwrap();
         let entries = Index::open(&store, profile, &root)
@@ -2101,29 +1650,6 @@ mod tests {
         assert_eq!(entries[0].hit.path, second);
         assert_eq!(entries[0].vectors, vec![f16::from_f32(0.25); WIDTH]);
     }
-    #[test]
-    fn a_completed_text_search_prunes_removed_text_and_keeps_unvisited_images() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("source");
-        fs::create_dir(&root).unwrap();
-        let store = tmp.path().join("indexes");
-        let picture = root.join("sea.png");
-        let text = root.join("sea.md");
-        let profile = ModelProfile::BalancedQ8;
-        let mut index = Index::open(&store, profile, &root).unwrap();
-        for file in [&picture, &text] {
-            fs::write(file, "waves").unwrap();
-            index.vectors(file, |_| Ok(vec![0.5; WIDTH])).unwrap();
-        }
-        drop(index);
-        fs::remove_file(text).unwrap();
-        let mut index = Index::open(&store, profile, &root).unwrap();
-        index.reconcile(KindFilter::Text).unwrap();
-        let remaining = index.cached().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].hit.path, picture);
-    }
-
     #[test]
     fn caches_complete_vectors_and_replaces_changed_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2177,6 +1703,7 @@ mod tests {
 #[cfg(test)]
 mod library_tests {
     use super::*;
+    use explorer::KindFilter;
 
     /// An index of `library`, holding a vector of each of these files, which
     /// it writes.
@@ -2209,7 +1736,7 @@ mod library_tests {
         for name in ["same.txt", "changed.txt", "gone.txt"] {
             index.keep_unread(&root.join(name)).unwrap();
         }
-        let mut removed = index.reconcile(KindFilter::All).unwrap();
+        let mut removed = index.reconcile().unwrap();
         removed.sort();
         let left = ["changed.txt", "gone.txt", "unlisted.txt"].map(|name| root.join(name));
         assert_eq!(removed, left);
@@ -2228,40 +1755,11 @@ mod library_tests {
         // Root reads through any permissions; there is nothing to test then.
         let out_of_reach = fs::symlink_metadata(&path).is_err();
         index.keep_unread(&path).unwrap();
-        let removed = index.reconcile(KindFilter::All).unwrap();
+        let removed = index.reconcile().unwrap();
         fs::set_permissions(&share, fs::Permissions::from_mode(0o755)).unwrap();
         if out_of_reach {
             assert_eq!(removed, Vec::<PathBuf>::new());
         }
-    }
-
-    #[test]
-    fn the_neighbour_graph_is_wanted_when_files_change_and_only_then() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (store, profile) = (tmp.path().join("store"), ModelProfile::BalancedQ8);
-        let (root, index) = indexed(tmp.path(), &["a.txt", "b.txt"]);
-        assert!(index.wants_graph(8).unwrap());
-        assert!(!index.wants_graph(1).unwrap(), "too many files");
-        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
-        write_neighbors(&store, profile, &root, &[(a.clone(), vec![(b, 0.9)])]).unwrap();
-        let index = reopened(index, tmp.path(), &root);
-        assert!(!index.wants_graph(8).unwrap(), "nothing new");
-        drop(index);
-
-        let (_, index) = indexed(tmp.path(), &["c.txt"]);
-        assert!(index.wants_graph(8).unwrap());
-        let stale = read_neighbors(&store, profile, &root, &a, 8).unwrap();
-        assert_eq!(stale, Vec::new(), "none rather than old ones");
-        // Files nothing like one another have a graph with nothing in it.
-        write_neighbors(&store, profile, &root, &[(a.clone(), Vec::new())]).unwrap();
-        let mut index = reopened(index, tmp.path(), &root);
-        assert!(!index.wants_graph(8).unwrap());
-
-        // Two of the three are gone when the next pass ends.
-        index.keep_unread(&a).unwrap();
-        index.keep_unread(&root.join("b.txt")).unwrap();
-        assert_eq!(index.reconcile(KindFilter::All).unwrap().len(), 1);
-        assert!(index.wants_graph(8).unwrap());
     }
 
     // macOS gives such a date back as the last one that is stored.
@@ -2285,7 +1783,7 @@ mod library_tests {
         let mut index = reopened(index, tmp.path(), &root);
         fs::rename(&root, tmp.path().join("away")).unwrap();
         index.keep_unread(&root.join("a.txt")).unwrap();
-        let removed = index.reconcile(KindFilter::All).unwrap();
+        let removed = index.reconcile().unwrap();
         assert_eq!(removed, Vec::<PathBuf>::new());
     }
 
@@ -2320,74 +1818,48 @@ mod library_tests {
     }
 
     #[test]
-    fn an_old_index_is_searchable_offline_and_migrates_without_reencoding() {
+    fn an_index_still_being_created_reads_as_empty() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("archive");
-        fs::create_dir(&root).unwrap();
-        let file = root.join("image.png");
-        fs::write(&file, "cached fixture").unwrap();
-        let profile = ModelProfile::FullBf16;
-        let store = tmp.path().join("store");
-        let db = index_path(&store, profile, &root);
-        fs::create_dir_all(db.parent().unwrap()).unwrap();
-        let legacy = Connection::open(db).unwrap();
-        legacy.execute_batch("CREATE TABLE files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,mtime INTEGER NOT NULL,vectors BLOB NOT NULL) WITHOUT ROWID").unwrap();
-        let meta = file.metadata().unwrap();
-        legacy
-            .execute(
-                "INSERT INTO files VALUES('image.png',?,?,?)",
-                params![
-                    i64::try_from(meta.len()).unwrap(),
-                    stamp(&meta).unwrap(),
-                    vec![0u8; WIDTH * 4]
-                ],
-            )
-            .unwrap();
-        drop(legacy);
-        assert!(
-            library_entries(&store, profile, &root, &root).unwrap()[0]
-                .hit
-                .is_image()
-        );
-        let mut writer = Index::open(&store, profile, &root).unwrap();
-        assert!(
-            writer
-                .vectors(&file, |_| panic!("legacy vectors were re-encoded"))
-                .unwrap()
-                .hit
-                .is_image()
-        );
-        assert_eq!(writer.cached().unwrap().len(), 1);
+        let (store, root) = (tmp.path(), tmp.path().join("library"));
+        let profile = ModelProfile::BalancedQ8;
+        let path = index_path(store, profile, &root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let created = Connection::open(&path).unwrap();
+        created.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        assert!(open_reader(store, profile, &root).unwrap().is_none());
     }
 
     #[test]
-    fn consecutive_scopes_of_the_same_kind_prune_independently() {
+    fn an_index_of_another_version_is_rebuilt() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
         let store = tmp.path().join("store");
         let profile = ModelProfile::BalancedQ8;
-        let folders = [root.join("album"), root.join("album-2")];
-        let mut db = Index::open(&store, profile, &root).unwrap();
-        for folder in &folders {
-            fs::create_dir_all(folder).unwrap();
-            let file = folder.join("old.txt");
-            fs::write(&file, "obsolete").unwrap();
-            db.vectors(&file, |_| Ok(vec![0.5; WIDTH])).unwrap();
-            fs::remove_file(&file).unwrap();
-        }
-        drop(db);
-        let mut db = Index::open(&store, profile, &root).unwrap();
-        for folder in &folders {
-            assert_eq!(
-                db.reconcile_scope(folder, KindFilter::All).unwrap(),
-                [folder.join("old.txt")]
-            );
-        }
-        assert!(db.cached().unwrap().is_empty());
+        let (root, index) = indexed(tmp.path(), &["a.txt"]);
+        drop(index);
+        let old = Connection::open(index_path(&store, profile, &root)).unwrap();
+        old.execute_batch(
+            "UPDATE index_meta SET value = '1' WHERE key = 'schema_version';
+             ALTER TABLE files DROP COLUMN media_kind;",
+        )
+        .unwrap();
+        drop(old);
+        assert!(
+            library_entries(&store, profile, &root, &root)
+                .unwrap()
+                .is_empty()
+        );
+        let (_, index) = indexed(tmp.path(), &["b.txt"]);
+        let paths: Vec<PathBuf> = index
+            .cached()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.hit.path)
+            .collect();
+        assert_eq!(paths, [root.join("b.txt")]);
     }
 
     #[test]
-    fn scoped_maintenance_keeps_siblings_and_reopens_an_image_with_no_extension() {
+    fn an_image_with_no_extension_is_still_one_when_its_folder_is_read() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         let album = root.join("album");
@@ -2401,17 +1873,10 @@ mod library_tests {
         let store = tmp.path().join("store");
         let mut db = Index::open(&store, profile, &root).unwrap();
         db.vectors(&sibling, |_| Ok(vec![1.; WIDTH])).unwrap();
-        drop(db);
-        let mut db = Index::open(&store, profile, &root).unwrap();
-        db.checkpoint(
-            &photo,
-            MediaKind::Image,
-            false,
-            CheckPolicy::default(),
-            |_| Ok(EncodedFile::vectors_only(vec![1.; WIDTH])),
-        )
+        db.checkpoint(&photo, MediaKind::Image, CheckPolicy::default(), |_| {
+            Ok(EncodedFile::vectors_only(vec![1.; WIDTH]))
+        })
         .unwrap();
-        db.reconcile_scope(&album, KindFilter::All).unwrap();
         drop(db);
         fs::remove_dir_all(&root).unwrap();
         let all = library_entries(&store, profile, &root, &root).unwrap();
@@ -2479,7 +1944,7 @@ mod library_tests {
         fs::remove_file(&drop_file).unwrap();
         let mut db = Index::open(&store, profile, &root).unwrap();
         db.vectors(&keep, |_| panic!("cached")).unwrap();
-        let removed = db.reconcile(KindFilter::All).unwrap();
+        let removed = db.reconcile().unwrap();
         assert_eq!(removed, vec![drop_file]);
     }
 
@@ -2567,7 +2032,7 @@ mod library_tests {
             ..CheckPolicy::default()
         };
         let mut db = Index::open(&store, profile, &root).unwrap();
-        db.checkpoint(&audio_path, MediaKind::Audio, true, policy, |source| {
+        db.checkpoint(&audio_path, MediaKind::Audio, policy, |source| {
             let (_file, cache) = source.into_parts();
             cache.store_digest(&digest_0[..], &vec![0.25; WIDTH])?;
             anyhow::bail!("Paused")
@@ -2584,7 +2049,7 @@ mod library_tests {
         // Pass 2: segment 0 is reused from SQLite checkpoint; segments 1..2 complete and commit.
         let mut db = Index::open(&store, profile, &root).unwrap();
         let entry = db
-            .checkpoint(&audio_path, MediaKind::Audio, true, policy, |source| {
+            .checkpoint(&audio_path, MediaKind::Audio, policy, |source| {
                 let (_file, cache) = source.into_parts();
                 let seg0 = cache
                     .cached_digest(&digest_0[..])?
@@ -2650,10 +2115,7 @@ mod library_tests {
             db.index_media_metadata_only(path, MediaKind::Audio)
                 .unwrap();
         }
-        assert_eq!(
-            db.reconcile(KindFilter::All).unwrap(),
-            std::slice::from_ref(&changed)
-        );
+        assert_eq!(db.reconcile().unwrap(), std::slice::from_ref(&changed));
         let entries = db.cached().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].hit.path, kept);
@@ -2687,13 +2149,9 @@ mod library_tests {
         fts::delete_text(&db.db, "scene.mkv").unwrap();
         drop(db);
         let mut db = Index::open(&store, profile, &root).unwrap();
-        db.checkpoint(
-            &path,
-            MediaKind::Video,
-            false,
-            CheckPolicy::default(),
-            |_| panic!("cache miss"),
-        )
+        db.checkpoint(&path, MediaKind::Video, CheckPolicy::default(), |_| {
+            panic!("cache miss")
+        })
         .unwrap();
         drop(db);
         let hits = fts::query_root(
@@ -2722,7 +2180,7 @@ mod library_tests {
         fs::write(&path, "obsolete").unwrap();
         db.vectors(&path, |_| Ok(vec![0.5; WIDTH])).unwrap();
         fs::write(&path, " ").unwrap();
-        db.checkpoint(&path, MediaKind::Text, true, CheckPolicy::default(), |_| {
+        db.checkpoint(&path, MediaKind::Text, CheckPolicy::default(), |_| {
             Ok(EncodedFile {
                 vectors: vec![0.2; WIDTH],
                 text: Some(" ".into()),
@@ -2762,7 +2220,7 @@ mod library_tests {
         let mut db = Index::open(&store, profile, &root).unwrap();
         db.index_media_metadata_only(&wav, MediaKind::Audio)
             .unwrap();
-        db.reconcile(KindFilter::All).unwrap();
+        db.reconcile().unwrap();
         drop(db);
 
         // No fake vector row was written, so installing the audio encoder later encodes it.
@@ -2801,11 +2259,11 @@ mod library_tests {
             media_vectors_enabled: true,
             ..CheckPolicy::default()
         };
-        for read_cached in [false, true, false] {
+        for _ in 0..2 {
             let mut index = Index::open(&store, profile, &root).unwrap();
             let mut encoded = false;
             let entry = index
-                .checkpoint(&clip, MediaKind::Video, read_cached, policy, |_| {
+                .checkpoint(&clip, MediaKind::Video, policy, |_| {
                     encoded = true;
                     Ok(EncodedFile::vectors_only(vec![0.25; WIDTH]))
                 })
@@ -2816,7 +2274,7 @@ mod library_tests {
     }
 
     #[test]
-    fn known_silent_and_oversized_soundtracks_do_not_rebuild_on_every_pass() {
+    fn soundtracks_that_will_never_be_heard_do_not_rebuild_on_every_pass() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("clips");
         fs::create_dir(&root).unwrap();
@@ -2829,13 +2287,14 @@ mod library_tests {
         for (name, soundtrack) in [
             ("silent.mp4", Soundtrack::Silent),
             ("large.mp4", Soundtrack::OverLimit),
+            ("undecodable.mp4", Soundtrack::Undecodable),
         ] {
             let path = root.join(name);
             fs::write(&path, b"fixture").unwrap();
             {
                 let mut index = Index::open(&store, profile, &root).unwrap();
                 index
-                    .checkpoint(&path, MediaKind::Video, true, policy, |_| {
+                    .checkpoint(&path, MediaKind::Video, policy, |_| {
                         Ok(EncodedFile {
                             soundtrack,
                             ..EncodedFile::vectors_only(vec![0.25; WIDTH])
@@ -2843,15 +2302,22 @@ mod library_tests {
                     })
                     .unwrap();
             }
-            for read_cached in [false, true] {
-                let mut index = Index::open(&store, profile, &root).unwrap();
-                let hit = index
-                    .checkpoint(&path, MediaKind::Video, read_cached, policy, |_| {
-                        panic!("unexpected rebuild for {name}")
-                    })
-                    .unwrap();
-                assert_eq!(hit.is_some(), read_cached);
-            }
+            let mut index = Index::open(&store, profile, &root).unwrap();
+            let warm = index.preload_warm().unwrap();
+            assert!(matches!(
+                index
+                    .probe_file(&path, MediaKind::Video, policy, &warm)
+                    .unwrap(),
+                ProbeOutcome::CachedHit
+            ));
+            drop(index);
+            let mut index = Index::open(&store, profile, &root).unwrap();
+            let hit = index
+                .checkpoint(&path, MediaKind::Video, policy, |_| {
+                    panic!("unexpected rebuild for {name}")
+                })
+                .unwrap();
+            assert!(hit.is_none());
         }
     }
 
@@ -2878,12 +2344,12 @@ mod library_tests {
         // Pass 1: index without Media module -> stores visual-only video (`audio_vec = 0`).
         {
             let mut db = Index::open(&store, profile, &root).unwrap();
-            db.checkpoint(&clip, MediaKind::Video, false, without_media, |_| {
+            db.checkpoint(&clip, MediaKind::Video, without_media, |_| {
                 clip_encodes += 1;
                 Ok(EncodedFile::vectors_only(vec![0.25; WIDTH]))
             })
             .unwrap();
-            db.checkpoint(&img, MediaKind::Image, false, without_media, |_| {
+            db.checkpoint(&img, MediaKind::Image, without_media, |_| {
                 img_encodes += 1;
                 Ok(EncodedFile::vectors_only(vec![0.5; WIDTH]))
             })
@@ -2894,7 +2360,7 @@ mod library_tests {
         // Pass 2: fresh build pass still without Media module -> hits cache (0 encodes).
         {
             let mut db = Index::open(&store, profile, &root).unwrap();
-            db.checkpoint(&clip, MediaKind::Video, false, without_media, |_| {
+            db.checkpoint(&clip, MediaKind::Video, without_media, |_| {
                 clip_encodes += 1;
                 Ok(EncodedFile::vectors_only(vec![0.25; WIDTH]))
             })
@@ -2908,7 +2374,7 @@ mod library_tests {
         {
             let mut db = Index::open(&store, profile, &root).unwrap();
             let upgraded = db
-                .checkpoint(&clip, MediaKind::Video, false, with_media, |_| {
+                .checkpoint(&clip, MediaKind::Video, with_media, |_| {
                     clip_encodes += 1;
                     Ok(EncodedFile {
                         soundtrack: Soundtrack::Indexed,
@@ -2917,7 +2383,7 @@ mod library_tests {
                 })
                 .unwrap();
             assert!(upgraded.is_some());
-            db.checkpoint(&img, MediaKind::Image, false, with_media, |_| {
+            db.checkpoint(&img, MediaKind::Image, with_media, |_| {
                 img_encodes += 1;
                 Ok(EncodedFile::vectors_only(vec![0.5; WIDTH]))
             })
@@ -2930,7 +2396,7 @@ mod library_tests {
         {
             let mut db = Index::open(&store, profile, &root).unwrap();
             let cached = db
-                .checkpoint(&clip, MediaKind::Video, false, with_media, |_| {
+                .checkpoint(&clip, MediaKind::Video, with_media, |_| {
                     clip_encodes += 1;
                     Ok(EncodedFile::vectors_only(vec![0.9; WIDTH]))
                 })
@@ -2987,7 +2453,7 @@ mod library_tests {
             (&photo, MediaKind::Image),
             (&clip, MediaKind::Video),
         ] {
-            db.checkpoint(path, kind, false, balanced, |_| {
+            db.checkpoint(path, kind, balanced, |_| {
                 Ok(EncodedFile {
                     soundtrack: Soundtrack::Silent,
                     ..EncodedFile::vectors_only(vec![0.25; WIDTH])
@@ -3003,41 +2469,39 @@ mod library_tests {
         let mut db = Index::open(&store, profile, &root).unwrap();
         let warm = db.preload_warm().unwrap();
         assert!(matches!(
-            db.probe_file(&note, MediaKind::Text, detailed, Some(&warm))
+            db.probe_file(&note, MediaKind::Text, detailed, &warm)
                 .unwrap(),
             ProbeOutcome::CachedHit
         ));
         assert!(matches!(
-            db.probe_file(&clip, MediaKind::Video, detailed, Some(&warm))
+            db.probe_file(&clip, MediaKind::Video, detailed, &warm)
                 .unwrap(),
             ProbeOutcome::CachedHit
         ));
         assert!(matches!(
-            db.probe_file(&photo, MediaKind::Image, detailed, Some(&warm))
+            db.probe_file(&photo, MediaKind::Image, detailed, &warm)
                 .unwrap(),
             ProbeOutcome::NeedsEncode(_)
         ));
 
         // Switching to Fast (70t) invalidates both photos and videos, while text stays warm.
         assert!(matches!(
-            db.probe_file(&note, MediaKind::Text, fast, Some(&warm))
-                .unwrap(),
+            db.probe_file(&note, MediaKind::Text, fast, &warm).unwrap(),
             ProbeOutcome::CachedHit
         ));
         assert!(matches!(
-            db.probe_file(&photo, MediaKind::Image, fast, Some(&warm))
+            db.probe_file(&photo, MediaKind::Image, fast, &warm)
                 .unwrap(),
             ProbeOutcome::NeedsEncode(_)
         ));
         assert!(matches!(
-            db.probe_file(&clip, MediaKind::Video, fast, Some(&warm))
-                .unwrap(),
+            db.probe_file(&clip, MediaKind::Video, fast, &warm).unwrap(),
             ProbeOutcome::NeedsEncode(_)
         ));
     }
 
     #[test]
-    fn persistent_decode_failure_skips_unchanged_file_and_retries_after_edit() {
+    fn a_stored_failure_skips_the_file_until_it_or_the_app_changes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("lib");
         let store = tmp.path().join("store");
@@ -3047,31 +2511,35 @@ mod library_tests {
 
         let profile = ModelProfile::BalancedQ8;
         let policy = CheckPolicy::default();
+        let probe = |db: &mut Index| {
+            let warm = db.preload_warm().unwrap();
+            db.probe_file(&broken, MediaKind::Image, policy, &warm)
+                .unwrap()
+        };
         let mut db = Index::open(&store, profile, &root).unwrap();
+        assert!(matches!(probe(&mut db), ProbeOutcome::NeedsEncode(_)));
         db.begin_batch().unwrap();
-        assert!(matches!(
-            db.probe_file(&broken, MediaKind::Image, policy, None)
-                .unwrap(),
-            ProbeOutcome::NeedsEncode(_)
-        ));
         db.record_failure(&broken, MediaKind::Image, "invalid png header")
             .unwrap();
         db.commit_batch().unwrap();
         drop(db);
 
         let mut db = Index::open(&store, profile, &root).unwrap();
-        let warm = db.preload_warm().unwrap();
         assert!(matches!(
-            db.probe_file(&broken, MediaKind::Image, policy, Some(&warm))
-                .unwrap(),
+            probe(&mut db),
             ProbeOutcome::CachedFailure(ref reason) if reason == "invalid png header"
         ));
+        db.db
+            .execute("UPDATE failed_files SET app_version = '0.0.1'", [])
+            .unwrap();
+        assert!(
+            matches!(probe(&mut db), ProbeOutcome::NeedsEncode(_)),
+            "another build may decode it"
+        );
+        db.record_failure(&broken, MediaKind::Image, "invalid png header")
+            .unwrap();
 
         fs::write(&broken, b"replaced with longer valid bytes").unwrap();
-        assert!(matches!(
-            db.probe_file(&broken, MediaKind::Image, policy, Some(&warm))
-                .unwrap(),
-            ProbeOutcome::NeedsEncode(_)
-        ));
+        assert!(matches!(probe(&mut db), ProbeOutcome::NeedsEncode(_)));
     }
 }

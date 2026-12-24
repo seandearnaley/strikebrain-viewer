@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use explorer::{Viewer, is_image_extension};
-use gpui_kit::{App, AppContext as _, Context, Resource, Window};
+use gpui_kit::{App, AppContext as _, Context, Window};
 
 use super::load::{self, Held, Loaded, Stamp};
+use super::related::{RelatedQuery, RelatedRail};
 use super::{Asked, AtlasView, CachedText, Content, File, Load, Showing, Stage, StorageView};
+use crate::search::slab_cache::MomentQuery;
 
 impl Stage {
     /// Follows the state: starts reading a new file, and redraws when the
@@ -33,6 +35,13 @@ impl Stage {
             self.link_task = None;
         }
         let was = std::mem::replace(&mut self.asked, asked);
+        let shows = |asked: Asked| {
+            let folder = asked.folder.is_some();
+            (asked.presenting, asked.gallery, asked.search, folder)
+        };
+        if shows(was) != shows(asked) || !self.shows_asked_file(cx) {
+            self.zoom.clear_crop();
+        }
         if asked.presenting || asked.search || asked.gallery || asked.folder.is_some() {
             self.close_find(false, window, cx);
         }
@@ -47,6 +56,11 @@ impl Stage {
                 .update(cx, |gallery, _| gallery.stop_audition());
         }
         self.sync_hidden_folder_views(was, asked, cx);
+        let is_file_view = !asked.search && !asked.gallery && asked.folder.is_none();
+        if !is_file_view {
+            self.images.update(cx, |images, cx| images.leave_stage(cx));
+            self.text_views.leave_images(cx);
+        }
         if asked.search {
             self.load = None;
             self.preload = None;
@@ -78,15 +92,9 @@ impl Stage {
                 self.focus_from_view(window, cx);
             }
         } else if asked.staged != was.staged || was.gallery || was.search {
-            if was.gallery || was.search {
-                let file = self.asked_file(cx).map(|file| file.path);
-                let same = file
-                    .zip(self.showing.as_ref())
-                    .is_some_and(|(file, showing)| file == showing.path);
-                if !same {
-                    self.content = Content::Blank;
-                    self.showing = None;
-                }
+            if (was.gallery || was.search) && !self.shows_asked_file(cx) {
+                self.content = Content::Blank;
+                self.showing = None;
             }
             self.start_load(window, cx);
         }
@@ -158,6 +166,12 @@ impl Stage {
         })
     }
 
+    fn shows_asked_file(&self, cx: &App) -> bool {
+        self.asked_file(cx)
+            .zip(self.showing.as_ref())
+            .is_some_and(|(file, showing)| file.path == showing.path)
+    }
+
     /// Reads the file asked for on the background executor, replacing any
     /// read still running.
     fn start_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,16 +241,16 @@ impl Stage {
                 {
                     shown.staged = file.staged;
                 }
+                self.refresh_pictures(cx);
                 self.reveal_fragment(window, cx);
                 self.reveal_match(window, cx);
                 self.reveal_seek(cx);
                 self.reveal_heatmap(cx);
-                return self.preload_neighbours(window, cx);
+                return self.preload_neighbours(cx);
             }
             Loaded::Image(stamp) => {
-                let resource = Resource::Path(Arc::clone(&file.path));
                 self.images.update(cx, |images, cx| {
-                    images.prepare(&resource, stamp, true, window, cx);
+                    images.prepare(&file.path, stamp, true, cx);
                 });
                 let showing = Showing::new(&file, Viewer::Image, Some(stamp));
                 (Content::Image(file, stamp.len()), showing)
@@ -247,14 +261,14 @@ impl Stage {
                 (Content::Audio(file), showing)
             }
             Loaded::Video { stamp, preview } => {
-                let start_ms = self.take_seek_for(&file.path, cx).unwrap_or(0);
+                let seek = self.take_seek_for(&file.path, cx);
                 self.video.update(cx, |video, cx| {
                     video.show(
                         Arc::clone(&file.path),
                         file.name.clone(),
                         stamp.len(),
                         *preview,
-                        start_ms,
+                        seek,
                         cx,
                     );
                 });
@@ -281,10 +295,6 @@ impl Stage {
                 (content, showing)
             }
         };
-        if !matches!(content, Content::Image(..)) {
-            self.images.update(cx, |images, _| images.leave_stage());
-            self.zoom.clear_crop();
-        }
         self.loads += 1;
         self.show(content, Some(showing), window, cx);
         self.reveal_fragment(window, cx);
@@ -292,7 +302,19 @@ impl Stage {
         self.reveal_seek(cx);
         self.reveal_heatmap(cx);
         self.sync_related(false, window, cx);
-        self.preload_neighbours(window, cx);
+        self.preload_neighbours(cx);
+    }
+
+    fn refresh_pictures(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.content, Content::Markdown(_)) {
+            self.text_views.refresh_images(cx);
+        }
+        let stamp = self.showing.as_ref().and_then(|showing| showing.stamp);
+        if let (Content::Image(shown, _), Some(stamp)) = (&self.content, stamp) {
+            self.images.update(cx, |images, cx| {
+                images.prepare(&shown.path, stamp, true, cx);
+            });
+        }
     }
 
     fn finish_audio_load(
@@ -303,32 +325,15 @@ impl Stage {
         cx: &mut Context<Self>,
     ) {
         let pending_seek = self.take_seek_for(&file.path, cx);
-        let start_ms = pending_seek.unwrap_or(0);
-        let reloaded_same = self
-            .showing
-            .as_ref()
-            .is_some_and(|showing| showing.path == file.path);
-        let keep_paused =
-            reloaded_same && pending_seek.is_none() && !self.audio.read(cx).is_playing();
         self.audio.update(cx, |audio, cx| {
-            if keep_paused {
-                audio.reload_paused(
-                    Arc::clone(&file.path),
-                    file.name.clone(),
-                    stamp.len(),
-                    decoded,
-                    cx,
-                );
-            } else {
-                audio.show(
-                    Arc::clone(&file.path),
-                    file.name.clone(),
-                    stamp.len(),
-                    decoded,
-                    start_ms,
-                    cx,
-                );
-            }
+            audio.show(
+                Arc::clone(&file.path),
+                file.name.clone(),
+                stamp.len(),
+                decoded,
+                pending_seek,
+                cx,
+            );
         });
     }
 
@@ -401,7 +406,7 @@ impl Stage {
 
     pub(super) fn sync_related(&mut self, force: bool, window: &Window, cx: &mut Context<Self>) {
         if !self.asked.related.is_open() {
-            self.related.update(cx, super::related::RelatedRail::clear);
+            self.related.update(cx, RelatedRail::clear);
             return;
         }
         let path: Option<Arc<Path>> = match &self.content {
@@ -412,52 +417,30 @@ impl Stage {
             | Content::Code(f) => Some(Arc::clone(&f.path)),
             Content::Blank | Content::Unsupported { .. } => self.asked_file(cx).map(|f| f.path),
         };
-        let query = super::related::RelatedQuery {
+        let query = RelatedQuery {
             store: self.search_store.clone(),
             profile: self.search_profile,
             roots: self.state.read(cx).root_folders(),
+            moment: self.moment_on_stage(cx),
         };
         self.related.update(cx, |rail, cx| {
             rail.sync(path, query, force, window, cx);
         });
     }
 
-    pub(super) fn sync_related_moment(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.asked.related.is_open() {
-            return;
-        }
-        let moment = match &self.content {
-            Content::Audio(_) => self
-                .audio
-                .read(cx)
-                .active_playback_ms()
-                .map(|(p, ms)| (p, crate::search::slab_cache::MomentQuery::TimeMs(ms))),
-            Content::Video(_) => self
-                .video
-                .read(cx)
-                .active_playback_ms()
-                .map(|(p, ms)| (p, crate::search::slab_cache::MomentQuery::TimeMs(ms))),
-            Content::Markdown(f) => {
-                let scroll = self.text_views.markdown_scroll(cx).as_f32();
-                let frac = (scroll / 2_400.0).clamp(0.0, 1.0);
-                Some((
-                    Arc::clone(&f.path),
-                    crate::search::slab_cache::MomentQuery::Fraction(frac),
-                ))
+    fn moment_on_stage(&self, cx: &App) -> Option<MomentQuery> {
+        let played = |file: &File, at: Option<(Arc<Path>, u64)>| {
+            at.filter(|(path, _)| *path == file.path)
+                .map(|(_, ms)| MomentQuery::TimeMs(ms))
+        };
+        match &self.content {
+            Content::Audio(file) => played(file, self.audio.read(cx).active_playback_ms()),
+            Content::Video(file) => played(file, self.video.read(cx).active_playback_ms()),
+            Content::Markdown(_) => {
+                Some(MomentQuery::Fraction(self.text_views.markdown_fraction(cx)))
             }
             _ => None,
-        };
-        let Some((path, moment)) = moment else {
-            return;
-        };
-        let query = super::related::RelatedQuery {
-            store: self.search_store.clone(),
-            profile: self.search_profile,
-            roots: self.state.read(cx).root_folders(),
-        };
-        self.related.update(cx, |rail, cx| {
-            rail.sync_moment(&path, moment, query, window, cx);
-        });
+        }
     }
 
     fn clear_heatmap(&mut self, cx: &mut Context<Self>) {
@@ -563,6 +546,12 @@ impl Stage {
         if !matches!(content, Content::Video(_)) {
             self.video.update(cx, super::video::VideoView::clear);
         }
+        if !matches!(content, Content::Image(..)) {
+            self.images.update(cx, |images, cx| images.leave_stage(cx));
+        }
+        if !matches!(content, Content::Markdown(_)) {
+            self.text_views.leave_images(cx);
+        }
         let same_view = match (&self.showing, &showing) {
             (Some(was), Some(now)) => was.same_view(now),
             _ => false,
@@ -591,7 +580,7 @@ impl Stage {
 
     /// Starts decoding the gallery images either side of the file on the
     /// stage, so ← and → find them ready.
-    fn preload_neighbours(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn preload_neighbours(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let Some(explorer) = state.explorer() else {
             return;
@@ -608,7 +597,7 @@ impl Stage {
             return;
         }
         let staged = self.asked.staged;
-        self.preload = Some(cx.spawn_in(window, async move |this, cx| {
+        self.preload = Some(cx.spawn(async move |this, cx| {
             let stamped: Vec<(Arc<Path>, Stamp)> = cx
                 .background_spawn(async move {
                     // A large picture is decoded only when asked for.
@@ -619,13 +608,13 @@ impl Stage {
                         .collect()
                 })
                 .await;
-            this.update_in(cx, |this, window, cx| {
+            this.update(cx, |this, cx| {
                 if this.asked.staged != staged {
                     return;
                 }
                 this.images.update(cx, |images, cx| {
                     for (path, stamp) in stamped {
-                        images.prepare(&Resource::Path(path), stamp, false, window, cx);
+                        images.prepare(&path, stamp, false, cx);
                     }
                 });
             })

@@ -1,18 +1,13 @@
 //! Saving and restoring a view by path: the open folders and the checked
 //! files as paths relative to a folder, which outlive the tree's ids.
 //!
-//! Two forms. [`Explorer::open_paths`] and [`Explorer::selected_paths`] list
-//! every path from the root, as do [`Explorer::restore_open`],
-//! [`Explorer::restore_selection`] and [`Explorer::restore_saved_selection`]
-//! and the snapshot's own `open_paths` and `selection`: in a joined tree
-//! those paths start with a top-level folder's name, so they cannot tell
-//! two folders of one name apart. The app saves and restores per folder,
-//! with [`ViewSnapshot::folders`] and [`Explorer::restore_folder`]. [`Explorer::snapshot`] copies the open folders
-//! and the checks out in constant time per word of bits, so a background
-//! thread can name them; its [`ViewSnapshot::folders`] gives each scanned
-//! folder's part, [`SavedFolder`], with its checks written compactly
-//! ([`SavedSelection`]): a folder whose every file is checked is one entry,
-//! so "select all" over a million files saves as one path.
+//! Each scanned folder is saved and restored on its own, so two folders of
+//! one name stay apart. [`Explorer::snapshot`] copies the open folders and
+//! the checks out in constant time per word of bits, so a background thread
+//! can name them; its [`ViewSnapshot::folders`] gives each folder's part,
+//! [`SavedFolder`], with its checks written compactly ([`SavedSelection`]): a
+//! folder whose every file is checked is one entry, so "select all" over a
+//! million files saves as one path. [`Explorer::restore_folder`] reads it.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -38,14 +33,6 @@ pub struct SavedSelection {
     pub folders: Vec<String>,
     /// The other checked files.
     pub files: Vec<String>,
-}
-
-impl SavedSelection {
-    /// Whether nothing is checked.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.files.is_empty()
-    }
 }
 
 /// One scanned folder's part of a saved view, by paths relative to it with
@@ -81,31 +68,6 @@ impl fmt::Debug for ViewSnapshot {
 }
 
 impl ViewSnapshot {
-    /// The tree the snapshot was taken of.
-    #[must_use]
-    pub fn tree(&self) -> &Arc<Tree> {
-        &self.tree
-    }
-
-    /// The stored open folders, as [`Explorer::open_paths`] lists them.
-    #[must_use]
-    pub fn open_paths(&self) -> Vec<String> {
-        open_paths(&self.tree, &self.open).collect()
-    }
-
-    /// The checked files, compactly: one entry for a folder whose every
-    /// file is checked, without its contents. Costs one entry per folder
-    /// that is partly checked, plus the entries written.
-    #[must_use]
-    pub fn selection(&self) -> SavedSelection {
-        let tree = &*self.tree;
-        let (folders, files) = compact(tree, &self.selection);
-        SavedSelection {
-            folders: folders.into_iter().map(|id| tree.path(id)).collect(),
-            files: files.into_iter().map(|id| tree.path(id)).collect(),
-        }
-    }
-
     /// Each scanned folder's open folders and checks, by paths relative to
     /// it, in id order: one entry per top-level folder of a joined tree,
     /// or the root's alone.
@@ -210,31 +172,7 @@ fn compact_from<'t>(
     }
 }
 
-/// The stored open folders among `open`, in id order.
-fn open_ids<'a>(tree: &'a Tree, open: &'a FixedBitSet) -> impl Iterator<Item = NodeId<'a>> + 'a {
-    open.ones()
-        .map(NodeId::from_index)
-        .filter(move |&id| id != NodeId::ROOT && tree.kind(id) == Kind::Dir)
-}
-
-/// The stored open folders among `open`, as relative paths in id order.
-fn open_paths<'a>(tree: &'a Tree, open: &'a FixedBitSet) -> impl Iterator<Item = String> + 'a {
-    open_ids(tree, open).map(move |id| tree.path(id))
-}
-
 impl Explorer {
-    /// The folders the user opened, as paths relative to the root with `/`
-    /// separators, in id order. Folders closed for a while under a filter
-    /// count as open: that state is temporary and not saved.
-    pub fn open_paths(&self) -> impl Iterator<Item = String> + '_ {
-        open_paths(&self.tree, &self.expanded)
-    }
-
-    /// The checked files, as paths relative to the root, in id order.
-    pub fn selected_paths(&self) -> impl Iterator<Item = String> + '_ {
-        self.selection.iter().map(|id| self.tree.path(id))
-    }
-
     /// The open folders and the checks, copied out for saving: two bit sets
     /// and the tree's `Arc`, so cheap enough for the UI thread at any size.
     #[must_use]
@@ -246,57 +184,17 @@ impl Explorer {
         }
     }
 
-    /// Opens exactly the folders at `paths`, as [`Explorer::open_paths`]
-    /// wrote them, and closes every other. A path that names nothing in this
-    /// tree, or names a file, is ignored.
-    pub fn restore_open<S: AsRef<str>>(&mut self, paths: impl IntoIterator<Item = S>) {
-        self.catch_up();
-        let mut open = FixedBitSet::with_capacity(self.tree.node_count());
-        for id in find_all(&self.tree, NodeId::ROOT, paths) {
-            if self.tree.kind(id) == Kind::Dir {
-                open.insert(id.index());
-            }
-        }
-        self.expanded = open;
-        self.rebuild_rows();
-    }
-
-    /// Checks exactly the files at `paths`, as [`Explorer::selected_paths`]
-    /// wrote them, and unchecks every other. A path that names nothing in
-    /// this tree, or names a folder, is ignored.
-    pub fn restore_selection<S: AsRef<str>>(&mut self, paths: impl IntoIterator<Item = S>) {
-        self.catch_up();
-        let mut checked = FixedBitSet::with_capacity(self.tree.node_count());
-        for id in find_all(&self.tree, NodeId::ROOT, paths) {
-            checked.insert(id.index());
-        }
-        self.selection = Selection::from_bits(&self.tree, checked);
-        self.forget_gallery();
-    }
-
-    /// Checks exactly what `saved` holds, as [`ViewSnapshot::selection`]
-    /// wrote it: every file in each of its folders, and each of its files.
-    /// Paths that name nothing in this tree, a file listed as a folder and
-    /// a folder listed as a file are ignored.
-    pub fn restore_saved_selection(&mut self, saved: &SavedSelection) {
-        self.catch_up();
-        let mut checked = FixedBitSet::with_capacity(self.tree.node_count());
-        check_saved(&self.tree, NodeId::ROOT, saved, &mut checked);
-        // Folder bits are dropped here, leaving the files.
-        self.selection = Selection::from_bits(&self.tree, checked);
-        self.forget_gallery();
-    }
-
     /// Restores one scanned folder's part of a saved view, as
     /// [`ViewSnapshot::folders`] wrote it, to the folder at `saved.path`:
-    /// opens exactly its open folders and checks exactly its checks, as
-    /// [`Explorer::restore_open`] and [`Explorer::restore_saved_selection`]
-    /// do, leaving every other folder as it is. Returns `false`, changing
-    /// nothing, when no folder of the tree is at that path.
+    /// opens exactly its open folders and checks exactly its checks, leaving
+    /// every other folder as it is. An entry that names nothing in this tree,
+    /// or a file where it should name a folder or the reverse, is ignored.
+    /// Returns `false`, changing nothing, when no folder of the tree is at
+    /// that path.
     pub fn restore_folder(&mut self, saved: &SavedFolder) -> bool {
         self.catch_up();
         let tree = Arc::clone(&self.tree);
-        let Some(top) = tree.folders().find(|&top| tree.abs_path(top) == saved.path) else {
+        let Some(top) = tree.folder_at(&saved.path) else {
             return false;
         };
         let range = tree.subtree(top);
@@ -338,20 +236,14 @@ fn check_saved(tree: &Tree, from: NodeId, saved: &SavedSelection, checked: &mut 
 }
 
 /// The nodes below `from` at `paths`: relative to it, `/`-separated, as
-/// [`Tree::path_from`] writes them; a trailing `/` is allowed. Paths that
-/// name no node, and `from`'s own `""`, are skipped. One walk down only the
-/// folders on the way to some path, looking each child's path up in a hash
-/// set, so the cost is the children of those folders, not a search per
-/// path.
-fn find_all<'t, S: AsRef<str>>(
-    tree: &'t Tree,
-    from: NodeId<'t>,
-    paths: impl IntoIterator<Item = S>,
-) -> Vec<NodeId<'t>> {
-    let paths: Vec<S> = paths.into_iter().collect();
+/// [`Tree::path_from`] writes them. Paths that name no node, and `from`'s
+/// own `""`, are skipped. One walk down only the folders on the way to some
+/// path, looking each child's path up in a hash set, so the cost is the
+/// children of those folders, not a search per path.
+fn find_all<'t>(tree: &'t Tree, from: NodeId<'t>, paths: &[String]) -> Vec<NodeId<'t>> {
     let wanted: HashSet<&str> = paths
         .iter()
-        .map(|path| path.as_ref().trim_end_matches('/'))
+        .map(String::as_str)
         .filter(|path| !path.is_empty())
         .collect();
     if wanted.is_empty() {

@@ -3,8 +3,11 @@
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Modifiers, TestAppContext};
 use viewer::keys::SelectAllFiles;
+use viewer::{AppState, StageView};
 
-use crate::{PROJECT, click, current, dispatch, node, open_app, press, row, stage_now, tree};
+use crate::{
+    PROJECT, click, current, dispatch, double_click, node, open_app, press, row, stage_now, tree,
+};
 
 #[gpui_kit::test]
 fn a_mixed_folder_completes_on_click(cx: &mut TestAppContext) {
@@ -147,7 +150,28 @@ fn enter_opens_the_focused_folder_and_then_its_child(cx: &mut TestAppContext) {
     }));
     press(cx, handle, "enter");
     assert_eq!(current(cx, &view), Some(first));
-    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 0);
+    assert_eq!(crate::read(cx, &view, AppState::selected_count), 0);
+}
+
+#[gpui_kit::test]
+fn a_click_enter_and_a_double_click_open_a_checked_file_the_same_way(cx: &mut TestAppContext) {
+    let (handle, view) = open_app(cx, tree(PROJECT));
+    let file10 = node(cx, &view, "file10.txt");
+    dispatch(cx, handle, SelectAllFiles);
+    for how in ["click", "enter", "double-click"] {
+        match how {
+            "click" => click(cx, handle, row(file10)),
+            "enter" => press(cx, handle, "enter"),
+            _ => double_click(cx, handle, row(file10)),
+        }
+        assert_eq!(current(cx, &view), Some(file10), "{how}");
+        let shown = crate::read(cx, &view, AppState::stage_view);
+        assert_eq!(shown, StageView::File, "{how}");
+        let place = crate::read(cx, &view, AppState::position);
+        assert_eq!(place, Some((7, 8)), "{how}");
+        crate::state(cx, &view).update(cx, AppState::go_back);
+        assert!(crate::read(cx, &view, AppState::shows_gallery), "{how}");
+    }
 }
 
 #[gpui_kit::test]
@@ -242,8 +266,8 @@ fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut Te
         assert_eq!(window.find(row(readme)).checked(), Some(true));
     })
     .unwrap();
-    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 2);
-    assert!(crate::read(cx, &view, viewer::AppState::shows_gallery));
+    assert_eq!(crate::read(cx, &view, AppState::selected_count), 2);
+    assert!(crate::read(cx, &view, AppState::shows_gallery));
 
     // ⌘/Ctrl-clicking a checked row unchecks it cleanly.
     cx.update_window(handle, |_, window, cx| {
@@ -252,7 +276,7 @@ fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut Te
         assert_eq!(window.find(row(file2)).checked(), Some(true));
     })
     .unwrap();
-    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 1);
+    assert_eq!(crate::read(cx, &view, AppState::selected_count), 1);
 
     // Click an anchor row, then Shift-click to check the entire visible range.
     click(cx, handle, "clear-selection");
@@ -264,7 +288,7 @@ fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut Te
         assert_eq!(window.find(row(readme)).checked(), Some(true));
     })
     .unwrap();
-    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 3);
+    assert_eq!(crate::read(cx, &view, AppState::selected_count), 3);
 
     // Shift-click across an expanded folder checks only visible children inside the range.
     click(cx, handle, "clear-selection");
@@ -276,5 +300,5 @@ fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut Te
         assert_eq!(window.find(row(b)).checked(), Some(false));
     })
     .unwrap();
-    assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 1);
+    assert_eq!(crate::read(cx, &view, AppState::selected_count), 1);
 }

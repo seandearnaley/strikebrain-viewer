@@ -15,11 +15,7 @@
 //!
 //! Document links navigate the viewer. Web and mail links use their system handlers.
 //!
-//! An image in the Markdown view loads from the file's own folder when its
-//! address is a relative path, as it would on a code host; a `data:` address
-//! carries its own image. Any other address is left to GPUI's loader, which
-//! fetches nothing: the app has no HTTP client, so a file cannot make it
-//! call out.
+//! The Markdown view's images come from `stage/document_images.rs`.
 //!
 //! The Markdown view is the text view's own scrolling mode, which lays out
 //! only the blocks on screen: laying out every block each frame took 23 ms
@@ -27,19 +23,20 @@
 //! column of readable width, so its scrollbar sits at the column's edge;
 //! the wheel over the margins either side scrolls the column too.
 
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Copy, Editor, EditorState, GutterStyle, SelectAll};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, Entity, Image, ImageFormat, ImageSource,
-    IntoElement, ListOffset, ListState, MouseButton, ParentElement as _, Pixels, Rems, Role,
-    SharedString, SharedUri, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    Window, div, point, prelude::*, px,
+    App, AppContext as _, ClickEvent, Context, Entity, ImageSource, IntoElement, ListOffset,
+    ListState, MouseButton, ParentElement as _, Pixels, Rems, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, point,
+    prelude::*, px,
 };
 
+use super::document_images::DocumentImages;
 use super::load::Stamp;
 
 /// How far ↑ and ↓ scroll: 40 px, a browser's arrow step.
@@ -95,6 +92,7 @@ pub(crate) struct TextViews {
     pub(super) markdown_source: SharedString,
     code_holds: Option<Holds>,
     markdown_holds: Option<Holds>,
+    pub(super) images: Entity<DocumentImages>,
     /// Whether the code view shows prose: wrapped, with no line numbers.
     code_prose: bool,
 }
@@ -123,6 +121,7 @@ impl TextViews {
             markdown,
             code_holds: None,
             markdown_holds: None,
+            images: cx.new(DocumentImages::new),
             markdown_source: SharedString::default(),
             code_prose: false,
         }
@@ -187,6 +186,7 @@ impl TextViews {
         text: &SharedString,
         cx: &mut Context<T>,
     ) {
+        self.images.update(cx, |images, cx| images.open(path, cx));
         let holds = Holds {
             path: Arc::clone(path),
             stamp,
@@ -200,6 +200,14 @@ impl TextViews {
             markdown.set_text(text, cx);
             markdown.list_state().scroll_to(ListOffset::default());
         });
+    }
+
+    pub(super) fn refresh_images<T: 'static>(&self, cx: &mut Context<T>) {
+        self.images.update(cx, DocumentImages::refresh);
+    }
+
+    pub(super) fn leave_images<T: 'static>(&self, cx: &mut Context<T>) {
+        self.images.update(cx, |images, cx| images.leave_stage(cx));
     }
 
     /// Scrolls the code view.
@@ -325,6 +333,11 @@ impl TextViews {
         });
     }
 
+    pub(super) fn markdown_fraction(&self, cx: &App) -> f32 {
+        let list = self.markdown.read(cx).list_state();
+        share_scrolled(self.markdown_scroll(cx), list.max_offset_for_scrollbar().y)
+    }
+
     /// Selects and scrolls the code viewer directly to `snippet`'s matched
     /// byte span (or line start when `match_len == 0`).
     pub(super) fn jump_to_code_match<T: 'static>(
@@ -386,8 +399,8 @@ impl TextViews {
         stage: gpui_kit::WeakEntity<super::Stage>,
     ) -> impl IntoElement {
         let markdown = self.markdown.clone();
-        let file = self.markdown_holds.as_ref().map(|holds| holds.path.clone());
-        let source = file.clone();
+        let source = self.markdown_holds.as_ref().map(|holds| holds.path.clone());
+        let images = self.images.clone();
         div()
             .id("stage-markdown")
             .test_support()
@@ -424,8 +437,10 @@ impl TextViews {
                         }
                     })
                     .image_source(move |url| {
-                        let folder = file.as_deref().and_then(Path::parent);
-                        image_source(folder, url)
+                        let (images, url) = (images.clone(), url.clone());
+                        ImageSource::from(move |window: &mut Window, cx: &mut App| {
+                            images.update(cx, |images, cx| images.draw(&url, window, cx))
+                        })
                     })
                     // In place of the language label the Kit puts in each
                     // code block's corner: the stage adds no words of its
@@ -437,6 +452,14 @@ impl TextViews {
                     .px_8()
                     .pt_6(),
             )
+    }
+}
+
+fn share_scrolled(down: Pixels, farthest: Pixels) -> f32 {
+    if farthest > px(0.) {
+        (down / farthest).clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -494,89 +517,6 @@ fn is_web_or_mail(url: &str) -> bool {
     })
 }
 
-fn image_source(folder: Option<&Path>, url: &SharedUri) -> ImageSource {
-    if let Some(image) = data_url_image(url) {
-        return ImageSource::Image(image);
-    }
-    match folder.zip(relative_path(url)) {
-        Some((folder, path)) => {
-            let direct = folder.join(path);
-            if !direct.exists()
-                && path.contains('%')
-                && let Some(decoded) = percent_decode_utf8(path)
-                && let Some(safe) = relative_path(&decoded)
-            {
-                let candidate = folder.join(safe);
-                if candidate.exists() {
-                    return candidate.into();
-                }
-            }
-            direct.into()
-        }
-        None => url.clone().into(),
-    }
-}
-
-fn percent_decode_utf8(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = hex_nibble(bytes[i + 1]);
-            let lo = hex_nibble(bytes[i + 2]);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
-}
-
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// The path in `url` when it is a relative one: no scheme, no leading `/`
-/// (a code host reads that from the repository's root, which a file does
-/// not know), and something before any `?query` or `#fragment`. The path is
-/// taken as written: `%20` is not turned into a space.
-///
-/// Nor a leading `\`: on Windows `\\host\share` names another computer, and
-/// opening a file there signs in to it.
-fn relative_path(url: &str) -> Option<&str> {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let first = path.split('/').next().unwrap_or(path);
-    let stays_below = Path::new(path).components().all(|part| {
-        matches!(
-            part,
-            Component::Normal(_) | Component::CurDir | Component::ParentDir
-        )
-    });
-    (!path.is_empty() && !path.starts_with(['/', '\\']) && !first.contains(':') && stays_below)
-        .then_some(path)
-}
-
-/// The image a `data:` URL carries, as the Kit decodes one when no image
-/// source is set. `None` for any other URL and for one that is not an image
-/// GPUI can decode.
-fn data_url_image(url: &str) -> Option<Arc<Image>> {
-    let data = data_url::DataUrl::process(url).ok()?;
-    let mime = data.mime_type();
-    let format = ImageFormat::from_mime_type(&format!("{}/{}", mime.type_, mime.subtype))?;
-    let (bytes, _fragment) = data.decode_to_vec().ok()?;
-    Some(Arc::new(Image::from_bytes(format, bytes)))
-}
-
 /// Moves a list's scroll offset by `delta` (negative is down the text),
 /// stopping at its top and its end.
 fn scroll_list(list: &ListState, delta: Pixels) {
@@ -588,78 +528,19 @@ fn scroll_list(list: &ListState, delta: Pixels) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use super::{STEP, Scroll, image_source, is_prose, is_web_or_mail, relative_path};
-    use gpui_kit::{ImageFormat, ImageSource, Pixels, Resource, SharedUri, px};
+    use super::{STEP, Scroll, is_prose, is_web_or_mail, share_scrolled};
+    use gpui_kit::{Pixels, px};
 
     #[test]
-    fn only_a_relative_path_is_read_from_the_files_folder() {
-        for (url, path) in [
-            ("banner.webp", "banner.webp"),
-            ("assets/readme/banner.webp", "assets/readme/banner.webp"),
-            ("./a.png", "./a.png"),
-            ("../shared/a.png", "../shared/a.png"),
-            ("a.png?raw=true", "a.png"),
-            ("a.svg#dark", "a.svg"),
-            ("notes/12:30.png", "notes/12:30.png"),
-        ] {
-            assert_eq!(relative_path(url), Some(path), "{url}");
+    fn half_way_down_is_half_whatever_the_height() {
+        for farthest in [300., 2_400., 30_000.] {
+            let shares = [0., 0.5, 1., 1.1].map(|share| {
+                let down = px(farthest * share);
+                share_scrolled(down, px(farthest))
+            });
+            assert_eq!(shares, [0., 0.5, 1., 1.], "{farthest} px");
         }
-        for url in [
-            "https://example.com/a.png",
-            "file:///etc/a.png",
-            "data:image/png;base64,iVBORw0KGgo=",
-            "/assets/a.png",
-            r"\\host\share\a.png",
-            r"\a.png",
-            "//host/share/a.png",
-            "#heading",
-            "?raw=true",
-            "",
-        ] {
-            assert_eq!(relative_path(url), None, "{url}");
-        }
-    }
-
-    #[test]
-    fn a_markdown_image_comes_from_the_folder_its_own_data_or_nowhere() {
-        let folder = Some(Path::new("/repo/docs"));
-        let source = |folder, url: &str| image_source(folder, &SharedUri::from(url.to_owned()));
-
-        let ImageSource::Resource(Resource::Path(path)) = source(folder, "img/a.png?raw=true")
-        else {
-            panic!("a relative path loads from a file");
-        };
-        assert_eq!(&*path, Path::new("/repo/docs/img/a.png"));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let spaced = tmp.path().join("my photo.png");
-        std::fs::write(&spaced, b"x").unwrap();
-        let ImageSource::Resource(Resource::Path(decoded)) =
-            source(Some(tmp.path()), "my%20photo.png")
-        else {
-            panic!("percent-encoded relative image resolves when decoded path exists");
-        };
-        assert_eq!(&*decoded, spaced.as_path());
-
-        let ImageSource::Image(image) = source(folder, "data:image/png;base64,iVBORw0KGgo=") else {
-            panic!("a data URL carries its image");
-        };
-        assert_eq!(image.format(), ImageFormat::Png);
-        assert_eq!(image.bytes(), b"\x89PNG\r\n\x1a\n");
-
-        // Left to GPUI's loader, which has no HTTP client to fetch with.
-        for (folder, url) in [
-            (folder, "https://example.com/a.png"),
-            (folder, "/etc/a.png"),
-            (None, "a.png"),
-        ] {
-            assert!(
-                matches!(source(folder, url), ImageSource::Resource(Resource::Uri(_))),
-                "{url}"
-            );
-        }
+        assert_eq!(share_scrolled(px(0.), px(0.)), 0.);
     }
 
     #[test]

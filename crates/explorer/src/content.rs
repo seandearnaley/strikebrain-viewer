@@ -23,19 +23,19 @@ pub enum Viewer {
 
 /// Extensions shown as images and passed by the Images kind. Lowercase,
 /// without the dot.
-pub const IMAGE_EXTENSIONS: [&str; 12] = [
+const IMAGE_EXTENSIONS: [&str; 12] = [
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg",
 ];
 
 /// Extensions decoded as audio and passed by the Audio kind. Lowercase,
 /// without the dot.
-pub const AUDIO_EXTENSIONS: [&str; 9] = [
+const AUDIO_EXTENSIONS: [&str; 9] = [
     "wav", "aif", "aiff", "flac", "mp3", "ogg", "m4a", "opus", "aac",
 ];
 
 /// Extensions decoded as video and passed by the Video kind. Lowercase,
 /// without the dot.
-pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "mkv", "webm", "m4v"];
+const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "mkv", "webm", "m4v"];
 
 /// Extensions of formats that are not text and not shown as images, audio, or
 /// video, in alphabetical order: images the stage does not decode, legacy video
@@ -45,7 +45,7 @@ pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "mkv", "webm", "m4v"];
 /// Brainstrike's list, without its search-index and lock-file entries
 /// (`Cargo.lock` is text). Extensions that are often text, such as `obj`
 /// (Wavefront meshes) and `dat`, are left to the NUL test in [`viewer_for`].
-pub const BINARY_EXTENSIONS: &[&str] = &[
+const BINARY_EXTENSIONS: &[&str] = &[
     "7z", "a", "arw", "avi", "avif", "bin", "br", "bz2", "class", "cr2", "db", "dll", "dmg", "dng",
     "doc", "docx", "dylib", "eot", "exe", "flv", "gz", "heic", "heif", "iso", "jar", "lz4", "lzma",
     "nef", "o", "odp", "ods", "odt", "otf", "pdf", "ppt", "pptx", "psd", "pyc", "rar", "raw", "so",
@@ -85,16 +85,6 @@ pub fn is_binary_extension(ext: &str) -> bool {
         .any(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// How the stage shows the file called `name` whose first bytes are `head`
-/// (up to [`HEAD_LEN`]; fewer for a shorter file). Recognized media signatures
-/// take precedence over extensions. Otherwise a media extension selects a
-/// decoder. A NUL byte in `head` or a known binary extension then means
-/// [`Viewer::Unsupported`], `md` and `markdown` are [`Viewer::Markdown`], and
-/// any other text is [`Viewer::Code`]. Extensions match in any case. The
-/// stage's own limits, such as the largest text file it opens, are applied
-/// by the stage.
-///
-/// Learning exercise: Sean may rewrite this body; the tests below define it.
 const CAMERA_RAW_EXTENSIONS: [&str; 5] = ["arw", "cr2", "dng", "nef", "raw"];
 
 fn is_camera_raw_extension(ext: &str) -> bool {
@@ -103,6 +93,16 @@ fn is_camera_raw_extension(ext: &str) -> bool {
         .any(|e| e.eq_ignore_ascii_case(ext))
 }
 
+/// How the stage shows the file called `name` whose first bytes are `head`
+/// (up to [`HEAD_LEN`]; fewer for a shorter file). A camera RAW extension is
+/// [`Viewer::Unsupported`]. Otherwise recognized media signatures come first,
+/// then a media extension selects a decoder. A NUL byte in `head` or a known
+/// binary extension then means [`Viewer::Unsupported`], `md` and `markdown`
+/// are [`Viewer::Markdown`], and any other text is [`Viewer::Code`].
+/// Extensions match in any case. The stage's own limits, such as the largest
+/// text file it opens, are applied by the stage.
+///
+/// Learning exercise: Sean may rewrite this body; the tests below define it.
 #[must_use]
 pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     let ext = extension_of(name);

@@ -1,9 +1,8 @@
 //! The state file's format: private serde types, so the rest of the app
-//! sees only `Saved`. Version 2 holds a list of folders; version 1, from
-//! before several folders, still loads, as one folder.
+//! sees only `Saved`.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use explorer::{Direction, KindFilter, SavedFolder, SavedSelection, Sort, SortKey};
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, px, size};
@@ -16,8 +15,7 @@ use crate::search::{
 use crate::state::StageView;
 use crate::theme::Appearance;
 
-/// The schema version written. Version 1 is still read.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 fn enum_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -47,12 +45,10 @@ where
     }
 }
 
-/// Version 2: every folder with its own open folders and checks; the file
-/// on the stage and the top row by their paths on disk; which of the
-/// stage's views showed, `file` in a file saved before the gallery;
-/// whether the explorer was hidden, `false` in a file saved before it
-/// could hide; whether to check for updates automatically, `true` in a
-/// file saved before updates, and when a check last found the app up to date.
+fn checks_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct StateFile {
@@ -60,21 +56,16 @@ struct StateFile {
     folders: Vec<FolderFile>,
     show_ignored: bool,
     current: Option<PathBuf>,
-    // An optional field lets older version-2 readers keep the rest of the session.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    current_folder: Option<PathBuf>,
-    #[serde(default, deserialize_with = "enum_or_default")]
-    file_navigation: FileNavigation,
-    #[serde(default, deserialize_with = "enum_or_default")]
-    view: ViewFile,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
+    view: StageView,
+    #[serde(deserialize_with = "enum_or_default")]
     folder_layout: crate::FolderLayout,
     #[serde(skip_serializing_if = "Option::is_none")]
     tile_size: Option<f32>,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     tile_crop: crate::TileCrop,
     query: String,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     kind: KindFile,
     sort: SortFile,
     first_visible_row: Option<PathBuf>,
@@ -83,26 +74,25 @@ struct StateFile {
     window: Option<WindowFile>,
     #[serde(default = "checks_updates")]
     check_updates: bool,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     content_indexing: IndexingMode,
     #[serde(
-        default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "opt_enum_or_none"
     )]
     model_profile: Option<ModelProfile>,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     compute_mode: ComputeMode,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     media_indexing: MediaIndexing,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     vision_detail: VisionDetail,
     last_update_check: Option<u64>,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     appearance: Appearance,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     smart_views: Vec<SmartViewFile>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     concepts: Vec<ConceptFile>,
 }
 
@@ -112,9 +102,9 @@ struct ConceptFile {
     id: String,
     name: String,
     positives: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     negatives: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     weights: Vec<f32>,
     bias: f32,
 }
@@ -123,7 +113,7 @@ struct ConceptFile {
 #[serde(default)]
 struct SeedFile {
     path: PathBuf,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     polarity: SeedPolarity,
 }
 
@@ -133,15 +123,15 @@ struct SmartViewFile {
     id: String,
     name: String,
     query: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     seeds: Vec<SeedFile>,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     kind: KindFile,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<PathBuf>,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     mode: SearchMode,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     sensitivity: Sensitivity,
 }
 
@@ -153,34 +143,12 @@ enum IndexingMode {
     OnDemand,
 }
 
-/// A file saved before updates checks for them.
-fn checks_updates() -> bool {
-    true
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct FolderFile {
     root: PathBuf,
     expanded: Vec<String>,
     selected: SelectionFile,
-}
-
-/// Version 1: one folder, and every path relative to it.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct StateFileV1 {
-    root: Option<PathBuf>,
-    show_ignored: bool,
-    expanded: Vec<String>,
-    selected: SelectionFile,
-    current: Option<String>,
-    query: String,
-    kind: KindFile,
-    sort: SortFile,
-    first_visible_row: Option<String>,
-    explorer_width: Option<f32>,
-    window: Option<WindowFile>,
 }
 
 #[derive(Deserialize)]
@@ -206,28 +174,12 @@ enum KindFile {
     Text,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum FileNavigation {
-    #[default]
-    Checked,
-    Folder,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ViewFile {
-    #[default]
-    File,
-    Gallery,
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SortFile {
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     key: KeyFile,
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     direction: DirectionFile,
 }
 
@@ -250,7 +202,7 @@ enum DirectionFile {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WindowFile {
-    #[serde(default, deserialize_with = "enum_or_default")]
+    #[serde(deserialize_with = "enum_or_default")]
     state: WindowStateFile,
     x: f32,
     y: f32,
@@ -268,11 +220,14 @@ enum WindowStateFile {
     Fullscreen,
 }
 
+/// Whether JSON can hold `path`. One it cannot would fail the whole save, so
+/// it is left out.
+fn utf8(path: &Path) -> bool {
+    path.to_str().is_some()
+}
+
 pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
     let view = &saved.view;
-    // JSON holds no path that is not UTF-8, and one would fail the whole
-    // save: it is left out.
-    let utf8 = |path: &PathBuf| path.to_str().is_some();
     let file = StateFile {
         version: VERSION,
         folders: view
@@ -289,28 +244,14 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
             })
             .collect(),
         show_ignored: view.show_ignored,
-        current: view
-            .current
-            .clone()
-            .filter(|path| utf8(path) && view.view != StageView::Folder),
-        current_folder: view
-            .current
-            .clone()
-            .filter(|path| utf8(path) && view.view == StageView::Folder),
-        file_navigation: if view.view == StageView::FolderFile {
-            FileNavigation::Folder
-        } else {
-            FileNavigation::Checked
+        current: view.current.clone().filter(|path| utf8(path)),
+        view: match view.view {
+            StageView::Search => StageView::File,
+            shown => shown,
         },
         folder_layout: view.folder_layout,
         tile_size: view.tile_size.filter(|size| size.is_finite()),
         tile_crop: view.tile_crop,
-        view: match view.view {
-            StageView::File | StageView::Folder | StageView::FolderFile | StageView::Search => {
-                ViewFile::File
-            }
-            StageView::Gallery => ViewFile::Gallery,
-        },
         query: view.query.clone(),
         kind: kind_file(view.kind),
         sort: SortFile {
@@ -324,7 +265,7 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
                 Direction::Descending => DirectionFile::Descending,
             },
         },
-        first_visible_row: view.top_row.clone().filter(utf8),
+        first_visible_row: view.top_row.clone().filter(|path| utf8(path)),
         explorer_width: saved.explorer_width.filter(|width| width.is_finite()),
         explorer_hidden: saved.explorer_hidden,
         window: saved.window.as_ref().and_then(window_file),
@@ -349,7 +290,6 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
 fn encode_smart_views(views: &[SavedSmartView]) -> Vec<SmartViewFile> {
     views
         .iter()
-        .filter(|v| v.has_criteria())
         .map(|view| SmartViewFile {
             id: view.id.clone(),
             name: view.name.clone(),
@@ -357,22 +297,22 @@ fn encode_smart_views(views: &[SavedSmartView]) -> Vec<SmartViewFile> {
             seeds: view
                 .seeds
                 .iter()
-                .filter(|seed| seed.path.is_absolute())
+                .filter(|seed| seed.path.is_absolute() && utf8(&seed.path))
                 .map(|seed| SeedFile {
                     path: seed.path.clone(),
                     polarity: seed.polarity,
                 })
                 .collect(),
             kind: kind_file(view.kind),
-            scope: view.scope.clone().filter(|p| p.is_absolute()),
+            scope: view.scope.clone().filter(|p| p.is_absolute() && utf8(p)),
             mode: view.mode,
             sensitivity: view.sensitivity,
         })
+        .filter(|file| !file.query.trim().is_empty() || !file.seeds.is_empty())
         .collect()
 }
 
 fn encode_concepts(concepts: &[SavedConcept]) -> Vec<ConceptFile> {
-    let utf8 = |path: &PathBuf| path.to_str().is_some();
     concepts
         .iter()
         .filter(|c| c.has_examples())
@@ -430,21 +370,11 @@ fn window_file(window: &SavedWindow) -> Option<WindowFile> {
 /// non-positive size) are dropped.
 pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
     let Versioned { version } = serde_json::from_slice(bytes).ok()?;
-    let file = match version {
-        VERSION => serde_json::from_slice(bytes).ok()?,
-        1 => from_version_1(serde_json::from_slice(bytes).ok()?),
-        _ => return None,
-    };
+    if version != VERSION {
+        return None;
+    }
+    let file: StateFile = serde_json::from_slice(bytes).ok()?;
     let absolute = |path: Option<PathBuf>| path.filter(|path| path.is_absolute());
-    let folder = absolute(file.current_folder);
-    let stage = match file.view {
-        ViewFile::File if folder.is_some() => StageView::Folder,
-        ViewFile::File if matches!(file.file_navigation, FileNavigation::Folder) => {
-            StageView::FolderFile
-        }
-        ViewFile::File => StageView::File,
-        ViewFile::Gallery => StageView::Gallery,
-    };
     let view = SavedView {
         folders: file
             .folders
@@ -460,7 +390,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
             })
             .collect(),
         show_ignored: file.show_ignored,
-        current: folder.or_else(|| absolute(file.current)),
+        current: absolute(file.current),
         query: file.query,
         kind: kind_filter(file.kind),
         sort: Sort {
@@ -475,7 +405,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
             },
         },
         top_row: absolute(file.first_visible_row),
-        view: stage,
+        view: file.view,
         folder_layout: file.folder_layout,
         tile_size: file
             .tile_size
@@ -590,55 +520,6 @@ fn decode_smart_views(views: Vec<SmartViewFile>) -> Vec<SavedSmartView> {
             })
         })
         .collect()
-}
-
-/// A version 1 file as version 2: its folder, open as a folder added is,
-/// and its paths made absolute. A relative root is dropped, with the
-/// paths relative to it.
-fn from_version_1(file: StateFileV1) -> StateFile {
-    let root = file.root.filter(|root| root.is_absolute());
-    let under = |path: Option<String>| Some(root.as_ref()?.join(path?));
-    StateFile {
-        version: VERSION,
-        current: under(file.current),
-        current_folder: None,
-        file_navigation: FileNavigation::Checked,
-        view: ViewFile::File,
-        folder_layout: crate::FolderLayout::default(),
-        tile_size: None,
-        tile_crop: crate::TileCrop::default(),
-        first_visible_row: under(file.first_visible_row),
-        folders: root
-            .iter()
-            .map(|root| FolderFile {
-                root: root.clone(),
-                expanded: std::iter::once(String::new())
-                    .chain(file.expanded.iter().cloned())
-                    .collect(),
-                selected: SelectionFile {
-                    folders: file.selected.folders.clone(),
-                    files: file.selected.files.clone(),
-                },
-            })
-            .collect(),
-        show_ignored: file.show_ignored,
-        query: file.query,
-        kind: file.kind,
-        sort: file.sort,
-        explorer_width: file.explorer_width,
-        explorer_hidden: false,
-        window: file.window,
-        check_updates: checks_updates(),
-        content_indexing: IndexingMode::Automatic,
-        model_profile: None,
-        compute_mode: ComputeMode::Auto,
-        media_indexing: MediaIndexing::Enabled,
-        vision_detail: VisionDetail::Balanced,
-        last_update_check: None,
-        appearance: Appearance::System,
-        smart_views: Vec::new(),
-        concepts: Vec::new(),
-    }
 }
 
 const fn kind_file(kind: KindFilter) -> KindFile {

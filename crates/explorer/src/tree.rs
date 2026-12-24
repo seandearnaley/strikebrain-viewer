@@ -145,6 +145,12 @@ pub struct Tree {
     child_start: Vec<u32>,
     /// Every folder's children, in canonical order.
     child_ids: Vec<NodeId<'static>>,
+    folder_sizes: OnceLock<FolderSizes>,
+}
+
+struct FolderSizes {
+    largest_read: u64,
+    not_yet_read: Vec<NodeId<'static>>,
 }
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
@@ -264,7 +270,7 @@ impl Tree {
     /// named after the file, at `path`, with its size. Joined with folders,
     /// it is a top-level file: a file opened without its folder.
     #[must_use]
-    pub fn file(path: &Path, size: u64) -> Self {
+    pub(crate) fn file(path: &Path, size: u64) -> Self {
         let name = path
             .file_name()
             .unwrap_or(path.as_os_str())
@@ -313,7 +319,10 @@ impl Tree {
     /// The top-level folder at `path`, exactly: one of [`Tree::folders`].
     #[must_use]
     pub fn folder_at(&self, path: &Path) -> Option<NodeId<'_>> {
-        self.folders().find(|&top| self.abs_path(top) == path)
+        self.folders
+            .iter()
+            .find(|folder| folder.path == path)
+            .map(|folder| folder.top)
     }
 
     /// The top node of the scanned folder holding `id`. `None` for the root
@@ -365,7 +374,7 @@ impl Tree {
 
     /// The node's native OS name, preserving non-UTF-8 bytes when present.
     #[must_use]
-    pub fn native_name(&self, id: NodeId) -> &OsStr {
+    pub(crate) fn native_name(&self, id: NodeId) -> &OsStr {
         if !self.native_names.is_empty()
             && let Ok(ix) = self
                 .native_names
@@ -408,7 +417,7 @@ impl Tree {
 
     /// Levels below the root; the root is 0.
     #[must_use]
-    pub fn depth(&self, id: NodeId) -> u16 {
+    pub(crate) fn depth(&self, id: NodeId) -> u16 {
         self.depth[id.index()]
     }
 
@@ -452,6 +461,30 @@ impl Tree {
         self.folders.iter().try_fold(0_u64, |sum, folder| {
             Some(sum.saturating_add(self.display_size(folder.top)?))
         })
+    }
+
+    /// The largest [`Tree::display_size`] among [`Tree::folders`], or 0. Only
+    /// the first call passes over every folder: sizes once read stay.
+    pub(crate) fn largest_folder_size(&self) -> u64 {
+        let known = self.folder_sizes.get_or_init(|| {
+            let mut largest_read = 0;
+            let mut not_yet_read = Vec::new();
+            for folder in &self.folders {
+                match folder.sizes.get().and_then(|sizes| sizes.first()) {
+                    Some(&size) => largest_read = largest_read.max(size),
+                    None => not_yet_read.push(folder.top),
+                }
+            }
+            FolderSizes {
+                largest_read,
+                not_yet_read,
+            }
+        });
+        known
+            .not_yet_read
+            .iter()
+            .filter_map(|&top| self.display_size(top))
+            .fold(known.largest_read, u64::max)
     }
 
     #[cfg(target_os = "macos")]
@@ -605,7 +638,7 @@ impl Tree {
 
     /// One bit per node, set for files and symlinks.
     #[must_use]
-    pub fn files(&self) -> &FixedBitSet {
+    pub(crate) fn files(&self) -> &FixedBitSet {
         &self.files
     }
 

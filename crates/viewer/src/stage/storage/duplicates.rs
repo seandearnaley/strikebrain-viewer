@@ -6,12 +6,12 @@
 //! provides non-destructive review actions (`Open in Viewer`, `Check Redundant`,
 //! `Reveal in Finder`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use explorer::format_storage_size;
+use explorer::format_size;
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
@@ -21,16 +21,18 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _,
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, IntoElement, ObjectFit, ParentElement as _, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, SvgRenderer,
-    Task, TestSupportExt as _, UniformListScrollHandle, Window, div, img, prelude::*, px,
-    uniform_list,
+    TestSupportExt as _, UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
 };
 
-use super::{IndexedFiles, StorageTab, StorageView};
+use super::charts::ClearFilterFn;
+use super::{IndexedFiles, NoFiles, StorageTab, StorageView, file_name, render_no_files};
 use crate::menus::REVEAL;
 use crate::row::file_icon;
+use crate::search::diff::is_as_indexed;
 use crate::search::graph::{
     DuplicateGroup, DuplicateMember, DuplicateSensitivity, detect_near_duplicates,
 };
+use crate::search::slab::CentroidItem;
 use crate::stage::Load;
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
@@ -43,21 +45,54 @@ const DUP_ROW_HEIGHT: f32 = 54.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DuplicatesKey {
     files: IndexedFiles,
+    disk_rev: u64,
     sensitivity: DuplicateSensitivity,
+}
+
+struct GroupsOnDisk {
+    groups: Vec<DuplicateGroup>,
+    modified_when_compared: HashMap<PathBuf, i64>,
+}
+
+impl GroupsOnDisk {
+    /// The near-duplicates among the files that are on disk as they were
+    /// indexed. Only members of a group are looked up.
+    fn find(items: &[CentroidItem], threshold: f32, stop: &AtomicBool) -> Self {
+        let mut groups = detect_near_duplicates(items, threshold, stop);
+        let members: HashSet<&Path> = groups
+            .iter()
+            .flat_map(|group| &group.members)
+            .map(|member| member.path.as_path())
+            .collect();
+        let on_disk: Vec<CentroidItem> = items
+            .iter()
+            .filter(|item| members.contains(item.path.as_path()))
+            .take_while(|_| !stop.load(Ordering::Relaxed))
+            .filter(|item| is_as_indexed(&item.path, item.size, item.modified))
+            .cloned()
+            .collect();
+        if on_disk.len() < members.len() {
+            groups = detect_near_duplicates(&on_disk, threshold, stop);
+        }
+        let modified = on_disk.into_iter().map(|item| (item.path, item.modified));
+        Self {
+            groups,
+            modified_when_compared: modified.collect(),
+        }
+    }
 }
 
 /// Owned state for the Perceptual Near-Duplicates tab inside [`StorageView`].
 pub(super) struct DuplicatesState {
     pub(super) sensitivity: DuplicateSensitivity,
-    pub(super) loading: bool,
     pub(super) groups: Vec<DuplicateGroup>,
+    modified_when_compared: Arc<HashMap<PathBuf, i64>>,
+    no_files: Option<NoFiles>,
     pub(super) selected_group: usize,
     pub(super) selected_candidate: usize,
     pub(super) scroll: UniformListScrollHandle,
-    loaded_key: Option<DuplicatesKey>,
-    index_rev: u64,
-    gen_id: u64,
-    task: Option<Task<()>>,
+    key: Option<DuplicatesKey>,
+    search: Option<Load>,
     thumbs: Thumbs,
     disk_cache: Option<Arc<DiskCache>>,
     thumb_loads: HashMap<Arc<Path>, Load>,
@@ -68,15 +103,14 @@ impl DuplicatesState {
     pub(super) fn new(disk_cache: Option<Arc<DiskCache>>, svg: SvgRenderer) -> Self {
         Self {
             sensitivity: DuplicateSensitivity::default(),
-            loading: false,
             groups: Vec::new(),
+            modified_when_compared: Arc::default(),
+            no_files: None,
             selected_group: 0,
             selected_candidate: 1,
             scroll: UniformListScrollHandle::new(),
-            loaded_key: None,
-            index_rev: 0,
-            gen_id: 0,
-            task: None,
+            key: None,
+            search: None,
             thumbs: Thumbs::with_budget(LOUPE_THUMB_BYTES),
             disk_cache,
             thumb_loads: HashMap::new(),
@@ -84,8 +118,15 @@ impl DuplicatesState {
         }
     }
 
-    pub(super) fn invalidate_index(&mut self) {
-        self.index_rev = self.index_rev.wrapping_add(1);
+    pub(super) fn stop_search(&mut self) {
+        if self.search.take().is_some() {
+            self.key = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn search_stop(&self) -> Option<Arc<AtomicBool>> {
+        self.search.as_ref().map(|search| Arc::clone(&search.stop))
     }
 
     pub(super) fn drain_thumbs(&mut self) -> Vec<Arc<gpui_kit::RenderImage>> {
@@ -109,70 +150,63 @@ impl DuplicatesState {
         }
         (self.groups.len(), redundant, reclaimable)
     }
-
-    pub(super) fn all_redundant_paths(&self) -> Vec<PathBuf> {
-        let redundant = self.groups.iter().flat_map(DuplicateGroup::redundant);
-        redundant.map(|member| member.path.clone()).collect()
-    }
 }
 
 impl StorageView {
     pub(super) fn ensure_duplicates_loaded(&mut self, cx: &mut Context<Self>) {
-        let Some(files) = self.indexed_files(self.duplicates.index_rev, cx) else {
+        let Some(files) = self.indexed_files(cx) else {
             return;
         };
         let sensitivity = self.duplicates.sensitivity;
-        let key = DuplicatesKey { files, sensitivity };
-        if self.duplicates.loaded_key.as_ref() == Some(&key) {
+        let key = DuplicatesKey {
+            files,
+            disk_rev: self.disk_rev,
+            sensitivity,
+        };
+        let was = self.duplicates.key.as_ref();
+        if was == Some(&key) {
             return;
         }
         // Groups of other files, or by another measure, are not this tab's:
         // "Check All Redundant" acts on what it holds.
-        let stands =
-            self.duplicates.loaded_key.as_ref().is_some_and(|was| {
-                was.sensitivity == sensitivity && key.files.is_newer(&was.files)
-            });
-        if !stands {
+        if !was.is_some_and(|was| was.sensitivity == sensitivity && key.files.is_newer(&was.files))
+        {
             self.duplicates.groups.clear();
+            self.duplicates.no_files = None;
             self.focused_index = None;
-        }
-        self.duplicates.loaded_key = Some(key.clone());
-        self.duplicates.gen_id += 1;
-        let gen_id = self.duplicates.gen_id;
-        let Some(store) = self.search_store.clone() else {
-            self.duplicates.loading = false;
-            self.duplicates.groups.clear();
-            self.duplicates.task = None;
+        } else if self.duplicates.search.is_some() {
             return;
-        };
-        self.duplicates.loading = true;
-        self.duplicates.task = Some(cx.spawn(async move |this, cx| {
-            let groups = cx
-                .background_spawn(async move {
-                    detect_near_duplicates(&key.files.load(&store), sensitivity.threshold())
-                })
-                .await;
-            let _alive = this.update(cx, |this, cx| {
-                if this.duplicates.gen_id == gen_id {
-                    this.duplicates.loading = false;
-                    this.duplicates.task = None;
-                    this.install_duplicates(groups);
-                    cx.notify();
-                }
-            });
-        }));
+        }
+        self.duplicates.key = Some(key.clone());
+        self.duplicates.search = Some(self.search_index(
+            move |store, stop| {
+                let items = key.files.load(store)?;
+                Ok(GroupsOnDisk::find(&items, sensitivity.threshold(), stop))
+            },
+            |this, found, _| {
+                this.duplicates.search = None;
+                this.install_duplicates(found);
+            },
+            cx,
+        ));
     }
 
-    /// Shows `groups`, the group being reviewed still selected if it is
-    /// among them.
-    fn install_duplicates(&mut self, groups: Vec<DuplicateGroup>) {
+    /// Shows the groups `found`, the one being reviewed still selected if it
+    /// is among them.
+    fn install_duplicates(&mut self, found: Result<GroupsOnDisk, NoFiles>) {
         let duplicates = &mut self.duplicates;
+        duplicates.no_files = found.as_ref().err().copied();
+        let (groups, modified) = found.map_or_else(
+            |_| (Vec::new(), HashMap::new()),
+            |found| (found.groups, found.modified_when_compared),
+        );
         let was = duplicates.groups.get(duplicates.selected_group);
         let found = was.and_then(|was| {
             let keeper = &was.keeper.path;
             groups.iter().position(|group| group.keeper.path == *keeper)
         });
         duplicates.groups = groups;
+        duplicates.modified_when_compared = Arc::new(modified);
         if found.is_none() {
             duplicates.selected_candidate = 1;
         }
@@ -182,6 +216,48 @@ impl StorageView {
         }
     }
 
+    /// Ticks what the keepers of `groups` stand for, where the keeper and the
+    /// file are both still on disk as they were compared and the sidebar
+    /// lists the keeper.
+    fn check_redundant(&self, groups: Vec<DuplicateGroup>, cx: &Context<Self>) {
+        let modified = Arc::clone(&self.duplicates.modified_when_compared);
+        cx.spawn(async move |this, cx| {
+            let asked: usize = groups.iter().map(|group| group.redundant().count()).sum();
+            let kept = cx
+                .background_spawn(async move {
+                    let holds = |member: &DuplicateMember| {
+                        let modified = modified.get(&member.path);
+                        modified.is_some_and(|at| is_as_indexed(&member.path, member.size, *at))
+                    };
+                    let kept = groups.into_iter().filter(|group| holds(&group.keeper));
+                    kept.map(|group| {
+                        let redundant = group.redundant().filter(|member| holds(member));
+                        let redundant = redundant.map(|member| member.path.clone());
+                        (group.keeper.path.clone(), redundant.collect())
+                    })
+                    .collect::<Vec<(PathBuf, Vec<PathBuf>)>>()
+                })
+                .await;
+            let _alive = this.update(cx, |this, cx| {
+                if kept.iter().map(|(_, files)| files.len()).sum::<usize>() < asked {
+                    this.disk_rev += 1;
+                    cx.notify();
+                }
+                this.state.update(cx, |state, cx| {
+                    let Some(tree) = state.explorer().map(explorer::Explorer::tree) else {
+                        return;
+                    };
+                    let listed = kept
+                        .into_iter()
+                        .filter(|(keeper, _)| tree.find_abs(keeper).is_some());
+                    let redundant: Vec<PathBuf> = listed.flat_map(|(_, files)| files).collect();
+                    state.check_paths_in_folder(&redundant, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn set_duplicate_sensitivity(
         &mut self,
         sensitivity: DuplicateSensitivity,
@@ -189,7 +265,6 @@ impl StorageView {
     ) {
         if self.duplicates.sensitivity != sensitivity {
             self.duplicates.sensitivity = sensitivity;
-            self.ensure_duplicates_loaded(cx);
             cx.notify();
         }
     }
@@ -228,9 +303,7 @@ impl StorageView {
                         .icon(Icons::Copy)
                         .label("Check All Redundant")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let paths = this.duplicates.all_redundant_paths();
-                            this.state
-                                .update(cx, |s, cx| s.check_paths_in_folder(&paths, cx));
+                            this.check_redundant(this.duplicates.groups.clone(), cx);
                         })),
                 )
             })
@@ -238,11 +311,14 @@ impl StorageView {
 
     pub(super) fn render_duplicates_tab(
         &mut self,
+        on_clear_filter: ClearFilterFn,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.ensure_duplicates_loaded(cx);
-        if self.duplicates.loading && self.duplicates.groups.is_empty() {
+        if let Some(why) = self.duplicates.no_files {
+            return render_no_files(why, "No indexed files in this folder", on_clear_filter, cx);
+        }
+        if self.duplicates.search.is_some() && self.duplicates.groups.is_empty() {
             return render_duplicates_loading(cx);
         }
         if self.duplicates.groups.is_empty() {
@@ -348,7 +424,7 @@ impl StorageView {
                 let count_badge: SharedString = format!("×{}", group.members.len()).into();
                 let meta: SharedString = format!(
                     "{pct}% match · {} reclaimable",
-                    format_storage_size(group.reclaimable_bytes)
+                    format_size(group.reclaimable_bytes)
                 )
                 .into();
                 let hover = theme
@@ -463,8 +539,6 @@ impl StorageView {
                 }))
         });
 
-        let redundant_paths: Vec<PathBuf> = group.redundant().map(|m| m.path.clone()).collect();
-
         let keeper_card =
             Self::render_loupe_card("loupe-keeper", &group.keeper, keeper_look, root, None, cx);
         let candidate_card = Self::render_loupe_card(
@@ -472,7 +546,7 @@ impl StorageView {
             candidate,
             cand_look,
             root,
-            Some((group.keeper.size, redundant_paths)),
+            Some(group),
             cx,
         );
 
@@ -498,7 +572,7 @@ impl StorageView {
         member: &DuplicateMember,
         look: Option<Look>,
         root: Option<&Path>,
-        candidate_extra: Option<(u64, Vec<PathBuf>)>,
+        candidate_of: Option<&DuplicateGroup>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -516,8 +590,8 @@ impl StorageView {
         } else {
             theme.warning
         };
-        let size_line = loupe_size_line(member, &ext, candidate_extra.as_ref().map(|(s, _)| *s));
-        let actions = render_loupe_actions(member, candidate_extra.map(|(_, paths)| paths), cx);
+        let size_line = loupe_size_line(member, &ext, candidate_of.map(|group| group.keeper.size));
+        let actions = render_loupe_actions(member, candidate_of, cx);
 
         v_flex()
             .id(id)
@@ -710,7 +784,7 @@ fn render_duplicates_summary(
     let summary_text: SharedString = format!(
         "{group_count} {} · {redundant_count} redundant · {} reclaimable",
         if group_count == 1 { "group" } else { "groups" },
-        format_storage_size(reclaimable),
+        format_size(reclaimable),
     )
     .into();
     h_flex()
@@ -761,26 +835,22 @@ fn loupe_size_line(member: &DuplicateMember, ext: &str, keeper_size: Option<u64>
     if let Some(keeper_size) = keeper_size {
         let delta = match member.size.cmp(&keeper_size) {
             std::cmp::Ordering::Less => {
-                format!("−{}", format_storage_size(keeper_size - member.size))
+                format!("−{}", format_size(keeper_size - member.size))
             }
             std::cmp::Ordering::Greater => {
-                format!("+{}", format_storage_size(member.size - keeper_size))
+                format!("+{}", format_size(member.size - keeper_size))
             }
             std::cmp::Ordering::Equal => "Same size".to_owned(),
         };
-        format!(
-            "{ext_upper} · {} ({delta})",
-            format_storage_size(member.size)
-        )
-        .into()
+        format!("{ext_upper} · {} ({delta})", format_size(member.size)).into()
     } else {
-        format!("{ext_upper} · {}", format_storage_size(member.size)).into()
+        format!("{ext_upper} · {}", format_size(member.size)).into()
     }
 }
 
 fn render_loupe_actions(
     member: &DuplicateMember,
-    redundant: Option<Vec<PathBuf>>,
+    candidate_of: Option<&DuplicateGroup>,
     cx: &Context<StorageView>,
 ) -> impl IntoElement + use<> {
     let open_path = member.path.clone();
@@ -807,16 +877,14 @@ fn render_loupe_actions(
                     this.open_file(&open_path, cx);
                 })),
         )
-        .when_some(redundant, |row, redundant| {
+        .when_some(candidate_of.cloned(), |row, group| {
             row.child(
                 Button::new("loupe-check-redundant")
                     .xsmall()
                     .primary()
                     .label("Check Redundant")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.update(cx, |s, cx| {
-                            s.check_paths_in_folder(&redundant, cx);
-                        });
+                        this.check_redundant(vec![group.clone()], cx);
                     })),
             )
         })
@@ -843,7 +911,7 @@ fn render_loupe_preview(look: Option<Look>, ext: &str, cx: &App) -> AnyElement {
             .into_any_element(),
         Some(Look::Video { frames, .. }) if !frames.is_empty() => div()
             .size_full()
-            .bg(gpui_kit::black().opacity(0.85))
+            .bg(crate::theme::video_backdrop())
             .flex()
             .items_center()
             .justify_center()
@@ -886,14 +954,6 @@ fn render_loupe_preview(look: Option<Look>, ext: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn file_name(path: &Path) -> SharedString {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-        .into()
-}
-
 fn file_ext(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
@@ -905,8 +965,67 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 
+    use crate::stage::storage::tests::Dashboard;
     use crate::testing::{Indexed, along, node_at};
     use crate::{FolderLayout, Session, StageView};
+
+    fn two_pairs(cx: &mut TestAppContext) -> Dashboard {
+        let dashboard = Dashboard::open(
+            cx,
+            &[
+                ("shot_0.png", along(0, 1, 1.0)),
+                ("shot_1.jpg", along(0, 1, 0.99)),
+                ("wave_0.png", along(2, 3, 1.0)),
+                ("wave_1.jpg", along(2, 3, 0.99)),
+            ],
+        );
+        dashboard.click_tab(cx, 3);
+        dashboard
+    }
+
+    fn check_all(dashboard: &Dashboard, cx: &mut TestAppContext) -> [bool; 2] {
+        dashboard.click(cx, "duplicates-check-all");
+        ["shot_1.jpg", "wave_1.jpg"].map(|name| dashboard.is_ticked(cx, name))
+    }
+
+    #[gpui_kit::test]
+    fn the_last_copy_is_not_redundant_once_its_keeper_is_gone(cx: &mut TestAppContext) {
+        let dashboard = two_pairs(cx);
+        std::fs::remove_file(dashboard.files.root.join("shot_0.png")).unwrap();
+        dashboard.state(cx, crate::AppState::refresh);
+        cx.run_until_parked();
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 1, "one pair is left");
+        });
+        assert_eq!(check_all(&dashboard, cx), [false, true]);
+    }
+
+    #[gpui_kit::test]
+    fn a_click_looks_at_the_disk_before_it_ticks(cx: &mut TestAppContext) {
+        let dashboard = two_pairs(cx);
+        std::fs::remove_file(dashboard.files.root.join("shot_0.png")).unwrap();
+        assert_eq!(check_all(&dashboard, cx), [false, true]);
+    }
+
+    #[gpui_kit::test]
+    fn a_file_with_other_content_than_was_compared_is_not_redundant(cx: &mut TestAppContext) {
+        let dashboard = two_pairs(cx);
+        for changed in ["shot_1.jpg", "wave_0.png"] {
+            std::fs::write(dashboard.files.root.join(changed), "something else").unwrap();
+        }
+        assert_eq!(check_all(&dashboard, cx), [false, false]);
+    }
+
+    #[gpui_kit::test]
+    fn nothing_is_ticked_for_a_keeper_the_sidebar_does_not_list(cx: &mut TestAppContext) {
+        let dashboard = two_pairs(cx);
+        let rules = dashboard.files.root.join(".gitignore");
+        std::fs::create_dir(dashboard.files.root.join(".git")).unwrap();
+        std::fs::write(rules, "shot_0.png\n").unwrap();
+        dashboard.state(cx, crate::AppState::refresh);
+        cx.run_until_parked();
+        assert_eq!(check_all(&dashboard, cx), [false, true]);
+    }
 
     #[gpui_kit::test]
     fn only_files_that_match_the_keeper_are_ticked_as_redundant(cx: &mut TestAppContext) {

@@ -6,14 +6,15 @@
 //!
 //! Each watcher runs on its own thread and sends what it sees into a
 //! channel. A task on the UI thread waits for the first change, lets more
-//! arrive for 150 ms on GPUI's timer, then asks the engine, off the UI
-//! thread, whether any of them is something a new scan of that folder would
-//! show ([`explorer::changes_matter`]). Changes the ignore rules hide (a
-//! build's `target/`, `node_modules/`, `.git/`) stop there, as does a
-//! folder's own change of times, which Windows reports beside each entry
-//! added to it or taken from it. Anything else rescans that folder alone,
-//! as Refresh does, and its new tree carries checks, open folders, the
-//! stage and focus across by path.
+//! arrive for a while on GPUI's timer (`adaptive_window`: longer the more
+//! rescans follow each other), then asks the engine, off the UI thread,
+//! whether any of them is something a new scan of that folder would show
+//! ([`explorer::changes_matter`]). Changes the ignore rules hide (a
+//! build's `target/`, `node_modules/`, `.git/` but for its own exclude
+//! file) stop there, as does a folder's own change of times, which Windows
+//! reports beside each entry added to it or taken from it. Anything else
+//! rescans that folder alone, as Refresh does, and its new tree carries
+//! checks, open folders, the stage and focus across by path.
 //!
 //! Changes that arrive while a folder's first scan runs wait for its tree
 //! and are judged against it, so a busy ignored folder never forces a
@@ -36,7 +37,7 @@ use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Wa
 use super::AppState;
 use super::scan::os_message;
 
-/// How long changes gather after the first before they are looked at.
+/// How long changes gather after the first before they are looked at, at least.
 const WINDOW: Duration = Duration::from_millis(150);
 
 const MAX_WINDOW: Duration = Duration::from_millis(2000);
@@ -110,11 +111,8 @@ impl AppState {
     }
 
     /// Something changed on disk under every folder: rescan each, as its
-    /// watcher would ask.
+    /// watcher would ask. A probe for tests of live refresh.
     pub fn disk_changed(&mut self, cx: &mut Context<Self>) {
-        if self.has_pending_opens() {
-            self.pending_opens.rescan = true;
-        }
         let keys: Vec<u64> = self.folders.iter().map(|folder| folder.key).collect();
         for key in keys {
             self.folder_changed(key, cx);

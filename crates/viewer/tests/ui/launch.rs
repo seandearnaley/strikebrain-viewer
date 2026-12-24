@@ -210,10 +210,10 @@ fn a_folder_added_around_open_folders_takes_them_in(cx: &mut TestAppContext) {
         ]
     );
     let checked = read(cx, &view, |state| {
-        state
-            .explorer()
-            .unwrap()
-            .selected_paths()
+        let explorer = state.explorer().unwrap();
+        explorer
+            .gallery()
+            .map(|file| explorer.tree().path(file))
             .collect::<Vec<_>>()
     });
     assert_eq!(checked, [format!("{}/one/a.txt", name_of(dir.path()))]);

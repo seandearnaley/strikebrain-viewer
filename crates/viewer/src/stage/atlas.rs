@@ -6,7 +6,7 @@
 //! - `QuadTree`-accelerated frustum culling, hover hit-testing, and camera pan/zoom
 //! - Semantic level-of-detail transition from modality-encoded vector glyphs to GPU-painted
 //!   decoded thumbnails (`window.paint_image`) on zoom-in
-//! - Optional live Hover Audio Scrub through the shared [`AudioEngine`]
+//! - Optional audition of the sound under the pointer through the shared [`AudioEngine`]
 //! - Live side inspector with nearest-neighbor camera jump and viewer actions
 
 mod canvas;
@@ -40,8 +40,8 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, hsla, point, px,
 };
 
-use crate::audio::AudioEngine;
-use crate::explorer_panel::IndexEvent;
+use crate::audio::{AudioEngine, Audition};
+use crate::explorer_panel::{IndexEvent, grouped};
 use crate::persist::{SavedSeed, SavedSmartView};
 use crate::search::atlas::{AtlasFrame, AtlasLayout, AtlasNode, Point2D, build_or_load_atlas};
 use crate::search::{
@@ -67,6 +67,7 @@ const ZOOM_STEP: f32 = 1.35;
 /// In-memory thumbnail budget for Atlas detail tiles and inspector previews:
 /// 64 MB, some 250 pictures on a 2x display. Files past it keep their glyphs.
 const ATLAS_THUMB_BYTES: usize = 64 * 1024 * 1024;
+const HOVER_REST: Duration = Duration::from_millis(100);
 /// The box, in logical pixels, that a detail tile's picture is read for.
 const DETAIL_THUMB_PX: f32 = 128.0;
 /// The same for the picture in the inspector and the Hover Peek card.
@@ -207,6 +208,12 @@ struct AtlasKey {
     index_rev: u64,
 }
 
+impl AtlasKey {
+    fn is_of_same_files(&self, other: &Self) -> bool {
+        (&self.scope, &self.roots, self.profile) == (&other.scope, &other.roots, other.profile)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DragState {
     pub start: Point<Pixels>,
@@ -240,6 +247,42 @@ struct Shown {
 pub(super) struct DriftState {
     pub(super) enabled: bool,
     pub(super) slider: Entity<SliderState>,
+    _moved: Subscription,
+}
+
+impl DriftState {
+    fn new(cx: &mut Context<AtlasView>) -> Self {
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.005)
+                .default_value(1.0)
+        });
+        let moved = cx.subscribe(&slider, |_, _, event: &SliderEvent, cx| {
+            if matches!(event, SliderEvent::Change(_)) {
+                cx.notify();
+            }
+        });
+        Self {
+            enabled: false,
+            slider,
+            _moved: moved,
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "a slider picks no nanosecond of a span of months"
+)]
+fn date_at(first: i64, last: i64, share: f32) -> i64 {
+    if share >= 1.0 {
+        return last;
+    }
+    let span = (last - first) as f64;
+    first.saturating_add((span * f64::from(share.max(0.0))).round() as i64)
 }
 
 /// Interactive GPU-native 2D Semantic Atlas view for the active folder.
@@ -282,13 +325,12 @@ pub(crate) struct AtlasView {
     pub(super) geodesic_mode: crate::search::geodesic::GeodesicMode,
     pub(super) drift: DriftState,
     pub(super) hover_audition: bool,
-    pub(super) audition_path: Option<Arc<Path>>,
-    audition_task: Option<Task<()>>,
+    audition: Audition,
     cancel: Arc<AtomicBool>,
     gen_id: u64,
     load_task: Option<Task<()>>,
     stream_task: Option<Task<()>>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 2],
 }
 
 impl std::fmt::Debug for AtlasView {
@@ -341,23 +383,13 @@ impl AtlasView {
             vision_detail: session.vision_detail,
         };
         let compass = CompassState::new(window, cx);
-        let drift_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(1.0)
-                .step(0.005)
-                .default_value(1.0)
-        });
-        let drift_sub = cx.subscribe(&drift_slider, |_, _, event: &SliderEvent, cx| {
-            if matches!(event, SliderEvent::Change(_)) {
-                cx.notify();
-            }
-        });
+        let drift = DriftState::new(cx);
         let svg = cx.svg_renderer();
         let mut this = Self {
             state,
             search_store,
             search_settings,
+            audition: Audition::new(audio_engine.clone()),
             audio_engine,
             thumbs: Thumbs::with_budget(ATLAS_THUMB_BYTES),
             disk_cache,
@@ -389,18 +421,13 @@ impl AtlasView {
             bridge_anchor: None,
             geodesic_path: Vec::new(),
             geodesic_mode: crate::search::geodesic::GeodesicMode::default(),
-            drift: DriftState {
-                enabled: false,
-                slider: drift_slider,
-            },
+            drift,
             hover_audition: false,
-            audition_path: None,
-            audition_task: None,
             cancel: Arc::new(AtomicBool::new(false)),
             gen_id: 0,
             load_task: None,
             stream_task: None,
-            _subscriptions: [observe, library, drift_sub],
+            _subscriptions: [observe, library],
         };
         this.sync(cx);
         this
@@ -447,7 +474,7 @@ impl AtlasView {
             self.last_lasso_count = 0;
             self.bridge_anchor = None;
             self.geodesic_path.clear();
-            self.drift.enabled = false;
+            self.drift = DriftState::new(cx);
             self.camera.reset();
             self.compass.clear_for_new_scope();
             self.stop_audition();
@@ -499,7 +526,6 @@ impl AtlasView {
 
     fn invalidate_index(&mut self, cx: &mut Context<Self>) {
         self.index_rev = self.index_rev.wrapping_add(1);
-        self.loaded_key = None;
         self.sync(cx);
     }
 
@@ -565,6 +591,7 @@ impl AtlasView {
             .collect();
         if !self.lasso_selected.is_empty() {
             self.last_lasso_count = self.lasso_selected.len();
+            self.clear_geodesic(cx);
         }
         cx.notify();
     }
@@ -578,7 +605,7 @@ impl AtlasView {
         }
     }
 
-    /// Dismisses transient Atlas state on `Esc`: lasso first, then the floating inspector.
+    /// Dismisses transient Atlas state on `Esc`: lasso, then inspector, then storyboard.
     /// Returns `false` when nothing remained to dismiss so the caller can focus the Explorer.
     pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.lasso_selected.is_empty() || !self.lasso_draft.is_empty() {
@@ -589,7 +616,18 @@ impl AtlasView {
             self.select_node(None, false, cx);
             return true;
         }
-        false
+        let telling = self.bridge_anchor.is_some() || self.tells_storyboard();
+        self.clear_geodesic(cx);
+        telling
+    }
+
+    pub(super) fn tells_storyboard(&self) -> bool {
+        self.geodesic_path.len() >= 2
+    }
+
+    pub(crate) fn pointed_path(&self) -> Option<PathBuf> {
+        let node = self.layout.nodes.get(self.selected?)?;
+        Some(node.path.clone())
     }
 
     pub(super) fn clear_geodesic(&mut self, cx: &mut Context<Self>) {
@@ -686,24 +724,21 @@ impl AtlasView {
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
-        reason = "temporal drift scrubber interpolates nanosecond range along 0..=1 slider"
+        reason = "a tenth of a span of months needs no nanosecond"
     )]
-    pub(super) fn drift_state(&self, cx: &App) -> Option<(i64, i64, usize, usize)> {
+    pub(super) fn drift_state(&mut self, cx: &App) -> Option<(i64, i64, usize, usize)> {
         if !self.drift.enabled {
             return None;
         }
         let (min_t, max_t) = self.drift_bounds_ns()?;
-        let frac = self.drift.slider.read(cx).value().end().clamp(0.0, 1.0);
-        let span = (max_t - min_t) as f64;
-        let cutoff = min_t.saturating_add((span * f64::from(frac)).round() as i64);
-        let window_ns = ((span * 0.10).round() as i64).max(1);
-        let visible = self
-            .layout
-            .nodes
-            .iter()
-            .filter(|n| n.modified <= cutoff)
+        let cutoff = date_at(min_t, max_t, self.drift.slider.read(cx).value().end());
+        let window_ns = (((max_t - min_t) as f64 * 0.10).round() as i64).max(1);
+        let shown = self.shown(cx);
+        let (nodes, total) = (Rc::clone(&shown.nodes), shown.count);
+        let visible = std::iter::zip(&self.layout.nodes, nodes.iter())
+            .filter(|(node, shown)| **shown && node.modified <= cutoff)
             .count();
-        Some((cutoff, window_ns, visible, self.layout.nodes.len()))
+        Some((cutoff, window_ns, visible, total))
     }
 
     /// Sends all lassoed files directly into Checked Gallery for rapid review / presentation.
@@ -919,63 +954,27 @@ impl AtlasView {
             .iter()
             .filter_map(|&index| moved(index))
             .collect();
+        self.bridge_anchor = self.bridge_anchor.and_then(moved);
+        let steps = self.geodesic_path.iter();
+        let storyboard: Option<Vec<usize>> = steps.map(|&index| moved(index)).collect();
+        self.geodesic_path = storyboard.unwrap_or_default();
         self.shown = None;
         self.compass.atlas_positions = now.iter().map(|node| node.pos).collect();
     }
 
     pub(super) fn stop_audition(&mut self) {
-        self.audition_task = None;
-        if let Some(path) = self.audition_path.take()
-            && self.audio_engine.is_playing_path(&path)
-        {
-            self.audio_engine.stop();
-        }
+        self.audition.stop();
     }
 
     pub(super) fn toggle_audition_path(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
-        if self.audio_engine.is_playing_path(&path) {
-            self.stop_audition();
-            cx.notify();
-            return;
-        }
-        self.start_hover_audition(path, cx);
+        self.audition.toggle(path, 0, |this| &mut this.audition, cx);
     }
 
     fn start_hover_audition(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
-        if self.audition_path.as_deref() == Some(path.as_ref())
-            && self.audio_engine.is_playing_path(&path)
-        {
-            return;
+        if !self.audio_engine.is_playing_path(&path) {
+            self.audition
+                .play(path, 0, HOVER_REST, |this| &mut this.audition, cx);
         }
-        self.stop_audition();
-        let engine = self.audio_engine.clone();
-        self.audition_path = Some(Arc::clone(&path));
-        self.audition_task = Some(cx.spawn(async move |this, cx| {
-            let decode_path = Arc::clone(&path);
-            let decoded = cx
-                .background_spawn(async move { crate::audio::decode_audio(&decode_path, 1) })
-                .await;
-            let Ok(decoded) = decoded else {
-                return;
-            };
-            engine.load(Arc::clone(&path), &decoded, 0, true);
-            drop(this.update(cx, |_, cx| cx.notify()));
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                if !engine.is_playing_path(&path) {
-                    drop(this.update(cx, |view, cx| {
-                        view.audition_task = None;
-                        if view.audition_path.as_deref() == Some(path.as_ref()) {
-                            view.audition_path = None;
-                        }
-                        cx.notify();
-                    }));
-                    break;
-                }
-            }
-        }));
     }
 
     fn stop_thumbs(&mut self) {
@@ -1001,7 +1000,10 @@ impl AtlasView {
             profile: self.search_settings.profile,
             index_rev: self.index_rev,
         };
-        if self.loaded_key.as_ref() == Some(&key) {
+        let building = self.loaded_key.as_ref().filter(|_| self.loading);
+        if self.loaded_key.as_ref() == Some(&key)
+            || building.is_some_and(|b| b.is_of_same_files(&key))
+        {
             return;
         }
 
@@ -1055,11 +1057,13 @@ impl AtlasView {
                         AtlasMessage::Ready(Ok(layout)) => {
                             view.load_error = None;
                             view.finish_load(*layout, cx);
+                            view.ensure_loaded(cx);
                             false
                         }
                         AtlasMessage::Ready(Err(err)) => {
                             view.load_error = Some(err.into());
                             view.finish_load(AtlasLayout::default(), cx);
+                            view.ensure_loaded(cx);
                             false
                         }
                     }
@@ -1207,14 +1211,15 @@ impl AtlasView {
         if let Some((step, max_steps)) = self.progress
             && max_steps > 0
         {
-            return format!("{total} indexed · {step}/{max_steps}");
+            return format!("{} indexed · {step}/{max_steps}", grouped(total));
         }
         if matching != total {
-            format!("{matching} of {total} indexed")
+            format!("{} of {} indexed", grouped(matching), grouped(total))
         } else if self.layout.clusters.len() > 1 {
-            format!("{total} indexed · {} topics", self.layout.clusters.len())
+            let topics = self.layout.clusters.len();
+            format!("{} indexed · {topics} topics", grouped(total))
         } else {
-            format!("{total} indexed")
+            format!("{} indexed", grouped(total))
         }
     }
 
@@ -1465,6 +1470,8 @@ pub(super) fn scaled_popover_shadow(strength: f32, cx: &App) -> Vec<BoxShadow> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use gpui_kit::test::TestWindowExt as _;
@@ -1476,10 +1483,11 @@ mod tests {
     use super::compass::{COMPASS_PRESETS, CompassPreset};
     use super::{
         AtlasCamera, AtlasView, INSPECTOR_OCCUPIED_PX, MAX_ZOOM, MIN_ZOOM, THUMB_DETAIL_ZOOM,
-        Thumbs, file_name,
+        Thumbs, date_at, file_name,
     };
-    use crate::search::atlas::Point2D;
+    use crate::search::atlas::{AtlasLayout, Point2D};
     use crate::search::backend::WIDTH;
+    use crate::search::geodesic::GeodesicMode;
     use crate::testing::{Indexed, click_row};
     use crate::{AppView, FolderLayout, Session, StageView};
 
@@ -2172,6 +2180,14 @@ mod tests {
             self.names(cx).iter().position(|n| n == name).unwrap()
         }
 
+        fn storyboard_files(&self, cx: &mut TestAppContext) -> Vec<String> {
+            let names = self.names(cx);
+            cx.read_entity(&self.atlas, |a, _| {
+                let steps = a.geodesic_path.iter();
+                steps.map(|&node| names[node].clone()).collect()
+            })
+        }
+
         fn update<R>(
             &self,
             cx: &mut TestAppContext,
@@ -2236,9 +2252,16 @@ mod tests {
         let pad = map.node(cx, "synth_pad.txt");
         let tide = map.node(cx, "ocean_tide.txt");
         map.update(cx, |atlas, _, cx| {
+            atlas.trigger_bridge_node(tide, cx);
+            atlas.trigger_bridge_node(pad, cx);
             atlas.select_node(Some(pad), false, cx);
             atlas.lasso_selected = [tide, pad].into();
         });
+        let storyboard = map.storyboard_files(cx);
+        assert_eq!(
+            (storyboard.len(), storyboard[0].as_str()),
+            (4, "ocean_tide.txt")
+        );
         // One that sorts first, so that every file's place moves on.
         map.files.add(&[("a_first.txt", axis_vec(1, 22, 0.05))]);
         map.update(cx, |atlas, _, cx| atlas.invalidate_index(cx));
@@ -2253,7 +2276,275 @@ mod tests {
             assert_eq!(atlas.selected, Some(now_pad));
             assert_eq!(atlas.last_inspector_node, Some(now_pad));
             assert_eq!(atlas.lasso_selected, [now_pad, now_tide].into());
+            assert_eq!(atlas.bridge_anchor, Some(now_tide));
         });
+        assert_eq!(map.storyboard_files(cx), storyboard);
+    }
+
+    #[gpui_kit::test]
+    fn a_storyboard_goes_with_a_file_that_is_gone(cx: &mut TestAppContext) {
+        let map = Map::open(
+            cx,
+            &[
+                ("a/ocean_dawn.txt", axis_vec(0, 10, 0.05)),
+                ("a/ocean_tide.txt", axis_vec(0, 11, 0.06)),
+                ("b/synth_pad.txt", axis_vec(1, 20, 0.05)),
+            ],
+        );
+        let show = |cx: &mut TestAppContext, folder: &str| {
+            click_row(cx, map.handle, &map.view, &map.files.root.join(folder));
+            cx.run_until_parked();
+        };
+        show(cx, "a");
+        let without_pad = cx.read_entity(&map.atlas, |a, _| AtlasLayout::clone(&a.layout));
+        show(cx, "");
+        map.update(cx, |atlas, _, cx| {
+            atlas.trigger_bridge_node(0, cx);
+            atlas.trigger_bridge_node(2, cx);
+        });
+        assert_eq!(map.storyboard_files(cx).len(), 3);
+        map.update(cx, |atlas, _, _| atlas.install_layout(without_pad));
+        assert_eq!(map.storyboard_files(cx), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_timelines_end_is_the_last_files_date() {
+        let last = 100_000_000_000_000_007;
+        assert_eq!(date_at(0, last, 1.0), last);
+        assert_eq!(date_at(10, 30, 0.5), 20);
+        assert_eq!(date_at(10, 30, 0.0), 10);
+    }
+
+    #[gpui_kit::test]
+    fn a_map_being_built_is_finished_when_the_index_changes(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        cx.update_window(map.handle, |_, _, cx| {
+            map.atlas.update(cx, |atlas, cx| {
+                atlas.invalidate_index(cx);
+                let first = Arc::clone(&atlas.cancel);
+                atlas.invalidate_index(cx);
+                atlas.invalidate_index(cx);
+                assert!(!first.load(Ordering::Relaxed));
+                assert!(Arc::ptr_eq(&first, &atlas.cancel));
+            });
+        })
+        .unwrap();
+        let first = cx.read_entity(&map.atlas, |atlas, _| Arc::clone(&atlas.cancel));
+        cx.run_until_parked();
+        cx.read_entity(&map.atlas, |atlas, _| {
+            assert!(!Arc::ptr_eq(&first, &atlas.cancel), "built again after it");
+            assert!(!atlas.loading);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn copy_path_copies_the_file_selected_in_the_atlas(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        let copied = |cx: &mut TestAppContext| {
+            cx.update_window(map.handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.dispatch_action(Box::new(crate::keys::CopyPath), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+        let tide = map.node(cx, "ocean_tide.txt");
+        map.update(cx, |atlas, window, cx| {
+            window.focus(&atlas.canvas_focus, cx);
+            atlas.select_node(Some(tide), false, cx);
+        });
+        let folder = map.files.root.to_string_lossy().into_owned();
+        let file = map.files.root.join("ocean_tide.txt");
+        assert_eq!(copied(cx), Some(file.to_string_lossy().into_owned()));
+        map.update(cx, |atlas, _, cx| atlas.select_node(None, false, cx));
+        assert_eq!(copied(cx), Some(folder));
+    }
+
+    const AROUND_THE_WHOLE_MAP: [Point2D; 4] = [
+        Point2D::new(-2., -2.),
+        Point2D::new(2., -2.),
+        Point2D::new(2., 2.),
+        Point2D::new(-2., 2.),
+    ];
+
+    #[gpui_kit::test]
+    fn a_storyboard_is_built_from_the_inspector_and_opened(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        let click = |cx: &mut TestAppContext, id: &'static str| {
+            settle_atlas(cx, map.handle);
+            cx.update_window(map.handle, |_, w, cx| w.click(id, cx))
+                .unwrap();
+            settle_atlas(cx, map.handle);
+        };
+        for name in ["ocean_dawn.txt", "synth_pad.txt"] {
+            let node = map.node(cx, name);
+            map.update(cx, |atlas, _, cx| atlas.select_node(Some(node), false, cx));
+            click(cx, "atlas-inspector-bridge");
+        }
+        let steps = cx.update_window(map.handle, |_, w, _| {
+            w.find("atlas-geodesic-count").label().map(str::to_owned)
+        });
+        assert_eq!(steps.unwrap().as_deref(), Some("4 steps"));
+        click(cx, "atlas-geodesic-manifold");
+        assert_eq!(
+            cx.read_entity(&map.atlas, |atlas, _| atlas.geodesic_mode),
+            GeodesicMode::ShortestPath
+        );
+        click(cx, "atlas-geodesic-storyboard");
+        cx.read_entity(&map.view, |view, cx| {
+            let state = view.state().read(cx);
+            assert_eq!(state.stage_view(), StageView::Gallery);
+            assert!(state.selected_count() >= 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_lasso_takes_the_place_of_a_storyboard_and_escape_clears_either(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        let bars = |cx: &mut TestAppContext| {
+            settle_atlas(cx, map.handle);
+            cx.update_window(map.handle, |_, w, _| {
+                ["atlas-lasso-bar", "atlas-geodesic-bar"].map(|bar| w.try_find(bar).is_some())
+            })
+            .unwrap()
+        };
+        let tell_a_story = |cx: &mut TestAppContext| {
+            map.update(cx, |atlas, window, cx| {
+                window.focus(&atlas.canvas_focus, cx);
+                atlas.trigger_bridge_node(0, cx);
+                atlas.trigger_bridge_node(3, cx);
+            });
+        };
+        let escape = |cx: &mut TestAppContext| {
+            cx.update_window(map.handle, |_, w, cx| w.press("escape", cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        tell_a_story(cx);
+        assert_eq!(bars(cx), [false, true]);
+        map.update(cx, |atlas, _, cx| {
+            atlas.apply_lasso_polygon(&AROUND_THE_WHOLE_MAP, cx);
+        });
+        assert_eq!(bars(cx), [true, false]);
+        escape(cx);
+        assert_eq!(bars(cx), [false, false]);
+
+        tell_a_story(cx);
+        escape(cx);
+        assert_eq!(bars(cx), [false, false]);
+        let on_the_map = cx
+            .update_window(map.handle, |_, w, cx| {
+                map.atlas.read(cx).contains_focused(w, cx)
+            })
+            .unwrap();
+        assert!(on_the_map, "Esc went to the sidebar with the trail drawn");
+    }
+
+    #[gpui_kit::test]
+    fn the_south_pole_clears_the_storyboards_bar(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        let preset = COMPASS_PRESETS[0];
+        map.update(cx, |atlas, window, cx| {
+            know_axes(atlas, preset);
+            atlas.apply_compass_preset(preset, window, cx);
+            atlas.trigger_bridge_node(0, cx);
+            atlas.trigger_bridge_node(3, cx);
+        });
+        settle_atlas(cx, map.handle);
+        cx.update_window(map.handle, |_, w, _| {
+            let pole = w.find("compass-pole-y-neg").bounds();
+            let bar = w.find("atlas-geodesic-bar").bounds();
+            assert!(pole.bottom() <= bar.top(), "{pole:?} on {bar:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_pinned_axis_is_the_same_in_another_folder(cx: &mut TestAppContext) {
+        let map = Map::open(
+            cx,
+            &[
+                ("a/ocean_dawn.txt", axis_vec(0, 10, 0.05)),
+                ("b/synth_pad.txt", axis_vec(1, 20, 0.05)),
+            ],
+        );
+        let concept = crate::persist::SavedConcept {
+            name: "Heroic".into(),
+            weights: axis_vec(1, 20, 0.05),
+            ..crate::persist::SavedConcept::default()
+        };
+        map.update(cx, |atlas, window, cx| {
+            atlas.apply_concept_axis(&concept, false, window, cx);
+        });
+        let pins = |cx: &mut TestAppContext| {
+            cx.read_entity(&map.atlas, |atlas, _| atlas.compass.pinned_vectors.clone())
+        };
+        let pinned = pins(cx);
+        assert!(pinned[0].is_some() && pinned[1].is_some());
+        click_row(cx, map.handle, &map.view, &map.files.root.join("b"));
+        cx.run_until_parked();
+        assert_eq!(pins(cx), pinned);
+    }
+
+    #[gpui_kit::test]
+    fn the_timeline_counts_the_files_shown_and_starts_at_the_end(cx: &mut TestAppContext) {
+        let map = Map::open(
+            cx,
+            &[
+                ("a/ocean_dawn.txt", axis_vec(0, 10, 0.05)),
+                ("a/ocean_tide.txt", axis_vec(0, 11, 0.06)),
+                ("b/synth_pad.txt", axis_vec(1, 20, 0.05)),
+            ],
+        );
+        let date = |days: i64| days * 86_400 * 1_000_000_000;
+        let date_nodes = |cx: &mut TestAppContext| {
+            map.update(cx, |atlas, _, cx| {
+                for (day, node) in (1..).zip(&mut Arc::make_mut(&mut atlas.layout).nodes) {
+                    node.modified = date(day);
+                }
+                cx.notify();
+            });
+        };
+        let bar = |cx: &mut TestAppContext| {
+            cx.update_window(map.handle, |_, w, cx| {
+                w.render_frame(cx);
+                let labels = ["atlas-drift-date", "atlas-drift-count"];
+                labels.map(|id| w.find(id).label().unwrap().to_owned())
+            })
+            .unwrap()
+        };
+        let move_slider = |cx: &mut TestAppContext, share: f32| {
+            map.update(cx, |atlas, window, cx| {
+                let slider = atlas.drift.slider.clone();
+                slider.update(cx, |slider, cx| slider.set_value(share, window, cx));
+                cx.notify();
+            });
+        };
+        date_nodes(cx);
+        cx.update_window(map.handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("atlas-drift-toggle", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(bar(cx), ["1970-01-04", "3/3"]);
+        move_slider(cx, 0.5);
+        assert_eq!(bar(cx), ["1970-01-03", "2/3"]);
+        let filter = |cx: &mut TestAppContext, text: &str| {
+            let state = cx.read_entity(&map.view, |view, _| view.state().clone());
+            state.update(cx, |state, cx| state.set_query(text, cx));
+            cx.run_until_parked();
+        };
+        filter(cx, "synth");
+        assert_eq!(bar(cx), ["1970-01-03", "0/1"]);
+        filter(cx, "");
+
+        click_row(cx, map.handle, &map.view, &map.files.root.join("a"));
+        cx.run_until_parked();
+        date_nodes(cx);
+        map.update(cx, |atlas, _, cx| atlas.toggle_drift(cx));
+        assert_eq!(bar(cx), ["1970-01-03", "2/2"]);
     }
 
     #[gpui_kit::test]

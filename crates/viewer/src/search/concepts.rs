@@ -6,7 +6,8 @@ use explorer::KindFilter;
 
 use super::backend::WIDTH;
 use super::pack::ModelProfile;
-use super::results::{Hit, SearchOptions, Sensitivity, unix_now_ns};
+use super::results::{FileFilter, Hit, SearchOptions, Sensitivity};
+use super::slab::dot;
 use super::{SearchScope, slab_cache};
 use crate::persist::SavedConcept;
 
@@ -134,22 +135,22 @@ pub(crate) fn train_linear_probe(
 
     for _ in 0..STEPS {
         for i in 0..WIDTH {
-            look_w[i] = MOMENTUM.mul_add(vel_w[i], w[i]);
+            look_w[i] = MOMENTUM * vel_w[i] + w[i];
         }
-        let look_b = MOMENTUM.mul_add(vel_b, b);
+        let look_b = MOMENTUM * vel_b + b;
 
         grad_w.fill(0.0);
         let mut grad_b = 0.0_f32;
         for &(x, y, sample_w) in &samples {
-            let margin = dot_256(&look_w, x) + look_b;
+            let margin = dot(&look_w, x) + look_b;
             let coeff = -y * sample_w * sigmoid(-y * margin) * inv_total;
             for i in 0..WIDTH {
-                grad_w[i] = coeff.mul_add(x[i], grad_w[i]);
+                grad_w[i] += coeff * x[i];
             }
             grad_b += coeff;
         }
         for i in 0..WIDTH {
-            grad_w[i] = L2_LAMBDA.mul_add(look_w[i], grad_w[i]);
+            grad_w[i] += L2_LAMBDA * look_w[i];
             vel_w[i] = MOMENTUM * vel_w[i] - STEP_SIZE * grad_w[i];
             w[i] += vel_w[i];
         }
@@ -247,7 +248,7 @@ pub(crate) fn score_concept_roots(
 
     let min_prob = min_probability_for(options.sensitivity);
     let limit = options.limit.count();
-    let now_ns = unix_now_ns();
+    let filter = FileFilter::new(kind, options);
     let scope_dir = match scope {
         SearchScope::AllFolders => None,
         SearchScope::Folder(dir) => Some(dir.as_path()),
@@ -266,10 +267,12 @@ pub(crate) fn score_concept_roots(
         let guard = slab
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        indexed = indexed.saturating_add(guard.indexed_count(kind));
-        combined.extend(guard.rank_linear_probe(
-            root_scope, &weights, bias, kind, options, now_ns, min_prob, limit,
-        ));
+        indexed += root_scope.map_or_else(
+            || guard.indexed_count(kind),
+            |dir| guard.indexed_count_in_scope(kind, dir),
+        );
+        combined
+            .extend(guard.rank_linear_probe(root_scope, &weights, bias, filter, min_prob, limit));
     }
 
     combined.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
@@ -322,17 +325,6 @@ fn mean_unit(vectors: &[[f32; WIDTH]]) -> Option<[f32; WIDTH]> {
     Some(sum)
 }
 
-#[inline]
-fn dot_256(a: &[f32; WIDTH], b: &[f32; WIDTH]) -> f32 {
-    let mut acc = [0.0_f32; 8];
-    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
-        for i in 0..8 {
-            acc[i] = ca[i].mul_add(cb[i], acc[i]);
-        }
-    }
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,8 +360,8 @@ mod tests {
 
         let test_pos = basis(0, 0.92, 5, 0.25);
         let test_neg = basis(1, 0.92, 5, 0.25);
-        let p_pos = sigmoid(dot_256(w1.as_slice().try_into().unwrap(), &test_pos) + b1);
-        let p_neg = sigmoid(dot_256(w1.as_slice().try_into().unwrap(), &test_neg) + b1);
+        let p_pos = sigmoid(dot(w1.as_slice().try_into().unwrap(), &test_pos) + b1);
+        let p_neg = sigmoid(dot(w1.as_slice().try_into().unwrap(), &test_neg) + b1);
         assert!(p_pos > 0.75, "expected positive prob > 0.75, got {p_pos}");
         assert!(p_neg < 0.25, "expected negative prob < 0.25, got {p_neg}");
     }
@@ -383,13 +375,13 @@ mod tests {
 
         let (w_before, b_before) = train_linear_probe(&pos, &[], &bg).unwrap();
         let p_conf_before =
-            sigmoid(dot_256(w_before.as_slice().try_into().unwrap(), &confounder) + b_before);
+            sigmoid(dot(w_before.as_slice().try_into().unwrap(), &confounder) + b_before);
 
         let (w_after, b_after) = train_linear_probe(&pos, &[confounder], &bg).unwrap();
         let p_conf_after =
-            sigmoid(dot_256(w_after.as_slice().try_into().unwrap(), &confounder) + b_after);
+            sigmoid(dot(w_after.as_slice().try_into().unwrap(), &confounder) + b_after);
         let p_target_after =
-            sigmoid(dot_256(w_after.as_slice().try_into().unwrap(), &target) + b_after);
+            sigmoid(dot(w_after.as_slice().try_into().unwrap(), &target) + b_after);
 
         assert!(p_conf_after < p_conf_before);
         assert!(p_target_after > p_conf_after + 0.2);
@@ -444,5 +436,40 @@ mod tests {
         let paths: Vec<&Path> = hits.iter().map(|h| h.path.as_path()).collect();
         assert!(paths.contains(&fixture.root.join("candidate.txt").as_path()));
         assert!(!paths.contains(&fixture.root.join("noise_a.txt").as_path()));
+    }
+
+    #[test]
+    fn a_concept_counts_the_files_of_its_scope_alone() {
+        let fixture = Indexed::new(&[
+            ("sea/a.txt", basis(0, 1.0, 4, 0.1).to_vec()),
+            ("sea/b.png", basis(0, 1.0, 5, 0.1).to_vec()),
+            ("seaside.txt", basis(0, 1.0, 6, 0.1).to_vec()),
+        ]);
+        let concept = SavedConcept {
+            id: "concept-1".into(),
+            name: "Sea".into(),
+            positives: Vec::new(),
+            negatives: Vec::new(),
+            weights: basis(0, 1.0, 4, 0.1).to_vec(),
+            bias: 0.0,
+        };
+        let indexed = |scope: SearchScope, kind| {
+            let (hits, indexed, _) = score_concept_roots(
+                fixture.store.path(),
+                ModelProfile::BalancedQ8,
+                std::slice::from_ref(&fixture.root),
+                &scope,
+                &concept,
+                kind,
+                SearchOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(hits.len(), indexed);
+            indexed
+        };
+        let sea = SearchScope::Folder(fixture.root.join("sea"));
+        assert_eq!(indexed(SearchScope::AllFolders, KindFilter::All), 3);
+        assert_eq!(indexed(sea.clone(), KindFilter::All), 2);
+        assert_eq!(indexed(sea, KindFilter::Images), 1);
     }
 }

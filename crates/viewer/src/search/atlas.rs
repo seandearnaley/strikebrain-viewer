@@ -10,18 +10,19 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use super::actor;
 use super::backend::WIDTH;
+use super::concepts::unit_direction;
 use super::graph::{
     DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE, build_knn_graph_with_cancel, cluster_topics,
-    load_atlas_seed_data, save_atlas_coords,
+    load_atlas_seed_data,
 };
-use super::index::AtlasCoord;
+use super::index::{AtlasCoord, write_atlas_coords};
 use super::pack::{self, ModelProfile, SearchSettings};
 use super::results::MediaKind;
-use super::slab::CentroidItem;
+use super::slab::{CentroidItem, dot};
 
 /// Normalized 2D coordinate inside the Semantic Atlas (`[-1.0, 1.0]^2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -514,7 +515,7 @@ fn power_iteration_axis(
 }
 
 fn orthogonalize(v: &mut [f32; WIDTH], basis: &[f32; WIDTH]) {
-    let proj = dot_f32(v, basis);
+    let proj = dot(v, basis);
     for (slot, &b) in v.iter_mut().zip(basis) {
         *slot -= proj * b;
     }
@@ -772,7 +773,7 @@ fn build_pacmap_pairs(items: &[CentroidItem], neighbors: &[Vec<(usize, f32)>]) -
                 }
                 let cand = rng.next_index(n);
                 if cand != i {
-                    let dist = 1.0 - dot_f32(&items[i].centroid, &items[cand].centroid);
+                    let dist = 1.0 - dot(&items[i].centroid, &items[cand].centroid);
                     candidates[count] = (dist, cand);
                     count += 1;
                 }
@@ -829,11 +830,9 @@ pub(crate) fn build_or_load_atlas(
         }
         let seed = load_atlas_seed_data(store, profile, root, scope)?;
         for coord in seed.coords {
-            if let (Some(x), Some(y)) = (coord.x, coord.y) {
-                let pt = Point2D::new(x, y);
-                if pt.is_finite() {
-                    cached_coords.insert(coord.path, pt);
-                }
+            let pt = Point2D::new(coord.x, coord.y);
+            if pt.is_finite() {
+                cached_coords.insert(coord.path, pt);
             }
         }
         for item in seed.items {
@@ -860,14 +859,13 @@ pub(crate) fn build_or_load_atlas(
             if let Some(root) = root_for_path.get(&node.path) {
                 by_root.entry(root.clone()).or_default().push(AtlasCoord {
                     path: node.path.clone(),
-                    cluster_id: i64::try_from(node.cluster_id).ok(),
-                    x: Some(node.pos.x),
-                    y: Some(node.pos.y),
+                    x: node.pos.x,
+                    y: node.pos.y,
                 });
             }
         }
         for (root, coords) in by_root {
-            let _saved = save_atlas_coords(store, profile, &root, scope, &coords);
+            let _saved = write_atlas_coords(store, profile, &root, scope, &coords);
         }
     }
 
@@ -1163,8 +1161,8 @@ pub(crate) fn project_compass_centroids(
     let mut raw: Vec<Point2D> = centroids
         .iter()
         .map(|centroid| {
-            let x = dot_f32(centroid, &ax);
-            let y = dot_f32(centroid, &ay);
+            let x = dot(centroid, &ax);
+            let y = dot(centroid, &ay);
             Point2D::new(x, y)
         })
         .collect();
@@ -1188,6 +1186,12 @@ pub(crate) fn project_compass_centroids(
     raw
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ConceptPole {
+    Encoded([f32; WIDTH]),
+    FromFileNames([f32; WIDTH]),
+}
+
 /// Resolves a Concept Compass text pole into an L2-normalized `WIDTH`-dim vector.
 ///
 /// Uses the shared resident `llama.cpp` inference actor when the local model
@@ -1199,28 +1203,28 @@ pub(crate) fn resolve_concept_pole(
     phrase: &str,
     nodes: &[AtlasNode],
     centroids: &[[f32; WIDTH]],
-) -> Result<[f32; WIDTH]> {
+) -> Result<ConceptPole> {
     let trimmed = phrase.trim();
     anyhow::ensure!(!trimmed.is_empty(), "Concept axis pole cannot be empty");
+    let encoded = pack::installed_for(store, settings.profile)
+        .then(|| actor::for_store(store, settings).encode_query(trimmed));
+    concept_pole(trimmed, encoded, nodes, centroids)
+}
 
-    if pack::installed_for(store, settings.profile) {
-        let shared = actor::for_store(store, settings);
-        if let Ok(encoded) = shared.encode_query(trimmed)
-            && encoded.len() >= WIDTH
-        {
-            let mut out = [0.0_f32; WIDTH];
-            out.copy_from_slice(&encoded[..WIDTH]);
-            if normalize_vec(&mut out) > 1e-6 {
-                return Ok(out);
-            }
-        }
+fn concept_pole(
+    phrase: &str,
+    encoded: Option<Result<Vec<f32>>>,
+    nodes: &[AtlasNode],
+    centroids: &[[f32; WIDTH]],
+) -> Result<ConceptPole> {
+    if let Some(encoded) = encoded {
+        let direction = unit_direction(&encoded?);
+        let direction = direction.context("Search model returned an invalid vector")?;
+        return Ok(ConceptPole::Encoded(direction));
     }
-
-    if let Some(matched) = lexical_centroid_pole(trimmed, nodes, centroids) {
-        return Ok(matched);
-    }
-
-    anyhow::bail!("Install search model or pin a file for \"{trimmed}\"")
+    lexical_centroid_pole(phrase, nodes, centroids)
+        .map(ConceptPole::FromFileNames)
+        .with_context(|| format!("Install search model or pin a file for \"{phrase}\""))
 }
 
 fn lexical_centroid_pole(
@@ -1319,10 +1323,6 @@ fn normalize_positions(pts: &mut [Point2D]) {
     }
 }
 
-fn dot_f32(a: &[f32; WIDTH], b: &[f32; WIDTH]) -> f32 {
-    a.iter().zip(b).map(|(&x, &y)| x * y).sum()
-}
-
 /// Fast deterministic PRNG (zero external crate needed).
 struct XorShift64(u64);
 
@@ -1370,8 +1370,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::{
-        AtlasNode, Point2D, QuadTree, assemble_atlas_layout, build_or_load_atlas, convex_hull,
-        lexical_centroid_pole, project_compass_centroids,
+        AtlasNode, ConceptPole, Point2D, QuadTree, assemble_atlas_layout, build_or_load_atlas,
+        concept_pole, convex_hull, project_compass_centroids,
     };
     use crate::search::backend::WIDTH;
     use crate::search::pack::ModelProfile;
@@ -1390,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn a_phrase_without_a_model_is_found_in_file_names_of_any_script() {
+    fn a_phrase_is_found_in_file_names_of_any_script_only_without_a_model() {
         let node = |path: &str| AtlasNode {
             path: PathBuf::from(path),
             kind: MediaKind::Text,
@@ -1401,8 +1401,20 @@ mod tests {
         };
         let nodes = [node("/ärger/meer.txt"), node("/lib/ÄRGER.txt")];
         let centroids = [noisy_axis(0, 5, 0.), noisy_axis(1, 5, 0.)];
-        let found = lexical_centroid_pole("Ärger", &nodes, &centroids);
-        assert_eq!(found, Some(centroids[1]), "by its name, not its folder's");
+        let found = concept_pole("Ärger", None, &nodes, &centroids).unwrap();
+        let by_its_name_not_its_folders = ConceptPole::FromFileNames(centroids[1]);
+        assert_eq!(found, by_its_name_not_its_folders);
+
+        let encoded = noisy_axis(2, 5, 0.);
+        let found = concept_pole("Ärger", Some(Ok(encoded.to_vec())), &nodes, &centroids);
+        assert_eq!(found.unwrap(), ConceptPole::Encoded(encoded));
+        for (answer, told) in [
+            (Err(anyhow::anyhow!("Out of memory")), "Out of memory"),
+            (Ok(Vec::new()), "Search model returned an invalid vector"),
+        ] {
+            let error = concept_pole("Ärger", Some(answer), &nodes, &centroids).unwrap_err();
+            assert_eq!(error.to_string(), told);
+        }
     }
 
     #[test]

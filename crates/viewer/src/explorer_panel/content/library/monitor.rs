@@ -16,9 +16,11 @@ use gpui_kit::{
 };
 
 use super::{
-    ActivityBar, ExplorerPanel, QueueState, Source, format_duration, format_rate, percent,
+    ActivityBar, ExplorerPanel, QueueState, Source, device, format_duration, format_percent,
+    format_rate, percent,
 };
 use crate::explorer_panel::grouped;
+use crate::keys::ManageContentSearch;
 use crate::search::{IndexPhase, VisionDetail};
 use crate::theme::TABULAR_FIGURES;
 
@@ -125,9 +127,12 @@ impl RenderOnce for ActivityTrigger {
 impl ExplorerPanel {
     /// Renders the clickable bottom-left live activity trigger + `Popover`
     /// monitor when an indexing pass is actively running.
-    pub(super) fn active_indexing_strip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(in crate::explorer_panel) fn active_indexing_strip(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let library = &self.content.library;
-        let (_, source) = library.active_source()?;
+        let (_, source) = library.active_source().filter(|_| !library.paused)?;
         let now = Instant::now();
         let primary = library.primary_status()?;
         let percent_label = source.percent_done().map(format_percent);
@@ -208,14 +213,6 @@ impl ExplorerPanel {
     }
 }
 
-fn format_percent(pct: f32) -> String {
-    if pct > 0.0 && pct < 10.0 {
-        format!("{pct:.1}%")
-    } else {
-        format!("{pct:.0}%")
-    }
-}
-
 /// Drawn from the strip of the folder being indexed, so never while paused.
 fn render_monitor_body(panel: &Entity<ExplorerPanel>, cx: &Context<PopoverState>) -> AnyElement {
     let this = panel.read(cx);
@@ -274,7 +271,6 @@ fn render_monitor_body(panel: &Entity<ExplorerPanel>, cx: &Context<PopoverState>
         ));
     }
 
-    let settings_panel = panel.clone();
     let popover_entity = cx.entity();
     root = root.child(
         h_flex()
@@ -290,7 +286,7 @@ fn render_monitor_body(panel: &Entity<ExplorerPanel>, cx: &Context<PopoverState>
                     .label("Index Settings…")
                     .on_click(move |_, window, cx| {
                         popover_entity.update(cx, |state, cx| state.dismiss(window, cx));
-                        settings_panel.update(cx, |this, cx| this.manage_content(window, cx));
+                        window.dispatch_action(Box::new(ManageContentSearch), cx);
                     }),
             ),
     );
@@ -458,7 +454,7 @@ fn format_pipeline_split(source: &Source, now: Instant) -> (String, Option<Strin
     if total == 0 {
         return ("—".into(), None);
     }
-    let device = if source.gpu { "GPU" } else { "CPU" };
+    let device = device(source.gpu);
     if io_ms == 0 {
         return (format!("{device} {infer_ms} ms/file"), None);
     }

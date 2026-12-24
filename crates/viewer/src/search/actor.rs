@@ -86,20 +86,9 @@ impl ActorBackend for LiveBackend {
         if !pack::installed_for(store, settings.profile) {
             anyhow::bail!("Search model has been removed");
         }
-        let backend = backend::load_backend(store, settings)?;
-        let caps = backend.capabilities();
-        anyhow::ensure!(
-            caps.profile == settings.profile
-                && caps.revision == settings.profile.revision()
-                && caps.embedding_dim == backend::WIDTH
-                && caps.text
-                && caps.text_batch_size > 0,
-            "Loaded backend capabilities do not match profile {}",
-            settings.profile.label()
-        );
         Ok(Self {
             _lease: lease,
-            backend,
+            backend: backend::load_backend(store, settings)?,
         })
     }
 
@@ -230,7 +219,6 @@ enum WorkerLifecycle {
     Stopped,
     Idle,
     Busy,
-    Shutdown,
 }
 
 struct QueueState {
@@ -328,9 +316,6 @@ impl<B: ActorBackend> Actor<B> {
     fn enqueue(&self, priority: Priority, work: Work) -> Result<()> {
         let (lock, cv) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.lifecycle == WorkerLifecycle::Shutdown {
-            anyhow::bail!("Search encoder actor shut down");
-        }
         self.ensure_worker(&mut state)?;
         match priority {
             Priority::Interactive => state.interactive.push_back(work),
@@ -443,11 +428,7 @@ impl<B: ActorBackend> Actor<B> {
         let (target_ack, drained, is_busy) = {
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
             let drained = state.drain_queued();
-            if matches!(
-                state.lifecycle,
-                WorkerLifecycle::Stopped | WorkerLifecycle::Shutdown
-            ) || (!state.loaded && state.lifecycle != WorkerLifecycle::Busy)
-            {
+            if !state.loaded && state.lifecycle != WorkerLifecycle::Busy {
                 drop(state);
                 for work in drained {
                     work.fail(anyhow!("Search runtime unloading"));
@@ -463,33 +444,29 @@ impl<B: ActorBackend> Actor<B> {
         for work in drained {
             work.fail(anyhow!("Search runtime unloading"));
         }
-        if force_kill && is_busy {
-            backend::llama::terminate_store_processes(&self.store);
+        let mut killed = force_kill && is_busy;
+        if killed {
+            backend::llama::terminate_server(&self.store, self.settings);
         }
         let started = Instant::now();
-        let mut killed = force_kill && is_busy;
         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while state.unload_ack < target_ack && state.lifecycle != WorkerLifecycle::Shutdown {
+        while state.unload_ack < target_ack {
             let elapsed = started.elapsed();
             if elapsed >= deadline {
-                if !killed {
-                    drop(state);
-                    backend::llama::terminate_store_processes(&self.store);
-                    return;
-                }
-                break;
-            }
-            let wait_for = if !killed && elapsed >= Duration::from_millis(200) {
                 drop(state);
-                backend::llama::terminate_store_processes(&self.store);
+                backend::llama::terminate_server(&self.store, self.settings);
+                return;
+            }
+            if !killed && elapsed >= Duration::from_millis(200) {
+                drop(state);
+                backend::llama::terminate_server(&self.store, self.settings);
                 killed = true;
                 state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 continue;
-            } else {
-                deadline
-                    .saturating_sub(elapsed)
-                    .min(Duration::from_millis(200))
-            };
+            }
+            let wait_for = deadline
+                .saturating_sub(elapsed)
+                .min(Duration::from_millis(200));
             let (guard, _) = cv
                 .wait_timeout(state, wait_for)
                 .unwrap_or_else(PoisonError::into_inner);
@@ -503,27 +480,13 @@ impl<B: ActorBackend> Actor<B> {
         let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
         (state.loaded, state.load_count, state.unload_count)
     }
-
-    #[cfg(test)]
-    fn shutdown(&self) {
-        let (lock, cv) = &*self.inner;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        state.lifecycle = WorkerLifecycle::Shutdown;
-        cv.notify_all();
-    }
 }
 
-fn drop_backend<B: ActorBackend>(
-    backend: &mut Option<B>,
-    state: &mut QueueState,
-    count_unload: bool,
-) {
+fn drop_backend<B: ActorBackend>(backend: &mut Option<B>, state: &mut QueueState) {
     if backend.take().is_some() {
         state.loaded = false;
         state.active_device = None;
-        if count_unload {
-            state.unload_count += 1;
-        }
+        state.unload_count += 1;
     }
 }
 
@@ -544,16 +507,10 @@ fn worker_loop<B: ActorBackend>(
             }
             loop {
                 if state.unload_requested {
-                    drop_backend(&mut backend, &mut state, true);
+                    drop_backend(&mut backend, &mut state);
                     state.unload_requested = false;
                     state.unload_ack += 1;
                     cv.notify_all();
-                }
-                if state.lifecycle == WorkerLifecycle::Shutdown {
-                    drop_backend(&mut backend, &mut state, false);
-                    state.unload_ack += 1;
-                    cv.notify_all();
-                    return;
                 }
                 if let Some(work) = state.pop_next() {
                     state.lifecycle = WorkerLifecycle::Busy;
@@ -563,7 +520,7 @@ fn worker_loop<B: ActorBackend>(
                     let timeout = state.idle_timeout;
                     let elapsed = last_activity.elapsed();
                     if elapsed >= timeout {
-                        drop_backend(&mut backend, &mut state, true);
+                        drop_backend(&mut backend, &mut state);
                         cv.notify_all();
                         continue;
                     }
@@ -605,7 +562,7 @@ fn worker_loop<B: ActorBackend>(
         if let Some(active) = backend.as_mut() {
             if catch_unwind(AssertUnwindSafe(|| work.run(active))).is_err() {
                 let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                drop_backend(&mut backend, &mut state, true);
+                drop_backend(&mut backend, &mut state);
                 work.fail(anyhow!("Search encoder panicked during inference"));
             }
             last_activity = Instant::now();
@@ -632,21 +589,21 @@ pub(super) fn for_store(store: &Path, settings: SearchSettings) -> Arc<Actor<Liv
     )
 }
 
-/// Unloads any resident worker held for `store` (across all settings) and waits
-/// until processes and `use.lock` leases have been released.
-pub(super) fn unload_store(store: &Path) {
-    let canonical = registry_key(store);
-    let actors: Vec<_> = {
-        let map = ACTORS.lock().unwrap_or_else(PoisonError::into_inner);
-        map.iter()
-            .filter(|((path, _), _)| *path == canonical)
-            .map(|(_, actor)| Arc::clone(actor))
-            .collect()
-    };
-    for actor in actors {
+fn actors_of(store: &Path, spared: Option<SearchSettings>) -> Vec<Arc<Actor<LiveBackend>>> {
+    let store = registry_key(store);
+    let map = ACTORS.lock().unwrap_or_else(PoisonError::into_inner);
+    map.iter()
+        .filter(|((path, settings), _)| *path == store && Some(*settings) != spared)
+        .map(|(_, actor)| Arc::clone(actor))
+        .collect()
+}
+
+/// Unloads any resident worker held for `store` (across all settings but
+/// `spared`) and waits until processes and `use.lock` leases have been released.
+pub(super) fn unload_store(store: &Path, spared: Option<SearchSettings>) {
+    for actor in actors_of(store, spared) {
         actor.unload_and_wait_timeout(UNLOAD_STORE_DEADLINE, false);
     }
-    backend::llama::terminate_store_processes(store);
 }
 
 pub(super) fn unload_all() {
@@ -663,6 +620,7 @@ pub(super) fn unload_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::pack::ComputeMode;
     use std::sync::Barrier;
 
     static FAKE_HOOK: LazyLock<Mutex<Option<FakeHooks>>> = LazyLock::new(|| Mutex::new(None));
@@ -768,6 +726,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_change_of_settings_spares_the_worker_of_the_new_ones() {
+        let store = tempfile::tempdir().unwrap();
+        let old = SearchSettings::default();
+        let new = SearchSettings {
+            compute: ComputeMode::Cpu,
+            ..old
+        };
+        for settings in [old, new] {
+            for_store(store.path(), settings);
+        }
+        let doomed = |spared| actors_of(store.path(), spared);
+        assert_eq!(doomed(None).len(), 2);
+        let doomed = doomed(Some(new));
+        assert_eq!(doomed.len(), 1);
+        assert_eq!(doomed[0].settings(), old);
+    }
+
+    #[test]
+    fn a_paused_download_leaves_alone_what_was_started_meanwhile() {
+        let store = tempfile::tempdir().unwrap();
+        let actor = for_store(store.path(), SearchSettings::default());
+        let (lock, _) = &*actor.inner;
+        let never = AtomicBool::new(false);
+        let paused =
+            super::super::with_encoder_unloaded(store.path(), "model_install", &never, |_| {
+                lock.lock().unwrap().loaded = true;
+                Err(anyhow!("Paused"))
+            });
+        assert_eq!(paused.unwrap_err().to_string(), "Paused");
+        assert!(!lock.lock().unwrap().unload_requested);
+    }
+
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     #[test]
@@ -793,7 +784,6 @@ mod tests {
         );
         actor.unload_and_wait();
         assert_eq!(actor.metrics(), (false, 2, 2));
-        actor.shutdown();
         *FAKE_HOOK.lock().unwrap() = None;
     }
 
@@ -868,8 +858,6 @@ mod tests {
         assert!(loaded);
         assert_eq!(loads, 2);
         assert_eq!(unloads, 1);
-
-        actor.shutdown();
     }
 
     #[test]
@@ -906,8 +894,6 @@ mod tests {
         assert!(loaded);
         assert_eq!(loads, 2);
         assert_eq!(unloads, 1);
-
-        actor.shutdown();
     }
 
     #[test]
@@ -947,7 +933,6 @@ mod tests {
 
         release.wait();
         let _ok = t0.join().unwrap();
-        actor.shutdown();
         *FAKE_HOOK.lock().unwrap() = None;
     }
 }

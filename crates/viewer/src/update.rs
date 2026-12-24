@@ -856,8 +856,7 @@ impl Updater {
     /// last check, which is saved. One that found an update clears it: the
     /// app is no longer known to be up to date, so if the update is not
     /// used, the next launch checks again 5 s in and offers it again. One
-    /// that failed leaves it, and the first look a day after its attempt
-    /// tries again.
+    /// that failed leaves it, and the next waits as [`RetryState`] says.
     fn end(&mut self, phase: Phase, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.asked) {
             match &phase {
@@ -1104,7 +1103,8 @@ mod tests {
     fn swap_from_a_changed_image(apps: &std::path::Path) -> super::Swap {
         let installed = apps.join("Strikebrain Viewer.app");
         std::fs::create_dir_all(installed.join("Contents/MacOS")).unwrap();
-        let staged = apps.join(".Strikebrain Viewer.update/Strikebrain Viewer.app");
+        let staged = apps
+            .join(".Strikebrain Viewer.update/offer-9.9.9-0000000000000000/Strikebrain Viewer.app");
         std::fs::create_dir_all(staged.join("Contents/MacOS")).unwrap();
         let name = "Strikebrain-Viewer-9.9.9-macos-arm64.dmg";
         let image = apps.join(name);

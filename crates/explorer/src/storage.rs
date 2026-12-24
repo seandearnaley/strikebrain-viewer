@@ -9,6 +9,7 @@ mod slice;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::fs;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -31,17 +32,11 @@ pub use slice::{StorageFilter, StorageSlice};
 /// remaining smaller direct files fold into a synthetic `[N Files]` node.
 const MAX_DIRECT_FILES: usize = 16;
 
-/// Maximum number of largest files kept per metric across the whole report.
+/// Maximum number of largest files kept per metric: of the whole report, of
+/// each kind and of each visibility bucket.
 const MAX_TOP_FILES: usize = 100;
 
-/// Maximum number of largest files kept per modality (`Images`/`Audio`/`Video`/`Text`).
-const MAX_KIND_TOP_FILES: usize = 50;
-
-const MAX_BUCKET_TOP_FILES: usize = 50;
 const BUCKET_SLOTS: usize = 4;
-
-/// Maximum number of unreadable directory paths kept for display.
-const MAX_UNREADABLE_PATHS: usize = 32;
 
 /// Maximum worker threads for storage scanning. Matches `scan/sizes.rs`: on
 /// macOS, more than 5 threads doing metadata reads contend on vnode recycling.
@@ -157,12 +152,6 @@ impl HiddenFlags {
     pub const IGNORED: Self = Self(1 << 1);
     /// `.git` directory or one of its descendants.
     pub const GIT_INTERNAL: Self = Self(1 << 2);
-
-    /// Whether the entry carries any hidden flag.
-    #[must_use]
-    pub const fn is_hidden(self) -> bool {
-        self.0 != 0
-    }
 
     /// Whether the entry is a dotfile or inside one.
     #[must_use]
@@ -291,7 +280,7 @@ impl StorageBuckets {
 }
 
 /// Bytes by content kind, in the slots of [`kind_filter_index`], and within
-/// each by visibility. Known binary formats ([`crate::BINARY_EXTENSIONS`])
+/// each by visibility. Known binary formats ([`is_binary_extension`])
 /// are in none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct KindBuckets([StorageBuckets; KIND_SLOTS]);
@@ -407,8 +396,6 @@ pub struct ExtensionStat {
     pub ext: Arc<str>,
     /// Total bytes across all files with this extension.
     pub size: SizePair,
-    /// Subset of `size` belonging to hidden/ignored/`.git` files.
-    pub hidden: SizePair,
     /// Visibility bucket partition across all files with this extension.
     pub buckets: StorageBuckets,
     /// Number of files with this extension.
@@ -441,6 +428,7 @@ pub struct TopFile {
     pub size: SizePair,
     /// Hidden classification of this file.
     pub flags: HiddenFlags,
+    native_rel_path: Option<Box<Path>>,
 }
 
 /// Complete or partial disk usage snapshot of one root directory (or single file).
@@ -448,6 +436,7 @@ pub struct TopFile {
 pub struct StorageReport {
     root: PathBuf,
     nodes: Vec<StorageNode>,
+    native_names: Vec<(StorageId, Box<OsStr>)>,
     child_ids: Vec<StorageId>,
     /// What each `[N Files]` group holds by kind, in id order.
     groups: Vec<(StorageId, Box<KindBuckets>)>,
@@ -458,7 +447,6 @@ pub struct StorageReport {
     top_logical_by_kind: [Vec<TopFile>; KIND_SLOTS],
     top_allocated_by_bucket: [Vec<TopFile>; BUCKET_SLOTS],
     top_logical_by_bucket: [Vec<TopFile>; BUCKET_SLOTS],
-    unreadable: Vec<PathBuf>,
     unreadable_count: u64,
 }
 
@@ -526,21 +514,13 @@ impl StorageReport {
         chain
     }
 
-    /// Resolves a relative `/`-separated path to its node id.
-    #[must_use]
-    pub fn find_rel(&self, rel: &str) -> Option<StorageId> {
-        if rel.is_empty() {
-            return Some(StorageId::ROOT);
-        }
-        let mut node = StorageId::ROOT;
-        for part in rel.split('/').filter(|p| !p.is_empty()) {
-            node = self
-                .children(node)
-                .iter()
-                .copied()
-                .find(|&child| self.nodes[child.index()].name.as_ref() == part)?;
-        }
-        Some(node)
+    fn native_name(&self, id: StorageId) -> &OsStr {
+        self.native_names
+            .binary_search_by_key(&id, |(named, _)| *named)
+            .map_or_else(
+                |_| OsStr::new(&*self.nodes[id.index()].name),
+                |at| &*self.native_names[at].1,
+            )
     }
 
     /// Resolves an absolute path inside [`Self::root`] to its node id, if stored.
@@ -552,12 +532,9 @@ impl StorageReport {
             let Component::Normal(name) = part else {
                 return None;
             };
-            let name = name.to_str()?;
-            node = self
-                .children(node)
-                .iter()
-                .copied()
-                .find(|&child| self.nodes[child.index()].name.as_ref() == name)?;
+            node = self.children(node).iter().copied().find(|&child| {
+                self.node(child).kind != StorageKind::FileGroup && self.native_name(child) == name
+            })?;
         }
         Some(node)
     }
@@ -566,20 +543,27 @@ impl StorageReport {
     /// returns the parent folder's path.
     #[must_use]
     pub fn abs_path(&self, id: StorageId) -> PathBuf {
-        let node = &self.nodes[id.index()];
-        let target = if node.kind == StorageKind::FileGroup {
-            node.parent.map_or(node, |p| &self.nodes[p.index()])
-        } else {
-            node
-        };
-        if target.rel_path.is_empty() {
-            return self.root.clone();
-        }
         let mut path = self.root.clone();
-        for part in target.rel_path.split('/').filter(|p| !p.is_empty()) {
-            path.push(part);
-        }
+        let below_root = self.ancestors(id).into_iter().skip(1);
+        path.extend(
+            below_root
+                .filter(|&id| self.node(id).kind != StorageKind::FileGroup)
+                .map(|id| self.native_name(id)),
+        );
         path
+    }
+
+    /// Returns the absolute path of `file` on disk.
+    #[must_use]
+    pub fn top_file_path(&self, file: &TopFile) -> PathBuf {
+        file.native_rel_path.as_deref().map_or_else(
+            || {
+                let mut path = self.root.clone();
+                path.extend(file.rel_path.split('/'));
+                path
+            },
+            |rel| self.root.join(rel),
+        )
     }
 
     /// Largest files across the scanned root ranked by `metric`.
@@ -613,31 +597,11 @@ impl StorageReport {
         }
     }
 
-    /// Paths of unreadable folders discovered (capped at 32 paths).
-    #[must_use]
-    pub fn unreadable(&self) -> &[PathBuf] {
-        &self.unreadable
-    }
-
     /// Total count of unreadable folders discovered.
     #[must_use]
     pub const fn unreadable_count(&self) -> u64 {
         self.unreadable_count
     }
-}
-
-/// Formats a byte count using binary units (`B`, `KB`, `MB`, `GB`, `TB`) with
-/// one decimal place for KB and above, rounding half up.
-///
-/// ```
-/// # use explorer::format_storage_size;
-/// assert_eq!(format_storage_size(512), "512 B");
-/// assert_eq!(format_storage_size(1536), "1.5 KB");
-/// assert_eq!(format_storage_size(2 * 1024 * 1024 * 1024 * 1024), "2.0 TB");
-/// ```
-#[must_use]
-pub fn format_storage_size(bytes: u64) -> String {
-    crate::format_size(bytes)
 }
 
 /// Scans `root` for full disk usage, including `.gitignore`d files, dotfiles,
@@ -722,15 +686,7 @@ where
         wake: Condvar::new(),
         state: Mutex::new(ScanState {
             dirs: vec![DirData::root(root_name)],
-            ext_map: HashMap::new(),
-            top_alloc: BinaryHeap::new(),
-            top_logic: BinaryHeap::new(),
-            top_alloc_kind: std::array::from_fn(|_| BinaryHeap::new()),
-            top_logic_kind: std::array::from_fn(|_| BinaryHeap::new()),
-            top_alloc_bucket: std::array::from_fn(|_| BinaryHeap::new()),
-            top_logic_bucket: std::array::from_fn(|_| BinaryHeap::new()),
-            unreadable: Vec::new(),
-            unreadable_count: 0,
+            ..ScanState::default()
         }),
         root_error: Mutex::new(None),
         snapshot: Mutex::new(SnapshotGate {
@@ -788,6 +744,7 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
         ext: Arc::clone(&ext),
         size,
         flags,
+        native_rel_path: None,
     };
     let mut top_allocated_by_kind: [Vec<TopFile>; KIND_SLOTS] = std::array::from_fn(|_| Vec::new());
     let mut top_logical_by_kind: [Vec<TopFile>; KIND_SLOTS] = std::array::from_fn(|_| Vec::new());
@@ -817,6 +774,7 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
             slot,
             children: 0..0,
         }],
+        native_names: Vec::new(),
         child_ids: Vec::new(),
         groups: Vec::new(),
         extensions: vec![{
@@ -825,7 +783,6 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
             ExtensionStat {
                 ext,
                 size,
-                hidden: buckets.hidden(),
                 buckets,
                 files: 1,
                 bucket_files,
@@ -837,7 +794,6 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
         top_logical_by_kind,
         top_allocated_by_bucket,
         top_logical_by_bucket,
-        unreadable: Vec::new(),
         unreadable_count: 0,
     })
 }
@@ -909,6 +865,7 @@ struct SharedScan<'a, F> {
 #[derive(Clone)]
 struct DirData {
     name: Arc<str>,
+    native_name: Option<Box<OsStr>>,
     rel_path: Arc<str>,
     flags: HiddenFlags,
     unreadable: bool,
@@ -929,22 +886,18 @@ struct Remainder {
 
 impl DirData {
     fn root(name: Arc<str>) -> Self {
-        Self {
-            name,
-            rel_path: Arc::from(""),
-            flags: HiddenFlags::NONE,
-            unreadable: false,
-            own_buckets: StorageBuckets::default(),
-            own_files: 0,
-            child_dirs: Vec::new(),
-            top_direct: Vec::new(),
-            remainder: None,
-        }
+        Self::new(name, None, Arc::from(""), HiddenFlags::NONE)
     }
 
-    fn child(name: Arc<str>, rel_path: Arc<str>, flags: HiddenFlags) -> Self {
+    fn new(
+        name: Arc<str>,
+        native_name: Option<Box<OsStr>>,
+        rel_path: Arc<str>,
+        flags: HiddenFlags,
+    ) -> Self {
         Self {
             name,
+            native_name,
             rel_path,
             flags,
             unreadable: false,
@@ -960,6 +913,7 @@ impl DirData {
 #[derive(Clone, Debug)]
 struct DirectFile {
     name: Arc<str>,
+    native_name: Option<Box<OsStr>>,
     size: SizePair,
     flags: HiddenFlags,
     kind_slot: Option<u8>,
@@ -997,7 +951,7 @@ impl Ord for RankedFile {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ScanState {
     dirs: Vec<DirData>,
     ext_map: HashMap<Arc<str>, ExtensionStat>,
@@ -1007,7 +961,6 @@ struct ScanState {
     top_logic_kind: [BinaryHeap<Reverse<RankedFile>>; KIND_SLOTS],
     top_alloc_bucket: [BinaryHeap<Reverse<RankedFile>>; BUCKET_SLOTS],
     top_logic_bucket: [BinaryHeap<Reverse<RankedFile>>; BUCKET_SLOTS],
-    unreadable: Vec<PathBuf>,
     unreadable_count: u64,
 }
 
@@ -1063,7 +1016,6 @@ impl WorkerStats {
         if let Some(stat) = self.ext_map.get_mut(ext) {
             stat.size.add_assign(size);
             stat.buckets.add(bucket, size);
-            stat.hidden = stat.buckets.hidden();
             stat.files += 1;
             stat.bucket_files[bucket.index()] += 1;
             Arc::clone(&stat.ext)
@@ -1078,7 +1030,6 @@ impl WorkerStats {
                 ExtensionStat {
                     ext: Arc::clone(&owned),
                     size,
-                    hidden: buckets.hidden(),
                     buckets,
                     files: 1,
                     bucket_files,
@@ -1092,6 +1043,7 @@ impl WorkerStats {
         &mut self,
         parent_rel: &str,
         name: &str,
+        native_rel_path: Option<&Path>,
         size: SizePair,
         flags: HiddenFlags,
     ) -> Option<u8> {
@@ -1102,7 +1054,16 @@ impl WorkerStats {
         let bucket = flags.bucket();
         let owned_ext = self.record_extension(&ext, bucket, size);
 
-        self.record_top_file(parent_rel, name, owned_ext, size, flags, kind_slot, bucket);
+        self.record_top_file(
+            parent_rel,
+            name,
+            native_rel_path,
+            owned_ext,
+            size,
+            flags,
+            kind_slot,
+            bucket,
+        );
         self.items += 1;
         self.size.add_assign(size);
         kind_slot
@@ -1116,6 +1077,7 @@ impl WorkerStats {
         &mut self,
         parent_rel: &str,
         name: &str,
+        native_rel_path: Option<&Path>,
         owned_ext: Arc<str>,
         size: SizePair,
         flags: HiddenFlags,
@@ -1128,20 +1090,20 @@ impl WorkerStats {
         let want_alloc = should_insert_top(&self.top_alloc, MAX_TOP_FILES, alloc, logic);
         let want_logic = should_insert_top(&self.top_logic, MAX_TOP_FILES, logic, alloc);
         let want_kind_alloc = kind_ix.is_some_and(|ix| {
-            should_insert_top(&self.top_alloc_kind[ix], MAX_KIND_TOP_FILES, alloc, logic)
+            should_insert_top(&self.top_alloc_kind[ix], MAX_TOP_FILES, alloc, logic)
         });
         let want_kind_logic = kind_ix.is_some_and(|ix| {
-            should_insert_top(&self.top_logic_kind[ix], MAX_KIND_TOP_FILES, logic, alloc)
+            should_insert_top(&self.top_logic_kind[ix], MAX_TOP_FILES, logic, alloc)
         });
         let want_bucket_alloc = should_insert_top(
             &self.top_alloc_bucket[bucket_ix],
-            MAX_BUCKET_TOP_FILES,
+            MAX_TOP_FILES,
             alloc,
             logic,
         );
         let want_bucket_logic = should_insert_top(
             &self.top_logic_bucket[bucket_ix],
-            MAX_BUCKET_TOP_FILES,
+            MAX_TOP_FILES,
             logic,
             alloc,
         );
@@ -1160,6 +1122,7 @@ impl WorkerStats {
             ext: owned_ext,
             size,
             flags,
+            native_rel_path: native_rel_path.map(Box::from),
         };
         if want_alloc {
             insert_top(
@@ -1183,7 +1146,7 @@ impl WorkerStats {
             if want_kind_alloc {
                 insert_top(
                     &mut self.top_alloc_kind[ix],
-                    MAX_KIND_TOP_FILES,
+                    MAX_TOP_FILES,
                     alloc,
                     logic,
                     top.clone(),
@@ -1192,7 +1155,7 @@ impl WorkerStats {
             if want_kind_logic {
                 insert_top(
                     &mut self.top_logic_kind[ix],
-                    MAX_KIND_TOP_FILES,
+                    MAX_TOP_FILES,
                     logic,
                     alloc,
                     top.clone(),
@@ -1202,7 +1165,7 @@ impl WorkerStats {
         if want_bucket_alloc {
             insert_top(
                 &mut self.top_alloc_bucket[bucket_ix],
-                MAX_BUCKET_TOP_FILES,
+                MAX_TOP_FILES,
                 alloc,
                 logic,
                 top.clone(),
@@ -1211,7 +1174,7 @@ impl WorkerStats {
         if want_bucket_logic {
             insert_top(
                 &mut self.top_logic_bucket[bucket_ix],
-                MAX_BUCKET_TOP_FILES,
+                MAX_TOP_FILES,
                 logic,
                 alloc,
                 top,
@@ -1246,24 +1209,24 @@ impl WorkerStats {
             merge_top_heap(
                 &mut state.top_alloc_kind[ix],
                 &mut self.top_alloc_kind[ix],
-                MAX_KIND_TOP_FILES,
+                MAX_TOP_FILES,
             );
             merge_top_heap(
                 &mut state.top_logic_kind[ix],
                 &mut self.top_logic_kind[ix],
-                MAX_KIND_TOP_FILES,
+                MAX_TOP_FILES,
             );
         }
         for ix in 0..BUCKET_SLOTS {
             merge_top_heap(
                 &mut state.top_alloc_bucket[ix],
                 &mut self.top_alloc_bucket[ix],
-                MAX_BUCKET_TOP_FILES,
+                MAX_TOP_FILES,
             );
             merge_top_heap(
                 &mut state.top_logic_bucket[ix],
                 &mut self.top_logic_bucket[ix],
-                MAX_BUCKET_TOP_FILES,
+                MAX_TOP_FILES,
             );
         }
         self.last_flush = Instant::now();
@@ -1307,7 +1270,6 @@ fn merge_ext_map(
         if let Some(existing) = dst.get_mut(&ext) {
             existing.size.add_assign(part.size);
             existing.buckets.add_assign(part.buckets);
-            existing.hidden = existing.buckets.hidden();
             existing.files += part.files;
             for (dst_c, src_c) in existing.bucket_files.iter_mut().zip(part.bucket_files) {
                 *dst_c += src_c;
@@ -1374,7 +1336,6 @@ fn worker_loop<F: FnMut(StorageReport, StorageProgress) + Send>(
         commit_dir_result(
             shared,
             item.dir_id,
-            &item.abs_path,
             result,
             &mut totals,
             &mut dirs_since_flush,
@@ -1432,6 +1393,7 @@ struct ScannedDir {
 
 struct PendingSubdir {
     name: Arc<str>,
+    native_name: Option<Box<OsStr>>,
     rel_path: Arc<str>,
     rel_os: PathBuf,
     abs_path: PathBuf,
@@ -1484,6 +1446,7 @@ fn scan_dir(
                 rel_os: rel_buf.clone(),
                 abs_path: path_buf.clone(),
                 name: Arc::from(entry.name.as_str()),
+                native_name: entry.native_name(),
                 flags,
             });
             totals.items += 1;
@@ -1494,9 +1457,12 @@ fn scan_dir(
             let size = hardlinks.deduplicate(measured);
             own_buckets.add(flags.bucket(), size);
             own_files += 1;
-            let kind_slot = totals.record_file(parent_rel, &entry.name, size, flags);
+            let native_rel_path = rel_buf.to_str().is_none().then_some(rel_buf.as_path());
+            let kind_slot =
+                totals.record_file(parent_rel, &entry.name, native_rel_path, size, flags);
             direct_files.push(DirectFile {
                 name: Arc::from(entry.name.as_str()),
+                native_name: entry.native_name(),
                 size,
                 flags,
                 kind_slot,
@@ -1579,7 +1545,6 @@ fn file_order(a: &DirectFile, b: &DirectFile) -> std::cmp::Ordering {
 fn commit_dir_result<F>(
     shared: &SharedScan<'_, F>,
     dir_id: usize,
-    dir_path: &Path,
     result: Result<ScannedDir, std::io::Error>,
     totals: &mut WorkerStats,
     dirs_since_flush: &mut u32,
@@ -1593,9 +1558,8 @@ fn commit_dir_result<F>(
                 new_work.reserve(scanned.subdirs.len());
                 for sub in scanned.subdirs {
                     let child_id = state.dirs.len();
-                    state
-                        .dirs
-                        .push(DirData::child(sub.name, sub.rel_path, sub.flags));
+                    let dir = DirData::new(sub.name, sub.native_name, sub.rel_path, sub.flags);
+                    state.dirs.push(dir);
                     child_ids.push(child_id);
                     new_work.push(WorkItem {
                         dir_id: child_id,
@@ -1620,9 +1584,6 @@ fn commit_dir_result<F>(
             Err(_) => {
                 state.dirs[dir_id].unreadable = true;
                 state.unreadable_count += 1;
-                if state.unreadable.len() < MAX_UNREADABLE_PATHS {
-                    state.unreadable.push(dir_path.to_path_buf());
-                }
             }
         }
         *dirs_since_flush += 1;
@@ -1677,13 +1638,14 @@ fn build_report(root: &Path, mut state: ScanState) -> Result<StorageReport, Scan
     let rolled = rollup_totals(&state.dirs, &order);
     let Emitted {
         nodes,
+        native_names,
         child_ids,
         groups,
     } = emit_nodes(&mut state.dirs, &order, &rolled)?;
-    state.unreadable.sort();
     Ok(StorageReport {
         root: root.to_path_buf(),
         nodes,
+        native_names,
         child_ids,
         groups,
         extensions: state.ext_map.into_values().collect(),
@@ -1693,7 +1655,6 @@ fn build_report(root: &Path, mut state: ScanState) -> Result<StorageReport, Scan
         top_logical_by_kind: state.top_logic_kind.map(finish_top),
         top_allocated_by_bucket: state.top_alloc_bucket.map(finish_top),
         top_logical_by_bucket: state.top_logic_bucket.map(finish_top),
-        unreadable: state.unreadable,
         unreadable_count: state.unreadable_count,
     })
 }
@@ -1745,6 +1706,7 @@ fn rollup_totals(dirs: &[DirData], order: &[usize]) -> RolledTotals {
 #[derive(Default)]
 struct Emitted {
     nodes: Vec<StorageNode>,
+    native_names: Vec<(StorageId, Box<OsStr>)>,
     child_ids: Vec<StorageId>,
     groups: Vec<(StorageId, Box<KindBuckets>)>,
 }
@@ -1756,13 +1718,13 @@ fn emit_nodes(
 ) -> Result<Emitted, ScanError> {
     let mut out = Emitted::default();
     let mut dir_to_node = vec![StorageId::ROOT; dirs.len()];
-    dir_to_node[ROOT_KEY] = push_node(&mut out.nodes, dir_node(dirs, ROOT_KEY, None, rolled))?;
+    dir_to_node[ROOT_KEY] = out.push(dir_node(dirs, ROOT_KEY, None, rolled))?;
     for &key in order {
         let parent = dir_to_node[key];
         let start = out.child_ids.len();
         for &child_key in &dirs[key].child_dirs {
             let node = dir_node(dirs, child_key, Some(parent), rolled);
-            dir_to_node[child_key] = push_node(&mut out.nodes, node)?;
+            dir_to_node[child_key] = out.push(node)?;
             out.child_ids.push(dir_to_node[child_key]);
         }
         emit_direct_files(&mut out, parent, &mut dirs[key])?;
@@ -1781,6 +1743,7 @@ fn dir_node(
     NewNode {
         parent,
         name: Arc::clone(&dir.name),
+        native_name: dir.native_name.clone(),
         rel_path: Arc::clone(&dir.rel_path),
         kind: dir_kind(dir.unreadable),
         buckets: rolled.buckets[key],
@@ -1807,6 +1770,7 @@ fn emit_direct_files(
             parent: Some(parent),
             rel_path: join_rel(&dir.rel_path, &file.name),
             name: file.name,
+            native_name: file.native_name,
             kind: StorageKind::File,
             buckets,
             files: 1,
@@ -1814,7 +1778,8 @@ fn emit_direct_files(
             flags: file.flags,
             slot: file.kind_slot,
         };
-        out.child_ids.push(push_node(&mut out.nodes, node)?);
+        let id = out.push(node)?;
+        out.child_ids.push(id);
     }
     if let Some(rest) = dir.remainder.take() {
         let name = match rest.count {
@@ -1824,6 +1789,7 @@ fn emit_direct_files(
         let node = NewNode {
             parent: Some(parent),
             name,
+            native_name: None,
             rel_path: Arc::from(""),
             kind: StorageKind::FileGroup,
             buckets: rest.buckets,
@@ -1832,7 +1798,7 @@ fn emit_direct_files(
             flags: group_flags(rest.buckets),
             slot: None,
         };
-        let id = push_node(&mut out.nodes, node)?;
+        let id = out.push(node)?;
         out.child_ids.push(id);
         out.groups.push((id, rest.kinds));
     }
@@ -1876,6 +1842,7 @@ fn join_rel(parent_rel: &str, name: &str) -> Arc<str> {
 struct NewNode {
     parent: Option<StorageId>,
     name: Arc<str>,
+    native_name: Option<Box<OsStr>>,
     rel_path: Arc<str>,
     kind: StorageKind,
     buckets: StorageBuckets,
@@ -1885,24 +1852,28 @@ struct NewNode {
     slot: Option<u8>,
 }
 
-fn push_node(nodes: &mut Vec<StorageNode>, node: NewNode) -> Result<StorageId, ScanError> {
-    let raw = u32::try_from(nodes.len()).map_err(|_| TreeError::TooLarge)?;
-    let id = StorageId::new(raw);
-    nodes.push(StorageNode {
-        id,
-        parent: node.parent,
-        name: node.name,
-        rel_path: node.rel_path,
-        kind: node.kind,
-        size: node.buckets.total(),
-        buckets: node.buckets,
-        files: node.files,
-        folders: node.folders,
-        flags: node.flags,
-        slot: node.slot,
-        children: 0..0,
-    });
-    Ok(id)
+impl Emitted {
+    fn push(&mut self, node: NewNode) -> Result<StorageId, ScanError> {
+        let raw = u32::try_from(self.nodes.len()).map_err(|_| TreeError::TooLarge)?;
+        let id = StorageId::new(raw);
+        self.native_names
+            .extend(node.native_name.map(|name| (id, name)));
+        self.nodes.push(StorageNode {
+            id,
+            parent: node.parent,
+            name: node.name,
+            rel_path: node.rel_path,
+            kind: node.kind,
+            size: node.buckets.total(),
+            buckets: node.buckets,
+            files: node.files,
+            folders: node.folders,
+            flags: node.flags,
+            slot: node.slot,
+            children: 0..0,
+        });
+        Ok(id)
+    }
 }
 
 #[cfg(test)]
@@ -1912,25 +1883,14 @@ mod tests {
 
     use super::{
         DirectFile, DirectTracker, HiddenBucket, HiddenFlags, MAX_DIRECT_FILES, SizeMetric,
-        SizePair, StorageFilter, StorageId, StorageKind, bulk, format_storage_size, scan_storage,
+        SizePair, StorageFilter, StorageId, StorageKind, StorageReport, bulk, scan_storage,
         scan_storage_progressive,
     };
-    use crate::{KindFilter, Query, ScanError};
+    use crate::{Kind, KindFilter, Query, ScanError};
 
-    #[test]
-    fn formats_storage_sizes_through_terabytes() {
-        for (bytes, text) in [
-            (0, "0 B"),
-            (512, "512 B"),
-            (1023, "1023 B"),
-            (1024, "1.0 KB"),
-            (1536, "1.5 KB"),
-            (1024 * 1024 - 1, "1.0 MB"),
-            (1024 * 1024 * 1024, "1.0 GB"),
-            (1024_u64 * 1024 * 1024 * 1024 - 1, "1.0 TB"),
-            (2_u64 * 1024 * 1024 * 1024 * 1024, "2.0 TB"),
-        ] {
-            assert_eq!(format_storage_size(bytes), text, "{bytes}");
+    impl StorageReport {
+        fn find_rel(&self, rel: &str) -> Option<StorageId> {
+            self.node_for_abs(&self.root.join(rel))
         }
     }
 
@@ -1980,7 +1940,7 @@ mod tests {
 
         let bin = report.extensions.iter().find(|e| &*e.ext == "bin");
         let bin = bin.unwrap();
-        assert_eq!(bin.hidden.logical, 500);
+        assert_eq!(bin.buckets.hidden().logical, 500);
         assert_eq!(bin.buckets.ignored.logical, 500);
 
         let top = report.top_files(SizeMetric::Logical);
@@ -2084,6 +2044,32 @@ mod tests {
     }
 
     #[test]
+    fn a_chip_or_a_kind_that_every_file_passes_leaves_top_files_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..120 {
+            fs::write(dir.path().join(format!("{i:03}.txt")), vec![b'x'; i + 1]).unwrap();
+        }
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let count = |filter| {
+            report
+                .top_files_filtered(SizeMetric::Logical, &filter)
+                .len()
+        };
+        let visible = StorageFilter {
+            bucket: Some(HiddenBucket::Visible),
+            ..StorageFilter::default()
+        };
+        let text = StorageFilter {
+            kind: KindFilter::Text,
+            ..StorageFilter::default()
+        };
+        assert_eq!(
+            [StorageFilter::default(), visible, text].map(count),
+            [100; 3]
+        );
+    }
+
+    #[test]
     fn groups_direct_files_past_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let total = MAX_DIRECT_FILES + 5;
@@ -2113,6 +2099,7 @@ mod tests {
         for i in 0..MAX_DIRECT_FILES {
             tracker.push(DirectFile {
                 name: std::sync::Arc::from(format!("small_{i:02}.txt")),
+                native_name: None,
                 size: SizePair {
                     logical: 100,
                     allocated: 4096,
@@ -2123,6 +2110,7 @@ mod tests {
         }
         tracker.push(DirectFile {
             name: std::sync::Arc::from("huge_sparse.img"),
+            native_name: None,
             size: SizePair {
                 logical: 10_000_000,
                 allocated: 0,
@@ -2394,7 +2382,7 @@ mod tests {
     fn a_group_is_marked_hidden_only_when_all_of_it_is() {
         let dir = write_every_sort();
         let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
-        let group = |report: &super::StorageReport| {
+        let group = |report: &StorageReport| {
             let mut groups = report.nodes.iter();
             let group = groups.find(|node| node.kind == StorageKind::FileGroup);
             group.unwrap().flags
@@ -2486,12 +2474,106 @@ mod tests {
                 .find(|e| e.name == entry.name)
                 .expect("matching entry");
             assert_eq!(entry.kind, port_entry.kind);
+            let listing_has_sizes = cfg!(any(target_os = "macos", windows));
+            assert_eq!(
+                entry.measured.is_some(),
+                listing_has_sizes && entry.kind != Kind::Dir,
+                "{}",
+                entry.name
+            );
             if let Some(measured) = entry.measured {
                 let port_measured = bulk::measure_file_portable(&p);
                 assert_eq!(measured.size.logical, port_measured.size.logical);
                 assert_eq!(measured.size.allocated, port_measured.size.allocated);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_read_alike_keep_their_own_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::path::Path;
+
+        use super::{DirData, ScanState, build_report};
+        let file = |native: &[u8]| {
+            let native = OsStr::from_bytes(native);
+            DirectFile {
+                name: std::sync::Arc::from(native.to_string_lossy()),
+                native_name: native.to_str().is_none().then(|| Box::from(native)),
+                size: SizePair::default(),
+                flags: HiddenFlags::NONE,
+                kind_slot: Some(3),
+            }
+        };
+        let names: [&[u8]; 3] = [
+            b"bad-\xff.txt",
+            "bad-\u{fffd}.txt".as_bytes(),
+            b"bad-\xfe.txt",
+        ];
+        let mut root = DirData::root("root".into());
+        root.child_dirs = vec![1];
+        let native = OsStr::from_bytes(b"dir-\xff");
+        let mut folder = DirData::new(
+            native.to_string_lossy().into(),
+            Some(Box::from(native)),
+            native.to_string_lossy().into(),
+            HiddenFlags::NONE,
+        );
+        folder.top_direct = names.map(file).into();
+        let state = ScanState {
+            dirs: vec![root, folder],
+            ..ScanState::default()
+        };
+        let top = Path::new("/top");
+        let report = build_report(top, state).unwrap();
+        for name in names {
+            let path = top.join(native).join(OsStr::from_bytes(name));
+            let node = report.node_for_abs(&path).unwrap();
+            assert_eq!(report.abs_path(node), path);
+        }
+        assert_eq!(report.node_for_abs(&top.join("dir-\u{fffd}")), None);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn storage_reads_back_files_whose_names_are_not_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(OsStr::from_bytes(b"dir-\xff"));
+        fs::create_dir(&folder).unwrap();
+        for name in [b"bad-\xff.txt".as_slice(), "bad-\u{fffd}.txt".as_bytes()] {
+            fs::write(folder.join(OsStr::from_bytes(name)), name).unwrap();
+        }
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let files = report.nodes.iter();
+        let nodes = files
+            .filter(|node| node.kind == StorageKind::File)
+            .map(|node| report.abs_path(node.id));
+        let tops = report.top_files(SizeMetric::Logical).iter();
+        for path in nodes.chain(tops.map(|top| report.top_file_path(top))) {
+            let own_name = path.file_name().unwrap().as_encoded_bytes();
+            assert_eq!(fs::read(&path).unwrap(), own_name);
+        }
+    }
+
+    #[test]
+    fn a_listing_that_breaks_off_is_an_error_and_not_a_shorter_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let whole = fs::read_dir(dir.path()).unwrap();
+        assert_eq!(
+            bulk::collect_listing(whole, &cancel).unwrap().entries.len(),
+            3
+        );
+        let broken = fs::read_dir(dir.path()).unwrap().take(2);
+        let broken = broken.chain([Err(std::io::Error::other("the share went away"))]);
+        assert!(bulk::collect_listing(broken, &cancel).is_err());
     }
 
     #[test]

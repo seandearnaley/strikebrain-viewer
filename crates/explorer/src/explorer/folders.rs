@@ -42,14 +42,17 @@ impl Explorer {
     /// Adds `folder`, a scan, as a top-level folder, open, before the
     /// top-level folder at index `at` (or last). The tree becomes a joined
     /// tree; one that was not counts as a single folder. Each top-level
-    /// entry the new scan lists (a folder, or a file opened on its own,
-    /// [`Tree::file`]) leaves, its checks and open folders carried into the
-    /// new one by path, so no file is in the tree twice; one inside it that its scan does not list (its ignore rules
-    /// hide it) stays as it is. A folder that could not be read
-    /// ([`Tree::unreadable`]) lists nothing and takes nothing in.
+    /// entry the new scan lists (a folder, or a file opened on its own)
+    /// leaves, its checks and open folders carried into the new one by path,
+    /// so no file is in the tree twice; one inside it that its scan does not
+    /// list (its ignore rules hide it) stays as it is. A folder that could not
+    /// be read ([`Tree::unreadable`]) lists nothing and takes nothing in.
     ///
-    /// Returns the old-to-new id map, and where `current`, the file on the
-    /// stage, goes: as [`Explorer::replace_tree_carrying`] says.
+    /// Returns the old-to-new id map, for the app's own ids, and where
+    /// `current`, the file on the stage, goes. It keeps its path when that is
+    /// still a file. Otherwise it moves to the nearest gallery file that
+    /// still exists: the first after it in the old display order, else the
+    /// last before it; else `None`. `current` need not be checked.
     ///
     /// # Errors
     ///
@@ -71,8 +74,7 @@ impl Explorer {
     }
 
     /// Puts `folder`, a new scan of the top-level folder `top`, in its
-    /// place, carrying checks, open folders and `current` by path as
-    /// [`Explorer::replace_tree_carrying`] does. Like
+    /// place, carrying checks, open folders and `current` by path. Like
     /// [`Explorer::add_folder`] it takes in every other top-level entry it
     /// now lists: one it could not read before, or whose ignore rules hid
     /// one, may list more. `top` is one of the tree's [`Tree::folders`];
@@ -96,7 +98,7 @@ impl Explorer {
 
     /// Removes the top-level folder `top` with everything in it, its checks
     /// included. `current` moves to the nearest checked file left, as
-    /// [`Explorer::replace_tree_carrying`] says, if it was in the folder.
+    /// [`Explorer::add_folder`] says, if it was in the folder.
     pub fn remove_folder(
         &mut self,
         top: NodeId,

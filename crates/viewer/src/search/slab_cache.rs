@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
@@ -13,6 +13,9 @@ use super::index::{self, index_path};
 use super::pack::ModelProfile;
 use super::results::{Hit, SegmentSpan};
 use super::slab::{CentroidItem, VectorSlab};
+
+#[cfg(test)]
+mod orders;
 
 const MAX_CACHED_ROOTS: usize = 16;
 const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -55,228 +58,306 @@ impl DbStamp {
         let mut wal_os = db_path.as_os_str().to_os_string();
         wal_os.push("-wal");
         let wal_path = PathBuf::from(wal_os);
+        let holds_commits = |wal: &FileStamp| wal.len > 0;
         Self {
             db: FileStamp::of(db_path),
-            wal: FileStamp::of(&wal_path),
+            wal: FileStamp::of(&wal_path).filter(holds_commits),
         }
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct SlabKey {
-    store: PathBuf,
-    profile: ModelProfile,
-    root: PathBuf,
-}
-
-impl SlabKey {
-    fn new(store: &Path, profile: ModelProfile, root: &Path) -> Self {
-        Self {
-            store: canonical_key(store),
-            profile,
-            root: canonical_key(root),
-        }
-    }
-}
-
-fn canonical_key(path: &Path) -> PathBuf {
+fn canonical_or_as_given(path: &Path) -> PathBuf {
     explorer::canonical(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn database(store: &Path, profile: ModelProfile, root: &Path) -> PathBuf {
+    index_path(&canonical_or_as_given(store), profile, root)
+}
+
+type SharedSlab = Arc<RwLock<VectorSlab>>;
+
 struct CachedSlab {
-    db_path: PathBuf,
+    profile: ModelProfile,
+    root: PathBuf,
     stamp: DbStamp,
-    slab: Arc<RwLock<VectorSlab>>,
+    slab: SharedSlab,
     approx_bytes: usize,
     last_used: u64,
 }
 
+#[derive(Clone)]
+enum Change {
+    Committed(Vec<Entry>),
+    Pruned(Vec<PathBuf>),
+}
+
+impl Change {
+    fn apply(self, slab: &mut VectorSlab) {
+        match self {
+            Self::Committed(entries) => {
+                for entry in entries {
+                    slab.upsert(entry);
+                }
+            }
+            Self::Pruned(paths) => {
+                slab.remove_paths(&paths);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Event {
+    Changed { change: Change, after: DbStamp },
+    KeptVectors { before: DbStamp, after: DbStamp },
+    PassBegan { at: DbStamp },
+}
+
+#[derive(Default)]
+struct ReadsUnderWay {
+    count: usize,
+    events: Vec<Event>,
+}
+
+struct IndexRead {
+    db: PathBuf,
+    profile: ModelProfile,
+    root: PathBuf,
+    stamp_before: DbStamp,
+    events_before: usize,
+}
+
+enum Lookup {
+    Current(SharedSlab),
+    MustRead(IndexRead),
+}
+
 #[derive(Default)]
 struct CacheInner {
-    entries: HashMap<SlabKey, CachedSlab>,
+    entries: HashMap<PathBuf, CachedSlab>,
+    reads: HashMap<PathBuf, ReadsUnderWay>,
+    open_folders: HashSet<PathBuf>,
     tick: u64,
-    total_bytes: usize,
 }
 
 impl CacheInner {
-    fn touch(&mut self, key: &SlabKey) {
+    fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.last_used = self.tick;
-        }
+        self.tick
     }
 
-    fn insert(
+    fn look_up(
         &mut self,
-        key: &SlabKey,
-        db_path: PathBuf,
+        db: PathBuf,
+        profile: ModelProfile,
+        root: &Path,
         stamp: DbStamp,
-        slab: VectorSlab,
-    ) -> Arc<RwLock<VectorSlab>> {
-        self.tick = self.tick.wrapping_add(1);
-        let approx_bytes = slab.approx_bytes();
-        let arc = Arc::new(RwLock::new(slab));
-        if let Some(prev) = self.entries.insert(
-            key.clone(),
-            CachedSlab {
-                db_path,
-                stamp,
-                slab: Arc::clone(&arc),
-                approx_bytes,
-                last_used: self.tick,
-            },
-        ) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+    ) -> Lookup {
+        self.forget_unless_at(&db, stamp);
+        let tick = self.next_tick();
+        if let Some(cached) = self.entries.get_mut(&db) {
+            cached.last_used = tick;
+            return Lookup::Current(Arc::clone(&cached.slab));
         }
-        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
-        self.evict_if_needed(key);
-        arc
+        let reads = self.reads.entry(db.clone()).or_default();
+        reads.count += 1;
+        Lookup::MustRead(IndexRead {
+            events_before: reads.events.len(),
+            db,
+            profile,
+            root: root.to_owned(),
+            stamp_before: stamp,
+        })
     }
 
-    fn evict_if_needed(&mut self, keep: &SlabKey) {
-        while self.entries.len() > MAX_CACHED_ROOTS
-            || (self.entries.len() > 1 && self.total_bytes > MAX_CACHE_BYTES)
+    fn finish_read(&mut self, read: IndexRead, slab: Result<VectorSlab>) -> Result<SharedSlab> {
+        let events = self.events_during(&read);
+        let mut slab = slab?;
+        let mut stamp = Some(read.stamp_before);
+        for event in events {
+            match event {
+                Event::Changed { change, after } => {
+                    change.apply(&mut slab);
+                    stamp = stamp.map(|_| after);
+                }
+                Event::KeptVectors { before, after } if stamp == Some(before) => {
+                    stamp = Some(after);
+                }
+                Event::KeptVectors { .. } => {}
+                Event::PassBegan { at } => stamp = stamp.filter(|now| *now == at),
+            }
+        }
+        let approx_bytes = slab.approx_bytes();
+        let slab = Arc::new(RwLock::new(slab));
+        if let Some(stamp) = stamp {
+            let cached = CachedSlab {
+                profile: read.profile,
+                root: read.root,
+                stamp,
+                slab: Arc::clone(&slab),
+                approx_bytes,
+                last_used: self.next_tick(),
+            };
+            self.entries.insert(read.db.clone(), cached);
+            self.make_room_for(&read.db, read.profile);
+        }
+        Ok(slab)
+    }
+
+    fn events_during(&mut self, read: &IndexRead) -> Vec<Event> {
+        let reads = self.reads.get_mut(&read.db);
+        let reads = reads.expect("a read is counted until it finishes");
+        let events = reads.events[read.events_before..].to_vec();
+        reads.count -= 1;
+        if reads.count == 0 {
+            self.reads.remove(&read.db);
+        }
+        events
+    }
+
+    fn tell_reads(&mut self, db: &Path, event: impl FnOnce() -> Event) {
+        if let Some(reads) = self.reads.get_mut(db) {
+            reads.events.push(event());
+        }
+    }
+
+    fn begin_change(&mut self, db: &Path, change: &Change, after: DbStamp) -> Option<SharedSlab> {
+        self.tell_reads(db, || Event::Changed {
+            change: change.clone(),
+            after,
+        });
+        self.entries.get(db).map(|cached| Arc::clone(&cached.slab))
+    }
+
+    fn end_change(&mut self, db: &Path, slab: &SharedSlab, approx_bytes: usize, after: DbStamp) {
+        let last_used = self.next_tick();
+        if let Some(cached) = self.entries.get_mut(db)
+            && Arc::ptr_eq(&cached.slab, slab)
         {
-            let Some(victim) = self
+            cached.approx_bytes = approx_bytes;
+            cached.stamp = after;
+            cached.last_used = last_used;
+        }
+    }
+
+    fn kept_vectors(&mut self, db: &Path, before: DbStamp, after: DbStamp) {
+        self.tell_reads(db, || Event::KeptVectors { before, after });
+        if let Some(cached) = self.entries.get_mut(db)
+            && cached.stamp == before
+        {
+            cached.stamp = after;
+        }
+    }
+
+    fn pass_began(&mut self, db: &Path, at: DbStamp) {
+        self.tell_reads(db, || Event::PassBegan { at });
+        self.forget_unless_at(db, at);
+    }
+
+    fn forget_unless_at(&mut self, db: &Path, stamp: DbStamp) {
+        self.entries
+            .retain(|path, cached| path != db || cached.stamp == stamp);
+    }
+
+    fn make_room_for(&mut self, newest: &Path, profile: ModelProfile) {
+        loop {
+            let bytes: usize = self.entries.values().map(|c| c.approx_bytes).sum();
+            if self.entries.len() <= MAX_CACHED_ROOTS && bytes <= MAX_CACHE_BYTES {
+                return;
+            }
+            let in_use = |cached: &CachedSlab| {
+                cached.profile == profile && self.open_folders.contains(&cached.root)
+            };
+            let oldest_unused = self
                 .entries
                 .iter()
-                .filter(|(k, _)| *k != keep)
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
+                .filter(|(db, cached)| *db != newest && !in_use(cached))
+                .min_by_key(|(_, cached)| cached.last_used)
+                .map(|(db, _)| db.clone());
+            let Some(oldest_unused) = oldest_unused else {
+                return;
             };
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
-            }
+            self.entries.remove(&oldest_unused);
         }
     }
 }
 
 static CACHE: LazyLock<Mutex<CacheInner>> = LazyLock::new(|| Mutex::new(CacheInner::default()));
 
-pub(crate) fn get_or_load(
-    store: &Path,
-    profile: ModelProfile,
-    root: &Path,
-) -> Result<Arc<RwLock<VectorSlab>>> {
-    let key = SlabKey::new(store, profile, root);
-    let db_path = index_path(store, profile, root);
-    let stamp = DbStamp::of(&db_path);
+fn cache() -> MutexGuard<'static, CacheInner> {
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-    {
-        let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = guard.entries.get(&key)
-            && cached.stamp == stamp
-        {
-            let slab = Arc::clone(&cached.slab);
-            guard.touch(&key);
-            return Ok(slab);
+pub(crate) fn get_or_load(store: &Path, profile: ModelProfile, root: &Path) -> Result<SharedSlab> {
+    let db = database(store, profile, root);
+    let stamp = DbStamp::of(&db);
+    let looked_up = cache().look_up(db, profile, root, stamp);
+    match looked_up {
+        Lookup::Current(slab) => Ok(slab),
+        Lookup::MustRead(read) => {
+            let entries = index::library_entries(store, profile, root, root);
+            let slab = entries.map(VectorSlab::from_entries);
+            cache().finish_read(read, slab)
         }
     }
-
-    let entries = index::library_entries(store, profile, root, root)?;
-    let fresh_stamp = DbStamp::of(&db_path);
-    let slab = VectorSlab::from_entries(entries);
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(guard.insert(&key, db_path, fresh_stamp, slab))
 }
 
 pub(crate) fn record_commits(store: &Path, profile: ModelProfile, root: &Path, entries: &[Entry]) {
-    if entries.is_empty() {
-        return;
-    }
-    let key = SlabKey::new(store, profile, root);
-    let db_path = index_path(store, profile, root);
-    let slab_arc = {
-        let guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.entries.get(&key).map(|c| Arc::clone(&c.slab))
-    };
-    let Some(slab_arc) = slab_arc else {
-        return;
-    };
-    let new_bytes = {
-        let mut slab = slab_arc.write().unwrap_or_else(PoisonError::into_inner);
-        for entry in entries {
-            slab.upsert(entry.clone());
-        }
-        slab.approx_bytes()
-    };
-    let fresh_stamp = DbStamp::of(&db_path);
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let old_bytes = guard.entries.get_mut(&key).map(|cached| {
-        let prev = cached.approx_bytes;
-        cached.approx_bytes = new_bytes;
-        cached.stamp = fresh_stamp;
-        prev
-    });
-    if let Some(prev) = old_bytes {
-        guard.total_bytes = guard
-            .total_bytes
-            .saturating_sub(prev)
-            .saturating_add(new_bytes);
-        guard.touch(&key);
-    }
+    let change = Change::Committed(entries.to_vec());
+    record(&database(store, profile, root), change);
 }
 
 pub(crate) fn record_pruned(store: &Path, profile: ModelProfile, root: &Path, removed: &[PathBuf]) {
-    let key = SlabKey::new(store, profile, root);
-    let db_path = index_path(store, profile, root);
-    let slab_arc = {
-        let guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.entries.get(&key).map(|c| Arc::clone(&c.slab))
-    };
-    let Some(slab_arc) = slab_arc else {
-        return;
-    };
-    let new_bytes = {
-        let mut slab = slab_arc.write().unwrap_or_else(PoisonError::into_inner);
-        if !removed.is_empty() {
-            slab.remove_paths(removed);
-        }
-        slab.approx_bytes()
-    };
-    let fresh_stamp = DbStamp::of(&db_path);
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let old_bytes = guard.entries.get_mut(&key).map(|cached| {
-        let prev = cached.approx_bytes;
-        cached.approx_bytes = new_bytes;
-        cached.stamp = fresh_stamp;
-        prev
-    });
-    if let Some(prev) = old_bytes {
-        guard.total_bytes = guard
-            .total_bytes
-            .saturating_sub(prev)
-            .saturating_add(new_bytes);
-        guard.touch(&key);
-    }
+    let change = Change::Pruned(removed.to_vec());
+    record(&database(store, profile, root), change);
 }
 
-pub(crate) fn refresh_stamp(store: &Path, profile: ModelProfile, root: &Path) {
-    let key = SlabKey::new(store, profile, root);
-    let db_path = index_path(store, profile, root);
-    let fresh_stamp = DbStamp::of(&db_path);
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(cached) = guard.entries.get_mut(&key) {
-        cached.stamp = fresh_stamp;
+fn record(db: &Path, change: Change) {
+    let after = DbStamp::of(db);
+    let Some(slab) = cache().begin_change(db, &change, after) else {
+        return;
+    };
+    let approx_bytes = {
+        let mut slab = slab.write().unwrap_or_else(PoisonError::into_inner);
+        change.apply(&mut slab);
+        slab.approx_bytes()
+    };
+    cache().end_change(db, &slab, approx_bytes, after);
+}
+
+pub(crate) fn record_pass_began(store: &Path, profile: ModelProfile, root: &Path) {
+    let db = database(store, profile, root);
+    let at = DbStamp::of(&db);
+    cache().pass_began(&db, at);
+}
+
+/// A write that changes no vector. It begins once nobody else can store one:
+/// the slab may lack what another stored before that.
+pub(crate) struct KeepingVectors {
+    db: PathBuf,
+    before: DbStamp,
+}
+
+impl KeepingVectors {
+    pub(crate) fn begin(index: &Path) -> Self {
+        let db = canonical_or_as_given(index);
+        let before = DbStamp::of(&db);
+        Self { db, before }
+    }
+
+    pub(crate) fn end(self) {
+        let after = DbStamp::of(&self.db);
+        cache().kept_vectors(&self.db, self.before, after);
     }
 }
 
 pub(crate) fn invalidate_db_path(sqlite_path: &Path) {
-    let target = canonical_key(sqlite_path);
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let doomed: Vec<SlabKey> = guard
-        .entries
-        .iter()
-        .filter(|(_, v)| v.db_path == sqlite_path || canonical_key(&v.db_path) == target)
-        .map(|(k, _)| k.clone())
-        .collect();
-    for key in doomed {
-        if let Some(removed) = guard.entries.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
-        }
-    }
+    let db = canonical_or_as_given(sqlite_path);
+    cache().entries.remove(&db);
+}
+
+pub(crate) fn keep_slabs_of_open_folders<'a>(folders: impl Iterator<Item = &'a PathBuf>) {
+    cache().open_folders = folders.cloned().collect();
 }
 
 pub(crate) fn centroids_for_scope(
@@ -377,7 +458,7 @@ pub(crate) fn related_hits(
         combined.extend(guard.rank_similar_excluding(
             &seed_vecs,
             &exclude,
-            KindFilter::All,
+            KindFilter::All.into(),
             min_score,
             limit,
         ));
@@ -465,7 +546,7 @@ pub(crate) fn related_hits_for_moment(
         combined.extend(guard.rank_similar_excluding(
             &query_vec,
             &exclude,
-            KindFilter::All,
+            KindFilter::All.into(),
             min_score,
             limit,
         ));
@@ -485,7 +566,7 @@ pub(crate) fn related_hits_for_moment(
 mod tests {
     use super::*;
     use crate::search::encoder::WIDTH;
-    use crate::testing::Indexed;
+    use crate::testing::{Indexed, along};
 
     #[test]
     fn resident_slab_serves_commits_and_reloads_on_external_write() {
@@ -525,6 +606,139 @@ mod tests {
     }
 
     #[test]
+    fn a_file_committed_while_the_index_was_read_is_in_the_slab() {
+        let fixture = Indexed::new(&[("a.txt", along(0, 1, 1.0))]);
+        let (store, root) = (fixture.store.path(), fixture.root.as_path());
+        let profile = ModelProfile::BalancedQ8;
+        let db = database(store, profile, root);
+        let stamp = DbStamp::of(&db);
+        let Lookup::MustRead(read) = cache().look_up(db, profile, root, stamp) else {
+            panic!("nothing is cached yet");
+        };
+        let read_before = index::library_entries(store, profile, root, root).unwrap();
+        fixture.add(&[("b.txt", along(1, 2, 1.0))]);
+        let mut committed = index::library_entries(store, profile, root, root).unwrap();
+        committed.retain(|entry| entry.hit.path == root.join("b.txt"));
+        record_commits(store, profile, root, &committed);
+        let loaded = cache()
+            .finish_read(read, Ok(VectorSlab::from_entries(read_before)))
+            .unwrap();
+        assert_eq!(loaded.read().unwrap().len(), 2);
+        let next = get_or_load(store, profile, root).unwrap();
+        assert_eq!(next.read().unwrap().len(), 2);
+        assert!(Arc::ptr_eq(&loaded, &next), "read again for nothing");
+    }
+
+    #[test]
+    fn an_index_is_read_again_only_once_its_vectors_have_changed() {
+        let fixture = Indexed::new(&[("a.txt", along(0, 1, 1.0))]);
+        let (store, root) = (fixture.store.path(), fixture.root.as_path());
+        let profile = ModelProfile::BalancedQ8;
+        let first = get_or_load(store, profile, root).unwrap();
+        let assert_is_current = |after: &str| {
+            let now = get_or_load(store, profile, root).unwrap();
+            assert!(Arc::ptr_eq(&first, &now), "read again after {after}");
+        };
+        record_pruned(store, profile, root, &[]);
+        crate::search::fts::query_root(store, profile, root, root, "a", KindFilter::All, 1)
+            .unwrap();
+        assert_is_current("a full-text query");
+
+        let place = index::AtlasCoord {
+            path: root.join("a.txt"),
+            x: 0.5,
+            y: 0.5,
+        };
+        index::write_atlas_coords(store, profile, root, root, &[place]).unwrap();
+        assert_is_current("the Atlas kept its places");
+
+        let long = root.join("long.txt");
+        fs::write(&long, "long").unwrap();
+        let mut index = index::Index::open(store, profile, root).unwrap();
+        let policy = index::CheckPolicy::default();
+        index
+            .checkpoint(&long, crate::search::MediaKind::Text, policy, |file| {
+                file.store_digest(b"the first passage", &along(1, 2, 1.0))?;
+                assert_is_current("a passage of a long document");
+                let vectors = along(1, 2, 1.0);
+                Ok(crate::search::encoder::EncodedFile::vectors_only(vectors))
+            })
+            .unwrap();
+        drop(index);
+        let now = get_or_load(store, profile, root).unwrap();
+        assert_eq!(now.read().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_atlas_kept_as_a_pass_breaks_off_does_not_hide_what_the_pass_stored() {
+        let fixture = Indexed::new(&[("a.txt", along(0, 1, 1.0))]);
+        let (store, root) = (fixture.store.path(), fixture.root.as_path());
+        let profile = ModelProfile::BalancedQ8;
+        assert_eq!(files_in(store, root), 1);
+        let pass = rusqlite::Connection::open(database(store, profile, root)).unwrap();
+        pass.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO files(path, size, mtime, media_kind, audio_vec, vectors)
+             SELECT 'b.txt', size, mtime, media_kind, audio_vec, vectors FROM files;",
+        )
+        .unwrap();
+        std::thread::scope(|threads| {
+            let (saved, wait) = std::sync::mpsc::channel();
+            threads.spawn(move || {
+                let place = index::AtlasCoord {
+                    path: root.join("a.txt"),
+                    x: 0.5,
+                    y: 0.5,
+                };
+                index::write_atlas_coords(store, profile, root, root, &[place]).unwrap();
+                let _received = saved.send(());
+            });
+            let while_the_pass_writes = wait.recv_timeout(std::time::Duration::from_millis(100));
+            while_the_pass_writes.unwrap_err();
+            pass.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(files_in(store, root), 2);
+    }
+
+    fn files_in(store: &Path, root: &Path) -> usize {
+        let slab = get_or_load(store, ModelProfile::BalancedQ8, root).unwrap();
+        let slab = slab.read().unwrap();
+        slab.len()
+    }
+
+    #[gpui_kit::test]
+    fn the_folders_the_app_has_open_are_the_ones_whose_slabs_stay(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let fixture = Indexed::new(&[("a.txt", along(0, 1, 1.0))]);
+        fixture.open(cx, crate::FolderLayout::Gallery);
+        assert!(cache().open_folders.contains(&fixture.root));
+    }
+
+    #[test]
+    fn an_open_folders_slab_makes_no_room_for_others() {
+        let mut cache = CacheInner::default();
+        let folder = |n: usize| PathBuf::from(format!("/library/{n}"));
+        cache.open_folders = (0..MAX_CACHED_ROOTS).map(folder).collect();
+        let profile = ModelProfile::BalancedQ8;
+        for n in 0..MAX_CACHED_ROOTS + 3 {
+            let stamp = DbStamp::default();
+            let Lookup::MustRead(read) = cache.look_up(folder(n), profile, &folder(n), stamp)
+            else {
+                panic!("nothing is cached of this folder");
+            };
+            cache.finish_read(read, Ok(VectorSlab::default())).unwrap();
+        }
+        let closed_and_last = folder(MAX_CACHED_ROOTS + 2);
+        let mut kept: Vec<_> = cache.entries.into_keys().collect();
+        kept.sort_by_key(|path| (path != &closed_and_last, path.clone()));
+        let mut expected: Vec<_> = (0..MAX_CACHED_ROOTS).map(folder).collect();
+        expected.sort();
+        assert_eq!(kept[0], closed_and_last);
+        assert_eq!(kept[1..], expected);
+    }
+
+    #[test]
     fn related_hits_for_moment_tracks_active_segment() {
         let mut seg0 = vec![0.0_f32; WIDTH];
         let mut seg1 = vec![0.0_f32; WIDTH];
@@ -555,7 +769,6 @@ mod tests {
         db.checkpoint(
             &multi,
             crate::search::MediaKind::Audio,
-            true,
             index::CheckPolicy::default(),
             |_| {
                 Ok(crate::search::encoder::EncodedFile {

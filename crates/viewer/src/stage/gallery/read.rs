@@ -17,7 +17,7 @@
 //! A read the gallery no longer wants is told to stop: it looks before
 //! reading a picture whole and before decoding it.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Cursor, Read as _};
 use std::path::Path;
 use std::sync::Arc;
@@ -32,11 +32,12 @@ use image::{
     DynamicImage, GrayImage, ImageDecoder as _, ImageFormat, ImageReader, RgbImage, RgbaImage,
 };
 
-use super::super::load::{IMAGE_LIMIT, Stamp, TEXT_LIMIT, image_limit, open_regular};
+use super::super::load::{IMAGE_LIMIT, Stamp, TEXT_LIMIT, image_limit, open_regular, read_picture};
+use super::super::picture::{
+    THUMBNAIL_PIXEL_BYTES, check_svg, decode_within, scales_within_limits,
+};
 use super::disk_cache::{self, CachedFrame, DiskCache};
 
-/// Cap on raw decoded buffer bytes inside `jpeg-decoder` so malformed headers
-/// cannot allocate unbounded memory.
 const MAX_DECODE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// The most lines of a text file a tile keeps: more than the tallest tile
@@ -251,26 +252,6 @@ fn read_media(
     }
 }
 
-/// Reads the rest of a picture of `len` bytes after `bytes`, its head, into
-/// the same buffer, sized for the whole file at once: a buffer grown by
-/// doubling leaves the allocator holding every size it passed through, some
-/// 30 MB a photo on macOS. `None` when the file, as read, is past the limit
-/// for a picture named `name`: it grew since its size was read, and is not
-/// decoded.
-fn read_picture(
-    file: File,
-    mut bytes: Vec<u8>,
-    len: u64,
-    name: &str,
-) -> io::Result<Option<Vec<u8>>> {
-    let len = usize::try_from(len.min(IMAGE_LIMIT)).unwrap_or(usize::MAX);
-    bytes.reserve_exact(len.saturating_sub(bytes.len()).saturating_add(1));
-    // One byte past the largest limit tells a file that grew since.
-    let rest = (IMAGE_LIMIT + 1).saturating_sub(bytes.len() as u64);
-    file.take(rest).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= image_limit(name, &bytes)).then_some(bytes))
-}
-
 /// The top of a text: its first lines, each cut short, tabs as four
 /// spaces and other control characters as spaces. `whole` when `bytes`
 /// is the whole file; otherwise its last line may be cut and goes.
@@ -396,7 +377,7 @@ fn raster(bytes: &[u8], format: ImageFormat, target_box: (u32, u32)) -> Option<R
         return Some(thumb);
     }
 
-    let image = DynamicImage::from_decoder(decoder).ok()?;
+    let image = decode_within(decoder, THUMBNAIL_PIXEL_BYTES).ok()?;
     let (orig_w, orig_h) = (image.width(), image.height());
     if orig_w == 0 || orig_h == 0 {
         return None;
@@ -422,7 +403,7 @@ fn decode_jpeg_fast(
     let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
     dec.set_max_decoding_buffer_size(MAX_DECODE_BUFFER_BYTES);
     dec.read_info().ok()?;
-    let info = dec.info()?;
+    let info = dec.info().filter(|&info| scales_within_limits(info))?;
     if !matches!(
         info.pixel_format,
         jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
@@ -567,6 +548,7 @@ fn dynamic_to_bgra(image: DynamicImage, whole: bool) -> Option<RenderedThumb> {
 /// pixels, so its own size is sixteen times that drawing whatever the
 /// factor. One too small to draw that way is small enough to draw as it is.
 fn vector(bytes: &[u8], fit: (u32, u32), svg: &SvgRenderer) -> Option<(Arc<RenderImage>, bool)> {
+    check_svg(bytes).ok()?;
     let parsed = svg.parse_svg(bytes).ok()?;
     let probe = svg
         .render_parsed(&parsed, 1. / 16.)
@@ -638,12 +620,11 @@ mod tests {
 
     use gpui_kit::{SvgRenderer, TestAppContext};
 
-    use explorer::HEAD_LEN;
-
     use std::sync::atomic::AtomicBool;
 
     use super::{HEAD_COLUMNS, HEAD_LINES, Read, head};
     use crate::stage::load::{IMAGE_LIMIT, Stamp, TEXT_LIMIT, stamp};
+    use crate::stage::picture::fixtures;
 
     fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
         let path = dir.join(name);
@@ -676,33 +657,6 @@ mod tests {
         svg: &SvgRenderer,
     ) -> Read {
         super::read(path, name, held, fit, svg, None, &AtomicBool::new(false))
-    }
-
-    /// A JPEG of `width` x `height` whose EXIF orientation says to turn it
-    /// a quarter clockwise (6), its left half red.
-    pub(crate) fn turned_jpeg(width: u32, height: u32) -> Vec<u8> {
-        let image = image::RgbImage::from_fn(width, height, |x, _| {
-            if x < width / 2 {
-                image::Rgb([220, 20, 20])
-            } else {
-                image::Rgb([20, 20, 220])
-            }
-        });
-        let plain = encoded(
-            &image::DynamicImage::ImageRgb8(image),
-            image::ImageFormat::Jpeg,
-        );
-        // APP1: "Exif", a big-endian TIFF header, one entry: Orientation
-        // (0x0112), a SHORT, one of it, 6; then no next IFD.
-        let exif: &[u8] =
-            b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
-        let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
-        let mut bytes = plain[..2].to_vec();
-        bytes.extend([0xFF, 0xE1]);
-        bytes.extend(len);
-        bytes.extend(exif);
-        bytes.extend(&plain[2..]);
-        bytes
     }
 
     fn svg(cx: &mut TestAppContext) -> SvgRenderer {
@@ -763,13 +717,13 @@ mod tests {
     fn a_turned_photo_is_turned_and_fitted_to_its_box(cx: &mut TestAppContext) {
         let svg = svg(cx);
         let dir = tempfile::tempdir().unwrap();
-        let small = write(dir.path(), "small.jpg", &turned_jpeg(80, 40));
+        let small = write(dir.path(), "small.jpg", &fixtures::turned_jpeg(80, 40));
         assert_eq!(
             picture(&read(&small, "small.jpg", None, (256, 192), &svg)),
             ((40, 80), true)
         );
         // Larger than its box once turned: scaled to the turned box.
-        let large = write(dir.path(), "large.jpg", &turned_jpeg(800, 400));
+        let large = write(dir.path(), "large.jpg", &fixtures::turned_jpeg(800, 400));
         let read = read(&large, "large.jpg", None, (256, 192), &svg);
         assert_eq!(picture(&read), ((96, 192), false));
         // Turned clockwise, the red left half is the top: BGRA, red last
@@ -868,6 +822,36 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn an_svg_never_reads_another_file(cx: &mut TestAppContext) {
+        let svg = svg(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let target = fixtures::red_png(dir.path());
+        for (how, bytes) in fixtures::svgs_linked_to(&target) {
+            for name in ["link.svg", "link.png"] {
+                let path = write(dir.path(), name, &bytes);
+                let tile = read(&path, name, None, (64, 64), &svg);
+                if let Read::Image { image, .. } = &tile {
+                    assert!(!fixtures::has_red(image), "{how}, as {name}");
+                }
+                assert!(matches!(tile, Read::Unsupported { .. }), "{how}, as {name}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_picture_too_large_once_decoded_is_unsupported(cx: &mut TestAppContext) {
+        let svg = svg(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bmp");
+        fixtures::sparse_bitmap(&path, 1_000);
+        let within = read(&path, "large.bmp", None, (64, 64), &svg);
+        assert_eq!(picture(&within), ((64, 64), false));
+        fixtures::sparse_bitmap(&path, 13_400);
+        let over = read(&path, "large.bmp", None, (64, 64), &svg);
+        assert!(matches!(over, Read::Unsupported { .. }), "{over:?}");
+    }
+
+    #[gpui_kit::test]
     fn a_text_tile_holds_the_top_of_its_file(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let path = write(
@@ -886,51 +870,6 @@ mod tests {
             read(&path, "main.rs", Some(held), (64, 64), &svg(cx)),
             Read::Unchanged
         ));
-    }
-
-    /// The file at `path` opened, with its first 8 KB read.
-    fn headed(path: &Path) -> (std::fs::File, Vec<u8>) {
-        use std::io::Read as _;
-        let mut file = std::fs::File::open(path).unwrap();
-        let mut bytes = Vec::with_capacity(HEAD_LEN);
-        file.by_ref()
-            .take(HEAD_LEN as u64)
-            .read_to_end(&mut bytes)
-            .unwrap();
-        (file, bytes)
-    }
-
-    #[test]
-    fn a_picture_is_read_into_one_buffer_of_its_size() {
-        let dir = tempfile::tempdir().unwrap();
-        let len = 300_000;
-        let path = write(dir.path(), "large.png", &vec![7; len]);
-        let (file, head) = headed(&path);
-        let bytes = super::read_picture(file, head, len as u64, "large.png")
-            .unwrap()
-            .expect("within its limit");
-        assert_eq!(bytes.len(), len);
-        assert!(bytes.capacity() <= len + 1, "{}", bytes.capacity());
-    }
-
-    #[test]
-    fn a_picture_past_its_limit_once_read_is_not_decoded() {
-        // A GIF that grew past an animation's limit since its size was
-        // read: the size it was read at is all the reader knew.
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(dir.path(), "moving.gif", b"GIF89a");
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(crate::stage::load::ANIMATED_IMAGE_LIMIT + 1)
-            .unwrap();
-        let (file, head) = headed(&path);
-        assert!(
-            super::read_picture(file, head, 1000, "moving.gif")
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[test]

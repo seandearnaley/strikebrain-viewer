@@ -664,6 +664,56 @@ fn resizing_keeps_the_first_tile_on_screen_when_the_focused_one_is_not(cx: &mut 
     );
 }
 
+fn wheel_down(cx: &mut TestAppContext, handle: AnyWindowHandle, surface: &'static str, by: f32) {
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(surface, ScrollDelta::Pixels(point(px(0.), px(-by))), cx);
+    })
+    .expect("scroll the tiles");
+}
+
+#[gpui_kit::test]
+fn a_rescan_leaves_the_checked_gallery_where_it_was_scrolled(cx: &mut TestAppContext) {
+    let dir = files(600);
+    let (handle, view) = gallery_of(cx, dir.path());
+    wheel_down(cx, handle, "gallery", 9_000.);
+    let before = placed(cx, handle);
+    assert!(top_of(&before, "f000.rs").is_none());
+    write(dir.path(), "z.rs", "");
+    refresh(cx, &view);
+    assert_eq!(placed(cx, handle), before);
+    assert_eq!(focused_tile(cx, &view).as_deref(), Some("f000.rs"));
+}
+
+#[gpui_kit::test]
+fn a_rescan_leaves_a_folders_gallery_where_it_was_scrolled(cx: &mut TestAppContext) {
+    let dir = files(600);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let top = node(cx, &view, "");
+    click(cx, handle, row(top));
+    let first = node(cx, &view, "f000.rs");
+    click(cx, handle, ("folder-entry", first.index()));
+    let columns = probe(cx, &view).columns();
+    let add = |cx: &mut TestAppContext, prefix: &str| {
+        for ix in 0..columns {
+            write(dir.path(), &format!("{prefix}{ix}.rs"), "");
+        }
+        refresh(cx, &view);
+        placed(cx, handle)
+    };
+    // At the top, what sorts first shows, with the focused tile below it.
+    let before = placed(cx, handle);
+    let after = add(cx, "b");
+    assert_eq!(after[0].0, "b0.rs");
+    assert_eq!(after[0].1, before[0].1);
+    assert!(top_of(&after, "f000.rs").is_some());
+
+    wheel_down(cx, handle, "folder-gallery", 9_000.);
+    let before = placed(cx, handle);
+    assert!(top_of(&before, "f000.rs").is_none());
+    assert_eq!(add(cx, "z"), before);
+    assert_eq!(add(cx, "a"), before, "a row more above");
+}
+
 #[gpui_kit::test]
 fn a_change_of_columns_keeps_the_focused_tile_on_screen(cx: &mut TestAppContext) {
     let dir = files(120);

@@ -33,7 +33,9 @@ const CODESIGN: &str = "/usr/bin/codesign";
 const SPCTL: &str = "/usr/sbin/spctl";
 const DITTO: &str = "/usr/bin/ditto";
 const PLUTIL: &str = "/usr/bin/plutil";
+const PS: &str = "/bin/ps";
 
+const MOUNT_PREFIX: &str = "strikebrain-viewer-update-";
 const STAGING: &str = ".Strikebrain Viewer.update";
 const OFFER_PREFIX: &str = "offer-";
 const ROOT_LOCK: &str = ".lock";
@@ -108,6 +110,15 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    fn condemns_the_image(&self) -> bool {
+        !matches!(
+            self,
+            Self::Busy | Self::TimedOut(..) | Self::Run(..) | Self::Io(_)
+        )
+    }
+}
 
 /// A tool's name, from its path.
 fn name(tool: &str) -> &str {
@@ -208,7 +219,7 @@ pub(crate) fn prepare(
     replace: bool,
 ) -> Result<Prepared, Error> {
     let prepared = prepare_for_running(image, version, offer_id, replace);
-    if prepared.is_err() {
+    if prepared.as_ref().is_err_and(Error::condemns_the_image) {
         let _removed = fs::remove_file(image);
     }
     prepared
@@ -305,7 +316,6 @@ pub(crate) fn stage_offer(
 ) -> Result<(PathBuf, OfferLease), Error> {
     stage_offer_with(
         image,
-        version,
         offer_id,
         installed,
         |app| check(app, signer).and_then(|()| check_version(app, version)),
@@ -324,13 +334,11 @@ pub(crate) fn stage_offer(
 
 fn stage_offer_with(
     image: &Path,
-    version: &semver::Version,
     offer_id: &str,
     installed: &Path,
     verify_cached: impl Fn(&Path) -> Result<(), Error>,
     populate: impl FnOnce(&Path, &Path) -> Result<PathBuf, Error>,
 ) -> Result<(PathBuf, OfferLease), Error> {
-    let _ = version;
     let staging_root = installed.with_file_name(STAGING);
     fs::create_dir_all(&staging_root).map_err(Error::Io)?;
     cleanup_stale_offers(installed, &staging_root, Some(offer_id));
@@ -342,7 +350,7 @@ fn stage_offer_with(
 
     fs::create_dir_all(&offer_dir).map_err(Error::Io)?;
     let lease_file = open_lock_file(&offer_dir.join(OFFER_LEASE))?;
-    acquire_lock(&lease_file, true, LOCK_TIMEOUT)?;
+    acquire_lock(&lease_file, LOCK_TIMEOUT)?;
 
     if !offer_dir.join(OLD).exists()
         && let Ok(existing) = the_app(&offer_dir)
@@ -438,17 +446,12 @@ fn open_lock_file(path: &Path) -> Result<File, Error> {
         .map_err(Error::Io)
 }
 
-fn acquire_lock(file: &File, exclusive: bool, timeout: Duration) -> Result<(), Error> {
+fn acquire_lock(file: &File, timeout: Duration) -> Result<(), Error> {
     let deadline = Instant::now() + timeout;
     let (_keep, wait_rx) = mpsc::channel::<()>();
     let mut step = Duration::from_millis(5);
     loop {
-        let attempt = if exclusive {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        };
-        match attempt {
+        match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -472,33 +475,25 @@ fn cleanup_stale_offers(installed: &Path, staging_root: &Path, keep: Option<&str
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name == OsStr::new(ROOT_LOCK) || keep.is_some_and(|k| name == OsStr::new(k)) {
+        let path = entry.path();
+        if keep.is_some_and(|k| name == OsStr::new(k))
+            || !name.to_str().is_some_and(|s| s.starts_with(OFFER_PREFIX))
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || has_recoverable_old(&path, installed)
+        {
             continue;
         }
-        let path = entry.path();
-        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if is_dir && name.to_str().is_some_and(|s| s.starts_with(OFFER_PREFIX)) {
-            if has_recoverable_old(&path, installed) {
-                continue;
-            }
-            let lease_path = path.join(OFFER_LEASE);
-            let unlocked = match OpenOptions::new().read(true).write(true).open(&lease_path) {
-                Ok(file) => file.try_lock().ok().map(|()| file),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(_) => continue,
-            };
-            if lease_path.exists() && unlocked.is_none() {
-                continue;
-            }
-            let _removed = fs::remove_dir_all(&path);
-            drop(unlocked);
-        } else if installed.exists() {
-            let _removed = if is_dir {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
+        let lease_path = path.join(OFFER_LEASE);
+        let unlocked = match OpenOptions::new().read(true).write(true).open(&lease_path) {
+            Ok(file) => file.try_lock().ok().map(|()| file),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => continue,
+        };
+        if lease_path.exists() && unlocked.is_none() {
+            continue;
         }
+        let _removed = fs::remove_dir_all(&path);
+        drop(unlocked);
     }
 }
 
@@ -531,7 +526,41 @@ fn try_prune_empty_staging_root(staging_root: &Path) {
 /// Attaches the disk image `image` at a mount point of its own, hands
 /// `then` the one app in it, and detaches it, whatever `then` returned.
 fn mounted<T>(image: &Path, then: impl FnOnce(&Path) -> Result<T, Error>) -> Result<T, Error> {
+    for left in leftover_mounts(&std::env::temp_dir(), std::process::id(), may_be_this_app) {
+        detach(&left);
+    }
     mounted_with(image, attach, detach, then)
+}
+
+fn leftover_mounts(dir: &Path, own: u32, may_be_this_app: impl Fn(u32) -> bool) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(MOUNT_PREFIX))
+                    .and_then(|rest| rest.split_once('-'))
+                    .and_then(|(pid, _count)| pid.parse().ok())
+                    .is_some_and(|pid| pid != own && !may_be_this_app(pid))
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn may_be_this_app(pid: u32) -> bool {
+    let mut ps = Command::new(PS);
+    ps.args(["-o", "comm=", "-p"]).arg(pid.to_string());
+    match run(PS, &mut ps, CHECK_TIMEOUT) {
+        Ok(output) => String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .ends_with("strikebrain-viewer"),
+        Err(Error::Failed(..)) => false,
+        Err(_) => true,
+    }
 }
 
 /// [`mounted`], attaching with `attach` and detaching with `detach`, which
@@ -544,6 +573,9 @@ fn mounted_with<T>(
 ) -> Result<T, Error> {
     let mount = mount_point();
     if let Err(error) = attach(image, &mount) {
+        if matches!(error, Error::TimedOut(..)) {
+            detach(&mount);
+        }
         let _removed = fs::remove_dir(&mount);
         return Err(error);
     }
@@ -573,10 +605,7 @@ fn attach(image: &Path, mount: &Path) -> Result<(), Error> {
 fn mount_point() -> PathBuf {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "strikebrain-viewer-update-{}-{count}",
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("{MOUNT_PREFIX}{}-{count}", std::process::id()))
 }
 
 /// Detaches the image mounted at `mount`, by force if something holds it
@@ -728,7 +757,7 @@ fn swap_with(
     let root_lock = match staging_root {
         Some(root) => {
             let lock = open_lock_file(&root.join(ROOT_LOCK))?;
-            acquire_lock(&lock, true, LOCK_TIMEOUT)?;
+            acquire_lock(&lock, LOCK_TIMEOUT)?;
             Some((root, lock))
         }
         None => None,
@@ -770,25 +799,14 @@ fn swap_with(
     remove_offer_dir_only(installed, staged);
     if let Some((root, lock)) = root_lock {
         cleanup_stale_offers(installed, root, None);
-        let only_lock = fs::read_dir(root).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .all(|entry| entry.file_name() == OsStr::new(ROOT_LOCK))
-        });
-        if only_lock {
-            let _removed = fs::remove_file(root.join(ROOT_LOCK));
-            drop(lock);
-            let _removed = fs::remove_dir(root);
-        }
+        drop(lock);
+        try_prune_empty_staging_root(root);
     }
     Ok(())
 }
 
 fn staging_root_of(staged: &Path) -> Option<&Path> {
     let parent = staged.parent()?;
-    if parent.file_name() == Some(OsStr::new(STAGING)) {
-        return Some(parent);
-    }
     let grandparent = parent.parent()?;
     let is_offer = parent
         .file_name()
@@ -809,20 +827,7 @@ fn remove_offer_dir_only(installed: &Path, staged: &Path) {
     let Some(parent) = staged.parent() else {
         return;
     };
-    if parent.file_name() == Some(OsStr::new(STAGING)) {
-        if !has_recoverable_old(parent, installed) {
-            let _removed = fs::remove_dir_all(parent);
-        }
-        return;
-    }
-    let is_offer_in_staging = parent
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| name.starts_with(OFFER_PREFIX))
-        && parent
-            .parent()
-            .is_some_and(|root| root.file_name() == Some(OsStr::new(STAGING)));
-    if !is_offer_in_staging || has_recoverable_old(parent, installed) {
+    if staging_root_of(staged).is_none() || has_recoverable_old(parent, installed) {
         return;
     }
     let lease_path = parent.join(OFFER_LEASE);
@@ -944,11 +949,14 @@ Chosen signature=1
     }
 
     /// An installed app holding "old" in `apps` and a staged one holding
-    /// "new" beside it, as `stage` leaves them.
+    /// "new" beside it, as `stage_offer` leaves them.
     fn installed_and_staged(apps: &Path) -> (PathBuf, PathBuf) {
         let installed = apps.join("Strikebrain Viewer.app");
         bundle(&installed, "old");
-        let staged = apps.join(STAGING).join("Strikebrain Viewer.app");
+        let staged = apps
+            .join(STAGING)
+            .join(offer_key(&semver::Version::new(9, 9, 9), &[0; 32]))
+            .join("Strikebrain Viewer.app");
         bundle(&staged, "new");
         (installed, staged)
     }
@@ -1146,6 +1154,18 @@ Chosen signature=1
         assert!(matches!(result, Err(Error::NoApp)), "{result:?}");
         assert!(!checked.get());
         assert_eq!(detached.borrow().len(), 3);
+
+        let result: Result<(), Error> = mounted_with(
+            &image,
+            |_, mount| {
+                fs::create_dir(mount).unwrap();
+                Err(Error::TimedOut(HDIUTIL, ATTACH_TIMEOUT))
+            },
+            detach,
+            |_| panic!("an attach that timed out is not checked"),
+        );
+        assert!(matches!(result, Err(Error::TimedOut(..))), "{result:?}");
+        assert_eq!(detached.borrow().len(), 4);
     }
 
     #[test]
@@ -1319,6 +1339,65 @@ Chosen signature=1
     }
 
     #[test]
+    fn only_an_error_about_the_image_itself_removes_it() {
+        let io = || io::Error::from(io::ErrorKind::StorageFull);
+        for passing in [
+            Error::Busy,
+            Error::TimedOut(SPCTL, CHECK_TIMEOUT),
+            Error::Run(HDIUTIL, io()),
+            Error::Io(io()),
+        ] {
+            assert!(!passing.condemns_the_image(), "{passing}");
+        }
+        for final_word in [
+            Error::NotReleased,
+            Error::NotThisApp,
+            Error::NoApp,
+            Error::Failed(CODESIGN, "a sealed resource is missing".to_owned()),
+            Error::Version {
+                found: None,
+                release: semver::Version::new(9, 9, 9),
+            },
+        ] {
+            assert!(final_word.condemns_the_image(), "{final_word}");
+        }
+    }
+
+    #[test]
+    fn mounts_left_by_a_process_that_is_gone_are_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in [
+            "strikebrain-viewer-update-10-0",
+            "strikebrain-viewer-update-10-1",
+            "strikebrain-viewer-update-20-0",
+            "strikebrain-viewer-update-30-0",
+            "strikebrain-viewer-update-x-0",
+            "something-else-10-0",
+        ] {
+            fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        fs::write(tmp.path().join("strikebrain-viewer-update-10-2"), "").unwrap();
+        let mut left = leftover_mounts(tmp.path(), 20, |pid| pid == 30);
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                tmp.path().join("strikebrain-viewer-update-10-0"),
+                tmp.path().join("strikebrain-viewer-update-10-1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_process_that_is_gone_or_another_program_is_not_this_app() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        assert!(!may_be_this_app(child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!may_be_this_app(child.id()));
+    }
+
+    #[test]
     fn a_tool_that_failed_is_reported_by_the_last_line_it_wrote() {
         let output = Output {
             status: ExitStatus::from_raw(1 << 8),
@@ -1480,7 +1559,6 @@ Chosen signature=1
 
         let (staged_a, lease_a) = stage_offer_with(
             &image,
-            &v2,
             &key_a,
             &installed,
             |_| Ok(()),
@@ -1494,7 +1572,6 @@ Chosen signature=1
 
         let (staged_b, lease_b) = stage_offer_with(
             &image,
-            &v3,
             &key_b,
             &installed,
             |_| Ok(()),
@@ -1527,7 +1604,6 @@ Chosen signature=1
         let key_c = offer_key(&v4, &[0xcc; 32]);
         let (staged_c, lease_c) = stage_offer_with(
             &image,
-            &v4,
             &key_c,
             &installed,
             |_| Ok(()),
@@ -1555,7 +1631,6 @@ Chosen signature=1
 
         let (staged, lease) = stage_offer_with(
             &image,
-            &v2,
             &key,
             &installed,
             |_| Ok(()),
@@ -1599,7 +1674,6 @@ Chosen signature=1
 
         let (first, lease1) = stage_offer_with(
             &image,
-            &v2,
             &key,
             &installed,
             |_| Ok(()),
@@ -1616,7 +1690,6 @@ Chosen signature=1
 
         let (second, lease2) = stage_offer_with(
             &image,
-            &v2,
             &key,
             &installed,
             |_| Ok(()),

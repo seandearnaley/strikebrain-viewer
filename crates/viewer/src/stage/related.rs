@@ -3,7 +3,7 @@
 //!
 //! Off by default so the Stage stays quiet and untouched until toggled via the
 //! Title Bar rail button or `Cmd+Shift+L` / `Ctrl+Shift+L`. Loads top-12
-//! nearest neighbors asynchronously from cached SQLite vectors without invoking
+//! nearest neighbors asynchronously from the resident vectors without invoking
 //! any ML runtime, groups them cleanly by modality (`Images`, `Audio`, `Video`,
 //! `Text`), and supports one-click navigation plus vector-algebra steering.
 
@@ -31,6 +31,7 @@ use super::gallery::read::{self as thumb_read, Read as ThumbRead};
 use super::gallery::thumbs::{Look, Reading, Thumbs};
 use crate::menus::REVEAL;
 use crate::row::file_icon;
+use crate::search::slab_cache::MomentQuery;
 use crate::search::{self, Hit, MediaKind, ModelProfile, SeedPolarity, SeedTerm};
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
@@ -65,11 +66,18 @@ impl Drop for NeighborLoad {
     }
 }
 
-/// Parameters describing the workspace index scope for [`RelatedRail::sync`].
+/// The index the rail reads, and where in its file the stage is.
 pub(super) struct RelatedQuery {
     pub store: Option<PathBuf>,
     pub profile: ModelProfile,
     pub roots: Vec<PathBuf>,
+    pub moment: Option<MomentQuery>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum NeighborsOf {
+    PartAtMoment,
+    PartOrWholeFile,
 }
 
 /// Collapsible right-side Related rail entity owned by [`super::Stage`].
@@ -77,12 +85,12 @@ pub(crate) struct RelatedRail {
     state: Entity<AppState>,
     target: Option<Arc<Path>>,
     active_moment: Option<SharedString>,
-    last_moment_bucket: Option<(Arc<Path>, u64)>,
+    asked_moment: Option<u64>,
     hits: Vec<Hit>,
     error: Option<SharedString>,
     loading: bool,
-    generation: u64,
     load: Option<NeighborLoad>,
+    read_next: Option<(RelatedQuery, NeighborsOf)>,
     thumbs: Thumbs,
     disk_cache: Option<Arc<DiskCache>>,
     thumb_loads: HashMap<Arc<Path>, Load>,
@@ -115,12 +123,12 @@ impl RelatedRail {
             state,
             target: None,
             active_moment: None,
-            last_moment_bucket: None,
+            asked_moment: None,
             hits: Vec::new(),
             error: None,
             loading: false,
-            generation: 0,
             load: None,
+            read_next: None,
             thumbs: Thumbs::with_budget(RAIL_THUMB_BYTES),
             disk_cache,
             thumb_loads: HashMap::new(),
@@ -133,20 +141,20 @@ impl RelatedRail {
         if self.target.is_none() && self.hits.is_empty() && self.error.is_none() && !self.loading {
             return;
         }
-        self.generation += 1;
         self.target = None;
         self.active_moment = None;
-        self.last_moment_bucket = None;
+        self.asked_moment = None;
         self.hits.clear();
         self.error = None;
         self.loading = false;
         self.load = None;
+        self.read_next = None;
         self.stop_thumbs();
         cx.notify();
     }
 
-    /// Synchronizes the rail against the currently shown file `path`. No-ops
-    /// when `path` matches the already-loaded target unless `force` is true.
+    /// Shows the neighbors of the file at `path`, at the moment the stage is
+    /// at in it. `force` reads them again; the rows stay until the new land.
     pub(crate) fn sync(
         &mut self,
         path: Option<Arc<Path>>,
@@ -159,135 +167,89 @@ impl RelatedRail {
             self.clear(cx);
             return;
         };
-        if !force && self.target.as_deref() == Some(path.as_ref()) {
-            return;
-        }
-        self.generation += 1;
-        let gen_id = self.generation;
-        self.target = Some(Arc::clone(&path));
-        self.active_moment = None;
-        self.last_moment_bucket = None;
-        self.hits.clear();
-        self.error = None;
-        self.stop_thumbs();
-        let Some(store) = query.store else {
-            self.loading = false;
-            self.load = None;
+        if self.target.as_deref() != Some(path.as_ref()) {
+            self.clear(cx);
+            self.target = Some(path);
+            self.loading = query.store.is_some();
+            self.read_after_this_one(query, NeighborsOf::PartOrWholeFile, window, cx);
             cx.notify();
-            return;
-        };
-        let profile = query.profile;
-        let roots = query.roots;
-        self.loading = true;
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&stop);
-        let query_path = Arc::clone(&path);
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    search::hybrid::find_related_cached(
-                        &store,
-                        profile,
-                        &roots,
-                        &query_path,
-                        RELATED_LIMIT,
-                        &cancel,
-                    )
-                    .map_err(|err| format!("{err:#}"))
-                })
-                .await;
-            let _alive = this.update_in(cx, |this, window, cx| {
-                if this.generation != gen_id {
-                    return;
-                }
-                this.loading = false;
-                this.load = None;
-                match result {
-                    Ok(hits) => {
-                        this.error = None;
-                        this.hits = hits;
-                        this.pump_thumbs(window, cx);
-                    }
-                    Err(err) => {
-                        this.hits.clear();
-                        this.error = Some(err.into());
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self.load = Some(NeighborLoad { _task: task, stop });
-        cx.notify();
+        } else if force {
+            self.read_after_this_one(query, NeighborsOf::PartOrWholeFile, window, cx);
+        } else if query.moment.is_some()
+            && query.moment.map(two_seconds_or_twentieth) != self.asked_moment
+        {
+            self.read_after_this_one(query, NeighborsOf::PartAtMoment, window, cx);
+        }
     }
 
-    /// Re-ranks related neighbors live for the active playback timestamp or scroll fraction.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "coarse bucket key for 2-second / 5%-scroll live companion debounce"
-    )]
-    pub(crate) fn sync_moment(
+    fn read_after_this_one(
         &mut self,
-        path: &Arc<Path>,
-        moment: search::slab_cache::MomentQuery,
         query: RelatedQuery,
+        of: NeighborsOf,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.target.as_deref() != Some(path.as_ref()) {
+        self.asked_moment = query.moment.map(two_seconds_or_twentieth);
+        if self.load.is_some() {
+            let already = self.read_next.take().map(|(_, of)| of);
+            self.read_next = Some((query, already.map_or(of, |already| already.max(of))));
             return;
         }
-        let bucket = match moment {
-            search::slab_cache::MomentQuery::TimeMs(ms) => ms / 2_000,
-            search::slab_cache::MomentQuery::Fraction(f) => {
-                1_000_000 + (f.clamp(0.0, 1.0) * 20.0).round() as u64
-            }
-        };
-        if self
-            .last_moment_bucket
-            .as_ref()
-            .is_some_and(|(p, b)| p.as_ref() == path.as_ref() && *b == bucket)
-        {
-            return;
-        }
-        self.last_moment_bucket = Some((Arc::clone(path), bucket));
-        let Some(store) = query.store else {
+        let (Some(path), Some(store)) = (self.target.clone(), query.store) else {
             return;
         };
-        let profile = query.profile;
-        let roots = query.roots;
-        self.generation += 1;
-        let gen_id = self.generation;
+        let (profile, roots, moment) = (query.profile, query.roots, query.moment);
         let stop = Arc::new(AtomicBool::new(false));
-        let query_path = Arc::clone(path);
+        let cancel = Arc::clone(&stop);
         let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome = cx
+            let (part, whole) = cx
                 .background_spawn(async move {
-                    search::slab_cache::related_hits_for_moment(
-                        &store,
-                        profile,
-                        &roots,
-                        &query_path,
-                        moment,
-                        0.15,
-                        RELATED_LIMIT,
-                    )
-                    .ok()
-                    .flatten()
+                    let part = moment.and_then(|moment| {
+                        search::slab_cache::related_hits_for_moment(
+                            &store,
+                            profile,
+                            &roots,
+                            &path,
+                            moment,
+                            0.15,
+                            RELATED_LIMIT,
+                        )
+                        .ok()
+                        .flatten()
+                    });
+                    let found = part.as_ref().is_some_and(|(hits, _)| !hits.is_empty());
+                    let whole = (of == NeighborsOf::PartOrWholeFile && !found).then(|| {
+                        search::hybrid::find_related_cached(
+                            &store,
+                            profile,
+                            &roots,
+                            &path,
+                            RELATED_LIMIT,
+                            &cancel,
+                        )
+                    });
+                    (part, whole)
                 })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
-                if this.generation != gen_id {
-                    return;
-                }
                 this.load = None;
-                if let Some((hits, label)) = outcome {
+                this.loading = false;
+                if let Some(whole) = whole {
+                    this.active_moment = None;
+                    this.error = whole.as_ref().err().map(|err| format!("{err:#}").into());
+                    this.hits = whole.unwrap_or_default();
+                }
+                if let Some((hits, label)) = part {
                     this.active_moment = label.map(SharedString::from);
                     if !hits.is_empty() {
+                        this.error = None;
                         this.hits = hits;
-                        this.pump_thumbs(window, cx);
                     }
-                    cx.notify();
+                }
+                this.pump_thumbs(window, cx);
+                cx.notify();
+                if let Some((query, of)) = this.read_next.take() {
+                    this.read_after_this_one(query, of, window, cx);
                 }
             });
         });
@@ -458,8 +420,8 @@ impl RelatedRail {
                                 .compact()
                                 .ghost()
                                 .icon(IconName::Search)
-                                .tooltip("Open in Stage Search")
-                                .accessibility_label("Open in Stage Search")
+                                .tooltip("Find Similar")
+                                .accessibility_label("Find Similar")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, cx| {
                                         s.find_similar(path.to_path_buf(), cx);
@@ -723,6 +685,18 @@ impl Render for RelatedRail {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "coarse bucket key for 2-second / 5%-scroll live companion debounce"
+)]
+fn two_seconds_or_twentieth(moment: MomentQuery) -> u64 {
+    match moment {
+        MomentQuery::TimeMs(ms) => ms / 2_000,
+        MomentQuery::Fraction(f) => 1_000_000 + (f.clamp(0.0, 1.0) * 20.0).round() as u64,
+    }
+}
+
 fn build_related_menu(
     menu: gpui_kit::component::menu::PopupMenu,
     state: &Entity<AppState>,
@@ -803,7 +777,7 @@ fn render_rail_thumb(look: Option<Look>, ext: &str, cx: &App) -> impl IntoElemen
             .into_any_element(),
         Some(Look::Video { frames, .. }) if !frames.is_empty() => div()
             .size_full()
-            .bg(gpui_kit::black().opacity(0.8))
+            .bg(crate::theme::video_backdrop())
             .flex()
             .items_center()
             .justify_center()
@@ -835,7 +809,7 @@ fn render_rail_thumb(look: Option<Look>, ext: &str, cx: &App) -> impl IntoElemen
         .child(inner)
 }
 
-fn relative_parent(path: &Path, roots: &[PathBuf]) -> SharedString {
+pub(super) fn relative_parent(path: &Path, roots: &[PathBuf]) -> SharedString {
     let parent = path.parent().unwrap_or(path);
     for root in roots {
         if let Ok(rel) = parent.strip_prefix(root) {
@@ -858,9 +832,13 @@ fn relative_parent(path: &Path, roots: &[PathBuf]) -> SharedString {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
-    use crate::{AppView, Session, StageView};
+    use crate::explorer_panel::IndexEvent;
+    use crate::search::SegmentSpan;
+    use crate::stage::Stage;
+    use crate::testing::{Indexed, along};
+    use crate::{AppView, FolderLayout, Session, StageView};
 
     fn open_related_workspace(
         cx: &mut TestAppContext,
@@ -877,6 +855,7 @@ mod tests {
         let anchor = root.join("anchor.wav");
         let neighbor_img = root.join("synth_photo.png");
         let neighbor_txt = root.join("patch_notes.txt");
+        let readme = root.join("readme.md");
         let unindexed = root.join("unindexed.txt");
 
         crate::audio::decode::write_test_wav(&anchor, 16_000, 1, &[900i16; 1600], None, None)
@@ -885,6 +864,7 @@ mod tests {
             .save(&neighbor_img)
             .unwrap();
         std::fs::write(&neighbor_txt, "warm analog synth patch\n").unwrap();
+        std::fs::write(&readme, "# Patches\n").unwrap();
         std::fs::write(&unindexed, "never indexed file\n").unwrap();
 
         let vec2 = |cos: f32| -> Vec<f32> {
@@ -900,6 +880,7 @@ mod tests {
                 (&anchor, vec2(1.0), Vec::new()),
                 (&neighbor_img, vec2(0.95), Vec::new()),
                 (&neighbor_txt, vec2(0.88), Vec::new()),
+                (&readme, vec2(0.5), Vec::new()),
             ],
         )
         .unwrap();
@@ -1023,5 +1004,172 @@ mod tests {
             assert!(w.try_find("stage-related-rail").is_none());
         })
         .unwrap();
+    }
+
+    fn open_file(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<AppView>,
+        name: &str,
+    ) {
+        let row = row_id(cx, view, name);
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("row", row), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn toggle_rail(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("related-toggle", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn first_hit_and_badge(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+    ) -> (String, Option<String>) {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("related-loading").is_none());
+            let first = w.find(("related-hit", 0usize)).label().unwrap().to_owned();
+            let badge = w.try_find("related-moment-badge");
+            (first, badge.and_then(|b| b.label().map(str::to_owned)))
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_file_opened_with_the_rail_open_lists_its_neighbours(cx: &mut TestAppContext) {
+        let (_dir, _store, handle, view) = open_related_workspace(cx);
+        open_file(cx, handle, &view, "patch_notes.txt");
+        toggle_rail(cx, handle);
+        for name in ["anchor.wav", "readme.md"] {
+            open_file(cx, handle, &view, name);
+            assert_eq!(
+                first_hit_and_badge(cx, handle).0,
+                "synth_photo.png",
+                "for {name}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_index_change_keeps_the_rows_until_the_new_ones_land(cx: &mut TestAppContext) {
+        let (_dir, _store, handle, view) = open_related_workspace(cx);
+        open_file(cx, handle, &view, "synth_photo.png");
+        toggle_rail(cx, handle);
+        for (name, drawn) in [
+            ("patch_notes.txt", ("related-hit", 0usize).into()),
+            ("unindexed.txt", ElementId::from("related-empty")),
+        ] {
+            open_file(cx, handle, &view, name);
+            cx.update_window(handle, |_, w, cx| {
+                let stage = view.read(cx).stage().clone();
+                stage.update(cx, |stage, cx| {
+                    stage.forward_index_event(&IndexEvent::IndexMoved, w, cx);
+                });
+                w.render_frame(cx);
+                assert!(w.try_find("related-loading").is_none());
+                assert!(w.find(drawn).visible());
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    fn open_in_two_parts(
+        cx: &mut TestAppContext,
+        name: &str,
+        spans: Vec<SegmentSpan>,
+        write: impl FnOnce(&std::path::Path),
+    ) -> (Indexed, AnyWindowHandle, Entity<AppView>, Entity<Stage>) {
+        let (start, end) = (along(0, 2, 1.0), along(1, 2, 1.0));
+        let files = Indexed::new(&[
+            ("near_start.txt", start.clone()),
+            ("near_end.txt", end.clone()),
+        ]);
+        let path = files.root.join(name);
+        write(&path);
+        let parts = [(path.as_path(), [start, end].concat(), spans)];
+        crate::search::seed_vectors_for_test(files.store.path(), &files.root, &parts).unwrap();
+        let (handle, view) = files.open(cx, FolderLayout::Gallery);
+        let stage = cx.read_entity(&view, |view, _| view.stage().clone());
+        (files, handle, view, stage)
+    }
+
+    fn at(name: &str, badge: &str) -> (String, Option<String>) {
+        (name.to_owned(), Some(badge.to_owned()))
+    }
+
+    #[gpui_kit::test]
+    fn the_rail_follows_the_playhead(cx: &mut TestAppContext) {
+        let half = |start_ms| SegmentSpan {
+            start_ms,
+            end_ms: start_ms + 2_000,
+        };
+        let (_files, handle, view, stage) =
+            open_in_two_parts(cx, "album.wav", vec![half(0), half(2_000)], |path| {
+                let four_seconds = vec![700; 32_000];
+                crate::audio::decode::write_test_wav(path, 8_000, 1, &four_seconds, None, None)
+                    .unwrap();
+            });
+        open_file(cx, handle, &view, "near_start.txt");
+        toggle_rail(cx, handle);
+        open_file(cx, handle, &view, "album.wav");
+        assert_eq!(
+            first_hit_and_badge(cx, handle),
+            at("near_start.txt", "0:00")
+        );
+        let audio = cx.read_entity(&stage, |stage, _| stage.audio.clone());
+        audio.update(cx, |audio, cx| audio.seek_ms(3_000, cx));
+        cx.run_until_parked();
+        assert_eq!(first_hit_and_badge(cx, handle), at("near_end.txt", "0:02"));
+
+        cx.update_window(handle, |_, w, cx| {
+            stage.update(cx, |stage, cx| {
+                stage.forward_index_event(&IndexEvent::IndexMoved, w, cx);
+            });
+        })
+        .unwrap();
+        assert_eq!(first_hit_and_badge(cx, handle), at("near_end.txt", "0:02"));
+        cx.run_until_parked();
+        assert_eq!(first_hit_and_badge(cx, handle), at("near_end.txt", "0:02"));
+    }
+
+    #[gpui_kit::test]
+    fn the_rail_goes_by_the_share_of_a_document_scrolled(cx: &mut TestAppContext) {
+        let (_files, handle, view, stage) = open_in_two_parts(cx, "guide.md", Vec::new(), |path| {
+            std::fs::write(path, "A paragraph of the guide.\n\n".repeat(400)).unwrap();
+        });
+        open_file(cx, handle, &view, "guide.md");
+        let scroll_to = |cx: &mut TestAppContext, share: f32| {
+            cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            stage.update(cx, |stage, cx| {
+                stage.text_views.scroll_markdown_fraction(share, cx);
+            });
+            cx.run_until_parked();
+        };
+        scroll_to(cx, 0.6);
+        toggle_rail(cx, handle);
+        assert_eq!(first_hit_and_badge(cx, handle), at("near_end.txt", "§ 2/2"));
+        scroll_to(cx, 0.4);
+        assert_eq!(
+            first_hit_and_badge(cx, handle),
+            at("near_start.txt", "§ 1/2")
+        );
+
+        open_file(cx, handle, &view, "near_end.txt");
+        open_file(cx, handle, &view, "guide.md");
+        assert_eq!(
+            first_hit_and_badge(cx, handle),
+            at("near_start.txt", "§ 1/2")
+        );
     }
 }

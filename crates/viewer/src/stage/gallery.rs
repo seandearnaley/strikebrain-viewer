@@ -39,6 +39,7 @@ use super::grouping::{
     Arrangement, GroupLayout, GroupRow, Groups, ResultGrouping, RowMetrics, Slot, SlotRole,
     topic_header,
 };
+use crate::audio::Audition;
 use crate::columns::{self, Columns};
 use crate::search::graph::load_scope_centroids;
 use crate::search::slab::CentroidItem;
@@ -68,6 +69,10 @@ use tile::{Focus, Tile};
 /// the pictures decoding whole at the same time stay a few hundred
 /// megabytes.
 const LOADS: usize = 4;
+
+const UNREADABLE: &str = "Couldn't read search index";
+
+const NOT_INDEXED: &str = "No indexed files in this folder";
 
 /// What the gallery draws from the state: it redraws when this changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,6 +217,10 @@ pub(crate) struct Gallery {
     scroll: UniformListScrollHandle,
     /// The grid as last laid out.
     grid: Option<Grid>,
+    /// The tree of that layout, and the place of the focused tile in it.
+    laid_out_in: Option<(u64, Option<usize>)>,
+    /// The first tile last drawn: its place and its file.
+    first_drawn: Option<(usize, PathBuf)>,
     /// Scroll the focused tile into view at the next layout.
     reveal: bool,
     /// The focus ring shows: after a key press, until a pointer press.
@@ -227,8 +236,7 @@ pub(crate) struct Gallery {
     thumbs: Thumbs,
     disk_cache: Option<Arc<disk_cache::DiskCache>>,
     audio_engine: crate::audio::AudioEngine,
-    audition_path: Option<Arc<Path>>,
-    audition_task: Option<Task<()>>,
+    audition: Audition,
     /// The reads under way, by file.
     loading: HashMap<Arc<Path>, Load>,
     /// A look at what to read is waiting for the frame to end.
@@ -248,6 +256,8 @@ pub(crate) struct Gallery {
     centroid_task: Option<Task<()>>,
     /// How many times the vectors have loaded.
     centroid_loads: u64,
+    unreadable_roots: Vec<PathBuf>,
+    ungrouped_for: Option<&'static str>,
     seen: Seen,
     renders: usize,
     _subscriptions: [Subscription; 3],
@@ -287,10 +297,12 @@ impl Gallery {
             cx.observe(&state, |this, state, cx| {
                 let seen = Seen::of(state.read(cx));
                 if seen != this.seen {
-                    // Focus that moved, by whatever means, is kept on screen.
-                    // A folder has a focus of its own.
+                    // Focus that moved, by whatever means, is kept on screen;
+                    // a rescan gives the same file another node. A folder has
+                    // a focus of its own.
                     if seen.tile != this.seen.tile && seen.folder_layout.is_none() {
-                        this.reveal = true;
+                        let rescanned = seen.version.0 != this.seen.version.0;
+                        this.reveal |= !rescanned || this.focus_was_on_screen();
                     }
                     if !seen.shows && seen.folder_layout != Some(FolderLayout::Gallery) {
                         // Thumbnails are hidden: their reads stop.
@@ -327,6 +339,8 @@ impl Gallery {
             folder: None,
             scroll: UniformListScrollHandle::new(),
             grid: None,
+            laid_out_in: None,
+            first_drawn: None,
             reveal: true,
             ring: false,
             hovered_tile: None,
@@ -335,9 +349,8 @@ impl Gallery {
             drawn: 0..0,
             thumbs: Thumbs::with_budget(THUMBNAIL_BYTES),
             disk_cache,
+            audition: Audition::new(audio_engine.clone()),
             audio_engine,
-            audition_path: None,
-            audition_task: None,
             loading: HashMap::new(),
             pump_queued: false,
             svg: cx.svg_renderer(),
@@ -353,6 +366,8 @@ impl Gallery {
             centroid_gen: 0,
             centroid_task: None,
             centroid_loads: 0,
+            unreadable_roots: Vec::new(),
+            ungrouped_for: None,
             seen,
             renders: 0,
             _subscriptions: subscriptions,
@@ -416,19 +431,20 @@ impl Gallery {
         self.centroid_gen += 1;
         let gen_id = self.centroid_gen;
         self.centroid_task = Some(cx.spawn(async move |this, cx| {
-            let map = cx
+            let (map, unreadable) = cx
                 .background_spawn(async move {
                     let mut map = HashMap::new();
+                    let mut unreadable = Vec::new();
                     for root in &roots {
-                        if let Ok(items) =
-                            load_scope_centroids(&store, profile, std::slice::from_ref(root), root)
-                        {
-                            for item in items {
-                                map.insert(item.path.clone(), item);
+                        let roots = std::slice::from_ref(root);
+                        match load_scope_centroids(&store, profile, roots, root) {
+                            Ok(items) => {
+                                map.extend(items.into_iter().map(|item| (item.path.clone(), item)));
                             }
+                            Err(_) => unreadable.push(root.clone()),
                         }
                     }
-                    map
+                    (map, unreadable)
                 })
                 .await;
             let _alive = this.update(cx, |this, cx| {
@@ -437,6 +453,7 @@ impl Gallery {
                 }
                 this.centroid_task = None;
                 this.centroids = Arc::new(map);
+                this.unreadable_roots = unreadable;
                 this.centroid_loads += 1;
                 cx.notify();
             });
@@ -481,27 +498,42 @@ impl Gallery {
             .map(|id| tree.hold(id))
             .collect();
         let (centroids, mode) = (Arc::clone(&self.centroids), from.mode);
+        let unreadable = self.unreadable_roots.clone();
+        let is_loaded = self.centroid_loads > 0;
+        let folder = folder.map(|id| explorer.tree().abs_path(id));
         self.grouped_from = Some(from.clone());
         if !same_place {
             self.groups.set_found(None);
         }
         self.group_task = Some(cx.spawn(async move |this, cx| {
-            let (items, found) = cx
+            let (items, ungrouped_for, found) = cx
                 .background_spawn(async move {
                     let path = |id| tree.abs_path(id);
                     let paths: Vec<PathBuf> = items
                         .iter()
                         .map(|&node| tree.node(node).map_or_default(path))
                         .collect();
-                    let found = Arrangement::find(mode, &paths, &centroids);
-                    (items, found)
+                    let indexed = paths.iter().any(|path| centroids.contains_key(path));
+                    let found = indexed.then(|| Arrangement::find(mode, &paths, &centroids));
+                    let of_the_folder = |path: &PathBuf| path.parent() == folder.as_deref();
+                    let is_in = |root: &PathBuf| paths.iter().any(|path| path.starts_with(root));
+                    let ungrouped_for = if indexed || paths.is_empty() || !is_loaded {
+                        None
+                    } else if unreadable.iter().any(is_in) {
+                        Some(UNREADABLE)
+                    } else {
+                        let filtered_out = centroids.keys().any(of_the_folder);
+                        (!filtered_out).then_some(NOT_INDEXED)
+                    };
+                    (items, ungrouped_for, found.flatten())
                 })
                 .await;
             let _alive = this.update(cx, |this, cx| {
                 if this.grouped_from.as_ref() == Some(&from) {
                     // Where nothing was grouped before, the tile with focus
                     // is looked for; found again, the groups stay put.
-                    this.reveal |= this.groups.found().is_none();
+                    this.reveal |= this.groups.found().is_none() && found.is_some();
+                    this.ungrouped_for = ungrouped_for;
                     this.grouped_items = items;
                     this.groups.set_found(found);
                     cx.notify();
@@ -614,7 +646,10 @@ impl Gallery {
             self.scroll = UniformListScrollHandle::new();
             self.groups.forget();
             self.grouped_from = None;
+            self.ungrouped_for = None;
             self.grid = None;
+            self.laid_out_in = None;
+            self.first_drawn = None;
             self.drawn = 0..0;
             self.ring = false;
         }
@@ -635,7 +670,7 @@ impl Gallery {
             // The tile it plays from is not on screen, nor its button.
             self.stop_audition();
         }
-        self.reveal = true;
+        self.reveal |= !same || self.focus_was_on_screen();
         cx.notify();
     }
 
@@ -811,10 +846,17 @@ impl Gallery {
     // Layout and drawing
 
     /// The grid as this frame lays it out: kept for the keys, the scroll
-    /// held on what was on screen when the tiles' size or the columns
-    /// changed, and the focused tile scrolled into view when asked.
+    /// held on what was on screen when a rescan moved it or the tiles' size
+    /// or the columns changed, and the focused tile scrolled into view when
+    /// asked.
     fn laid_out(&mut self, grid: Grid, cx: &mut Context<Self>) {
-        let focused = self.focused_place(self.state.read(cx));
+        let state = self.state.read(cx);
+        let focused = self.focused_place(state);
+        let tree = state.gallery_version().0;
+        if self.laid_out_in.is_some_and(|(was, _)| was != tree) {
+            self.follow_rescan(focused, state);
+        }
+        self.laid_out_in = Some((tree, focused));
         if let Some(was) = self.grid
             && (was.row_height != grid.row_height || was.columns != grid.columns)
         {
@@ -830,6 +872,47 @@ impl Gallery {
         }
     }
 
+    /// The focused tile, if it was on screen, stays where it stood after a
+    /// rescan put other files before it; otherwise the first tile does. At
+    /// the very top the new files show.
+    fn follow_rescan(&self, focused: Option<usize>, state: &AppState) {
+        let (Some(grid), Some((first, file))) = (self.grid, &self.first_drawn) else {
+            return;
+        };
+        let (_, was_focused) = self.laid_out_in.unwrap_or_default();
+        let anchor = if self.focus_was_on_screen() {
+            was_focused.zip(focused)
+        } else {
+            self.place_of(file, state).map(|place| (*first, place))
+        };
+        let handle = &self.scroll.0.borrow().base_handle;
+        let offset = handle.offset();
+        if let Some((from, to)) = anchor
+            && offset.y < px(0.)
+        {
+            let top = |place| grid.row_height * count(grid.row_of(place));
+            let scrolled = top(to) - top(from) - offset.y;
+            handle.set_offset(point(offset.x, -scrolled.max(px(0.))));
+        }
+    }
+
+    fn place_of(&self, file: &Path, state: &AppState) -> Option<usize> {
+        let explorer = state.explorer()?;
+        let id = explorer.tree().find_abs(file)?;
+        match &self.folder {
+            Some(folder) => folder.entries(explorer).position(id),
+            None => explorer.gallery_position(id),
+        }
+    }
+
+    fn focus_was_on_screen(&self) -> bool {
+        let focused = self.laid_out_in.and_then(|(_, focused)| focused);
+        let scrolled = -self.scroll.0.borrow().base_handle.offset().y;
+        self.grid
+            .zip(focused)
+            .is_some_and(|(grid, place)| is_on_screen(grid, scrolled, place))
+    }
+
     /// After a resize changed the tiles' size or the columns: the list
     /// keeps its scroll in pixels, which would now show other rows. The
     /// focused tile, if it was on screen, goes back to where it stood;
@@ -840,11 +923,8 @@ impl Gallery {
         let offset = handle.offset();
         let scrolled = (-offset.y).max(px(0.));
         let row_top = |grid: Grid, index: usize| grid.row_height * count(grid.row_of(index));
-        let on_screen = |index: usize| {
-            let top = row_top(was, index) - scrolled;
-            top + was.row_height > px(0.) && top < was.viewport
-        };
-        let scrolled = if let Some(index) = focused.filter(|&index| on_screen(index)) {
+        let focused = focused.filter(|&index| is_on_screen(was, scrolled, index));
+        let scrolled = if let Some(index) = focused {
             row_top(now, index) - (row_top(was, index) - scrolled)
         } else {
             let first = whole_rows(scrolled / was.row_height);
@@ -868,6 +948,13 @@ impl Gallery {
         if !self.is_showing(self.state.read(cx)) {
             return Vec::new();
         }
+        let first = range.start * grid.columns;
+        self.first_drawn = self.state.read(cx).explorer().and_then(|explorer| {
+            let id = Items::new(explorer, self.folder.as_ref())
+                .from(first)
+                .next()?;
+            Some((first, explorer.tree().abs_path(id)))
+        });
         if self.folder.is_none() || self.state.read(cx).folder_layout() == FolderLayout::Gallery {
             self.queue_pump(window, cx);
         }
@@ -1037,56 +1124,11 @@ impl Gallery {
     }
 
     pub(crate) fn stop_audition(&mut self) {
-        self.audition_task = None;
-        if let Some(path) = self.audition_path.take()
-            && self.audio_engine.is_playing_path(&path)
-        {
-            self.audio_engine.stop();
-        }
+        self.audition.stop();
     }
 
     fn toggle_inline_audition(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
-        if self.audio_engine.is_playing_path(&path) {
-            self.audio_engine.stop();
-            self.audition_task = None;
-            self.audition_path = None;
-            cx.notify();
-            return;
-        }
-        if let Some(prev) = self.audition_path.take()
-            && self.audio_engine.is_playing_path(&prev)
-        {
-            self.audio_engine.stop();
-        }
-        let engine = self.audio_engine.clone();
-        self.audition_path = Some(Arc::clone(&path));
-        self.audition_task = Some(cx.spawn(async move |this, cx| {
-            let decode_path = Arc::clone(&path);
-            let decoded = cx
-                .background_spawn(async move { crate::audio::decode_audio(&decode_path, 1) })
-                .await;
-            let Ok(decoded) = decoded else {
-                return;
-            };
-            engine.load(Arc::clone(&path), &decoded, 0, true);
-            drop(this.update(cx, |_, cx| cx.notify()));
-            // Refresh the tile button once playback completes.
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(80))
-                    .await;
-                if !engine.is_playing_path(&path) {
-                    drop(this.update(cx, |g, cx| {
-                        g.audition_task = None;
-                        if g.audition_path.as_deref() == Some(path.as_ref()) {
-                            g.audition_path = None;
-                        }
-                        cx.notify();
-                    }));
-                    break;
-                }
-            }
-        }));
+        self.audition.toggle(path, 0, |this| &mut this.audition, cx);
     }
 
     fn render_tile_rows(
@@ -1422,6 +1464,11 @@ fn count(n: usize) -> f32 {
     n as f32
 }
 
+fn is_on_screen(grid: Grid, scrolled: Pixels, index: usize) -> bool {
+    let top = grid.row_height * count(grid.row_of(index)) - scrolled;
+    top + grid.row_height > px(0.) && top < grid.viewport
+}
+
 /// The whole rows in a number of rows.
 #[expect(
     clippy::cast_possible_truncation,
@@ -1494,6 +1541,16 @@ impl Gallery {
         }
     }
 
+    fn why_ungrouped(&self, list: bool) -> Option<&'static str> {
+        let groups = !list && self.groups.mode() != ResultGrouping::None;
+        self.ungrouped_for.filter(|_| groups)
+    }
+
+    fn row_count(&self, laid_out: Grid, grouped: bool) -> usize {
+        let groups = self.groups.layout().filter(|_| grouped);
+        groups.map_or(laid_out.rows, |groups| groups.rows.len())
+    }
+
     fn render_toolbar(&self, snap: &RenderState, cx: &Context<Self>) -> impl IntoElement + use<> {
         let grouping = self.search_store.is_some().then(|| {
             let entity = cx.weak_entity();
@@ -1509,7 +1566,7 @@ impl Gallery {
                 sort: snap.sort,
                 crop: snap.tile_crop,
                 count: snap.tiles,
-                count_override: None,
+                count_override: self.why_ungrouped(snap.list).map(str::to_owned),
                 folder: snap.folder_bar,
                 density: Some(self.density.clone()),
                 grouping,
@@ -1564,9 +1621,7 @@ impl Render for Gallery {
             .role(if list { Role::List } else { Role::Grid })
             .aria_label(if list { "Folder contents" } else { "Gallery" })
             .when_some(self.grid.filter(|_| !list), |grid, laid_out| {
-                let groups = self.groups.layout().filter(|_| grouped);
-                let rows = groups.map_or(laid_out.rows, |groups| groups.tile_row_count());
-                grid.aria_row_count(rows)
+                grid.aria_row_count(self.row_count(laid_out, grouped))
                     .aria_column_count(laid_out.columns)
             })
             .relative()
@@ -1646,7 +1701,7 @@ mod tests {
 
     use super::*;
     use crate::AppView;
-    use crate::testing::{Indexed, along, node_at};
+    use crate::testing::{Indexed, along, click_row, node_at};
     use explorer::KindFilter;
 
     /// A folder of `shots` pictures all but alike, whose names sort first,
@@ -1724,6 +1779,80 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.read_entity(&gallery, |g, _| g.groups.topic(0).unwrap().1));
         assert!(drawn_slots(cx, handle, &gallery).len() < 5);
+    }
+
+    #[gpui_kit::test]
+    fn a_grouping_without_an_index_says_so_and_groups_nothing(cx: &mut TestAppContext) {
+        let why = |cx: &mut TestAppContext, seeded: &Indexed| {
+            let (_, _, gallery) = open_grouped(cx, seeded, ResultGrouping::Topics);
+            cx.read_entity(&gallery, |g, _| {
+                (g.groups.found().is_some(), g.why_ungrouped(false))
+            })
+        };
+        assert_eq!(why(cx, &seed(3)), (true, None));
+
+        let never = Indexed::new(&[]);
+        std::fs::write(never.root.join("a.txt"), "a").unwrap();
+        assert_eq!(why(cx, &never), (false, Some(NOT_INDEXED)));
+
+        let damaged = seed(3);
+        let profile = crate::search::resolve_profile(Some(damaged.store.path()), None);
+        let index = crate::search::index_path(damaged.store.path(), profile, &damaged.root);
+        assert!(index.is_file(), "{index:?}");
+        std::fs::write(index, "not a database, of any length").unwrap();
+        assert_eq!(why(cx, &damaged), (false, Some(UNREADABLE)));
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_is_not_said_to_lack_an_index_it_has(cx: &mut TestAppContext) {
+        let seeded = seed(3);
+        std::fs::write(seeded.root.join("new.txt"), "new").unwrap();
+        let (handle, view, gallery) = open_grouped(cx, &seeded, ResultGrouping::Topics);
+        let state = cx.read_entity(&view, |view, _| view.state().clone());
+        let why = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+            cx.read_entity(&gallery, |g, _| g.why_ungrouped(false))
+        };
+        for query in ["new.txt", "nothing has this name", ""] {
+            state.update(cx, |state, cx| state.set_query(query, cx));
+            assert_eq!(why(cx), None, "filtered by {query:?}");
+        }
+
+        let other = tempfile::tempdir().unwrap();
+        let other = explorer::canonical(other.path()).unwrap();
+        std::fs::write(other.join("a.txt"), "a").unwrap();
+        state.update(cx, |state, cx| {
+            state.open_paths(vec![other.clone()], Vec::new(), cx);
+        });
+        cx.run_until_parked();
+        click_row(cx, handle, &view, &other);
+        assert_eq!(why(cx), Some(NOT_INDEXED));
+        click_row(cx, handle, &view, &seeded.root);
+        let at_once = cx.read_entity(&gallery, |g, _| g.why_ungrouped(false));
+        assert_eq!(at_once, None, "that was the other folder's");
+
+        let profile = crate::search::resolve_profile(Some(seeded.store.path()), None);
+        let damaged = crate::search::index_path(seeded.store.path(), profile, &other);
+        std::fs::write(damaged, "not a database, of any length").unwrap();
+        gallery.update(cx, Gallery::invalidate_centroids);
+        assert_eq!(why(cx), None, "its own index is sound");
+        click_row(cx, handle, &view, &other);
+        assert_eq!(why(cx), Some(UNREADABLE));
+    }
+
+    #[gpui_kit::test]
+    fn every_tile_is_in_a_row_the_grid_counts(cx: &mut TestAppContext) {
+        let seeded = seed(3);
+        let (handle, _, gallery) = open_grouped(cx, &seeded, ResultGrouping::Topics);
+        let slots = drawn_slots(cx, handle, &gallery);
+        cx.read_entity(&gallery, |g, _| {
+            let layout = g.groups.layout().unwrap();
+            assert!(g.groups.topic(1).is_some(), "two topics");
+            let last = layout.row_of(slots.len() - 1);
+            assert!(last < g.row_count(g.grid.unwrap(), true), "{last}");
+        });
     }
 
     #[gpui_kit::test]

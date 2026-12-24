@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use explorer::{
-    Direction, SizeMetric, SizePair, StorageFilter, StorageKind, StorageReport, TopFile,
-    compare_names, format_storage_size,
+    Direction, HiddenBucket, SizeMetric, SizePair, StorageFilter, StorageKind, StorageReport,
+    TopFile, compare_names, format_size,
 };
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::Button;
@@ -154,7 +154,11 @@ pub(super) fn sorted_extensions(
         .map(|(stat, effective_size)| ExtRow {
             ext: Arc::clone(&stat.ext),
             size: effective_size,
-            hidden: stat.hidden,
+            hidden: match filter.bucket {
+                None => stat.buckets.hidden(),
+                Some(HiddenBucket::Visible) => SizePair::default(),
+                Some(_) => effective_size,
+            },
             files: stat.files_for(filter.bucket),
         })
         .collect();
@@ -192,8 +196,13 @@ pub(super) fn sorted_top_files(
     metric: SizeMetric,
     sort: TopSort,
 ) -> Vec<TopFile> {
+    let pool = match sort.key {
+        TopSortKey::Logical => SizeMetric::Logical,
+        TopSortKey::Allocated => SizeMetric::Allocated,
+        TopSortKey::Name | TopSortKey::ActiveMetric => metric,
+    };
     let mut rows: Vec<TopFile> = report
-        .top_files_filtered(metric, filter)
+        .top_files_filtered(pool, filter)
         .into_iter()
         .cloned()
         .collect();
@@ -447,7 +456,7 @@ fn render_extension_row(
                 .child(right_tabular_cell(
                     div().w_20(),
                     if hidden > 0 {
-                        format_storage_size(hidden)
+                        format_size(hidden)
                     } else {
                         "—".into()
                     },
@@ -464,7 +473,7 @@ fn render_extension_row(
                 ))
                 .child(right_tabular_cell(
                     div().w_20(),
-                    format_storage_size(bytes),
+                    format_size(bytes),
                     theme.foreground,
                 ))
                 .context_menu(move |menu, _, _| {
@@ -668,7 +677,7 @@ fn render_top_file_row(
 ) -> AnyElement {
     let theme = cx.theme();
     let share = share_pct(file.size.get(metric), total);
-    let abs = top_file_abs(report, &file.rel_path);
+    let abs = report.top_file_path(file);
     let key = path_key(&abs);
     let badge = file.flags.label();
     let open = Rc::clone(on_open);
@@ -754,14 +763,6 @@ fn render_top_file_row(
         .into_any_element()
 }
 
-pub(super) fn top_file_abs(report: &StorageReport, rel_path: &str) -> PathBuf {
-    let mut path = report.root().to_path_buf();
-    for part in rel_path.split('/').filter(|p| !p.is_empty()) {
-        path.push(part);
-    }
-    path
-}
-
 fn top_file_label(
     file: &TopFile,
     badge: Option<&'static str>,
@@ -820,7 +821,7 @@ fn size_cell(bytes: u64, active: bool, cx: &App) -> impl IntoElement + use<> {
         } else {
             theme.muted_foreground
         })
-        .child(format_storage_size(bytes))
+        .child(format_size(bytes))
 }
 
 #[expect(
@@ -923,4 +924,62 @@ fn ext_hash(ext: &str) -> usize {
     )]
     let key = hasher.finish() as usize;
     key
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+
+    use explorer::scan_storage;
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn each_size_column_sorts_the_largest_files_by_that_size() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..101 {
+            fs::write(dir.path().join(format!("{i:03}.bin")), vec![1_u8; 4096]).unwrap();
+        }
+        let sparse = fs::File::create(dir.path().join("disk.img")).unwrap();
+        sparse.set_len(10 << 20).unwrap();
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let largest = |key| {
+            let sort = TopSort {
+                key,
+                direction: Direction::Descending,
+            };
+            let filter = StorageFilter::default();
+            let rows = sorted_top_files(&report, &filter, SizeMetric::Allocated, sort);
+            rows[0].name.to_string()
+        };
+        assert_eq!(largest(TopSortKey::Logical), "disk.img");
+        assert_eq!(largest(TopSortKey::Allocated), "000.bin");
+        assert_eq!(largest(TopSortKey::ActiveMetric), "000.bin");
+    }
+
+    #[test]
+    fn the_hidden_column_counts_the_files_the_chip_lets_through() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+        fs::create_dir(dir.path().join("target")).unwrap();
+        for (name, len) in [("main.rs", 10), (".hidden.rs", 20), ("target/built.rs", 40)] {
+            fs::write(dir.path().join(name), vec![b'x'; len]).unwrap();
+        }
+        let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
+        let hidden = |bucket| {
+            let filter = StorageFilter {
+                bucket,
+                ..StorageFilter::default()
+            };
+            let rows = sorted_extensions(&report, &filter, SizeMetric::Logical, ExtSort::default());
+            let row = rows.iter().find(|row| &*row.ext == "rs").unwrap();
+            (row.size.logical, row.hidden.logical)
+        };
+        assert_eq!(hidden(None), (70, 60));
+        assert_eq!(hidden(Some(HiddenBucket::Visible)), (10, 0));
+        assert_eq!(hidden(Some(HiddenBucket::Ignored)), (40, 40));
+        assert_eq!(hidden(Some(HiddenBucket::Dotfile)), (20, 20));
+    }
 }

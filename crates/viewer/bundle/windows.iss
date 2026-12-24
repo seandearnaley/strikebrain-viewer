@@ -26,10 +26,8 @@ SignTool=sign
 #endif
 
 [InstallDelete]
-; Installed by versions 0.2.0 to 0.3.0, and used by none since. An update
-; removes only what it is told to.
-Type: files; Name: "{app}\onnxruntime.dll"
-; Prune stale DLLs from previous llama.cpp upgrades before installing the current runtime.
+; An update removes only what it is told to: without this, a DLL that a
+; llama.cpp upgrade renamed would stay.
 Type: filesandordirs; Name: "{app}\llama"
 
 [Files]

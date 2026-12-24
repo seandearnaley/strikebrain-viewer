@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::tree::tests::folder_at;
 use crate::{
-    Check, Direction, Explorer, HeldNode, KindFilter, NodeId, SavedFolder, SavedSelection, Sort,
-    SortKey, Tree,
+    Check, Direction, Explorer, HeldNode, IdMap, KindFilter, NodeId, SavedFolder, SavedSelection,
+    Sort, SortKey, Tree,
 };
 
 /// `path`, which starts at `/`, made absolute here: on drive `C:` on
@@ -59,6 +59,27 @@ fn two_folders() -> Explorer {
         .add_folder(&folder("/w/a", &["readme.md", "docs/guide.md"]), 9, None)
         .unwrap();
     explorer
+}
+
+/// An explorer of `/w/f` alone, open, holding `paths`.
+fn one_folder(paths: &[&str]) -> Explorer {
+    let mut explorer = Explorer::empty();
+    explorer
+        .add_folder(&folder("/w/f", paths), 0, None)
+        .unwrap();
+    explorer
+}
+
+/// Rescans `/w/f`, which now holds `paths`.
+fn rescan(
+    explorer: &mut Explorer,
+    paths: &[&str],
+    current: Option<HeldNode>,
+) -> (IdMap, Option<HeldNode>) {
+    let top = at(explorer, "/w/f");
+    explorer
+        .replace_folder(top, &folder("/w/f", paths), current)
+        .unwrap()
 }
 
 #[test]
@@ -196,6 +217,157 @@ fn a_rescan_of_one_folder_carries_its_view_and_leaves_the_others_alone() {
 }
 
 #[test]
+fn a_rescan_carries_checks_and_open_folders_by_path() {
+    let mut explorer = one_folder(&["docs/a.md", "docs/b.md", "src/main.rs", "top.txt"]);
+    explorer.toggle_folder(at(&explorer, "/w/f/docs"));
+    explorer.toggle_check(at(&explorer, "/w/f/docs/b.md"));
+    explorer.toggle_check(at(&explorer, "/w/f/top.txt"));
+    let old_b = held(&explorer, "/w/f/docs/b.md");
+
+    let left = ["docs/b.md", "docs/new.md", "src/main.rs", "zz.txt"];
+    let (map, _) = rescan(&mut explorer, &left, None);
+    assert_eq!(map.get(old_b), Some(held(&explorer, "/w/f/docs/b.md")));
+    let new_root = explorer.tree().hold(NodeId::ROOT);
+    assert_eq!(map.get(new_root), None, "held in the new tree, not the old");
+    assert_eq!(gallery(&explorer), ["f/docs/b.md"]);
+    assert_eq!(
+        rows(&explorer),
+        [
+            "f",
+            "f/docs",
+            "f/docs/b.md",
+            "f/docs/new.md",
+            "f/src",
+            "f/zz.txt"
+        ]
+    );
+}
+
+#[test]
+fn a_rescan_checks_files_added_to_a_fully_checked_folder() {
+    // As a saved state restores a fully checked folder: every file in it.
+    let mut explorer = one_folder(&["full/a.txt", "full/sub/b.txt", "part/c.txt", "part/d.txt"]);
+    explorer.toggle_check(at(&explorer, "/w/f/full"));
+    explorer.toggle_check(at(&explorer, "/w/f/part/c.txt"));
+    let more = [
+        "full/a.txt",
+        "full/sub/b.txt",
+        "full/sub/new.txt",
+        "full/new.txt",
+        "part/c.txt",
+        "part/d.txt",
+        "part/new.txt",
+    ];
+    rescan(&mut explorer, &more, None);
+    assert_eq!(
+        gallery(&explorer),
+        [
+            "f/full/sub/b.txt",
+            "f/full/sub/new.txt",
+            "f/full/a.txt",
+            "f/full/new.txt",
+            "f/part/c.txt"
+        ]
+    );
+
+    // Everything checked: a file added anywhere is checked too.
+    explorer.select_all();
+    let left = ["full/a.txt", "part/c.txt", "elsewhere/e.txt"];
+    rescan(&mut explorer, &left, None);
+    assert_eq!(explorer.check(NodeId::ROOT), Check::On);
+}
+
+#[test]
+fn a_rescan_rejects_filter_results_for_the_old_tree_whenever_they_are_run() {
+    let mut explorer = one_folder(&["docs/a.md", "src/main.rs"]);
+    let finished = explorer.filter_job("md", KindFilter::All).run().unwrap();
+    let pending = explorer.filter_job("rs", KindFilter::All);
+    rescan(&mut explorer, &["a.md", "b.rs"], None);
+    // The query last asked for applies to the new tree; the old results do not.
+    assert_eq!(rows(&explorer), ["f", "f/b.rs"]);
+    assert!(!explorer.apply_filter(finished));
+    assert!(pending.run().is_none());
+    let fresh = explorer.filter_job("md", KindFilter::All).run().unwrap();
+    assert!(explorer.apply_filter(fresh));
+    assert_eq!(rows(&explorer), ["f", "f/a.md"]);
+}
+
+#[test]
+fn a_rescan_reruns_the_filter_last_asked_for() {
+    let mut explorer = one_folder(&["a/x.md", "b/y.md", "c.txt"]);
+    explorer.set_filter("md", KindFilter::All);
+    explorer.toggle_folder(at(&explorer, "/w/f/a"));
+    assert_eq!(rows(&explorer), ["f", "f/a", "f/b", "f/b/y.md"]);
+    // Asked for but not applied yet when the new scan arrives.
+    let pending = explorer.filter_job("y", KindFilter::All);
+    let more = ["a/x.md", "b/y.md", "b/z.md", "c.txt"];
+    rescan(&mut explorer, &more, None);
+    assert!(pending.run().is_none());
+    assert_eq!(rows(&explorer), ["f", "f/b", "f/b/y.md"]);
+    // With the applied query unchanged, the closed folder stays closed.
+    explorer.set_filter("md", KindFilter::All);
+    explorer.toggle_folder(at(&explorer, "/w/f/a"));
+    rescan(&mut explorer, &["a/x.md", "a/w.md", "b/y.md"], None);
+    assert_eq!(rows(&explorer), ["f", "f/a", "f/b", "f/b/y.md"]);
+}
+
+#[test]
+fn the_file_on_the_stage_follows_its_path_or_the_nearest_surviving_gallery_file() {
+    const PATHS: [&str; 5] = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    /// Rescans the folder, now holding `left`, and returns where `current` went.
+    fn replace(view: &mut Explorer, current: &str, left: &[&str]) -> Option<String> {
+        let current = held(view, &format!("/w/f/{current}"));
+        let (map, carried) = rescan(view, left, Some(current));
+        if let Some(same) = map.get(current) {
+            assert_eq!(carried, Some(same));
+        }
+        let tree = view.tree();
+        carried.map(|held| tree.name(tree.node(held).unwrap()).to_owned())
+    }
+
+    // Still there, checked or not: the same path.
+    let mut view = one_folder(&PATHS);
+    assert_eq!(
+        replace(&mut view, "c.txt", &PATHS).as_deref(),
+        Some("c.txt")
+    );
+
+    // Display order e d c b a; everything but `c` checked.
+    let mut view = one_folder(&PATHS);
+    for path in ["a.txt", "b.txt", "d.txt", "e.txt"] {
+        view.toggle_check(at(&view, &format!("/w/f/{path}")));
+    }
+    view.set_sort(Sort {
+        key: SortKey::Name,
+        direction: Direction::Descending,
+    });
+    // An unchecked file goes to the next gallery file after it. `u`, new
+    // and never checked, keeps the folder partly checked, so files that
+    // appear stay unchecked.
+    assert_eq!(
+        replace(
+            &mut view,
+            "c.txt",
+            &["a.txt", "b.txt", "d.txt", "e.txt", "u.txt"]
+        )
+        .as_deref(),
+        Some("b.txt")
+    );
+    // `d` is deleted with `b`: the next survivor after it is `a`.
+    assert_eq!(
+        replace(&mut view, "d.txt", &["a.txt", "e.txt", "u.txt"]).as_deref(),
+        Some("a.txt")
+    );
+    // Nothing after `a` survives: the last survivor before it.
+    assert_eq!(
+        replace(&mut view, "a.txt", &["e.txt", "u.txt", "z.txt"]).as_deref(),
+        Some("e.txt")
+    );
+    // No gallery file survives: `z` is not checked.
+    assert_eq!(replace(&mut view, "e.txt", &["z.txt"]), None);
+}
+
+#[test]
 fn a_folder_added_around_open_folders_takes_them_in_with_their_view() {
     let mut explorer = Explorer::empty();
     explorer
@@ -298,21 +470,6 @@ fn a_rescan_that_now_lists_an_open_folder_takes_it_in() {
     assert_eq!(gallery(&explorer), ["d/sub/x.txt"]);
     assert_eq!(current, map.get(x));
     assert_eq!(current, Some(held(&explorer, "/w/d/sub/x.txt")));
-}
-
-#[test]
-fn replacing_a_view_of_one_scan_with_a_joined_tree_maps_its_root_to_its_folder() {
-    let one = folder("/w/a", &["x.txt", "y.txt"]);
-    let mut explorer = Explorer::new(Arc::clone(&one));
-    explorer.select_all();
-    let joined = Tree::join(&[
-        (&*folder("/w/a", &["x.txt", "y.txt"]), NodeId::ROOT),
-        (&*folder("/w/b", &["z.txt", "w.txt", "v.txt"]), NodeId::ROOT),
-    ])
-    .unwrap();
-    let map = explorer.replace_tree(Arc::new(joined));
-    assert_eq!(map.new_id(NodeId::ROOT), Some(at(&explorer, "/w/a")));
-    assert_eq!(gallery(&explorer), ["a/x.txt", "a/y.txt"]);
 }
 
 #[test]
@@ -464,23 +621,6 @@ fn each_folder_saves_and_restores_its_own_view() {
 }
 
 #[test]
-fn replacing_a_joined_tree_pairs_its_folders_by_place() {
-    let mut explorer = two_folders();
-    let x = at(&explorer, "/w/b/src/x.rs");
-    explorer.toggle_check(x);
-    let other = Explorer::new(Arc::new(
-        Tree::join(&[
-            (&folder("/w/a", &["readme.md"]), NodeId::ROOT),
-            (&folder("/w/b", &["src/x.rs"]), NodeId::ROOT),
-        ])
-        .unwrap(),
-    ));
-    let map = explorer.replace_tree(Arc::clone(other.tree()));
-    assert_eq!(map.new_id(x), Some(at(&explorer, "/w/b/src/x.rs")));
-    assert_eq!(gallery(&explorer), ["b/src/x.rs"]);
-}
-
-#[test]
 fn a_tree_that_is_not_joined_becomes_one_folder_when_another_is_added() {
     let mut explorer = Explorer::new(Arc::new(
         Tree::from_paths(&["docs/a.md", "top.txt"]).unwrap(),
@@ -522,7 +662,7 @@ fn a_size_sort_is_redone_as_each_folder_gets_its_sizes() {
 
 /// A scan of the folder `/r/{name}`, made absolute here, holding a
 /// generated path set.
-fn generated(name: &str, set: &std::collections::BTreeMap<String, u64>) -> Arc<Tree> {
+pub(super) fn generated(name: &str, set: &std::collections::BTreeMap<String, u64>) -> Arc<Tree> {
     let list: Vec<(&str, u64)> = set
         .iter()
         .map(|(path, &size)| (path.as_str(), size))
@@ -593,7 +733,7 @@ proptest::proptest! {
                 }
                 _ => continue,
             };
-            let expected = crate::remap::IdMap::new(&old, explorer.tree());
+            let expected = IdMap::new(&old, explorer.tree());
             for node in old.ids() {
                 proptest::prop_assert_eq!(map.new_id(node), expected.new_id(node), "{}", old.path(node));
             }
@@ -714,4 +854,30 @@ fn move_folder_reorders_top_level_folders_and_preserves_checks_and_current() {
     assert_eq!(order, vec!["alpha", "beta", "gamma"]);
     let final_a = explorer.tree().find_abs(&a_root.join("a.txt")).unwrap();
     assert_eq!(current, Some(explorer.tree().hold(final_a)));
+}
+
+#[test]
+fn a_folders_share_follows_sizes_that_arrive_while_it_is_on_screen() {
+    let late = {
+        let mut raw = crate::tree::RawTree::new("late", false).unwrap();
+        raw.push(0, "f.bin", crate::Kind::File).unwrap();
+        Arc::new(raw.build(PathBuf::from(abs("/w/late"))).unwrap())
+    };
+    let sized = |name: &str, size| folder_at(&abs(&format!("/w/{name}")), &[("f.bin", size)]);
+    let mut explorer = Explorer::empty();
+    for (ix, folder) in [&sized("small", 25), &sized("large", 100), &*late]
+        .into_iter()
+        .enumerate()
+    {
+        explorer.add_folder(folder, ix, None).unwrap();
+    }
+    explorer.collapse_all();
+    let shares = |explorer: &Explorer| -> Vec<Option<u16>> {
+        (0..3)
+            .map(|row| explorer.row(row).unwrap().size_bps)
+            .collect()
+    };
+    assert_eq!(shares(&explorer), [Some(2_500), Some(10_000), None]);
+    assert!(late.set_sizes(&[0, 200]));
+    assert_eq!(shares(&explorer), [Some(1_250), Some(5_000), Some(10_000)]);
 }

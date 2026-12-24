@@ -18,13 +18,11 @@
 //! and its result is dropped unless that is still the file asked for.
 //! Starting a read replaces the task of the one before, which cancels it,
 //! so flicking through files never queues work. Until a read lands the
-//! stage keeps showing what it showed. Images decode in GPUI's image
-//! loader, through a cache of 8 images and 512 MB (`stage/images.rs`); the
-//! gallery files either side of the current one are decoded ahead, up to
-//! 8 MB on disk. Text is kept in a
-//! 32 MB cache. Both caches remember each file's size and modification
-//! time, so after a refresh a changed file is read again and an unchanged
-//! one is not.
+//! stage keeps showing what it showed. Images decode into a cache of 8
+//! images and 512 MB (`stage/images.rs`); the gallery files either side of
+//! the current one are decoded ahead, up to 8 MB on disk. Text is kept in a
+//! 32 MB cache. Both remember each file's size and modification time, so
+//! after a refresh only a changed file is read again.
 //!
 //! The root view embeds the stage cached: it redraws only when it
 //! notifies, which it does when the file, its place in the gallery or
@@ -46,6 +44,7 @@
 mod atlas;
 mod audio;
 mod cache;
+mod document_images;
 mod find;
 mod folder;
 pub(crate) mod gallery;
@@ -54,6 +53,7 @@ mod images;
 mod links;
 pub(crate) mod load;
 mod loading;
+pub(crate) mod picture;
 mod related;
 mod render;
 pub(crate) mod search;
@@ -274,6 +274,8 @@ pub struct StageProbe {
     loads: usize,
     images: usize,
     image_bytes: usize,
+    document_images: usize,
+    document_image_bytes: usize,
     texts: usize,
     text_bytes: usize,
     scroll: f32,
@@ -305,6 +307,18 @@ impl StageProbe {
     #[must_use]
     pub fn image_bytes(&self) -> usize {
         self.image_bytes
+    }
+
+    /// How many pictures of the Markdown document the stage holds.
+    #[must_use]
+    pub fn document_images(&self) -> usize {
+        self.document_images
+    }
+
+    /// How many bytes of decoded pixels those pictures hold.
+    #[must_use]
+    pub fn document_image_bytes(&self) -> usize {
+        self.document_image_bytes
     }
 
     /// How many texts the text cache holds.
@@ -527,13 +541,15 @@ impl Stage {
             cx.new(|cx| RelatedRail::new(state, cache, cx))
         };
         let text_views = TextViews::new(window, cx);
+        let images = cx.new(StageImages::new);
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
         let find = StageFind::new(window, cx);
         let markdown_observer =
             cx.observe_in(&text_views.markdown, window, |this, _, window, cx| {
                 this.reveal_fragment(window, cx);
                 this.reveal_match(window, cx);
                 this.sync_markdown_find(cx);
-                this.sync_related_moment(window, cx);
+                this.sync_related(false, window, cx);
             });
         let media_observers = Self::wire_media_observers(&audio, &video, window, cx);
         let mut this = Self {
@@ -544,7 +560,7 @@ impl Stage {
             showing: None,
             load: None,
             preload: None,
-            images: cx.new(StageImages::new),
+            images,
             audio_engine,
             audio,
             video,
@@ -583,10 +599,10 @@ impl Stage {
     ) -> [Subscription; 2] {
         [
             cx.observe_in(audio, window, |this, _, window, cx| {
-                this.sync_related_moment(window, cx);
+                this.sync_related(false, window, cx);
             }),
             cx.observe_in(video, window, |this, _, window, cx| {
-                this.sync_related_moment(window, cx);
+                this.sync_related(false, window, cx);
             }),
         ]
     }
@@ -717,6 +733,8 @@ impl Stage {
             loads: self.loads,
             images: self.images.read(cx).len(),
             image_bytes: self.images.read(cx).bytes(),
+            document_images: self.text_views.images.read(cx).len(),
+            document_image_bytes: self.text_views.images.read(cx).bytes(),
             texts: self.texts.len(),
             text_bytes: self.texts.used(),
             audio: AudioProbe {
@@ -821,6 +839,14 @@ impl Stage {
     pub(crate) fn storage_pointed(&self, cx: &App) -> Option<std::path::PathBuf> {
         if self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Storage {
             self.storage.read(cx).pointed_path()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn atlas_pointed(&self, cx: &App) -> Option<std::path::PathBuf> {
+        if self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Atlas {
+            self.atlas.read(cx).pointed_path()
         } else {
             None
         }

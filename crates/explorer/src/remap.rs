@@ -42,6 +42,7 @@ impl IdMap {
     /// the root of another. When only `old` is joined, its top-level
     /// folders pair with their places in `new` the same way. Then every
     /// pair of folders merges its children (see [`IdMap::merge`]).
+    #[cfg(test)]
     pub(crate) fn new(old: &Tree, new: &Tree) -> Self {
         let mut map = Self::gone(old, new);
         let pairs: Vec<(NodeId, NodeId)> = if old.is_joined() || new.is_joined() {

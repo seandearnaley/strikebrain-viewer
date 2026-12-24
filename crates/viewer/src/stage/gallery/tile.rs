@@ -323,7 +323,7 @@ impl Tile {
                     let label: SharedString = if n == 1 {
                         "1 item".into()
                     } else {
-                        format!("{n} items").into()
+                        format!("{} items", crate::explorer_panel::grouped(n)).into()
                     };
                     div()
                         .id(("folder-count", self.index))
@@ -526,7 +526,6 @@ impl Tile {
         duration_ms: u64,
         cx: &App,
     ) -> AnyElement {
-        let theme = cx.theme();
         let count = frames.len().max(1);
         let active_idx = self.scrub_index.unwrap_or(0).min(count - 1);
         let image = frames.get(active_idx).cloned();
@@ -546,7 +545,7 @@ impl Tile {
             .aria_label(format!("Video {}", self.name))
             .absolute()
             .inset_0()
-            .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.72 } else { 0.82 }))
+            .bg(crate::theme::video_backdrop())
             .when_some(image, |slot, frame| {
                 slot.child(
                     div()
@@ -659,6 +658,7 @@ impl Tile {
                 .test_support()
                 .role(Role::Button)
                 .aria_label(aria)
+                .aria_expanded(badge.expanded)
                 .absolute()
                 .bottom_1p5()
                 .right_1p5()

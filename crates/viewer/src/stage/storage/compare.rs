@@ -1,48 +1,50 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use explorer::format_storage_size;
+use explorer::format_size;
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, div, prelude::*, px,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, prelude::*, px,
 };
 
-use super::{StorageTab, StorageView};
+use super::charts::ClearFilterFn;
+use super::{IndexedFiles, NoFiles, StorageView, file_name, render_no_files};
+use crate::explorer_panel::grouped;
 use crate::row::file_icon;
-use crate::search::diff::{DiffItem, FolderDiffReport, compare_folder_centroids};
-use crate::search::graph::load_scope_centroids;
+use crate::search::diff::{DiffItem, FolderDiffReport, Gaps, compare_folder_centroids};
+use crate::stage::Load;
 use crate::theme::TABULAR_FIGURES;
 
 const DIFF_LIMIT: usize = 25;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompareKey {
-    folder_a: PathBuf,
-    folder_b: PathBuf,
-    profile: crate::ModelProfile,
-    index_rev: u64,
+    a: IndexedFiles,
+    b: IndexedFiles,
 }
 
 #[derive(Default)]
 pub(super) struct CompareState {
     pub(super) other_folder: Option<PathBuf>,
-    pub(super) report: Option<FolderDiffReport>,
-    pub(super) loading: bool,
-    loaded_key: Option<CompareKey>,
-    index_rev: u64,
-    gen_id: u64,
-    task: Option<Task<()>>,
+    found: Option<Result<FolderDiffReport, NoFiles>>,
+    key: Option<CompareKey>,
+    search: Option<Load>,
 }
 
 impl CompareState {
-    pub(super) fn invalidate_index(&mut self) {
-        self.index_rev = self.index_rev.wrapping_add(1);
+    pub(super) fn stop_search(&mut self) {
+        if self.search.take().is_some() {
+            self.key = None;
+        }
+    }
+
+    fn report(&self) -> Option<&FolderDiffReport> {
+        self.found.as_ref()?.as_ref().ok()
     }
 }
 
@@ -64,78 +66,50 @@ impl StorageView {
             return;
         };
         let others = self.other_roots(cx);
-        if others.is_empty() {
-            self.compare.other_folder = None;
-            self.compare.report = None;
-            self.compare.loading = false;
+        let chosen = self.compare.other_folder.take();
+        let folder_b = chosen.filter(|chosen| others.contains(chosen));
+        let Some(folder_b) = folder_b.or_else(|| others.first().cloned()) else {
             return;
-        }
-        let folder_b = match &self.compare.other_folder {
-            Some(chosen) if others.contains(chosen) => chosen.clone(),
-            _ => {
-                let first = others[0].clone();
-                self.compare.other_folder = Some(first.clone());
-                first
-            }
         };
         let key = CompareKey {
-            folder_a: folder_a.clone(),
-            folder_b: folder_b.clone(),
-            profile: self.search_profile,
-            index_rev: self.compare.index_rev,
+            a: self.indexed_files_in(&folder_a, folder_a.clone(), cx),
+            b: self.indexed_files_in(&folder_b, folder_b.clone(), cx),
         };
-        if self.compare.loaded_key.as_ref() == Some(&key) {
+        self.compare.other_folder = Some(folder_b.clone());
+        let was = self.compare.key.as_ref();
+        if was == Some(&key) {
             return;
         }
-        let Some(store) = self.search_store.clone() else {
+        if !was.is_some_and(|was| key.a.is_newer(&was.a) && key.b.is_newer(&was.b)) {
+            self.compare.found = None;
+        } else if self.compare.search.is_some() {
             return;
-        };
-        let profile = self.search_profile;
-        self.compare.gen_id = self.compare.gen_id.wrapping_add(1);
-        let gen_id = self.compare.gen_id;
-        self.compare.loading = true;
-        self.compare.task = Some(cx.spawn(async move |this, cx| {
-            let report = cx
-                .background_spawn(async move {
-                    let a = load_scope_centroids(
-                        &store,
-                        profile,
-                        std::slice::from_ref(&folder_a),
-                        &folder_a,
-                    )
-                    .unwrap_or_default();
-                    let b = load_scope_centroids(
-                        &store,
-                        profile,
-                        std::slice::from_ref(&folder_b),
-                        &folder_b,
-                    )
-                    .unwrap_or_default();
-                    compare_folder_centroids(folder_a, &a, folder_b, &b, DIFF_LIMIT)
-                })
-                .await;
-            drop(this.update(cx, |this, cx| {
-                if this.compare.gen_id != gen_id {
-                    return;
+        }
+        self.compare.key = Some(key.clone());
+        self.compare.search = Some(self.search_index(
+            move |store, stop| {
+                let load = |files: IndexedFiles| match files.load(store) {
+                    Err(NoFiles::NoneMatch) => Ok(Vec::new()),
+                    read => read,
+                };
+                let (a, b) = (load(key.a)?, load(key.b)?);
+                if a.is_empty() && b.is_empty() {
+                    return Err(NoFiles::NoneMatch);
                 }
-                this.compare.loading = false;
-                this.compare.loaded_key = Some(key);
-                this.compare.report = Some(report);
-                cx.notify();
-            }));
-        }));
-        cx.notify();
+                compare_folder_centroids(folder_a, &a, folder_b, &b, DIFF_LIMIT, stop)
+                    .ok_or(NoFiles::NoneMatch)
+            },
+            |this, found, _| {
+                this.compare.search = None;
+                this.compare.found = Some(found);
+            },
+            cx,
+        ));
     }
 
-    pub(super) fn set_compare_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        if self.compare.other_folder.as_ref() != Some(&folder) {
-            self.compare.other_folder = Some(folder);
-            self.compare.loaded_key = None;
-            if self.tab == StorageTab::Compare {
-                self.ensure_compare_loaded(cx);
-            }
-            cx.notify();
-        }
+    fn set_compare_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.compare.other_folder = Some(folder);
+        cx.notify();
     }
 
     pub(super) fn render_compare_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -143,9 +117,9 @@ impl StorageView {
         let current = self.compare.other_folder.clone();
         let label: SharedString = current
             .as_deref()
-            .map_or_else(|| "Select folder".into(), folder_label);
+            .map_or_else(|| "Select folder".into(), file_name);
         let entity = cx.entity();
-        let overlap = self.compare.report.as_ref().map(|r| {
+        let overlap = self.compare.report().map(|r| {
             let text: SharedString = format!("{}% overlap", r.overlap_pct).into();
             div()
                 .id("storage-compare-overlap")
@@ -175,7 +149,7 @@ impl StorageView {
                         let path = dir.clone();
                         let checked = current.as_ref() == Some(dir);
                         menu = menu.item(
-                            PopupMenuItem::new(folder_label(dir))
+                            PopupMenuItem::new(file_name(dir))
                                 .checked(checked)
                                 .on_click(move |_, _, cx| {
                                     target.update(cx, |this, cx| {
@@ -189,57 +163,34 @@ impl StorageView {
         )
     }
 
-    pub(super) fn render_compare_tab(&self, cx: &Context<Self>) -> AnyElement {
-        if self.compare.loading && self.compare.report.is_none() {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Spinner::new().small())
-                .into_any_element();
-        }
-        let Some(report) = self.compare.report.as_ref() else {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Empty::new().header(
-                        EmptyHeader::new()
-                            .media(
-                                EmptyMedia::new()
-                                    .with_variant(EmptyMediaVariant::Icon)
-                                    .child(Icon::new(Icons::GitCompareArrows).size_4()),
-                            )
-                            .title(EmptyTitle::new().child("Open two indexed folders to compare")),
-                    ),
-                )
-                .into_any_element();
+    pub(super) fn render_compare_tab(
+        &self,
+        on_clear_filter: ClearFilterFn,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let report = match &self.compare.found {
+            Some(Ok(report)) => report,
+            Some(Err(why)) => {
+                let not_indexed = "Index both folders to compare";
+                return render_no_files(*why, not_indexed, on_clear_filter, cx);
+            }
+            None => {
+                return div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new().small())
+                    .into_any_element();
+            }
         };
-        if report.count_a == 0 && report.count_b == 0 {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Empty::new().header(
-                        EmptyHeader::new()
-                            .media(
-                                EmptyMedia::new()
-                                    .with_variant(EmptyMediaVariant::Icon)
-                                    .child(Icon::new(Icons::GitCompareArrows).size_4()),
-                            )
-                            .title(EmptyTitle::new().child("Index both folders to compare")),
-                    ),
-                )
-                .into_any_element();
-        }
 
-        let name_a = folder_label(&report.folder_a);
-        let name_b = folder_label(&report.folder_b);
+        let name_a = file_name(&report.folder_a);
+        let name_b = file_name(&report.folder_b);
+        let gaps = |id, title: String, gaps: &Gaps| {
+            let title = format!("{title} · {}", grouped(gaps.total));
+            (gaps.total > 0).then(|| render_diff_section(id, title, &gaps.least_like, cx))
+        };
         v_flex()
             .id("storage-compare-view")
             .test_support()
@@ -247,17 +198,15 @@ impl StorageView {
             .overflow_y_scrollbar()
             .p_3()
             .gap_4()
-            .child(render_diff_section(
+            .children(gaps(
                 "compare-gaps-b",
                 format!("In {name_a}, missing from {name_b}"),
                 &report.gaps_in_b,
-                cx,
             ))
-            .child(render_diff_section(
+            .children(gaps(
                 "compare-gaps-a",
                 format!("Unique to {name_b}"),
                 &report.gaps_in_a,
-                cx,
             ))
             .when(!report.outliers_a.is_empty(), |col| {
                 col.child(render_diff_section(
@@ -282,6 +231,8 @@ fn render_diff_section(
     v_flex()
         .id(id)
         .test_support()
+        .role(Role::Group)
+        .aria_label(title.clone())
         .w_full()
         .gap_1()
         .child(
@@ -291,15 +242,9 @@ fn render_diff_section(
                 .text_color(theme.muted_foreground)
                 .child(title),
         )
-        .children(items.iter().take(12).enumerate().map(|(ix, item)| {
+        .children(items.iter().enumerate().map(|(ix, item)| {
             let open_path = item.path.clone();
-            let name: SharedString = item
-                .path
-                .file_name()
-                .unwrap_or(item.path.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-                .into();
+            let name = file_name(&item.path);
             let ext = item
                 .path
                 .extension()
@@ -312,7 +257,7 @@ fn render_diff_section(
             )]
             let pct: SharedString =
                 format!("{}%", (item.score.clamp(0.0, 1.0) * 100.0).round() as u8).into();
-            let size_text: SharedString = format_storage_size(item.size).into();
+            let size_text: SharedString = format_size(item.size).into();
             h_flex()
                 .id((id, ix))
                 .test_support()
@@ -367,10 +312,143 @@ fn render_diff_section(
         }))
 }
 
-fn folder_label(path: &Path) -> SharedString {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-        .into()
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt as _;
+
+    use super::*;
+    use crate::explorer_panel::IndexEvent;
+    use crate::stage::storage::tests::{Dashboard, text_files};
+    use crate::state::LibraryChange;
+    use crate::testing::{Indexed, along, click_row};
+
+    fn beside(
+        cx: &mut TestAppContext,
+        second: &[(&str, Vec<f32>)],
+    ) -> (Dashboard, PathBuf, Indexed) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let other = Indexed::new(second);
+        std::fs::write(other.root.join("not-indexed.txt"), "x").unwrap();
+        let entries: Vec<_> = second
+            .iter()
+            .map(|(name, vector)| (other.root.join(name), vector.clone()))
+            .collect();
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(path, vector)| (path.as_path(), vector.clone(), Vec::new()))
+            .collect();
+        crate::search::seed_vectors_for_test(dashboard.files.store.path(), &other.root, &entries)
+            .unwrap();
+        dashboard.open_beside(cx, &other.root);
+        (dashboard, other.root.clone(), other)
+    }
+
+    fn missing(dashboard: &Dashboard, cx: &mut TestAppContext) -> Vec<String> {
+        dashboard.update(cx, |storage, _| {
+            let gaps = &storage.compare.report().unwrap().gaps_in_b;
+            let names = gaps.least_like.iter().map(|item| file_name(&item.path));
+            names.map(|name| name.to_string()).collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_that_is_not_indexed_is_not_said_to_miss_files(cx: &mut TestAppContext) {
+        let (dashboard, ..) = beside(cx, &[]);
+        dashboard.click_tab(cx, 4);
+        assert!(!dashboard.shows(cx, "compare-gaps-b"));
+        assert!(!dashboard.shows(cx, "storage-compare-overlap"));
+    }
+
+    #[gpui_kit::test]
+    fn compare_follows_the_folder_in_view_the_index_and_the_sidebar(cx: &mut TestAppContext) {
+        let (dashboard, second, _other) = beside(cx, &[("x.txt", along(0, 1, 1.0))]);
+        dashboard.click_tab(cx, 4);
+        assert_eq!(missing(&dashboard, cx), ["c.txt"]);
+
+        dashboard.files.add(&[("songs/d.txt", along(4, 5, 1.0))]);
+        dashboard.update(cx, |storage, cx| {
+            storage.handle_index_event(&IndexEvent::IndexMoved, cx);
+        });
+        dashboard.settle(cx);
+        assert_eq!(missing(&dashboard, cx), ["c.txt", "d.txt"]);
+
+        dashboard.state(cx, |state, cx| state.set_query("d.txt", cx));
+        dashboard.settle(cx);
+        assert_eq!(missing(&dashboard, cx), ["d.txt"]);
+        dashboard.state(cx, |state, cx| state.set_query("", cx));
+
+        click_row(cx, dashboard.handle, &dashboard.view, &second);
+        assert!(
+            !dashboard.shows(cx, "storage-compare-overlap"),
+            "the old pair's"
+        );
+        cx.run_until_parked();
+        dashboard.settle(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.compare.report().unwrap().folder_a, second);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn compare_does_its_work_again_for_the_index_alone(cx: &mut TestAppContext) {
+        let (dashboard, second, _other) = beside(cx, &[("x.txt", along(0, 1, 1.0))]);
+        dashboard.click_tab(cx, 4);
+        let compared = |cx: &mut TestAppContext| {
+            dashboard.settle(cx);
+            dashboard.update(cx, |storage, _| storage.compare.key.clone())
+        };
+        let before = compared(cx);
+        for listed in [&dashboard.files.root, &second] {
+            let listed = LibraryChange::Listed(listed.clone());
+            dashboard.update(cx, |storage, cx| storage.handle_library_change(&listed, cx));
+        }
+        assert_eq!(compared(cx), before, "it reads nothing but the index");
+    }
+
+    #[gpui_kit::test]
+    fn compare_says_how_many_files_are_missing_when_it_lists_a_few(cx: &mut TestAppContext) {
+        let (dashboard, second, _other) = beside(cx, &[("x.txt", along(0, 1, 1.0))]);
+        let names: Vec<String> = (0..30).map(|n| format!("songs/{n:02}.txt")).collect();
+        let songs: Vec<_> = names
+            .iter()
+            .map(|name| (&**name, along(2, 3, 1.0)))
+            .collect();
+        dashboard.files.add(&songs);
+        dashboard.click_tab(cx, 4);
+        let (first, second) = (file_name(&dashboard.files.root), file_name(&second));
+        cx.update_window(dashboard.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("compare-gaps-b").label(),
+                Some(&*format!("In {first}, missing from {second} · 31"))
+            );
+            assert!(
+                window.try_find("compare-gaps-a").is_none(),
+                "nothing to list"
+            );
+            assert!(window.find("storage-compare-overlap").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn compare_makes_way_when_the_other_folder_is_closed(cx: &mut TestAppContext) {
+        let (dashboard, second, _other) = beside(cx, &[("x.txt", along(0, 1, 1.0))]);
+        dashboard.click_tab(cx, 4);
+        assert!(dashboard.shows(cx, "compare-gaps-b"));
+        let node = crate::testing::node_at(cx, &dashboard.view, &second);
+        dashboard.state(cx, |state, cx| state.remove_folder(node, cx));
+        cx.run_until_parked();
+        assert!(!dashboard.shows(cx, "compare-gaps-b"));
+        assert!(dashboard.shows(cx, "storage-treemap"));
+    }
+
+    #[gpui_kit::test]
+    fn compare_points_at_the_folder_in_view(cx: &mut TestAppContext) {
+        let (dashboard, ..) = beside(cx, &[("x.txt", along(0, 1, 1.0))]);
+        dashboard.click_tab(cx, 4);
+        let pointed = dashboard.update(cx, |storage, _| storage.pointed_path());
+        assert_eq!(pointed, Some(dashboard.files.root.clone()));
+    }
 }

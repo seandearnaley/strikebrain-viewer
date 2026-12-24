@@ -4,7 +4,7 @@
 //! checkboxes, and context menus.
 
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, ElementId, TestAppContext};
+use gpui_kit::{AppContext as _, ElementId, Role, TestAppContext};
 use viewer::{AppState, Launch, Session, StageView};
 
 use crate::{
@@ -240,6 +240,39 @@ fn stage_search_keyboard_opens_hit_and_back_restores_active_search(cx: &mut Test
     // commands still work, and Forward goes back to the file.
     dispatch(cx, handle, viewer::keys::GoForward);
     assert_eq!(read(cx, &view, AppState::stage_view), StageView::FolderFile);
+}
+
+#[gpui_kit::test]
+fn results_are_a_grid_or_a_list_with_the_selected_one_named(cx: &mut TestAppContext) {
+    let dir = folder(&[("alpha-spec.md", "spec"), ("bravo-spec.md", "spec")]);
+    let store = tempfile::tempdir().unwrap();
+    let (handle, _) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            search_dir: Some(store.path().to_owned()),
+            ..Default::default()
+        },
+    );
+    press(cx, handle, "secondary-k");
+    type_stage_search(cx, handle, "spec");
+    press(cx, handle, "down");
+    press(cx, handle, "right");
+    let shown = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let results = w.find("search-results");
+            assert_eq!(results.label(), Some("Search results"));
+            assert_eq!(results.focused(), Some(true));
+            let second = w.find(("search-hit", 1usize));
+            assert_eq!(second.selected(), Some(true));
+            (results.role().unwrap(), second.role().unwrap())
+        })
+        .unwrap()
+    };
+    assert_eq!(shown(cx), (Role::Grid, Role::GridCell));
+    click(cx, handle, "search-layout-list");
+    assert_eq!(shown(cx), (Role::List, Role::ListItem));
 }
 
 #[gpui_kit::test]
@@ -722,7 +755,9 @@ fn stage_search_hover_similar_button_pivots_and_clear_resets_seed(cx: &mut TestA
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        assert!(w.find(("search-similar", 0usize)).visible());
+        let similar = w.find(("search-similar", 0usize));
+        assert!(similar.visible());
+        assert_eq!(similar.label(), Some("Find Similar"));
         w.click(("search-similar", 0usize), cx);
     })
     .unwrap();

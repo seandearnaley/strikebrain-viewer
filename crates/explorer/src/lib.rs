@@ -18,26 +18,25 @@ mod storage;
 mod tree;
 
 pub use content::{
-    AUDIO_EXTENSIONS, BINARY_EXTENSIONS, HEAD_LEN, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, Viewer,
-    format_size, is_audio_extension, is_binary_extension, is_image_extension, is_video_extension,
-    viewer_for,
+    HEAD_LEN, Viewer, format_size, is_audio_extension, is_binary_extension, is_image_extension,
+    is_video_extension, viewer_for,
 };
 pub use explorer::{
     Explorer, FilterJob, FilterResult, Gallery, RowView, SavedFolder, SavedSelection, ViewSnapshot,
 };
-pub use filter::{KindFilter, Query, Visibility, filter};
-pub use fixedbitset::FixedBitSet;
+pub(crate) use filter::filter;
+pub use filter::{KindFilter, Query, Visibility};
 pub use remap::IdMap;
 pub use scan::{
     CacheMode, DirectoryOutline, ScanError, ScanOptions, canonical, changes_matter, read_sizes,
-    remove_smb_cache, scan, scan_observed, scan_with_cache,
+    remove_smb_cache, scan, scan_with_cache,
 };
 pub use selection::{Check, Selection};
 pub use sort::{Direction, Sort, SortKey};
 pub use storage::{
     ExtensionStat, HiddenBucket, HiddenFlags, SizeMetric, SizePair, StorageBuckets, StorageFilter,
     StorageId, StorageKind, StorageNode, StorageProgress, StorageReport, StorageSlice, TopFile,
-    format_storage_size, scan_storage, scan_storage_progressive,
+    scan_storage, scan_storage_progressive,
 };
 pub use tree::{HeldNode, Kind, Tree, TreeError, compare_names};
 

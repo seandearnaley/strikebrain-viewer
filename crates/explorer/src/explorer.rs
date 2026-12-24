@@ -403,39 +403,8 @@ impl Explorer {
         self.visibility.is_active()
     }
 
-    /// Switches to a new scan of the same folder, carrying the checks, the
-    /// open folders and the folders closed under the filter across by path.
-    /// The filter last asked for is run on the new tree here, synchronously,
-    /// and any filter job still running for the old tree is superseded.
-    /// Returns the old-to-new id map, for the app's own ids such as the file
-    /// on the stage.
-    pub fn replace_tree(&mut self, tree: Arc<Tree>) -> IdMap {
-        let map = IdMap::new(&self.tree, &tree);
-        self.install_tree(tree, &map);
-        map
-    }
-
-    /// [`Explorer::replace_tree`] for a view with a file on the stage:
-    /// also returns where `current` goes. It keeps its path when that is
-    /// still a file. Otherwise it moves to the nearest gallery file that
-    /// still exists: the first after it in the old display order, else the
-    /// last before it; else `None`. `current` need not be checked.
-    pub fn replace_tree_carrying(
-        &mut self,
-        tree: Arc<Tree>,
-        current: HeldNode,
-    ) -> (IdMap, Option<HeldNode>) {
-        let map = IdMap::new(&self.tree, &tree);
-        let carried = self
-            .carry_current(&map, current)
-            .map(|carried| tree.hold(carried));
-        self.install_tree(tree, &map);
-        (map, carried)
-    }
-
-    /// Where `current` goes across `map`, from the tree still on view: its
-    /// own new id if it maps, else the nearest gallery file that maps, the
-    /// first after it in display order, else the last before it.
+    /// Where `current` goes across `map`, from the tree still on view: see
+    /// [`Explorer::add_folder`].
     fn carry_current(&self, map: &IdMap, current: HeldNode) -> Option<NodeId<'static>> {
         let current = self.tree.node(current)?;
         let survives = |file: &NodeId| map.new_id(*file).is_some();
@@ -453,8 +422,8 @@ impl Explorer {
         })
     }
 
-    /// Moves every piece of state to `tree` through `map`, and reruns the
-    /// filter asked for on it. A folder whose every file was checked has
+    /// Moves every piece of state to `tree` through `map`, reruns the filter
+    /// asked for on it, and supersedes every running filter job. A folder whose every file was checked has
     /// every file checked in the new tree, files added to it included, as
     /// a saved state brings it back.
     fn install_tree(&mut self, tree: Arc<Tree>, map: &IdMap) {

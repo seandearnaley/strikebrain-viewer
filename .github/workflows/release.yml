@@ -216,7 +216,10 @@ jobs:
           strikebrain-viewer --version | grep -Fx "strikebrain-viewer $VERSION"
           /usr/lib/strikebrain-viewer/llama/llama-server --version
           test -e /usr/lib/strikebrain-viewer/llama/libggml-vulkan.so
-          ! LD_LIBRARY_PATH=/usr/lib/strikebrain-viewer/llama ldd /usr/lib/strikebrain-viewer/llama/libggml-vulkan.so | grep -q "not found"
+          # An `if`: `set -e` ignores a command that starts with `!`.
+          libraries=$(LD_LIBRARY_PATH=/usr/lib/strikebrain-viewer/llama ldd /usr/lib/strikebrain-viewer/llama/libggml-vulkan.so)
+          echo "$libraries"
+          if grep -q "not found" <<< "$libraries"; then exit 1; fi
           tar -xzf target/release/bundle/*.tar.gz -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/strikebrain-viewer-$VERSION-linux-$(uname -m)/bin/strikebrain-viewer" --version | grep -Fx "strikebrain-viewer $VERSION"
           "$RUNNER_TEMP/strikebrain-viewer-$VERSION-linux-$(uname -m)/lib/strikebrain-viewer/llama/llama-server" --version

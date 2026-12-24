@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use explorer::{Check, HeldNode};
+use explorer::{Check, Explorer, HeldNode, NodeId};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, ThemeStyled as _, h_flex};
 use gpui_kit::{
@@ -16,6 +16,7 @@ use gpui_kit::{
     Styled as _, Window, div, px,
 };
 
+use crate::explorer_panel::grouped;
 use crate::state::AppState;
 
 /// Records file paths emitted by outbound OS drags when a drag crosses out
@@ -41,12 +42,6 @@ pub(crate) struct DraggedItems {
     node: Option<HeldNode>,
     fallback_path: Option<PathBuf>,
     top_level_folder: bool,
-}
-
-struct ResolvedDrag {
-    entries: Vec<(PathBuf, bool)>,
-    label: SharedString,
-    is_folder: bool,
 }
 
 impl DraggedItems {
@@ -84,69 +79,59 @@ impl DraggedItems {
         }
     }
 
-    /// Resolves the concrete `(path, is_dir)` list and ghost label on demand.
+    fn shown<'a>(&self, state: &'a AppState) -> Option<(&'a Explorer, NodeId<'a>)> {
+        let explorer = state.explorer()?;
+        Some((explorer, explorer.tree().node(self.node?)?))
+    }
+
+    /// The `(path, is_dir)` list a drag out of the window carries.
     ///
-    /// Dragging a checked item carries every checked item in display order,
+    /// Dragging a checked item carries every checked file in display order,
     /// matching Finder's multi-selection drag semantics (`STR-52`). Dragging an
     /// unchecked item carries only that item.
-    fn resolve(&self, cx: &App) -> Option<ResolvedDrag> {
-        let state = self.state.read(cx);
-        if let (Some(node), Some(explorer)) = (self.node, state.explorer())
-            && let Some(id) = explorer.tree().node(node)
-        {
-            let tree = explorer.tree();
-            if explorer.check(id) == Check::On {
-                let checked: Vec<(PathBuf, bool)> = explorer
-                    .gallery()
-                    .map(|checked_id| {
-                        (tree.abs_path(checked_id), tree.kind(checked_id).is_folder())
-                    })
-                    .filter(|(p, _)| p.is_absolute())
-                    .collect();
-                if checked.len() > 1 {
-                    let label: SharedString = format!("{} items", checked.len()).into();
-                    return Some(ResolvedDrag {
-                        entries: checked,
-                        label,
-                        is_folder: false,
-                    });
-                }
-                if let [single] = checked.as_slice() {
-                    let label: SharedString = file_name(&single.0).into();
-                    let is_folder = single.1;
-                    return Some(ResolvedDrag {
-                        entries: checked,
-                        label,
-                        is_folder,
-                    });
-                }
+    fn entries(&self, cx: &App) -> Vec<(PathBuf, bool)> {
+        let mut entries: Vec<_> = match self.shown(self.state.read(cx)) {
+            Some((explorer, id)) if carries_checked(explorer, id) => explorer
+                .gallery()
+                .map(|file| (explorer.tree().abs_path(file), false))
+                .collect(),
+            Some((explorer, id)) => {
+                let tree = explorer.tree();
+                vec![(tree.abs_path(id), tree.kind(id).is_folder())]
             }
-
-            let path = tree.abs_path(id);
-            let is_folder = tree.kind(id).is_folder();
-            let label: SharedString = tree.name(id).to_owned().into();
-            let entries = if path.is_absolute() {
-                vec![(path, is_folder)]
-            } else {
-                Vec::new()
-            };
-            if !entries.is_empty() || self.top_level_folder {
-                return Some(ResolvedDrag {
-                    entries,
-                    label,
-                    is_folder,
-                });
-            }
-        }
-
-        let path = self.fallback_path.as_ref().filter(|p| p.is_absolute())?;
-        let label: SharedString = file_name(path).into();
-        Some(ResolvedDrag {
-            entries: vec![(path.clone(), false)],
-            label,
-            is_folder: false,
-        })
+            None => self.fallback_path.iter().cloned().zip([false]).collect(),
+        };
+        entries.retain(|(path, _)| path.is_absolute());
+        entries
     }
+
+    fn ghost(&self, cx: &App) -> DragGhost {
+        let one = |label: String, is_folder| DragGhost {
+            label: label.into(),
+            is_folder,
+            multi: false,
+        };
+        let Some((explorer, id)) = self.shown(self.state.read(cx)) else {
+            let name = self.fallback_path.as_deref().map(file_name);
+            return one(name.unwrap_or_default(), false);
+        };
+        let tree = explorer.tree();
+        if !carries_checked(explorer, id) {
+            return one(tree.name(id).to_owned(), tree.kind(id).is_folder());
+        }
+        match (explorer.gallery_len(), explorer.gallery().next()) {
+            (1, Some(file)) => one(tree.name(file).to_owned(), false),
+            (count, _) => DragGhost {
+                label: format!("{} items", grouped(count)).into(),
+                is_folder: false,
+                multi: true,
+            },
+        }
+    }
+}
+
+fn carries_checked(explorer: &Explorer, id: NodeId) -> bool {
+    explorer.check(id) == Check::On && explorer.gallery_len() > 0
 }
 
 /// Compact floating pill rendered under the cursor during an in-window drag.
@@ -205,20 +190,8 @@ pub(crate) fn preview(
     _: &mut Window,
     cx: &mut App,
 ) -> Entity<DragGhost> {
-    let resolved = drag.resolve(cx);
-    let (label, is_folder, multi) = match resolved {
-        Some(resolved) => (
-            resolved.label,
-            resolved.is_folder,
-            resolved.entries.len() > 1,
-        ),
-        None => (SharedString::default(), false, false),
-    };
-    cx.new(|_| DragGhost {
-        label,
-        is_folder,
-        multi,
-    })
+    let ghost = drag.ghost(cx);
+    cx.new(|_| ghost)
 }
 
 /// Resolver passed to `InteractiveElement::external_drag_payload`.
@@ -227,12 +200,7 @@ pub(crate) fn external_payload(
     _: &mut Window,
     cx: &mut App,
 ) -> Option<ExternalDragPayload> {
-    let resolved = drag.resolve(cx)?;
-    let files: Vec<(PathBuf, bool)> = resolved
-        .entries
-        .into_iter()
-        .filter(|(path, _)| path.is_absolute())
-        .collect();
+    let files = drag.entries(cx);
     if files.is_empty() {
         return None;
     }
@@ -261,6 +229,43 @@ mod tests {
         let tree = state.explorer().unwrap().tree();
         let name = |top| tree.name(top).to_owned();
         tree.folders().map(name).collect()
+    }
+
+    #[gpui_kit::test]
+    fn the_ghost_names_what_the_drag_carries(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let root = explorer::canonical(dir.path()).unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        let node = |name: &str, cx: &mut TestAppContext| {
+            state.read_with(cx, |state, _| {
+                let tree = state.explorer().unwrap().tree();
+                tree.hold(tree.find_abs(&root.join(name)).unwrap())
+            })
+        };
+        let [first, second, third] = ["a.txt", "b.txt", "c.txt"].map(|name| node(name, cx));
+        let carried = |dragged, cx: &mut TestAppContext| {
+            let drag = DraggedItems::for_node(state.clone(), dragged, false);
+            cx.read(|cx| {
+                let files = drag.entries(cx).into_iter();
+                let names: Vec<_> = files
+                    .map(|(path, _)| path.file_name().unwrap().to_owned())
+                    .collect();
+                (drag.ghost(cx).label, names)
+            })
+        };
+        let check = |node, cx: &mut TestAppContext| {
+            state.update(cx, |state, cx| state.toggle_check(node, cx));
+        };
+        check(first, cx);
+        assert_eq!(carried(first, cx), ("a.txt".into(), vec!["a.txt".into()]));
+        check(second, cx);
+        let both = ("2 items".into(), vec!["a.txt".into(), "b.txt".into()]);
+        assert_eq!(carried(second, cx), both);
+        assert_eq!(carried(third, cx), ("c.txt".into(), vec!["c.txt".into()]));
     }
 
     #[gpui_kit::test]

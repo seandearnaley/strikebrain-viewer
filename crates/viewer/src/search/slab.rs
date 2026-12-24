@@ -17,7 +17,9 @@ use half::slice::HalfFloatSliceExt as _;
 
 use super::Entry;
 use super::encoder::WIDTH;
-use super::results::{Hit, MatchProvenance, MediaKind, SegmentSpan, SemanticHeatmap, SemanticSpan};
+use super::results::{
+    FileFilter, Hit, MatchProvenance, MediaKind, SegmentSpan, SemanticHeatmap, SemanticSpan,
+};
 
 /// Minimum number of live vectors before activating the two-stage binary
 /// Hamming shortlist funnel. Below this count, exact contiguous `f16` scanning
@@ -89,44 +91,25 @@ impl BinaryCode {
     }
 }
 
-/// Exact dot product between one `WIDTH`-dim `f16` slice and one `WIDTH`-dim `f32`
-/// query vector using an 8-wide FMA accumulator.
 #[inline]
-pub(crate) fn dot_f16_f32(half_vec: &[f16], query_vec: &[f32], scratch: &mut [f32; WIDTH]) -> f32 {
-    debug_assert_eq!(half_vec.len(), WIDTH);
-    debug_assert_eq!(query_vec.len(), WIDTH);
-    half_vec.convert_to_f32_slice(scratch);
-    let mut acc = [0.0_f32; 8];
-    for (a, b) in scratch
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .zip(query_vec.as_chunks::<8>().0)
-    {
+pub(crate) fn dot(a: &[f32; WIDTH], b: &[f32; WIDTH]) -> f32 {
+    let mut lanes = [0.0_f32; 8];
+    for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
         for i in 0..8 {
-            acc[i] = a[i].mul_add(b[i], acc[i]);
+            lanes[i] += a[i] * b[i];
         }
     }
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7])
+    lanes.iter().sum()
 }
 
-/// Highest dot product and winning segment index across a packed `f16` slice.
-#[cfg(test)]
-pub(crate) fn best_cosine_slice(vectors: &[f16], query_vec: &[f32]) -> (f32, usize) {
-    if query_vec.len() != WIDTH || vectors.is_empty() {
-        return (f32::NEG_INFINITY, 0);
-    }
-    let mut scratch = [0.0_f32; WIDTH];
-    let mut best = f32::NEG_INFINITY;
-    let mut best_idx = 0usize;
-    for (idx, chunk) in vectors.as_chunks::<WIDTH>().0.iter().enumerate() {
-        let dot = dot_f16_f32(chunk, query_vec, &mut scratch);
-        if dot > best {
-            best = dot;
-            best_idx = idx;
-        }
-    }
-    (best, best_idx)
+#[inline]
+fn dot_f16_f32(
+    half_vec: &[f16; WIDTH],
+    query_vec: &[f32; WIDTH],
+    scratch: &mut [f32; WIDTH],
+) -> f32 {
+    half_vec.convert_to_f32_slice(scratch);
+    dot(scratch, query_vec)
 }
 
 /// Computes the L2-normalized centroid of one or more packed `WIDTH`-dim `f32` vectors.
@@ -261,9 +244,7 @@ pub(super) fn score_segments_to_heatmap(
     query_vector: &[f32],
     text_contents: Option<&str>,
 ) -> Option<SemanticHeatmap> {
-    if query_vector.len() != WIDTH {
-        return None;
-    }
+    let query_vector: &[f32; WIDTH] = query_vector.try_into().ok()?;
     let chunks = vectors.as_chunks::<WIDTH>().0;
     if chunks.len() < 2 {
         return None;
@@ -452,6 +433,13 @@ impl VectorSlab {
         }
     }
 
+    pub(crate) fn indexed_count_in_scope(&self, kind: KindFilter, scope: &Path) -> usize {
+        self.files
+            .iter()
+            .filter(|file| file.hit.kind.matches_filter(kind) && file.hit.path.starts_with(scope))
+            .count()
+    }
+
     /// Inserts or replaces one indexed file and its packed segment vectors.
     pub(crate) fn upsert(&mut self, entry: Entry) {
         let vec_count = entry.vectors.len() / WIDTH;
@@ -623,14 +611,17 @@ impl VectorSlab {
     pub(crate) fn rank_semantic(
         &self,
         query_vec: &[f32],
-        kind: KindFilter,
+        filter: FileFilter,
         min_score: f32,
         limit: usize,
     ) -> Vec<Hit> {
+        let Ok(query_vec) = query_vec.try_into() else {
+            return Vec::new();
+        };
         self.rank_queries_with_threshold(
-            std::slice::from_ref(&query_vec),
+            &[query_vec],
             &ExcludeSet::None,
-            kind,
+            filter,
             min_score,
             limit,
             BINARY_FUNNEL_THRESHOLD,
@@ -643,7 +634,7 @@ impl VectorSlab {
         &self,
         seed_vectors: &[f32],
         exclude: &[PathBuf],
-        kind: KindFilter,
+        filter: FileFilter,
         min_score: f32,
         limit: usize,
     ) -> Vec<Hit> {
@@ -653,21 +644,13 @@ impl VectorSlab {
         }
         let centroid =
             (seed_count > MAX_DIRECT_SEED_VECTORS).then(|| centroid_unit_f32(seed_vectors));
-        let query_slices: Vec<&[f32]> = if let Some(ref mean) = centroid {
-            vec![mean.as_slice()]
-        } else {
-            seed_vectors
-                .as_chunks::<WIDTH>()
-                .0
-                .iter()
-                .map(AsRef::as_ref)
-                .collect()
-        };
+        let queries = centroid.as_deref().unwrap_or(seed_vectors);
+        let queries: Vec<&[f32; WIDTH]> = queries.as_chunks().0.iter().collect();
         let excluded = self.build_exclude_set(exclude);
         self.rank_queries_with_threshold(
-            &query_slices,
+            &queries,
             &excluded,
-            kind,
+            filter,
             min_score,
             limit,
             BINARY_FUNNEL_THRESHOLD,
@@ -698,32 +681,38 @@ impl VectorSlab {
 
     fn rank_queries_with_threshold(
         &self,
-        queries: &[&[f32]],
+        queries: &[&[f32; WIDTH]],
         excluded: &ExcludeSet,
-        kind: KindFilter,
+        filter: FileFilter,
         min_score: f32,
         limit: usize,
         funnel_threshold: usize,
     ) -> Vec<Hit> {
-        if queries.is_empty()
-            || queries.iter().any(|q| q.len() != WIDTH)
-            || limit == 0
-            || self.files.is_empty()
-        {
+        if queries.is_empty() || limit == 0 || self.files.is_empty() {
             return Vec::new();
         }
         if self.live_vectors >= funnel_threshold {
-            self.rank_funnel(queries, excluded, kind, min_score, limit)
+            self.rank_funnel(queries, excluded, filter, min_score, limit)
         } else {
-            self.rank_exact(queries, excluded, kind, min_score, limit)
+            self.rank_exact(queries, excluded, filter, min_score, limit)
+        }
+    }
+
+    fn admits(&self, file_idx: usize, excluded: &ExcludeSet, filter: FileFilter) -> bool {
+        if excluded.contains(file_idx) || !filter.admits_kind(self.file_kinds[file_idx]) {
+            return false;
+        }
+        !filter.reads_metadata() || {
+            let hit = &self.files[file_idx].hit;
+            filter.admits(hit.kind, hit.size, hit.modified)
         }
     }
 
     fn rank_exact(
         &self,
-        queries: &[&[f32]],
+        queries: &[&[f32; WIDTH]],
         excluded: &ExcludeSet,
-        kind: KindFilter,
+        filter: FileFilter,
         min_score: f32,
         limit: usize,
     ) -> Vec<Hit> {
@@ -731,7 +720,7 @@ impl VectorSlab {
         let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(self.files.len()));
 
         for (file_idx, record) in self.files.iter().enumerate() {
-            if excluded.contains(file_idx) || !self.file_kinds[file_idx].matches_filter(kind) {
+            if !self.admits(file_idx, excluded, filter) {
                 continue;
             }
             let (score, best_vec) = self.best_file_cosine(record, queries, &mut scratch);
@@ -745,17 +734,20 @@ impl VectorSlab {
 
     fn rank_funnel(
         &self,
-        queries: &[&[f32]],
+        queries: &[&[f32; WIDTH]],
         excluded: &ExcludeSet,
-        kind: KindFilter,
+        filter: FileFilter,
         min_score: f32,
         limit: usize,
     ) -> Vec<Hit> {
         let query_codes: Vec<BinaryCode> =
-            queries.iter().map(|q| BinaryCode::from_f32(q)).collect();
+            queries.iter().map(|q| BinaryCode::from_f32(*q)).collect();
         let mut best_hamming = vec![u16::MAX; self.files.len()];
+        let admitted: Vec<bool> = (0..self.files.len())
+            .map(|file_idx| self.admits(file_idx, excluded, filter))
+            .collect();
 
-        // Stage 1: linear scan over 32-byte binary codes (zero allocations).
+        // Stage 1: linear scan over 32-byte binary codes.
         if query_codes.len() == 1 {
             let qcode = query_codes[0];
             for (&code, &owner) in self.codes.iter().zip(&self.vec_owner) {
@@ -763,7 +755,7 @@ impl VectorSlab {
                     continue;
                 }
                 let file_idx = owner as usize;
-                if excluded.contains(file_idx) || !self.file_kinds[file_idx].matches_filter(kind) {
+                if !admitted[file_idx] {
                     continue;
                 }
                 #[expect(
@@ -781,7 +773,7 @@ impl VectorSlab {
                     continue;
                 }
                 let file_idx = owner as usize;
-                if excluded.contains(file_idx) || !self.file_kinds[file_idx].matches_filter(kind) {
+                if !admitted[file_idx] {
                     continue;
                 }
                 let mut best_d = u32::MAX;
@@ -832,7 +824,7 @@ impl VectorSlab {
     fn best_file_cosine(
         &self,
         record: &FileRecord,
-        queries: &[&[f32]],
+        queries: &[&[f32; WIDTH]],
         scratch: &mut [f32; WIDTH],
     ) -> (f32, usize) {
         let start = record.vec_start * WIDTH;
@@ -843,17 +835,10 @@ impl VectorSlab {
 
         for (seg_idx, chunk) in slice.as_chunks::<WIDTH>().0.iter().enumerate() {
             chunk.convert_to_f32_slice(scratch);
-            for &q in queries {
-                let mut acc = [0.0_f32; 8];
-                for (a, b) in scratch.as_chunks::<8>().0.iter().zip(q.as_chunks::<8>().0) {
-                    for i in 0..8 {
-                        acc[i] = a[i].mul_add(b[i], acc[i]);
-                    }
-                }
-                let dot =
-                    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-                if dot > best {
-                    best = dot;
+            for query in queries {
+                let score = dot(scratch, query);
+                if score > best {
+                    best = score;
                     best_idx = seg_idx;
                 }
             }
@@ -974,39 +959,35 @@ impl VectorSlab {
     }
 
     #[expect(
-        clippy::too_many_arguments,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "linear probe scoring over contiguous f16 segment slab with metadata filters"
+        reason = "a probability is clamped to 0..=1 before it is scaled to a percentage"
     )]
     pub(crate) fn rank_linear_probe(
         &self,
         scope: Option<&Path>,
         weights: &[f32],
         bias: f32,
-        kind: KindFilter,
-        options: super::results::SearchOptions,
-        now_ns: i64,
+        filter: FileFilter,
         min_prob: f32,
         limit: usize,
     ) -> Vec<(f32, Hit)> {
-        if weights.len() != WIDTH || limit == 0 || self.files.is_empty() {
+        let Ok(weights) = weights.try_into() else {
+            return Vec::new();
+        };
+        if limit == 0 || self.files.is_empty() {
             return Vec::new();
         }
-        let has_meta = options.has_metadata_filters();
         let mut scratch = [0.0_f32; WIDTH];
         let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(self.files.len()));
 
         for (file_idx, record) in self.files.iter().enumerate() {
-            if !self.file_kinds[file_idx].matches_filter(kind) {
+            if !self.admits(file_idx, &ExcludeSet::None, filter) {
                 continue;
             }
             if let Some(dir) = scope
                 && !record.hit.path.starts_with(dir)
             {
-                continue;
-            }
-            if has_meta && !options.matches_metadata(record.hit.size, record.hit.modified, now_ns) {
                 continue;
             }
             let start = record.vec_start * WIDTH;
@@ -1114,10 +1095,10 @@ fn insert_top(top: &mut Vec<(f32, usize, usize)>, limit: usize, item: (f32, usiz
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn synthetic_unit_vec(mut seed: u64) -> Vec<f32> {
+    pub(in crate::search) fn synthetic_unit_vec(mut seed: u64) -> Vec<f32> {
         let mut out = Vec::with_capacity(WIDTH);
         let mut norm_sq = 0.0_f32;
         for _ in 0..WIDTH {
@@ -1139,7 +1120,7 @@ mod tests {
         out
     }
 
-    fn blend_unit(a: &[f32], b: &[f32], weight_a: f32) -> Vec<f32> {
+    pub(in crate::search) fn blend_unit(a: &[f32], b: &[f32], weight_a: f32) -> Vec<f32> {
         let weight_b = 1.0 - weight_a;
         let mut out: Vec<f32> = a
             .iter()
@@ -1191,6 +1172,21 @@ mod tests {
     }
 
     #[test]
+    fn the_dot_product_is_a_plain_sums_and_half_precision_keeps_it_within_a_thousandth() {
+        let mut scratch = [0.0; WIDTH];
+        for seed in 1..=64 {
+            let a = synthetic_unit_vec(seed);
+            let b = blend_unit(&a, &synthetic_unit_vec(seed + 1_000), 0.6);
+            let plain: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let (a, b) = (a.as_array().unwrap(), b.as_array().unwrap());
+            assert!((dot(a, b) - plain).abs() < 1e-5);
+            let half = f32s_to_f16s(a);
+            let from_half = dot_f16_f32(half.as_array().unwrap(), b, &mut scratch);
+            assert!((from_half - plain).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn binary_funnel_achieves_high_recall_parity_against_exact_scan() {
         let query = synthetic_unit_vec(999_999);
         let total_files = 3_000_usize;
@@ -1225,14 +1221,14 @@ mod tests {
         assert!(slab.live_vector_count() >= BINARY_FUNNEL_THRESHOLD);
 
         let exact = slab.rank_queries_with_threshold(
-            &[query.as_slice()],
+            &[query.as_slice().try_into().unwrap()],
             &ExcludeSet::None,
-            KindFilter::All,
+            KindFilter::All.into(),
             0.15,
             20,
             usize::MAX,
         );
-        let funnel = slab.rank_semantic(&query, KindFilter::All, 0.15, 20);
+        let funnel = slab.rank_semantic(&query, KindFilter::All.into(), 0.15, 20);
 
         assert_eq!(exact.len(), 20);
         assert_eq!(funnel.len(), 20);
@@ -1247,6 +1243,42 @@ mod tests {
             "funnel top-20 should recover all 20 planted matches on 3,000 vectors"
         );
         assert_eq!(funnel[0].path, exact[0].path);
+    }
+
+    #[test]
+    fn a_date_filter_reaches_past_the_shortlist_to_the_one_recent_file() {
+        use super::super::results::{ModifiedFilter, SearchOptions, unix_now_ns};
+
+        let query = synthetic_unit_vec(999_999);
+        let same = f32s_to_f16s(&query);
+        let mut entries: Vec<Entry> = (0..=SHORTLIST_MAX)
+            .map(|i| {
+                entry(
+                    &format!("/lib/old_{i}.png"),
+                    MediaKind::Image,
+                    same.clone(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let less_alike = blend_unit(&query, &synthetic_unit_vec(7), 0.6);
+        let mut recent = entry(
+            "/lib/recent.png",
+            MediaKind::Image,
+            f32s_to_f16s(&less_alike),
+            Vec::new(),
+        );
+        recent.hit.modified = unix_now_ns();
+        entries.push(recent);
+        let slab = VectorSlab::from_entries(entries);
+        let today = SearchOptions {
+            modified: ModifiedFilter::Day,
+            ..SearchOptions::default()
+        };
+        let filter = FileFilter::new(KindFilter::All, today);
+        let hits = slab.rank_semantic(&query, filter, 0.15, SHORTLIST_MAX);
+        let paths: Vec<_> = hits.iter().map(|hit| hit.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("/lib/recent.png")]);
     }
 
     #[test]
@@ -1308,7 +1340,7 @@ mod tests {
         );
 
         // Verify the replaced multi-segment entry still ranks #1 with segment span #2.
-        let hits = slab.rank_semantic(&anchor, KindFilter::Audio, 0.5, 5);
+        let hits = slab.rank_semantic(&anchor, KindFilter::Audio.into(), 0.5, 5);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, PathBuf::from("/work/item_0500.txt"));
         assert_eq!(

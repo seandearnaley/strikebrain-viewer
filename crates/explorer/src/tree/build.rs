@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fixedbitset::FixedBitSet;
 
@@ -278,6 +278,7 @@ impl RawTree {
             files,
             child_start,
             child_ids,
+            folder_sizes: OnceLock::new(),
         };
         if let Some(size) = size {
             tree.set_sizes(&size);

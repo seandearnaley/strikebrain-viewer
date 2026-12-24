@@ -43,22 +43,14 @@ impl MediaKind {
         Self::from_ext(ext)
     }
 
-    pub(crate) fn from_db(media_kind: Option<i64>, image: Option<bool>, path: &Path) -> Self {
-        match media_kind {
-            Some(0) => Self::Text,
-            Some(1) => Self::Image,
-            Some(2) => Self::Audio,
-            Some(3) => Self::Video,
-            _ => match image {
-                Some(true) => Self::Image,
-                Some(false) => match Self::from_path(path) {
-                    Self::Audio => Self::Audio,
-                    Self::Video => Self::Video,
-                    Self::Image | Self::Text => Self::Text,
-                },
-                None => Self::from_path(path),
-            },
-        }
+    pub(super) fn from_db(media_kind: i64) -> anyhow::Result<Self> {
+        Ok(match media_kind {
+            0 => Self::Text,
+            1 => Self::Image,
+            2 => Self::Audio,
+            3 => Self::Video,
+            _ => anyhow::bail!("Damaged search index"),
+        })
     }
 
     pub(crate) const fn matches_filter(self, filter: KindFilter) -> bool {
@@ -334,6 +326,48 @@ impl SearchOptions {
 
     pub(crate) fn matches_metadata(self, size: u64, modified_ns: i64, now_ns: i64) -> bool {
         self.size.matches(size) && self.modified.matches(modified_ns, now_ns)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileFilter {
+    kind: KindFilter,
+    options: SearchOptions,
+    now_ns: i64,
+}
+
+impl FileFilter {
+    pub(crate) fn new(kind: KindFilter, options: SearchOptions) -> Self {
+        Self {
+            kind,
+            options,
+            now_ns: unix_now_ns(),
+        }
+    }
+
+    pub(crate) const fn admits_kind(self, kind: MediaKind) -> bool {
+        kind.matches_filter(self.kind)
+    }
+
+    pub(crate) fn admits_every_file(self) -> bool {
+        self.kind == KindFilter::All && !self.reads_metadata()
+    }
+
+    pub(crate) fn reads_metadata(self) -> bool {
+        self.options.has_metadata_filters()
+    }
+
+    pub(crate) fn admits(self, kind: MediaKind, size: u64, modified_ns: i64) -> bool {
+        self.admits_kind(kind)
+            && self
+                .options
+                .matches_metadata(size, modified_ns, self.now_ns)
+    }
+}
+
+impl From<KindFilter> for FileFilter {
+    fn from(kind: KindFilter) -> Self {
+        Self::new(kind, SearchOptions::default())
     }
 }
 

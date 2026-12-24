@@ -60,7 +60,7 @@ impl AppState {
         {
             self.toggle_folder(node, cx);
         }
-        self.show_browser_entry(node, super::history::Record::Add, cx);
+        self.show(node, cx);
     }
 
     /// Moves keyboard focus; returns the new focus row.

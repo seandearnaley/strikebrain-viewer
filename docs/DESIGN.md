@@ -27,7 +27,7 @@ Every concept in the app has exactly one user-facing name across menus, buttons,
 ### 4. Progressive disclosure — zero chrome until earned
 Unused capabilities take zero pixels in the default layout.
 
-- Smart Views and Personal Concepts render nothing in the sidebar until at least one item is pinned.
+- Smart Views and Concepts render nothing in the sidebar until at least one item is pinned.
 - The floating selection bar appears only while files are checked, padding the list bottom rather than shifting rows.
 - The update button appears in the title bar only once an update is downloaded, verified, and ready — never while checking or downloading.
 - Folder toolbars and stage rails surface dense controls only inside the view that needs them (Storage, Atlas, Search, Audio/Video).

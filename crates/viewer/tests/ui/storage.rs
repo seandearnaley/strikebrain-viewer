@@ -352,7 +352,7 @@ fn dense_folder_shows_others_treemap_tile_and_virtualized_breakdown(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn storage_responds_instantly_to_kind_query_and_bucket_filters(cx: &mut TestAppContext) {
+fn storage_follows_the_kind_the_query_and_the_chips(cx: &mut TestAppContext) {
     let fixture = make_storage_fixture();
     fs::create_dir_all(fixture.path().join("media")).unwrap();
     fs::write(fixture.path().join("media/photo.png"), vec![5_u8; 4096]).unwrap();
@@ -369,39 +369,44 @@ fn storage_responds_instantly_to_kind_query_and_bucket_filters(cx: &mut TestAppC
     click(cx, handle, "folder-storage-view");
     cx.run_until_parked();
 
-    // Filter button stays accessible in Storage toolbar.
-    cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        assert!(w.find("folder-filter").visible());
-        assert!(w.try_find("storage-active-filter").is_none());
-    })
-    .unwrap();
+    let shown = |cx: &mut TestAppContext| {
+        let pill = cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("folder-filter").visible());
+            let pill = w.try_find("storage-active-filter");
+            pill.map(|pill| pill.label().unwrap_or_default().to_owned())
+        });
+        let rows = rows_of(cx, handle, "storage-breakdown");
+        (pill.expect("the window is open").unwrap_or_default(), rows)
+    };
+    let filter = |cx: &mut TestAppContext, kind, query: &str| {
+        view.update(cx, |v, cx| {
+            v.state().update(cx, |s, cx| {
+                s.set_kind(kind, cx);
+                s.set_query(query, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    let only = |pill: &str, row: &str| (pill.to_owned(), vec![row.to_owned()]);
 
-    // Selecting Images in the sidebar slices Storage live with zero rescan.
-    view.update(cx, |v, cx| {
-        v.state()
-            .update(cx, |s, cx| s.set_kind(KindFilter::Images, cx));
-    });
-    cx.run_until_parked();
-    cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        assert!(w.find("storage-active-filter").visible());
-    })
-    .unwrap();
-
-    // Toggle Ignored bucket chip, then clear everything via Clear filter button.
+    click(cx, handle, "metric-logical");
+    let everything = shown(cx);
+    assert_eq!((everything.0.as_str(), everything.1.len()), ("", 7));
+    filter(cx, KindFilter::Images, "");
+    assert_eq!(shown(cx), only("Images · 4.0 KB", "media"));
+    filter(cx, KindFilter::All, "main");
+    assert_eq!(shown(cx), only("\"main\" · 2.0 KB", "src"));
+    filter(cx, KindFilter::All, "");
     click(cx, handle, "storage-bucket-ignored");
-    cx.run_until_parked();
-    click(cx, handle, "storage-clear-filter");
-    cx.run_until_parked();
+    assert_eq!(shown(cx), only("Ignored · 8.0 KB", "target"));
+    filter(cx, KindFilter::Images, "");
+    assert_eq!(shown(cx), ("Ignored · Images · 0 B".to_owned(), vec![]));
 
+    click(cx, handle, "storage-clear-filter");
     assert_eq!(read(cx, &view, AppState::kind), KindFilter::All);
     assert_eq!(read(cx, &view, |s| s.query().to_owned()), "");
-    cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        assert!(w.try_find("storage-active-filter").is_none());
-    })
-    .unwrap();
+    assert_eq!(shown(cx), everything);
 }
 
 #[gpui_kit::test]

@@ -200,7 +200,7 @@ pub(crate) fn fetch_json(agent: &Agent, url: &str) -> Result<Vec<u8>, Error> {
     response.body_mut().read_to_vec().map_err(Error::Http)
 }
 
-/// Downloads `asset` into `into` as `<name>.part`, hashing as it streams
+/// Downloads `asset` into `into` as `<name>.<process>.part`, hashing as it streams
 /// and stopping past the release's size or when `cancel` is set, then
 /// renames it to `<name>` once its size and digest are the release's. On
 /// any failure the partial file is removed, so nothing partly downloaded is
@@ -215,11 +215,10 @@ pub(crate) fn file(
     if Path::new(&asset.name).file_name() != Some(OsStr::new(&asset.name)) {
         return Err(Error::NotAFileName(asset.name.clone()));
     }
-    let part = into.join(format!("{}.part", asset.name));
+    let part = partial(into, asset);
     let path = into.join(&asset.name);
     if path.is_file() {
         if same(&path, asset).is_ok() {
-            let _stale_part = fs::remove_file(&part);
             return Ok(path);
         }
         let _removed = fs::remove_file(&path);
@@ -228,9 +227,29 @@ pub(crate) fn file(
         .and_then(|()| fs::rename(&part, &path).map_err(Error::Io));
     if let Err(error) = done {
         let _removed = fs::remove_file(&part);
-        return Err(error);
+        let finished_by_another_copy = same(&path, asset).is_ok();
+        return finished_by_another_copy.then_some(path).ok_or(error);
     }
+    remove_partials(into, asset);
     Ok(path)
+}
+
+fn partial(into: &Path, asset: &Asset) -> PathBuf {
+    into.join(format!("{}.{}.part", asset.name, std::process::id()))
+}
+
+fn remove_partials(into: &Path, asset: &Asset) {
+    for entry in fs::read_dir(into).into_iter().flatten().flatten() {
+        let of_this_asset = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(asset.name.as_str()))
+            .and_then(|rest| rest.strip_suffix(".part"))
+            .is_some_and(|process| process.starts_with('.'));
+        if of_this_asset {
+            let _removed = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Streams `asset` into `part`, checked; leaves `part` to the caller.
@@ -747,7 +766,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cached = tmp.path().join(NAME);
         fs::write(&cached, &body).unwrap();
-        fs::write(tmp.path().join(format!("{NAME}.part")), b"leftover").unwrap();
         let path = download(&asset(&body, server.url("/dmg")), tmp.path()).unwrap();
         assert_eq!(path, cached);
         assert_eq!(listing(tmp.path()), [NAME]);
@@ -762,10 +780,31 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cached = tmp.path().join(NAME);
         fs::write(&cached, b"stale release bytes").unwrap();
-        fs::write(tmp.path().join(format!("{NAME}.part")), b"interrupted").unwrap();
-        let path = download(&asset(&body, server.url("/dmg")), tmp.path()).unwrap();
+        let expected = asset(&body, server.url("/dmg"));
+        fs::write(partial(tmp.path(), &expected), b"interrupted").unwrap();
+        let path = download(&expected, tmp.path()).unwrap();
         assert_eq!(fs::read(path).unwrap(), body);
         assert_eq!(listing(tmp.path()), [NAME]);
         assert_eq!(server.stop().len(), 1);
+    }
+
+    #[test]
+    fn a_partial_file_of_another_copy_is_left_alone_until_the_whole_one_is_there() {
+        let server = Server::start();
+        let body = b"the release".to_vec();
+        server.route("/whole", Reply::ok(body.clone()));
+        server.route("/tampered", Reply::ok(b"not the one".to_vec()));
+        let tmp = tempfile::tempdir().unwrap();
+        let theirs = format!("{NAME}.1.part");
+        fs::write(tmp.path().join(&theirs), b"the rel").unwrap();
+        let refused = download(&asset(&body, server.url("/tampered")), tmp.path());
+        assert!(matches!(refused, Err(Error::Digest)), "{refused:?}");
+        assert_eq!(listing(tmp.path()), [theirs.as_str()]);
+        assert_eq!(
+            fs::read(tmp.path().join(&theirs)).unwrap(),
+            b"the rel".to_vec()
+        );
+        download(&asset(&body, server.url("/whole")), tmp.path()).unwrap();
+        assert_eq!(listing(tmp.path()), [NAME]);
     }
 }

@@ -339,6 +339,25 @@ fn no_rows_after_filtering_say_so_and_offer_to_clear_it(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn clicking_clear_filter_shows_no_focus_ring(cx: &mut TestAppContext) {
+    let (handle, _) = open_app(cx, tree(PROJECT));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("kind").click(ElementId::from(1usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    crate::click(cx, handle, "clear-filter");
+    assert!(is_focused(cx, handle, "tree"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("filter-empty").is_none());
+        assert!(window.try_find("ring").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn stage_search_keeps_sidebar_filter_independent_and_never_touches_storage_until_download(
     cx: &mut TestAppContext,
 ) {
@@ -459,6 +478,35 @@ fn indexes_can_be_managed_directly_while_browsing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn index_settings_open_from_search_and_with_nothing_open(cx: &mut TestAppContext) {
+    let root = crate::folder(&[("album/photo.txt", "waves")]);
+    let store = tempfile::tempdir().unwrap();
+    let session = || viewer::Session {
+        search_dir: Some(store.path().to_owned()),
+        ..Default::default()
+    };
+    let shown = |cx: &mut TestAppContext, window| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.try_find("search-storage").is_some()
+        })
+        .unwrap()
+    };
+    let launch = viewer::Launch::Folders(vec![root.path().to_owned()]);
+    let (window, _) = crate::open_app_with_session(cx, launch, session());
+    crate::click(cx, window, "title-search");
+    crate::click(cx, window, "search-mode");
+    assert!(!shown(cx, window));
+    crate::choose_popup_item(cx, window, "Index Settings…");
+    assert!(shown(cx, window));
+
+    let (window, _) = crate::open_app_with_session(cx, viewer::Launch::Empty, session());
+    crate::click(cx, window, "more");
+    crate::choose_popup_item(cx, window, "Search…");
+    assert!(shown(cx, window));
+}
+
+#[gpui_kit::test]
 fn a_standalone_file_searches_by_name_without_touching_storage(cx: &mut TestAppContext) {
     let dir = crate::folder(&[("single.md", "just this file")]);
     let store = tempfile::tempdir().unwrap();
@@ -470,7 +518,7 @@ fn a_standalone_file_searches_by_name_without_touching_storage(cx: &mut TestAppC
             ..Default::default()
         },
     );
-    crate::search_scope(cx, window, "Contents");
+    dispatch(cx, window, viewer::keys::OpenSearch);
     crate::type_stage_search(cx, window, "single");
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);

@@ -14,7 +14,7 @@ use futures::StreamExt as _;
 use gpui_kit::{App, Context};
 
 use super::ExplorerPanel;
-use crate::search::{self, DownloadEvent, ModelProfile, SearchSettings};
+use crate::search::{self, DownloadEvent, ModelProfile, ModelStatus, SearchSettings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DownloadKind {
@@ -29,11 +29,34 @@ enum DownloadKind {
     },
 }
 
+impl DownloadKind {
+    const fn is_repair(self) -> bool {
+        match self {
+            Self::Core { repair, .. } | Self::Media { repair, .. } => repair,
+        }
+    }
+
+    const fn total(self) -> u64 {
+        match self {
+            Self::Core {
+                profile,
+                include_media,
+                ..
+            } => search::total(profile, include_media),
+            Self::Media { profile, .. } => search::media_total(profile),
+        }
+    }
+}
+
 /// Live model download progress reported to both the sidebar footer and the
 /// Stage Search non-blocking model banner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ModelDownloadState {
-    Progress { bytes: u64, status: Option<String> },
+    Progress {
+        bytes: u64,
+        total: u64,
+        status: Option<String>,
+    },
     Error(String),
 }
 
@@ -61,6 +84,14 @@ impl WorkerDone {
         while !*done {
             done = self.cv.wait(done).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+}
+
+pub(crate) struct DoneGuard(pub(crate) Arc<WorkerDone>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
     }
 }
 
@@ -181,13 +212,7 @@ impl Content {
             media_enabled: session.media_indexing.is_enabled(),
             vision_detail: session.vision_detail,
         };
-        let installed = store
-            .as_deref()
-            .is_some_and(|dir| search::installed(dir, profile));
-        let media_installed = store
-            .as_deref()
-            .is_some_and(|dir| search::media_installed(dir, profile));
-        Self {
+        let mut content = Self {
             library: library::Library::new(
                 session.indexing_paused,
                 session
@@ -200,21 +225,53 @@ impl Content {
             thumbnail_cache_dir: session.thumbnail_cache_dir.clone(),
             search_settings,
             configured_profile: session.model_profile,
-            installed,
-            media_installed,
+            installed: false,
+            media_installed: false,
             download: None,
             download_generation: 0,
             download_state: None,
             download_kind: None,
             verify_cancel: None,
             search_listening: false,
-        }
+        };
+        content.read_installed();
+        content
+    }
+
+    fn read_installed(&mut self) {
+        let (store, profile) = (self.store.as_deref(), self.search_settings.profile);
+        self.installed = store.is_some_and(|dir| search::installed(dir, profile));
+        self.media_installed = store.is_some_and(|dir| search::media_installed(dir, profile));
     }
 
     pub(super) fn stop_verify(&mut self) {
         if let Some(cancel) = self.verify_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(settings) = &mut self.settings {
+            settings.forget_verifying();
+        }
+    }
+
+    fn begin_download(&mut self, kind: DownloadKind, stop: Arc<AtomicBool>) {
+        self.download_generation += 1;
+        self.download = Some(DownloadJob { kind, stop });
+        self.download_kind = Some(kind);
+        self.download_state = Some(ModelDownloadState::Progress {
+            bytes: 0,
+            total: kind.total(),
+            status: Some("Connecting…".into()),
+        });
+    }
+
+    pub(super) fn is_downloading(&self) -> bool {
+        self.download.is_some()
+    }
+
+    fn is_repairing(&self) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|job| job.kind.is_repair())
     }
 
     pub(super) fn stop_download(&mut self) {
@@ -309,10 +366,13 @@ impl ExplorerPanel {
     /// (plus its paired media projector when media indexing is enabled).
     pub(crate) fn start_model_download(&mut self, cx: &mut Context<Self>) {
         let settings = self.content.search_settings;
+        let has_media = self.content.store.as_deref().is_some_and(|dir| {
+            search::media_status(dir, settings.profile) == ModelStatus::Installed
+        });
         self.start_download(
             DownloadKind::Core {
                 profile: settings.profile,
-                include_media: settings.media_enabled,
+                include_media: settings.media_enabled && !has_media,
                 repair: false,
             },
             cx,
@@ -353,8 +413,14 @@ impl ExplorerPanel {
         );
     }
 
+    pub(crate) fn retry_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(kind) = self.content.download_kind {
+            self.start_download(kind, cx);
+        }
+    }
+
     fn start_download(&mut self, kind: DownloadKind, cx: &mut Context<Self>) {
-        if self.content.download.is_some() {
+        if self.content.is_downloading() {
             return;
         }
         self.content.download_kind = Some(kind);
@@ -367,6 +433,9 @@ impl ExplorerPanel {
             return;
         };
         let barrier = Self::stop_search(cx);
+        if kind.is_repair() {
+            self.content.library.stop_before(&barrier);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -411,13 +480,8 @@ impl ExplorerPanel {
             cx.notify();
             return;
         }
-        self.content.download = Some(DownloadJob { kind, stop });
-        self.content.download_generation += 1;
+        self.content.begin_download(kind, stop);
         let generation = self.content.download_generation;
-        self.content.download_state = Some(ModelDownloadState::Progress {
-            bytes: 0,
-            status: Some("Connecting…".into()),
-        });
         self.emit_model_state(cx);
         cx.notify();
 
@@ -441,10 +505,19 @@ impl ExplorerPanel {
     }
 
     pub(crate) fn cancel_model_download(&mut self, cx: &mut Context<Self>) {
-        if self.content.download.is_some() {
+        if self.content.is_downloading() {
             self.content.stop_download();
+            self.download_ended(cx);
             self.emit_model_state(cx);
             cx.notify();
+        }
+    }
+
+    fn download_ended(&mut self, cx: &mut Context<Self>) {
+        self.content.read_installed();
+        self.schedule_library(cx);
+        if self.content.settings.is_some() && !self.content.library.is_removing() {
+            self.storage_operation(None, cx);
         }
     }
 
@@ -458,49 +531,28 @@ impl ExplorerPanel {
             return;
         }
         match message {
-            Ok(Some(DownloadEvent::Progress(bytes))) => {
-                self.content.download_state = Some(ModelDownloadState::Progress {
-                    bytes,
-                    status: None,
-                });
-            }
-            Ok(Some(DownloadEvent::Status(status))) => {
-                let bytes = match &self.content.download_state {
-                    Some(ModelDownloadState::Progress { bytes, .. }) => *bytes,
-                    _ => 0,
-                };
-                self.content.download_state = Some(ModelDownloadState::Progress {
-                    bytes,
-                    status: Some(status),
-                });
+            Ok(Some(event)) => {
+                if let Some(ModelDownloadState::Progress { bytes, status, .. }) =
+                    &mut self.content.download_state
+                {
+                    match event {
+                        DownloadEvent::Progress(done) => {
+                            *bytes = done;
+                            *status = None;
+                        }
+                        DownloadEvent::Status(said) => *status = Some(said),
+                    }
+                }
             }
             Ok(None) => {
-                let finished_kind = self.content.download.take().map(|job| job.kind);
-                self.content.download_state = None;
-                self.content.download_kind = None;
-                let active_profile = self.content.search_settings.profile;
-                match finished_kind {
-                    Some(DownloadKind::Core {
-                        profile,
-                        include_media,
-                        ..
-                    }) if profile == active_profile => {
-                        self.content.installed = true;
-                        if include_media {
-                            self.content.media_installed = true;
-                        }
-                    }
-                    Some(DownloadKind::Media { profile, .. }) if profile == active_profile => {
-                        self.content.media_installed = true;
-                        self.requeue_library_for_settings();
-                    }
-                    _ => {}
-                }
-                self.schedule_library(cx);
+                self.content.stop_download();
+                self.requeue_library_for_settings();
+                self.download_ended(cx);
             }
             Err(error) => {
                 self.content.download = None;
                 self.content.download_state = Some(ModelDownloadState::Error(error));
+                self.download_ended(cx);
             }
         }
         self.emit_model_state(cx);
@@ -519,17 +571,12 @@ impl ExplorerPanel {
 
     pub(in crate::explorer_panel) fn download_progress_bar(&self) -> Option<ActivityBar> {
         match self.content.download_state.as_ref()? {
-            ModelDownloadState::Progress { bytes, status } => {
-                let total = match self.content.download_kind {
-                    Some(DownloadKind::Core {
-                        profile,
-                        include_media,
-                        ..
-                    }) => search::total(profile, include_media),
-                    Some(DownloadKind::Media { profile, .. }) => search::media_total(profile),
-                    None => 0,
-                };
-                if status.is_some() || total == 0 {
+            ModelDownloadState::Progress {
+                bytes,
+                total,
+                status,
+            } => {
+                if status.is_some() {
                     Some(ActivityBar::Indeterminate)
                 } else {
                     #[expect(
@@ -537,7 +584,7 @@ impl ExplorerPanel {
                         clippy::cast_possible_truncation,
                         reason = "download byte ratio is clamped to 0..=100 for progress bar"
                     )]
-                    let pct = ((*bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                    let pct = ((*bytes as f64 / *total as f64) * 100.0).clamp(0.0, 100.0) as f32;
                     Some(ActivityBar::Determinate(pct))
                 }
             }
@@ -558,11 +605,8 @@ impl ExplorerPanel {
                 status: Some(s), ..
             } => s.clone(),
             ModelDownloadState::Progress { bytes, .. } => {
-                if is_media {
-                    format!("Downloading media encoder · {} MB", bytes / 1_000_000)
-                } else {
-                    format!("Downloading model · {} MB", bytes / 1_000_000)
-                }
+                let noun = if is_media { "media encoder" } else { "model" };
+                format!("Downloading {noun} · {}", explorer::format_size(*bytes))
             }
             ModelDownloadState::Error(_) => return None,
         };
@@ -587,45 +631,106 @@ impl ExplorerPanel {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::fs::File;
     use std::rc::Rc;
     use std::sync::mpsc;
 
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
-    /// The panel of an app whose search storage is an empty folder, with a
-    /// media encoder download under way.
-    fn downloading_media(
-        cx: &mut TestAppContext,
-    ) -> ([tempfile::TempDir; 2], gpui_kit::Entity<ExplorerPanel>) {
-        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-        let session = crate::Session {
-            search_dir: Some(dirs[1].path().to_owned()),
-            ..crate::Session::default()
-        };
-        let root = explorer::canonical(dirs[0].path()).unwrap();
-        let (_, view) = crate::testing::open_app(cx, root, session);
-        let panel = cx.read_entity(&view, |view, _| view.explorer().clone());
-        panel.update(cx, |panel, _| {
-            let kind = DownloadKind::Media {
-                profile: ModelProfile::default(),
-                repair: false,
-            };
-            panel.content.download_kind = Some(kind);
-            panel.content.download = Some(DownloadJob {
-                kind,
-                stop: Arc::new(AtomicBool::new(false)),
-            });
-        });
-        (dirs, panel)
+    /// The app with a folder open, its search storage an empty folder.
+    pub(super) struct Opened {
+        pub(super) handle: AnyWindowHandle,
+        pub(super) panel: Entity<ExplorerPanel>,
+        pub(super) store: tempfile::TempDir,
+        _root: tempfile::TempDir,
     }
+
+    impl Opened {
+        pub(super) fn new(cx: &mut TestAppContext) -> Self {
+            let (root, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let session = crate::Session {
+                search_dir: Some(store.path().to_owned()),
+                ..crate::Session::default()
+            };
+            let folder = explorer::canonical(root.path()).unwrap();
+            let (handle, view) = crate::testing::open_app(cx, folder, session);
+            Self {
+                handle,
+                panel: cx.read_entity(&view, |view, _| view.explorer().clone()),
+                store,
+                _root: root,
+            }
+        }
+
+        pub(super) fn downloading(cx: &mut TestAppContext, kind: DownloadKind) -> Self {
+            let opened = Self::new(cx);
+            opened
+                .panel
+                .update(cx, |panel, _| download_nothing(panel, kind));
+            opened
+        }
+
+        pub(super) fn install_model(&self) {
+            let profile = ModelProfile::default();
+            let file = "gguf-q8-6ea3e3a3/embeddinggemma-2-Q8_0.gguf";
+            self.write_sparse(file, search::core_total(profile));
+            assert!(search::installed(self.store.path(), profile));
+        }
+
+        pub(super) fn install_media_encoder(&self) {
+            let profile = ModelProfile::default();
+            let file = "gguf-mmproj-q8-6ea3e3a3/mmproj-embeddinggemma-2-Q8_0.gguf";
+            self.write_sparse(file, search::media_total(profile));
+        }
+
+        fn write_sparse(&self, file: &str, bytes: u64) {
+            let path = self.store.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            File::create(path).unwrap().set_len(bytes).unwrap();
+        }
+
+        pub(super) fn refuse_installs_while_held(&self, cx: &TestAppContext) -> File {
+            // The download thread wakes the app.
+            cx.executor().allow_parking();
+            let lock = File::create(self.store.path().join("install.lock")).unwrap();
+            lock.lock().unwrap();
+            lock
+        }
+
+        pub(super) fn render(&self, cx: &mut TestAppContext) {
+            cx.update_window(self.handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+    }
+
+    pub(super) fn download_nothing(panel: &mut ExplorerPanel, kind: DownloadKind) {
+        let stop = Arc::new(AtomicBool::new(false));
+        panel.content.begin_download(kind, stop);
+    }
+
+    pub(super) const MEDIA: DownloadKind = DownloadKind::Media {
+        profile: ModelProfile::BalancedQ8,
+        repair: false,
+    };
+    pub(super) const MODEL_AND_MEDIA: DownloadKind = DownloadKind::Core {
+        profile: ModelProfile::BalancedQ8,
+        include_media: true,
+        repair: false,
+    };
+    pub(super) const REPAIR: DownloadKind = DownloadKind::Core {
+        profile: ModelProfile::BalancedQ8,
+        include_media: false,
+        repair: true,
+    };
 
     #[gpui_kit::test]
     fn a_failed_media_download_is_still_about_the_media_encoder(cx: &mut TestAppContext) {
-        let (_dirs, panel) = downloading_media(cx);
+        let app = Opened::downloading(cx, MEDIA);
         let said = Rc::new(RefCell::new(Vec::new()));
         let _listening = cx.update(|cx| {
             let said = Rc::clone(&said);
-            cx.subscribe(&panel, move |_, event: &IndexEvent, _| {
+            cx.subscribe(&app.panel, move |_, event: &IndexEvent, _| {
                 if let IndexEvent::ModelState {
                     downloading_media,
                     downloading,
@@ -637,7 +742,7 @@ mod tests {
                 }
             })
         });
-        panel.update(cx, |panel, cx| {
+        app.panel.update(cx, |panel, cx| {
             let generation = panel.content.download_generation;
             panel.download_event(generation, Err("offline".into()), cx);
             // Said again later, as a change of settings does.
@@ -648,14 +753,101 @@ mod tests {
 
     #[gpui_kit::test]
     fn deleting_an_index_leaves_a_download_running(cx: &mut TestAppContext) {
-        let (dirs, panel) = downloading_media(cx);
-        panel.update(cx, |panel, cx| {
-            let index = dirs[1].path().join("gone.sqlite");
+        let app = Opened::downloading(cx, MEDIA);
+        let index = app.store.path().join("gone.sqlite");
+        app.panel.update(cx, |panel, cx| {
             panel.storage_operation(Some(storage::Remove::Index(index)), cx);
             assert!(panel.content.download.is_some());
             panel.storage_operation(Some(storage::Remove::MediaPartial), cx);
             assert!(panel.content.download.is_none(), "its own file goes");
         });
+    }
+
+    #[gpui_kit::test]
+    fn retry_repeats_the_repair_that_failed(cx: &mut TestAppContext) {
+        let app = Opened::downloading(cx, REPAIR);
+        app.install_model();
+        let _held = app.refuse_installs_while_held(cx);
+        app.panel.update(cx, |panel, cx| {
+            panel.content.library.paused = true;
+            let generation = panel.content.download_generation;
+            panel.download_event(generation, Err("offline".into()), cx);
+            assert_eq!(panel.content.download_kind, Some(REPAIR));
+        });
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("title-search", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("search-download-model", cx);
+        })
+        .unwrap();
+        app.panel.read_with(cx, |panel, _| {
+            let job = panel.content.download.as_ref();
+            assert_eq!(job.map(|job| job.kind), Some(REPAIR));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn progress_counts_only_what_a_job_downloads(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.install_media_encoder();
+        let _held = app.refuse_installs_while_held(cx);
+        app.panel.update(cx, |panel, cx| {
+            panel.start_model_download(cx);
+            let generation = panel.content.download_generation;
+            let model = search::core_total(ModelProfile::default());
+            panel.download_event(generation, Ok(Some(DownloadEvent::Progress(model))), cx);
+            assert_eq!(
+                panel.download_progress_bar(),
+                Some(ActivityBar::Determinate(100.)),
+                "the media encoder is here already"
+            );
+            assert!(matches!(
+                panel.content.download_state,
+                Some(ModelDownloadState::Progress { total, .. }) if total == model
+            ));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_model_is_installed_though_its_media_encoder_failed_or_paused(cx: &mut TestAppContext) {
+        for pause in [false, true] {
+            let app = Opened::downloading(cx, MODEL_AND_MEDIA);
+            app.install_model();
+            app.panel.update(cx, |panel, cx| {
+                panel.content.library.paused = true;
+                assert!(!panel.content.installed);
+                if pause {
+                    panel.cancel_model_download(cx);
+                } else {
+                    let generation = panel.content.download_generation;
+                    panel.download_event(generation, Err("offline".into()), cx);
+                }
+                assert!(panel.content.installed, "pause: {pause}");
+                assert!(!panel.content.media_installed);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_footer_names_the_download_its_bar_shows(cx: &mut TestAppContext) {
+        let app = Opened::downloading(cx, MEDIA);
+        app.panel.update(cx, |panel, cx| {
+            panel.content.installed = true;
+            panel.content.library.paused = true;
+            let generation = panel.content.download_generation;
+            panel.download_event(generation, Ok(Some(DownloadEvent::Progress(1))), cx);
+        });
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("search-activity").visible());
+            assert!(window.try_find("resume-library-footer").is_none());
+        })
+        .unwrap();
     }
 
     #[test]

@@ -9,11 +9,11 @@ use explorer::HeldNode;
 use gpui_kit::test::ElementSnapshot;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, InputEvent as _, Role, ScrollDelta, ScrollEvent,
+    AnyWindowHandle, App, AppContext as _, Entity, InputEvent as _, Role, ScrollDelta, ScrollEvent,
     TestAppContext, Window, point, px,
 };
 use viewer::keys::{Refresh, SelectAllFiles};
-use viewer::{AppState, AppView, Launch, StageProbe};
+use viewer::{AppState, AppView, Launch, StageProbe, StageView};
 
 use crate::{click, current, dispatch, focus, is_focused, node, open_app, press, read, row, write};
 
@@ -287,6 +287,34 @@ fn an_image_that_cannot_be_decoded_is_unsupported(cx: &mut TestAppContext) {
     let fine = node(cx, &view, "fine.png");
     show(cx, handle, fine);
     assert_eq!(shown(cx, handle), Some(Shown::Image("fine.png".into())));
+}
+
+#[gpui_kit::test]
+fn a_picture_that_would_read_another_file_or_fill_memory_is_unsupported(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "red.png", png(8, 8));
+    let target = dir.path().join("red.png");
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image href="{}"/></svg>"#,
+        target.display()
+    );
+    write(dir.path(), "link.svg", svg);
+    // Small frames on a canvas of 16,400 by 16,400.
+    let mut moving = gif();
+    moving[6..10].copy_from_slice(&[0x10, 0x40, 0x10, 0x40]);
+    write(dir.path(), "moving.gif", moving);
+    // One bit a pixel, 16,400 by 16,400.
+    let mut still = b"BM\0\0\0\0\0\0\0\0\x3e\0\0\0\x28\0\0\0".to_vec();
+    still.extend([0x10, 0x40, 0, 0, 0x10, 0x40, 0, 0, 1, 0, 1]);
+    still.resize(62 + 2_052 * 16_400, 0);
+    write(dir.path(), "still.bmp", still);
+
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    for name in ["link.svg", "moving.gif", "still.bmp"] {
+        let id = node(cx, &view, name);
+        show(cx, handle, id);
+        assert_eq!(shown(cx, handle), Some(Shown::Unsupported(name.into())));
+    }
 }
 
 #[gpui_kit::test]
@@ -812,6 +840,41 @@ fn the_wheel_scrolls_markdown_over_its_margins_too(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_documents_pictures_follow_their_files_and_go_with_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "a.md",
+        "![shot](shot.png)\n\n![late](late.png)\n",
+    );
+    write(dir.path(), "b.md", "No pictures here.\n");
+    write(dir.path(), "shot.png", png(40, 30));
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let pixels = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            assert!(matches!(shown(cx, handle), Some(Shown::Markdown(_))));
+        }
+        probe(cx, &view).document_image_bytes() / 4
+    };
+    let first = node(cx, &view, "a.md");
+    show(cx, handle, first);
+    assert_eq!(pixels(cx), 40 * 30);
+    let renders = probe(cx, &view).renders();
+    assert_eq!(pixels(cx), 40 * 30);
+    assert!(probe(cx, &view).renders() <= renders + 3, "it settles");
+
+    write(dir.path(), "shot.png", png(50, 50));
+    write(dir.path(), "late.png", png(10, 10));
+    dispatch(cx, handle, Refresh);
+    assert_eq!(pixels(cx), 50 * 50 + 10 * 10);
+
+    let second = node(cx, &view, "b.md");
+    show(cx, handle, second);
+    assert_eq!(pixels(cx), 0);
+    assert_eq!(probe(cx, &view).document_images(), 0);
+}
+
+#[gpui_kit::test]
 fn a_relative_markdown_link_opens_in_the_same_stage_and_goes_back(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     write(
@@ -934,4 +997,75 @@ fn wheel_zooms_an_open_image_and_fit_resets_it(cx: &mut TestAppContext) {
         assert_eq!(window.find("zoom-picture").bounds(), fitted);
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_svg_is_shown_at_its_own_size_and_is_not_cropped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let svg = |side: u32| {
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}"/>"#)
+    };
+    write(dir.path(), "a.svg", svg(100));
+    write(dir.path(), "b.svg", svg(6000));
+    write(dir.path(), "c.png", png(100, 100));
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    for (name, meta, crops) in [
+        ("a.svg", "100 × 100 · SVG · ", false),
+        ("b.svg", "SVG · ", false),
+        ("c.png", "100 × 100 · PNG · ", true),
+    ] {
+        let id = node(cx, &view, name);
+        show(cx, handle, id);
+        assert_eq!(shown(cx, handle), Some(Shown::Image(name.into())));
+        cx.update_window(handle, |_, window, cx| {
+            let label = window.find("image-meta").label().unwrap().to_owned();
+            assert!(label.starts_with(meta), "{label}");
+            let crop = window.try_find("stage-crop-search");
+            assert_eq!(crop.is_some(), crops, "{name}");
+            window.click("zoom-actual", cx);
+            if name != "b.svg" {
+                let drawn = window.find("zoom-picture").bounds().size.width;
+                assert_eq!(drawn, px(100. / window.scale_factor()), "{name}");
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn a_crop_ends_when_its_picture_leaves_the_stage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.png", png(640, 480));
+    write(dir.path(), "b.png", png(640, 480));
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let folder = node(cx, &view, "");
+    let photo = node(cx, &view, "a.png");
+    let crop_then = |cx: &mut TestAppContext, leave: &dyn Fn(&mut Window, &mut App)| {
+        click(cx, handle, row(folder));
+        crate::double_click(cx, handle, ("folder-entry", photo.index()));
+        assert_eq!(shown(cx, handle), Some(Shown::Image("a.png".into())));
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage-crop-search", cx);
+            window.render_frame(cx);
+            let middle = window.find("zoom-picture").bounds().center();
+            window.drag(middle, middle + point(px(80.), px(60.)), cx);
+            leave(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        read(cx, &view, AppState::stage_view)
+    };
+    assert_eq!(crop_then(cx, &|_, _| ()), StageView::Search);
+    let back = |window: &mut Window, cx: &mut App| window.click("gallery-button", cx);
+    assert_eq!(crop_then(cx, &back), StageView::Folder);
+    let next = |window: &mut Window, cx: &mut App| {
+        window.press("right", cx);
+    };
+    assert_eq!(crop_then(cx, &next), StageView::FolderFile);
+    assert!(!cx.has_pending_prompt());
+    let lose = |_: &mut Window, _: &mut App| {
+        std::fs::remove_file(dir.path().join("a.png")).expect("remove the picture");
+    };
+    assert_eq!(crop_then(cx, &lose), StageView::FolderFile);
+    assert!(cx.has_pending_prompt(), "a crop that fails says so");
 }

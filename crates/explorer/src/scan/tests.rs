@@ -733,6 +733,29 @@ fn reopen_displays_previous_sizes_until_offline_edits_are_verified() {
     assert_eq!(changed.display_size(NodeId::ROOT), None);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn removing_a_folders_smb_cache_leaves_neither_its_listing_nor_its_sizes() {
+    let dir = folder(&[("private/name.txt", "abc")]);
+    let root = crate::canonical(dir.path()).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let (tree, _) = super::smb::indexed(
+        &root,
+        ScanOptions::default(),
+        &cancel,
+        None,
+        &cache.path().join(super::smb::manifest_name(&root)),
+        super::CacheMode::Validate,
+    )
+    .unwrap();
+    read_sizes(&tree, &cancel).unwrap();
+    let cached = || fs::read_dir(cache.path()).unwrap().count();
+    assert_eq!(cached(), 2);
+    super::remove_smb_cache(cache.path(), &root);
+    assert_eq!(cached(), 0);
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn unix_non_utf8_and_replacement_char_files_scan_size_and_watch_without_collision() {

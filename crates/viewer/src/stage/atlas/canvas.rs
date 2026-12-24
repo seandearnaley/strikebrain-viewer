@@ -28,6 +28,7 @@ use super::{
     AtlasCamera, AtlasTool, AtlasView, DragState, INSPECTOR_OCCUPIED_PX, OVERLAY_INSET_PX,
     OVERLAY_MOTION_MS, THUMB_DETAIL_ZOOM, presence_opacity, scaled_popover_shadow,
 };
+use crate::explorer_panel::grouped;
 use crate::search::MediaKind;
 use crate::search::atlas::{AtlasLayout, ClusterHull, Point2D};
 use crate::stage::gallery::thumbs::Look;
@@ -130,7 +131,7 @@ impl AtlasView {
         let compass_poles = self.render_compass_pole_labels(inspector_progress, cx);
         let dragging = self.drag.is_some_and(|d| d.moved);
         let node_count = self.layout.nodes.len();
-        let aria: SharedString = format!("Semantic Atlas ({node_count} files)").into();
+        let aria: SharedString = format!("Semantic Atlas ({} files)", grouped(node_count)).into();
 
         div()
             .id("atlas-canvas")
@@ -400,11 +401,6 @@ impl AtlasView {
         } else {
             Icons::VolumeX
         };
-        let audition_tip = if self.hover_audition {
-            "Hover Audio Scrub: On"
-        } else {
-            "Hover Audio Scrub: Off"
-        };
 
         let pill =
             h_flex()
@@ -475,8 +471,7 @@ impl AtlasView {
                             },
                         ))
                         .label("Audition")
-                        .tooltip(audition_tip)
-                        .accessibility_label(audition_tip)
+                        .toggled(self.hover_audition)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_hover_audition(cx))),
                 );
 
@@ -504,7 +499,7 @@ impl AtlasView {
             return None;
         }
         let theme = cx.theme();
-        let count_text: SharedString = format!("{count} selected").into();
+        let count_text: SharedString = format!("{} selected", grouped(count)).into();
         let slide_y = px(8.0 * (1.0 - sample.progress));
         let pill = h_flex()
             .id("atlas-lasso-bar")
@@ -584,7 +579,7 @@ impl AtlasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let active = self.geodesic_path.len() >= 2;
+        let active = self.tells_storyboard();
         let sample = Presence::new("atlas-geodesic-presence", active)
             .transition(Transition::new(Duration::from_millis(OVERLAY_MOTION_MS)))
             .sample(window, cx);
@@ -681,7 +676,7 @@ impl AtlasView {
     }
 
     pub(super) fn render_drift_bar(
-        &self,
+        &mut self,
         inspector_progress: f32,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
@@ -717,6 +712,10 @@ impl AtlasView {
             .child(div().w(px(140.)).child(Slider::new(&self.drift.slider)))
             .child(
                 div()
+                    .id("atlas-drift-count")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(count_text.clone())
                     .font_family(theme.mono_font_family.clone())
                     .font_features(TABULAR_FIGURES.clone())
                     .text_xs()
@@ -777,8 +776,6 @@ fn paint_atlas(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) 
     }
 }
 
-/// Paints gossamer semantic constellation rays from the hovered or selected node
-/// to its top nearest neighbors directly on the GPU canvas.
 fn paint_geodesic_trail(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
     let pts: Vec<Point<Pixels>> = frame
         .geodesic_path
@@ -821,6 +818,8 @@ fn paint_geodesic_trail(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut
     }
 }
 
+/// Paints gossamer semantic constellation rays from the hovered or selected node
+/// to its top nearest neighbors directly on the GPU canvas.
 fn paint_focus_neighbors(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
     let Some(src) = frame.hovered.or(frame.selected) else {
         return;

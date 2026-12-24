@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use gpui_kit::Context;
 
-use super::{ExplorerPanel, IndexEvent, storage::Remove};
+use super::{DoneGuard, ExplorerPanel, IndexEvent, WorkerBarrier, WorkerDone, storage::Remove};
 use crate::explorer_panel::grouped;
 use crate::search::{BatchTiming, IndexPhase, PriorityFocus, Results, library::Progress};
 use crate::state::LibraryChange;
@@ -160,13 +160,11 @@ impl Source {
             Some(IndexPhase::Scanning { .. }) => "Scanning files".into(),
             Some(IndexPhase::Checking) => "Checking cached files".into(),
             Some(IndexPhase::LoadingModel { label, gpu }) => {
-                let device = if *gpu { "GPU" } else { "CPU" };
-                format!("Loading {label} · {device}")
+                format!("Loading {label} · {}", device(*gpu))
             }
             Some(IndexPhase::Reading { kind, .. }) => format!("Reading {}", kind.plural()),
             Some(IndexPhase::Embedding { kind, gpu }) => {
-                let device = if *gpu { "GPU" } else { "CPU" };
-                format!("Embedding {} · {device}", kind.plural())
+                format!("Indexing {} · {}", kind.plural(), device(*gpu))
             }
             Some(IndexPhase::Finalizing) => "Finalizing index".into(),
         }
@@ -320,6 +318,18 @@ fn format_duration(seconds: f64) -> String {
     }
 }
 
+const fn device(gpu: bool) -> &'static str {
+    if gpu { "GPU" } else { "CPU" }
+}
+
+fn format_percent(pct: f32) -> String {
+    if pct > 0.0 && pct < 10.0 {
+        format!("{pct:.1}%")
+    } else {
+        format!("{pct:.0}%")
+    }
+}
+
 fn format_rate(rate: f64) -> String {
     if rate >= 10.0 {
         format!("{rate:.0}/s")
@@ -332,6 +342,7 @@ struct Active {
     root: PathBuf,
     stop: Arc<AtomicBool>,
     listening: Arc<AtomicBool>,
+    done: Arc<WorkerDone>,
     last_index_moved: Option<Instant>,
     pass_changed: bool,
     _ticker: Option<gpui_kit::Task<()>>,
@@ -350,6 +361,7 @@ pub(super) struct Library {
     priority_focus: PriorityFocus,
     pub(super) paused: bool,
     removing: bool,
+    reloading: usize,
     preferred: Option<PathBuf>,
     next: usize,
     /// Removals waiting for the worker to stop, in the order asked.
@@ -361,6 +373,7 @@ impl Library {
             executor,
             paused,
             removing: false,
+            reloading: 0,
             preferred: None,
             next: 0,
             deferred: VecDeque::new(),
@@ -389,6 +402,21 @@ impl Library {
         if let Some(active) = &self.active {
             active.stop.store(true, Ordering::Relaxed);
         }
+    }
+    pub(super) fn stop_before(&self, barrier: &WorkerBarrier) {
+        self.stop();
+        if let Some(active) = &self.active {
+            barrier.register(Arc::clone(&active.done));
+        }
+    }
+    pub(super) const fn is_removing(&self) -> bool {
+        self.removing
+    }
+    pub(super) const fn begin_reload(&mut self) {
+        self.reloading += 1;
+    }
+    pub(super) const fn end_reload(&mut self) {
+        self.reloading -= 1;
     }
     fn active_source(&self) -> Option<(&Active, &Source)> {
         let active = self.active.as_ref()?;
@@ -430,10 +458,7 @@ impl Library {
                 grouped(*total)
             )),
             IndexPhase::Scanning { .. } => Some(format!("Scanning {name}…")),
-            IndexPhase::LoadingModel { label, gpu } => {
-                let device = if *gpu { "GPU" } else { "CPU" };
-                Some(format!("Loading {label} ({device})…"))
-            }
+            IndexPhase::LoadingModel { .. } => Some(source.phase_summary()),
             IndexPhase::Finalizing => Some(format!("Finalizing {name}…")),
             IndexPhase::Checking => {
                 let counts = source.counts.as_ref()?;
@@ -614,14 +639,16 @@ impl ExplorerPanel {
                 }
             }
         }
+        crate::search::slab_cache::keep_slabs_of_open_folders(library.roots());
         self.schedule_library(cx);
         cx.notify();
     }
 
     pub(super) fn schedule_library(&mut self, cx: &mut Context<Self>) {
+        let repairing = self.content.is_repairing();
         let library = &mut self.content.library;
-        if library.paused || library.removing || !self.content.installed || library.active.is_some()
-        {
+        let held = library.paused || library.removing || library.reloading > 0 || repairing;
+        if held || !self.content.installed || library.active.is_some() {
             return;
         }
         let Some(store) = self.content.store.clone() else {
@@ -661,12 +688,15 @@ impl ExplorerPanel {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_listening = Arc::clone(&listening);
         let worker_stop = Arc::clone(&stop);
+        let done = Arc::new(WorkerDone::default());
+        let worker_done = DoneGuard(Arc::clone(&done));
         let priority = library.priority_focus.clone();
         let settings = self.content.search_settings;
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         library
             .executor
             .spawn_with_priority(gpui_kit::Priority::Low, async move {
+                let _done = worker_done;
                 let result = crate::search::library::build(
                     &store,
                     settings,
@@ -679,7 +709,7 @@ impl ExplorerPanel {
                         let _alive = tx.unbounded_send(Ok(Some(progress)));
                     },
                 );
-                let _done = tx.unbounded_send(result.map(|()| None).map_err(|e| format!("{e:#}")));
+                let _told = tx.unbounded_send(result.map(|()| None).map_err(|e| format!("{e:#}")));
             })
             .detach();
         let ticker = Self::spawn_elapsed_ticker(cx);
@@ -687,6 +717,7 @@ impl ExplorerPanel {
             root: root.clone(),
             stop: Arc::clone(&stop),
             listening: Arc::clone(&listening),
+            done,
             last_index_moved: None,
             pass_changed: false,
             _ticker: Some(ticker),
@@ -917,8 +948,10 @@ impl ExplorerPanel {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, TestAppContext};
 
+    use super::super::tests::{Opened, REPAIR, download_nothing};
     use super::*;
 
     /// The panel of an app with one folder open, its model said to be
@@ -955,11 +988,141 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn nothing_offers_to_index_while_paused(cx: &mut TestAppContext) {
+    fn a_folder_offers_to_index_unless_paused(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        for paused in [false, true] {
+            let row = app.panel.update(cx, |panel, cx| {
+                panel.content.installed = true;
+                panel.content.library.paused = paused;
+                let explorer = panel.state.read(cx).explorer().unwrap();
+                explorer.rows()[0].index()
+            });
+            cx.update_window(app.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.right_click(("row", row), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(app.handle, |_, window, cx| {
+                window.render_frame(cx);
+                let menu = window.within("popup-menu");
+                let offered = menu.try_find_by_label("Re-index Folder").is_some();
+                assert_eq!(offered, !paused);
+                window.press("escape", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_indexing_monitor_opens_index_settings(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.panel.update(cx, |panel, _| {
+            let library = &mut panel.content.library;
+            let root = library.sources[0].root.clone();
+            library.active = Some(pass(&root));
+        });
+        for control in ["indexing-monitor-trigger", "monitor-open-settings"] {
+            cx.update_window(app.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(control, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("search-storage").visible());
+        })
+        .unwrap();
+    }
+
+    fn pass(root: &Path) -> Active {
+        Active {
+            root: root.to_owned(),
+            stop: Arc::new(AtomicBool::new(false)),
+            listening: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(WorkerDone::default()),
+            last_index_moved: None,
+            pass_changed: false,
+            _ticker: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_repair_waits_for_indexing_which_goes_on_after_it(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.install_model();
+        let _held = app.refuse_installs_while_held(cx);
+        app.panel.update(cx, |panel, cx| {
+            let root = panel.content.library.sources[0].root.clone();
+            panel.content.library.active = Some(pass(&root));
+            panel.start_model_repair(cx);
+            let stopped = panel.content.library.active.as_ref().unwrap();
+            assert!(stopped.stop.load(Ordering::Relaxed));
+
+            panel.content.installed = true;
+            panel.library_finished(&root, None, cx);
+            assert!(panel.content.library.active.is_none(), "it holds the model");
+            panel.cancel_model_download(cx);
+            assert!(panel.content.library.active.is_some(), "then it goes on");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_repaired_model_indexes_the_folders_that_failed(cx: &mut TestAppContext) {
         with_library(cx, |panel, root, cx| {
-            assert!(panel.can_reindex(root, cx));
             panel.content.library.paused = true;
-            assert!(!panel.can_reindex(root, cx));
+            download_nothing(panel, REPAIR);
+            let source = panel.content.library.source(root).unwrap();
+            source.queue = QueueState::Current;
+            source.error = Some("The model is damaged".into());
+            let generation = panel.content.download_generation;
+            panel.download_event(generation, Ok(None), cx);
+            let source = panel.content.library.source(root).unwrap();
+            assert_eq!(source.error, None);
+            assert!(source.queue == QueueState::Pending);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_setting_is_loaded_before_indexing_goes_on(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.panel.update(cx, |panel, cx| {
+            let library = &mut panel.content.library;
+            let root = library.sources[0].root.clone();
+            library.active = Some(pass(&root));
+            panel.content.installed = true;
+            panel.select_compute_mode(crate::search::ComputeMode::Cpu, cx);
+            panel.library_finished(&root, None, cx);
+            assert!(panel.content.library.active.is_none(), "still unloading");
+        });
+        cx.run_until_parked();
+        app.panel.read_with(cx, |panel, _| {
+            let source = &panel.content.library.sources[0];
+            assert!(source.queue == QueueState::Current, "then it had its turn");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_repair_starts_once_the_pass_lets_go_of_the_model(cx: &mut TestAppContext) {
+        with_library(cx, |panel, root, _| {
+            let active = pass(root);
+            let done = Arc::clone(&active.done);
+            panel.content.library.active = Some(active);
+            let barrier = WorkerBarrier::default();
+            panel.content.library.stop_before(&barrier);
+            barrier.seal();
+            let (tell, told) = std::sync::mpsc::channel();
+            let waiting = std::thread::spawn(move || {
+                barrier.wait_all();
+                tell.send(()).unwrap();
+            });
+            assert!(told.try_recv().is_err());
+            drop(DoneGuard(done));
+            told.recv().unwrap();
+            waiting.join().unwrap();
         });
     }
 
@@ -969,14 +1132,7 @@ mod tests {
         with_library(cx, |panel, root, cx| {
             let library = &mut panel.content.library;
             library.paused = true;
-            library.active = Some(Active {
-                root: root.to_owned(),
-                stop: Arc::new(AtomicBool::new(false)),
-                listening: Arc::new(AtomicBool::new(false)),
-                last_index_moved: None,
-                pass_changed: false,
-                _ticker: None,
-            });
+            library.active = Some(pass(root));
             for path in ["one.sqlite", "two.sqlite"] {
                 assert!(panel.suspend_for_removal(&Remove::Index(indexes.path().join(path))));
             }

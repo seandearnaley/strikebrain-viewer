@@ -8,6 +8,7 @@ use explorer::{Check, HeldNode, Kind};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClipboardItem, Entity};
 
+use crate::explorer_panel::grouped;
 use crate::menus::REVEAL;
 use crate::state::AppState;
 
@@ -109,18 +110,20 @@ fn add_copy_item(
     if let Some(count) = multi_count {
         let state = state.clone();
         menu.item(
-            PopupMenuItem::new(format!("Copy {count} Paths")).on_click(move |_, _, cx| {
-                let text = state
-                    .read(cx)
-                    .selected_paths()
-                    .into_iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-            }),
+            PopupMenuItem::new(format!("Copy {} Paths", grouped(count))).on_click(
+                move |_, _, cx| {
+                    let text = state
+                        .read(cx)
+                        .selected_paths()
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                },
+            ),
         )
     } else {
         menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
