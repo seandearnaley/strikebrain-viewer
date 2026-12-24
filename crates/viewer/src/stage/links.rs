@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{AppContext as _, Context, ListOffset, PromptLevel, Window};
+use anyhow::Result;
+use gpui_kit::{AppContext as _, Context, ListOffset, PromptLevel, Task, Window};
 use markdown::mdast::Node;
 use percent_encoding::percent_decode_str;
 use url::Url;
@@ -29,6 +30,11 @@ fn destination(source: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
     Some((path, fragment))
 }
 
+pub(super) struct FollowedLink {
+    source: PathBuf,
+    _task: Task<Result<()>>,
+}
+
 impl Stage {
     pub(super) fn follow_link(
         &mut self,
@@ -44,7 +50,7 @@ impl Stage {
         if self.asked_file_path(cx).as_deref() != Some(source) {
             return;
         }
-        self.link_task = None;
+        self.link = None;
         self.section = None;
         if let Some(file) = self
             .state
@@ -56,7 +62,7 @@ impl Stage {
                 .update(cx, |s, cx| s.follow_document(path, file, fragment, cx));
             return;
         }
-        self.link_task = Some(cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let target = cx
                 .background_spawn(async move {
                     let absolute = explorer::canonical(&path)?;
@@ -81,7 +87,19 @@ impl Stage {
                     cx,
                 )),
             })
-        }));
+        });
+        self.link = Some(FollowedLink {
+            source: source.to_owned(),
+            _task: task,
+        });
+    }
+
+    pub(super) fn drop_link_if_its_document_was_left(&mut self, cx: &Context<Self>) {
+        if let Some(link) = &self.link
+            && self.asked_file_path(cx).as_ref() != Some(&link.source)
+        {
+            self.link = None;
+        }
     }
 
     fn asked_file_path(&self, cx: &Context<Self>) -> Option<PathBuf> {
@@ -197,7 +215,95 @@ fn heading(source: &str, fragment: &str) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+
     use super::*;
+    use crate::testing::{node_at, open_app};
+    use crate::{AppState, Session};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meanwhile {
+        TheFolderIsRefreshed,
+        AnotherDocumentIsOpened,
+        TheDocumentIsOpenedAgain,
+    }
+
+    const LONGEST_ORDER: usize = 3;
+
+    fn every_order() -> Vec<Vec<Meanwhile>> {
+        use Meanwhile::{AnotherDocumentIsOpened, TheDocumentIsOpenedAgain, TheFolderIsRefreshed};
+        let mut orders = vec![vec![]];
+        let mut from = 0;
+        for _ in 0..LONGEST_ORDER {
+            let longest = orders[from..].to_vec();
+            from = orders.len();
+            for order in longest {
+                for next in [
+                    TheFolderIsRefreshed,
+                    AnotherDocumentIsOpened,
+                    TheDocumentIsOpenedAgain,
+                ] {
+                    orders.push([&*order, &[next]].concat());
+                }
+            }
+        }
+        orders
+    }
+
+    #[gpui_kit::test]
+    fn a_clicked_link_opens_unless_its_document_was_left_first(cx: &mut TestAppContext) {
+        let orders = every_order();
+        assert_eq!(orders.len(), 1 + 3 + 9 + 27);
+        for order in orders {
+            let files = tempfile::tempdir().unwrap();
+            let root = explorer::canonical(files.path()).unwrap();
+            std::fs::create_dir(root.join("open")).unwrap();
+            let [clicked, another, target] =
+                ["open/clicked.md", "open/another.md", "target.md"].map(|name| root.join(name));
+            for path in [&clicked, &another, &target] {
+                std::fs::write(path, "# Text").unwrap();
+            }
+            let (handle, view) = open_app(cx, root.join("open"), Session::default());
+            let (app, stage) = cx.read_entity(&view, |view, _| {
+                (view.state().clone(), view.stage().clone())
+            });
+            let open = |path: &Path, cx: &mut TestAppContext| {
+                let node = node_at(cx, &view, path);
+                app.update(cx, |state, cx| state.show(node, cx));
+            };
+            open(&clicked, cx);
+            cx.run_until_parked();
+
+            cx.update_window(handle, |_, window, cx| {
+                stage.update(cx, |stage, cx| {
+                    stage.follow_link(&clicked, "../target.md", window, cx);
+                });
+            })
+            .unwrap();
+            let mut on_stage = &target;
+            for (step, event) in order.iter().enumerate() {
+                match event {
+                    Meanwhile::TheFolderIsRefreshed => {
+                        std::fs::write(root.join(format!("open/a{step}.md")), "").unwrap();
+                        app.update(cx, AppState::refresh_and_land);
+                    }
+                    Meanwhile::AnotherDocumentIsOpened => {
+                        open(&another, cx);
+                        on_stage = &another;
+                    }
+                    Meanwhile::TheDocumentIsOpenedAgain => {
+                        open(&clicked, cx);
+                        if on_stage != &target {
+                            on_stage = &clicked;
+                        }
+                    }
+                }
+            }
+            cx.run_until_parked();
+            let asked = stage.update(cx, |stage, cx| stage.asked_file_path(cx));
+            assert_eq!(asked.as_ref(), Some(on_stage), "{order:?}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

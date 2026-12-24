@@ -524,6 +524,20 @@ impl AppState {
         std::mem::take(&mut removed.asked_inside)
     }
 
+    #[cfg(test)]
+    pub(crate) fn refresh_and_land(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+        let refreshed = |f: &super::folders::Folder| (f.key, f.generation, f.path.clone());
+        let folders: Vec<_> = self.folders.iter().map(refreshed).collect();
+        for (key, generation, path) in folders {
+            let tree = explorer::scan(&path, ScanOptions::default(), &AtomicBool::new(false));
+            self.finish_scan(key, generation, tree.map(Arc::new), cx);
+        }
+        for folder in &mut self.folders {
+            folder.scan_task = None;
+        }
+    }
+
     /// The sizes of the folder `key` on screen are in. Under a Size sort
     /// they reorder the rows, which keeps the focus row on screen as any
     /// command that rebuilds the rows does.
