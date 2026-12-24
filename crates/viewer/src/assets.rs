@@ -38,7 +38,8 @@ icon_assets!(
         Pin,
         Layers,
         Image,
-        Clipboard
+        Clipboard,
+        BrainCircuit
     ]
 );
 

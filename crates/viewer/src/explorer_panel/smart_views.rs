@@ -16,21 +16,21 @@ use gpui_kit::{
 };
 
 use super::ExplorerPanel;
-use crate::persist::SavedSmartView;
+use crate::persist::{SavedConcept, SavedSmartView};
 use crate::theme::TABULAR_FIGURES;
 
-/// Active inline rename session for one Smart View row.
 struct RenameSession {
     id: String,
     input: Entity<InputState>,
     _sub: Subscription,
 }
 
-/// Owned UI state for the collapsible Smart Views sidebar section.
 #[derive(Default)]
 pub(super) struct SmartViewsUi {
     collapsed: bool,
     rename: Option<RenameSession>,
+    concepts_collapsed: bool,
+    concept_rename: Option<RenameSession>,
 }
 
 impl ExplorerPanel {
@@ -267,6 +267,287 @@ impl ExplorerPanel {
         self.smart_views.rename = None;
         cx.notify();
     }
+
+    pub(super) fn render_concepts(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let concepts = self.state.read(cx).concepts().to_vec();
+        if concepts.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let collapsed = self.smart_views.concepts_collapsed;
+        let count_text: SharedString = format!("{}", concepts.len()).into();
+
+        let header = h_flex()
+            .id("concepts-toggle")
+            .test_support()
+            .role(Role::Button)
+            .aria_label("Concepts")
+            .w_full()
+            .h_7()
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.sidebar_accent.opacity(0.6)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.smart_views.concepts_collapsed = !this.smart_views.concepts_collapsed;
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Icon::new(if collapsed {
+                            Icons::ChevronRight
+                        } else {
+                            Icons::ChevronDown
+                        })
+                        .size_3()
+                        .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Concepts"),
+                    ),
+            )
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_size(px(10.))
+                    .text_color(theme.muted_foreground)
+                    .child(count_text),
+            );
+
+        let rows = (!collapsed).then(|| {
+            v_flex()
+                .id("concept-rows")
+                .test_support()
+                .w_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .pb_1()
+                .children(
+                    concepts
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, concept)| self.render_concept_row(ix, concept, cx)),
+                )
+        });
+
+        Some(
+            v_flex()
+                .id("sidebar-concepts")
+                .test_support()
+                .role(Role::Region)
+                .aria_label("Concepts")
+                .flex_shrink_0()
+                .w_full()
+                .max_h(px(184.))
+                .border_t_1()
+                .border_color(theme.sidebar_border)
+                .child(header)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn render_concept_row(
+        &self,
+        ix: usize,
+        concept: &SavedConcept,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if let Some(rename) = self
+            .smart_views
+            .concept_rename
+            .as_ref()
+            .filter(|r| r.id == concept.id)
+        {
+            return render_concept_rename_row(ix, &rename.input, cx);
+        }
+
+        let theme = cx.theme();
+        let open_id = concept.id.clone();
+        let delete_id = concept.id.clone();
+        let menu_id = concept.id.clone();
+        let menu_name = concept.name.clone();
+        let entity = cx.entity();
+        let state_entity = self.state.clone();
+        let label: SharedString = concept.name.clone().into();
+        let counts: SharedString = if concept.negatives.is_empty() {
+            format!("+{}", concept.positives.len()).into()
+        } else {
+            format!("+{} −{}", concept.positives.len(), concept.negatives.len()).into()
+        };
+
+        h_flex()
+            .id(("concept-row", ix))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(label.clone())
+            .w_full()
+            .h_7()
+            .flex_shrink_0()
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.sidebar_accent))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.update(cx, |s, cx| s.open_concept(&open_id, cx));
+            }))
+            .context_menu(move |menu, _, _| {
+                concept_context_menu(menu, &state_entity, &entity, &menu_id, &menu_name)
+            })
+            .child(
+                Icon::new(Icons::BrainCircuit)
+                    .size_3p5()
+                    .text_color(theme.primary),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.sidebar_foreground)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_size(px(10.))
+                    .text_color(theme.muted_foreground)
+                    .child(counts),
+            )
+            .child(
+                Button::new(("concept-delete", ix))
+                    .xsmall()
+                    .compact()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Delete Concept")
+                    .accessibility_label("Delete Concept")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state
+                            .update(cx, |s, cx| s.delete_concept(&delete_id, cx));
+                    })),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn begin_concept_rename(
+        &mut self,
+        id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).default_value(current_name);
+            state.focus(window, cx);
+            state.select_all(window, cx);
+            state
+        });
+        let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                this.commit_concept_rename(cx);
+            }
+            _ => {}
+        });
+        self.smart_views.concept_rename = Some(RenameSession {
+            id,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn commit_concept_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.smart_views.concept_rename.take() else {
+            return;
+        };
+        let next = rename.input.read(cx).value().to_string();
+        self.state
+            .update(cx, |s, cx| s.rename_concept(&rename.id, &next, cx));
+        cx.notify();
+    }
+
+    fn cancel_concept_rename(&mut self, cx: &mut Context<Self>) {
+        self.smart_views.concept_rename = None;
+        cx.notify();
+    }
+}
+
+fn concept_context_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    state: &Entity<crate::state::AppState>,
+    panel: &Entity<ExplorerPanel>,
+    id: &str,
+    name: &str,
+) -> gpui_kit::component::menu::PopupMenu {
+    let open_state = state.clone();
+    let delete_state = state.clone();
+    let rename_panel = panel.clone();
+    let open_id = id.to_owned();
+    let rename_id = id.to_owned();
+    let rename_name = name.to_owned();
+    let delete_id = id.to_owned();
+    menu.item(PopupMenuItem::new("Open").on_click(move |_, _, cx| {
+        open_state.update(cx, |s, cx| s.open_concept(&open_id, cx));
+    }))
+    .item(
+        PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+            rename_panel.update(cx, |this, cx| {
+                this.begin_concept_rename(rename_id.clone(), rename_name.clone(), window, cx);
+            });
+        }),
+    )
+    .separator()
+    .item(PopupMenuItem::new("Delete").on_click(move |_, _, cx| {
+        delete_state.update(cx, |s, cx| s.delete_concept(&delete_id, cx));
+    }))
+}
+
+fn render_concept_rename_row(
+    ix: usize,
+    input: &Entity<InputState>,
+    cx: &Context<ExplorerPanel>,
+) -> AnyElement {
+    h_flex()
+        .id(("concept-rename-row", ix))
+        .test_support()
+        .w_full()
+        .flex_shrink_0()
+        .px_2()
+        .py_0p5()
+        .items_center()
+        .gap_1()
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                this.cancel_concept_rename(cx);
+                cx.stop_propagation();
+            }
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(input).id("concept-rename-input").xsmall()),
+        )
+        .into_any_element()
 }
 
 fn render_smart_view_rename_row(
@@ -403,17 +684,14 @@ mod tests {
     fn pin_open_rename_persist_and_unpin_smart_views(cx: &mut TestAppContext) {
         let (_dir, _state_dir, state_path, handle, view) = open_smart_view_workspace(cx);
 
-        // Sidebar shows no Smart Views section while empty.
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.try_find("sidebar-smart-views").is_none());
-            // Open Stage Search.
             w.click("title-search", cx);
         })
         .unwrap();
         cx.run_until_parked();
 
-        // Enter a query, choose Text modality, and pin it as a Smart View.
         let search_entity = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
         cx.update_window(handle, |_, w, cx| {
             search_entity.update(cx, |s, cx| {
@@ -432,7 +710,6 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
 
-        // Sidebar Smart Views section now appears with the pinned view.
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.find("sidebar-smart-views").visible());
@@ -440,7 +717,6 @@ mod tests {
         })
         .unwrap();
 
-        // Advance clock so StateStore persists the pinned Smart View to state.json.
         cx.executor().advance_clock(SAVE_DELAY);
         cx.run_until_parked();
         let saved = StateStore::at(&state_path).load().expect("state saved");
@@ -448,7 +724,6 @@ mod tests {
         assert_eq!(saved.smart_views[0].query, "sunset");
         assert_eq!(saved.smart_views[0].kind, explorer::KindFilter::Text);
 
-        // Clear search, close it, then click the sidebar Smart View to restore query & kind.
         cx.update_window(handle, |_, w, cx| {
             w.click("search-clear", cx);
             w.click("search-close", cx);
@@ -473,7 +748,6 @@ mod tests {
             "sunset"
         );
 
-        // Rename updates label in sidebar; Unpin hides the section cleanly.
         let id = cx.read_entity(&view, |v, cx| {
             v.state().read(cx).smart_views()[0].id.clone()
         });
@@ -495,6 +769,111 @@ mod tests {
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.try_find("sidebar-smart-views").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn train_persist_refine_open_and_delete_personal_concepts(cx: &mut TestAppContext) {
+        let mut v_pos_a = vec![0.0_f32; crate::search::backend::WIDTH];
+        let mut v_pos_b = vec![0.0_f32; crate::search::backend::WIDTH];
+        let mut v_cand = vec![0.0_f32; crate::search::backend::WIDTH];
+        let mut v_neg = vec![0.0_f32; crate::search::backend::WIDTH];
+        v_pos_a[0] = 1.0;
+        v_pos_b[0] = 0.96;
+        v_pos_b[1] = 0.28;
+        v_cand[0] = 0.92;
+        v_cand[2] = 0.39;
+        v_neg[3] = 1.0;
+
+        let indexed = crate::testing::Indexed::new(&[
+            ("pos_a.txt", v_pos_a),
+            ("pos_b.txt", v_pos_b),
+            ("cand.txt", v_cand),
+            ("neg.txt", v_neg),
+        ]);
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("state.json");
+        let session = Session {
+            store: Some(StateStore::at(&state_path)),
+            search_dir: Some(indexed.store.path().to_path_buf()),
+            ..Session::default()
+        };
+        let (handle, view) = crate::testing::open_app(cx, indexed.root.clone(), session);
+        let state_entity = cx.read_entity(&view, |v, _| v.state().clone());
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("sidebar-concepts").is_none());
+            state_entity.update(cx, |s, cx| {
+                s.find_similar(indexed.root.join("pos_a.txt"), cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("search-save-concept", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("sidebar-concepts").is_some());
+            assert!(w.try_find("search-concept-chip").is_some());
+            assert_eq!(w.find(("concept-row", 0usize)).label(), Some("pos_a"));
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let saved = StateStore::at(&state_path).load().expect("state saved");
+        assert_eq!(saved.concepts.len(), 1);
+        assert_eq!(
+            saved.concepts[0].weights.len(),
+            crate::search::backend::WIDTH
+        );
+
+        let id = saved.concepts[0].id.clone();
+        cx.update_window(handle, |_, _, cx| {
+            state_entity.update(cx, |s, cx| {
+                s.rename_concept(&id, "Heroic", cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("concept-row", 0usize)).label(), Some("Heroic"));
+            w.click("search-concept-clear", cx);
+            w.click("search-close", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("concept-row", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&view, |v, cx| v.state().read(cx).stage_view()),
+            StageView::Search
+        );
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("search-concept-chip").is_some());
+            w.click(("concept-delete", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("sidebar-concepts").is_none());
         })
         .unwrap();
     }

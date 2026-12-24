@@ -33,7 +33,7 @@ use explorer::{Explorer, IdMap, KindFilter, NodeId, Sort, Tree};
 use gpui_kit::component::history::History;
 use gpui_kit::{Context, EventEmitter, Result, Task};
 
-use crate::persist::{SavedSmartView, SavedView};
+use crate::persist::{SavedConcept, SavedSmartView, SavedView};
 use folders::{AskedFiles, Folder, PendingOpens, Places};
 pub(crate) use gallery::{DrawnTile, TileMotion, clamp_tile_size, tile_after};
 pub use gallery::{
@@ -80,6 +80,8 @@ pub struct StateOptions {
     pub scan_cache: Option<PathBuf>,
     /// Pinned semantic Smart Views restored into the sidebar (`STR-69`).
     pub smart_views: Vec<SavedSmartView>,
+    /// Saved Personal Concepts restored into the sidebar (`STR-106`).
+    pub concepts: Vec<SavedConcept>,
 }
 
 /// Where the folders' scans stand.
@@ -177,6 +179,7 @@ pub(crate) enum StateEvent {
     SearchSeedSynced,
     /// A pinned Smart View was activated from the sidebar: restore query, seeds, and filters.
     SmartViewRequested,
+    ConceptRequested,
     /// Deferred launch restore updated the sidebar filter query out-of-band.
     FilterSynced,
 }
@@ -249,6 +252,8 @@ pub struct AppState {
     smart_views: Vec<SavedSmartView>,
     /// Queued Smart View activation for `StageSearch` to apply.
     pending_smart_view: Option<SavedSmartView>,
+    concepts: Vec<SavedConcept>,
+    pending_concept: Option<String>,
     /// Whether the collapsible Related rail is open beside the Stage file view.
     related_open: bool,
     /// The tile with keyboard focus in the gallery, by node.
@@ -373,6 +378,8 @@ impl AppState {
             pending_similar: None,
             smart_views: options.smart_views,
             pending_smart_view: None,
+            concepts: options.concepts,
+            pending_concept: None,
             related_open: false,
             tile: None,
             tile_at: 0,

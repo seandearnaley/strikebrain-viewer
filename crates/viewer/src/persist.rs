@@ -117,6 +117,31 @@ impl SavedSmartView {
     }
 }
 
+/// Persisted few-shot Personal Concept linear probe (`STR-106`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedConcept {
+    /// Stable identifier within the saved concept list.
+    pub id: String,
+    /// User-visible concept label.
+    pub name: String,
+    /// Positive example file paths.
+    pub positives: Vec<PathBuf>,
+    /// Negative example file paths.
+    pub negatives: Vec<PathBuf>,
+    /// Trained 256-dim linear probe weights.
+    pub weights: Vec<f32>,
+    /// Trained linear probe bias term.
+    pub bias: f32,
+}
+
+impl SavedConcept {
+    /// Whether this concept has at least one positive example.
+    #[must_use]
+    pub fn has_examples(&self) -> bool {
+        !self.positives.is_empty()
+    }
+}
+
 /// Where the window was, relative to the display it was on, and that
 /// display's persistent identifier. Its bounds are what a window opens
 /// with: the top-left corner of the frame and the size of the content,
@@ -160,6 +185,8 @@ pub struct Saved {
     pub appearance: Appearance,
     /// Pinned semantic Smart Views shown in the sidebar (`STR-69`).
     pub smart_views: Vec<SavedSmartView>,
+    /// Saved Personal Concepts (`STR-106`).
+    pub concepts: Vec<SavedConcept>,
 }
 
 impl Default for Saved {
@@ -178,6 +205,7 @@ impl Default for Saved {
             last_update_check: None,
             appearance: Appearance::System,
             smart_views: Vec::new(),
+            concepts: Vec::new(),
         }
     }
 }
@@ -221,6 +249,8 @@ pub struct Plan {
     pub appearance: Appearance,
     /// Pinned semantic Smart Views restored into the sidebar.
     pub smart_views: Vec<SavedSmartView>,
+    /// Saved Personal Concepts restored into the sidebar.
+    pub concepts: Vec<SavedConcept>,
 }
 
 /// Decides what a launch opens. Folders from the command line open, or
@@ -309,6 +339,7 @@ pub(crate) fn plan_launch_resolved(
         last_update_check: saved.last_update_check,
         appearance: saved.appearance,
         smart_views: saved.smart_views,
+        concepts: saved.concepts,
     };
     (plan, resolved_open)
 }
@@ -424,6 +455,7 @@ pub(crate) struct Snapshot {
     pub(crate) last_update_check: Option<u64>,
     pub(crate) appearance: Appearance,
     pub(crate) smart_views: Vec<SavedSmartView>,
+    pub(crate) concepts: Vec<SavedConcept>,
 }
 
 /// The view in a [`Snapshot`].
@@ -493,6 +525,7 @@ impl Snapshot {
             last_update_check: self.last_update_check,
             appearance: self.appearance,
             smart_views: self.smart_views,
+            concepts: self.concepts,
         }
     }
 }

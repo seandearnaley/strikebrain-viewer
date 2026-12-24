@@ -77,6 +77,7 @@ pub fn open_main_window(
         explorer_hidden: saved.explorer_hidden,
         appearance: saved.appearance,
         smart_views: saved.smart_views,
+        concepts: saved.concepts,
         store,
         watch,
         audio_output: crate::AudioOutput::System,

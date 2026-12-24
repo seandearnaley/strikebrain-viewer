@@ -322,6 +322,103 @@ impl AppState {
         self.pending_smart_view.take()
     }
 
+    /// Saved Personal Concepts trained by the user (`STR-106`).
+    #[must_use]
+    pub fn concepts(&self) -> &[crate::persist::SavedConcept] {
+        &self.concepts
+    }
+
+    /// Saves or updates a trained Personal Concept and returns its stable id.
+    pub fn save_concept(
+        &mut self,
+        mut concept: crate::persist::SavedConcept,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if !concept.has_examples() {
+            return None;
+        }
+        if !concept.id.trim().is_empty()
+            && let Some(existing) = self.concepts.iter_mut().find(|c| c.id == concept.id)
+        {
+            if !concept.name.trim().is_empty() {
+                existing.name = concept.name;
+            }
+            existing.positives = concept.positives;
+            existing.negatives = concept.negatives;
+            existing.weights = concept.weights;
+            existing.bias = concept.bias;
+            let id = existing.id.clone();
+            cx.notify();
+            return Some(id);
+        }
+        let mut n = self.concepts.len() + 1;
+        loop {
+            let candidate = format!("concept-{n}");
+            if !self.concepts.iter().any(|c| c.id == candidate) {
+                concept.id = candidate;
+                break;
+            }
+            n += 1;
+        }
+        if concept.name.trim().is_empty() {
+            concept.name = format!("Concept {}", self.concepts.len() + 1);
+        }
+        let id = concept.id.clone();
+        self.concepts.push(concept);
+        cx.notify();
+        Some(id)
+    }
+
+    /// Renames a saved Personal Concept by `id`.
+    pub fn rename_concept(&mut self, id: &str, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(concept) = self.concepts.iter_mut().find(|c| c.id == id)
+            && concept.name != trimmed
+        {
+            trimmed.clone_into(&mut concept.name);
+            cx.notify();
+        }
+    }
+
+    /// Deletes a saved Personal Concept by `id`.
+    pub fn delete_concept(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.concepts.len();
+        self.concepts.retain(|c| c.id != id);
+        if self.concepts.len() != before {
+            cx.notify();
+        }
+    }
+
+    /// Opens a saved Personal Concept in Stage Search.
+    pub fn open_concept(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(concept) = self.concepts.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        if self.presenting {
+            self.presenting = false;
+        }
+        self.search_seeds = concept
+            .positives
+            .iter()
+            .map(|p| crate::search::SeedTerm::positive_file(p.clone()))
+            .chain(concept.negatives.iter().map(|p| {
+                crate::search::SeedTerm::file(p.clone(), crate::search::SeedPolarity::Negative)
+            }))
+            .collect();
+        self.pending_concept = Some(concept.id);
+        self.view = StageView::Search;
+        self.record(Record::Add);
+        cx.emit(StateEvent::ConceptRequested);
+        cx.notify();
+    }
+
+    pub(crate) fn take_pending_concept(&mut self) -> Option<String> {
+        self.pending_concept.take()
+    }
+
     /// Whether the Stage collapsible Related neighbor rail is toggled open.
     #[must_use]
     pub fn shows_related(&self) -> bool {

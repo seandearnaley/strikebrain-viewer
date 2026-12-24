@@ -3,7 +3,6 @@
 //! [`super::AtlasView`].
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,12 +10,13 @@ use gpui_kit::assets::IconName as Icons;
 use gpui_kit::base::{Presence, Transition};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, ThemeStyled as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString, Styled as _,
     Subscription, Task, TestSupportExt as _, Window, div, prelude::*, px,
 };
@@ -33,17 +33,13 @@ use crate::search::backend::WIDTH;
 #[cfg(test)]
 mod orders;
 
-/// Which projection coordinate system the Semantic Atlas canvas displays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum AtlasMode {
-    /// Unsupervised progressive `PaCMAP` constellation.
     #[default]
     Atlas,
-    /// Supervised linear 2D Concept Compass (`X− ↔ X+` and `Y− ↔ Y+`).
     Compass,
 }
 
-/// Which of the 4 semantic axis poles a file or phrase occupies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompassPole {
     XNeg = 0,
@@ -74,7 +70,6 @@ impl CompassPole {
     }
 }
 
-/// Curated Concept Compass semantic axis preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CompassPreset {
     pub id: &'static str,
@@ -118,7 +113,7 @@ pub(super) struct CompassState {
     pub(super) active_preset: Option<&'static str>,
     pub(super) inputs: [Entity<InputState>; 4],
     pub(super) labels: [SharedString; 4],
-    pub(super) pinned_files: [Option<(PathBuf, [f32; WIDTH])>; 4],
+    pub(super) pinned_vectors: [Option<(String, [f32; WIDTH])>; 4],
     pub(super) phrase_cache: HashMap<String, [f32; WIDTH]>,
     pub(super) atlas_positions: Vec<Point2D>,
     pub(super) projecting: bool,
@@ -158,7 +153,7 @@ impl CompassState {
                 default.y_neg.into(),
                 default.y_pos.into(),
             ],
-            pinned_files: [None, None, None, None],
+            pinned_vectors: [None, None, None, None],
             phrase_cache: HashMap::new(),
             atlas_positions: Vec::new(),
             projecting: false,
@@ -181,7 +176,7 @@ impl CompassState {
         self.projecting = false;
         self.error = None;
         self.atlas_positions.clear();
-        self.pinned_files = [None, None, None, None];
+        self.pinned_vectors = [None, None, None, None];
     }
 
     pub(super) fn cancel_task(&mut self) {
@@ -214,14 +209,15 @@ fn subscribe_pole(
     window: &mut Window,
     cx: &mut Context<AtlasView>,
 ) -> Subscription {
-    cx.subscribe_in(input, window, move |this, _, event: &InputEvent, _, cx| {
-        match event {
+    cx.subscribe_in(
+        input,
+        window,
+        move |this, _, event: &InputEvent, _, cx| match event {
             InputEvent::Change => {
-                // Typing manually detaches any pinned file override on this pole.
-                if let Some((path, _)) = &this.compass.pinned_files[pole as usize] {
+                if let Some((expected, _)) = &this.compass.pinned_vectors[pole as usize] {
                     let typed = this.compass.inputs[pole as usize].read(cx).value();
-                    if typed.as_ref() != file_name(path) {
-                        this.compass.pinned_files[pole as usize] = None;
+                    if typed.as_ref() != expected.as_str() {
+                        this.compass.pinned_vectors[pole as usize] = None;
                         this.compass.active_preset = None;
                     }
                 }
@@ -231,8 +227,8 @@ fn subscribe_pole(
                 this.project_from_fit(cx);
             }
             _ => {}
-        }
-    })
+        },
+    )
 }
 
 impl AtlasView {
@@ -265,7 +261,7 @@ impl AtlasView {
         cx: &mut Context<Self>,
     ) {
         self.compass.active_preset = Some(preset.id);
-        self.compass.pinned_files = [None, None, None, None];
+        self.compass.pinned_vectors = [None, None, None, None];
         let values = [preset.x_neg, preset.x_pos, preset.y_neg, preset.y_pos];
         for (ix, val) in values.into_iter().enumerate() {
             self.compass.labels[ix] = val.into();
@@ -301,11 +297,43 @@ impl AtlasView {
         };
         let label = file_name(&node.path);
         let slot = pole as usize;
-        self.compass.pinned_files[slot] = Some((node.path.clone(), centroid));
+        self.compass.pinned_vectors[slot] = Some((label.clone(), centroid));
         self.compass.labels[slot] = label.clone().into();
         self.compass.active_preset = None;
         self.compass.inputs[slot].update(cx, |input, cx| {
             input.set_value(label, window, cx);
+        });
+        self.compass.mode = AtlasMode::Compass;
+        self.project_from_fit(cx);
+    }
+
+    pub(super) fn apply_concept_axis(
+        &mut self,
+        concept: &crate::persist::SavedConcept,
+        vertical: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos_dir) = crate::search::concepts::unit_direction(&concept.weights) else {
+            return;
+        };
+        let mut neg_dir = [0.0_f32; WIDTH];
+        for (dst, &src) in neg_dir.iter_mut().zip(&pos_dir) {
+            *dst = -src;
+        }
+        let neg_label = format!("Not {}", concept.name);
+        let pos_label = concept.name.clone();
+        let (neg_slot, pos_slot) = if vertical { (2, 3) } else { (0, 1) };
+        self.compass.pinned_vectors[neg_slot] = Some((neg_label.clone(), neg_dir));
+        self.compass.pinned_vectors[pos_slot] = Some((pos_label.clone(), pos_dir));
+        self.compass.labels[neg_slot] = neg_label.clone().into();
+        self.compass.labels[pos_slot] = pos_label.clone().into();
+        self.compass.active_preset = None;
+        self.compass.inputs[neg_slot].update(cx, |input, cx| {
+            input.set_value(neg_label, window, cx);
+        });
+        self.compass.inputs[pos_slot].update(cx, |input, cx| {
+            input.set_value(pos_label, window, cx);
         });
         self.compass.mode = AtlasMode::Compass;
         self.project_from_fit(cx);
@@ -326,7 +354,7 @@ impl AtlasView {
             if !phrases[ix].is_empty() {
                 self.compass.labels[ix] = phrases[ix].clone().into();
             }
-            if let Some((_, vec)) = &self.compass.pinned_files[ix] {
+            if let Some((_, vec)) = &self.compass.pinned_vectors[ix] {
                 resolved[ix] = Some(*vec);
             } else if let Some(&cached) = self.compass.phrase_cache.get(&phrases[ix]) {
                 resolved[ix] = Some(cached);
@@ -569,6 +597,16 @@ impl AtlasView {
             );
         }
 
+        let concepts: Vec<crate::persist::SavedConcept> = self
+            .state
+            .read(cx)
+            .concepts()
+            .iter()
+            .filter(|c| crate::search::concepts::unit_direction(&c.weights).is_some())
+            .cloned()
+            .collect();
+        let concept_menu_entity = cx.entity();
+
         let slide_y = px(-6.0 * (1.0 - sample.progress));
         Some(
             v_flex()
@@ -613,6 +651,12 @@ impl AtlasView {
                                     this.project_from_fit(cx);
                                 })),
                         )
+                        .when(!concepts.is_empty(), |row| {
+                            row.child(render_concept_axis_menu(
+                                concepts.clone(),
+                                concept_menu_entity.clone(),
+                            ))
+                        })
                         .when(self.compass.projecting, |row| {
                             row.child(Spinner::new().xsmall())
                         })
@@ -714,6 +758,45 @@ impl AtlasView {
                 .into_any_element(),
         ]
     }
+}
+
+fn render_concept_axis_menu(
+    list: Vec<crate::persist::SavedConcept>,
+    target: Entity<AtlasView>,
+) -> impl IntoElement + use<> {
+    Button::new("compass-concept-axis")
+        .xsmall()
+        .outline()
+        .icon(Icons::BrainCircuit)
+        .label("Concept")
+        .tooltip("Project along a Personal Concept axis")
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+            menu = menu.label("X Axis");
+            for concept in &list {
+                let target = target.clone();
+                let item = concept.clone();
+                menu = menu.item(PopupMenuItem::new(item.name.clone()).on_click(
+                    move |_, window, cx| {
+                        target.update(cx, |this, cx| {
+                            this.apply_concept_axis(&item, false, window, cx);
+                        });
+                    },
+                ));
+            }
+            menu = menu.separator().label("Y Axis");
+            for concept in &list {
+                let target = target.clone();
+                let item = concept.clone();
+                menu = menu.item(PopupMenuItem::new(item.name.clone()).on_click(
+                    move |_, window, cx| {
+                        target.update(cx, |this, cx| {
+                            this.apply_concept_axis(&item, true, window, cx);
+                        });
+                    },
+                ));
+            }
+            menu
+        })
 }
 
 fn axis_pair_inputs(

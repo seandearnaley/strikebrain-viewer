@@ -115,11 +115,15 @@ impl StageSearch {
 
     fn render_active_chips(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let mut chips: Vec<AnyElement> = Vec::new();
-        let single_positive = self.seeds.len() == 1
-            && self.seeds[0].polarity == SeedPolarity::Positive
-            && matches!(self.seeds[0].target, SeedTarget::File(_));
-        for (ix, term) in self.seeds.iter().enumerate() {
-            chips.push(Self::render_seed_chip(ix, term, single_positive, cx));
+        if let Some(concept) = self.active_concept(cx) {
+            chips.push(Self::render_concept_chip(&concept, cx));
+        } else {
+            let single_positive = self.seeds.len() == 1
+                && self.seeds[0].polarity == SeedPolarity::Positive
+                && matches!(self.seeds[0].target, SeedTarget::File(_));
+            for (ix, term) in self.seeds.iter().enumerate() {
+                chips.push(Self::render_seed_chip(ix, term, single_positive, cx));
+            }
         }
         if self.options.mode != SearchMode::Hybrid {
             chips.push(render_option_chip(
@@ -172,6 +176,77 @@ impl StageSearch {
                 .children(chips)
                 .into_any_element()
         })
+    }
+
+    fn render_concept_chip(
+        concept: &crate::persist::SavedConcept,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let name: SharedString = concept.name.clone().into();
+        let counts: SharedString = if concept.negatives.is_empty() {
+            format!("+{}", concept.positives.len()).into()
+        } else {
+            format!(
+                "+{} / −{}",
+                concept.positives.len(),
+                concept.negatives.len()
+            )
+            .into()
+        };
+        let aria: SharedString = format!("Concept: {} ({counts})", concept.name).into();
+        h_flex()
+            .id("search-concept-chip")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(aria)
+            .max_w_full()
+            .items_center()
+            .gap_1p5()
+            .pl_2()
+            .pr_1()
+            .py_0p5()
+            .rounded_full()
+            .bg(theme
+                .primary
+                .opacity(if theme.is_dark() { 0.22 } else { 0.14 }))
+            .border_1()
+            .border_color(theme.primary.opacity(0.45))
+            .child(
+                Icon::new(Icons::BrainCircuit)
+                    .size_3p5()
+                    .text_color(theme.primary),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(260.))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_size(px(10.))
+                    .text_color(theme.muted_foreground)
+                    .child(counts),
+            )
+            .child(
+                Button::new("search-concept-clear")
+                    .xsmall()
+                    .compact()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Exit Concept")
+                    .accessibility_label("Exit Concept")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_active_concept(cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     fn render_seed_chip(
@@ -369,6 +444,23 @@ impl StageSearch {
                         })),
                 )
             })
+            .when(
+                self.has_positive_file_seed() && self.active_concept_id.is_none(),
+                |row| {
+                    row.child(
+                        Button::new("search-save-concept")
+                            .small()
+                            .ghost()
+                            .icon(Icons::BrainCircuit)
+                            .label("Concept")
+                            .tooltip("Train Personal Concept from examples")
+                            .accessibility_label("Train Personal Concept")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_current_concept(cx);
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("search-paste-image")
                     .small()

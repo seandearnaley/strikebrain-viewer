@@ -105,6 +105,8 @@ pub struct Session {
     pub appearance: Appearance,
     /// Pinned semantic Smart Views shown in the sidebar (`STR-69`).
     pub smart_views: Vec<crate::persist::SavedSmartView>,
+    /// Saved Personal Concepts shown in the sidebar (`STR-106`).
+    pub concepts: Vec<crate::persist::SavedConcept>,
     /// Where to save. `None` saves nothing.
     pub store: Option<StateStore>,
     /// Rescan a folder when it changes on disk.
@@ -132,6 +134,7 @@ impl Session {
             watch: self.watch,
             scan_cache: self.store.as_ref().map(|store| store.scan_cache.clone()),
             smart_views: std::mem::take(&mut self.smart_views),
+            concepts: std::mem::take(&mut self.concepts),
             quiet: self
                 .store
                 .as_ref()
@@ -808,6 +811,7 @@ impl AppView {
             last_update_check: self.update_settings.last_check,
             appearance: self.appearance,
             smart_views: self.state.read(cx).smart_views().to_vec(),
+            concepts: self.state.read(cx).concepts().to_vec(),
         };
         let ticket = store.ticket();
         Some(cx.background_spawn(async move {

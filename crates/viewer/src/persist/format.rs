@@ -9,7 +9,7 @@ use explorer::{Direction, KindFilter, SavedFolder, SavedSelection, Sort, SortKey
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
-use super::{Saved, SavedSeed, SavedSmartView, SavedView, SavedWindow};
+use super::{Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView, SavedWindow};
 use crate::search::{
     ComputeMode, MediaIndexing, ModelProfile, SearchMode, SeedPolarity, Sensitivity, VisionDetail,
 };
@@ -60,6 +60,21 @@ struct StateFile {
     appearance: Appearance,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     smart_views: Vec<SmartViewFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    concepts: Vec<ConceptFile>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ConceptFile {
+    id: String,
+    name: String,
+    positives: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    negatives: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    weights: Vec<f32>,
+    bias: f32,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -122,7 +137,6 @@ struct StateFileV1 {
     window: Option<WindowFile>,
 }
 
-/// Just the version, read first to choose the format.
 #[derive(Deserialize)]
 struct Versioned {
     version: u32,
@@ -204,7 +218,6 @@ enum WindowStateFile {
     Fullscreen,
 }
 
-/// The JSON for `saved`.
 pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
     let view = &saved.view;
     // JSON holds no path that is not UTF-8, and one would fail the whole
@@ -277,31 +290,66 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         vision_detail: saved.vision_detail,
         last_update_check: saved.last_update_check,
         appearance: saved.appearance,
-        smart_views: saved
-            .smart_views
-            .iter()
-            .filter(|v| v.has_criteria())
-            .map(|view| SmartViewFile {
-                id: view.id.clone(),
-                name: view.name.clone(),
-                query: view.query.clone(),
-                seeds: view
-                    .seeds
-                    .iter()
-                    .filter(|seed| seed.path.is_absolute())
-                    .map(|seed| SeedFile {
-                        path: seed.path.clone(),
-                        polarity: seed.polarity,
-                    })
-                    .collect(),
-                kind: kind_file(view.kind),
-                scope: view.scope.clone().filter(|p| p.is_absolute()),
-                mode: view.mode,
-                sensitivity: view.sensitivity,
-            })
-            .collect(),
+        smart_views: encode_smart_views(&saved.smart_views),
+        concepts: encode_concepts(&saved.concepts),
     };
     serde_json::to_vec_pretty(&file).map_err(io::Error::other)
+}
+
+fn encode_smart_views(views: &[SavedSmartView]) -> Vec<SmartViewFile> {
+    views
+        .iter()
+        .filter(|v| v.has_criteria())
+        .map(|view| SmartViewFile {
+            id: view.id.clone(),
+            name: view.name.clone(),
+            query: view.query.clone(),
+            seeds: view
+                .seeds
+                .iter()
+                .filter(|seed| seed.path.is_absolute())
+                .map(|seed| SeedFile {
+                    path: seed.path.clone(),
+                    polarity: seed.polarity,
+                })
+                .collect(),
+            kind: kind_file(view.kind),
+            scope: view.scope.clone().filter(|p| p.is_absolute()),
+            mode: view.mode,
+            sensitivity: view.sensitivity,
+        })
+        .collect()
+}
+
+fn encode_concepts(concepts: &[SavedConcept]) -> Vec<ConceptFile> {
+    let utf8 = |path: &PathBuf| path.to_str().is_some();
+    concepts
+        .iter()
+        .filter(|c| c.has_examples())
+        .map(|c| ConceptFile {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            positives: c
+                .positives
+                .iter()
+                .filter(|p| p.is_absolute() && utf8(p))
+                .cloned()
+                .collect(),
+            negatives: c
+                .negatives
+                .iter()
+                .filter(|p| p.is_absolute() && utf8(p))
+                .cloned()
+                .collect(),
+            weights: if c.weights.iter().all(|v| v.is_finite()) {
+                c.weights.clone()
+            } else {
+                Vec::new()
+            },
+            bias: if c.bias.is_finite() { c.bias } else { 0.0 },
+        })
+        .filter(|c| !c.positives.is_empty())
+        .collect()
 }
 
 fn window_file(window: &SavedWindow) -> Option<WindowFile> {
@@ -401,7 +449,51 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         last_update_check: file.last_update_check,
         appearance: file.appearance,
         smart_views: decode_smart_views(file.smart_views),
+        concepts: decode_concepts(file.concepts),
     })
+}
+
+fn decode_concepts(concepts: Vec<ConceptFile>) -> Vec<SavedConcept> {
+    concepts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ix, c)| {
+            let positives: Vec<PathBuf> = c
+                .positives
+                .into_iter()
+                .filter(|p| p.is_absolute())
+                .collect();
+            if positives.is_empty() {
+                return None;
+            }
+            let negatives: Vec<PathBuf> = c
+                .negatives
+                .into_iter()
+                .filter(|p| p.is_absolute())
+                .collect();
+            let id = if c.id.trim().is_empty() {
+                format!("concept-{ix}")
+            } else {
+                c.id
+            };
+            let name = if c.name.trim().is_empty() {
+                format!("Concept {}", ix + 1)
+            } else {
+                c.name
+            };
+            let valid_weights = c.weights.len() == crate::search::backend::WIDTH
+                && c.weights.iter().all(|v| v.is_finite())
+                && c.bias.is_finite();
+            Some(SavedConcept {
+                id,
+                name,
+                positives,
+                negatives,
+                weights: if valid_weights { c.weights } else { Vec::new() },
+                bias: if valid_weights { c.bias } else { 0.0 },
+            })
+        })
+        .collect()
 }
 
 fn decode_smart_views(views: Vec<SmartViewFile>) -> Vec<SavedSmartView> {
@@ -495,6 +587,7 @@ fn from_version_1(file: StateFileV1) -> StateFile {
         last_update_check: None,
         appearance: Appearance::System,
         smart_views: Vec::new(),
+        concepts: Vec::new(),
     }
 }
 

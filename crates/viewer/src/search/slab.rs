@@ -928,6 +928,125 @@ impl VectorSlab {
         out
     }
 
+    pub(crate) fn centroid_for(&self, path: &Path) -> Option<[f32; WIDTH]> {
+        let &idx = self.positions.get(path)?;
+        let c_start = idx * WIDTH;
+        let mut out = [0.0_f32; WIDTH];
+        self.centroids[c_start..c_start + WIDTH].convert_to_f32_slice(&mut out);
+        normalize_in_place(&mut out);
+        Some(out)
+    }
+
+    pub(crate) fn sample_background_centroids(
+        &self,
+        exclude: &HashSet<&Path>,
+        max_samples: usize,
+    ) -> Vec<[f32; WIDTH]> {
+        if max_samples == 0 || self.files.is_empty() {
+            return Vec::new();
+        }
+        let mut indices: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, rec)| (!exclude.contains(rec.hit.path.as_path())).then_some(ix))
+            .collect();
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        indices.sort_by(|&a, &b| self.files[a].hit.path.cmp(&self.files[b].hit.path));
+        let count = indices.len().min(max_samples);
+        let mut out = Vec::with_capacity(count);
+        let mut scratch = [0.0_f32; WIDTH];
+        for step in 0..count {
+            let pick = if count == indices.len() {
+                step
+            } else {
+                (step * indices.len()) / count
+            };
+            let idx = indices[pick];
+            let c_start = idx * WIDTH;
+            self.centroids[c_start..c_start + WIDTH].convert_to_f32_slice(&mut scratch);
+            normalize_in_place(&mut scratch);
+            out.push(scratch);
+        }
+        out
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "linear probe scoring over contiguous f16 segment slab with metadata filters"
+    )]
+    pub(crate) fn rank_linear_probe(
+        &self,
+        scope: Option<&Path>,
+        weights: &[f32],
+        bias: f32,
+        kind: KindFilter,
+        options: super::results::SearchOptions,
+        now_ns: i64,
+        min_prob: f32,
+        limit: usize,
+    ) -> Vec<(f32, Hit)> {
+        if weights.len() != WIDTH || limit == 0 || self.files.is_empty() {
+            return Vec::new();
+        }
+        let has_meta = options.has_metadata_filters();
+        let mut scratch = [0.0_f32; WIDTH];
+        let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(self.files.len()));
+
+        for (file_idx, record) in self.files.iter().enumerate() {
+            if !self.file_kinds[file_idx].matches_filter(kind) {
+                continue;
+            }
+            if let Some(dir) = scope
+                && !record.hit.path.starts_with(dir)
+            {
+                continue;
+            }
+            if has_meta && !options.matches_metadata(record.hit.size, record.hit.modified, now_ns) {
+                continue;
+            }
+            let start = record.vec_start * WIDTH;
+            let end = (record.vec_start + record.vec_count) * WIDTH;
+            let mut best_logit = f32::NEG_INFINITY;
+            let mut best_seg = 0_usize;
+            for (seg_idx, chunk) in self.vectors[start..end]
+                .as_chunks::<WIDTH>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let logit = dot_f16_f32(chunk, weights, &mut scratch) + bias;
+                if logit > best_logit {
+                    best_logit = logit;
+                    best_seg = seg_idx;
+                }
+            }
+            let prob = super::concepts::sigmoid(best_logit);
+            if !prob.is_finite() || prob < min_prob {
+                continue;
+            }
+            insert_top(&mut top, limit, (prob, file_idx, best_seg));
+        }
+
+        top.into_iter()
+            .map(|(prob, file_idx, best_seg)| {
+                let record = &self.files[file_idx];
+                let mut hit = record.hit.clone();
+                hit.provenance = MatchProvenance {
+                    semantic: true,
+                    score_pct: Some((prob * 100.0).round().clamp(0.0, 100.0) as u8),
+                    ..MatchProvenance::default()
+                };
+                hit.span = record.spans.get(best_seg).copied();
+                (prob, hit)
+            })
+            .collect()
+    }
+
     pub(crate) fn file_segments(&self, path: &Path) -> Option<SlabFileSegments> {
         let &file_idx = self.positions.get(path)?;
         let record = self.files.get(file_idx)?;

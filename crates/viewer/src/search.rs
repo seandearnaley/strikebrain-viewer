@@ -3,6 +3,7 @@
 mod actor;
 pub(crate) mod atlas;
 pub(crate) mod backend;
+pub(crate) mod concepts;
 mod diagnostics;
 use diagnostics::Journal;
 pub(crate) use diagnostics::path as diagnostics_path;

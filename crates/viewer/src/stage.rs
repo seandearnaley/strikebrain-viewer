@@ -606,6 +606,13 @@ impl Stage {
                         });
                     }
                 }
+                StateEvent::ConceptRequested => {
+                    if let Some(id) = state.update(cx, |s, _| s.take_pending_concept()) {
+                        this.search.update(cx, |search, cx| {
+                            search.apply_concept(&id, window, cx);
+                        });
+                    }
+                }
                 _ => {}
             },
         )
