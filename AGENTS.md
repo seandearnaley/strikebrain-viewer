@@ -14,7 +14,7 @@ Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
 - No taglines or helper text in the interface. If a screen needs them, fix the layout.
 - Prefer the framework's primitive over a custom one. Add a crate only when the standard library and current dependencies do not cover the need.
 - `just check` must pass before every commit. The pre-commit hook runs `just lint`; never bypass it with `--no-verify`.
-- Never weaken a lint, a `deny.toml` policy, a test timeout or the coverage threshold to make a check pass. Fix the code.
+- Never weaken a lint, a `deny.toml` policy, a test timeout or the coverage threshold, or raise `comment_budget`, to make a check pass. Fix the code.
 - Silence a lint only with `#[expect(lint, reason = "...")]` on the narrowest item. Clippy rejects `#[allow]` and a missing reason, and an `expect` that no longer fires is an error.
 
 ## Commands
@@ -72,7 +72,7 @@ To renew: a new Developer ID certificate means a new `MACOS_APPLICATION_P12`, `M
 
 Iterate on the narrowest check. Engine work needs only the engine tests.
 
-`just check` stops at the first failure. In order: `cargo fmt --check`, `typos`, `zizmor --offline .github`, Clippy on all targets (and, on a Mac, on `tests/shots.rs`, which `--all-targets` leaves out), Clippy on the production feature set (`-p viewer --lib --bins`, without test-support), nextest with the `ci` profile, doc-tests (nextest skips them), `cargo doc` (broken doc links), engine coverage, `cargo shear` (unused dependencies and source files no module includes), `cargo deny check` (advisories, licenses, bans, sources; fetches the RustSec database). It sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it; plain `cargo` commands only warn, so you can iterate. Release recipes build through `cargo auditable build` so shipped binaries embed their dependency tree.
+`just check` stops at the first failure. In order: the comment budget (`just comments`), `cargo fmt --check`, `typos`, `zizmor --offline .github`, Clippy on all targets (and, on a Mac, on `tests/shots.rs`, which `--all-targets` leaves out), Clippy on the production feature set (`-p viewer --lib --bins`, without test-support), nextest with the `ci` profile, doc-tests (nextest skips them), `cargo doc` (broken doc links), engine coverage, `cargo shear` (unused dependencies and source files no module includes), `cargo deny check` (advisories, licenses, bans, sources; fetches the RustSec database). It sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it; plain `cargo` commands only warn, so you can iterate. Release recipes build through `cargo auditable build` so shipped binaries embed their dependency tree.
 
 Lints live in the root `Cargo.toml` (`[workspace.lints]`, one comment per non-obvious choice) and `clippy.toml`. Tests may `unwrap` and `panic`; elsewhere return errors or use `expect("why it cannot fail")`. `std::thread::sleep` is banned: in tests, drive time with the GPUI executor's timer and clock.
 

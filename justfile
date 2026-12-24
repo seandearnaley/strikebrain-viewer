@@ -17,12 +17,24 @@ check: lint && cov deps
 # Format, spelling, workflows and lints. The pre-commit hook runs this. On a Mac it
 # also lints what `shot` runs, which `--all-targets` leaves out (`test = false`).
 [env("CARGO_BUILD_WARNINGS", "deny")]
-lint:
+lint: comments
     cargo fmt --all --check
     typos
     zizmor --offline .github
     cargo clippy --workspace --all-targets
     {{ if os() == "macos" { "cargo clippy -p viewer --test shots" } else { "" } }}
+
+# Lines of Rust that hold a comment. It only goes down.
+comment_budget := "8536"
+
+# Fails when the Rust sources hold more comments than `comment_budget`, or fewer until it is lowered.
+comments:
+    @count=$(git grep --untracked -hE '(^|[[:space:]])//' -- '*.rs' | wc -l | tr -d ' '); \
+    if [ "$count" -gt {{comment_budget}} ]; then \
+        echo "$count comment lines, over the budget of {{comment_budget}}. Delete a comment that restates the code; turn one that states a constraint into a type, a name, an #[expect(.., reason = \"..\")] or a test." >&2; exit 1; \
+    elif [ "$count" -lt {{comment_budget}} ]; then \
+        echo "$count comment lines, under the budget of {{comment_budget}}: set comment_budget to $count in the justfile, so they stay gone." >&2; exit 1; \
+    fi
 
 # Explorer line coverage with uncovered lines listed; fails under 90%.
 [env("CARGO_BUILD_WARNINGS", "deny")]
