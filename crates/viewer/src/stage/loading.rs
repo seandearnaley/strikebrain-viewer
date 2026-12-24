@@ -31,9 +31,7 @@ impl Stage {
             self.reveal_heatmap(cx);
             return;
         }
-        if self.asked.staged.1 != asked.staged.1 {
-            self.link_task = None;
-        }
+        self.drop_link_if_its_document_was_left(cx);
         let was = std::mem::replace(&mut self.asked, asked);
         let shows = |asked: Asked| {
             let folder = asked.folder.is_some();
