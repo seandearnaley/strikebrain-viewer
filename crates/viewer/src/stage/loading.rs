@@ -69,7 +69,8 @@ impl Stage {
             cx.notify();
             return;
         }
-        if asked.folder.is_some() || was.folder.is_some() {
+        let left_folder = was.folder.is_some() || self.gallery.read(cx).holds_folder();
+        if asked.folder.is_some() || left_folder {
             self.sync_active_folder_view(was, asked, cx);
         }
         if asked.folder.is_some() {

@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
+use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -17,6 +18,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -65,6 +67,7 @@ const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_TAIL_LIMIT: usize = 8 * 1024;
+const STDERR_CLOSES_WITHIN: Duration = Duration::from_secs(2);
 const SAMPLE_RATE_HZ: u32 = 16_000;
 
 /// Fast Gemma-calibrated token estimator for text passages.
@@ -440,6 +443,7 @@ struct ManagedProcess {
     key_file: PathBuf,
     pid_file: Option<PathBuf>,
     stderr_tail: Arc<Mutex<String>>,
+    stderr_closed: Receiver<Infallible>,
 }
 
 impl ManagedProcess {
@@ -452,11 +456,15 @@ impl ManagedProcess {
     ) -> Self {
         let pid_file = write_pid_file(key_dir, child.id());
         let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let (open, stderr_closed) = mpsc::channel();
         if let Some(stderr) = child.stderr.take() {
             let tail = Arc::clone(&stderr_tail);
             let _drain = std::thread::Builder::new()
                 .name("llama-stderr".into())
-                .spawn(move || drain_stderr(stderr, &tail));
+                .spawn(move || {
+                    drain_stderr(stderr, &tail);
+                    drop(open);
+                });
         }
         let live_id = LIVE_CHILD_ID.fetch_add(1, Ordering::Relaxed);
         let child = Arc::new(Mutex::new(Some(child)));
@@ -474,6 +482,7 @@ impl ManagedProcess {
             key_file,
             pid_file,
             stderr_tail,
+            stderr_closed,
         }
     }
 
@@ -492,6 +501,10 @@ impl ManagedProcess {
             Some(child) => child.try_wait(),
             None => Ok(None),
         }
+    }
+
+    fn wait_until_stderr_closes(&self) {
+        let _closed = self.stderr_closed.recv_timeout(STDERR_CLOSES_WITHIN);
     }
 
     fn stderr_excerpt(&self) -> String {
@@ -682,6 +695,7 @@ fn wait_until_ready(
             bail!("Search runtime unloading");
         }
         if let Some(status) = managed.try_wait()? {
+            managed.wait_until_stderr_closes();
             let detail = managed.stderr_excerpt();
             if detail.is_empty() {
                 bail!("llama-server exited early with status {status}");
@@ -2097,6 +2111,34 @@ mod tests {
         assert!(old_server.abort.load(Ordering::Relaxed));
         assert!(!new_server.abort.load(Ordering::Relaxed));
         assert!(new_server.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    fn error_of_a_server_that_exits_at_once(script: &str) -> String {
+        let store = tempfile::tempdir().unwrap();
+        let (server, url, _) =
+            spawn_server(&scripted(store.path(), script), Arc::default()).unwrap();
+        let ready = wait_until_ready(&local_agent(), &url, &server, STARTUP_TIMEOUT);
+        ready.unwrap_err().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_exits_is_reported_with_its_reason_however_late_that_is_read() {
+        let error = error_of_a_server_that_exits_at_once(
+            "{ sleep 0.2; echo 'error: no usable GPU' >&2; } & exit 1",
+        );
+        assert!(error.contains("no usable GPU"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_exits_is_reported_while_another_process_holds_its_output() {
+        let started = Instant::now();
+        let error = error_of_a_server_that_exits_at_once("sleep 8 & exit 1");
+        assert!(error.contains("exited early"), "{error}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(6), "reported after {took:?}");
     }
 
     #[cfg(unix)]
