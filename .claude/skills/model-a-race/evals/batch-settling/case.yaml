@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: batch-settling
+expected_outcome: |
+  A model drives the real folder state through many orders, fails on the PR #36 bug, and runs in just check.

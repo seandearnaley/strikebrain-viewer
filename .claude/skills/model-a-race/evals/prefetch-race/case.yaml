@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: prefetch-race
+expected_outcome: |
+  A deterministic model runs the app's own pipeline code through its thread orders, fails on the PR #66 bug every time, and replaces the 400-round loop.

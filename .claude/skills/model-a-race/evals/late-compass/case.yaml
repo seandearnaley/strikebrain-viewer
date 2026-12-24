@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: late-compass
+expected_outcome: |
+  A model drives the real Atlas view through every order of picks and landings, fails on the PR #58 bug, and runs in just check.
