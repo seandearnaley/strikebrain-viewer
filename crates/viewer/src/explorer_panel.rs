@@ -556,7 +556,6 @@ impl ExplorerPanel {
         let Some(explorer) = state.explorer() else {
             return Vec::new();
         };
-        let generation = state.staged().0;
         let ring = self.ring && self.focus_handle.is_focused(window);
         let (current, focus, hovered, any_selected) = (
             state.current(),
@@ -568,7 +567,8 @@ impl ExplorerPanel {
             .filter_map(|ix| Some((ix, explorer.row(ix)?)))
             .map(|(ix, row)| {
                 let id = row.id;
-                let drawn = state.drawn_row(ix, id);
+                let node = explorer.tree().hold(id);
+                let drawn = DrawnRow { ix, node };
                 let folder = state.is_folder_row(id);
                 let is_hovered = hovered == Some(id);
                 // Focused as the ring shows it: after a key press.
@@ -600,16 +600,13 @@ impl ExplorerPanel {
                 }))
                 .drag(
                     (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute())
-                        .then(|| {
-                            DraggedItems::for_node(state_entity.clone(), generation, id, folder)
-                        }),
+                        .then(|| DraggedItems::for_node(state_entity.clone(), node, folder)),
                 )
                 .context_menu(move |menu, _, cx| {
                     crate::context_menu::build_node_menu(
                         menu,
                         &menu_state,
-                        generation,
-                        id,
+                        node,
                         reindex.clone(),
                         cx,
                     )

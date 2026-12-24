@@ -43,7 +43,7 @@ use crate::columns::{self, Columns};
 use crate::search::graph::load_scope_centroids;
 use crate::search::slab::CentroidItem;
 use crate::state::{FolderLayout, StageView, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop, tile_after};
-use explorer::{Explorer, Kind, NodeId, Sort};
+use explorer::{Explorer, HeldNode, Kind, NodeId, Sort};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex, v_virtual_list};
@@ -738,14 +738,12 @@ impl Gallery {
             return;
         }
         if let Some(folder) = &self.folder {
-            let id = state
-                .explorer()
-                .and_then(|e| folder.entries(e).get(folder.focused().unwrap_or(0)))
-                .copied();
-            if let Some(id) = id {
-                let generation = state.staged().0;
-                self.state
-                    .update(cx, |state, cx| state.navigate(generation, id, cx));
+            let node = state.explorer().and_then(|e| {
+                let id = folder.entries(e).get(folder.focused().unwrap_or(0))?;
+                Some(e.tree().hold(*id))
+            });
+            if let Some(node) = node {
+                self.state.update(cx, |state, cx| state.navigate(node, cx));
             }
         } else {
             self.state.update(cx, AppState::open_focus_tile);
@@ -770,9 +768,8 @@ impl Gallery {
             }
             Entry::Child {
                 index,
-                id,
+                node,
                 parent,
-                generation,
             } => {
                 let state = self.state.read(cx);
                 let Some(folder) = self.folder.as_mut().filter(|f| f.is_current(state)) else {
@@ -781,16 +778,16 @@ impl Gallery {
                 let Some(e) = state.explorer() else {
                     return;
                 };
+                let id = e.tree().node(node);
                 if folder.id != parent
-                    || state.staged().0 != generation
-                    || folder.entries(e).get(index) != Some(&id)
+                    || id.is_none()
+                    || folder.entries(e).get(index) != id.as_ref()
                 {
                     return;
                 }
                 folder.focus(index, e);
                 if event.is_keyboard() || event.click_count() == 2 {
-                    self.state
-                        .update(cx, |state, cx| state.navigate(generation, id, cx));
+                    self.state.update(cx, |state, cx| state.navigate(node, cx));
                 }
                 cx.notify();
             }
@@ -879,7 +876,6 @@ impl Gallery {
         let (Some(explorer), Some(folder)) = (state.explorer(), self.folder.as_ref()) else {
             return Vec::new();
         };
-        let generation = state.staged().0;
         let focus = folder
             .focused()
             .and_then(|ix| folder.entries(explorer).get(ix))
@@ -893,15 +889,13 @@ impl Gallery {
                 let entry = Entry::Child {
                     index: range.start + offset,
                     parent: folder.id,
-                    id,
-                    generation,
+                    node: explorer.tree().hold(id),
                 };
                 folder::details_row(
                     explorer,
                     &state_entity,
                     folder::DetailsRow {
                         id,
-                        generation,
                         columns,
                         focused: Some(id) == focus,
                     },
@@ -935,7 +929,7 @@ impl Gallery {
         let state = self.state.read(cx);
         let explorer = state.explorer()?;
         let tree = explorer.tree();
-        let generation = state.staged().0;
+        let node = tree.hold(id);
         let folder = self.folder.as_ref();
         let kind = folder.map(|_| tree.kind(id));
         let path: Arc<Path> = tree.abs_path(id).into();
@@ -953,10 +947,9 @@ impl Gallery {
             Some(f) => Entry::Child {
                 index,
                 parent: f.id,
-                id,
-                generation,
+                node,
             },
-            None => Entry::Checked(state.drawn_tile(id)),
+            None => Entry::Checked(node),
         };
         let menu_state = state_entity.clone();
         let check_state = state_entity;
@@ -983,7 +976,7 @@ impl Gallery {
             explorer.can_check(id),
             reveal_check,
             move |_, cx| {
-                check_state.update(cx, |s, cx| s.toggle_tile_check(generation, id, cx));
+                check_state.update(cx, |s, cx| s.toggle_tile_check(node, cx));
             },
         )
         .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
@@ -997,12 +990,11 @@ impl Gallery {
         })
         .at(at.0, at.1)
         .drag(
-            (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute()).then(|| {
-                crate::drag::DraggedItems::for_node(self.state.clone(), generation, id, false)
-            }),
+            (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute())
+                .then(|| crate::drag::DraggedItems::for_node(self.state.clone(), node, false)),
         )
         .context_menu(move |menu, _, cx| {
-            crate::context_menu::build_node_menu(menu, &menu_state, generation, id, None, cx)
+            crate::context_menu::build_node_menu(menu, &menu_state, node, None, cx)
         });
         let tile = if is_audio {
             let aud_path = Arc::clone(&path);
@@ -1369,12 +1361,11 @@ impl Gallery {
 
 #[derive(Clone, Copy)]
 enum Entry {
-    Checked(crate::state::DrawnTile),
+    Checked(HeldNode),
     Child {
         index: usize,
         parent: NodeId,
-        id: NodeId,
-        generation: u64,
+        node: HeldNode,
     },
 }
 
@@ -1802,7 +1793,8 @@ mod tests {
         view.update(cx, |view, cx| {
             let state = view.state().clone();
             state.update(cx, |state, cx| {
-                state.toggle_tile_check(state.staged().0, walk, cx);
+                let walk = state.explorer().unwrap().tree().hold(walk);
+                state.toggle_tile_check(walk, cx);
             });
         });
         cx.run_until_parked();

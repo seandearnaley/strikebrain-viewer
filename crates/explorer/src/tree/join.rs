@@ -10,7 +10,7 @@ use fixedbitset::FixedBitSet;
 
 use super::build::{Extensions, children_by_id};
 use super::names::NameArena;
-use super::{Folder, Kind, Tree, TreeError, to_u32};
+use super::{Folder, Kind, Tree, TreeError, next_stamp, to_u32};
 use crate::NodeId;
 use crate::bits::Ranks;
 
@@ -97,6 +97,7 @@ impl Tree {
         }
         let (child_start, child_ids) = children_by_id(&parent);
         Ok(Self {
+            stamp: next_stamp(),
             folders: folders.into_boxed_slice(),
             names,
             haystack,

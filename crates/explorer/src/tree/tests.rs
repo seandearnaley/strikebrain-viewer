@@ -306,6 +306,20 @@ pub(crate) fn tree_of(set: &BTreeMap<String, u64>) -> Tree {
     Tree::from_paths_with_sizes(&list).unwrap()
 }
 
+#[test]
+fn a_held_node_is_a_node_of_the_tree_it_was_held_in_alone() {
+    let paths = ["docs/a.md", "top.txt"];
+    let (tree, rescan) = (
+        Tree::from_paths(&paths).unwrap(),
+        Tree::from_paths(&paths).unwrap(),
+    );
+    let top = tree.find("top.txt").unwrap();
+    assert_eq!(tree.node(tree.hold(top)), Some(top));
+    assert_eq!(rescan.node(tree.hold(top)), None);
+    let joined = Tree::join(&[(&tree, NodeId::ROOT)]).unwrap();
+    assert_eq!(joined.node(tree.hold(top)), None);
+}
+
 fn is_ancestor_or_self(tree: &Tree, ancestor: NodeId, mut node: NodeId) -> bool {
     loop {
         if node == ancestor {

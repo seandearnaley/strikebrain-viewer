@@ -36,7 +36,7 @@ pub use storage::{
     StorageId, StorageKind, StorageNode, StorageProgress, StorageReport, StorageSlice, TopFile,
     format_storage_size, scan_storage, scan_storage_progressive,
 };
-pub use tree::{Kind, Tree, TreeError, compare_names};
+pub use tree::{HeldNode, Kind, Tree, TreeError, compare_names};
 
 /// Identifies one node of a scanned tree. Ids are positions in depth-first order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

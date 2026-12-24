@@ -1,7 +1,7 @@
 //! Checks and the stage: toggling, Select all and Clear, the file on the
 //! stage and moving through the gallery, and the presentation.
 
-use explorer::{Check, KindFilter, NodeId};
+use explorer::{Check, HeldNode, KindFilter, NodeId};
 use gpui_kit::Context;
 
 use super::history::Record;
@@ -78,32 +78,21 @@ impl AppState {
         self.checks_changed(before, cx);
     }
 
-    /// Toggles `id`'s check state from a context menu, guarded by tree generation.
-    pub(crate) fn toggle_check_node(
-        &mut self,
-        generation: u64,
-        id: NodeId,
-        cx: &mut Context<Self>,
-    ) {
-        if generation != self.tree_generation {
+    pub(crate) fn toggle_check_node(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        let Some(id) = self.on_screen(node) else {
             return;
-        }
+        };
         self.selection_anchor = Some(id);
         self.toggle_check(id, cx);
     }
 
-    /// Toggles `id`'s check state from a gallery or folder tile checkbox.
+    /// Toggles `node`'s check state from a gallery or folder tile checkbox.
     /// Inside Folder view, keeps the folder grid open so the user can check
     /// several items in place without leaving the folder.
-    pub(crate) fn toggle_tile_check(
-        &mut self,
-        generation: u64,
-        id: NodeId,
-        cx: &mut Context<Self>,
-    ) {
-        if generation != self.tree_generation {
+    pub(crate) fn toggle_tile_check(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        let Some(id) = self.on_screen(node) else {
             return;
-        }
+        };
         self.selection_anchor = Some(id);
         if self.view == super::StageView::Folder {
             let Some(explorer) = self.explorer.as_mut() else {
@@ -263,11 +252,11 @@ impl AppState {
     }
 
     /// Opens an entry from a folder listing or breadcrumb and reveals it in
-    /// the sidebar. The generation guards callbacks from a replaced tree.
-    pub(crate) fn navigate(&mut self, generation: u64, id: NodeId, cx: &mut Context<Self>) {
-        if generation != self.tree_generation {
+    /// the sidebar.
+    pub(crate) fn navigate(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        let Some(id) = self.on_screen(node) else {
             return;
-        }
+        };
         self.use_browsed_row(id);
         self.reveal(id, cx);
         self.show_browser_entry(id, Record::Add, cx);
