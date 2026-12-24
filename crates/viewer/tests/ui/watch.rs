@@ -96,6 +96,22 @@ async fn settled(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
     }
 }
 
+/// Settles with nothing older still to come: events arrive in order, even the
+/// late ones of the fixture's own writes, so a marker's comes after them.
+async fn caught_up(cx: &mut TestAppContext, view: &Entity<AppView>, dirs: &[&Path]) -> u64 {
+    const MARKER: &str = "marker.txt";
+    settled(cx, view).await;
+    for dir in dirs {
+        write(dir, MARKER, "");
+    }
+    until(cx, "a marker shows in every folder", |cx| {
+        let shown = paths(cx, view);
+        shown.iter().filter(|path| *path == MARKER).count() == dirs.len()
+    })
+    .await;
+    settled(cx, view).await
+}
+
 #[gpui_kit::test]
 async fn files_created_deleted_renamed_and_changed_on_disk_show(cx: &mut TestAppContext) {
     let dir = folder(&[
@@ -165,9 +181,7 @@ async fn files_created_deleted_renamed_and_changed_on_disk_show(cx: &mut TestApp
 async fn a_change_rescans_only_the_folder_it_is_in(cx: &mut TestAppContext) {
     let (one, two) = (folder(&[("a.txt", "a")]), folder(&[("b.txt", "b")]));
     let (_, view) = open_watching_all(cx, &[one.path(), two.path()]);
-    // One scan per folder, and maybe a rescan if a watcher hears the
-    // fixture's own writes: what counts is what follows.
-    let scans = settled(cx, &view).await;
+    let scans = caught_up(cx, &view, &[one.path(), two.path()]).await;
     assert!(scans >= 2, "one scan per folder");
 
     write(two.path(), "new.txt", "n");
@@ -231,7 +245,7 @@ async fn a_busy_folder_the_ignore_rules_hide_never_rescans(cx: &mut TestAppConte
         ("target/.keep", ""),
     ]);
     let (_, view) = open_watching(cx, dir.path());
-    let scans = settled(cx, &view).await;
+    let scans = caught_up(cx, &view, &[dir.path()]).await;
 
     // A build: 400 files written and rewritten under target/ over about a
     // second, and a log at the top.
