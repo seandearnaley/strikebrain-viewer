@@ -110,7 +110,7 @@ impl Seen {
 #[derive(Clone, Debug, PartialEq)]
 struct GroupedFrom {
     items: (u64, u64),
-    folder: Option<(NodeId, folder::Options)>,
+    folder: Option<(HeldNode, folder::Options)>,
     sort: Sort,
     centroids: u64,
     mode: ResultGrouping,
@@ -216,10 +216,10 @@ pub(crate) struct Gallery {
     reveal: bool,
     /// The focus ring shows: after a key press, until a pointer press.
     ring: bool,
-    /// Tile currently under the pointer, for quiet hover checkboxes.
-    hovered: Option<NodeId>,
-    /// Active hover-scrubbing `(tile_id, frame_index)` for video contact strips.
-    scrub: Option<(NodeId, usize)>,
+    /// Which tile's element the pointer is over, by [`HeldNode::index`].
+    hovered_tile: Option<usize>,
+    /// Active hover-scrubbing `(hovered_tile, frame_index)` for video contact strips.
+    scrub: Option<(usize, usize)>,
     /// Tile density slider state, synced with `AppState::tile_size`.
     density: Entity<SliderState>,
     /// The rows of tiles the last frame built.
@@ -238,7 +238,7 @@ pub(crate) struct Gallery {
     search_profile: crate::ModelProfile,
     groups: Groups,
     /// The items the groups were found among, in the ungrouped order.
-    grouped_items: Vec<NodeId>,
+    grouped_items: Vec<HeldNode>,
     grouped_from: Option<GroupedFrom>,
     group_task: Option<Task<()>>,
     centroids: Arc<HashMap<PathBuf, CentroidItem>>,
@@ -329,7 +329,7 @@ impl Gallery {
             grid: None,
             reveal: true,
             ring: false,
-            hovered: None,
+            hovered_tile: None,
             scrub: None,
             density,
             drawn: 0..0,
@@ -452,13 +452,18 @@ impl Gallery {
             return;
         };
         let (tree, checks) = state.gallery_version();
+        let folder = self
+            .folder
+            .as_ref()
+            .and_then(|folder| explorer.tree().node(folder.node));
         let from = GroupedFrom {
             // What is checked is not a matter of what a folder holds.
             items: (tree, if self.folder.is_some() { 0 } else { checks }),
             folder: self
                 .folder
                 .as_ref()
-                .map(|folder| (folder.id, folder::Options::new(explorer, folder.id))),
+                .zip(folder)
+                .map(|(folder, id)| (folder.node, folder::Options::new(explorer, id))),
             sort: state.sort(),
             centroids: self.centroid_loads,
             mode: self.groups.mode(),
@@ -470,8 +475,11 @@ impl Gallery {
             was.items.0 == from.items.0
                 && was.folder.map(|(id, _)| id) == from.folder.map(|(id, _)| id)
         });
-        let items: Vec<NodeId> = Items::new(explorer, self.folder.as_ref()).from(0).collect();
         let tree = Arc::clone(explorer.tree());
+        let items: Vec<HeldNode> = Items::new(explorer, self.folder.as_ref())
+            .from(0)
+            .map(|id| tree.hold(id))
+            .collect();
         let (centroids, mode) = (Arc::clone(&self.centroids), from.mode);
         self.grouped_from = Some(from.clone());
         if !same_place {
@@ -480,7 +488,11 @@ impl Gallery {
         self.group_task = Some(cx.spawn(async move |this, cx| {
             let (items, found) = cx
                 .background_spawn(async move {
-                    let paths: Vec<PathBuf> = items.iter().map(|&id| tree.abs_path(id)).collect();
+                    let path = |id| tree.abs_path(id);
+                    let paths: Vec<PathBuf> = items
+                        .iter()
+                        .map(|&node| tree.node(node).map_or_default(path))
+                        .collect();
                     let found = Arrangement::find(mode, &paths, &centroids);
                     (items, found)
                 })
@@ -507,11 +519,13 @@ impl Gallery {
     /// The place, among the items grouped, of the tile with focus. The items
     /// may have changed since: it goes by the file.
     fn focused_item(&self, state: &AppState) -> Option<usize> {
+        let explorer = state.explorer()?;
         let id = match &self.folder {
-            Some(folder) => *folder.entries(state.explorer()?).get(folder.focused()?)?,
+            Some(folder) => folder.entries(explorer).get(folder.focused()?)?,
             None => state.tile()?,
         };
-        self.grouped_items.iter().position(|&item| item == id)
+        let node = explorer.tree().hold(id);
+        self.grouped_items.iter().position(|&item| item == node)
     }
 
     /// The tile with focus, by its place in the ungrouped order.
@@ -525,27 +539,27 @@ impl Gallery {
         }
     }
 
-    fn hover(&mut self, id: NodeId, hovered: bool, cx: &mut Context<Self>) {
-        let now = match (hovered, self.hovered) {
-            (true, _) => Some(id),
-            (false, Some(was)) if was == id => None,
+    fn hover(&mut self, tile: usize, hovered: bool, cx: &mut Context<Self>) {
+        let now = match (hovered, self.hovered_tile) {
+            (true, _) => Some(tile),
+            (false, Some(was)) if was == tile => None,
             (false, other) => other,
         };
-        let scrub_cleared = if !hovered && self.scrub.is_some_and(|(n, _)| n == id) {
+        let scrub_cleared = if !hovered && self.scrub.is_some_and(|(n, _)| n == tile) {
             self.scrub = None;
             true
         } else {
             false
         };
-        if now != self.hovered || scrub_cleared {
-            self.hovered = now;
+        if now != self.hovered_tile || scrub_cleared {
+            self.hovered_tile = now;
             cx.notify();
         }
     }
 
-    fn scrub_video(&mut self, id: NodeId, frame_idx: usize, cx: &mut Context<Self>) {
-        if self.scrub != Some((id, frame_idx)) {
-            self.scrub = Some((id, frame_idx));
+    fn scrub_video(&mut self, tile: usize, frame_idx: usize, cx: &mut Context<Self>) {
+        if self.scrub != Some((tile, frame_idx)) {
+            self.scrub = Some((tile, frame_idx));
             cx.notify();
         }
     }
@@ -577,11 +591,10 @@ impl Gallery {
         let state = self.state.read(cx);
         let mut same = false;
         self.folder = state
-            .explorer()
-            .zip(state.current())
+            .current_node()
             .filter(|_| state.stage_view() == StageView::Folder)
             .map(|(e, id)| {
-                let mut folder = Folder::new(e, id, state.staged().0);
+                let mut folder = Folder::new(e, id);
                 same = self
                     .folder
                     .as_ref()
@@ -590,7 +603,7 @@ impl Gallery {
                     && previous.0 == state.staged().0
                     && let Some(child) = previous.1
                     && e.tree().parent(child) == Some(id)
-                    && let Some(ix) = folder.entries(e).iter().position(|&entry| entry == child)
+                    && let Some(ix) = folder.entries(e).position(child)
                 {
                     folder.focus(ix, e);
                 }
@@ -611,7 +624,7 @@ impl Gallery {
                 .folder
                 .as_ref()
                 .zip(state.explorer())
-                .is_some_and(|(f, e)| f.entries(e).is_empty())
+                .is_some_and(|(f, e)| f.entries(e).len() == 0)
         {
             for load in self.loading.values() {
                 load.stop.store(true, Ordering::Relaxed);
@@ -695,17 +708,23 @@ impl Gallery {
 
     /// Gives focus to this one of the items grouped, if it is still there.
     fn focus_item(&mut self, item: usize, cx: &mut Context<Self>) {
-        let Some(&id) = self.grouped_items.get(item) else {
+        let Some(&node) = self.grouped_items.get(item) else {
             return;
         };
         if let Some(folder) = &mut self.folder {
             if let Some(e) = self.state.read(cx).explorer()
-                && let Some(place) = folder.entries(e).iter().position(|&entry| entry == id)
+                && let Some(id) = e.tree().node(node)
+                && let Some(place) = folder.entries(e).position(id)
             {
                 folder.focus(place, e);
             }
         } else {
-            self.state.update(cx, |state, cx| state.focus_tile(id, cx));
+            self.state.update(cx, |state, cx| {
+                let id = state.explorer().and_then(|e| e.tree().node(node));
+                if let Some(id) = id {
+                    state.focus_tile(id, cx);
+                }
+            });
         }
     }
 
@@ -740,7 +759,7 @@ impl Gallery {
         if let Some(folder) = &self.folder {
             let node = state.explorer().and_then(|e| {
                 let id = folder.entries(e).get(folder.focused().unwrap_or(0))?;
-                Some(e.tree().hold(*id))
+                Some(e.tree().hold(id))
             });
             if let Some(node) = node {
                 self.state.update(cx, |state, cx| state.navigate(node, cx));
@@ -779,10 +798,7 @@ impl Gallery {
                     return;
                 };
                 let id = e.tree().node(node);
-                if folder.id != parent
-                    || id.is_none()
-                    || folder.entries(e).get(index) != id.as_ref()
-                {
+                if folder.node != parent || id.is_none() || folder.entries(e).get(index) != id {
                     return;
                 }
                 folder.focus(index, e);
@@ -878,8 +894,7 @@ impl Gallery {
         };
         let focus = folder
             .focused()
-            .and_then(|ix| folder.entries(explorer).get(ix))
-            .copied();
+            .and_then(|ix| folder.entries(explorer).get(ix));
         let columns = Columns::for_width(grid.tile.width, window.rem_size());
         Items::new(explorer, Some(folder))
             .from(range.start * grid.columns)
@@ -888,7 +903,7 @@ impl Gallery {
             .map(|(offset, id)| {
                 let entry = Entry::Child {
                     index: range.start + offset,
-                    parent: folder.id,
+                    parent: folder.node,
                     node: explorer.tree().hold(id),
                 };
                 folder::details_row(
@@ -909,7 +924,7 @@ impl Gallery {
             .collect()
     }
 
-    /// The tile of `id`, the item at the ungrouped place `index`, drawn at
+    /// The tile of `node`, the item at the ungrouped place `index`, drawn at
     /// the row and column `at`.
     #[expect(
         clippy::too_many_arguments,
@@ -917,19 +932,20 @@ impl Gallery {
     )]
     fn build_tile(
         &mut self,
-        id: NodeId,
+        node: HeldNode,
         index: usize,
         at: (usize, usize),
         grid: Grid,
         ring: bool,
-        focus: Option<NodeId>,
+        focus: Option<HeldNode>,
         cx: &Context<Self>,
     ) -> Option<Tile> {
         let state_entity = self.state.clone();
         let state = self.state.read(cx);
         let explorer = state.explorer()?;
         let tree = explorer.tree();
-        let node = tree.hold(id);
+        let id = tree.node(node)?;
+        let ix = id.index();
         let folder = self.folder.as_ref();
         let kind = folder.map(|_| tree.kind(id));
         let path: Arc<Path> = tree.abs_path(id).into();
@@ -942,11 +958,11 @@ impl Gallery {
             && (!tree.is_partial(id) || !tree.children(id).is_empty()))
         .then(|| tree.children(id).len());
         let reveal_check =
-            self.hovered == Some(id) || (folder.is_some() && state.selected_count() > 0);
+            self.hovered_tile == Some(ix) || (folder.is_some() && state.selected_count() > 0);
         let entry = match folder {
             Some(f) => Entry::Child {
                 index,
-                parent: f.id,
+                parent: f.node,
                 node,
             },
             None => Entry::Checked(node),
@@ -959,7 +975,7 @@ impl Gallery {
         let is_video = matches!(look, Some(thumbs::Look::Video { .. }));
         let playing_this = is_audio && self.audio_engine.is_playing_path(&path);
         let tile = Tile::new(
-            id,
+            ix,
             tree.name(id),
             tree.extension(id),
             grid.tile,
@@ -980,10 +996,10 @@ impl Gallery {
             },
         )
         .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
-            this.hover(id, *entered, cx);
+            this.hover(ix, *entered, cx);
         }))
-        .current(state.current() == Some(id) || (folder.is_some() && focus == Some(id)))
-        .focus(match (focus == Some(id), ring) {
+        .current(state.current() == Some(id) || (folder.is_some() && focus == Some(node)))
+        .focus(match (focus == Some(node), ring) {
             (false, _) => Focus::Elsewhere,
             (true, false) => Focus::Here,
             (true, true) => Focus::Ringed,
@@ -1008,11 +1024,13 @@ impl Gallery {
             tile
         };
         let tile = if is_video {
-            let scrub_idx = self.scrub.and_then(|(n, ix)| (n == id).then_some(ix));
+            let scrub_idx = self
+                .scrub
+                .and_then(|(tile, frame)| (tile == ix).then_some(frame));
             let gallery_weak = cx.weak_entity();
             tile.scrub(scrub_idx, move |frame_idx, _, cx| {
                 drop(gallery_weak.update(cx, |this, cx| {
-                    this.scrub_video(id, frame_idx, cx);
+                    this.scrub_video(ix, frame_idx, cx);
                 }));
             })
         } else {
@@ -1082,7 +1100,7 @@ impl Gallery {
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let first = range.start * grid.columns;
-        let ids: Vec<NodeId> = {
+        let nodes: Vec<HeldNode> = {
             let state = self.state.read(cx);
             let Some(explorer) = state.explorer() else {
                 return Vec::new();
@@ -1090,16 +1108,17 @@ impl Gallery {
             Items::new(explorer, self.folder.as_ref())
                 .from(first)
                 .take(range.len() * grid.columns)
+                .map(|id| explorer.tree().hold(id))
                 .collect()
         };
         let (focus, ring) = self.focus_drawn(window, cx);
-        let mut files = (first..).zip(ids);
+        let mut files = (first..).zip(nodes);
         range
             .map(|row| {
                 let tiles: Vec<Tile> = (0..grid.columns)
                     .map_while(|column| Some((column, files.next()?)))
-                    .filter_map(|(column, (index, id))| {
-                        self.build_tile(id, index, (row, column), grid, ring, focus, cx)
+                    .filter_map(|(column, (index, node))| {
+                        self.build_tile(node, index, (row, column), grid, ring, focus, cx)
                     })
                     .collect();
                 tile_row(row, grid, tiles)
@@ -1108,12 +1127,15 @@ impl Gallery {
     }
 
     /// The file whose tile has focus, and whether it shows the ring.
-    fn focus_drawn(&self, window: &Window, cx: &App) -> (Option<NodeId>, bool) {
+    fn focus_drawn(&self, window: &Window, cx: &App) -> (Option<HeldNode>, bool) {
         let state = self.state.read(cx);
-        let focus = match (&self.folder, state.explorer()) {
-            (Some(f), Some(e)) => f.focused().and_then(|ix| f.entries(e).get(ix)).copied(),
-            _ => state.tile(),
-        };
+        let focus = state.explorer().and_then(|e| {
+            let id = match &self.folder {
+                Some(f) => f.entries(e).get(f.focused()?)?,
+                None => state.tile()?,
+            };
+            Some(e.tree().hold(id))
+        });
         (focus, self.ring && self.focus.is_focused(window))
     }
 
@@ -1185,9 +1207,9 @@ impl Gallery {
                     .iter()
                     .enumerate()
                     .filter_map(|(column, slot)| {
-                        let id = *self.grouped_items.get(slot.item)?;
+                        let node = *self.grouped_items.get(slot.item)?;
                         let tile =
-                            self.build_tile(id, slot.item, (row, column), grid, ring, focus, cx)?;
+                            self.build_tile(node, slot.item, (row, column), grid, ring, focus, cx)?;
                         Some(Self::in_stack(tile, slot, cx))
                     })
                     .collect();
@@ -1264,7 +1286,7 @@ impl Gallery {
         let ids: Vec<NodeId> = if let Some(layout) = self.grouped_layout(state) {
             layout
                 .slots_around(self.drawn.clone())
-                .filter_map(|slot| self.grouped_items.get(slot.item).copied())
+                .filter_map(|slot| explorer.tree().node(*self.grouped_items.get(slot.item)?))
                 .collect()
         } else {
             let items = Items::new(explorer, self.folder.as_ref());
@@ -1364,7 +1386,7 @@ enum Entry {
     Checked(HeldNode),
     Child {
         index: usize,
-        parent: NodeId,
+        parent: HeldNode,
         node: HeldNode,
     },
 }
@@ -1373,7 +1395,7 @@ enum Entry {
 /// or walking offscreen siblings to find the first row of the viewport.
 enum Items<'a> {
     Checked(&'a Explorer),
-    Children(&'a [NodeId]),
+    Children(folder::Entries<'a>),
 }
 
 impl<'a> Items<'a> {
@@ -1383,13 +1405,13 @@ impl<'a> Items<'a> {
     fn len(&self) -> usize {
         match self {
             Self::Checked(e) => e.gallery_len(),
-            Self::Children(ids) => ids.len(),
+            Self::Children(entries) => entries.len(),
         }
     }
-    fn from(&self, start: usize) -> Box<dyn Iterator<Item = NodeId> + '_> {
+    fn from(&self, start: usize) -> Box<dyn Iterator<Item = NodeId> + 'a> {
         match self {
             Self::Checked(e) => Box::new(e.gallery_from(start)),
-            Self::Children(ids) => Box::new(ids.get(start..).unwrap_or_default().iter().copied()),
+            Self::Children(entries) => Box::new(entries.from(start)),
         }
     }
 }
@@ -1450,10 +1472,11 @@ impl Gallery {
         let tiles = state
             .explorer()
             .map_or(0, |e| Items::new(e, folder.map(|(f, _)| f)).len());
-        let options = folder.map(|(f, e)| folder::Options::new(e, f.id));
-        let folder_bar = folder.map(|(f, e)| folder::FolderToolbar {
+        let folder_id = folder.and_then(|(f, e)| Some((e, e.tree().node(f.node)?)));
+        let options = folder_id.map(|(e, id)| folder::Options::new(e, id));
+        let folder_bar = folder_id.map(|(e, id)| folder::FolderToolbar {
             layout: folder_layout,
-            total: e.children(f.id).len(),
+            total: e.children(id).len(),
             filtered: e.is_filter_active(),
         });
         let list = folder.is_some() && folder_layout == FolderLayout::List;
@@ -1675,7 +1698,8 @@ mod tests {
         cx.read_entity(gallery, |g, cx| {
             let state = g.state.read(cx);
             let tree = state.explorer().unwrap().tree();
-            tree.name(g.grouped_items[slot.item]).to_owned()
+            tree.name(tree.node(g.grouped_items[slot.item]).unwrap())
+                .to_owned()
         })
     }
 
@@ -1849,6 +1873,36 @@ mod tests {
         cx.read_entity(&view, |v, cx| {
             assert_eq!(v.state().read(cx).current(), Some(mix));
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_key_between_a_rescan_and_its_frame_opens_the_tile_with_focus(cx: &mut TestAppContext) {
+        let seeded = seed(3);
+        let (handle, view, gallery) = open_grouped(cx, &seeded, ResultGrouping::Stacks);
+        drawn_slots(cx, handle, &gallery);
+        gallery.update(cx, |g, cx| g.move_focus(TileMotion::First, cx));
+        std::fs::write(seeded.root.join("aaa.txt"), "").unwrap();
+        let state = cx.read_entity(&view, |v, _| v.state().clone());
+        let first = |state: &AppState| {
+            let explorer = state.explorer().unwrap();
+            let tree = explorer.tree();
+            let folder = tree.folders().next().unwrap();
+            tree.name(tree.children(folder)[0]).to_owned()
+        };
+        let pressed = Rc::new(std::cell::Cell::new(false));
+        let press = Rc::clone(&pressed);
+        let _key = cx.update(|cx| {
+            cx.observe(&state, move |state, cx| {
+                if first(state.read(cx)) == "aaa.txt" && !press.replace(true) {
+                    gallery.update(cx, Gallery::open_focused);
+                }
+            })
+        });
+        cx.update(|cx| state.update(cx, AppState::refresh));
+        cx.run_until_parked();
+        assert!(pressed.get(), "the new tree landed");
+        let title = cx.read_entity(&state, |state, _| state.stage_title());
+        assert_eq!(title.as_deref(), Some("beach_000.png"));
     }
 
     #[gpui_kit::test]

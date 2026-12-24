@@ -14,7 +14,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
 use explorer::{
-    Kind, KindFilter, NodeId, Tree, compare_names, is_audio_extension, is_binary_extension,
+    HeldNode, Kind, KindFilter, Tree, compare_names, is_audio_extension, is_binary_extension,
     is_image_extension, is_video_extension,
 };
 use rusqlite::{Connection, OpenFlags, Transaction, params};
@@ -199,9 +199,7 @@ struct ScopeOverlay {
 /// files in an in-memory SQLite FTS5 table with zero disk writes.
 pub(crate) struct MemoryFts {
     scopes: HashMap<(PathBuf, PathBuf), ScopeOverlay>,
-    // Node IDs are stable for this reader's tree generation, even across
-    // overlapping scopes or vector commits that invalidate the FTS overlay.
-    kinds: HashMap<NodeId, MediaKind>,
+    kinds: HashMap<HeldNode, MediaKind>,
 }
 
 impl MemoryFts {
@@ -212,8 +210,8 @@ impl MemoryFts {
         }
     }
 
-    pub(super) fn classify(&mut self, id: NodeId, path: &Path) -> MediaKind {
-        *self.kinds.entry(id).or_insert_with(|| {
+    pub(super) fn classify(&mut self, node: HeldNode, path: &Path) -> MediaKind {
+        *self.kinds.entry(node).or_insert_with(|| {
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -308,11 +306,11 @@ impl MemoryFts {
                 && (size, stamp) == (old_size, old_stamp)
                 && meta.len() <= document_limit(kind)
             {
-                self.kinds.insert(id, kind);
+                self.kinds.insert(tree.hold(id), kind);
                 valid_disk.insert(rel_key.to_owned());
                 continue;
             }
-            let media = self.classify(id, &abs);
+            let media = self.classify(tree.hold(id), &abs);
             if media == MediaKind::Image
                 || (media == MediaKind::Text && is_binary_extension(tree.extension(id)))
             {

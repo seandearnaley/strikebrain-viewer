@@ -5,7 +5,9 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use explorer::{Direction, Explorer, Kind, NodeId, Query, Sort, SortKey, format_size};
+use explorer::{
+    Direction, Explorer, HeldNode, Kind, NodeId, Query, Sort, SortKey, Tree, format_size,
+};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -39,25 +41,23 @@ impl Options {
 }
 
 pub(super) struct Folder {
-    pub(super) id: NodeId,
-    generation: u64,
+    pub(super) node: HeldNode,
     path: PathBuf,
-    filtered: Option<Vec<NodeId>>,
+    filtered: Option<Vec<HeldNode>>,
     focus: Option<(usize, String)>,
 }
 
 impl Folder {
-    pub(super) fn new(e: &Explorer, id: NodeId, generation: u64) -> Self {
+    pub(super) fn new(e: &Explorer, id: NodeId) -> Self {
         let filtered = e.is_filter_active().then(|| {
             e.children(id)
                 .iter()
-                .copied()
-                .filter(|&child| e.visibility().is_visible(child))
+                .filter(|&&child| e.visibility().is_visible(child))
+                .map(|&child| e.tree().hold(child))
                 .collect()
         });
         Self {
-            id,
-            generation,
+            node: e.tree().hold(id),
             path: e.tree().abs_path(id),
             filtered,
             focus: None,
@@ -66,21 +66,27 @@ impl Folder {
 
     pub(super) fn is_current(&self, state: &AppState) -> bool {
         state.stage_view() == crate::StageView::Folder
-            && state.staged() == (self.generation, Some(self.id))
+            && state
+                .current_node()
+                .is_some_and(|(e, id)| e.tree().node(self.node) == Some(id))
     }
 
-    pub(super) fn entries<'a>(&'a self, e: &'a Explorer) -> &'a [NodeId] {
-        self.filtered
-            .as_deref()
-            .unwrap_or_else(|| e.children(self.id))
+    pub(super) fn entries<'a>(&'a self, e: &'a Explorer) -> Entries<'a> {
+        match (e.tree().node(self.node), &self.filtered) {
+            (None, _) => Entries::All(&[]),
+            (Some(_), Some(shown)) => Entries::Filtered(e.tree(), shown),
+            (Some(id), None) => Entries::All(e.children(id)),
+        }
     }
 
     pub(super) fn empty_label(&self, e: &Explorer) -> &'static str {
-        if e.tree().kind(self.id) == Kind::Unreadable {
+        let tree = e.tree();
+        let id = tree.node(self.node);
+        if id.is_some_and(|id| tree.kind(id) == Kind::Unreadable) {
             "Folder unavailable"
-        } else if e.tree().is_partial(self.id) {
+        } else if id.is_some_and(|id| tree.is_partial(id)) {
             "Reading folder…"
-        } else if self.filtered.is_some() && !e.children(self.id).is_empty() {
+        } else if self.filtered.is_some() && id.is_some_and(|id| !e.children(id).is_empty()) {
             "No matching items"
         } else {
             "Empty folder"
@@ -93,11 +99,11 @@ impl Folder {
             return false;
         }
         if let Some((_, name)) = &previous.focus {
-            self.focus = self
+            let ix = self
                 .entries(e)
-                .iter()
-                .position(|&id| e.tree().name(id) == name)
-                .map(|ix| (ix, name.clone()));
+                .from(0)
+                .position(|id| e.tree().name(id) == name);
+            self.focus = ix.map(|ix| (ix, name.clone()));
         }
         true
     }
@@ -110,7 +116,37 @@ impl Folder {
         self.focus = self
             .entries(e)
             .get(ix)
-            .map(|&id| (ix, e.tree().name(id).to_owned()));
+            .map(|id| (ix, e.tree().name(id).to_owned()));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Entries<'a> {
+    All(&'a [NodeId]),
+    Filtered(&'a Tree, &'a [HeldNode]),
+}
+
+impl Entries<'_> {
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::All(ids) => ids.len(),
+            Self::Filtered(_, shown) => shown.len(),
+        }
+    }
+
+    pub(super) fn get(self, ix: usize) -> Option<NodeId> {
+        match self {
+            Self::All(ids) => ids.get(ix).copied(),
+            Self::Filtered(tree, shown) => tree.node(*shown.get(ix)?),
+        }
+    }
+
+    pub(super) fn from(self, start: usize) -> impl Iterator<Item = NodeId> {
+        (start..self.len()).map_while(move |ix| self.get(ix))
+    }
+
+    pub(super) fn position(self, id: NodeId) -> Option<usize> {
+        self.from(0).position(|entry| entry == id)
     }
 }
 

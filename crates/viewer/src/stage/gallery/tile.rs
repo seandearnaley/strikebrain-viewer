@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use explorer::{Check, Kind, NodeId};
+use explorer::{Check, Kind};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
@@ -78,7 +78,7 @@ enum TileStackRole {
 /// One tile, built fresh each frame.
 #[derive(IntoElement)]
 pub(crate) struct Tile {
-    id: NodeId,
+    index: usize,
     name: SharedString,
     /// The extension, for the kind's icon.
     ext: SharedString,
@@ -107,14 +107,14 @@ pub(crate) struct Tile {
 
 impl Tile {
     pub(crate) fn new(
-        id: NodeId,
+        index: usize,
         name: &str,
         ext: &str,
         size: Size<Pixels>,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
-            id,
+            index,
             name: name.to_owned().into(),
             ext: ext.to_owned().into(),
             look: None,
@@ -326,7 +326,7 @@ impl Tile {
                         format!("{n} items").into()
                     };
                     div()
-                        .id(("folder-count", self.id.index()))
+                        .id(("folder-count", self.index))
                         .test_support()
                         .role(Role::Label)
                         .aria_label(label.clone())
@@ -401,7 +401,7 @@ impl Tile {
                 .top_2()
                 .right_2()
                 .child(
-                    Checkbox::new(("tile-check", self.id.index()))
+                    Checkbox::new(("tile-check", self.index))
                         .state(state)
                         .tab_stop(false)
                         .accessibility_label(format!("Select {}", self.name))
@@ -598,7 +598,7 @@ impl Tile {
         };
         Some(
             div()
-                .id(("tile-audition", self.id.index()))
+                .id(("tile-audition", self.index))
                 .test_support()
                 .role(Role::Button)
                 .aria_label(label)
@@ -777,7 +777,7 @@ impl RenderOnce for Tile {
                 } else {
                     "tile"
                 },
-                self.id.index(),
+                self.index,
             ))
             .test_support()
             .role(Role::GridCell)
