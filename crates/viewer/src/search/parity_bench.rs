@@ -1,16 +1,17 @@
-//! Paired BF16 vs. Balanced (Q8) retrieval quality, latency, and throughput
-//! benchmark gate (`ENG-14`).
+//! Paired BF16 vs. Balanced (Q8) retrieval quality, latency, throughput, and
+//! worker RSS benchmark gate.
 //!
-//! Normal `just check` runs the deterministic metric unit tests only.
-//! Run the full real-model gate locally via:
-//! `STRIKEBRAIN_VIEWER_SEARCH_DIR=<store> cargo test --release -p viewer --lib parity_bench::paired_bf16_vs_q8_benchmark_gate -- --ignored --nocapture`
+//! Normal `just check` runs the deterministic metric and probe unit tests only.
+//! Run the full real-model gate locally via `just bench-models <store>`.
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use anyhow::{Context as _, Result, ensure};
 use explorer::{KindFilter, ScanOptions};
 use image::{ImageBuffer, Rgb, RgbImage};
 
@@ -545,8 +546,67 @@ fn synth_audio_probes(audios: &[(&'static str, Vec<f32>)]) -> Vec<(&'static str,
         .collect()
 }
 
+/// Minimum BF16 / Q8 `llama-server` resident memory ratio required by the gate.
+const MIN_WORKER_RSS_REDUCTION: f64 = 1.5;
+
+fn parse_positive_u64(raw: &str, label: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    let value: u64 = trimmed
+        .parse()
+        .with_context(|| format!("Parse {label} from {trimmed:?}"))?;
+    ensure!(value > 0, "{label} must be positive");
+    Ok(value)
+}
+
+#[cfg(unix)]
+fn process_resident_bytes(pid: u32) -> Result<u64> {
+    let output = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Run ps to measure llama-server RSS")?;
+    ensure!(
+        output.status.success(),
+        "ps exited with {} for pid {pid}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let kib = parse_positive_u64(&String::from_utf8_lossy(&output.stdout), "ps rss KiB")?;
+    kib.checked_mul(1024)
+        .context("ps rss KiB overflowed byte count")
+}
+
+#[cfg(windows)]
+fn process_resident_bytes(pid: u32) -> Result<u64> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("(Get-Process -Id {pid}).WorkingSet64"),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Run PowerShell to measure llama-server WorkingSet64")?;
+    ensure!(
+        output.status.success(),
+        "PowerShell exited with {} for pid {pid}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    parse_positive_u64(
+        &String::from_utf8_lossy(&output.stdout),
+        "process WorkingSet64",
+    )
+}
+
 struct ProfileRun {
     load_ms: f64,
+    worker_rss_bytes: u64,
     query_latencies_ms: Vec<f64>,
     doc_batch_ms: f64,
     doc_bytes: usize,
@@ -656,8 +716,15 @@ fn run_profile(
         None
     };
 
+    let worker_pid = backend
+        .worker_pid()
+        .expect("llama-server worker process must report its PID");
+    let worker_rss_bytes =
+        process_resident_bytes(worker_pid).expect("measure llama-server resident memory");
+
     ProfileRun {
         load_ms,
+        worker_rss_bytes,
         query_latencies_ms,
         doc_batch_ms,
         doc_bytes,
@@ -809,6 +876,17 @@ fn paired_bf16_vs_q8_benchmark_gate() {
         .collect();
     let mean_img_cos = img_cos.iter().sum::<f32>() / img_cos.len() as f32;
     let min_img_cos = img_cos.iter().copied().fold(f32::INFINITY, f32::min);
+
+    let audio_cos: Vec<f32> = bf16
+        .audio_vecs
+        .iter()
+        .filter_map(|(k, v_bf16)| q8.audio_vecs.get(k).map(|v_q8| cosine(v_bf16, v_q8)))
+        .collect();
+    let audio_cos_stats = (!audio_cos.is_empty()).then(|| {
+        let mean = audio_cos.iter().sum::<f32>() / audio_cos.len() as f32;
+        let min = audio_cos.iter().copied().fold(f32::INFINITY, f32::min);
+        (mean, min)
+    });
 
     // 2. Semantic-only and Hybrid RRF Retrieval Evaluation (Text + Image)
     let mut bf16_corpus = bf16.doc_vecs.clone();
@@ -1021,10 +1099,22 @@ fn paired_bf16_vs_q8_benchmark_gate() {
     let q8_docs_s = DOCS.len() as f64 / (q8.doc_batch_ms / 1000.0);
     let bf_kb_s = (bf16.doc_bytes as f64 / 1024.0) / (bf16.doc_batch_ms / 1000.0);
     let q8_kb_s = (q8.doc_bytes as f64 / 1024.0) / (q8.doc_batch_ms / 1000.0);
+    let bf_rss_mib = bf16.worker_rss_bytes as f64 / (1024.0 * 1024.0);
+    let q8_rss_mib = q8.worker_rss_bytes as f64 / (1024.0 * 1024.0);
+    let worker_rss_ratio = bf16.worker_rss_bytes as f64 / q8.worker_rss_bytes as f64;
 
-    println!("\n=== ENG-14 Paired BF16 vs. Balanced (Q8) Benchmark Gate ===");
+    println!("\n=== Paired BF16 vs. Balanced (Q8) Benchmark Gate ===");
     println!(
         "Cosine parity: text mean={mean_text_cos:.5} (min={min_text_cos:.5}), image mean={mean_img_cos:.5} (min={min_img_cos:.5})"
+    );
+    if let Some((mean_audio_cos, min_audio_cos)) = audio_cos_stats {
+        println!(
+            "Audio parity:  mean={mean_audio_cos:.5} (min={min_audio_cos:.5}, n={})",
+            audio_cos.len()
+        );
+    }
+    println!(
+        "Worker RSS:    BF16={bf_rss_mib:.1} MiB | Q8={q8_rss_mib:.1} MiB | reduction={worker_rss_ratio:.2}x (gate >= {MIN_WORKER_RSS_REDUCTION:.2}x)"
     );
     println!(
         "Text Semantic:   BF16 NDCG@10={:.4} Rec@10={:.4} | Q8 NDCG@10={:.4} Rec@10={:.4}",
@@ -1074,12 +1164,17 @@ fn paired_bf16_vs_q8_benchmark_gate() {
             "min_text_cosine": min_text_cos,
             "mean_image_cosine": mean_img_cos,
             "min_image_cosine": min_img_cos,
+            "mean_audio_cosine": audio_cos_stats.map(|(m, _)| m),
+            "min_audio_cosine": audio_cos_stats.map(|(_, m)| m),
+            "worker_rss_ratio": worker_rss_ratio,
             "bf16": {
                 "load_ms": bf16.load_ms,
+                "worker_rss_bytes": bf16.worker_rss_bytes,
                 "query_p50_ms": bf_p50,
                 "query_p95_ms": bf_p95,
                 "docs_per_sec": bf_docs_s,
                 "image_ms_avg": bf16.image_ms_avg,
+                "audio_ms_avg": bf16.audio_ms_avg,
                 "text_sem_ndcg10": bf_text.sem_ndcg,
                 "text_hyb_ndcg10": bf_text.hyb_ndcg,
                 "identifier_sem_ndcg10": bf_ident.sem_ndcg,
@@ -1090,6 +1185,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
             },
             "q8": {
                 "load_ms": q8.load_ms,
+                "worker_rss_bytes": q8.worker_rss_bytes,
                 "query_p50_ms": q8_p50,
                 "query_p95_ms": q8_p95,
                 "docs_per_sec": q8_docs_s,
@@ -1146,45 +1242,16 @@ fn paired_bf16_vs_q8_benchmark_gate() {
             "Audio <-> Audio similarity gate failed: Q8={a2a_ndcg:.4}"
         );
     }
-}
-
-fn run_rss_probe(profile: ModelProfile) {
-    let store = PathBuf::from(
-        std::env::var_os("STRIKEBRAIN_VIEWER_SEARCH_DIR")
-            .expect("set STRIKEBRAIN_VIEWER_SEARCH_DIR"),
-    );
-    let cancel = AtomicBool::new(false);
-    let settings = SearchSettings {
-        profile,
-        ..SearchSettings::default()
-    };
-    let mut backend = backend::load_backend(&store, settings).expect("load backend");
-    let q = backend.encode_query("red checkerboard").expect("query");
-    assert_eq!(q.len(), backend::WIDTH);
-    let images = synth_images();
-    let iv = backend
-        .encode_image(&images[0].1, settings.vision_detail.max_tokens(), &cancel)
-        .expect("encode image");
-    assert_eq!(iv.len(), backend::WIDTH);
-    if backend.capabilities().audio {
-        let audios = synth_audios();
-        let av = backend
-            .encode_audio(&audios[0].1, &cancel)
-            .expect("encode audio");
-        assert_eq!(av.len(), backend::WIDTH);
+    if let Some((mean_audio_cos, _)) = audio_cos_stats {
+        assert!(
+            mean_audio_cos >= 0.99,
+            "Q8 audio mean cosine {mean_audio_cos:.5} dropped below 0.99 gate"
+        );
     }
-}
-
-#[test]
-#[ignore = "invoked by `just bench-models` in an isolated process to measure BF16 peak RSS"]
-fn rss_probe_bf16() {
-    run_rss_probe(ModelProfile::FullBf16);
-}
-
-#[test]
-#[ignore = "invoked by `just bench-models` in an isolated process to measure Balanced (Q8) peak RSS"]
-fn rss_probe_q8() {
-    run_rss_probe(ModelProfile::BalancedQ8);
+    assert!(
+        worker_rss_ratio >= MIN_WORKER_RSS_REDUCTION,
+        "Q8 llama-server RSS reduction {worker_rss_ratio:.2}x (BF16={bf_rss_mib:.1} MiB, Q8={q8_rss_mib:.1} MiB) dropped below {MIN_WORKER_RSS_REDUCTION:.2}x gate"
+    );
 }
 
 #[test]
@@ -1195,4 +1262,16 @@ fn ndcg_and_recall_metrics_compute_exact_ranking_scores() {
     assert!((ndcg_at_k(&ranked, &["missing"], 10) - 0.0).abs() < 1e-9);
     assert!((recall_at_k(&ranked, &["a", "c", "missing"], 10) - (2.0 / 3.0)).abs() < 1e-9);
     assert!((percentile_ms(&[10.0, 20.0, 30.0, 40.0, 50.0], 0.5) - 30.0).abs() < 1e-9);
+}
+
+#[test]
+fn process_resident_bytes_measures_current_process() {
+    let bytes = process_resident_bytes(std::process::id()).expect("measure current process RSS");
+    assert!(
+        bytes >= 1024 * 1024,
+        "expected at least 1 MiB RSS, got {bytes}"
+    );
+    assert_eq!(parse_positive_u64("  4096\n", "test").unwrap(), 4096);
+    parse_positive_u64("0", "test").unwrap_err();
+    parse_positive_u64("", "test").unwrap_err();
 }

@@ -54,7 +54,7 @@ GPUI dispatches indexing at low priority. The worker saves each completed file a
 
 ## Reproduce
 
-> Since 0.4.0 the models are GGUF packs that run in `llama-server` (see `crates/viewer/src/search/pack.rs`), so the `model.safetensors` files below are gone, as is the `time_scoped_index` test. The ignored tests of `search_bench.rs` and the `library_index` benchmark still build, but wait for wording the interface no longer shows, so they do not pass as they stand.
+> Since 0.4.0 the models are GGUF packs that run in `llama-server` (see `crates/viewer/src/search/pack.rs`), so the `model.safetensors` files below are gone, as are `time_scoped_index`, `search_bench.rs`, and the `library_index` benchmark (superseded by `just bench-models <store>`).
 
 Choose a folder with at least five directly listed images and enough files to keep indexing active for a full preview sample. Use a fresh local store per run. These commands fetch the model before the timers start and write the observations to JSON.
 
@@ -78,7 +78,7 @@ To measure worker completion for a particular scope, use the same environment an
 STRIKEBRAIN_BENCH_KIND=images cargo test -p viewer --lib time_scoped_index -- --ignored
 ```
 
-The opt-in semantic smoke test uses a temporary source and model store. It enters through the first-use UI, downloads the real files and checks retrieval through the preview. The regular test suite uses local fixtures and can run without model access. [UI and benchmark harness](../../crates/viewer/tests/ui/search_bench.rs)
+The opt-in semantic smoke test originally used a temporary source and model store (later removed when superseded by `crates/viewer/src/search/parity_bench.rs`). The regular test suite uses local fixtures and can run without model access.
 
 ```sh
 cargo test -p viewer --test ui fresh_download_finds_semantic_matches_and_previews_them -- --ignored

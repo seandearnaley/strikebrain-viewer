@@ -420,6 +420,15 @@ struct ManagedProcess {
 }
 
 impl ManagedProcess {
+    #[cfg(test)]
+    fn pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Child::id)
+    }
+
     fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let mut guard = self.child.lock().unwrap_or_else(PoisonError::into_inner);
         match guard.as_mut() {
@@ -1215,6 +1224,11 @@ fn shrink_text_len(
 impl SearchBackend for LlamaBackend {
     fn capabilities(&self) -> BackendCapabilities {
         self.caps
+    }
+
+    #[cfg(test)]
+    fn worker_pid(&self) -> Option<u32> {
+        self.process.as_ref().and_then(ManagedProcess::pid)
     }
 
     fn encode_query(&mut self, query: &str) -> Result<Vec<f32>> {
