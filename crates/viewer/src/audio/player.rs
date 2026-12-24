@@ -390,9 +390,8 @@ impl AudioEngine {
             allow_loop,
         };
 
-        if let Ok(mut guard) = self.state.slot.lock() {
-            *guard = Some(slot);
-        }
+        let previous = self.state.slot.lock().map(|mut held| held.replace(slot));
+        drop(previous);
         self.state
             .slot_allows_loop
             .store(allow_loop, Ordering::Relaxed);
@@ -475,8 +474,9 @@ impl AudioEngine {
             return;
         };
         if slot.as_ref().is_some_and(|slot| *slot.path == *path) {
-            *slot = None;
+            let track = slot.take();
             drop(slot);
+            drop(track);
             self.stop();
             self.state.duration_ms.store(0, Ordering::Relaxed);
         }
@@ -758,7 +758,7 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
     if !state.playing.load(Ordering::Acquire) || out_rate == 0 || out_channels == 0 {
         return;
     }
-    let Ok(mut guard) = state.slot.try_lock() else {
+    let Ok(mut guard) = state.slot.lock() else {
         return;
     };
     let Some(slot) = guard.as_mut() else {
@@ -810,12 +810,9 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
             }
         }
         TrackSource::Streamed(stream) => {
-            let Some(mut ring) = stream.feed.try_lock() else {
+            let Some(mut ring) = stream.feed.to_play() else {
                 return;
             };
-            if ring.is_seeking() {
-                return;
-            }
             let mixed = mix_from_ring(
                 &mut ring,
                 out,
@@ -1415,6 +1412,35 @@ mod tests {
                 assert_loud(&hear(&engine, 4_000));
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn no_buffer_is_silent_while_the_track_is_looked_at(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("a.wav");
+        write_test_wav(&wav, RATE, 1, &vec![26_214; 64_000], None, None).unwrap();
+        let engine = silent(cx);
+        engine.set_volume(1.0);
+        engine.load(Arc::from(wav.as_path()), &streamed(&wav), 0, true);
+        hear(&engine, 100);
+        let feed = feed_of(&engine);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    drop(engine.state.slot.lock().unwrap());
+                    drop(feed.lock());
+                }
+            });
+            let mut silent = 0;
+            for _ in 0..2_000 {
+                let mut out = [0.0; 4];
+                fill_buffer_f32(&engine.state, &mut out, RATE, 1);
+                silent += usize::from(loudest(&out) < 0.7);
+            }
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(silent, 0, "of 2,000 buffers");
+        });
     }
 
     #[gpui_kit::test]

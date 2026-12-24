@@ -26,6 +26,7 @@ The product has no users yet, so nothing here keeps old files or old versions wo
 | STR-128 | Engine | A removed share's list of names and sizes is deleted. Names that are not UTF-8 keep their identity in Storage and saved views. Reopening a share looks up ignore files side by side. |
 | STR-129 | Documents, release, tests | The documents describe the code. The Linux release check for missing libraries can now fail. The slowest live-refresh test takes 3.5 s, from 20 s. |
 | STR-130 | Duplicates | The largest copy is kept, and then the better format. A small PNG thumbnail no longer wins over its full-size JPEG, nor a `.mov` proxy over the full `.mp4`. Decided after the review, in a pull request of its own. |
+| STR-131 | Streamed sound | A sound callback that met a held lock played a whole buffer of silence, a click. It now waits the moment the lock is held. Listed here as not proved, until its test failed on CI. |
 
 ## For review
 
@@ -80,7 +81,7 @@ Each was traced in the source and still holds on the branch, unless it says othe
 ### Not proved
 
 - On a disk without file locks, every save of the state may fail without a word. Try `STRIKEBRAIN_VIEWER_STATE` on an SMB and an NFS share.
-- An MP3 that changes from stereo to mono midway may play at the wrong speed, and a sound callback that meets a held lock may click.
+- An MP3 that changes from stereo to mono midway may play at the wrong speed.
 - A soundtrack in a format this version cannot decode is not tried again until its file changes, even by a version that can.
 - A decoder that panics on a video or a long sound may end the whole pass. Changing a search setting twice in quick succession may leave the last one without a server.
 - Two running copies that index one folder may each mark the other's vectors as current.
