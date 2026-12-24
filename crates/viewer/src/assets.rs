@@ -41,7 +41,10 @@ icon_assets!(
         Clipboard,
         BrainCircuit,
         Crop,
-        Scissors
+        Scissors,
+        Route,
+        GitCompareArrows,
+        Clock
     ]
 );
 

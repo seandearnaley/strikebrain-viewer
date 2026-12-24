@@ -77,7 +77,15 @@ impl AtlasView {
         let audio_path = path_arc;
         let reveal_path = node.path;
 
-        let actions = render_inspector_actions(idx, is_audio, playing, audio_path, reveal_path, cx);
+        let actions = render_inspector_actions(
+            idx,
+            is_audio,
+            playing,
+            self.bridge_anchor,
+            audio_path,
+            reveal_path,
+            cx,
+        );
         let compass_pins = render_compass_pole_pins(idx, cx);
         let neighbors = self.render_neighbors_list(idx, cx);
 
@@ -477,10 +485,17 @@ fn render_inspector_actions(
     idx: usize,
     is_audio: bool,
     playing: bool,
+    bridge_anchor: Option<usize>,
     audio_path: Arc<Path>,
     reveal_path: std::path::PathBuf,
     cx: &Context<AtlasView>,
 ) -> impl IntoElement + use<> {
+    let bridge_label = match bridge_anchor {
+        None => "Bridge",
+        Some(start) if start == idx => "Start Set",
+        Some(_) => "Bridge Here",
+    };
+    let bridge_active = bridge_anchor.is_some();
     h_flex()
         .flex_wrap()
         .gap_1p5()
@@ -515,6 +530,21 @@ fn render_inspector_actions(
                     this.find_similar_node(idx, cx);
                 })),
         )
+        .child({
+            let btn = Button::new("atlas-inspector-bridge")
+                .xsmall()
+                .icon(Icons::Route)
+                .label(bridge_label)
+                .tooltip("Build geodesic storyboard between two files")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.trigger_bridge_node(idx, cx);
+                }));
+            if bridge_active {
+                btn.primary()
+            } else {
+                btn.outline()
+            }
+        })
         .child(
             Button::new("atlas-inspector-reveal")
                 .xsmall()

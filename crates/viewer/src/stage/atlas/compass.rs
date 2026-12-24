@@ -542,6 +542,8 @@ impl AtlasView {
                 this.toggle_bridges(cx);
             }));
 
+        let drift_btn = self.render_drift_toggle(cx);
+
         let divider = div().w(px(1.)).h_3p5().bg(theme.border);
         let radius_lg = theme.radius_lg;
         let command_island = h_flex()
@@ -557,7 +559,8 @@ impl AtlasView {
             .child(mode_switch)
             .child(divider)
             .child(tool_switch)
-            .child(bridges_btn);
+            .child(bridges_btn)
+            .children(drift_btn);
 
         let compass_panel = self.render_compass_controls(window, cx);
 
@@ -570,6 +573,28 @@ impl AtlasView {
             .child(command_island)
             .children(compass_panel)
             .into_any_element()
+    }
+
+    fn render_drift_toggle(&self, cx: &Context<Self>) -> Option<Button> {
+        let theme = cx.theme();
+        let active = self.drift.enabled;
+        self.drift_bounds_ns().is_some().then(|| {
+            Button::new("atlas-drift-toggle")
+                .xsmall()
+                .outline()
+                .compact()
+                .selected(active)
+                .icon(Icon::new(Icons::Clock).size_3p5().text_color(if active {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                }))
+                .label("Timeline")
+                .tooltip("Scrub temporal drift across file modification dates")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_drift(cx);
+                }))
+        })
     }
 
     fn render_compass_controls(

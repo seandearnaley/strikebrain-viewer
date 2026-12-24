@@ -52,6 +52,7 @@ pub(crate) struct AtlasNode {
     pub path: PathBuf,
     pub kind: MediaKind,
     pub size: u64,
+    pub modified: i64,
     pub cluster_id: usize,
     pub pos: Point2D,
 }
@@ -966,6 +967,7 @@ pub(crate) fn assemble_atlas_layout(
             path: item.path.clone(),
             kind: item.kind,
             size: item.size,
+            modified: item.modified,
             cluster_id: cluster_of[i],
             pos: positions[i],
         })
@@ -1393,6 +1395,7 @@ mod tests {
             path: PathBuf::from(path),
             kind: MediaKind::Text,
             size: 1,
+            modified: 0,
             cluster_id: 0,
             pos: Point2D::new(0., 0.),
         };
