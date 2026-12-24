@@ -217,6 +217,13 @@ pub(crate) fn file(
     }
     let part = into.join(format!("{}.part", asset.name));
     let path = into.join(&asset.name);
+    if path.is_file() {
+        if same(&path, asset).is_ok() {
+            let _stale_part = fs::remove_file(&part);
+            return Ok(path);
+        }
+        let _removed = fs::remove_file(&path);
+    }
     let done = fetch_into(agent, asset, &part, cancel)
         .and_then(|()| fs::rename(&part, &path).map_err(Error::Io));
     if let Err(error) = done {
@@ -730,5 +737,35 @@ mod tests {
         assert_eq!(listing(tmp.path()), ["into"]);
         assert_eq!(listing(&into), NOTHING);
         assert_eq!(server.stop().len(), 0);
+    }
+
+    #[test]
+    fn an_already_verified_download_is_reused_without_fetching() {
+        let server = Server::start();
+        let body = b"already verified release".to_vec();
+        server.route("/dmg", Reply::ok(body.clone()));
+        let tmp = tempfile::tempdir().unwrap();
+        let cached = tmp.path().join(NAME);
+        fs::write(&cached, &body).unwrap();
+        fs::write(tmp.path().join(format!("{NAME}.part")), b"leftover").unwrap();
+        let path = download(&asset(&body, server.url("/dmg")), tmp.path()).unwrap();
+        assert_eq!(path, cached);
+        assert_eq!(listing(tmp.path()), [NAME]);
+        assert_eq!(server.stop().len(), 0);
+    }
+
+    #[test]
+    fn a_corrupted_or_changed_cached_download_is_replaced() {
+        let server = Server::start();
+        let body = b"fresh release bytes".to_vec();
+        server.route("/dmg", Reply::ok(body.clone()));
+        let tmp = tempfile::tempdir().unwrap();
+        let cached = tmp.path().join(NAME);
+        fs::write(&cached, b"stale release bytes").unwrap();
+        fs::write(tmp.path().join(format!("{NAME}.part")), b"interrupted").unwrap();
+        let path = download(&asset(&body, server.url("/dmg")), tmp.path()).unwrap();
+        assert_eq!(fs::read(path).unwrap(), body);
+        assert_eq!(listing(tmp.path()), [NAME]);
+        assert_eq!(server.stop().len(), 1);
     }
 }
