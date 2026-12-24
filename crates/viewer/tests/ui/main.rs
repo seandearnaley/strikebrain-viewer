@@ -37,7 +37,6 @@ use search_support::{
     click, current, dispatch, finish_open, open_app_with_session, press, read, row, search_scope,
     type_stage_search,
 };
-mod search_bench;
 mod sidebar;
 mod stage;
 mod storage;

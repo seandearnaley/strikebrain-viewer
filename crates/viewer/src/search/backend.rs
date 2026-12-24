@@ -94,6 +94,12 @@ pub(crate) trait SearchBackend: Send + 'static {
             .next()
             .ok_or_else(|| anyhow::anyhow!("Missing audio embedding"))
     }
+
+    /// OS process ID of an external worker holding loaded weights, when any.
+    #[cfg(test)]
+    fn worker_pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Loads the unified `llama.cpp` [`SearchBackend`] for `settings` from `store`.

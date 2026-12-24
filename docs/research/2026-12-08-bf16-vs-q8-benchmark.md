@@ -6,7 +6,29 @@
 - **Harness:** [`crates/viewer/src/search/parity_bench.rs`](../../crates/viewer/src/search/parity_bench.rs)
 - **Hardware:** Apple M4 Max (16 cores, macOS arm64), Rust `1.100.0`, ONNX Runtime `v1.32.0`
 
-## Summary Verdict
+## 2026-12-24 Update (`llama-server b13591` Metal, STR-44)
+
+Re-run against the current bundled `llama-server` (`b13591`, Metal GPU, 4 parallel slots, 16,384 context) on Apple M4 Max (16 cores, macOS arm64, Rust `1.100.1`) with both pinned `ggml-org/embeddinggemma-2-GGUF` (`6ea3e3a3`) BF16 and Balanced (Q8) model + multimodal projector packs. Resident memory is now measured directly on the live `llama-server` worker PID inside `paired_bf16_vs_q8_benchmark_gate` across Unix (`ps -o rss=`) and Windows (`WorkingSet64`), failing the recipe if the probe fails or drops below `1.50x`:
+
+| Gate / Metric | Full (BF16, Metal) | Balanced (Q8, Metal) | Target / Ratio | Status |
+| --- | ---: | ---: | ---: | --- |
+| Text embedding cosine parity (256d) | — | **mean `0.99994`** (min `0.99986`) | `>= 0.99` | PASS |
+| Image embedding cosine parity (256d) | — | **mean `0.99992`** (min `0.99989`) | `>= 0.99` | PASS |
+| Audio embedding cosine parity (256d, `n = 6`) | — | **mean `0.99980`** (min `0.99967`) | `>= 0.99` | PASS |
+| Text Semantic / Hybrid RRF NDCG@10 | `1.0000` / `1.0000` | `1.0000` / `1.0000` | delta `< 0.01` | PASS |
+| Image Semantic / Hybrid RRF NDCG@10 | `1.0000` / `1.0000` | `1.0000` / `1.0000` | delta `< 0.01` | PASS |
+| Image ↔ Image / Audio ↔ Audio Top-1 | `4/4` / — | `4/4` / `4/4` | `>= 0.99` | PASS |
+| Paired Top-1 flips (`n = 18`) | — | **`0 / 18`** (semantic & hybrid) | `0` | PASS |
+| Live `llama-server` Worker RSS | `1,654.7 MiB` | **`1,014.7 MiB`** | **`1.63x`** (`>= 1.50x`) | PASS |
+| Cold worker load | `2,010.8 ms` | **`1,424.1 ms`** | `1.41x` faster | — |
+| Query latency (p50 / p95) | `16.9 ms` / `18.9 ms` | **`15.7 ms` / `17.4 ms`** | — | — |
+| Text doc batch throughput | `104.7 docs/s` | **`112.2 docs/s`** | — | — |
+| Image encode avg | `144.5 ms/img` | **`134.4 ms/img`** | — | — |
+| Audio encode avg | `81.6 ms/clip` | **`60.1 ms/clip`** | — | — |
+
+---
+
+## Summary Verdict (Historical 2026-12-08 ONNX Baseline)
 
 **Compact (Q8) passes every Milestone 4 shipping gate** and is validated as the default model profile for fresh installs:
 

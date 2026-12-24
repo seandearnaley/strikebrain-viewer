@@ -25,7 +25,7 @@ lint: comments
     {{ if os() == "macos" { "cargo clippy -p viewer --test shots" } else { "" } }}
 
 # Lines of Rust that hold a comment. It only goes down.
-comment_budget := "8327"
+comment_budget := "8321"
 
 # Fails when the Rust sources hold more comments than `comment_budget`, or fewer until it is lowered.
 comments:
@@ -63,7 +63,7 @@ bench *args:
 model_gate := "search::parity_bench::paired_bf16_vs_q8_benchmark_gate"
 
 # Needs the model and media packs of both EmbeddingGemma 2 profiles in `store`.
-# Benchmark Balanced (Q8) against Full (BF16): a retrieval quality gate, latency and throughput.
+# Benchmark Balanced (Q8) against Full (BF16): retrieval quality, latency, throughput, and worker RSS gate.
 [unix]
 bench-models store: fetch-llama
     #!/usr/bin/env bash

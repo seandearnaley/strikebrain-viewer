@@ -1,5 +1,4 @@
-//! Shared actions and measurements for the UI suite and the native indexing benchmark.
-use std::time::Instant;
+//! Shared actions and helpers for the UI test suite.
 
 use explorer::HeldNode;
 use gpui_kit::test::TestWindowExt as _;
@@ -120,44 +119,4 @@ pub(crate) fn dispatch(
     })
     .expect("dispatch an action");
     cx.run_until_parked();
-}
-
-pub(crate) fn status(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> Option<String> {
-    cx.run_until_parked();
-    cx.update_window(window, |_, w, cx| {
-        w.render_frame(cx);
-        w.try_find(id.to_owned())
-            .and_then(|node| node.label().map(str::to_owned))
-    })
-    .expect("read the window status")
-}
-
-pub(crate) fn samples(
-    cx: &mut TestAppContext,
-    window: AnyWindowHandle,
-    view: &Entity<AppView>,
-) -> Vec<u128> {
-    dispatch(cx, window, viewer::keys::FocusExplorer);
-    let first = read(cx, view, |state| {
-        let e = state.explorer().expect("benchmark folder has opened");
-        let mut rows = e.rows().iter();
-        let file = rows.find(|&&id| e.tree().is_file(id));
-        e.tree().hold(*file.expect("benchmark folder lists images"))
-    });
-    click(cx, window, row(first));
-    let mut samples = Vec::new();
-    for i in 0..124 {
-        let before = current(cx, view);
-        let started = Instant::now();
-        press(cx, window, if i % 8 < 4 { "down" } else { "up" });
-        cx.update_window(window, |_, w, cx| w.render_frame(cx))
-            .expect("render the preview");
-        let elapsed = started.elapsed().as_micros();
-        assert_ne!(before, current(cx, view), "preview must move");
-        if i >= 4 {
-            samples.push(elapsed);
-        }
-    }
-    samples.sort_unstable();
-    samples
 }
