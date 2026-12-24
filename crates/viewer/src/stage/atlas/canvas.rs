@@ -10,7 +10,8 @@ use std::time::Duration;
 use explorer::HiddenFlags;
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::base::{Presence, Transition};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, ThemeStyled as _, h_flex,
 };
@@ -24,8 +25,8 @@ use gpui_kit::{
 
 use super::compass::AtlasMode;
 use super::{
-    AtlasCamera, AtlasTool, AtlasView, DragState, OVERLAY_MOTION_MS, THUMB_DETAIL_ZOOM,
-    presence_opacity, scaled_popover_shadow,
+    AtlasCamera, AtlasTool, AtlasView, DragState, INSPECTOR_OCCUPIED_PX, OVERLAY_INSET_PX,
+    OVERLAY_MOTION_MS, THUMB_DETAIL_ZOOM, presence_opacity, scaled_popover_shadow,
 };
 use crate::search::MediaKind;
 use crate::search::atlas::{AtlasLayout, ClusterHull, Point2D};
@@ -45,6 +46,10 @@ struct PaintFrame {
     selected: Option<usize>,
     lasso_selected: HashSet<usize>,
     lasso_draft: Vec<Point2D>,
+    geodesic_path: Vec<usize>,
+    bridge_anchor: Option<usize>,
+    drift_cutoff_ns: Option<i64>,
+    drift_window_ns: i64,
     show_bridges: bool,
     palette: StoragePalette,
     primary: Hsla,
@@ -68,6 +73,7 @@ impl AtlasView {
             .collect();
         let theme = cx.theme();
 
+        let drift = self.drift_state(cx);
         PaintFrame {
             camera: self.camera,
             mode: self.compass.mode,
@@ -78,6 +84,10 @@ impl AtlasView {
             selected: self.selected,
             lasso_selected: self.lasso_selected.clone(),
             lasso_draft: self.lasso_draft.clone(),
+            geodesic_path: self.geodesic_path.clone(),
+            bridge_anchor: self.bridge_anchor,
+            drift_cutoff_ns: drift.map(|(cut, _, _, _)| cut),
+            drift_window_ns: drift.map_or(1, |(_, win, _, _)| win),
             show_bridges: self.show_bridges,
             palette: StoragePalette::of(cx),
             primary: theme.primary,
@@ -568,6 +578,176 @@ impl AtlasView {
                 .into_any_element(),
         )
     }
+
+    pub(super) fn render_geodesic_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active = self.geodesic_path.len() >= 2;
+        let sample = Presence::new("atlas-geodesic-presence", active)
+            .transition(Transition::new(Duration::from_millis(OVERLAY_MOTION_MS)))
+            .sample(window, cx);
+        if !sample.should_render() {
+            return None;
+        }
+        let theme = cx.theme();
+        let count_text: SharedString = format!("{} steps", self.geodesic_path.len()).into();
+        let mode = self.geodesic_mode;
+        let slide_y = px(8.0 * (1.0 - sample.progress));
+        let mode_switch = ButtonGroup::new("atlas-geodesic-mode")
+            .xsmall()
+            .compact()
+            .child(
+                Button::new("atlas-geodesic-slerp")
+                    .label(crate::search::geodesic::GeodesicMode::Slerp.label())
+                    .selected(mode == crate::search::geodesic::GeodesicMode::Slerp)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_geodesic_mode(crate::search::geodesic::GeodesicMode::Slerp, cx);
+                    })),
+            )
+            .child(
+                Button::new("atlas-geodesic-manifold")
+                    .label(crate::search::geodesic::GeodesicMode::ShortestPath.label())
+                    .selected(mode == crate::search::geodesic::GeodesicMode::ShortestPath)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_geodesic_mode(
+                            crate::search::geodesic::GeodesicMode::ShortestPath,
+                            cx,
+                        );
+                    })),
+            );
+        let pill = h_flex()
+            .id("atlas-geodesic-bar")
+            .test_support()
+            .when(active, InteractiveElement::occlude)
+            .relative()
+            .top(slide_y)
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .popover_style(cx)
+            .rounded_full_style(cx)
+            .when(sample.progress < 0.999, |el| {
+                el.opacity(presence_opacity(sample))
+                    .shadow(scaled_popover_shadow(sample.progress.powi(3), cx))
+            })
+            .child(Icon::new(Icons::Route).size_3p5().text_color(theme.primary))
+            .child(
+                div()
+                    .id("atlas-geodesic-count")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(count_text.clone())
+                    .font_family(theme.mono_font_family.clone())
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(count_text),
+            )
+            .child(mode_switch)
+            .child(
+                Button::new("atlas-geodesic-storyboard")
+                    .xsmall()
+                    .primary()
+                    .icon(Icons::LayoutGrid)
+                    .label("Open Storyboard")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_geodesic_storyboard(cx);
+                    })),
+            )
+            .child(
+                Button::new("atlas-geodesic-clear")
+                    .xsmall()
+                    .ghost()
+                    .label("Clear")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_geodesic(cx);
+                    })),
+            );
+        Some(
+            div()
+                .absolute()
+                .bottom_3()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(pill)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_drift_bar(
+        &self,
+        inspector_progress: f32,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let (cutoff_ns, _, visible, total) = self.drift_state(cx)?;
+        let theme = cx.theme();
+        let date_text: SharedString = format_date_ns(cutoff_ns).into();
+        let count_text: SharedString = format!("{visible}/{total}").into();
+        let right = px(OVERLAY_INSET_PX + INSPECTOR_OCCUPIED_PX * inspector_progress);
+        let pill = h_flex()
+            .id("atlas-drift-bar")
+            .test_support()
+            .occlude()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .popover_style(cx)
+            .rounded_full_style(cx)
+            .child(Icon::new(Icons::Clock).size_3p5().text_color(theme.primary))
+            .child(
+                div()
+                    .id("atlas-drift-date")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(date_text.clone())
+                    .font_family(theme.mono_font_family.clone())
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(date_text),
+            )
+            .child(div().w(px(140.)).child(Slider::new(&self.drift.slider)))
+            .child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(count_text),
+            );
+        Some(
+            div()
+                .absolute()
+                .bottom_3()
+                .right(right)
+                .child(pill)
+                .into_any_element(),
+        )
+    }
+}
+
+fn format_date_ns(ns: i64) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let days = secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +768,9 @@ fn paint_atlas(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) 
         paint_cross_modal_bridges(bounds, frame, window);
     }
     paint_focus_neighbors(bounds, frame, window);
+    if frame.geodesic_path.len() >= 2 {
+        paint_geodesic_trail(bounds, frame, window);
+    }
     paint_nodes(bounds, frame, window);
     if !frame.lasso_draft.is_empty() {
         paint_lasso_draft(bounds, frame, window);
@@ -596,6 +779,48 @@ fn paint_atlas(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) 
 
 /// Paints gossamer semantic constellation rays from the hovered or selected node
 /// to its top nearest neighbors directly on the GPU canvas.
+fn paint_geodesic_trail(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
+    let pts: Vec<Point<Pixels>> = frame
+        .geodesic_path
+        .iter()
+        .filter_map(|&idx| frame.layout.nodes.get(idx))
+        .map(|node| frame.camera.world_to_screen(node.pos, bounds))
+        .collect();
+    if pts.len() < 2 {
+        return;
+    }
+    let mut glow = PathBuilder::stroke(px(5.0));
+    glow.move_to(pts[0]);
+    for &p in &pts[1..] {
+        glow.line_to(p);
+    }
+    if let Ok(path) = glow.build() {
+        window.paint_path(path, frame.primary.opacity(0.24));
+    }
+    let mut line = PathBuilder::stroke(px(2.2));
+    line.move_to(pts[0]);
+    for &p in &pts[1..] {
+        line.line_to(p);
+    }
+    if let Ok(path) = line.build() {
+        window.paint_path(path, frame.primary.opacity(0.92));
+    }
+    for &p in &pts {
+        let r = 8.0_f32;
+        window.paint_quad(quad(
+            Bounds::new(
+                point(p.x - px(r), p.y - px(r)),
+                size(px(r * 2.0), px(r * 2.0)),
+            ),
+            Corners::all(px(r)),
+            frame.primary.opacity(0.22),
+            Edges::all(px(1.8)),
+            frame.primary,
+            BorderStyle::Solid,
+        ));
+    }
+}
+
 fn paint_focus_neighbors(bounds: Bounds<Pixels>, frame: &PaintFrame, window: &mut Window) {
     let Some(src) = frame.hovered.or(frame.selected) else {
         return;
@@ -895,7 +1120,18 @@ fn paint_single_node(
 ) {
     let node = &frame.layout.nodes[idx];
     let matched = frame.shown.get(idx).copied().unwrap_or(true);
-    let alpha = if matched { 1.0 } else { 0.15 };
+    let in_time = frame.drift_cutoff_ns.is_none_or(|cut| node.modified <= cut);
+    let on_frontier = frame.drift_cutoff_ns.is_some_and(|cut| {
+        node.modified <= cut && cut.saturating_sub(node.modified) <= frame.drift_window_ns
+    });
+    let on_geodesic = frame.bridge_anchor == Some(idx) || frame.geodesic_path.contains(&idx);
+    let alpha = if !matched {
+        0.15
+    } else if !in_time {
+        0.10
+    } else {
+        1.0
+    };
     let center = frame.camera.world_to_screen(node.pos, bounds);
     let cluster_color = frame.palette.item_color(HiddenFlags::NONE, node.cluster_id);
 
@@ -935,7 +1171,7 @@ fn paint_single_node(
         px(1.0)
     };
 
-    if hovered || selected {
+    if hovered || selected || on_geodesic || on_frontier {
         let halo_r = radius + 4.5;
         window.paint_quad(quad(
             Bounds::new(
@@ -943,9 +1179,17 @@ fn paint_single_node(
                 size(px(halo_r * 2.0), px(halo_r * 2.0)),
             ),
             Corners::all(px(halo_r)),
-            frame.primary.opacity(if hovered { 0.24 } else { 0.16 }),
+            frame
+                .primary
+                .opacity(if hovered || on_geodesic { 0.24 } else { 0.14 }),
             Edges::all(px(1.5)),
-            frame.primary.opacity(0.85),
+            frame
+                .primary
+                .opacity(if hovered || selected || on_geodesic {
+                    0.85
+                } else {
+                    0.55
+                }),
             BorderStyle::Solid,
         ));
     }

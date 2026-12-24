@@ -6,6 +6,7 @@
 //! and sortable Top Files.
 
 mod charts;
+mod compare;
 mod duplicates;
 mod tables;
 mod topics;
@@ -106,6 +107,7 @@ enum StorageTab {
     Extensions,
     TopFiles,
     Duplicates,
+    Compare,
 }
 
 /// The indexed files a tab works on: those of the folder in view that the
@@ -201,6 +203,7 @@ pub(crate) struct StorageView {
     search_profile: crate::ModelProfile,
     duplicates: duplicates::DuplicatesState,
     topics: topics::TopicsState,
+    compare: compare::CompareState,
     _subscriptions: [Subscription; 2],
 }
 
@@ -288,6 +291,7 @@ impl StorageView {
             search_profile,
             duplicates: duplicates::DuplicatesState::new(disk_cache, svg),
             topics: topics::TopicsState::new(),
+            compare: compare::CompareState::default(),
             _subscriptions: [observe, library],
         };
         this.sync(cx);
@@ -305,6 +309,7 @@ impl StorageView {
                     self.search_profile = settings.profile;
                     self.duplicates.invalidate_index();
                     self.topics.invalidate_index();
+                    self.compare.invalidate_index();
                     cx.notify();
                 }
             }
@@ -314,8 +319,11 @@ impl StorageView {
             ) => {
                 self.duplicates.invalidate_index();
                 self.topics.invalidate_index();
-                if matches!(self.tab, StorageTab::Duplicates | StorageTab::Charts)
-                    && !self.shows_breakdown()
+                self.compare.invalidate_index();
+                if matches!(
+                    self.tab,
+                    StorageTab::Duplicates | StorageTab::Charts | StorageTab::Compare
+                ) && !self.shows_breakdown()
                 {
                     cx.notify();
                 }
@@ -874,6 +882,12 @@ impl StorageView {
                 .groups
                 .get(self.duplicates.selected_group)
                 .map(|group| group.keeper.path.clone()),
+            StorageTab::Compare => self
+                .compare
+                .report
+                .as_ref()
+                .and_then(|r| r.gaps_in_b.first())
+                .map(|item| item.path.clone()),
         }
     }
 
@@ -895,6 +909,7 @@ impl StorageView {
                 tables::sorted_top_files(&report, &filter, self.metric, self.top_sort).len()
             }
             StorageTab::Duplicates => self.duplicates.groups.len(),
+            StorageTab::Compare => 0,
         };
         if len == 0 {
             self.focused_index = None;
@@ -929,6 +944,7 @@ impl StorageView {
                     .scroll
                     .scroll_to_item(next, ScrollStrategy::Nearest);
             }
+            StorageTab::Compare => {}
         }
         cx.notify();
     }
@@ -971,6 +987,7 @@ impl StorageView {
                     self.open_file(&abs, cx);
                 }
             }
+            StorageTab::Compare => {}
         }
     }
 
@@ -1481,41 +1498,50 @@ impl StorageView {
 
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let can_compare = !self.other_roots(cx).is_empty();
         let tab_ix = match self.tab {
-            StorageTab::Charts => 0,
             StorageTab::Extensions => 1,
             StorageTab::TopFiles => 2,
             StorageTab::Duplicates => 3,
+            StorageTab::Compare if can_compare => 4,
+            StorageTab::Charts | StorageTab::Compare => 0,
         };
-        let tabs = div().id("storage-tabs-wrap").test_support().child(
-            TabBar::new("storage-tabs")
-                .segmented()
-                .xsmall()
-                .selected_index(tab_ix)
-                .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                    this.tab = match *ix {
-                        1 => StorageTab::Extensions,
-                        2 => StorageTab::TopFiles,
-                        3 => StorageTab::Duplicates,
-                        _ => StorageTab::Charts,
-                    };
-                    this.focused_index = None;
-                    this.hovered_row = None;
-                    if this.tab == StorageTab::Duplicates {
-                        this.ensure_duplicates_loaded(cx);
-                    }
-                    cx.notify();
-                }))
-                .child(Tab::new().label("Charts"))
-                .child(Tab::new().label("Extensions"))
-                .child(Tab::new().label("Top Files"))
-                .child(Tab::new().label("Duplicates")),
-        );
+        let mut bar = TabBar::new("storage-tabs")
+            .segmented()
+            .xsmall()
+            .selected_index(tab_ix)
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                this.tab = match *ix {
+                    1 => StorageTab::Extensions,
+                    2 => StorageTab::TopFiles,
+                    3 => StorageTab::Duplicates,
+                    4 => StorageTab::Compare,
+                    _ => StorageTab::Charts,
+                };
+                this.focused_index = None;
+                this.hovered_row = None;
+                if this.tab == StorageTab::Duplicates {
+                    this.ensure_duplicates_loaded(cx);
+                } else if this.tab == StorageTab::Compare {
+                    this.ensure_compare_loaded(cx);
+                }
+                cx.notify();
+            }))
+            .child(Tab::new().label("Charts"))
+            .child(Tab::new().label("Extensions"))
+            .child(Tab::new().label("Top Files"))
+            .child(Tab::new().label("Duplicates"));
+        if can_compare {
+            bar = bar.child(Tab::new().label("Compare"));
+        }
+        let tabs = div().id("storage-tabs-wrap").test_support().child(bar);
 
         let chart_controls =
             (self.tab == StorageTab::Charts).then(|| self.render_chart_controls(cx));
         let dup_controls =
             (self.tab == StorageTab::Duplicates).then(|| self.render_duplicates_controls(cx));
+        let compare_controls = (self.tab == StorageTab::Compare && can_compare)
+            .then(|| self.render_compare_controls(cx));
 
         h_flex()
             .flex_shrink_0()
@@ -1530,6 +1556,7 @@ impl StorageView {
             .child(tabs)
             .children(chart_controls)
             .children(dup_controls)
+            .children(compare_controls)
     }
 
     fn render_chart_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -1642,6 +1669,7 @@ impl StorageView {
                 self.render_top_files_tab(report, slice, &filter, show_ring, on_clear_filter, cx)
             }
             StorageTab::Duplicates => self.render_duplicates_tab(window, cx),
+            StorageTab::Compare => self.render_compare_tab(cx),
         }
     }
 

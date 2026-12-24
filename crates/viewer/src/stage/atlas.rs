@@ -30,6 +30,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, v_flex};
 use gpui_kit::{
@@ -236,6 +237,11 @@ struct Shown {
     count: usize,
 }
 
+pub(super) struct DriftState {
+    pub(super) enabled: bool,
+    pub(super) slider: Entity<SliderState>,
+}
+
 /// Interactive GPU-native 2D Semantic Atlas view for the active folder.
 pub(crate) struct AtlasView {
     pub(super) state: Entity<AppState>,
@@ -270,6 +276,10 @@ pub(crate) struct AtlasView {
     pub(super) lasso_draft: Vec<Point2D>,
     pub(super) lasso_selected: HashSet<usize>,
     pub(super) last_lasso_count: usize,
+    pub(super) bridge_anchor: Option<usize>,
+    pub(super) geodesic_path: Vec<usize>,
+    pub(super) geodesic_mode: crate::search::geodesic::GeodesicMode,
+    pub(super) drift: DriftState,
     pub(super) hover_audition: bool,
     pub(super) audition_path: Option<Arc<Path>>,
     audition_task: Option<Task<()>>,
@@ -277,7 +287,7 @@ pub(crate) struct AtlasView {
     gen_id: u64,
     load_task: Option<Task<()>>,
     stream_task: Option<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl std::fmt::Debug for AtlasView {
@@ -330,6 +340,18 @@ impl AtlasView {
             vision_detail: session.vision_detail,
         };
         let compass = CompassState::new(window, cx);
+        let drift_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.005)
+                .default_value(1.0)
+        });
+        let drift_sub = cx.subscribe(&drift_slider, |_, _, event: &SliderEvent, cx| {
+            if matches!(event, SliderEvent::Change(_)) {
+                cx.notify();
+            }
+        });
         let svg = cx.svg_renderer();
         let mut this = Self {
             state,
@@ -362,6 +384,13 @@ impl AtlasView {
             lasso_draft: Vec::new(),
             lasso_selected: HashSet::new(),
             last_lasso_count: 0,
+            bridge_anchor: None,
+            geodesic_path: Vec::new(),
+            geodesic_mode: crate::search::geodesic::GeodesicMode::default(),
+            drift: DriftState {
+                enabled: false,
+                slider: drift_slider,
+            },
             hover_audition: false,
             audition_path: None,
             audition_task: None,
@@ -369,7 +398,7 @@ impl AtlasView {
             gen_id: 0,
             load_task: None,
             stream_task: None,
-            _subscriptions: [observe, library],
+            _subscriptions: [observe, library, drift_sub],
         };
         this.sync(cx);
         this
@@ -415,6 +444,9 @@ impl AtlasView {
             self.lasso_draft.clear();
             self.lasso_selected.clear();
             self.last_lasso_count = 0;
+            self.bridge_anchor = None;
+            self.geodesic_path.clear();
+            self.drift.enabled = false;
             self.camera.reset();
             self.compass.clear_for_new_scope();
             self.stop_audition();
@@ -557,6 +589,120 @@ impl AtlasView {
             return true;
         }
         false
+    }
+
+    pub(super) fn clear_geodesic(&mut self, cx: &mut Context<Self>) {
+        if self.bridge_anchor.is_some() || !self.geodesic_path.is_empty() {
+            self.bridge_anchor = None;
+            self.geodesic_path.clear();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn trigger_bridge_node(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.layout.nodes.len() {
+            return;
+        }
+        match self.bridge_anchor {
+            None => {
+                self.bridge_anchor = Some(idx);
+                self.geodesic_path.clear();
+            }
+            Some(start) if start == idx => {
+                self.bridge_anchor = None;
+                self.geodesic_path.clear();
+            }
+            Some(start) => {
+                self.lasso_selected.clear();
+                self.lasso_draft.clear();
+                self.geodesic_path = crate::search::geodesic::build_geodesic_path(
+                    &self.layout.centroids,
+                    &self.layout.neighbors,
+                    start,
+                    idx,
+                    6,
+                    self.geodesic_mode,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_geodesic_mode(
+        &mut self,
+        mode: crate::search::geodesic::GeodesicMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.geodesic_mode == mode {
+            return;
+        }
+        self.geodesic_mode = mode;
+        if let (Some(&start), Some(&end)) = (self.geodesic_path.first(), self.geodesic_path.last())
+        {
+            self.geodesic_path = crate::search::geodesic::build_geodesic_path(
+                &self.layout.centroids,
+                &self.layout.neighbors,
+                start,
+                end,
+                6,
+                self.geodesic_mode,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_geodesic_storyboard(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .geodesic_path
+            .iter()
+            .filter_map(|&idx| self.layout.nodes.get(idx).map(|n| n.path.clone()))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.stop_audition();
+        self.state
+            .update(cx, |s, cx| s.open_lasso_gallery(&paths, cx));
+    }
+
+    pub(super) fn toggle_drift(&mut self, cx: &mut Context<Self>) {
+        self.drift.enabled = !self.drift.enabled;
+        cx.notify();
+    }
+
+    pub(super) fn drift_bounds_ns(&self) -> Option<(i64, i64)> {
+        let mut min_t = i64::MAX;
+        let mut max_t = i64::MIN;
+        for node in &self.layout.nodes {
+            if node.modified > 0 {
+                min_t = min_t.min(node.modified);
+                max_t = max_t.max(node.modified);
+            }
+        }
+        (min_t < max_t).then_some((min_t, max_t))
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "temporal drift scrubber interpolates nanosecond range along 0..=1 slider"
+    )]
+    pub(super) fn drift_state(&self, cx: &App) -> Option<(i64, i64, usize, usize)> {
+        if !self.drift.enabled {
+            return None;
+        }
+        let (min_t, max_t) = self.drift_bounds_ns()?;
+        let frac = self.drift.slider.read(cx).value().end().clamp(0.0, 1.0);
+        let span = (max_t - min_t) as f64;
+        let cutoff = min_t.saturating_add((span * f64::from(frac)).round() as i64);
+        let window_ns = ((span * 0.10).round() as i64).max(1);
+        let visible = self
+            .layout
+            .nodes
+            .iter()
+            .filter(|n| n.modified <= cutoff)
+            .count();
+        Some((cutoff, window_ns, visible, self.layout.nodes.len()))
     }
 
     /// Sends all lassoed files directly into Checked Gallery for rapid review / presentation.
@@ -1108,6 +1254,8 @@ impl Render for AtlasView {
             let top_overlay = self.render_top_overlay(window, cx);
             let controls = self.render_hud_controls(cx);
             let lasso_bar = self.render_lasso_bar(window, cx);
+            let geodesic_bar = self.render_geodesic_bar(window, cx);
+            let drift_bar = self.render_drift_bar(inspector_presence.progress, cx);
             let inspector = self.render_inspector_overlay(inspector_presence, cx);
             let hover_peek = self.render_hover_peek_overlay(window, cx);
 
@@ -1122,6 +1270,8 @@ impl Render for AtlasView {
                 .child(top_overlay)
                 .child(controls)
                 .children(lasso_bar)
+                .children(geodesic_bar)
+                .children(drift_bar)
                 .children(inspector)
                 .children(hover_peek)
                 .into_any_element()
