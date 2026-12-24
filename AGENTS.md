@@ -160,6 +160,7 @@ Not available. `gpui` 0.3.0 has a `hot-reload` feature, but it only applies patc
 - Releases cover macOS on Apple silicon, and Linux and Windows on x86-64. There is no Intel Mac build (none can be run here to test), no Linux Arm build and no Windows Arm build.
 - The Windows packages are checked only on GitHub's runner: the installer runs silently there and relaunches the installed app, the installed app starts, and the uninstaller removes it. Nobody has watched the installer's pages or the app's icon on a real Windows desktop from them.
 - Live refresh rescans the whole folder a change is in, on any change a scan would show, as the design says; the other folders are left alone. With Show ignored on, a busy folder the tree then shows (a build's `target/`) is rescanned back to back while it changes.
+- Paths opened together can finish loading in any order, and keyboard focus can end on a different one of their rows each time. The model in `state/folders/orders.rs` does not check focus.
 - Folders are told apart by their canonical paths, and `realpath` does not join macOS firmlinks: `/System/Volumes/Data/Users/x` and `/Users/x` stay different, so the same folder added under both is listed twice. The picker and Finder give `/Users/...`.
 - A saved folder that no longer exists at launch is dropped from the saved state, as the design asks, even when it is only on a volume not mounted that day.
 - A change to `.git/info/exclude` or the global git excludes does not trigger a rescan; a `.gitignore` change does.

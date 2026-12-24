@@ -194,8 +194,9 @@ impl AppState {
                     None => FolderSnapshot::Waiting(as_added(&folder.path)),
                 };
                 // Folders asked for inside it, which its scan may not list.
-                let inside = folder.asked_inside.iter().map(|(path, saved)| {
-                    FolderSnapshot::Waiting(saved.clone().unwrap_or_else(|| as_added(path)))
+                let inside = folder.asked_inside.iter().map(|inside| {
+                    let saved = inside.saved.clone();
+                    FolderSnapshot::Waiting(saved.unwrap_or_else(|| as_added(&inside.path)))
                 });
                 std::iter::once(own).chain(inside).collect::<Vec<_>>()
             })

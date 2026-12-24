@@ -111,7 +111,13 @@ impl AppState {
         }
     }
 
-    fn outline_error(&mut self, key: u64, generation: u64, message: &str, cx: &mut Context<Self>) {
+    pub(super) fn outline_error(
+        &mut self,
+        key: u64,
+        generation: u64,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(folder) = self
             .folder_mut(key)
             .filter(|folder| folder.generation == generation && folder.browse.is_some())
@@ -122,7 +128,13 @@ impl AppState {
         }
     }
 
-    fn show_outline(&mut self, key: u64, generation: u64, tree: &Tree, cx: &mut Context<Self>) {
+    pub(super) fn show_outline(
+        &mut self,
+        key: u64,
+        generation: u64,
+        tree: &Tree,
+        cx: &mut Context<Self>,
+    ) {
         let Some(folder) = self.folder(key) else {
             return;
         };
