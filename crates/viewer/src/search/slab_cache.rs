@@ -393,6 +393,94 @@ pub(crate) fn related_hits(
     Ok(combined)
 }
 
+/// Playback timestamp or normalized document scroll position for Live Companion queries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MomentQuery {
+    TimeMs(u64),
+    Fraction(f32),
+}
+
+/// Ranks nearest neighbors in resident slabs for the active segment of `target`.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "segment index selection over bounded per-file window counts"
+)]
+pub(crate) fn related_hits_for_moment(
+    store: &Path,
+    profile: ModelProfile,
+    roots: &[PathBuf],
+    target: &Path,
+    moment: MomentQuery,
+    min_score: f32,
+    limit: usize,
+) -> Result<Option<(Vec<Hit>, Option<String>)>> {
+    use super::backend::WIDTH;
+    use half::slice::HalfFloatSliceExt as _;
+
+    if limit == 0 || roots.is_empty() {
+        return Ok(None);
+    }
+    let Some((vectors, spans)) = file_segments(store, profile, roots, target)? else {
+        return Ok(None);
+    };
+    let seg_count = vectors.len() / WIDTH;
+    if seg_count <= 1 {
+        return Ok(None);
+    }
+
+    let (seg_idx, label) = match moment {
+        MomentQuery::TimeMs(ms) if spans.len() == seg_count => {
+            let best_idx = spans
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, span)| {
+                    if ms < span.start_ms {
+                        span.start_ms - ms
+                    } else {
+                        ms.saturating_sub(span.end_ms)
+                    }
+                })
+                .map_or(0, |(idx, _)| idx);
+            let lbl = crate::audio::format_duration_ms(spans[best_idx].start_ms, false);
+            (best_idx, Some(lbl))
+        }
+        MomentQuery::TimeMs(_) => (0, None),
+        MomentQuery::Fraction(frac) => {
+            let clamped = frac.clamp(0.0, 1.0);
+            let idx = ((clamped * seg_count as f32).floor() as usize).min(seg_count - 1);
+            (idx, Some(format!("§ {}/{seg_count}", idx + 1)))
+        }
+    };
+
+    let mut query_vec = vec![0.0_f32; WIDTH];
+    vectors[seg_idx * WIDTH..(seg_idx + 1) * WIDTH].convert_to_f32_slice(&mut query_vec);
+
+    let exclude = [target.to_path_buf()];
+    let mut combined: Vec<Hit> = Vec::new();
+    for root in roots {
+        let slab = get_or_load(store, profile, root)?;
+        let guard = slab.read().unwrap_or_else(PoisonError::into_inner);
+        combined.extend(guard.rank_similar_excluding(
+            &query_vec,
+            &exclude,
+            KindFilter::All,
+            min_score,
+            limit,
+        ));
+    }
+    combined.sort_by(|a, b| {
+        b.provenance
+            .score_pct
+            .cmp(&a.provenance.score_pct)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    combined.dedup_by(|a, b| a.path == b.path);
+    combined.truncate(limit);
+    Ok(Some((combined, label)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +522,78 @@ mod tests {
         fixture.add(&[("c.txt", v_c)]);
         let third = get_or_load(store, profile, root).unwrap();
         assert_eq!(third.read().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn related_hits_for_moment_tracks_active_segment() {
+        let mut seg0 = vec![0.0_f32; WIDTH];
+        let mut seg1 = vec![0.0_f32; WIDTH];
+        seg0[0] = 1.0;
+        seg1[1] = 1.0;
+        let mut combined = seg0.clone();
+        combined.extend_from_slice(&seg1);
+
+        let fixture = Indexed::new(&[("a_match.txt", seg0), ("b_match.txt", seg1)]);
+        let multi = fixture.root.join("track.wav");
+        fs::write(&multi, b"stub audio").unwrap();
+        let mut db = index::Index::open(
+            fixture.store.path(),
+            ModelProfile::BalancedQ8,
+            &fixture.root,
+        )
+        .unwrap();
+        let spans = vec![
+            SegmentSpan {
+                start_ms: 0,
+                end_ms: 25_000,
+            },
+            SegmentSpan {
+                start_ms: 25_000,
+                end_ms: 50_000,
+            },
+        ];
+        db.checkpoint(
+            &multi,
+            crate::search::MediaKind::Audio,
+            true,
+            index::CheckPolicy::default(),
+            |_| {
+                Ok(crate::search::encoder::EncodedFile {
+                    spans,
+                    ..crate::search::encoder::EncodedFile::vectors_only(combined)
+                })
+            },
+        )
+        .unwrap();
+        drop(db);
+
+        let roots = vec![fixture.root.clone()];
+        let (early_hits, early_label) = related_hits_for_moment(
+            fixture.store.path(),
+            ModelProfile::BalancedQ8,
+            &roots,
+            &multi,
+            MomentQuery::TimeMs(5_000),
+            0.4,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(early_label.as_deref(), Some("0:00"));
+        assert_eq!(early_hits[0].path, fixture.root.join("a_match.txt"));
+
+        let (late_hits, late_label) = related_hits_for_moment(
+            fixture.store.path(),
+            ModelProfile::BalancedQ8,
+            &roots,
+            &multi,
+            MomentQuery::TimeMs(32_000),
+            0.4,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(late_label.as_deref(), Some("0:25"));
+        assert_eq!(late_hits[0].path, fixture.root.join("b_match.txt"));
     }
 }

@@ -258,7 +258,11 @@ impl StageSearch {
         let theme = cx.theme();
         let name: SharedString = term.target.display_name().into();
         let positive = term.polarity == SeedPolarity::Positive;
-        let is_clipboard = matches!(term.target, SeedTarget::ClipboardImage { .. });
+        let media_icon = match &term.target {
+            SeedTarget::ClipboardImage { .. } => Some(Icons::Image),
+            SeedTarget::AudioSlice { .. } => Some(Icons::AudioWaveform),
+            SeedTarget::File(_) => None,
+        };
         let aria: SharedString = if single_positive_file {
             format!("Similar to: {name}").into()
         } else if positive {
@@ -266,26 +270,21 @@ impl StageSearch {
         } else {
             format!("Less like: {name}").into()
         };
-        let accent = if positive {
-            theme.primary
+        let (accent, polarity_icon, polarity_tip) = if positive {
+            (theme.primary, Icons::Plus, "Switch to exclude (−)")
         } else {
-            theme.danger
+            (theme.danger, Icons::Minus, "Switch to include (+)")
         };
-        let polarity_icon = if positive { Icons::Plus } else { Icons::Minus };
-        let polarity_tip = if positive {
-            "Switch to exclude (−)"
+        let (chip_id, clear_id) = if ix == 0 {
+            (
+                gpui_kit::ElementId::Name("search-seed-chip".into()),
+                gpui_kit::ElementId::Name("search-seed-clear".into()),
+            )
         } else {
-            "Switch to include (+)"
-        };
-        let chip_id = if ix == 0 {
-            gpui_kit::ElementId::Name("search-seed-chip".into())
-        } else {
-            gpui_kit::ElementId::from(("search-seed-chip", ix))
-        };
-        let clear_id = if ix == 0 {
-            gpui_kit::ElementId::Name("search-seed-clear".into())
-        } else {
-            gpui_kit::ElementId::from(("search-seed-clear", ix))
+            (
+                gpui_kit::ElementId::from(("search-seed-chip", ix)),
+                gpui_kit::ElementId::from(("search-seed-clear", ix)),
+            )
         };
         h_flex()
             .id(chip_id)
@@ -328,8 +327,8 @@ impl StageSearch {
                         .child("Similar to:"),
                 )
             })
-            .when(is_clipboard, |chip| {
-                chip.child(Icon::new(Icons::Image).size_3p5().text_color(accent))
+            .when_some(media_icon, |chip, icon| {
+                chip.child(Icon::new(icon).size_3p5().text_color(accent))
             })
             .child(
                 div()

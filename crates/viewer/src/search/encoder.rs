@@ -508,6 +508,31 @@ pub(super) fn encode_image_bytes(
     actor.encode_image(rgb, tokens, cancel)
 }
 
+/// Encodes an in-memory 16 kHz mono audio slice through the shared audio encoder.
+pub(super) fn encode_audio_slice(
+    actor: &Actor<LiveBackend>,
+    pcm_16k_i16: &[i16],
+    media_vectors_enabled: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<f32>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    ensure!(
+        media_vectors_enabled,
+        "Media encoder is not enabled or installed"
+    );
+    ensure!(!pcm_16k_i16.is_empty(), "Audio slice is empty");
+    let capped = pcm_16k_i16
+        .len()
+        .min(crate::audio::resample::ONE_SHOT_MAX_SAMPLES);
+    let clip: Vec<f32> = pcm_16k_i16[..capped]
+        .iter()
+        .map(|&s| f32::from(s) / 32768.0)
+        .collect();
+    let mut out = actor.encode_audios(vec![clip], cancel)?;
+    out.pop()
+        .ok_or_else(|| anyhow::anyhow!("Missing audio slice embedding"))
+}
+
 /// Encodes an unindexed seed file on demand through the shared [`Actor`] for
 /// interactive cross-modal "Find Similar" queries without mutating SQLite.
 pub(super) fn encode_seed_vectors(

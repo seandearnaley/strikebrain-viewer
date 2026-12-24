@@ -1135,6 +1135,22 @@ impl HybridSession {
                 }
                 Ok(None)
             }
+            SeedTarget::AudioSlice { pcm_16k, .. } => {
+                if self.model_ready
+                    && let Some(store) = self.store.clone()
+                {
+                    if self.lease.is_none() {
+                        self.lease = Some(pack::lease(&store)?);
+                    }
+                    let actor = actor::for_store(&store, self.settings);
+                    let media_enabled = self.settings.media_enabled
+                        && pack::media_installed_for(&store, self.settings.profile);
+                    let vecs = encoder::encode_audio_slice(&actor, pcm_16k, media_enabled, cancel)?;
+                    self.seed_cache.insert(target.clone(), vecs.clone());
+                    return Ok(Some(vecs));
+                }
+                Ok(None)
+            }
         }
     }
 

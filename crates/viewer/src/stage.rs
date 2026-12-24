@@ -438,6 +438,7 @@ pub(crate) struct Stage {
     heading_task: Option<Task<Result<()>>>,
     section: Option<(Arc<Path>, String)>,
     _markdown_observer: Subscription,
+    _media_observers: [Subscription; 2],
     _state_events: Subscription,
     _observe: Subscription,
 }
@@ -535,7 +536,9 @@ impl Stage {
                 this.reveal_fragment(window, cx);
                 this.reveal_match(window, cx);
                 this.sync_markdown_find(cx);
+                this.sync_related_moment(window, cx);
             });
+        let media_observers = Self::wire_media_observers(&audio, &video, window, cx);
         let mut this = Self {
             state,
             focus_handle,
@@ -556,6 +559,7 @@ impl Stage {
             heading_task: None,
             section: None,
             _markdown_observer: markdown_observer,
+            _media_observers: media_observers,
             _state_events: state_events,
             gallery,
             storage,
@@ -572,6 +576,22 @@ impl Stage {
         };
         this.sync(window, cx);
         this
+    }
+
+    fn wire_media_observers(
+        audio: &Entity<AudioView>,
+        video: &Entity<VideoView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
+        [
+            cx.observe_in(audio, window, |this, _, window, cx| {
+                this.sync_related_moment(window, cx);
+            }),
+            cx.observe_in(video, window, |this, _, window, cx| {
+                this.sync_related_moment(window, cx);
+            }),
+        ]
     }
 
     fn wire_state_events(

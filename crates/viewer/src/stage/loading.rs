@@ -283,6 +283,7 @@ impl Stage {
         };
         if !matches!(content, Content::Image(..)) {
             self.images.update(cx, |images, _| images.leave_stage());
+            self.zoom.clear_crop();
         }
         self.loads += 1;
         self.show(content, Some(showing), window, cx);
@@ -418,6 +419,44 @@ impl Stage {
         };
         self.related.update(cx, |rail, cx| {
             rail.sync(path, query, force, window, cx);
+        });
+    }
+
+    pub(super) fn sync_related_moment(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.asked.related.is_open() {
+            return;
+        }
+        let moment = match &self.content {
+            Content::Audio(_) => self
+                .audio
+                .read(cx)
+                .active_playback_ms()
+                .map(|(p, ms)| (p, crate::search::slab_cache::MomentQuery::TimeMs(ms))),
+            Content::Video(_) => self
+                .video
+                .read(cx)
+                .active_playback_ms()
+                .map(|(p, ms)| (p, crate::search::slab_cache::MomentQuery::TimeMs(ms))),
+            Content::Markdown(f) => {
+                let scroll = self.text_views.markdown_scroll(cx).as_f32();
+                let frac = (scroll / 2_400.0).clamp(0.0, 1.0);
+                Some((
+                    Arc::clone(&f.path),
+                    crate::search::slab_cache::MomentQuery::Fraction(frac),
+                ))
+            }
+            _ => None,
+        };
+        let Some((path, moment)) = moment else {
+            return;
+        };
+        let query = super::related::RelatedQuery {
+            store: self.search_store.clone(),
+            profile: self.search_profile,
+            roots: self.state.read(cx).root_folders(),
+        };
+        self.related.update(cx, |rail, cx| {
+            rail.sync_moment(&path, moment, query, window, cx);
         });
     }
 

@@ -379,13 +379,18 @@ pub(crate) enum SeedTarget {
         label: String,
         bytes: Arc<Vec<u8>>,
     },
+    AudioSlice {
+        id: u64,
+        label: String,
+        pcm_16k: Arc<Vec<i16>>,
+    },
 }
 
 impl SeedTarget {
     pub(crate) fn file_path(&self) -> Option<&Path> {
         match self {
             Self::File(path) => Some(path.as_path()),
-            Self::ClipboardImage { .. } => None,
+            Self::ClipboardImage { .. } | Self::AudioSlice { .. } => None,
         }
     }
 
@@ -395,14 +400,14 @@ impl SeedTarget {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned),
-            Self::ClipboardImage { label, .. } => label.clone(),
+            Self::ClipboardImage { label, .. } | Self::AudioSlice { label, .. } => label.clone(),
         }
     }
 
     pub(crate) fn requires_media_encoder(&self) -> bool {
         match self {
             Self::File(path) => MediaKind::from_path(path) != MediaKind::Text,
-            Self::ClipboardImage { .. } => true,
+            Self::ClipboardImage { .. } | Self::AudioSlice { .. } => true,
         }
     }
 }
@@ -430,6 +435,10 @@ impl SeedTerm {
     }
 
     pub(crate) fn clipboard_image(bytes: Vec<u8>) -> Self {
+        Self::image_crop("Clipboard image".into(), bytes)
+    }
+
+    pub(crate) fn image_crop(label: String, bytes: Vec<u8>) -> Self {
         let digest = Sha256::digest(&bytes);
         let id = u64::from_le_bytes([
             digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
@@ -437,8 +446,27 @@ impl SeedTerm {
         Self {
             target: SeedTarget::ClipboardImage {
                 id,
-                label: "Clipboard image".into(),
+                label,
                 bytes: Arc::new(bytes),
+            },
+            polarity: SeedPolarity::Positive,
+        }
+    }
+
+    pub(crate) fn audio_slice(label: String, pcm_16k: Vec<i16>) -> Self {
+        let mut hasher = Sha256::new();
+        for &s in &pcm_16k {
+            hasher.update(s.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        let id = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        Self {
+            target: SeedTarget::AudioSlice {
+                id,
+                label,
+                pcm_16k: Arc::new(pcm_16k),
             },
             polarity: SeedPolarity::Positive,
         }
