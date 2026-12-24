@@ -2,10 +2,10 @@
 //! metadata probing and all sampled frames, including separate long seeks.
 
 use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 static LEGACY_VSYNC: AtomicBool = AtomicBool::new(false);
@@ -13,6 +13,8 @@ static LEGACY_VSYNC: AtomicBool = AtomicBool::new(false);
 fn resolve_media_tool(name: &'static str) -> &'static Path {
     #[cfg(target_os = "macos")]
     {
+        use std::path::PathBuf;
+        use std::sync::OnceLock;
         static FFMPEG_BIN: OnceLock<PathBuf> = OnceLock::new();
         static FFPROBE_BIN: OnceLock<PathBuf> = OnceLock::new();
         let slot = if name == "ffprobe" {
