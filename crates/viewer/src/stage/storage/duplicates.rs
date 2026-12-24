@@ -966,7 +966,7 @@ mod tests {
     use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 
     use crate::stage::storage::tests::Dashboard;
-    use crate::testing::{Indexed, along, node_at};
+    use crate::testing::{Indexed, along, node_at, picture_larger_as_png_than_as_jpeg};
     use crate::{FolderLayout, Session, StageView};
 
     fn two_pairs(cx: &mut TestAppContext) -> Dashboard {
@@ -1079,7 +1079,7 @@ mod tests {
         let broad_jpg = root.join("sunset_crop.jpg");
         let unique_wav = root.join("unique_kick.wav");
 
-        image::RgbImage::from_pixel(32, 32, image::Rgb([220, 120, 40]))
+        picture_larger_as_png_than_as_jpeg(32)
             .save(&keeper_png)
             .unwrap();
         image::RgbImage::from_pixel(16, 16, image::Rgb([218, 118, 42]))
