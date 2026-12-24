@@ -732,3 +732,49 @@ fn reopen_displays_previous_sizes_until_offline_edits_are_verified() {
     assert_eq!(changed.display_size(id(&changed, "images/c")), None);
     assert_eq!(changed.display_size(NodeId::ROOT), None);
 }
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn unix_non_utf8_and_replacement_char_files_scan_size_and_watch_without_collision() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::canonical(dir.path()).unwrap();
+    let bad = root.join(OsStr::from_bytes(b"note-\xff.txt"));
+    let literal = root.join("note-\u{FFFD}.txt");
+    fs::write(&bad, b"raw-byte").unwrap();
+    fs::write(&literal, b"literal-replacement").unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let tree = scan(&root, ScanOptions::default(), &cancel).unwrap();
+    read_sizes(&tree, &cancel).unwrap();
+
+    let bad_id = tree.find_abs(&bad).unwrap();
+    let lit_id = tree.find_abs(&literal).unwrap();
+    assert_ne!(bad_id, lit_id);
+    assert_eq!(tree.name(bad_id), tree.name(lit_id));
+    assert_eq!(tree.abs_path(bad_id), bad);
+    assert_eq!(tree.abs_path(lit_id), literal);
+    assert_eq!(tree.size(bad_id), Some(8));
+    assert_eq!(tree.size(lit_id), Some(19));
+    assert_eq!(fs::read(tree.abs_path(bad_id)).unwrap(), b"raw-byte");
+    assert_eq!(
+        fs::read(tree.abs_path(lit_id)).unwrap(),
+        b"literal-replacement"
+    );
+
+    let (_, outline_tree) =
+        super::DirectoryOutline::open(&root, ScanOptions::default(), None, &cancel).unwrap();
+    assert_ne!(
+        outline_tree.find_abs(&bad).unwrap(),
+        outline_tree.find_abs(&literal).unwrap()
+    );
+
+    assert!(super::changes_matter(
+        &tree,
+        NodeId::ROOT,
+        ScanOptions::default(),
+        &[bad],
+    ));
+}

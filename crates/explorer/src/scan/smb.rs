@@ -367,7 +367,7 @@ fn collect(
             if matcher.matched(&relative, *kind == Kind::Dir).is_ignore() {
                 continue;
             }
-            let id = raw.push(job.id, &name.to_string_lossy(), *kind)?;
+            let id = raw.push_os(job.id, name, *kind)?;
             if *kind == Kind::Dir {
                 enqueue(id, relative);
                 pending += 1;

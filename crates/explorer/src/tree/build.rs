@@ -6,6 +6,7 @@
 //! one backwards pass for subtree ends (and folder sizes, when known).
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ pub(crate) const NO_PARENT: u32 = u32::MAX;
 #[derive(Clone, Debug)]
 pub(crate) struct RawTree {
     names: NameArena,
+    native_names: Vec<(u32, Box<OsStr>)>,
     parent: Vec<u32>,
     kind: Vec<Kind>,
     /// One size per node when the sizes are known up front; `None` leaves
@@ -40,6 +42,7 @@ impl RawTree {
     pub(crate) fn new(root_name: &str, sized: bool) -> Result<Self, TreeError> {
         let mut raw = Self {
             names: NameArena::default(),
+            native_names: Vec::new(),
             parent: Vec::new(),
             kind: Vec::new(),
             size: sized.then(Vec::new),
@@ -62,6 +65,30 @@ impl RawTree {
             size.push(0);
         }
         Ok(raw)
+    }
+
+    pub(crate) fn push_os(
+        &mut self,
+        parent: u32,
+        name: &OsStr,
+        kind: Kind,
+    ) -> Result<u32, TreeError> {
+        if let Some(utf8) = name.to_str() {
+            return self.push(parent, utf8, kind);
+        }
+        let display = name.to_string_lossy();
+        let raw = self.push(parent, &display, kind)?;
+        self.native_names.push((raw, Box::from(name)));
+        Ok(raw)
+    }
+
+    fn native_name(&self, raw: u32) -> &OsStr {
+        if !self.native_names.is_empty()
+            && let Ok(ix) = self.native_names.binary_search_by_key(&raw, |(id, _)| *id)
+        {
+            return &self.native_names[ix].1;
+        }
+        OsStr::new(self.names.get(raw as usize))
     }
 
     /// Records a file's size. Ignored when the tree was made without sizes.
@@ -133,6 +160,7 @@ impl RawTree {
                 self.kind[b as usize],
                 self.names.get(b as usize),
             )
+            .then_with(|| self.native_name(a).cmp(self.native_name(b)))
         });
     }
 
@@ -167,7 +195,7 @@ impl RawTree {
         depth: Vec<u16>,
     ) -> Result<Tree, TreeError> {
         let n = order.len();
-        let mut id_of_raw = vec![0_u32; self.parent.len()];
+        let mut id_of_raw = vec![NO_PARENT; self.parent.len()];
         for (id, &raw) in order.iter().enumerate() {
             id_of_raw[raw as usize] = to_u32(id);
         }
@@ -215,6 +243,16 @@ impl RawTree {
             end[p] = end[p].max(end[id]);
         }
 
+        let mut native_names: Vec<(u32, Box<OsStr>)> = self
+            .native_names
+            .into_iter()
+            .filter_map(|(raw, os)| {
+                let id = id_of_raw[raw as usize];
+                (id != NO_PARENT).then_some((id, os))
+            })
+            .collect();
+        native_names.sort_unstable_by_key(|(id, _)| *id);
+
         let (child_start, child_ids) = children_by_id(&parent);
         let tree = Tree {
             stamp: next_stamp(),
@@ -228,6 +266,7 @@ impl RawTree {
                 size_cache: None,
             }]),
             names,
+            native_names: native_names.into_boxed_slice(),
             haystack,
             parent,
             end,
@@ -372,5 +411,56 @@ mod tests {
         assert_eq!(table.intern("one-too-many"), 0);
         assert_eq!(table.intern("e7"), 7);
         assert_eq!(table.intern(""), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_and_replacement_char_siblings_keep_distinct_identities() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::path::Path;
+
+        let bad = OsStr::from_bytes(b"bad-\xff.txt");
+        let literal = OsStr::new("bad-\u{FFFD}.txt");
+        let root = Path::new("/unix-root");
+
+        let build_one = |extra: bool| {
+            let mut raw = RawTree::new("unix-root", true).unwrap();
+            let a = raw.push_os(0, bad, Kind::File).unwrap();
+            raw.set_size(a, 11);
+            let b = raw.push_os(0, literal, Kind::File).unwrap();
+            raw.set_size(b, 29);
+            if extra {
+                let c = raw.push(0, "plain.txt", Kind::File).unwrap();
+                raw.set_size(c, 5);
+            }
+            raw.build(root.to_path_buf()).unwrap()
+        };
+
+        let old = build_one(false);
+        let new = build_one(true);
+        let old_bad = old.find_abs(&root.join(bad)).unwrap();
+        let old_lit = old.find_abs(&root.join(literal)).unwrap();
+        assert_ne!(old_bad, old_lit);
+        assert_eq!(old.name(old_bad), old.name(old_lit));
+        assert_eq!(old.native_name(old_bad), bad);
+        assert_eq!(old.native_name(old_lit), literal);
+        assert_eq!(old.abs_path(old_bad), root.join(bad));
+        assert_eq!(old.abs_path(old_lit), root.join(literal));
+        assert_eq!(old.size(old_bad), Some(11));
+        assert_eq!(old.size(old_lit), Some(29));
+
+        let joined = crate::Tree::join(&[(&old, NodeId::ROOT)]).unwrap();
+        let j_bad = joined.find_abs(&root.join(bad)).unwrap();
+        let j_lit = joined.find_abs(&root.join(literal)).unwrap();
+        assert_ne!(j_bad, j_lit);
+        assert_eq!(joined.abs_path(j_bad), root.join(bad));
+        assert_eq!(joined.abs_path(j_lit), root.join(literal));
+
+        let map = crate::remap::IdMap::new(&old, &new);
+        let new_bad = new.find_abs(&root.join(bad)).unwrap();
+        let new_lit = new.find_abs(&root.join(literal)).unwrap();
+        assert_eq!(map.get(old.hold(old_bad)), Some(new.hold(new_bad)));
+        assert_eq!(map.get(old.hold(old_lit)), Some(new.hold(new_lit)));
     }
 }

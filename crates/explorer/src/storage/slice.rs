@@ -272,7 +272,7 @@ impl StorageReport {
     }
 
     /// Top largest files matching `filter`, sourced from the matching
-    /// [`KindFilter`] top-K pool and ranked by `metric`.
+    /// [`KindFilter`] or visibility-bucket top-K pool and ranked by `metric`.
     #[must_use]
     pub fn top_files_filtered(&self, metric: SizeMetric, filter: &StorageFilter) -> Vec<&TopFile> {
         let root = &self.node(StorageId::ROOT).name;
@@ -280,8 +280,11 @@ impl StorageReport {
             let names = std::iter::once(&**root).chain(file.rel_path.split('/'));
             filter.query.matches_names(names)
         };
-        self.top_files_for(metric, filter.kind)
-            .iter()
+        let pool = match (filter.kind, filter.bucket) {
+            (KindFilter::All, Some(bucket)) => self.top_files_for_bucket(metric, bucket),
+            _ => self.top_files_for(metric, filter.kind),
+        };
+        pool.iter()
             .filter(|file| {
                 filter
                     .bucket

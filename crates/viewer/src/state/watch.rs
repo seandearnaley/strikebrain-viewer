@@ -25,7 +25,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use explorer::{HeldNode, ScanOptions, Tree, changes_matter};
 use futures::StreamExt as _;
@@ -38,6 +38,15 @@ use super::scan::os_message;
 
 /// How long changes gather after the first before they are looked at.
 const WINDOW: Duration = Duration::from_millis(150);
+
+const MAX_WINDOW: Duration = Duration::from_millis(2000);
+const QUIET_RESET: Duration = Duration::from_secs(4);
+
+fn adaptive_window(consecutive_scans: u32) -> Duration {
+    let shift = consecutive_scans.min(4);
+    let factor = 1_u32 << shift;
+    WINDOW.saturating_mul(factor).min(MAX_WINDOW)
+}
 
 /// How an [`AppState`] follows its folders.
 #[derive(Clone, Debug)]
@@ -215,11 +224,18 @@ async fn follow_changes(
     mut changes: UnboundedReceiver<Change>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
+    let mut last_scan: Option<Instant> = None;
+    let mut consecutive_scans = 0_u32;
     while let Some(first) = changes.next().await {
+        let now = cx.background_executor().now();
+        if last_scan.is_some_and(|prev| now.saturating_duration_since(prev) >= QUIET_RESET) {
+            consecutive_scans = 0;
+        }
+        let window = adaptive_window(consecutive_scans);
         let mut batch = Batch::default();
         batch.add(first);
         let matters = loop {
-            cx.background_executor().timer(WINDOW).await;
+            cx.background_executor().timer(window).await;
             while let Ok(change) = changes.try_recv() {
                 batch.add(change);
             }
@@ -250,6 +266,8 @@ async fn follow_changes(
             }
         };
         if matters {
+            last_scan = Some(cx.background_executor().now());
+            consecutive_scans = consecutive_scans.saturating_add(1);
             this.update(cx, |this, cx| this.folder_changed(key, cx))?;
         }
     }
@@ -353,7 +371,9 @@ mod tests {
     use futures::channel::mpsc::unbounded;
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
-    use super::{Change, WINDOW, canonical_file, follow_changes};
+    use super::{
+        Change, MAX_WINDOW, QUIET_RESET, WINDOW, adaptive_window, canonical_file, follow_changes,
+    };
     use crate::state::{AppState, Launch, StateOptions};
 
     /// A state whose folder's first scan runs and never lands by itself,
@@ -559,5 +579,51 @@ mod tests {
         assert!(quiet.contains(&folder.join("state.json")));
         assert!(quiet.contains(&folder.join(format!(".state.json.{}.tmp", std::process::id()))));
         assert!(!quiet.contains(&folder.join("notes.md")));
+    }
+
+    #[gpui_kit::test]
+    fn busy_folder_backs_off_coalescing_window_and_resets_when_quiet(cx: &mut TestAppContext) {
+        assert_eq!(adaptive_window(0), WINDOW);
+        assert_eq!(adaptive_window(1), WINDOW * 2);
+        assert_eq!(adaptive_window(4), MAX_WINDOW);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        let (sender, changes) = unbounded();
+        state.update(cx, |state, cx| {
+            state.folders[0].watch_task =
+                Some(cx.spawn(async move |this, cx| follow_changes(this, 0, changes, cx).await));
+        });
+        let scans = |cx: &mut TestAppContext| state.read_with(cx, |s, _| s.scans());
+        let baseline = scans(cx);
+
+        sender
+            .unbounded_send(Change::Paths(vec![root.join("a.txt")]))
+            .unwrap();
+        cx.executor().advance_clock(WINDOW);
+        cx.run_until_parked();
+        assert_eq!(scans(cx), baseline + 1);
+
+        sender
+            .unbounded_send(Change::Paths(vec![root.join("a.txt")]))
+            .unwrap();
+        cx.executor().advance_clock(WINDOW);
+        cx.run_until_parked();
+        assert_eq!(scans(cx), baseline + 1);
+        cx.executor().advance_clock(WINDOW);
+        cx.run_until_parked();
+        assert_eq!(scans(cx), baseline + 2);
+
+        cx.executor().advance_clock(QUIET_RESET);
+        cx.run_until_parked();
+        sender
+            .unbounded_send(Change::Paths(vec![root.join("a.txt")]))
+            .unwrap();
+        cx.executor().advance_clock(WINDOW);
+        cx.run_until_parked();
+        assert_eq!(scans(cx), baseline + 3);
     }
 }

@@ -158,10 +158,14 @@ impl IdMap {
 fn merge_order(old: &Tree, x: NodeId, new: &Tree, y: NodeId) -> Ordering {
     let (x_kind, y_kind) = (old.kind(x), new.kind(y));
     let (x_name, y_name) = (old.name(x), new.name(y));
-    if x_kind.is_folder() == y_kind.is_folder() && x_name == y_name {
+    if x_kind.is_folder() == y_kind.is_folder()
+        && x_name == y_name
+        && old.native_name(x) == new.native_name(y)
+    {
         Ordering::Equal
     } else {
         canonical_order(x_kind, x_name, y_kind, y_name)
+            .then_with(|| old.native_name(x).cmp(new.native_name(y)))
     }
 }
 

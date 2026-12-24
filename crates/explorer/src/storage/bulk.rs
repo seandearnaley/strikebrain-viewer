@@ -39,12 +39,9 @@ pub(super) struct MeasuredFile {
     pub(super) hardlink: Option<(u64, u64)>,
 }
 
-/// Parsed directory listing together with ignore-file presence flags.
+/// Parsed directory listing for storage scanning.
 pub(super) struct DirListing {
     pub(super) entries: Vec<DirEntryMeta>,
-    pub(super) has_git_dir: bool,
-    pub(super) has_gitignore: bool,
-    pub(super) has_ignore: bool,
 }
 
 /// Tracks `(dev, ino)` pairs for files with `nlink > 1` so hardlinked inodes
@@ -154,9 +151,6 @@ pub(super) fn read_dir_listing(
 pub(super) fn read_dir_portable(dir_path: &Path, cancel: &AtomicBool) -> io::Result<DirListing> {
     let read_dir = fs::read_dir(dir_path)?;
     let mut entries = Vec::new();
-    let mut has_git_dir = false;
-    let mut has_gitignore = false;
-    let mut has_ignore = false;
 
     for (ix, entry) in read_dir.enumerate() {
         if ix.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
@@ -170,13 +164,6 @@ pub(super) fn read_dir_portable(dir_path: &Path, cancel: &AtomicBool) -> io::Res
         };
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().into_owned();
-        track_ignore_marker(
-            kind,
-            &name,
-            &mut has_git_dir,
-            &mut has_gitignore,
-            &mut has_ignore,
-        );
         entries.push(DirEntryMeta {
             file_name,
             name,
@@ -185,30 +172,7 @@ pub(super) fn read_dir_portable(dir_path: &Path, cancel: &AtomicBool) -> io::Res
         });
     }
 
-    Ok(DirListing {
-        entries,
-        has_git_dir,
-        has_gitignore,
-        has_ignore,
-    })
-}
-
-fn track_ignore_marker(
-    kind: Kind,
-    name: &str,
-    has_git_dir: &mut bool,
-    has_gitignore: &mut bool,
-    has_ignore: &mut bool,
-) {
-    if kind == Kind::Dir && name == ".git" {
-        *has_git_dir = true;
-    } else if kind != Kind::Dir {
-        if name == ".gitignore" {
-            *has_gitignore = true;
-        } else if name == ".ignore" {
-            *has_ignore = true;
-        }
-    }
+    Ok(DirListing { entries })
 }
 
 #[cfg(target_os = "macos")]
@@ -240,9 +204,6 @@ fn read_dir_bulk(
         .map_err(|errno| BulkError::Io(io::Error::from_raw_os_error(errno.raw_os_error())))?;
 
     let mut entries = Vec::new();
-    let mut has_git_dir = false;
-    let mut has_gitignore = false;
-    let mut has_ignore = false;
 
     while !cancel.load(Ordering::Relaxed) {
         let count = match dfdu_sys::read_bulk(fd.as_fd(), bulk_buf) {
@@ -279,13 +240,6 @@ fn read_dir_bulk(
             };
             let file_name = name_os.to_os_string();
             let name = name_os.to_string_lossy().into_owned();
-            track_ignore_marker(
-                kind,
-                &name,
-                &mut has_git_dir,
-                &mut has_gitignore,
-                &mut has_ignore,
-            );
             entries.push(DirEntryMeta {
                 file_name,
                 name,
@@ -295,12 +249,7 @@ fn read_dir_bulk(
         }
     }
 
-    Ok(DirListing {
-        entries,
-        has_git_dir,
-        has_gitignore,
-        has_ignore,
-    })
+    Ok(DirListing { entries })
 }
 
 #[cfg(target_os = "macos")]
