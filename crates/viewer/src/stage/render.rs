@@ -247,10 +247,8 @@ impl Stage {
             .on_action(cx.listener(Self::present))
             .on_action(cx.listener(Self::leave_presentation))
             .on_action(cx.listener(Self::atlas_dismiss))
-            .on_action(cx.listener(Self::toggle_audio_play))
             .on_action(cx.listener(Self::toggle_audio_loop))
             .on_action(cx.listener(Self::toggle_audio_mute))
-            .on_action(cx.listener(Self::toggle_auto_audition))
             .on_action(cx.listener(|this, _: &ScrollUp, _, cx| this.scroll(Scroll::Up, cx)))
             .on_action(cx.listener(|this, _: &ScrollDown, _, cx| this.scroll(Scroll::Down, cx)))
             .on_action(cx.listener(|this, _: &ScrollPageUp, _, cx| {

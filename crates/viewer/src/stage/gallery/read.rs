@@ -223,15 +223,15 @@ fn read_media(
 ) -> Read {
     let thumbnail = match kind {
         Viewer::Audio if stamp.len() <= crate::audio::AUDIO_FILE_LIMIT => {
-            crate::audio::waveform_thumbnail_cached(path, stamp, fit, cache).map(|(image, meta)| {
-                Read::Audio {
+            crate::audio::waveform_thumbnail_cached(path, stamp, fit, cache, stop).map(
+                |(image, meta)| Read::Audio {
                     stamp,
                     image,
                     duration_ms: meta.duration_ms,
                     bpm: meta.bpm,
                     musical_key: meta.musical_key,
-                }
-            })
+                },
+            )
         }
         Viewer::Video if stamp.len() <= crate::video::VIDEO_FILE_LIMIT => {
             crate::video::video_contact_strip_cached(path, stamp, fit, cache, stop).map(|strip| {

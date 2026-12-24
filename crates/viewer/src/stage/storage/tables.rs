@@ -155,7 +155,7 @@ pub(super) fn sorted_extensions(
             ext: Arc::clone(&stat.ext),
             size: effective_size,
             hidden: stat.hidden,
-            files: stat.files,
+            files: stat.files_for(filter.bucket),
         })
         .collect();
     rows.sort_by(|a, b| {

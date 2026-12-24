@@ -95,9 +95,20 @@ pub fn is_binary_extension(ext: &str) -> bool {
 /// by the stage.
 ///
 /// Learning exercise: Sean may rewrite this body; the tests below define it.
+const CAMERA_RAW_EXTENSIONS: [&str; 5] = ["arw", "cr2", "dng", "nef", "raw"];
+
+fn is_camera_raw_extension(ext: &str) -> bool {
+    CAMERA_RAW_EXTENSIONS
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(ext))
+}
+
 #[must_use]
 pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     let ext = extension_of(name);
+    if is_camera_raw_extension(ext) {
+        return Viewer::Unsupported;
+    }
     if raster_signature(head) {
         return Viewer::Image;
     }
@@ -162,25 +173,23 @@ fn raster_signature(head: &[u8]) -> bool {
 }
 
 /// A byte count as the Size column shows it: whole bytes under 1 KB, then
-/// KB, MB or GB (powers of 1,024) with one decimal, rounded half up. A value
-/// that rounds to 1,024 of a unit moves up to the next unit; GB is the
-/// largest.
+/// KB, MB, GB or TB (powers of 1,024) with one decimal, rounded half up.
 ///
 /// ```
 /// # use explorer::format_size;
 /// assert_eq!(format_size(512), "512 B");
 /// assert_eq!(format_size(1536), "1.5 KB");
 /// assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GB");
+/// assert_eq!(format_size(2 * 1024 * 1024 * 1024 * 1024), "2.0 TB");
 /// ```
 #[must_use]
 pub fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
-    // Tenths of a unit, rounded half up; u128 cannot overflow.
     let tenths = |scale: u128| (u128::from(bytes) * 10 + scale / 2) / scale;
-    let mut scale = 1024;
-    for unit in ["KB", "MB"] {
+    let mut scale: u128 = 1024;
+    for unit in ["KB", "MB", "GB"] {
         let t = tenths(scale);
         if t < 10_240 {
             return format!("{}.{} {unit}", t / 10, t % 10);
@@ -188,7 +197,7 @@ pub fn format_size(bytes: u64) -> String {
         scale *= 1024;
     }
     let t = tenths(scale);
-    format!("{}.{} GB", t / 10, t % 10)
+    format!("{}.{} TB", t / 10, t % 10)
 }
 
 #[cfg(test)]
@@ -353,10 +362,27 @@ mod tests {
             (1024 * 1024, "1.0 MB"),
             (5 * 1024 * 1024 + 300 * 1024, "5.3 MB"),
             (1024 * 1024 * 1024, "1.0 GB"),
-            (2048 * 1024 * 1024 * 1024, "2048.0 GB"),
-            (u64::MAX, "17179869184.0 GB"),
+            (2048 * 1024 * 1024 * 1024, "2.0 TB"),
+            (u64::MAX, "16777216.0 TB"),
         ] {
             assert_eq!(format_size(bytes), text, "{bytes}");
         }
+    }
+
+    #[test]
+    fn camera_raw_extensions_win_over_tiff_header() {
+        for ext in ["dng", "DNG", "cr2", "nef", "arw", "raw"] {
+            assert_eq!(
+                viewer_for(&format!("shot.{ext}"), b"II*\0\x08\0\0\0"),
+                Viewer::Unsupported,
+                "{ext}"
+            );
+            assert_eq!(
+                viewer_for(&format!("shot.{ext}"), b"MM\0*\0\0\0\x08"),
+                Viewer::Unsupported,
+                "{ext}"
+            );
+        }
+        assert_eq!(viewer_for("scan.tif", b"II*\0\x08\0\0\0"), Viewer::Image);
     }
 }

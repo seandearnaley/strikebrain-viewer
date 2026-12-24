@@ -76,7 +76,7 @@ use gpui_kit::{
 use crate::audio::AudioEngine;
 use crate::keys::{
     AtlasDismiss, LeavePresentation, NextFile, Present, PreviousFile, ToggleAudioLoop,
-    ToggleAudioMute, ToggleAudioPlay, ToggleAutoAudition,
+    ToggleAudioMute,
 };
 use crate::state::{AppState, StateEvent};
 
@@ -737,14 +737,6 @@ impl Stage {
         self.state.update(cx, AppState::start_presenting);
     }
 
-    fn toggle_audio_play(&mut self, _: &ToggleAudioPlay, _: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.content, Content::Audio(_)) {
-            self.audio.update(cx, AudioView::toggle_play);
-        } else if matches!(self.content, Content::Video(_)) {
-            self.video.update(cx, VideoView::toggle_play);
-        }
-    }
-
     fn toggle_audio_loop(&mut self, _: &ToggleAudioLoop, _: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.content, Content::Audio(_)) {
             self.audio.update(cx, AudioView::toggle_loop);
@@ -756,17 +748,6 @@ impl Stage {
             self.audio.update(cx, AudioView::toggle_mute);
         } else if matches!(self.content, Content::Video(_)) {
             self.video.update(cx, VideoView::toggle_mute);
-        }
-    }
-
-    fn toggle_auto_audition(
-        &mut self,
-        _: &ToggleAutoAudition,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(self.content, Content::Audio(_)) {
-            self.audio.update(cx, AudioView::toggle_auto_audition);
         }
     }
 

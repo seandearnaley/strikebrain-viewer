@@ -8,6 +8,43 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+static LEGACY_VSYNC: AtomicBool = AtomicBool::new(false);
+
+fn resolve_media_tool(name: &'static str) -> &'static Path {
+    #[cfg(target_os = "macos")]
+    {
+        use std::path::PathBuf;
+        use std::sync::OnceLock;
+        static FFMPEG_BIN: OnceLock<PathBuf> = OnceLock::new();
+        static FFPROBE_BIN: OnceLock<PathBuf> = OnceLock::new();
+        let slot = if name == "ffprobe" {
+            &FFPROBE_BIN
+        } else {
+            &FFMPEG_BIN
+        };
+        slot.get_or_init(|| {
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return cand;
+                    }
+                }
+            }
+            for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                let cand = Path::new(dir).join(name);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+            PathBuf::from(name)
+        })
+        .as_path()
+    }
+    #[cfg(not(target_os = "macos"))]
+    Path::new(name)
+}
+
 use anyhow::{Context as _, Result, anyhow, ensure};
 use image::RgbImage;
 
@@ -109,7 +146,7 @@ impl<'a> Request<'a> {
     }
 
     pub(super) fn probe(&self, path: &Path) -> Result<VideoMetadata> {
-        let mut command = Command::new("ffprobe");
+        let mut command = Command::new(resolve_media_tool("ffprobe"));
         command.args([
             "-v",
             "error",
@@ -153,44 +190,63 @@ impl<'a> Request<'a> {
             1
         };
         self.gather(targets.chunks(batch.max(1)), max_dim, preview, |times| {
-            let mut cmd = Command::new("ffmpeg");
-            cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-            let mut filter = String::new();
-            let start = times[0];
-            if times.len() == 1 {
-                cmd.args(["-ss", &format!("{}.{:03}", start / 1000, start % 1000)]);
-            } else {
-                let span = times[times.len() - 1] - start;
-                filter = format!(
-                    "select='gte(t,({start}+selected_n*{span}/{})/1000)',",
-                    times.len() - 1
-                );
+            let legacy = LEGACY_VSYNC.load(Ordering::Relaxed);
+            match self.run_ffmpeg_batch(path, times, max_dim, legacy) {
+                Ok(bytes) => Ok(bytes),
+                Err(_) if !legacy && !self.cancel.load(Ordering::Relaxed) => {
+                    let retry = self.run_ffmpeg_batch(path, times, max_dim, true)?;
+                    LEGACY_VSYNC.store(true, Ordering::Relaxed);
+                    Ok(retry)
+                }
+                Err(err) => Err(err),
             }
-            local_input(&mut cmd, path)?;
-            let scale = format!(
-                "{filter}scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
-            );
-            cmd.args([
-                "-map",
-                "0:v:0",
-                "-frames:v",
-                &times.len().to_string(),
-                "-vf",
-                &scale,
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "ppm",
-                // Of a 10-bit clip the encoder would write 16-bit samples.
-                "-pix_fmt",
-                "rgb24",
-                "pipe:1",
-            ]);
-            let frame_bytes = (max_dim as usize).pow(2) * 3 + FRAME_HEADER_BYTES;
-            self.run(&mut cmd, frame_bytes * times.len())
         })
+    }
+
+    fn run_ffmpeg_batch(
+        &self,
+        path: &Path,
+        times: &[u64],
+        max_dim: u32,
+        legacy_vsync: bool,
+    ) -> Result<Vec<u8>> {
+        let mut cmd = Command::new(resolve_media_tool("ffmpeg"));
+        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+        let mut filter = String::new();
+        let start = times[0];
+        if times.len() == 1 {
+            cmd.args(["-ss", &format!("{}.{:03}", start / 1000, start % 1000)]);
+        } else {
+            let span = times[times.len() - 1] - start;
+            filter = format!(
+                "select='gte(t,({start}+selected_n*{span}/{})/1000)',",
+                times.len() - 1
+            );
+        }
+        local_input(&mut cmd, path)?;
+        let scale = format!(
+            "{filter}scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+        );
+        let sync_flag = if legacy_vsync { "-vsync" } else { "-fps_mode" };
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            &times.len().to_string(),
+            "-vf",
+            &scale,
+            sync_flag,
+            "passthrough",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "ppm",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+        let frame_bytes = (max_dim as usize).pow(2) * 3 + FRAME_HEADER_BYTES;
+        self.run(&mut cmd, frame_bytes * times.len())
     }
 
     /// The frames `extract` gets for each group of times. When a tool fails or

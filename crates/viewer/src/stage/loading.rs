@@ -174,6 +174,13 @@ impl Stage {
             };
             return self.show(content, None, window, cx);
         }
+        if self
+            .showing
+            .as_ref()
+            .is_some_and(|showing| showing.path != file.path)
+        {
+            self.audio_engine.stop();
+        }
         let held = Held {
             shown: self
                 .showing
@@ -235,17 +242,7 @@ impl Stage {
                 (Content::Image(file, stamp.len()), showing)
             }
             Loaded::Audio { stamp, decoded } => {
-                let start_ms = self.take_seek_for(&file.path, cx).unwrap_or(0);
-                self.audio.update(cx, |audio, cx| {
-                    audio.show(
-                        Arc::clone(&file.path),
-                        file.name.clone(),
-                        stamp.len(),
-                        *decoded,
-                        start_ms,
-                        cx,
-                    );
-                });
+                self.finish_audio_load(&file, stamp, *decoded, cx);
                 let showing = Showing::new(&file, Viewer::Audio, Some(stamp));
                 (Content::Audio(file), showing)
             }
@@ -295,6 +292,43 @@ impl Stage {
         self.reveal_heatmap(cx);
         self.sync_related(false, window, cx);
         self.preload_neighbours(window, cx);
+    }
+
+    fn finish_audio_load(
+        &mut self,
+        file: &File,
+        stamp: Stamp,
+        decoded: crate::audio::DecodedAudio,
+        cx: &mut Context<Self>,
+    ) {
+        let pending_seek = self.take_seek_for(&file.path, cx);
+        let start_ms = pending_seek.unwrap_or(0);
+        let reloaded_same = self
+            .showing
+            .as_ref()
+            .is_some_and(|showing| showing.path == file.path);
+        let keep_paused =
+            reloaded_same && pending_seek.is_none() && !self.audio.read(cx).is_playing();
+        self.audio.update(cx, |audio, cx| {
+            if keep_paused {
+                audio.reload_paused(
+                    Arc::clone(&file.path),
+                    file.name.clone(),
+                    stamp.len(),
+                    decoded,
+                    cx,
+                );
+            } else {
+                audio.show(
+                    Arc::clone(&file.path),
+                    file.name.clone(),
+                    stamp.len(),
+                    decoded,
+                    start_ms,
+                    cx,
+                );
+            }
+        });
     }
 
     fn apply_loaded_text(

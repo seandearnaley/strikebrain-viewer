@@ -92,6 +92,28 @@ pub(crate) struct FilenameHit {
     pub exact_basename: bool,
 }
 
+fn match_filename_metadata(
+    path: &Path,
+    tree_size: Option<u64>,
+    options: SearchOptions,
+    now_ns: Option<i64>,
+) -> Option<(u64, i64)> {
+    let mut size = tree_size.unwrap_or(0);
+    let mut modified = 0_i64;
+    if let Some(now) = now_ns {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if size == 0 {
+                size = meta.len();
+            }
+            modified = fts::file_stamp(&meta);
+        }
+        if !options.matches_metadata(size, modified, now) {
+            return None;
+        }
+    }
+    Some((size, modified))
+}
+
 /// Ranks files in `tree` by basename and ancestor-path lexical relevance.
 ///
 /// Uses a single DFS stack pass over `explorer::Tree` so non-matching nodes
@@ -125,6 +147,8 @@ fn rank_filenames(
         (1_u64 << tokens.len()) - 1
     };
 
+    let has_meta_filter = query.options.has_metadata_filters();
+    let now_ns = has_meta_filter.then(unix_now_ns);
     let excluded = store.and_then(|dir| explorer::canonical(dir).ok());
     let ranges = scope_ranges(tree, scope);
     let mut hits = Vec::new();
@@ -172,6 +196,11 @@ fn rank_filenames(
             {
                 continue;
             }
+            let Some((size, modified)) =
+                match_filename_metadata(&path, tree.display_size(id), query.options, now_ns)
+            else {
+                continue;
+            };
             let (rank_score, exact_basename) = score_filename(
                 tree.name(id),
                 lower,
@@ -181,24 +210,12 @@ fn rank_filenames(
                 name_mask,
                 all_mask,
             );
-            hits.push(FilenameHit {
-                hit: Hit {
-                    path,
-                    kind: media_kind,
-                    size: tree.display_size(id).unwrap_or(0),
-                    modified: 0,
-                    provenance: MatchProvenance {
-                        filename: true,
-                        ..MatchProvenance::default()
-                    },
-                    snippet: None,
-                    span: None,
-                },
-                score: rank_score,
-                exact_basename,
-            });
-            // A folder match can include an entire library. Keep at most two
-            // batches of candidates and only sort the final shortlist.
+            hits.push(build_filename_hit(
+                path,
+                media_kind,
+                (size, modified),
+                (rank_score, exact_basename),
+            ));
             if hits.len() == limit.saturating_mul(2) {
                 trim_candidates(&mut hits, limit);
             }
@@ -207,12 +224,34 @@ fn rank_filenames(
 
     trim_candidates(&mut hits, limit);
     hits.sort_unstable_by(filename_order);
-    // Avoid blocking Phase 1a on hundreds of SMB `lstat` calls unless metadata
-    // filters need exact timestamps/sizes or the shortlist is compact.
-    if query.options.has_metadata_filters() || hits.len() <= 32 {
+    if !has_meta_filter && hits.len() <= 32 {
         fill_metadata(&mut hits, cancel);
     }
     hits
+}
+
+fn build_filename_hit(
+    path: PathBuf,
+    kind: MediaKind,
+    (size, modified): (u64, i64),
+    (score, exact_basename): (u32, bool),
+) -> FilenameHit {
+    FilenameHit {
+        hit: Hit {
+            path,
+            kind,
+            size,
+            modified,
+            provenance: MatchProvenance {
+                filename: true,
+                ..MatchProvenance::default()
+            },
+            snippet: None,
+            span: None,
+        },
+        score,
+        exact_basename,
+    }
 }
 
 fn filename_order(a: &FilenameHit, b: &FilenameHit) -> Ordering {
@@ -533,7 +572,12 @@ pub(crate) fn query_fts_with_memory(
     if query.kind == KindFilter::Images || query.text.trim().is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let mut combined = Vec::new();
+    let fetch_limit = if query.options.has_metadata_filters() {
+        limit.saturating_mul(16).max(2_048)
+    } else {
+        limit
+    };
+    let mut lists: Vec<Vec<FtsHit>> = Vec::with_capacity(scopes.len());
     for (root, sub_scope) in scopes {
         if cancel.load(AtomicOrdering::Relaxed) {
             break;
@@ -550,7 +594,7 @@ pub(crate) fn query_fts_with_memory(
                 sub_scope,
                 &query.text,
                 query.kind,
-                limit,
+                fetch_limit,
             )?
         } else if let Some(store) = store {
             fts::query_root(
@@ -560,22 +604,24 @@ pub(crate) fn query_fts_with_memory(
                 sub_scope,
                 &query.text,
                 query.kind,
-                limit,
+                fetch_limit,
             )?
         } else {
             Vec::new()
         };
-        combined.append(&mut hits);
+        if query.options.has_metadata_filters() {
+            let now_ns = unix_now_ns();
+            hits.retain(|item| {
+                query
+                    .options
+                    .matches_metadata(item.hit.size, item.hit.modified, now_ns)
+            });
+        }
+        if !hits.is_empty() {
+            lists.push(hits);
+        }
     }
-    combined.sort_by(|a, b| {
-        a.bm25
-            .partial_cmp(&b.bm25)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| compare_names(file_name(&a.hit.path), file_name(&b.hit.path)))
-            .then_with(|| a.hit.path.cmp(&b.hit.path))
-    });
-    combined.truncate(limit);
-    Ok(combined)
+    Ok(fts::interleave_ranked_fts(lists, limit))
 }
 
 /// Executes Phase 1 lexical search (in-memory filename/path + multi-root FTS5)
@@ -1157,7 +1203,12 @@ impl HybridSession {
         };
         let indexed = vec_store.indexed_count(query.kind);
         let text_anchor = self.text_vector(query);
-        let similar_hits = score_seed_algebra(
+        let vec_depth = if query.options.has_metadata_filters() {
+            vec_store.slab.len().max(signal_depth)
+        } else {
+            signal_depth
+        };
+        let mut similar_hits = score_seed_algebra(
             &vec_store.slab,
             positives,
             negatives,
@@ -1165,17 +1216,23 @@ impl HybridSession {
             excluded,
             query.kind,
             query.options.sensitivity.similar_min_score(),
-            signal_depth,
+            vec_depth,
         );
+        if query.options.has_metadata_filters() {
+            similar_hits = filter_hits_metadata(similar_hits, query.options, signal_depth);
+        }
         let mut text_semantic = Vec::new();
         if let Some(vector) = text_anchor.filter(|_| !positives.is_empty()) {
             text_semantic = vec_store.slab.rank_semantic(
                 vector,
                 query.kind,
                 query.options.sensitivity.semantic_min_score(),
-                signal_depth,
+                vec_depth,
             );
             text_semantic.retain(|hit| !excluded.contains(&hit.path));
+            if query.options.has_metadata_filters() {
+                text_semantic = filter_hits_metadata(text_semantic, query.options, signal_depth);
+            }
         }
         (indexed, similar_hits, text_semantic)
     }
@@ -1480,13 +1537,23 @@ impl HybridSession {
         }
         let vec_store = self.vectors.as_ref().expect("vector cache loaded");
         let text_vector = self.text_vector(query);
+        let vec_depth = if query.options.has_metadata_filters() {
+            vec_store.slab.len().max(signal_depth)
+        } else {
+            signal_depth
+        };
         let semantic_hits = text_vector.map_or_else(Vec::new, |vector| {
-            vec_store.slab.rank_semantic(
+            let hits = vec_store.slab.rank_semantic(
                 vector,
                 query.kind,
                 query.options.sensitivity.semantic_min_score(),
-                signal_depth,
-            )
+                vec_depth,
+            );
+            if query.options.has_metadata_filters() {
+                filter_hits_metadata(hits, query.options, signal_depth)
+            } else {
+                hits
+            }
         });
         let fused = if query.options.mode.includes_lexical() {
             filter_hits_metadata(
@@ -1571,12 +1638,24 @@ impl HybridSession {
             let Some(vector) = self.text_vector(query) else {
                 return;
             };
-            let semantic_hits = vec_store.slab.rank_semantic(
-                vector,
-                query.kind,
-                query.options.sensitivity.semantic_min_score(),
-                signal_depth,
-            );
+            let vec_depth = if query.options.has_metadata_filters() {
+                vec_store.slab.len().max(signal_depth)
+            } else {
+                signal_depth
+            };
+            let semantic_hits = {
+                let hits = vec_store.slab.rank_semantic(
+                    vector,
+                    query.kind,
+                    query.options.sensitivity.semantic_min_score(),
+                    vec_depth,
+                );
+                if query.options.has_metadata_filters() {
+                    filter_hits_metadata(hits, query.options, signal_depth)
+                } else {
+                    hits
+                }
+            };
             let qvec = Some(Arc::from(vector));
             let hits = if query.options.mode.includes_lexical() {
                 filter_hits_metadata(
@@ -1855,11 +1934,9 @@ mod tests {
                     }),
                     ..make_hit("/repo/src/hybrid_search.rs", false)
                 },
-                bm25: -4.2,
             },
             FtsHit {
                 hit: make_hit("/repo/docs/other.md", false),
-                bm25: -1.1,
             },
         ];
         let semantic = vec![
@@ -2341,7 +2418,6 @@ mod tests {
         }];
         let fts_hits = vec![FtsHit {
             hit: make_hit(stem.to_str().unwrap(), false),
-            bm25: -3.5,
         }];
         let fused = fuse_rrf(&filenames, &fts_hits, &semantic, 10);
         assert_eq!(fused[0].path, stem);

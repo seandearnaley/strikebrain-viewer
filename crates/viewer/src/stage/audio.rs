@@ -80,8 +80,6 @@ impl AudioView {
         }
     }
 
-    /// Loads a decoded audio file into the Stage player, starting playback
-    /// immediately at `start_ms` when `Auto-Audition` is enabled.
     pub(crate) fn show(
         &mut self,
         path: Arc<Path>,
@@ -92,6 +90,29 @@ impl AudioView {
         cx: &mut Context<Self>,
     ) {
         let should_play = self.engine.auto_audition();
+        self.load_track(path, name, file_size, decoded, (start_ms, should_play), cx);
+    }
+
+    pub(crate) fn reload_paused(
+        &mut self,
+        path: Arc<Path>,
+        name: SharedString,
+        file_size: u64,
+        decoded: DecodedAudio,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_track(path, name, file_size, decoded, (0, false), cx);
+    }
+
+    fn load_track(
+        &mut self,
+        path: Arc<Path>,
+        name: SharedString,
+        file_size: u64,
+        decoded: DecodedAudio,
+        (start_ms, should_play): (u64, bool),
+        cx: &mut Context<Self>,
+    ) {
         self.engine
             .load(Arc::clone(&path), &decoded, start_ms, should_play);
         if self.path.as_deref() != Some(path.as_ref()) {
@@ -255,7 +276,11 @@ impl Render for AudioView {
             .is_some_and(|p| snap.path.as_deref() == Some(p));
         let playing = is_active_track && snap.playing;
         let position_ms = if is_active_track { snap.position_ms } else { 0 };
-        let duration_ms = meta.duration_ms;
+        let duration_ms = if decoded.truncated {
+            decoded.playable_ms()
+        } else {
+            meta.duration_ms
+        };
         let progress = if is_active_track {
             snap.progress()
         } else {
@@ -277,9 +302,17 @@ impl Render for AudioView {
             (None, None, None) => None,
         };
 
-        // Technical & musical spec chips.
         let mut tech_specs: Vec<SharedString> = Vec::new();
-        if duration_ms > 0 {
+        if decoded.truncated && meta.duration_ms > duration_ms && duration_ms > 0 {
+            tech_specs.push(
+                format!(
+                    "Preview {} / {}",
+                    format_duration_ms(duration_ms, false),
+                    format_duration_ms(meta.duration_ms, false)
+                )
+                .into(),
+            );
+        } else if duration_ms > 0 {
             tech_specs.push(format_duration_ms(duration_ms, precise).into());
         }
         let sr = meta.sample_rate_label();

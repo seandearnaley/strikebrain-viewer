@@ -130,6 +130,17 @@ pub enum HiddenBucket {
     Dotfile,
 }
 
+impl HiddenBucket {
+    pub(super) const fn index(self) -> usize {
+        match self {
+            Self::Visible => 0,
+            Self::Ignored => 1,
+            Self::Git => 2,
+            Self::Dotfile => 3,
+        }
+    }
+}
+
 /// Why an entry is considered hidden or opaque in normal views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HiddenFlags(u8);
@@ -399,6 +410,19 @@ pub struct ExtensionStat {
     pub buckets: StorageBuckets,
     /// Number of files with this extension.
     pub files: u64,
+    /// Per-visibility-bucket file counts (`[visible, ignored, git, dotfile]`).
+    pub bucket_files: [u64; 4],
+}
+
+impl ExtensionStat {
+    /// Returns the number of files matching `bucket`, or total files when `None`.
+    #[must_use]
+    pub const fn files_for(&self, bucket: Option<HiddenBucket>) -> u64 {
+        match bucket {
+            Some(b) => self.bucket_files[b.index()],
+            None => self.files,
+        }
+    }
 }
 
 /// One of the largest files discovered in a storage scan.
@@ -598,20 +622,7 @@ impl StorageReport {
 /// ```
 #[must_use]
 pub fn format_storage_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let tenths = |scale: u128| (u128::from(bytes) * 10 + scale / 2) / scale;
-    let mut scale: u128 = 1024;
-    for unit in ["KB", "MB", "GB"] {
-        let t = tenths(scale);
-        if t < 10_240 {
-            return format!("{}.{} {unit}", t / 10, t % 10);
-        }
-        scale *= 1024;
-    }
-    let t = tenths(scale);
-    format!("{}.{} TB", t / 10, t % 10)
+    crate::format_size(bytes)
 }
 
 /// Scans `root` for full disk usage, including `.gitignore`d files, dotfiles,
@@ -777,12 +788,17 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
         }],
         child_ids: Vec::new(),
         groups: Vec::new(),
-        extensions: vec![ExtensionStat {
-            ext,
-            size,
-            hidden: buckets.hidden(),
-            buckets,
-            files: 1,
+        extensions: vec![{
+            let mut bucket_files = [0_u64; 4];
+            bucket_files[flags.bucket().index()] = 1;
+            ExtensionStat {
+                ext,
+                size,
+                hidden: buckets.hidden(),
+                buckets,
+                files: 1,
+                bucket_files,
+            }
         }],
         top_allocated: vec![top.clone()],
         top_logical: vec![top],
@@ -1090,6 +1106,35 @@ impl WorkerStats {
             && self.top_logic_kind.iter().all(BinaryHeap::is_empty)
     }
 
+    fn record_extension(&mut self, ext: &str, bucket: HiddenBucket, size: SizePair) -> Arc<str> {
+        if let Some(stat) = self.ext_map.get_mut(ext) {
+            stat.size.add_assign(size);
+            stat.buckets.add(bucket, size);
+            stat.hidden = stat.buckets.hidden();
+            stat.files += 1;
+            stat.bucket_files[bucket.index()] += 1;
+            Arc::clone(&stat.ext)
+        } else {
+            let owned: Arc<str> = Arc::from(ext);
+            let mut buckets = StorageBuckets::default();
+            buckets.add(bucket, size);
+            let mut bucket_files = [0_u64; 4];
+            bucket_files[bucket.index()] = 1;
+            self.ext_map.insert(
+                Arc::clone(&owned),
+                ExtensionStat {
+                    ext: Arc::clone(&owned),
+                    size,
+                    hidden: buckets.hidden(),
+                    buckets,
+                    files: 1,
+                    bucket_files,
+                },
+            );
+            owned
+        }
+    }
+
     fn record_file(
         &mut self,
         parent_rel: &str,
@@ -1099,32 +1144,10 @@ impl WorkerStats {
     ) -> Option<u8> {
         self.lower_buf.clear();
         push_lowercase(&mut self.lower_buf, name);
-        let ext = extension_of(&self.lower_buf);
-        let kind_slot = kind_slot_for_ext(ext);
+        let ext = extension_of(&self.lower_buf).to_owned();
+        let kind_slot = kind_slot_for_ext(&ext);
         let bucket = flags.bucket();
-
-        let owned_ext = if let Some(stat) = self.ext_map.get_mut(ext) {
-            stat.size.add_assign(size);
-            stat.buckets.add(bucket, size);
-            stat.hidden = stat.buckets.hidden();
-            stat.files += 1;
-            Arc::clone(&stat.ext)
-        } else {
-            let owned: Arc<str> = Arc::from(ext);
-            let mut buckets = StorageBuckets::default();
-            buckets.add(bucket, size);
-            self.ext_map.insert(
-                Arc::clone(&owned),
-                ExtensionStat {
-                    ext: Arc::clone(&owned),
-                    size,
-                    hidden: buckets.hidden(),
-                    buckets,
-                    files: 1,
-                },
-            );
-            owned
-        };
+        let owned_ext = self.record_extension(&ext, bucket, size);
 
         let want_alloc =
             should_insert_top(&self.top_alloc, MAX_TOP_FILES, size.allocated, size.logical);
@@ -1278,6 +1301,9 @@ fn merge_ext_map(
             existing.buckets.add_assign(part.buckets);
             existing.hidden = existing.buckets.hidden();
             existing.files += part.files;
+            for (dst_c, src_c) in existing.bucket_files.iter_mut().zip(part.bucket_files) {
+                *dst_c += src_c;
+            }
         } else {
             dst.insert(ext, part);
         }
