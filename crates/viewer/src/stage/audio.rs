@@ -295,6 +295,7 @@ impl AudioView {
         let Some(decoded) = self.decoded.clone() else {
             return;
         };
+        let path = self.path.clone();
         let duration_ms = if decoded.truncated {
             decoded.playable_ms()
         } else {
@@ -318,9 +319,16 @@ impl AudioView {
         );
         self.slice_task = Some(cx.spawn(async move |this, cx| {
             let pcm = cx
-                .background_spawn(
-                    async move { extract_audio_slice_16k_i16(&decoded, s_frac, e_frac) },
-                )
+                .background_spawn(async move {
+                    extract_audio_slice_16k_i16(
+                        path.as_deref(),
+                        &decoded,
+                        s_frac,
+                        e_frac,
+                        start_ms,
+                        end_ms,
+                    )
+                })
                 .await;
             drop(this.update(cx, |view, cx| {
                 view.slice_task = None;
@@ -1155,27 +1163,42 @@ fn paint_waveform_band(
     reason = "audio slice frame indexing and 16-bit quantization"
 )]
 fn extract_audio_slice_16k_i16(
+    path: Option<&Path>,
     decoded: &DecodedAudio,
     start_frac: f32,
     end_frac: f32,
+    start_ms: u64,
+    end_ms: u64,
 ) -> anyhow::Result<Vec<i16>> {
-    let ch = usize::from(decoded.metadata.channels.max(1));
-    let total_frames = decoded.samples.len() / ch;
-    if total_frames == 0 || decoded.metadata.sample_rate == 0 {
+    let (sr, mono) = if decoded.streamed {
+        let Some(path) = path else {
+            return Ok(Vec::new());
+        };
+        crate::audio::decode::decode_mono_slice(path, start_ms, end_ms)?
+    } else {
+        let ch = usize::from(decoded.metadata.channels.max(1));
+        let total_frames = decoded.samples.len() / ch;
+        if total_frames == 0 || decoded.metadata.sample_rate == 0 {
+            return Ok(Vec::new());
+        }
+        let s =
+            ((start_frac.clamp(0.0, 1.0) * total_frames as f32).floor() as usize).min(total_frames);
+        let e =
+            ((end_frac.clamp(0.0, 1.0) * total_frames as f32).ceil() as usize).min(total_frames);
+        if e <= s {
+            return Ok(Vec::new());
+        }
+        let inv_ch = 1.0 / (ch as f32);
+        let mono: Vec<f32> = decoded.samples[s * ch..e * ch]
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().copied().sum::<f32>() * inv_ch)
+            .collect();
+        (decoded.metadata.sample_rate, mono)
+    };
+    if mono.is_empty() || sr == 0 {
         return Ok(Vec::new());
     }
-    let s = ((start_frac.clamp(0.0, 1.0) * total_frames as f32).floor() as usize).min(total_frames);
-    let e = ((end_frac.clamp(0.0, 1.0) * total_frames as f32).ceil() as usize).min(total_frames);
-    if e <= s {
-        return Ok(Vec::new());
-    }
-    let inv_ch = 1.0 / (ch as f32);
-    let mono: Vec<f32> = decoded.samples[s * ch..e * ch]
-        .chunks_exact(ch)
-        .map(|frame| frame.iter().copied().sum::<f32>() * inv_ch)
-        .collect();
-    let resampled =
-        crate::audio::resample::resample_mono_to_16k(&mono, decoded.metadata.sample_rate)?;
+    let resampled = crate::audio::resample::resample_mono_to_16k(&mono, sr)?;
     let cap = resampled
         .len()
         .min(crate::audio::resample::ONE_SHOT_MAX_SAMPLES);
@@ -1188,7 +1211,7 @@ fn extract_audio_slice_16k_i16(
 #[cfg(test)]
 mod slice_tests {
     use super::*;
-    use crate::audio::decode::{decode_audio, write_test_wav};
+    use crate::audio::decode::{decode_audio, decode_for_playback, write_test_wav};
 
     #[test]
     fn extract_audio_slice_resamples_selected_window_to_16k_mono() {
@@ -1199,11 +1222,24 @@ mod slice_tests {
             .collect();
         write_test_wav(&path, 48_000, 2, &pcm, None, None).unwrap();
         let decoded = decode_audio(&path, 32).unwrap();
-        let sliced = extract_audio_slice_16k_i16(&decoded, 0.25, 0.75).unwrap();
+        let sliced =
+            extract_audio_slice_16k_i16(Some(&path), &decoded, 0.25, 0.75, 250, 750).unwrap();
         assert!(
             sliced.len() > 7_000 && sliced.len() < 9_000,
             "got {}",
             sliced.len()
+        );
+
+        let streamed =
+            decode_for_playback(&path, 32, 4_000, &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+        assert!(streamed.streamed);
+        let streamed_slice =
+            extract_audio_slice_16k_i16(Some(&path), &streamed, 0.25, 0.75, 250, 750).unwrap();
+        assert!(
+            streamed_slice.len() > 7_000 && streamed_slice.len() < 9_000,
+            "got {}",
+            streamed_slice.len()
         );
     }
 }

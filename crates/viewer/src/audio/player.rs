@@ -3,16 +3,17 @@
 //! scrubbing. With no device, or none asked for, tracks play in silence by
 //! GPUI's clock, which a test moves.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{Sample, SampleFormat};
 use gpui_kit::BackgroundExecutor;
 
-use super::decode::DecodedAudio;
+use super::decode::{AudioStream, DecodedAudio};
 
 /// Auto-Audition mode when stepping through audio files on the Stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,9 +68,198 @@ impl PlaybackSnapshot {
     }
 }
 
+struct StreamRing {
+    samples: VecDeque<f32>,
+    start_frame: u64,
+    channels: usize,
+    max_frames: usize,
+    low_water_frames: usize,
+    eof: bool,
+    failed: bool,
+    seek_request: Option<u64>,
+    generation: u64,
+}
+
+impl StreamRing {
+    fn buffered_frames(&self) -> usize {
+        self.samples.len() / self.channels.max(1)
+    }
+
+    fn request_seek(&mut self, target_frame: u64) -> bool {
+        let end_frame = self
+            .start_frame
+            .saturating_add(self.buffered_frames() as u64);
+        if self.seek_request.is_none()
+            && target_frame >= self.start_frame
+            && target_frame < end_frame
+        {
+            let skip = usize::try_from(target_frame - self.start_frame).unwrap_or(0);
+            let drop_samples = skip.saturating_mul(self.channels);
+            if drop_samples <= self.samples.len() {
+                self.samples.drain(..drop_samples);
+                self.start_frame = target_frame;
+                return self.buffered_frames() < self.low_water_frames && !self.eof;
+            }
+        }
+        self.samples.clear();
+        self.start_frame = target_frame;
+        self.eof = false;
+        self.seek_request = Some(target_frame);
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+}
+
+struct StreamShared {
+    ring: Mutex<StreamRing>,
+    wake: Condvar,
+    stop: AtomicBool,
+}
+
+struct StreamHandle {
+    shared: Arc<StreamShared>,
+}
+
+impl StreamHandle {
+    fn spawn(path: Arc<Path>, start_frame: u64, sample_rate: u32, channels: usize) -> Self {
+        let ch = channels.max(1);
+        let max_frames = (sample_rate as usize)
+            .saturating_mul(2)
+            .clamp(16_384, 192_000);
+        let shared = Arc::new(StreamShared {
+            ring: Mutex::new(StreamRing {
+                samples: VecDeque::with_capacity(max_frames.min(65_536) * ch),
+                start_frame,
+                channels: ch,
+                max_frames,
+                low_water_frames: max_frames / 2,
+                eof: false,
+                failed: false,
+                seek_request: Some(start_frame),
+                generation: 1,
+            }),
+            wake: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let _spawned = std::thread::Builder::new()
+            .name("audio-stream".to_owned())
+            .spawn(move || run_stream_decoder(&path, &worker_shared));
+        Self { shared }
+    }
+
+    fn request_seek(&self, target_frame: u64) {
+        let mut ring = self
+            .shared
+            .ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ring.request_seek(target_frame) {
+            self.shared.wake.notify_one();
+        }
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.wake.notify_all();
+    }
+}
+
+fn run_stream_decoder(path: &Path, shared: &StreamShared) {
+    let Ok(mut stream) = AudioStream::open(path) else {
+        let mut ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        ring.failed = true;
+        ring.eof = true;
+        ring.seek_request = None;
+        shared.wake.notify_all();
+        return;
+    };
+    let mut chunk = VecDeque::new();
+    while !shared.stop.load(Ordering::Acquire) {
+        let (seek_target, need_frames, generation) = {
+            let mut ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(target) = ring.seek_request {
+                    break (Some(target), ring.max_frames, ring.generation);
+                }
+                let buffered = ring.buffered_frames();
+                if !ring.eof && buffered < ring.max_frames {
+                    let want = (ring.max_frames - buffered).min(16_384);
+                    break (None, want, ring.generation);
+                }
+                ring = shared
+                    .wake
+                    .wait(ring)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+
+        if let Some(target) = seek_target {
+            if stream.seek_frame(target).is_err() {
+                let mut ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
+                if ring.generation == generation {
+                    ring.failed = true;
+                    ring.eof = true;
+                    ring.seek_request = None;
+                    shared.wake.notify_all();
+                }
+                continue;
+            }
+            chunk.clear();
+            let initial_want = need_frames.min(16_384);
+            let read = stream.read_frames(&mut chunk, initial_want, &shared.stop);
+            let mut ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
+            if ring.generation != generation {
+                continue;
+            }
+            ring.samples.clear();
+            ring.start_frame = target;
+            ring.seek_request = None;
+            if let Ok(n) = read {
+                ring.samples.append(&mut chunk);
+                if n < initial_want {
+                    ring.eof = true;
+                }
+            } else {
+                ring.failed = true;
+                ring.eof = true;
+            }
+            shared.wake.notify_all();
+            continue;
+        }
+
+        chunk.clear();
+        let read = stream.read_frames(&mut chunk, need_frames, &shared.stop);
+        let mut ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        if ring.generation != generation {
+            continue;
+        }
+        if let Ok(n) = read {
+            ring.samples.append(&mut chunk);
+            if n < need_frames {
+                ring.eof = true;
+            }
+        } else {
+            ring.failed = true;
+            ring.eof = true;
+        }
+        shared.wake.notify_all();
+    }
+}
+
+enum TrackSource {
+    Buffered(Arc<[f32]>),
+    Streamed(StreamHandle),
+}
+
 struct TrackSlot {
     path: Arc<Path>,
-    samples: Arc<[f32]>,
+    source: TrackSource,
     channels: usize,
     sample_rate: u32,
     total_frames: u64,
@@ -200,8 +390,12 @@ impl AudioEngine {
         allow_loop: bool,
     ) {
         let ch = usize::from(decoded.metadata.channels).max(1);
-        let playable_frames = (decoded.samples.len() / ch) as u64;
         let sample_rate = decoded.metadata.sample_rate.max(1);
+        let playable_frames = if decoded.streamed {
+            decoded.total_frames
+        } else {
+            (decoded.samples.len() / ch) as u64
+        };
         let duration_ms = if !allow_loop || decoded.truncated {
             decoded.playable_ms()
         } else {
@@ -214,6 +408,17 @@ impl AudioEngine {
             .min(playable_frames);
         let fade_samples = (sample_rate / 500).max(1); // 2 ms anti-click ramp
 
+        let source = if decoded.streamed {
+            TrackSource::Streamed(StreamHandle::spawn(
+                Arc::clone(&path),
+                start_frame,
+                sample_rate,
+                ch,
+            ))
+        } else {
+            TrackSource::Buffered(Arc::clone(&decoded.samples))
+        };
+
         #[expect(
             clippy::cast_precision_loss,
             reason = "sample frame cursor fits in f64"
@@ -221,7 +426,7 @@ impl AudioEngine {
         let cursor_frames = start_frame as f64;
         let slot = TrackSlot {
             path,
-            samples: Arc::clone(&decoded.samples),
+            source,
             channels: ch,
             sample_rate,
             total_frames: playable_frames,
@@ -266,6 +471,9 @@ impl AudioEngine {
                 || slot.cursor_frames >= slot.total_frames.saturating_sub(1) as f64
             {
                 slot.cursor_frames = 0.0;
+                if let TrackSource::Streamed(stream) = &slot.source {
+                    stream.request_seek(0);
+                }
                 self.state.position_ms.store(0, Ordering::Relaxed);
             }
             slot.fade_in_remaining = slot.fade_in_total;
@@ -331,6 +539,9 @@ impl AudioEngine {
             #[expect(clippy::cast_precision_loss, reason = "frame position fits in f64")]
             {
                 slot.cursor_frames = frame as f64;
+            }
+            if let TrackSource::Streamed(stream) = &slot.source {
+                stream.request_seek(frame);
             }
             slot.fade_in_remaining = slot.fade_in_total;
         }
@@ -596,7 +807,7 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
     let Some(slot) = guard.as_mut() else {
         return;
     };
-    if slot.total_frames == 0 || slot.samples.is_empty() {
+    if slot.total_frames == 0 {
         state.playing.store(false, Ordering::Release);
         return;
     }
@@ -606,40 +817,63 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
     let step = f64::from(slot.sample_rate) / f64::from(out_rate);
     let (loop_start, loop_end) = slot.loop_range.unwrap_or((0, slot.total_frames));
     let out_frames = out.len() / out_channels;
+    let src_ch = slot.channels;
+    let total_frames = slot.total_frames;
 
-    for frame in 0..out_frames {
-        let end_limit = if looping {
-            loop_end as f64
-        } else {
-            slot.total_frames as f64
-        };
-        if slot.cursor_frames >= end_limit {
-            if looping && loop_end > loop_start {
-                slot.cursor_frames = loop_start as f64;
-            } else {
-                slot.cursor_frames = slot.total_frames as f64;
+    match &slot.source {
+        TrackSource::Buffered(samples) => {
+            if samples.is_empty() {
                 state.playing.store(false, Ordering::Release);
-                break;
+                return;
+            }
+            for frame in 0..out_frames {
+                let end_limit = if looping {
+                    loop_end as f64
+                } else {
+                    total_frames as f64
+                };
+                if slot.cursor_frames >= end_limit {
+                    if looping && loop_end > loop_start {
+                        slot.cursor_frames = loop_start as f64;
+                    } else {
+                        slot.cursor_frames = total_frames as f64;
+                        state.playing.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+                let idx0 =
+                    (slot.cursor_frames as usize).min(total_frames.saturating_sub(1) as usize);
+                let idx1 = (idx0 + 1).min(total_frames.saturating_sub(1) as usize);
+                let frac = (slot.cursor_frames - idx0 as f64) as f32;
+                let scale = gain * next_fade_ramp(&mut slot.fade_in_remaining, slot.fade_in_total);
+                let dst = &mut out[frame * out_channels..(frame + 1) * out_channels];
+                mix_frame_channels(
+                    src_ch,
+                    |ch| interpolated_slice(samples, src_ch, idx0, idx1, frac, ch),
+                    scale,
+                    dst,
+                );
+                slot.cursor_frames += step;
             }
         }
-
-        let idx0 = (slot.cursor_frames as usize).min(slot.total_frames.saturating_sub(1) as usize);
-        let idx1 = (idx0 + 1).min(slot.total_frames.saturating_sub(1) as usize);
-        let frac = (slot.cursor_frames - idx0 as f64) as f32;
-
-        let ramp = if slot.fade_in_remaining > 0 {
-            let progress = 1.0 - (slot.fade_in_remaining as f32 / slot.fade_in_total.max(1) as f32);
-            slot.fade_in_remaining -= 1;
-            progress
-        } else {
-            1.0
-        };
-        let scale = gain * ramp;
-
-        let dst = &mut out[frame * out_channels..(frame + 1) * out_channels];
-        mix_frame_channels(slot, idx0, idx1, frac, scale, dst);
-
-        slot.cursor_frames += step;
+        TrackSource::Streamed(stream) => {
+            fill_streamed_f32(
+                state,
+                stream,
+                out,
+                out_frames,
+                out_channels,
+                src_ch,
+                total_frames,
+                gain,
+                looping,
+                step,
+                (loop_start, loop_end),
+                &mut slot.cursor_frames,
+                &mut slot.fade_in_remaining,
+                slot.fade_in_total,
+            );
+        }
     }
 
     let pos_ms = ((slot.cursor_frames / f64::from(slot.sample_rate)) * 1000.0)
@@ -650,18 +884,150 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
         .store(pos_ms.min(slot.duration_ms), Ordering::Relaxed);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "real-time streamed ring-buffer mixer helper"
+)]
+fn fill_streamed_f32(
+    state: &SharedState,
+    stream: &StreamHandle,
+    out: &mut [f32],
+    out_frames: usize,
+    out_channels: usize,
+    src_ch: usize,
+    total_frames: u64,
+    gain: f32,
+    looping: bool,
+    step: f64,
+    (loop_start, loop_end): (u64, u64),
+    cursor_frames: &mut f64,
+    fade_in_remaining: &mut u32,
+    fade_in_total: u32,
+) {
+    let Ok(mut ring) = stream.shared.ring.try_lock() else {
+        return;
+    };
+    if ring.failed {
+        state.playing.store(false, Ordering::Release);
+        return;
+    }
+    if ring.seek_request.is_some() {
+        return;
+    }
+    for frame in 0..out_frames {
+        let end_limit = if looping {
+            loop_end as f64
+        } else {
+            total_frames as f64
+        };
+        if *cursor_frames >= end_limit {
+            if looping && loop_end > loop_start {
+                *cursor_frames = loop_start as f64;
+                *fade_in_remaining = fade_in_total;
+                if ring.request_seek(loop_start) {
+                    stream.shared.wake.notify_one();
+                }
+                break;
+            }
+            *cursor_frames = total_frames as f64;
+            state.playing.store(false, Ordering::Release);
+            break;
+        }
+        let abs0 = (*cursor_frames as u64).min(total_frames.saturating_sub(1));
+        let abs1 = (abs0 + 1).min(total_frames.saturating_sub(1));
+        if abs0 < ring.start_frame {
+            if ring.request_seek(abs0) {
+                stream.shared.wake.notify_one();
+            }
+            break;
+        }
+        let buffered = ring.buffered_frames();
+        let rel0 = usize::try_from(abs0 - ring.start_frame).unwrap_or(usize::MAX);
+        let mut rel1 = usize::try_from(abs1 - ring.start_frame).unwrap_or(usize::MAX);
+        if rel1 >= buffered {
+            if ring.eof {
+                if rel0 < buffered {
+                    rel1 = rel0;
+                } else if looping && loop_end > loop_start {
+                    *cursor_frames = loop_start as f64;
+                    *fade_in_remaining = fade_in_total;
+                    if ring.request_seek(loop_start) {
+                        stream.shared.wake.notify_one();
+                    }
+                    break;
+                } else {
+                    *cursor_frames = total_frames as f64;
+                    state.playing.store(false, Ordering::Release);
+                    break;
+                }
+            } else {
+                stream.shared.wake.notify_one();
+                break;
+            }
+        }
+        let frac = (*cursor_frames - abs0 as f64) as f32;
+        let scale = gain * next_fade_ramp(fade_in_remaining, fade_in_total);
+        let dst = &mut out[frame * out_channels..(frame + 1) * out_channels];
+        mix_frame_channels(
+            src_ch,
+            |ch| interpolated_deque(&ring.samples, src_ch, rel0, rel1, frac, ch),
+            scale,
+            dst,
+        );
+        *cursor_frames += step;
+    }
+    let consumed = (*cursor_frames as u64).saturating_sub(ring.start_frame);
+    let drop_frames = usize::try_from(consumed)
+        .unwrap_or(0)
+        .min(ring.buffered_frames());
+    if drop_frames > 0 {
+        ring.samples.drain(..drop_frames * src_ch);
+        ring.start_frame = ring.start_frame.saturating_add(drop_frames as u64);
+    }
+    if !ring.eof && ring.buffered_frames() < ring.low_water_frames {
+        stream.shared.wake.notify_one();
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "short fade-in ramp ratio")]
+fn next_fade_ramp(remaining: &mut u32, total: u32) -> f32 {
+    if *remaining > 0 {
+        let progress = 1.0 - (*remaining as f32 / total.max(1) as f32);
+        *remaining -= 1;
+        progress
+    } else {
+        1.0
+    }
+}
+
 #[inline]
-fn interpolated_channel(slot: &TrackSlot, idx0: usize, idx1: usize, frac: f32, ch: usize) -> f32 {
-    let s0 = slot
-        .samples
-        .get(idx0 * slot.channels + ch)
-        .copied()
-        .unwrap_or(0.0);
-    let s1 = slot
-        .samples
-        .get(idx1 * slot.channels + ch)
-        .copied()
-        .unwrap_or(0.0);
+fn interpolated_slice(
+    samples: &[f32],
+    channels: usize,
+    idx0: usize,
+    idx1: usize,
+    frac: f32,
+    ch: usize,
+) -> f32 {
+    let s0 = samples.get(idx0 * channels + ch).copied().unwrap_or(0.0);
+    let s1 = samples.get(idx1 * channels + ch).copied().unwrap_or(0.0);
+    s0 + (s1 - s0) * frac
+}
+
+#[inline]
+fn interpolated_deque(
+    samples: &VecDeque<f32>,
+    channels: usize,
+    idx0: usize,
+    idx1: usize,
+    frac: f32,
+    ch: usize,
+) -> f32 {
+    let s0 = samples.get(idx0 * channels + ch).copied().unwrap_or(0.0);
+    let s1 = samples.get(idx1 * channels + ch).copied().unwrap_or(0.0);
     s0 + (s1 - s0) * frac
 }
 
@@ -672,18 +1038,9 @@ fn interpolated_channel(slot: &TrackSlot, idx0: usize, idx1: usize, frac: f32, c
     clippy::cast_precision_loss,
     reason = "channel counts are tiny (1..=16)"
 )]
-fn mix_frame_channels(
-    slot: &TrackSlot,
-    idx0: usize,
-    idx1: usize,
-    frac: f32,
-    scale: f32,
-    dst: &mut [f32],
-) {
+fn mix_frame_channels(src_ch: usize, sample: impl Fn(usize) -> f32, scale: f32, dst: &mut [f32]) {
     const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    let src_ch = slot.channels;
     let out_ch = dst.len();
-    let sample = |ch| interpolated_channel(slot, idx0, idx1, frac, ch);
 
     if src_ch == out_ch {
         for (c, out_slot) in dst.iter_mut().enumerate() {
@@ -809,6 +1166,7 @@ mod tests {
             samples: samples.into(),
             total_frames: frames as u64,
             truncated: false,
+            streamed: false,
         }
     }
 
@@ -944,6 +1302,7 @@ mod tests {
             samples: Arc::from(samples_51),
             total_frames: frames as u64,
             truncated: false,
+            streamed: false,
             peaks: WaveformPeaks::default(),
         };
         let engine = silent(cx);
@@ -979,6 +1338,7 @@ mod tests {
             samples: Arc::from(samples_stereo),
             total_frames: frames as u64,
             truncated: false,
+            streamed: false,
             peaks: WaveformPeaks::default(),
         };
         engine.load(
@@ -994,5 +1354,97 @@ mod tests {
             "stereo right channel must be preserved on mono output: {}",
             mono_out[50]
         );
+    }
+
+    fn wait_stream_buffered(engine: &AudioEngine, min_frames: usize) {
+        let shared = {
+            let guard = engine.state.slot.lock().unwrap();
+            let TrackSource::Streamed(handle) = &guard.as_ref().unwrap().source else {
+                panic!("expected streamed track");
+            };
+            Arc::clone(&handle.shared)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ring = shared.ring.lock().unwrap();
+        while ring.seek_request.is_some() || (!ring.eof && ring.buffered_frames() < min_frames) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "stream decoder timed out");
+            let (next, _) = shared.wake.wait_timeout(ring, remaining).unwrap();
+            ring = next;
+        }
+    }
+
+    #[gpui_kit::test]
+    fn streamed_track_plays_and_seeks_past_the_in_memory_sample_limit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("streamed.wav");
+        let sr = 16_000u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            reason = "distinct first-half and second-half test tones"
+        )]
+        let pcm: Vec<i16> = (0..16_000)
+            .map(|i| {
+                let amp = if i < 8_000 { 4_000.0 } else { 26_000.0 };
+                ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * amp) as i16
+            })
+            .collect();
+        crate::audio::decode::write_test_wav(&wav, sr, 1, &pcm, None, None).unwrap();
+
+        let decoded =
+            crate::audio::decode::decode_for_playback(&wav, 16, 4_000, &AtomicBool::new(false))
+                .unwrap();
+        assert!(decoded.streamed);
+
+        let engine = silent(cx);
+        engine.set_volume(1.0);
+        engine.load(Arc::from(wav.as_path()), &decoded, 0, true);
+        wait_stream_buffered(&engine, 4_000);
+
+        let mut head = vec![0.0_f32; 2_000];
+        fill_buffer_f32(&engine.state, &mut head, sr, 1);
+        let head_peak = head[200..].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            (0.08..0.25).contains(&head_peak),
+            "expected quiet first half, got {head_peak}"
+        );
+
+        engine.seek_ms(650);
+        wait_stream_buffered(&engine, 2_000);
+        let mut tail = vec![0.0_f32; 2_000];
+        fill_buffer_f32(&engine.state, &mut tail, sr, 1);
+        let tail_peak = tail[200..].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            tail_peak > 0.65,
+            "expected loud streamed tail past RAM cutoff, got {tail_peak}"
+        );
+
+        engine.seek_ms(950);
+        wait_stream_buffered(&engine, 800);
+        let mut finish = vec![0.0_f32; 2_000];
+        fill_buffer_f32(&engine.state, &mut finish, sr, 1);
+        assert!(!engine.state.playing.load(Ordering::Acquire));
+
+        assert!(engine.toggle_loop());
+        engine.seek_ms(950);
+        engine.play();
+        wait_stream_buffered(&engine, 800);
+        let mut wrap = vec![0.0_f32; 2_000];
+        fill_buffer_f32(&engine.state, &mut wrap, sr, 1);
+        assert!(engine.state.playing.load(Ordering::Acquire));
+        wait_stream_buffered(&engine, 2_000);
+        let mut wrapped_head = vec![0.0_f32; 2_000];
+        fill_buffer_f32(&engine.state, &mut wrapped_head, sr, 1);
+        let wrapped_peak = wrapped_head[200..]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (0.08..0.25).contains(&wrapped_peak),
+            "expected looped quiet head after wrap, got {wrapped_peak}"
+        );
+
+        engine.unload(&wav);
     }
 }

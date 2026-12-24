@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use explorer::{Direction, KindFilter, SavedFolder, SavedSelection, Sort, SortKey};
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, px, size};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use super::{Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView, SavedWindow};
 use crate::search::{
@@ -18,6 +18,34 @@ use crate::theme::Appearance;
 
 /// The schema version written. Version 1 is still read.
 const VERSION: u32 = 2;
+
+fn enum_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(T::default()),
+        serde_json::Value::String(_) => Ok(serde_json::from_value(value).unwrap_or_default()),
+        other => serde_json::from_value(other).map_err(serde::de::Error::custom),
+    }
+}
+
+fn opt_enum_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(_) => Ok(serde_json::from_value(value).ok()),
+        other => serde_json::from_value(other)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
 
 /// Version 2: every folder with its own open folders and checks; the file
 /// on the stage and the top row by their paths on disk; which of the
@@ -35,13 +63,18 @@ struct StateFile {
     // An optional field lets older version-2 readers keep the rest of the session.
     #[serde(skip_serializing_if = "Option::is_none")]
     current_folder: Option<PathBuf>,
+    #[serde(default, deserialize_with = "enum_or_default")]
     file_navigation: FileNavigation,
+    #[serde(default, deserialize_with = "enum_or_default")]
     view: ViewFile,
+    #[serde(default, deserialize_with = "enum_or_default")]
     folder_layout: crate::FolderLayout,
     #[serde(skip_serializing_if = "Option::is_none")]
     tile_size: Option<f32>,
+    #[serde(default, deserialize_with = "enum_or_default")]
     tile_crop: crate::TileCrop,
     query: String,
+    #[serde(default, deserialize_with = "enum_or_default")]
     kind: KindFile,
     sort: SortFile,
     first_visible_row: Option<PathBuf>,
@@ -50,13 +83,22 @@ struct StateFile {
     window: Option<WindowFile>,
     #[serde(default = "checks_updates")]
     check_updates: bool,
+    #[serde(default, deserialize_with = "enum_or_default")]
     content_indexing: IndexingMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_enum_or_none"
+    )]
     model_profile: Option<ModelProfile>,
+    #[serde(default, deserialize_with = "enum_or_default")]
     compute_mode: ComputeMode,
+    #[serde(default, deserialize_with = "enum_or_default")]
     media_indexing: MediaIndexing,
+    #[serde(default, deserialize_with = "enum_or_default")]
     vision_detail: VisionDetail,
     last_update_check: Option<u64>,
+    #[serde(default, deserialize_with = "enum_or_default")]
     appearance: Appearance,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     smart_views: Vec<SmartViewFile>,
@@ -81,6 +123,7 @@ struct ConceptFile {
 #[serde(default)]
 struct SeedFile {
     path: PathBuf,
+    #[serde(default, deserialize_with = "enum_or_default")]
     polarity: SeedPolarity,
 }
 
@@ -92,10 +135,13 @@ struct SmartViewFile {
     query: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     seeds: Vec<SeedFile>,
+    #[serde(default, deserialize_with = "enum_or_default")]
     kind: KindFile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope: Option<PathBuf>,
+    #[serde(default, deserialize_with = "enum_or_default")]
     mode: SearchMode,
+    #[serde(default, deserialize_with = "enum_or_default")]
     sensitivity: Sensitivity,
 }
 
@@ -179,7 +225,9 @@ enum ViewFile {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SortFile {
+    #[serde(default, deserialize_with = "enum_or_default")]
     key: KeyFile,
+    #[serde(default, deserialize_with = "enum_or_default")]
     direction: DirectionFile,
 }
 
@@ -202,6 +250,7 @@ enum DirectionFile {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WindowFile {
+    #[serde(default, deserialize_with = "enum_or_default")]
     state: WindowStateFile,
     x: f32,
     y: f32,
@@ -210,9 +259,10 @@ struct WindowFile {
     display: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum WindowStateFile {
+    #[default]
     Windowed,
     Maximized,
     Fullscreen,

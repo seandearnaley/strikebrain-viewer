@@ -265,7 +265,7 @@ fn a_file_that_is_not_a_state_of_a_known_version_is_ignored() {
         b"[]",
         b"null",
         b"{}",
-        b"{\"version\": 2, \"kind\": \"sounds\"}",
+        b"{\"version\": 2, \"kind\": 3}",
         b"{\"version\": 2, \"folders\": 3}",
         b"{\"version\": 1, \"expanded\": 3}",
         b"\xff\xfe",
@@ -323,20 +323,164 @@ fn a_store_that_cannot_write_reports_it() {
     assert_ne!(err.to_string(), "");
 }
 
-/// What is in `folder`, by name, in order.
+/// What is in `folder`, by name, in order, excluding the cross-process lock file.
 fn names_in(folder: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != ".state.json.lock")
         .collect();
     names.sort_unstable();
     names
 }
 
 #[test]
+fn unknown_enum_values_in_version_2_fall_back_to_defaults_and_keep_the_rest() {
+    let future = absolute(
+        r#"{
+            "version": 2,
+            "folders": [{"root": "/work"}],
+            "query": "keep-me",
+            "folder_layout": "a-layout-of-a-newer-build",
+            "tile_crop": "smart-crop",
+            "kind": "holograms",
+            "view": "split-pane",
+            "file_navigation": "tree-walk",
+            "sort": {"key": "modified", "direction": "random"},
+            "content_indexing": "scheduled",
+            "model_profile": "ultra-fp64",
+            "compute_mode": "npu",
+            "media_indexing": "selective",
+            "vision_detail": "extreme",
+            "appearance": "oled",
+            "window": {"state": "tiled", "x": 10, "y": 20, "width": 900, "height": 600, "display": null},
+            "smart_views": [{
+                "id": "sv-1",
+                "name": "Future View",
+                "query": "ocean",
+                "kind": "holograms",
+                "mode": "neural",
+                "sensitivity": "custom",
+                "seeds": [{"path": "/work/a.png", "polarity": "neutral"}]
+            }]
+        }"#,
+    );
+    let saved = decode(future.as_bytes()).expect("unknown enum strings must not drop the session");
+    assert_eq!(saved.view.folders.len(), 1);
+    assert_eq!(saved.view.folders[0].path, at("/work"));
+    assert_eq!(saved.view.query, "keep-me");
+    assert_eq!(saved.view.folder_layout, crate::FolderLayout::default());
+    assert_eq!(saved.view.tile_crop, crate::TileCrop::default());
+    assert_eq!(saved.view.kind, KindFilter::All);
+    assert_eq!(saved.view.view, StageView::File);
+    assert_eq!(saved.view.sort, Sort::default());
+    assert!(!saved.indexing_paused);
+    assert_eq!(saved.model_profile, None);
+    assert_eq!(saved.compute_mode, crate::ComputeMode::Auto);
+    assert_eq!(saved.media_indexing, crate::MediaIndexing::Enabled);
+    assert_eq!(saved.vision_detail, crate::VisionDetail::Balanced);
+    assert_eq!(saved.appearance, crate::Appearance::System);
+    assert!(matches!(
+        saved.window.as_ref().map(|w| w.bounds),
+        Some(WindowBounds::Windowed(_))
+    ));
+    assert_eq!(saved.smart_views.len(), 1);
+    assert_eq!(saved.smart_views[0].mode, crate::SearchMode::Hybrid);
+    assert_eq!(
+        saved.smart_views[0].sensitivity,
+        crate::Sensitivity::Balanced
+    );
+    assert_eq!(
+        saved.smart_views[0].seeds[0].polarity,
+        crate::SeedPolarity::Positive
+    );
+}
+
+#[test]
+fn concurrent_stores_merge_non_conflicting_changes_instead_of_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state.json");
+    let store_a = StateStore::at(&state_path);
+    let store_b = StateStore::at(&state_path);
+
+    let mut initial = Saved::default();
+    initial.view.folders.push(saved_folder(at("/shared/one")));
+    assert!(store_a.write(store_a.ticket(), &initial).unwrap());
+
+    let mut a_state = store_a.load().unwrap();
+    let mut b_state = store_b.load().unwrap();
+
+    b_state.view.folders.push(SavedFolder {
+        path: at("/shared/from-b"),
+        ..SavedFolder::default()
+    });
+    b_state.appearance = crate::Appearance::Dark;
+    b_state.smart_views.push(super::SavedSmartView {
+        id: "sv-b".into(),
+        name: "From B".into(),
+        query: "clouds".into(),
+        ..super::SavedSmartView::default()
+    });
+    assert!(store_b.write(store_b.ticket(), &b_state).unwrap());
+
+    a_state.view.folders.push(SavedFolder {
+        path: at("/shared/from-a"),
+        ..SavedFolder::default()
+    });
+    a_state.view.query = "edited-in-a".into();
+    a_state.explorer_hidden = true;
+    assert!(store_a.write(store_a.ticket(), &a_state).unwrap());
+
+    let merged = store_b.load().unwrap();
+    let roots: Vec<PathBuf> = merged.view.folders.iter().map(|f| f.path.clone()).collect();
+    assert_eq!(
+        roots,
+        vec![
+            at("/shared/one"),
+            at("/shared/from-b"),
+            at("/shared/from-a")
+        ]
+    );
+    assert_eq!(merged.appearance, crate::Appearance::Dark);
+    assert_eq!(merged.smart_views.len(), 1);
+    assert_eq!(merged.smart_views[0].id, "sv-b");
+    assert_eq!(merged.view.query, "edited-in-a");
+    assert!(merged.explorer_hidden);
+
+    let mut a_del = store_a.load().unwrap();
+    let mut b_add = store_b.load().unwrap();
+    b_add.view.folders.push(SavedFolder {
+        path: at("/shared/from-b-2"),
+        ..SavedFolder::default()
+    });
+    assert!(store_b.write(store_b.ticket(), &b_add).unwrap());
+    a_del
+        .view
+        .folders
+        .retain(|f| f.path != at("/shared/from-a"));
+    assert!(store_a.write(store_a.ticket(), &a_del).unwrap());
+
+    let after_del = store_b.load().unwrap();
+    let after_roots: Vec<PathBuf> = after_del
+        .view
+        .folders
+        .iter()
+        .map(|f| f.path.clone())
+        .collect();
+    assert_eq!(
+        after_roots,
+        vec![
+            at("/shared/one"),
+            at("/shared/from-b"),
+            at("/shared/from-b-2"),
+        ]
+    );
+}
+
+#[test]
 fn a_state_that_cannot_be_used_is_kept_beside_the_one_that_replaces_it() {
-    let newer = br#"{"version": 2, "folder_layout": "a-layout-of-a-newer-build"}"#;
-    for bytes in [&newer[..], b"{\"version\": 3}", b"{", b"\xff\xfe"] {
+    let wrong_type = br#"{"version": 2, "folders": 3}"#;
+    for bytes in [&wrong_type[..], b"{\"version\": 3}", b"{", b"\xff\xfe"] {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::at(dir.path().join("state.json"));
         fs::write(store.path(), bytes).unwrap();
