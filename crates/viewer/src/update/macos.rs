@@ -17,72 +17,58 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
+use super::command::{CommandError, run_with_timeout};
 use super::install::{Owner, bundle_of};
 
-/// Attaches and detaches disk images.
 const HDIUTIL: &str = "/usr/bin/hdiutil";
-/// Checks and reports code signatures.
 const CODESIGN: &str = "/usr/bin/codesign";
-/// Asks Gatekeeper whether code may run.
 const SPCTL: &str = "/usr/sbin/spctl";
-/// Copies a bundle whole: its links, modes and extended attributes.
 const DITTO: &str = "/usr/bin/ditto";
-/// Reads a value from a property list.
 const PLUTIL: &str = "/usr/bin/plutil";
 
-/// The folder beside the installed app that holds the new one until the
-/// swap: on the same volume, so the swap is two renames.
 const STAGING: &str = ".Strikebrain Viewer.update";
-
-/// The name the old app takes in the staging folder while the new one
-/// moves into its place.
+const OFFER_PREFIX: &str = "offer-";
+const ROOT_LOCK: &str = ".lock";
+const OFFER_LEASE: &str = ".lease";
 const OLD: &str = "old.app";
 
-/// How long a Team ID is: ten capital letters and digits. An app with none,
-/// signed ad hoc or by Apple, reports `not set`.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(60);
+const DETACH_TIMEOUT: Duration = Duration::from_secs(15);
+const COPY_TIMEOUT: Duration = Duration::from_secs(120);
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
 const TEAM_ID_LENGTH: usize = 10;
-
-/// The exit status of `codesign --verify` when the code is properly signed
-/// but fails the requirement given with `-R`/`--test-requirement`.
 const FAILED_REQUIREMENT: i32 = 3;
-
-/// A part of the path of a translocated app: macOS runs a quarantined app
-/// that was never moved from where it was downloaded from a randomised,
-/// read-only mount.
 const TRANSLOCATED: &str = "/AppTranslocation/";
 
-/// Why a step failed.
+#[derive(Debug)]
+pub(crate) struct OfferLease(
+    #[expect(dead_code, reason = "holds the OS flock until dropped")] File,
+);
+
 #[derive(Debug)]
 pub(crate) enum Error {
-    /// The running app is not a bundle the release signed.
     NotReleased,
-    /// A tool, named by its path, could not be started.
     Run(&'static str, io::Error),
-    /// A tool, named by its path, failed; with the last line it wrote.
     Failed(&'static str, String),
-    /// The disk image does not hold exactly one app.
+    TimedOut(&'static str, Duration),
+    Busy,
     NoApp,
-    /// The app is validly signed, but not with the running app's Team ID as
-    /// the same bundle identifier.
     NotThisApp,
-    /// The app is the release's, but its own version, `found`, if it
-    /// gives one, is not the release's version, `release`: an older build
-    /// in a newer release.
     Version {
         found: Option<String>,
         release: semver::Version,
     },
-    /// The staging folder could not be made, or a bundle could not move.
     Io(io::Error),
-    /// The new app could not move into place (`error`), and the old one
-    /// could not move back either (`restore`): nothing is at the installed
-    /// path, and the old app is at `old`, in the staging folder.
     Stranded {
         old: PathBuf,
         error: io::Error,
@@ -96,6 +82,10 @@ impl fmt::Display for Error {
             Self::NotReleased => f.write_str("this copy of the app is not the release's"),
             Self::Run(tool, error) => write!(f, "{} did not run: {error}", name(tool)),
             Self::Failed(tool, said) => write!(f, "{} failed: {said}", name(tool)),
+            Self::TimedOut(tool, timeout) => {
+                write!(f, "{} timed out after {}s", name(tool), timeout.as_secs())
+            }
+            Self::Busy => f.write_str("another update is already in progress"),
             Self::NoApp => f.write_str("the disk image does not hold one app"),
             Self::NotThisApp => f.write_str("the update is not signed as this app"),
             Self::Version {
@@ -170,9 +160,14 @@ pub(crate) enum Prepared {
         installed: PathBuf,
         staged: PathBuf,
         signer: Signer,
+        lease: OfferLease,
     },
     /// The disk image passed, to open in Finder.
     Open,
+}
+
+pub(crate) fn offer_key(version: &semver::Version, sha256: &[u8; 32]) -> String {
+    format!("{OFFER_PREFIX}{version}-{}", hex::encode(&sha256[..8]))
 }
 
 /// Who owns the running app, which [`Owner::detect`] found in a bundle.
@@ -206,16 +201,13 @@ fn bundle_at(exe: &Path) -> Option<PathBuf> {
     bundle_of(&exe).map(Path::to_path_buf)
 }
 
-/// Checks the downloaded disk image `image` of the release `version`
-/// against the running app and, when `replace`, stages its app beside the
-/// running one. An image that fails is removed: nothing that failed its
-/// check is ever opened. Runs the tools.
 pub(crate) fn prepare(
     image: &Path,
     version: &semver::Version,
+    offer_id: &str,
     replace: bool,
 ) -> Result<Prepared, Error> {
-    let prepared = prepare_for_running(image, version, replace);
+    let prepared = prepare_for_running(image, version, offer_id, replace);
     if prepared.is_err() {
         let _removed = fs::remove_file(image);
     }
@@ -225,16 +217,18 @@ pub(crate) fn prepare(
 fn prepare_for_running(
     image: &Path,
     version: &semver::Version,
+    offer_id: &str,
     replace: bool,
 ) -> Result<Prepared, Error> {
     let installed = running().ok_or(Error::NotReleased)?;
     let signer = signed_by(&installed).ok_or(Error::NotReleased)?;
     if replace {
-        let staged = stage(image, version, &installed, &signer)?;
+        let (staged, lease) = stage_offer(image, version, offer_id, &installed, &signer)?;
         Ok(Prepared::Swap {
             installed,
             staged,
             signer,
+            lease,
         })
     } else {
         mounted(image, |app| {
@@ -244,16 +238,10 @@ fn prepare_for_running(
     }
 }
 
-/// Who signed `app`, from `codesign --display --verbose=2`: none when it is
-/// not a signed bundle, or is signed with no Team ID. Only the running
-/// app's own signature is read this way; an update is held to it by
-/// `codesign`'s requirement check, never by reading its report. Runs
-/// `codesign`.
 pub(crate) fn signed_by(app: &Path) -> Option<Signer> {
     let mut display = Command::new(CODESIGN);
     display.args(["--display", "--verbose=2"]).arg(app);
-    let output = run(CODESIGN, &mut display).ok()?;
-    // codesign writes what it displays to standard error.
+    let output = run(CODESIGN, &mut display, CHECK_TIMEOUT).ok()?;
     signer(&String::from_utf8_lossy(&output.stderr))
 }
 
@@ -308,62 +296,236 @@ fn writable(dir: &Path) -> bool {
     made
 }
 
-/// Stages the app in the disk image `image`, the release `version`'s,
-/// beside the bundle `installed`: checked as [`check`] says, then copied by
-/// `ditto` into `<installed's folder>/.Strikebrain Viewer.update/`, made
-/// afresh, and the copy checked the same way, its own version too
-/// ([`check_version`]), so what moves into place is what passed. The image
-/// is always detached, and on any failure the staging folder is removed.
-/// Runs the tools.
-pub(crate) fn stage(
+pub(crate) fn stage_offer(
     image: &Path,
     version: &semver::Version,
+    offer_id: &str,
     installed: &Path,
     signer: &Signer,
-) -> Result<PathBuf, Error> {
-    let staging = installed.with_file_name(STAGING);
-    mounted(image, |app| {
-        check(app, signer)?;
-        let staged = staging.join(app.file_name().ok_or(Error::NoApp)?);
-        let copied = copy(app, &staging, &staged)
-            .and_then(|()| check(&staged, signer))
-            .and_then(|()| check_version(&staged, version));
-        if copied.is_err() {
-            let _removed = fs::remove_dir_all(&staging);
-        }
-        copied.map(|()| staged)
-    })
+) -> Result<(PathBuf, OfferLease), Error> {
+    stage_offer_with(
+        image,
+        version,
+        offer_id,
+        installed,
+        |app| check(app, signer).and_then(|()| check_version(app, version)),
+        |src_image, into_dir| {
+            mounted(src_image, |app| {
+                check(app, signer)?;
+                let staged = into_dir.join(app.file_name().ok_or(Error::NoApp)?);
+                copy_bundle(app, &staged)?;
+                check(&staged, signer)?;
+                check_version(&staged, version)?;
+                Ok(staged)
+            })
+        },
+    )
 }
 
-/// Checks `staged`, the copy [`stage`] made, once more as it is about to
-/// move into place: it may have sat beside the app for days. Its signature
-/// must still be whole and satisfy `signer`'s requirement ([`satisfies`]).
-/// A broken signature removes the staging folder. A valid bundle for a
-/// different release may belong to another offer. Runs `codesign` and `plutil`.
+fn stage_offer_with(
+    image: &Path,
+    version: &semver::Version,
+    offer_id: &str,
+    installed: &Path,
+    verify_cached: impl Fn(&Path) -> Result<(), Error>,
+    populate: impl FnOnce(&Path, &Path) -> Result<PathBuf, Error>,
+) -> Result<(PathBuf, OfferLease), Error> {
+    let _ = version;
+    let staging_root = installed.with_file_name(STAGING);
+    fs::create_dir_all(&staging_root).map_err(Error::Io)?;
+    cleanup_stale_offers(installed, &staging_root, Some(offer_id));
+
+    let offer_dir = staging_root.join(offer_id);
+    if let Some(reused) = try_reuse_offer(&offer_dir, &verify_cached) {
+        return Ok(reused);
+    }
+
+    fs::create_dir_all(&offer_dir).map_err(Error::Io)?;
+    let lease_file = open_lock_file(&offer_dir.join(OFFER_LEASE))?;
+    acquire_lock(&lease_file, true, LOCK_TIMEOUT)?;
+
+    if !offer_dir.join(OLD).exists()
+        && let Ok(existing) = the_app(&offer_dir)
+        && verify_cached(&existing).is_ok()
+    {
+        lease_file.lock_shared().map_err(Error::Io)?;
+        return Ok((existing, OfferLease(lease_file)));
+    }
+
+    clear_offer_bundles(&offer_dir, installed)?;
+    match populate(image, &offer_dir) {
+        Ok(staged) => {
+            lease_file.lock_shared().map_err(Error::Io)?;
+            Ok((staged, OfferLease(lease_file)))
+        }
+        Err(error) => {
+            if !has_recoverable_old(&offer_dir, installed) {
+                let _removed = fs::remove_dir_all(&offer_dir);
+            }
+            drop(lease_file);
+            try_prune_empty_staging_root(&staging_root);
+            Err(error)
+        }
+    }
+}
+
+fn try_reuse_offer(
+    offer_dir: &Path,
+    verify: &impl Fn(&Path) -> Result<(), Error>,
+) -> Option<(PathBuf, OfferLease)> {
+    let lease_path = offer_dir.join(OFFER_LEASE);
+    if !lease_path.is_file() || offer_dir.join(OLD).exists() {
+        return None;
+    }
+    let lease_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lease_path)
+        .ok()?;
+    lease_file.try_lock_shared().ok()?;
+    let existing = the_app(offer_dir).ok()?;
+    verify(&existing).ok()?;
+    Some((existing, OfferLease(lease_file)))
+}
+
+fn clear_offer_bundles(offer_dir: &Path, installed: &Path) -> Result<(), Error> {
+    for entry in fs::read_dir(offer_dir).map_err(Error::Io)?.flatten() {
+        let name = entry.file_name();
+        if name == OsStr::new(OFFER_LEASE) {
+            continue;
+        }
+        if name == OsStr::new(OLD) && !installed.exists() {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            fs::remove_dir_all(&path).map_err(Error::Io)?;
+        } else {
+            fs::remove_file(&path).map_err(Error::Io)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_staged(
+    installed: &Path,
     staged: &Path,
     signer: &Signer,
     version: &semver::Version,
+    lease: &mut Option<OfferLease>,
 ) -> Result<(), Error> {
     if let Err(error) = satisfies(staged, signer) {
-        remove_staging(staged);
+        drop(lease.take());
+        remove_offer_if_unheld(installed, staged);
         return Err(error);
     }
     check_version(staged, version)
 }
 
-/// Copies `app` to `staged`, in the folder `staging`, which is made afresh:
-/// whatever an earlier attempt left there goes first.
-fn copy(app: &Path, staging: &Path, staged: &Path) -> Result<(), Error> {
-    if let Err(error) = fs::remove_dir_all(staging)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(Error::Io(error));
-    }
-    fs::create_dir(staging).map_err(Error::Io)?;
+fn copy_bundle(app: &Path, staged: &Path) -> Result<(), Error> {
     let mut ditto = Command::new(DITTO);
     ditto.arg(app).arg(staged);
-    run(DITTO, &mut ditto).map(drop)
+    run(DITTO, &mut ditto, COPY_TIMEOUT).map(drop)
+}
+
+fn open_lock_file(path: &Path) -> Result<File, Error> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(Error::Io)
+}
+
+fn acquire_lock(file: &File, exclusive: bool, timeout: Duration) -> Result<(), Error> {
+    let deadline = Instant::now() + timeout;
+    let (_keep, wait_rx) = mpsc::channel::<()>();
+    let mut step = Duration::from_millis(5);
+    loop {
+        let attempt = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match attempt {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(Error::Busy);
+                };
+                let _pause = wait_rx.recv_timeout(step.min(remaining));
+                step = (step * 2).min(Duration::from_millis(50));
+            }
+            Err(TryLockError::Error(error)) => return Err(Error::Io(error)),
+        }
+    }
+}
+
+fn has_recoverable_old(dir: &Path, installed: &Path) -> bool {
+    dir.join(OLD).is_dir() && !installed.exists()
+}
+
+fn cleanup_stale_offers(installed: &Path, staging_root: &Path, keep: Option<&str>) {
+    let Ok(entries) = fs::read_dir(staging_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == OsStr::new(ROOT_LOCK) || keep.is_some_and(|k| name == OsStr::new(k)) {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_dir && name.to_str().is_some_and(|s| s.starts_with(OFFER_PREFIX)) {
+            if has_recoverable_old(&path, installed) {
+                continue;
+            }
+            let lease_path = path.join(OFFER_LEASE);
+            let unlocked = match OpenOptions::new().read(true).write(true).open(&lease_path) {
+                Ok(file) => file.try_lock().ok().map(|()| file),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => continue,
+            };
+            if lease_path.exists() && unlocked.is_none() {
+                continue;
+            }
+            let _removed = fs::remove_dir_all(&path);
+            drop(unlocked);
+        } else if installed.exists() {
+            let _removed = if is_dir {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+        }
+    }
+}
+
+fn try_prune_empty_staging_root(staging_root: &Path) {
+    if staging_root.file_name() != Some(OsStr::new(STAGING)) || !staging_root.is_dir() {
+        return;
+    }
+    let lock_path = staging_root.join(ROOT_LOCK);
+    let lock = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Some(file),
+            Err(_) => return,
+        },
+        Err(_) => None,
+    };
+    let only_lock_or_empty = fs::read_dir(staging_root).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .all(|entry| entry.file_name() == OsStr::new(ROOT_LOCK))
+    });
+    if only_lock_or_empty {
+        if lock.is_some() {
+            let _removed = fs::remove_file(&lock_path);
+        }
+        drop(lock);
+        let _removed = fs::remove_dir(staging_root);
+    }
 }
 
 /// Attaches the disk image `image` at a mount point of its own, hands
@@ -390,8 +552,6 @@ fn mounted_with<T>(
     result
 }
 
-/// Attaches the disk image `image` at `mount`: read-only, hidden from
-/// Finder and not opened there.
 fn attach(image: &Path, mount: &Path) -> Result<(), Error> {
     let mut attach = Command::new(HDIUTIL);
     attach
@@ -404,7 +564,7 @@ fn attach(image: &Path, mount: &Path) -> Result<(), Error> {
         ])
         .arg(mount)
         .arg(image);
-    run(HDIUTIL, &mut attach).map(drop)
+    run(HDIUTIL, &mut attach, ATTACH_TIMEOUT).map(drop)
 }
 
 /// A mount point no other attach uses: in the temporary folder, which on
@@ -429,7 +589,7 @@ fn detach(mount: &Path) {
         if force {
             detach.arg("-force");
         }
-        run(HDIUTIL, &mut detach)
+        run(HDIUTIL, &mut detach, DETACH_TIMEOUT)
     };
     if detach(false).is_err() {
         let _forced = detach(true);
@@ -455,31 +615,23 @@ fn the_app(mount: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-/// Checks `app` as the update of the app `signer` signed: it satisfies
-/// `signer`'s requirement ([`satisfies`]), and Gatekeeper accepts it to run
-/// (`spctl --assess --type execute`), which a notarized Developer ID app
-/// passes.
 fn check(app: &Path, signer: &Signer) -> Result<(), Error> {
     satisfies(app, signer)?;
     let mut assess = Command::new(SPCTL);
     assess.args(["--assess", "--type", "execute"]).arg(app);
-    run(SPCTL, &mut assess).map(drop)
+    run(SPCTL, &mut assess, CHECK_TIMEOUT).map(drop)
 }
 
-/// Whether `app`'s signature is valid and seals all of it, nested code too,
-/// and satisfies [`Signer::requirement`]: `codesign --verify --deep
-/// --strict --test-requirement <requirement>`. `codesign` evaluates the
-/// requirement against the signature itself; nothing it prints is read.
-/// It exits 3 for code properly signed that fails the requirement.
 fn satisfies(app: &Path, signer: &Signer) -> Result<(), Error> {
     let mut verify = Command::new(CODESIGN);
     verify
         .args(["--verify", "--deep", "--strict", "--test-requirement"])
         .arg(signer.requirement())
         .arg(app);
-    let output = verify
-        .output()
-        .map_err(|error| Error::Run(CODESIGN, error))?;
+    let output = run_with_timeout(&mut verify, CHECK_TIMEOUT).map_err(|error| match error {
+        CommandError::Io(err) => Error::Run(CODESIGN, err),
+        CommandError::TimedOut(timeout) => Error::TimedOut(CODESIGN, timeout),
+    })?;
     match output.status.code() {
         Some(0) => Ok(()),
         Some(FAILED_REQUIREMENT) => Err(Error::NotThisApp),
@@ -505,18 +657,12 @@ fn check_version(app: &Path, release: &semver::Version) -> Result<(), Error> {
     }
 }
 
-/// The version `app` gives as its `CFBundleShortVersionString`, which the
-/// bundle's template sets from Cargo's; none if that is not a string.
-/// `plutil -extract CFBundleShortVersionString xml1 -o -` writes the value
-/// as a property list of its own, read by [`plist_string`]: plutil's `raw`
-/// format, which writes the bare string, came with macOS 12, and the app
-/// runs on macOS 11. Runs `plutil`.
 fn version_of(app: &Path) -> Result<Option<String>, Error> {
     let mut extract = Command::new(PLUTIL);
     extract
         .args(["-extract", "CFBundleShortVersionString", "xml1", "-o", "-"])
         .arg(app.join("Contents/Info.plist"));
-    let output = run(PLUTIL, &mut extract)?;
+    let output = run(PLUTIL, &mut extract, CHECK_TIMEOUT)?;
     Ok(plist_string(&String::from_utf8_lossy(&output.stdout)).map(str::to_owned))
 }
 
@@ -536,11 +682,11 @@ fn same_version(found: &str, release: &semver::Version) -> bool {
     semver::Version::parse(found).is_ok_and(|version| version == *release)
 }
 
-/// Runs `command`, the tool `tool`, with its standard input closed, and
-/// returns its output if it succeeded. Each tool exits 0 on success and
-/// another status on failure.
-fn run(tool: &'static str, command: &mut Command) -> Result<Output, Error> {
-    let output = command.output().map_err(|error| Error::Run(tool, error))?;
+fn run(tool: &'static str, command: &mut Command, timeout: Duration) -> Result<Output, Error> {
+    let output = run_with_timeout(command, timeout).map_err(|error| match error {
+        CommandError::Io(err) => Error::Run(tool, err),
+        CommandError::TimedOut(elapsed) => Error::TimedOut(tool, elapsed),
+    })?;
     if output.status.success() {
         Ok(output)
     } else {
@@ -564,57 +710,132 @@ fn said(output: &Output) -> String {
         .unwrap_or_else(|| output.status.to_string())
 }
 
-/// Replaces the bundle `installed` with `staged`, the copy [`stage`] made
-/// and [`check_staged`] checked again. The installed app moves into the
-/// staging folder as `old.app` and the staged one into its place, both
-/// renames on one volume; then the staging folder goes, the old app with
-/// it. If the installed app cannot move aside, nothing has moved and the
-/// staging folder goes. If the staged app cannot move in, the old one moves
-/// back and the staging folder goes; if the old one cannot move back
-/// either, nothing is at `installed`, the staging folder stays with the old
-/// app in it, and the error ([`Error::Stranded`]) says where it is.
-pub(crate) fn swap(installed: &Path, staged: &Path) -> Result<(), Error> {
-    swap_with(installed, staged, |from, to| fs::rename(from, to))
+pub(crate) fn swap(
+    installed: &Path,
+    staged: &Path,
+    lease: Option<OfferLease>,
+) -> Result<(), Error> {
+    swap_with(installed, staged, lease, |from, to| fs::rename(from, to))
 }
 
-/// [`swap`], moving each bundle with `rename`, which a test makes fail.
 fn swap_with(
     installed: &Path,
     staged: &Path,
+    lease: Option<OfferLease>,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), Error> {
+    let staging_root = staging_root_of(staged);
+    let root_lock = match staging_root {
+        Some(root) => {
+            let lock = open_lock_file(&root.join(ROOT_LOCK))?;
+            acquire_lock(&lock, true, LOCK_TIMEOUT)?;
+            Some((root, lock))
+        }
+        None => None,
+    };
+
+    if !installed.exists() || !staged.exists() {
+        drop(lease);
+        drop(root_lock);
+        return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
+    }
+
     let old = staged.with_file_name(OLD);
     if let Err(error) = rename(installed, &old) {
-        remove_staging(staged);
+        drop(lease);
+        drop(root_lock);
+        remove_offer_if_unheld(installed, staged);
         return Err(Error::Io(error));
     }
     if let Err(error) = rename(staged, installed) {
         return match rename(&old, installed) {
             Ok(()) => {
-                remove_staging(staged);
+                drop(lease);
+                drop(root_lock);
+                remove_offer_if_unheld(installed, staged);
                 Err(Error::Io(error))
             }
-            Err(restore) => Err(Error::Stranded {
-                old,
-                error,
-                restore,
-            }),
+            Err(restore) => {
+                drop(root_lock);
+                Err(Error::Stranded {
+                    old,
+                    error,
+                    restore,
+                })
+            }
         };
     }
-    // An old app that will not go is removed with the next update's
-    // staging folder.
-    remove_staging(staged);
+
+    drop(lease);
+    remove_offer_dir_only(installed, staged);
+    if let Some((root, lock)) = root_lock {
+        cleanup_stale_offers(installed, root, None);
+        let only_lock = fs::read_dir(root).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .all(|entry| entry.file_name() == OsStr::new(ROOT_LOCK))
+        });
+        if only_lock {
+            let _removed = fs::remove_file(root.join(ROOT_LOCK));
+            drop(lock);
+            let _removed = fs::remove_dir(root);
+        }
+    }
     Ok(())
 }
 
-/// Removes the staging folder `staged` is in, the old app with it: only a
-/// folder named as [`stage`] names it, whatever a caller passes.
-fn remove_staging(staged: &Path) {
-    if let Some(staging) = staged.parent()
-        && staging.file_name() == Some(OsStr::new(STAGING))
-    {
-        let _removed = fs::remove_dir_all(staging);
+fn staging_root_of(staged: &Path) -> Option<&Path> {
+    let parent = staged.parent()?;
+    if parent.file_name() == Some(OsStr::new(STAGING)) {
+        return Some(parent);
     }
+    let grandparent = parent.parent()?;
+    let is_offer = parent
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with(OFFER_PREFIX));
+    (is_offer && grandparent.file_name() == Some(OsStr::new(STAGING))).then_some(grandparent)
+}
+
+fn remove_offer_if_unheld(installed: &Path, staged: &Path) {
+    let root = staging_root_of(staged).map(Path::to_path_buf);
+    remove_offer_dir_only(installed, staged);
+    if let Some(root) = root {
+        try_prune_empty_staging_root(&root);
+    }
+}
+
+fn remove_offer_dir_only(installed: &Path, staged: &Path) {
+    let Some(parent) = staged.parent() else {
+        return;
+    };
+    if parent.file_name() == Some(OsStr::new(STAGING)) {
+        if !has_recoverable_old(parent, installed) {
+            let _removed = fs::remove_dir_all(parent);
+        }
+        return;
+    }
+    let is_offer_in_staging = parent
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with(OFFER_PREFIX))
+        && parent
+            .parent()
+            .is_some_and(|root| root.file_name() == Some(OsStr::new(STAGING)));
+    if !is_offer_in_staging || has_recoverable_old(parent, installed) {
+        return;
+    }
+    let lease_path = parent.join(OFFER_LEASE);
+    let held = match OpenOptions::new().read(true).write(true).open(&lease_path) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Some(file),
+            Err(_) => return,
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    let _removed = fs::remove_dir_all(parent);
+    drop(held);
 }
 
 #[cfg(test)]
@@ -822,7 +1043,14 @@ Chosen signature=1
     fn a_staged_app_that_fails_its_second_check_is_removed() {
         let tmp = tempfile::tempdir().unwrap();
         let (installed, staged) = installed_and_staged(tmp.path());
-        let result = check_staged(&staged, &ours(), &semver::Version::new(9, 9, 9));
+        let mut lease = None;
+        let result = check_staged(
+            &installed,
+            &staged,
+            &ours(),
+            &semver::Version::new(9, 9, 9),
+            &mut lease,
+        );
         assert!(
             matches!(result, Err(Error::Failed(CODESIGN, _))),
             "{result:?}"
@@ -838,13 +1066,17 @@ Chosen signature=1
         let signer = signed_by(&source).expect("a Developer ID signed bundle");
         let version: semver::Version = version_of(&source).unwrap().unwrap().parse().unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let staging = tmp.path().join(STAGING);
+        let installed = tmp.path().join("Strikebrain Viewer.app");
+        bundle(&installed, "old");
+        let staging = tmp.path().join(STAGING).join("offer-test");
+        fs::create_dir_all(&staging).unwrap();
         let staged = staging.join("Strikebrain Viewer.app");
-        copy(&source, &staging, &staged).unwrap();
-        check_staged(&staged, &signer, &version).unwrap();
+        copy_bundle(&source, &staged).unwrap();
+        let mut lease = None;
+        check_staged(&installed, &staged, &signer, &version, &mut lease).unwrap();
         let mut other = version.clone();
         other.patch += 1;
-        let result = check_staged(&staged, &signer, &other);
+        let result = check_staged(&installed, &staged, &signer, &other, &mut lease);
         assert!(matches!(result, Err(Error::Version { release, .. }) if release == other));
         assert!(staged.is_dir());
     }
@@ -936,7 +1168,7 @@ Chosen signature=1
     fn swap_puts_the_new_bundle_in_place_and_removes_the_old_and_the_staging_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let (installed, staged) = installed_and_staged(tmp.path());
-        swap(&installed, &staged).unwrap();
+        swap(&installed, &staged, None).unwrap();
         assert_eq!(executable(&installed), "new");
         assert_eq!(listing(tmp.path()), ["Strikebrain Viewer.app"]);
     }
@@ -952,7 +1184,7 @@ Chosen signature=1
                 fs::rename(from, to)
             }
         };
-        let result = swap_with(&installed, &staged, refused);
+        let result = swap_with(&installed, &staged, None, refused);
         assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
         assert_eq!(executable(&installed), "old");
         // The staged copy goes with its folder.
@@ -970,7 +1202,7 @@ Chosen signature=1
                 fs::rename(from, to)
             }
         };
-        let result = swap_with(&installed, &staged, refused);
+        let result = swap_with(&installed, &staged, None, refused);
         assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
         assert_eq!(executable(&installed), "old");
         assert_eq!(listing(tmp.path()), ["Strikebrain Viewer.app"]);
@@ -988,7 +1220,7 @@ Chosen signature=1
                 fs::rename(from, to)
             }
         };
-        let result = swap_with(&installed, &staged, refused);
+        let result = swap_with(&installed, &staged, None, refused);
         let Err(Error::Stranded { old: kept, .. }) = &result else {
             panic!("{result:?}");
         };
@@ -1011,7 +1243,7 @@ Chosen signature=1
         let elsewhere = tmp.path().join("elsewhere/Strikebrain Viewer.app");
         bundle(&elsewhere, "new");
         fs::write(tmp.path().join("elsewhere/keep"), "keep").unwrap();
-        swap(&installed, &elsewhere).unwrap();
+        swap(&installed, &elsewhere, None).unwrap();
         assert_eq!(executable(&installed), "new");
         assert_eq!(listing(&tmp.path().join("elsewhere")), ["keep", "old.app"]);
     }
@@ -1075,7 +1307,12 @@ Chosen signature=1
         let image = tmp.path().join("update.dmg");
         for replace in [true, false] {
             fs::write(&image, "a disk image").unwrap();
-            let result = prepare(&image, &semver::Version::new(9, 9, 9), replace);
+            let result = prepare(
+                &image,
+                &semver::Version::new(9, 9, 9),
+                "offer-test",
+                replace,
+            );
             assert!(matches!(result, Err(Error::NotReleased)), "{result:?}");
             assert_eq!(listing(tmp.path()), Vec::<OsString>::new());
         }
@@ -1219,8 +1456,175 @@ Chosen signature=1
             team: "ABCDE12345".to_owned(),
             id: "ai.brainstrike.viewer".to_owned(),
         };
-        let result = stage(&image, &semver::Version::new(9, 9, 9), &installed, &signer);
+        let result = stage_offer(
+            &image,
+            &semver::Version::new(9, 9, 9),
+            "offer-9.9.9-0000000000000000",
+            &installed,
+            &signer,
+        );
         assert!(matches!(result, Err(Error::Failed(..))), "{result:?}");
         assert_eq!(listing(&apps), ["Strikebrain Viewer.app"]);
+    }
+
+    #[test]
+    fn concurrent_offers_do_not_clobber_each_other_and_stale_ones_clean_on_next_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installed = tmp.path().join("Strikebrain Viewer.app");
+        bundle(&installed, "v1");
+        let image = tmp.path().join("dummy.dmg");
+        let v2 = semver::Version::new(2, 0, 0);
+        let v3 = semver::Version::new(3, 0, 0);
+        let key_a = offer_key(&v2, &[0xaa; 32]);
+        let key_b = offer_key(&v3, &[0xbb; 32]);
+
+        let (staged_a, lease_a) = stage_offer_with(
+            &image,
+            &v2,
+            &key_a,
+            &installed,
+            |_| Ok(()),
+            |_, dir| {
+                let path = dir.join("Strikebrain Viewer.app");
+                bundle(&path, "v2");
+                Ok(path)
+            },
+        )
+        .unwrap();
+
+        let (staged_b, lease_b) = stage_offer_with(
+            &image,
+            &v3,
+            &key_b,
+            &installed,
+            |_| Ok(()),
+            |_, dir| {
+                let path = dir.join("Strikebrain Viewer.app");
+                bundle(&path, "v3");
+                Ok(path)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(executable(&staged_a), "v2");
+        assert_eq!(executable(&staged_b), "v3");
+
+        let fail_second = |from: &Path, to: &Path| {
+            if from == staged_b {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::rename(from, to)
+            }
+        };
+        let err = swap_with(&installed, &staged_b, Some(lease_b), fail_second);
+        assert!(matches!(err, Err(Error::Io(_))), "{err:?}");
+        assert_eq!(executable(&installed), "v1");
+        assert!(!staged_b.exists());
+        assert_eq!(executable(&staged_a), "v2");
+
+        drop(lease_a);
+        let v4 = semver::Version::new(4, 0, 0);
+        let key_c = offer_key(&v4, &[0xcc; 32]);
+        let (staged_c, lease_c) = stage_offer_with(
+            &image,
+            &v4,
+            &key_c,
+            &installed,
+            |_| Ok(()),
+            |_, dir| {
+                let path = dir.join("Strikebrain Viewer.app");
+                bundle(&path, "v4");
+                Ok(path)
+            },
+        )
+        .unwrap();
+        assert!(!staged_a.exists());
+        swap(&installed, &staged_c, Some(lease_c)).unwrap();
+        assert_eq!(executable(&installed), "v4");
+        assert_eq!(listing(tmp.path()), ["Strikebrain Viewer.app"]);
+    }
+
+    #[test]
+    fn subsequent_launch_never_discards_stranded_recoverable_old_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installed = tmp.path().join("Strikebrain Viewer.app");
+        bundle(&installed, "old");
+        let image = tmp.path().join("dummy.dmg");
+        let v2 = semver::Version::new(2, 0, 0);
+        let key = offer_key(&v2, &[0x11; 32]);
+
+        let (staged, lease) = stage_offer_with(
+            &image,
+            &v2,
+            &key,
+            &installed,
+            |_| Ok(()),
+            |_, dir| {
+                let path = dir.join("Strikebrain Viewer.app");
+                bundle(&path, "new");
+                Ok(path)
+            },
+        )
+        .unwrap();
+
+        let old = staged.with_file_name(OLD);
+        let stranded = swap_with(&installed, &staged, Some(lease), |from, to| {
+            if from == staged || from == old {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::rename(from, to)
+            }
+        });
+        assert!(
+            matches!(stranded, Err(Error::Stranded { .. })),
+            "{stranded:?}"
+        );
+        assert!(!installed.exists());
+        assert_eq!(executable(&old), "old");
+
+        let staging_root = installed.with_file_name(STAGING);
+        cleanup_stale_offers(&installed, &staging_root, None);
+        assert_eq!(executable(&old), "old");
+    }
+
+    #[test]
+    fn valid_staged_offer_is_reused_across_launches_without_repopulating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installed = tmp.path().join("Strikebrain Viewer.app");
+        bundle(&installed, "v1");
+        let image = tmp.path().join("dummy.dmg");
+        let v2 = semver::Version::new(2, 0, 0);
+        let key = offer_key(&v2, &[0x42; 32]);
+        let populated = Cell::new(0_u32);
+
+        let (first, lease1) = stage_offer_with(
+            &image,
+            &v2,
+            &key,
+            &installed,
+            |_| Ok(()),
+            |_, dir| {
+                populated.set(populated.get() + 1);
+                let path = dir.join("Strikebrain Viewer.app");
+                bundle(&path, "v2");
+                Ok(path)
+            },
+        )
+        .unwrap();
+        assert_eq!(populated.get(), 1);
+        drop(lease1);
+
+        let (second, lease2) = stage_offer_with(
+            &image,
+            &v2,
+            &key,
+            &installed,
+            |_| Ok(()),
+            |_, _| panic!("should reuse existing verified offer"),
+        )
+        .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(populated.get(), 1);
+        drop(lease2);
     }
 }

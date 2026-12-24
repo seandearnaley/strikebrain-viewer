@@ -18,7 +18,7 @@ use std::time::Duration;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, OwnedMenuItem, Role, TestAppContext};
 use sha2::{Digest as _, Sha256};
-use viewer::keys::{CheckForUpdates, StartPresenting, ToggleCheckAutomatically};
+use viewer::keys::{CheckForUpdates, StartPresenting, ToggleCheckAutomatically, ToggleSidebar};
 use viewer::{
     AppState, Launch, Owner, SAVE_DELAY, Session, StateStore, UpdateOptions, UpdateSettings,
     open_main_window,
@@ -367,8 +367,92 @@ fn an_update_not_used_is_offered_again_at_the_next_launch(cx: &mut TestAppContex
     };
     let handle = open_app_with_session(&mut cx, Launch::Empty, session).0;
     wait(&mut cx, Duration::from_secs(5));
+    assert_eq!(server.requests(), ["/latest", "/deb", "/latest"]);
+    assert_eq!(update_button(&mut cx, handle), Some(install_9_9_9()));
+}
+
+#[gpui_kit::test]
+fn a_changed_release_downloads_fresh_and_prunes_the_prior_version(cx: &mut TestAppContext) {
+    let server = Server::start();
+    serve_release(&server, "9.9.8", b"release 9.9.8");
+    let updates = tempfile::tempdir().unwrap();
+    let handle = open(cx, options(&server, updates.path()), None);
+    dispatch(cx, handle, CheckForUpdates);
+    assert!(updates.path().join("9.9.8").join(deb("9.9.8")).is_file());
+
+    serve_release(&server, "9.9.9", b"release 9.9.9");
+    let mut cx = cx.new_app();
+    let handle = open(&mut cx, options(&server, updates.path()), None);
+    wait(&mut cx, Duration::from_secs(5));
     assert_eq!(server.requests(), ["/latest", "/deb", "/latest", "/deb"]);
     assert_eq!(update_button(&mut cx, handle), Some(install_9_9_9()));
+    assert!(!updates.path().join("9.9.8").exists());
+    assert_eq!(
+        std::fs::read(updates.path().join("9.9.9").join(deb("9.9.9"))).unwrap(),
+        b"release 9.9.9"
+    );
+}
+
+#[gpui_kit::test]
+fn failed_automatic_checks_back_off_across_launches_while_manual_check_runs_immediately(
+    cx: &mut TestAppContext,
+) {
+    let server = Server::start();
+    server.serve(
+        "/latest",
+        release("9.9.9", b"expected bytes", &server.url("/deb")),
+    );
+    server.serve("/deb", b"corruptedbytes".to_vec());
+    let updates = tempfile::tempdir().unwrap();
+    open(cx, options(&server, updates.path()), None);
+    wait(cx, Duration::from_secs(5));
+    assert_eq!(server.requests(), ["/latest", "/deb"]);
+
+    let mut cx = cx.new_app();
+    let handle = open(&mut cx, options(&server, updates.path()), None);
+    wait(&mut cx, Duration::from_secs(5));
+    assert_eq!(server.requests(), ["/latest", "/deb"]);
+
+    dispatch(&mut cx, handle, CheckForUpdates);
+    assert_eq!(server.requests(), ["/latest", "/deb", "/latest", "/deb"]);
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("OK");
+}
+
+#[gpui_kit::test]
+fn update_button_stays_visible_with_sidebar_hidden_and_sidebar_toggle_restores_more(
+    cx: &mut TestAppContext,
+) {
+    let server = Server::start();
+    serve_release(&server, "9.9.9", b"the newer release");
+    let updates = tempfile::tempdir().unwrap();
+    let dir = folder(&[("a.txt", "a")]);
+    let session = Session {
+        explorer_hidden: true,
+        updates: Some(UpdateOptions {
+            owner: Owner::ReleasePage,
+            ..options(&server, updates.path())
+        }),
+        ..Session::default()
+    };
+    let (handle, _) =
+        open_app_with_session(cx, Launch::Folders(vec![dir.path().to_owned()]), session);
+    wait(cx, Duration::from_secs(5));
+    assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
+
+    dispatch(cx, handle, ToggleSidebar);
+    click(cx, handle, "more");
+    let has_check_for_updates = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .within("popup-menu")
+                .find_all_by_role(Role::MenuItem)
+                .iter()
+                .any(|item| item.label() == Some("Check for Updates…"))
+        })
+        .unwrap();
+    assert_eq!(has_check_for_updates, !cfg!(target_os = "macos"));
 }
 
 #[gpui_kit::test]
