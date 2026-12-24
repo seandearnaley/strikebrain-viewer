@@ -1,7 +1,16 @@
 # Strikebrain Viewer
 
 A native viewer for text, images, audio and video, built on GPUI through GPUI Kit.
-Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
+
+## Principles
+
+Read the relevant principle doc(s) before making product, UX, or security decisions — they govern how Strikebrain Viewer works and override generic assumptions:
+
+- `docs/PRODUCT.md` — current product scope, future direction, behavioral invariants, external-binary policy, and non-goals. Read before proposing features, changing behavior, or adding dependencies/tools.
+- `docs/DESIGN.md` — visual grammar, interaction/focus/keyboard rules, copy/naming rules, and accessibility invariants. Read before changing any view, control, wording, theme token, or layout.
+- `docs/SECURITY.md` — threat model, untrusted-file/Markdown containment, TCC privacy, subprocess/loopback isolation, updater/model verification, and supply chain. Read before touching file I/O, paths, decoders, caches, subprocesses, networking, updates, CI, or packaging.
+
+Historical and milestone-level feature design lives in `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`. Where it conflicts with the principle docs above, the principle docs win.
 
 ## Rules
 
@@ -9,7 +18,7 @@ Design: `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`.
 - Sources, in order: the vendored source under `~/.cargo/registry/src/*/` (`gpui-kit-1.0.0`, which holds `open_window`, `init`, `driver` and the `test` module; `gpui-0.3.0`; `gpui-base-1.0.0`; `gpui-component-1.0.0`), then `https://gpui-kit.com/llms.txt` (append `.md` to any page).
 - Where the installed skills under `.claude/skills` or gpui-kit.com disagree with these Rules or with the vendored 1.0.0 source, the Rules and the source win. The website describes the Kit's main branch, not 1.0.0.
 - The toolchain and gpui-kit are pinned exactly; upgrading either is its own change. Other crates use caret requirements, with Cargo.lock committed.
-- No taglines or helper text in the interface. If a screen needs them, fix the layout.
+- No taglines or helper text in the interface. If a screen needs them, fix the layout (see `docs/DESIGN.md`).
 - Prefer the framework's primitive over a custom one. Add a crate only when the standard library and current dependencies do not cover the need.
 - `just check` must pass before every commit. The pre-commit hook runs `just lint`; never bypass it with `--no-verify`.
 - Never weaken a lint, a `deny.toml` policy, a test timeout or the coverage threshold, or raise `comment_budget`, to make a check pass. Fix the code.
