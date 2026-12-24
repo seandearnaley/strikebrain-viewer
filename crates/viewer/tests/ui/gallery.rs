@@ -9,7 +9,7 @@ use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, Pixels, Role, ScrollDelta, TestAppContext, point, px,
 };
-use viewer::keys::{DeselectAll, SelectAllFiles};
+use viewer::keys::{DeselectAll, OpenSearch, SelectAllFiles};
 use viewer::{AppState, AppView, GalleryProbe, Launch, StageView};
 
 use crate::stage::{Shown, numbered, png, position, shown, turned_jpeg};
@@ -153,6 +153,29 @@ fn two_checked_files_show_the_gallery_one_shows_the_file_none_a_blank_stage(
     })
     .unwrap();
     assert_eq!(view_of(cx, handle), View::Gallery);
+}
+
+#[gpui_kit::test]
+fn files_checked_after_a_folder_was_left_through_search_show_in_the_gallery(
+    cx: &mut TestAppContext,
+) {
+    let dir = files(3);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let top = node(cx, &view, "");
+    click(cx, handle, row(top));
+    assert_eq!(tiles(cx, handle), ["f000.rs", "f001.rs", "f002.rs"]);
+
+    dispatch(cx, handle, OpenSearch);
+    cx.update_window(handle, |_, window, cx| window.input("f000", cx))
+        .unwrap();
+    cx.run_until_parked();
+    click(cx, handle, ("search-hit", 0usize));
+    assert_eq!(view_of(cx, handle), code("f000.rs"));
+
+    check(cx, handle, &view, "f001.rs");
+    check(cx, handle, &view, "f002.rs");
+    assert_eq!(view_of(cx, handle), View::Gallery);
+    assert_eq!(tiles(cx, handle), ["f001.rs", "f002.rs"]);
 }
 
 #[gpui_kit::test]
@@ -712,6 +735,23 @@ fn a_rescan_leaves_a_folders_gallery_where_it_was_scrolled(cx: &mut TestAppConte
     assert!(top_of(&before, "f000.rs").is_none());
     assert_eq!(add(cx, "z"), before);
     assert_eq!(add(cx, "a"), before, "a row more above");
+}
+
+#[gpui_kit::test]
+fn a_search_closed_again_leaves_a_folders_gallery_where_it_was_scrolled(cx: &mut TestAppContext) {
+    let dir = files(600);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let top = node(cx, &view, "");
+    click(cx, handle, row(top));
+    wheel_down(cx, handle, "folder-gallery", 9_000.);
+    let before = placed(cx, handle);
+    assert!(top_of(&before, "f000.rs").is_none());
+
+    dispatch(cx, handle, OpenSearch);
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::Search);
+    press(cx, handle, "escape");
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::Folder);
+    assert_eq!(placed(cx, handle), before);
 }
 
 #[gpui_kit::test]

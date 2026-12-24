@@ -674,6 +674,10 @@ impl Gallery {
         cx.notify();
     }
 
+    pub(super) fn holds_folder(&self) -> bool {
+        self.folder.is_some()
+    }
+
     fn is_showing(&self, state: &AppState) -> bool {
         self.folder
             .as_ref()
