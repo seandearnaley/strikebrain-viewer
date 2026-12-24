@@ -19,6 +19,7 @@ mod pack;
 mod parity_bench;
 mod results;
 pub(crate) mod slab;
+pub(crate) mod slab_cache;
 
 pub(crate) use hybrid::{HybridRequest, SearchScope};
 pub(crate) use index::{StoredIndex, catalog, delete_index, index_path, score_file_heatmap};

@@ -319,6 +319,7 @@ pub(crate) fn delete_index(path: &Path) -> Result<()> {
     let lock = index_lock(path)?;
     lock.try_lock()
         .context("Pause indexing this folder before deleting its index")?;
+    super::slab_cache::invalidate_db_path(path);
     fs::remove_file(path)?;
     for suffix in ["-wal", "-shm"] {
         let sidecar = sqlite_sidecar_path(path, suffix);
@@ -350,9 +351,10 @@ impl Index {
              CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS neighbors(src TEXT NOT NULL, dst TEXT NOT NULL, score REAL NOT NULL, PRIMARY KEY(src,dst)) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS idx_neighbors_dst ON neighbors(dst);
-             CREATE TABLE IF NOT EXISTS atlas_coords(path TEXT PRIMARY KEY, cluster_id INTEGER, x REAL, y REAL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS atlas_coords(scope TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, cluster_id INTEGER, x REAL, y REAL, PRIMARY KEY(scope,path)) WITHOUT ROWID;
              CREATE TEMP TABLE seen(path TEXT PRIMARY KEY, keep_vectors INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;",
         )?;
+        migrate_atlas_coords_scope(&tx)?;
         verify_or_seed_meta(&tx, profile)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
@@ -1091,13 +1093,15 @@ impl Index {
                 soundtrack as i64,
                 vision_tokens,
             ])?;
-        // No neighbours at all, until they are found again, rather than ones
-        // that leave this file out.
+        // Invalidate only this file's neighbor rows so finalize_build can
+        // refresh changed nodes incrementally instead of rewriting the whole graph.
+        self.db
+            .prepare_cached("DELETE FROM neighbors WHERE src = ?1 OR dst = ?1")?
+            .execute([key])?;
         if !self.stored.replace(true) {
-            self.db.execute("DELETE FROM neighbors", [])?;
             forget_graph(&self.db)?;
         }
-        // Its place in the Atlas was for what the file held before.
+        // Its place in every Atlas scope was for what the file held before.
         self.db
             .prepare_cached("DELETE FROM atlas_coords WHERE path = ?")?
             .execute([key])?;
@@ -1336,8 +1340,21 @@ pub(crate) fn read_neighbors(
     if !db.table_exists(None, "neighbors")? || !db.table_exists(None, "files")? {
         return Ok(Vec::new());
     }
-    if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
-        return Ok(Vec::new());
+    if db.table_exists(None, "index_meta")? {
+        if !meta_matches(&db, profile)? {
+            return Ok(Vec::new());
+        }
+        let current: bool = db
+            .query_row(
+                "SELECT 1 FROM index_meta WHERE key = ?1",
+                [GRAPH_IS_CURRENT],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !current {
+            return Ok(Vec::new());
+        }
     }
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = db.prepare(
@@ -1407,15 +1424,74 @@ pub(crate) fn write_neighbors(
         [GRAPH_IS_CURRENT],
     )?;
     tx.commit()?;
+    drop(index);
+    super::slab_cache::refresh_stamp(store, profile, root);
     Ok(())
 }
 
+fn atlas_scope_key(root: &Path, scope: &Path) -> String {
+    let Ok(rel) = scope.strip_prefix(root) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    parts.join("/")
+}
+
+fn migrate_atlas_coords_scope(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    if tx
+        .prepare("SELECT * FROM atlas_coords LIMIT 0")?
+        .column_index("scope")
+        .is_ok()
+    {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "ALTER TABLE atlas_coords RENAME TO atlas_coords_legacy;
+         CREATE TABLE atlas_coords(
+             scope TEXT NOT NULL DEFAULT '',
+             path TEXT NOT NULL,
+             cluster_id INTEGER,
+             x REAL,
+             y REAL,
+             PRIMARY KEY(scope, path)
+         ) WITHOUT ROWID;
+         INSERT INTO atlas_coords(scope, path, cluster_id, x, y)
+         SELECT '', path, cluster_id, x, y FROM atlas_coords_legacy;
+         DROP TABLE atlas_coords_legacy;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn neighbor_source_count(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+) -> Result<usize> {
+    let db_path = index_path(store, profile, root);
+    if !db_path.try_exists()? {
+        return Ok(0);
+    }
+    let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    if !db.table_exists(None, "neighbors")? {
+        return Ok(0);
+    }
+    let count: i64 = db.query_row("SELECT count(DISTINCT src) FROM neighbors", [], |r| {
+        r.get(0)
+    })?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
 /// Reads persisted cluster assignments and 2D Atlas coordinates from `root`'s
-/// SQLite `atlas_coords` table (empty if the table is not yet populated).
+/// SQLite `atlas_coords` table for `scope` (empty if not yet populated).
 pub(crate) fn read_atlas_coords(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
+    scope: &Path,
 ) -> Result<Vec<AtlasCoord>> {
     let db_path = index_path(store, profile, root);
     if !db_path.try_exists()? {
@@ -1429,14 +1505,36 @@ pub(crate) fn read_atlas_coords(
     if db.table_exists(None, "index_meta")? && !meta_matches(&db, profile)? {
         return Ok(Vec::new());
     }
-    let mut stmt = db.prepare(
-        "SELECT a.path, a.cluster_id, a.x, a.y
-         FROM atlas_coords a
-         INNER JOIN files f ON f.path = a.path
-         ORDER BY a.path ASC",
-    )?;
-    let mut rows = stmt.query([])?;
+    let scope_key = atlas_scope_key(root, scope);
+    let has_scope = db
+        .prepare("SELECT * FROM atlas_coords LIMIT 0")?
+        .column_index("scope")
+        .is_ok();
+    if !has_scope && !scope_key.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
+    let mut stmt = if has_scope {
+        db.prepare(
+            "SELECT a.path, a.cluster_id, a.x, a.y
+             FROM atlas_coords a
+             INNER JOIN files f ON f.path = a.path
+             WHERE a.scope = ?1
+             ORDER BY a.path ASC",
+        )?
+    } else {
+        db.prepare(
+            "SELECT a.path, a.cluster_id, a.x, a.y
+             FROM atlas_coords a
+             INNER JOIN files f ON f.path = a.path
+             ORDER BY a.path ASC",
+        )?
+    };
+    let mut rows = if has_scope {
+        stmt.query([scope_key.as_str()])?
+    } else {
+        stmt.query([])?
+    };
     while let Some(row) = rows.next()? {
         let rel: String = row.get(0)?;
         let cluster_id: Option<i64> = row.get(1)?;
@@ -1457,16 +1555,18 @@ pub(crate) fn read_atlas_coords(
 }
 
 /// Persists cluster assignments and/or 2D Atlas coordinates into `root`'s
-/// SQLite `atlas_coords` table transactionally.
+/// SQLite `atlas_coords` table under `scope` transactionally.
 pub(crate) fn write_atlas_coords(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
+    scope: &Path,
     coords: &[AtlasCoord],
 ) -> Result<()> {
     if coords.is_empty() {
         return Ok(());
     }
+    let scope_key = atlas_scope_key(root, scope);
     let mut index = Index::open(store, profile, root)?;
     let tx = index
         .db
@@ -1479,9 +1579,10 @@ pub(crate) fn write_atlas_coords(
             continue;
         };
         tx.prepare_cached(
-            "INSERT OR REPLACE INTO atlas_coords(path, cluster_id, x, y) VALUES(?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO atlas_coords(scope, path, cluster_id, x, y) VALUES(?1, ?2, ?3, ?4, ?5)",
         )?
         .execute(params![
+            scope_key,
             key,
             item.cluster_id,
             item.x.map(f64::from),
@@ -1489,11 +1590,14 @@ pub(crate) fn write_atlas_coords(
         ])?;
     }
     tx.commit()?;
+    drop(index);
+    super::slab_cache::refresh_stamp(store, profile, root);
     Ok(())
 }
 
 /// Scores every indexed segment/passage of `path` against `query_vector` from
-/// the matching root's SQLite index and returns a normalized [`SemanticHeatmap`].
+/// the matching root's resident slab (falling back to SQLite) and returns a
+/// normalized [`SemanticHeatmap`].
 pub(crate) fn score_file_heatmap(
     store: &Path,
     profile: ModelProfile,
@@ -1506,14 +1610,15 @@ pub(crate) fn score_file_heatmap(
         .iter()
         .filter(|r| path.starts_with(r))
         .max_by_key(|r| r.components().count())?;
-    let segments = read_file_segments(store, profile, root, path).ok()??;
-    super::slab::score_segments_to_heatmap(
-        path,
-        &segments.vectors,
-        &segments.spans,
-        query_vector,
-        text_contents,
-    )
+    let (vectors, spans) = if let Ok(Some((vectors, spans))) =
+        super::slab_cache::file_segments(store, profile, roots, path)
+    {
+        (vectors, spans)
+    } else {
+        let segments = read_file_segments(store, profile, root, path).ok()??;
+        (segments.vectors, segments.spans)
+    };
+    super::slab::score_segments_to_heatmap(path, &vectors, &spans, query_vector, text_contents)
 }
 
 fn expected_meta(profile: ModelProfile) -> [(&'static str, String); 4] {

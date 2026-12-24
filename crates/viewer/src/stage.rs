@@ -633,10 +633,21 @@ impl Stage {
     pub(crate) fn forward_index_event(
         &mut self,
         event: &crate::explorer_panel::IndexEvent,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if let crate::explorer_panel::IndexEvent::ModelState { settings, .. } = event {
+        let mut refresh_related = matches!(
+            event,
+            crate::explorer_panel::IndexEvent::IndexMoved
+                | crate::explorer_panel::IndexEvent::Reconciled(
+                    crate::search::library::ReconcileDelta::ReloadAll
+                )
+        );
+        if let crate::explorer_panel::IndexEvent::ModelState { settings, .. } = event
+            && self.search_profile != settings.profile
+        {
             self.search_profile = settings.profile;
+            refresh_related = true;
         }
         self.gallery
             .update(cx, |gallery, cx| gallery.handle_index_event(event, cx));
@@ -646,6 +657,9 @@ impl Stage {
             .update(cx, |atlas, cx| atlas.handle_index_event(event, cx));
         self.search
             .update(cx, |search, cx| search.handle_index_event(event, cx));
+        if refresh_related {
+            self.sync_related(true, window, cx);
+        }
     }
 
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {

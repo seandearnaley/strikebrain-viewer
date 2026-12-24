@@ -800,9 +800,9 @@ pub(crate) fn find_similar_cached(
 }
 
 /// Fast zero-inference nearest-neighbor lookup for the Stage Related rail
-/// (`STR-65`, accelerated by precomputed `neighbors` rows from `STR-66`):
-/// checks warm SQLite kNN rows first for single-root workspaces and falls back
-/// seamlessly to live `VectorSlab` scoring when cold or multi-root.
+/// (`STR-65`, `STR-103`): scores directly off the shared resident `VectorSlab`
+/// cache across single- and multi-root workspaces in sub-millisecond time,
+/// falling back to precomputed SQLite `neighbors` only if needed.
 pub(crate) fn find_related_cached(
     store: &Path,
     profile: ModelProfile,
@@ -814,37 +814,18 @@ pub(crate) fn find_related_cached(
     if limit == 0 || roots.is_empty() || cancel.load(AtomicOrdering::Relaxed) {
         return Ok(Vec::new());
     }
+    let min_score = super::results::Sensitivity::Balanced.similar_min_score();
+    let hits = super::slab_cache::related_hits(store, profile, roots, target, min_score, limit)?;
+    if !hits.is_empty() || cancel.load(AtomicOrdering::Relaxed) {
+        return Ok(hits);
+    }
     if roots.len() == 1
         && let Ok(warm) = index::read_neighbors(store, profile, &roots[0], target, limit)
         && !warm.is_empty()
     {
-        let hits = warm_neighbor_hits(warm);
-        if !hits.is_empty() {
-            return Ok(hits);
-        }
+        return Ok(warm_neighbor_hits(warm));
     }
-    let Some(seed_vecs) = roots.iter().find_map(|root| {
-        index::read_file_vectors(store, profile, root, target)
-            .ok()
-            .flatten()
-    }) else {
-        return Ok(Vec::new());
-    };
-    if cancel.load(AtomicOrdering::Relaxed) {
-        return Ok(Vec::new());
-    }
-    let scopes: Vec<(PathBuf, PathBuf)> = roots.iter().map(|r| (r.clone(), r.clone())).collect();
-    let vec_store = MultiRootVectors::load(store, profile, scopes)?;
-    if cancel.load(AtomicOrdering::Relaxed) {
-        return Ok(Vec::new());
-    }
-    Ok(vec_store.slab.rank_similar_excluding(
-        &seed_vecs,
-        std::slice::from_ref(&target.to_path_buf()),
-        KindFilter::All,
-        super::results::Sensitivity::Balanced.similar_min_score(),
-        limit,
-    ))
+    Ok(Vec::new())
 }
 
 fn warm_neighbor_hits(warm: Vec<(PathBuf, f32)>) -> Vec<Hit> {
@@ -894,10 +875,7 @@ struct MultiRootVectors {
 
 impl MultiRootVectors {
     fn load(store: &Path, profile: ModelProfile, scopes: Vec<(PathBuf, PathBuf)>) -> Result<Self> {
-        let mut loaded = Vec::new();
-        for (root, sub_scope) in &scopes {
-            loaded.extend(index::library_entries(store, profile, root, sub_scope)?);
-        }
+        let loaded = super::slab_cache::entries_for_scopes(store, profile, &scopes)?;
         Ok(Self {
             scopes,
             slab: VectorSlab::from_entries(loaded),

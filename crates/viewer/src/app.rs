@@ -345,10 +345,14 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
         vec![
-            cx.subscribe(explorer, |this, _, event: &IndexEvent, cx| {
-                this.stage
-                    .update(cx, |stage, cx| stage.forward_index_event(event, cx));
-            }),
+            cx.subscribe_in(
+                explorer,
+                window,
+                |this, _, event: &IndexEvent, window, cx| {
+                    this.stage
+                        .update(cx, |stage, cx| stage.forward_index_event(event, window, cx));
+                },
+            ),
             cx.subscribe_in(
                 stage_search,
                 window,

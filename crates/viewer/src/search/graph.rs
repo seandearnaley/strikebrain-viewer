@@ -11,7 +11,9 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 use anyhow::Result;
 
@@ -20,7 +22,24 @@ use super::fts;
 use super::index;
 use super::pack::ModelProfile;
 use super::results::MediaKind;
-use super::slab::{BINARY_FUNNEL_THRESHOLD, BinaryCode, CentroidItem, VectorSlab};
+use super::slab::{BINARY_FUNNEL_THRESHOLD, BinaryCode, CentroidItem};
+use super::slab_cache;
+
+const PARALLEL_WORK_MIN: usize = 256;
+const DUPLICATE_LSH_MIN: usize = 4_096;
+const LSH_BANDS: usize = 25;
+const LSH_BITS: usize = 10;
+const LSH_BUCKETS: usize = 1 << LSH_BITS;
+const LSH_MASK: u64 = (LSH_BUCKETS as u64) - 1;
+pub(crate) const INCREMENTAL_NEIGHBOR_MAX: usize = 128;
+
+fn graph_worker_count(work_items: usize) -> usize {
+    if work_items < PARALLEL_WORK_MIN {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(2, NonZeroUsize::get);
+    cores.clamp(1, 12).min(work_items / 64).max(1)
+}
 
 /// Default top-k neighbors persisted per indexed file in SQLite `neighbors`.
 pub(crate) const DEFAULT_KNN_K: usize = 16;
@@ -130,48 +149,48 @@ pub(crate) struct AtlasSeedData {
     pub coords: Vec<index::AtlasCoord>,
 }
 
-/// Loads centroids and any persisted 2D Atlas coordinates for `root`.
+/// Loads centroids (from the shared resident `VectorSlab`) and any persisted
+/// 2D Atlas coordinates for `(root, scope)`.
 pub(crate) fn load_atlas_seed_data(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
+    scope: &Path,
 ) -> Result<AtlasSeedData> {
-    let entries = index::library_entries(store, profile, root, root)?;
-    let slab = VectorSlab::from_entries(entries);
-    let items = slab.centroid_items();
-    let coords = index::read_atlas_coords(store, profile, root)?;
+    let slab = slab_cache::get_or_load(store, profile, root)?;
+    let items = {
+        let guard = slab.read().unwrap_or_else(PoisonError::into_inner);
+        if scope.starts_with(root) && scope != root {
+            guard.centroid_items_in_scope(scope)
+        } else {
+            guard.centroid_items()
+        }
+    };
+    let coords = index::read_atlas_coords(store, profile, root, scope)?;
     Ok(AtlasSeedData { items, coords })
 }
 
 /// Persists computed 2D Semantic Atlas coordinates and cluster IDs into
-/// `root`'s SQLite `atlas_coords` table (`STR-69` Phase 3 write seam).
+/// `root`'s SQLite `atlas_coords` table under `scope` (`STR-69`, `STR-103`).
 pub(crate) fn save_atlas_coords(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
+    scope: &Path,
     coords: &[index::AtlasCoord],
 ) -> Result<()> {
-    index::write_atlas_coords(store, profile, root, coords)
+    index::write_atlas_coords(store, profile, root, scope, coords)
 }
 
 /// Loads all indexed centroids under `scope` across matching open `roots` into
-/// a sorted list of [`CentroidItem`]s.
+/// a sorted list of [`CentroidItem`]s directly from the shared resident slab cache.
 pub(crate) fn load_scope_centroids(
     store: &Path,
     profile: ModelProfile,
     roots: &[PathBuf],
     scope: &Path,
 ) -> Result<Vec<CentroidItem>> {
-    let mut entries = Vec::new();
-    for root in roots {
-        if scope.starts_with(root) {
-            entries.extend(index::library_entries(store, profile, root, scope)?);
-        } else if root.starts_with(scope) {
-            entries.extend(index::library_entries(store, profile, root, root)?);
-        }
-    }
-    let slab = VectorSlab::from_entries(entries);
-    Ok(slab.centroid_items())
+    slab_cache::centroids_for_scope(store, profile, roots, scope)
 }
 
 /// Maximum indexed files in a root for eager all-pairs SQLite `neighbors` table
@@ -191,12 +210,14 @@ pub(crate) fn refresh_root_neighbors(
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(0);
     }
-    let entries = index::library_entries(store, profile, root, root)?;
-    if entries.is_empty() || entries.len() > MAX_EAGER_GRAPH_FILES {
-        return Ok(0);
-    }
-    let slab = VectorSlab::from_entries(entries);
-    let items = slab.centroid_items();
+    let slab = slab_cache::get_or_load(store, profile, root)?;
+    let items = {
+        let guard = slab.read().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() || guard.len() > MAX_EAGER_GRAPH_FILES {
+            return Ok(0);
+        }
+        guard.centroid_items()
+    };
     let graph = build_knn_graph_with_cancel(&items, DEFAULT_KNN_K, DEFAULT_KNN_MIN_SCORE, cancel);
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(0);
@@ -214,9 +235,152 @@ pub(crate) fn refresh_root_neighbors(
     Ok(count)
 }
 
+pub(crate) fn update_root_neighbors_incremental(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+    changed_paths: &[PathBuf],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<usize> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(0);
+    }
+    let slab = slab_cache::get_or_load(store, profile, root)?;
+    let items = {
+        let guard = slab.read().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() < 2 || guard.len() > MAX_EAGER_GRAPH_FILES {
+            return Ok(0);
+        }
+        guard.centroid_items()
+    };
+    let existing = index::neighbor_source_count(store, profile, root)?;
+    let can_incremental = !changed_paths.is_empty()
+        && changed_paths.len() <= INCREMENTAL_NEIGHBOR_MAX
+        && existing >= items.len().saturating_sub(changed_paths.len()) / 2
+        && existing > 0;
+    if !can_incremental {
+        return refresh_root_neighbors(store, profile, root, cancel);
+    }
+
+    let changed_set: HashSet<&Path> = changed_paths.iter().map(PathBuf::as_path).collect();
+    let mut dirty_indices: HashSet<usize> = HashSet::new();
+    let mut changed_indices = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if changed_set.contains(item.path.as_path()) {
+            dirty_indices.insert(idx);
+            changed_indices.push(idx);
+        }
+    }
+    if changed_indices.is_empty() {
+        return refresh_root_neighbors(store, profile, root, cancel);
+    }
+    for &c_idx in &changed_indices {
+        let vc = &items[c_idx].centroid;
+        for (j, other) in items.iter().enumerate() {
+            if j != c_idx && dot_f32(vc, &other.centroid) >= DEFAULT_KNN_MIN_SCORE {
+                dirty_indices.insert(j);
+            }
+        }
+    }
+    if dirty_indices.len() * 2 >= items.len() {
+        return refresh_root_neighbors(store, profile, root, cancel);
+    }
+
+    let mut targets: Vec<usize> = dirty_indices.into_iter().collect();
+    targets.sort_unstable();
+    let use_funnel = items.len() >= BINARY_FUNNEL_THRESHOLD;
+    let codes: Vec<BinaryCode> = if use_funnel {
+        items
+            .iter()
+            .map(|item| BinaryCode::from_f32(&item.centroid))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shortlist_k = GRAPH_SHORTLIST
+        .max(DEFAULT_KNN_K * 8)
+        .min(items.len().saturating_sub(1));
+    let mut rows = Vec::with_capacity(targets.len());
+    for i in targets {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let edges = compute_node_neighbors(
+            i,
+            &items,
+            &codes,
+            use_funnel,
+            shortlist_k,
+            DEFAULT_KNN_K,
+            DEFAULT_KNN_MIN_SCORE,
+        );
+        let pairs = edges.into_iter().map(|e| (e.dst, e.score)).collect();
+        rows.push((items[i].path.clone(), pairs));
+    }
+    let count = rows.len();
+    index::write_neighbors(store, profile, root, &rows)?;
+    Ok(count)
+}
+
+fn compute_node_neighbors(
+    i: usize,
+    items: &[CentroidItem],
+    codes: &[BinaryCode],
+    use_funnel: bool,
+    shortlist_k: usize,
+    k: usize,
+    min_score: f32,
+) -> Vec<NeighborEdge> {
+    let src = &items[i];
+    let mut scored: Vec<(f32, usize)> = if use_funnel {
+        let q_code = codes[i];
+        let mut hamming: Vec<(u32, usize)> = codes
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .map(|(j, c)| (q_code.hamming_distance(*c), j))
+            .collect();
+        if hamming.len() > shortlist_k {
+            hamming.select_nth_unstable_by_key(shortlist_k, |&(d, j)| (d, j));
+            hamming.truncate(shortlist_k);
+        }
+        hamming
+            .into_iter()
+            .filter_map(|(_, j)| {
+                let s = dot_f32(&src.centroid, &items[j].centroid);
+                (s >= min_score).then_some((s, j))
+            })
+            .collect()
+    } else {
+        items
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .filter_map(|(j, dst)| {
+                let s = dot_f32(&src.centroid, &dst.centroid);
+                (s >= min_score).then_some((s, j))
+            })
+            .collect()
+    };
+
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| items[a.1].path.cmp(&items[b.1].path))
+    });
+    scored.truncate(k);
+    scored
+        .into_iter()
+        .map(|(score, j)| NeighborEdge {
+            dst: items[j].path.clone(),
+            score,
+        })
+        .collect()
+}
+
 /// Builds a deterministic top-`k` semantic kNN graph over `items` (excluding
 /// self-loops and edges below `min_score`). Uses a 256-bit binary Hamming
-/// shortlist when `items.len() >= BINARY_FUNNEL_THRESHOLD`.
+/// shortlist when `items.len() >= BINARY_FUNNEL_THRESHOLD` and parallelizes
+/// cleanly across cores via `std::thread::scope` (`STR-103`).
 pub(crate) fn build_knn_graph_with_cancel(
     items: &[CentroidItem],
     k: usize,
@@ -237,56 +401,67 @@ pub(crate) fn build_knn_graph_with_cancel(
         Vec::new()
     };
     let shortlist_k = GRAPH_SHORTLIST.max(k * 8).min(n.saturating_sub(1));
-    let mut edges = HashMap::with_capacity(n);
-
-    for (i, src) in items.iter().enumerate() {
-        if i % 64 == 0 && cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return NeighborGraph::default();
-        }
-        let mut scored: Vec<(f32, usize)> = if use_funnel {
-            let q_code = codes[i];
-            let mut hamming: Vec<(u32, usize)> = codes
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| j != i)
-                .map(|(j, c)| (q_code.hamming_distance(*c), j))
-                .collect();
-            if hamming.len() > shortlist_k {
-                hamming.select_nth_unstable_by_key(shortlist_k, |&(d, j)| (d, j));
-                hamming.truncate(shortlist_k);
+    let workers = graph_worker_count(n);
+    if workers <= 1 {
+        let mut edges = HashMap::with_capacity(n);
+        for (i, src) in items.iter().enumerate() {
+            if i % 64 == 0 && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return NeighborGraph::default();
             }
-            hamming
-                .into_iter()
-                .filter_map(|(_, j)| {
-                    let s = dot_f32(&src.centroid, &items[j].centroid);
-                    (s >= min_score).then_some((s, j))
-                })
-                .collect()
-        } else {
-            items
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| j != i)
-                .filter_map(|(j, dst)| {
-                    let s = dot_f32(&src.centroid, &dst.centroid);
-                    (s >= min_score).then_some((s, j))
-                })
-                .collect()
-        };
+            let list =
+                compute_node_neighbors(i, items, &codes, use_funnel, shortlist_k, k, min_score);
+            edges.insert(src.path.clone(), list);
+        }
+        return NeighborGraph { edges };
+    }
 
-        scored.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| items[a.1].path.cmp(&items[b.1].path))
-        });
-        scored.truncate(k);
-        let list: Vec<NeighborEdge> = scored
-            .into_iter()
-            .map(|(score, j)| NeighborEdge {
-                dst: items[j].path.clone(),
-                score,
-            })
-            .collect();
-        edges.insert(src.path.clone(), list);
+    let chunk_size = n.div_ceil(workers);
+    let mut parts: Vec<Vec<(usize, Vec<NeighborEdge>)>> = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let start = w * chunk_size;
+            let end = (start + chunk_size).min(n);
+            if start >= end {
+                continue;
+            }
+            let codes_ref = &codes;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(end - start);
+                for i in start..end {
+                    if (i - start).is_multiple_of(32)
+                        && cancel.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Vec::new();
+                    }
+                    let list = compute_node_neighbors(
+                        i,
+                        items,
+                        codes_ref,
+                        use_funnel,
+                        shortlist_k,
+                        k,
+                        min_score,
+                    );
+                    local.push((i, list));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                parts.push(part);
+            }
+        }
+    });
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return NeighborGraph::default();
+    }
+    let mut edges = HashMap::with_capacity(n);
+    for part in parts {
+        for (i, list) in part {
+            edges.insert(items[i].path.clone(), list);
+        }
     }
     NeighborGraph { edges }
 }
@@ -327,6 +502,144 @@ pub(crate) fn detect_near_duplicates(
     groups
 }
 
+#[inline]
+fn lsh_band_key(code: BinaryCode, band: usize) -> usize {
+    let bit_pos = band * LSH_BITS;
+    let word_idx = bit_pos / 64;
+    let shift = bit_pos % 64;
+    let low = code.0[word_idx] >> shift;
+    let combined = if shift + LSH_BITS <= 64 {
+        low
+    } else {
+        low | (code.0[word_idx + 1] << (64 - shift))
+    };
+    usize::try_from(combined & LSH_MASK).unwrap_or(0)
+}
+
+fn find_duplicate_pairs_exact(
+    items: &[CentroidItem],
+    indices: &[usize],
+    codes: &[BinaryCode],
+    use_funnel: bool,
+    threshold: f32,
+) -> Vec<(usize, usize)> {
+    let m = indices.len();
+    let max_hamming = 72_u32;
+    let workers = graph_worker_count(m);
+    if workers <= 1 {
+        let mut pairs = Vec::new();
+        for a in 0..m {
+            let va = &items[indices[a]].centroid;
+            for b in (a + 1)..m {
+                if use_funnel && codes[a].hamming_distance(codes[b]) > max_hamming {
+                    continue;
+                }
+                if dot_f32(va, &items[indices[b]].centroid) >= threshold {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        return pairs;
+    }
+
+    // Strided round-robin rows keep triangle work evenly balanced across threads.
+    let mut all_pairs = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                let mut a = w;
+                while a < m {
+                    let va = &items[indices[a]].centroid;
+                    for b in (a + 1)..m {
+                        if use_funnel && codes[a].hamming_distance(codes[b]) > max_hamming {
+                            continue;
+                        }
+                        if dot_f32(va, &items[indices[b]].centroid) >= threshold {
+                            local.push((a, b));
+                        }
+                    }
+                    a += workers;
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                all_pairs.extend(local);
+            }
+        }
+    });
+    all_pairs
+}
+
+fn find_duplicate_pairs_lsh(
+    items: &[CentroidItem],
+    indices: &[usize],
+    codes: &[BinaryCode],
+    threshold: f32,
+) -> Vec<(usize, usize)> {
+    let m = indices.len();
+    let max_hamming = 72_u32;
+    let mut tables: Vec<Vec<Vec<u32>>> = (0..LSH_BANDS)
+        .map(|_| vec![Vec::new(); LSH_BUCKETS])
+        .collect();
+    for (local, &code) in codes.iter().enumerate() {
+        let tag = u32::try_from(local).expect("duplicate cluster index fits u32");
+        for (band, table) in tables.iter_mut().enumerate() {
+            table[lsh_band_key(code, band)].push(tag);
+        }
+    }
+
+    let workers = graph_worker_count(m);
+    let tables_ref = &tables;
+    let mut all_pairs = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            handles.push(scope.spawn(move || {
+                let mut local_pairs = Vec::new();
+                let mut seen_epoch = vec![0_u32; m];
+                let mut epoch = 0_u32;
+                let mut a = w;
+                while a < m {
+                    epoch = epoch.wrapping_add(1);
+                    if epoch == 0 {
+                        seen_epoch.fill(0);
+                        epoch = 1;
+                    }
+                    let ca = codes[a];
+                    let va = &items[indices[a]].centroid;
+                    for (band, table) in tables_ref.iter().enumerate() {
+                        for &b_u32 in &table[lsh_band_key(ca, band)] {
+                            let b = b_u32 as usize;
+                            if b <= a || seen_epoch[b] == epoch {
+                                continue;
+                            }
+                            seen_epoch[b] = epoch;
+                            if ca.hamming_distance(codes[b]) > max_hamming {
+                                continue;
+                            }
+                            if dot_f32(va, &items[indices[b]].centroid) >= threshold {
+                                local_pairs.push((a, b));
+                            }
+                        }
+                    }
+                    a += workers;
+                }
+                local_pairs
+            }));
+        }
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                all_pairs.extend(local);
+            }
+        }
+    });
+    all_pairs
+}
+
 fn collect_kind_duplicates(
     items: &[CentroidItem],
     indices: &[usize],
@@ -335,7 +648,7 @@ fn collect_kind_duplicates(
 ) {
     let m = indices.len();
     let mut uf = UnionFind::new(m);
-    let use_funnel = m >= BINARY_FUNNEL_THRESHOLD;
+    let use_funnel = m >= BINARY_FUNNEL_THRESHOLD || m >= DUPLICATE_LSH_MIN;
     let codes: Vec<BinaryCode> = if use_funnel {
         indices
             .iter()
@@ -344,20 +657,14 @@ fn collect_kind_duplicates(
     } else {
         Vec::new()
     };
-    // High cosine (>= 0.90) corresponds to very small Hamming distance (expected
-    // ~20-35 out of 256 bits); allow a generous 72-bit margin so recall stays ~100%.
-    let max_hamming = 72_u32;
 
-    for a in 0..m {
-        let va = &items[indices[a]].centroid;
-        for b in (a + 1)..m {
-            if use_funnel && codes[a].hamming_distance(codes[b]) > max_hamming {
-                continue;
-            }
-            if dot_f32(va, &items[indices[b]].centroid) >= threshold {
-                uf.union(a, b);
-            }
-        }
+    let pairs = if m >= DUPLICATE_LSH_MIN {
+        find_duplicate_pairs_lsh(items, indices, &codes, threshold)
+    } else {
+        find_duplicate_pairs_exact(items, indices, &codes, use_funnel, threshold)
+    };
+    for (a, b) in pairs {
+        uf.union(a, b);
     }
 
     let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -932,8 +1239,8 @@ mod tests {
             x: Some(0.25),
             y: Some(-0.75),
         }];
-        index::write_atlas_coords(store, profile, &root, &coords).unwrap();
-        let loaded = index::read_atlas_coords(store, profile, &root).unwrap();
+        index::write_atlas_coords(store, profile, &root, &root, &coords).unwrap();
+        let loaded = index::read_atlas_coords(store, profile, &root, &root).unwrap();
         assert_eq!(loaded, coords);
 
         // Scope centroid loader reads indexed items deterministically.
@@ -946,6 +1253,7 @@ mod tests {
             store,
             profile,
             &root,
+            &root,
             &[index::AtlasCoord {
                 path: a.clone(),
                 cluster_id: Some(0),
@@ -954,7 +1262,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let atlas = load_atlas_seed_data(store, profile, &root).unwrap();
+        let atlas = load_atlas_seed_data(store, profile, &root, &root).unwrap();
         assert_eq!(atlas.items.len(), 3);
         assert_eq!(atlas.coords.len(), 1);
         assert_eq!(atlas.coords[0].path, a);
@@ -969,7 +1277,7 @@ mod tests {
             Vec::new()
         );
         assert_eq!(
-            index::read_atlas_coords(store, profile, &root).unwrap(),
+            index::read_atlas_coords(store, profile, &root, &root).unwrap(),
             Vec::new()
         );
     }
@@ -1028,11 +1336,110 @@ mod tests {
             x: Some(0.5),
             y: Some(0.5),
         };
-        save_atlas_coords(&store, profile, &root, &[place(&changed), place(&kept)]).unwrap();
+        save_atlas_coords(
+            &store,
+            profile,
+            &root,
+            &root,
+            &[place(&changed), place(&kept)],
+        )
+        .unwrap();
         seed(&changed, "one and two");
-        let placed = index::read_atlas_coords(&store, profile, &root).unwrap();
+        let placed = index::read_atlas_coords(&store, profile, &root, &root).unwrap();
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].path, kept);
+    }
+
+    #[test]
+    fn lsh_duplicate_pairs_match_exact_pairs_on_clustered_corpus() {
+        let mut items = Vec::new();
+        for cluster in 0..16 {
+            let base_axis = (cluster * 7) % (WIDTH - 2);
+            for variant in 0..4 {
+                #[expect(clippy::cast_precision_loss, reason = "small test counter")]
+                let tilt = (variant as f32) * 0.04;
+                let path = format!("/lib/c{cluster:02}_v{variant}.jpg");
+                items.push(make_item(
+                    &path,
+                    MediaKind::Image,
+                    1000,
+                    &unit_axis(base_axis, base_axis + 1, tilt),
+                ));
+            }
+        }
+        let indices: Vec<usize> = (0..items.len()).collect();
+        let codes: Vec<BinaryCode> = items
+            .iter()
+            .map(|it| BinaryCode::from_f32(&it.centroid))
+            .collect();
+        let mut exact = find_duplicate_pairs_exact(&items, &indices, &codes, true, 0.94);
+        let mut lsh = find_duplicate_pairs_lsh(&items, &indices, &codes, 0.94);
+        exact.sort_unstable();
+        lsh.sort_unstable();
+        assert_eq!(
+            lsh, exact,
+            "25x10-bit LSH must match exact near-duplicate pairs"
+        );
+    }
+
+    #[test]
+    fn incremental_neighbor_update_updates_only_affected_nodes_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path();
+        let root = dir.path().join("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = ModelProfile::BalancedQ8;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        let mut files = Vec::new();
+        let mut seeded = Vec::new();
+        for cluster in 0..4 {
+            let axis = cluster * 16;
+            for copy in 0..2 {
+                let p = root.join(format!("c{cluster}_{copy}.txt"));
+                std::fs::write(&p, format!("cluster {cluster} copy {copy}")).unwrap();
+                let jitter = if copy == 0 { 0.0 } else { 0.08 };
+                files.push(p);
+                seeded.push(unit_axis(axis, axis + 1, jitter).to_vec());
+            }
+        }
+        let seed_refs: Vec<(&Path, Vec<f32>, Vec<super::super::results::SegmentSpan>)> = files
+            .iter()
+            .zip(seeded)
+            .map(|(p, v)| (p.as_path(), v, Vec::new()))
+            .collect();
+        super::super::seed_vectors_for_test(store, &root, &seed_refs).unwrap();
+        assert_eq!(
+            refresh_root_neighbors(store, profile, &root, &cancel).unwrap(),
+            8
+        );
+
+        let added = root.join("c0_2.txt");
+        std::fs::write(&added, "cluster 0 copy 2").unwrap();
+        let v_added = unit_axis(0, 1, 0.04).to_vec();
+        super::super::seed_vectors_for_test(store, &root, &[(&added, v_added, Vec::new())])
+            .unwrap();
+        let updated = update_root_neighbors_incremental(
+            store,
+            profile,
+            &root,
+            std::slice::from_ref(&added),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            updated, 3,
+            "only added node and cluster 0 neighbors refresh"
+        );
+        let nbs = index::read_neighbors(store, profile, &root, &added, 4).unwrap();
+        assert_eq!(nbs.len(), 2);
+        let c0_nbs = index::read_neighbors(store, profile, &root, &files[0], 4).unwrap();
+        assert!(c0_nbs.iter().any(|(p, _)| p == &added));
+        let c3_nbs = index::read_neighbors(store, profile, &root, &files[6], 4).unwrap();
+        assert_eq!(
+            c3_nbs.first().map(|(p, _)| p.as_path()),
+            Some(files[7].as_path())
+        );
     }
 
     #[test]

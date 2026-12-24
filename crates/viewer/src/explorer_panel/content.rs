@@ -122,9 +122,10 @@ impl Drop for BarrierSeal {
 }
 
 /// Indexing and model lifecycle events emitted by [`ExplorerPanel`] for
-/// [`crate::stage::Stage`] to forward into Stage Search.
+/// [`crate::stage::Stage`] to forward into Stage views.
 pub(crate) enum IndexEvent {
     Committed(Vec<search::Entry>),
+    IndexMoved,
     Reconciled(search::library::ReconcileDelta),
     StopSearch(WorkerBarrier),
     ModelState {

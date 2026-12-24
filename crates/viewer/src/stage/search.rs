@@ -779,6 +779,7 @@ impl StageSearch {
                         .send(search::library::Read::Committed(entries.clone()));
                 }
             }
+            IndexEvent::IndexMoved => {}
             IndexEvent::Reconciled(delta) => {
                 self.invalidate_centroids(cx);
                 self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));

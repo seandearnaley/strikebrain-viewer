@@ -537,6 +537,7 @@ pub(crate) fn compute_pacmap_positions(
     items: &[CentroidItem],
     neighbors: &[Vec<(usize, f32)>],
     initial: Option<Vec<Point2D>>,
+    fixed_mask: Option<&[bool]>,
     steps: usize,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(AtlasFrame),
@@ -545,9 +546,12 @@ pub(crate) fn compute_pacmap_positions(
     if n == 0 {
         return Vec::new();
     }
+    let has_anchors = fixed_mask.is_some_and(|m| m.len() == n && m.iter().any(|&f| f));
     if n <= 2 {
         let mut pts = initial.unwrap_or_else(|| pca_init_2d(items));
-        normalize_positions(&mut pts);
+        if !has_anchors {
+            normalize_positions(&mut pts);
+        }
         on_progress(AtlasFrame {
             positions: pts.clone(),
             step: 0,
@@ -557,7 +561,10 @@ pub(crate) fn compute_pacmap_positions(
     }
 
     let mut pos = initial.unwrap_or_else(|| pca_init_2d(items));
-    normalize_positions(&mut pos);
+    let anchors = has_anchors.then(|| pos.clone());
+    if !has_anchors {
+        normalize_positions(&mut pos);
+    }
     on_progress(AtlasFrame {
         positions: pos.clone(),
         step: 0,
@@ -570,10 +577,10 @@ pub(crate) fn compute_pacmap_positions(
     // Build deterministic Near, Mid-Near, and Further pair sets.
     let pairs = build_pacmap_pairs(items, neighbors);
 
-    // Work in PaCMAP's native ~[-3, 3] scale during optimization, then normalize back.
+    let world_scale = 3.0_f32;
     for pt in &mut pos {
-        pt.x *= 3.0;
-        pt.y *= 3.0;
+        pt.x *= world_scale;
+        pt.y *= world_scale;
     }
 
     let mut m_x = vec![0.0_f32; n];
@@ -586,7 +593,7 @@ pub(crate) fn compute_pacmap_positions(
     let beta1 = 0.9_f32;
     let beta2 = 0.999_f32;
     let eps = 1e-7_f32;
-    let lr = 0.45_f32;
+    let lr = if has_anchors { 0.25_f32 } else { 0.45_f32 };
     let mut b1_pow = 1.0_f32;
     let mut b2_pow = 1.0_f32;
 
@@ -618,6 +625,9 @@ pub(crate) fn compute_pacmap_positions(
         let inv_b2 = 1.0 / (1.0 - b2_pow);
 
         for i in 0..n {
+            if fixed_mask.is_some_and(|mask| mask[i]) {
+                continue;
+            }
             let gx = g_x[i].clamp(-8.0, 8.0);
             let gy = g_y[i].clamp(-8.0, 8.0);
             m_x[i] = beta1 * m_x[i] + (1.0 - beta1) * gx;
@@ -634,8 +644,7 @@ pub(crate) fn compute_pacmap_positions(
 
         let completed = step + 1;
         if completed == steps || completed % 30 == 0 {
-            let mut snapshot = pos.clone();
-            normalize_positions(&mut snapshot);
+            let snapshot = finalize_positions(&pos, world_scale, fixed_mask, anchors.as_deref());
             on_progress(AtlasFrame {
                 positions: snapshot,
                 step: completed,
@@ -644,8 +653,35 @@ pub(crate) fn compute_pacmap_positions(
         }
     }
 
-    normalize_positions(&mut pos);
-    pos
+    finalize_positions(&pos, world_scale, fixed_mask, anchors.as_deref())
+}
+
+fn finalize_positions(
+    raw: &[Point2D],
+    world_scale: f32,
+    fixed_mask: Option<&[bool]>,
+    anchors: Option<&[Point2D]>,
+) -> Vec<Point2D> {
+    if let (Some(mask), Some(anchors)) = (fixed_mask, anchors) {
+        let inv = 1.0 / world_scale;
+        return raw
+            .iter()
+            .enumerate()
+            .map(|(i, pt)| {
+                if mask[i] {
+                    anchors[i]
+                } else {
+                    Point2D::new(
+                        (pt.x * inv).clamp(-NORMALIZED_EXTENT, NORMALIZED_EXTENT),
+                        (pt.y * inv).clamp(-NORMALIZED_EXTENT, NORMALIZED_EXTENT),
+                    )
+                }
+            })
+            .collect();
+    }
+    let mut out = raw.to_vec();
+    normalize_positions(&mut out);
+    out
 }
 
 #[expect(
@@ -790,7 +826,7 @@ pub(crate) fn build_or_load_atlas(
         if cancel.load(Ordering::Relaxed) {
             return Ok(AtlasLayout::default());
         }
-        let seed = load_atlas_seed_data(store, profile, root)?;
+        let seed = load_atlas_seed_data(store, profile, root, scope)?;
         for coord in seed.coords {
             if let (Some(x), Some(y)) = (coord.x, coord.y) {
                 let pt = Point2D::new(x, y);
@@ -817,7 +853,6 @@ pub(crate) fn build_or_load_atlas(
 
     let layout = assemble_atlas_layout(&items, &cached_coords, cancel, &mut on_progress);
 
-    // Persist newly computed coordinates back into each root's SQLite `atlas_coords`.
     if !layout.from_cache && !cancel.load(Ordering::Relaxed) {
         let mut by_root: HashMap<PathBuf, Vec<AtlasCoord>> = HashMap::new();
         for node in &layout.nodes {
@@ -831,7 +866,7 @@ pub(crate) fn build_or_load_atlas(
             }
         }
         for (root, coords) in by_root {
-            let _saved = save_atlas_coords(store, profile, &root, &coords);
+            let _saved = save_atlas_coords(store, profile, &root, scope, &coords);
         }
     }
 
@@ -896,20 +931,31 @@ pub(crate) fn assemble_atlas_layout(
         });
         (pts, true)
     } else if cached_hits * 2 >= n && cached_hits >= 2 {
-        // Warm-start: keep cached anchors and barycentrically place newly added items.
         let initial = warm_start_positions(items, &neighbors, cached_coords);
+        let fixed: Vec<bool> = items
+            .iter()
+            .map(|item| cached_coords.contains_key(&item.path))
+            .collect();
         let pts = compute_pacmap_positions(
             items,
             &neighbors,
             Some(initial),
+            Some(&fixed),
             INCREMENTAL_STEPS,
             cancel,
             on_progress,
         );
         (pts, false)
     } else {
-        let pts =
-            compute_pacmap_positions(items, &neighbors, None, PACMAP_STEPS, cancel, on_progress);
+        let pts = compute_pacmap_positions(
+            items,
+            &neighbors,
+            None,
+            None,
+            PACMAP_STEPS,
+            cancel,
+            on_progress,
+        );
         (pts, false)
     };
 
@@ -1556,6 +1602,89 @@ mod tests {
             pos_f5.dist_sq(pos_f1) < pos_f5.dist_sq(pos_f3),
             "incremental ocean file should land near existing ocean files"
         );
+        let orig_f1 = first.nodes.iter().find(|n| n.path == f1).unwrap().pos;
+        let orig_f3 = first.nodes.iter().find(|n| n.path == f3).unwrap().pos;
+        assert!(
+            pos_f1.dist_sq(orig_f1) < 1e-10 && pos_f3.dist_sq(orig_f3) < 1e-10,
+            "existing Atlas anchors must not drift when appending one new file"
+        );
+    }
+
+    #[test]
+    fn subfolder_atlas_scopes_stay_isolated_from_parent_root_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let sub_a = root.join("sub_a");
+        let sub_b = root.join("sub_b");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        let a1 = sub_a.join("a1.jpg");
+        let a2 = sub_a.join("a2.jpg");
+        let b1 = sub_b.join("b1.jpg");
+        let b2 = sub_b.join("b2.jpg");
+        for p in [&a1, &a2, &b1, &b2] {
+            fs::write(p, b"x").unwrap();
+        }
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&a1, noisy_axis(0, 1, 0.01).to_vec(), Vec::new()),
+                (&a2, noisy_axis(0, 2, 0.04).to_vec(), Vec::new()),
+                (&b1, noisy_axis(50, 3, 0.01).to_vec(), Vec::new()),
+                (&b2, noisy_axis(50, 4, 0.04).to_vec(), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        let profile = ModelProfile::BalancedQ8;
+        let cancel = AtomicBool::new(false);
+        let map_a = build_or_load_atlas(
+            store.path(),
+            profile,
+            std::slice::from_ref(&root),
+            &sub_a,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let map_b = build_or_load_atlas(
+            store.path(),
+            profile,
+            std::slice::from_ref(&root),
+            &sub_b,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(map_a.nodes.len(), 2);
+        assert_eq!(map_b.nodes.len(), 2);
+
+        let parent = build_or_load_atlas(
+            store.path(),
+            profile,
+            std::slice::from_ref(&root),
+            &root,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(!parent.from_cache);
+        assert_eq!(parent.nodes.len(), 4);
+
+        // Re-opening sub_a still serves sub_a's own cached map cleanly.
+        let map_a_again = build_or_load_atlas(
+            store.path(),
+            profile,
+            std::slice::from_ref(&root),
+            &sub_a,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(map_a_again.from_cache);
+        assert_eq!(map_a_again.nodes, map_a.nodes);
     }
 
     #[test]

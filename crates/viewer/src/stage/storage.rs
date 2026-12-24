@@ -308,8 +308,10 @@ impl StorageView {
                     cx.notify();
                 }
             }
-            crate::explorer_panel::IndexEvent::Committed(_)
-            | crate::explorer_panel::IndexEvent::Reconciled(_) => {
+            crate::explorer_panel::IndexEvent::IndexMoved
+            | crate::explorer_panel::IndexEvent::Reconciled(
+                crate::search::library::ReconcileDelta::ReloadAll,
+            ) => {
                 self.duplicates.invalidate_index();
                 self.topics.invalidate_index();
                 if matches!(self.tab, StorageTab::Duplicates | StorageTab::Charts)
@@ -318,7 +320,11 @@ impl StorageView {
                     cx.notify();
                 }
             }
-            crate::explorer_panel::IndexEvent::StopSearch(_) => {}
+            crate::explorer_panel::IndexEvent::Committed(_)
+            | crate::explorer_panel::IndexEvent::Reconciled(
+                crate::search::library::ReconcileDelta::Pruned(_),
+            )
+            | crate::explorer_panel::IndexEvent::StopSearch(_) => {}
         }
     }
 

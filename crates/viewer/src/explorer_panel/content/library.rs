@@ -37,6 +37,8 @@ const RATE_WINDOW: Duration = Duration::from_secs(30);
 /// document or video), hide the stale rate and show live active-file progress.
 const RATE_STALE_AFTER: Duration = Duration::from_secs(4);
 
+const INDEX_MOVED_THROTTLE: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Copy)]
 struct TimingSample {
     at: Instant,
@@ -330,6 +332,8 @@ struct Active {
     root: PathBuf,
     stop: Arc<AtomicBool>,
     listening: Arc<AtomicBool>,
+    last_index_moved: Option<Instant>,
+    pass_changed: bool,
     _ticker: Option<gpui_kit::Task<()>>,
 }
 
@@ -683,6 +687,8 @@ impl ExplorerPanel {
             root: root.clone(),
             stop: Arc::clone(&stop),
             listening: Arc::clone(&listening),
+            last_index_moved: None,
+            pass_changed: false,
             _ticker: Some(ticker),
         });
         self.sync_priority_focus(cx);
@@ -731,12 +737,34 @@ impl ExplorerPanel {
     }
 
     fn library_progress(&mut self, root: &Path, update: Progress, cx: &mut Context<Self>) {
-        let Some(active) = &self.content.library.active else {
-            return;
+        let now = Instant::now();
+        let emit_index_moved = {
+            let Some(active) = &mut self.content.library.active else {
+                return;
+            };
+            if active.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if update.slab_changed {
+                active.pass_changed = true;
+            }
+            if update.counts.complete {
+                let changed = active.pass_changed || !update.removed.is_empty();
+                if changed {
+                    active.last_index_moved = Some(now);
+                }
+                changed
+            } else if update.slab_changed
+                && active
+                    .last_index_moved
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= INDEX_MOVED_THROTTLE)
+            {
+                active.last_index_moved = Some(now);
+                true
+            } else {
+                false
+            }
         };
-        if active.stop.load(Ordering::Relaxed) {
-            return;
-        }
         if update.counts.complete {
             if !update.changes.is_empty() {
                 cx.emit(IndexEvent::Committed(update.changes));
@@ -747,8 +775,10 @@ impl ExplorerPanel {
         } else if !update.changes.is_empty() {
             cx.emit(IndexEvent::Committed(update.changes));
         }
+        if emit_index_moved {
+            cx.emit(IndexEvent::IndexMoved);
+        }
         if let Some(source) = self.content.library.source(root) {
-            let now = Instant::now();
             source.enter_phase(update.phase);
             if update.encoded_delta > 0 {
                 source.record_completions(now, update.encoded_delta);
@@ -943,6 +973,8 @@ mod tests {
                 root: root.to_owned(),
                 stop: Arc::new(AtomicBool::new(false)),
                 listening: Arc::new(AtomicBool::new(false)),
+                last_index_moved: None,
+                pass_changed: false,
                 _ticker: None,
             });
             for path in ["one.sqlite", "two.sqlite"] {
