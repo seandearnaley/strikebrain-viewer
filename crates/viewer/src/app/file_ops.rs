@@ -134,8 +134,25 @@ impl AppView {
                 dest_dir,
                 force_move,
             } => self.paste_into(dest_dir.clone(), *force_move, window, cx),
+            FileOpRequest::Transfer {
+                sources,
+                dest_dir,
+                is_move,
+            } => {
+                Self::start_transfer(
+                    sources.clone(),
+                    dest_dir.clone(),
+                    *is_move,
+                    false,
+                    window,
+                    cx,
+                );
+            }
             FileOpRequest::Trash(paths) => self.start_trash(paths.clone(), window, cx),
-            FileOpRequest::Rename(path) => Self::open_rename_dialog(path, window, cx),
+            FileOpRequest::Rename(path) => self.start_rename(path, window, cx),
+            FileOpRequest::CommitRename { path, new_name } => {
+                self.execute_rename(path.clone(), new_name.clone(), window, cx);
+            }
             FileOpRequest::NewFolder(parent) => {
                 Self::create_new_folder(parent.clone(), window, cx);
             }
@@ -221,7 +238,18 @@ impl AppView {
         let Some(path) = self.single_non_root_target(window, cx) else {
             return;
         };
-        Self::open_rename_dialog(&path, window, cx);
+        self.start_rename(&path, window, cx);
+    }
+
+    fn start_rename(&self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.explorer_hidden
+            && self.explorer.update(cx, |panel, cx| {
+                panel.begin_inline_rename(path.to_path_buf(), window, cx)
+            })
+        {
+            return;
+        }
+        Self::open_rename_dialog(path, window, cx);
     }
 
     fn action_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
@@ -874,8 +902,12 @@ impl AppView {
                     let name = display_name(&created);
                     let affected = vec![created.clone()];
                     let undo_tip = Some(undo.label());
-                    this.state
-                        .update(cx, |state, cx| state.push_undo_entry(undo, cx));
+                    this.state.update(cx, |state, cx| {
+                        state.push_undo_entry(undo, cx);
+                        if !this.explorer_hidden {
+                            state.set_pending_inline_rename(created.clone());
+                        }
+                    });
                     this.after_disk_change(&affected, Some(created), cx);
                     Self::push_undo_toast(format!("Created '{name}'"), undo_tip, window, cx);
                 }
@@ -932,6 +964,10 @@ impl AppView {
         let mut note = Notification::new()
             .id::<FileOpToast>()
             .placement(Anchor::BottomRight)
+            .ml_auto()
+            .w(px(280.))
+            .py_2()
+            .px_3()
             .message(message);
         if let Some(tip) = undo_tooltip {
             let view: WeakEntity<Self> = cx.weak_entity();
@@ -995,7 +1031,11 @@ fn push_error_toast(err: &FileOpError, window: &mut Window, cx: &mut App) {
     window.push_notification(
         Notification::warning(err.to_string())
             .id::<FileOpToast>()
-            .placement(Anchor::BottomRight),
+            .placement(Anchor::BottomRight)
+            .ml_auto()
+            .w(px(280.))
+            .py_2()
+            .px_3(),
         cx,
     );
 }

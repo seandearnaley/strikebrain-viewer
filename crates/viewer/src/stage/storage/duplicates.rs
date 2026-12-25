@@ -472,52 +472,26 @@ impl StorageView {
 
     pub(super) fn render_duplicates_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let current = self.duplicates.sensitivity;
-        let has_redundant = self.duplicates.summary(self.metric).1 > 0;
-        h_flex()
-            .gap_2()
-            .items_center()
-            .child(
-                ButtonGroup::new("duplicates-sensitivity")
-                    .xsmall()
-                    .compact()
-                    .children(
-                        [
-                            ("dup-sens-strict", DuplicateSensitivity::Strict),
-                            ("dup-sens-balanced", DuplicateSensitivity::Balanced),
-                            ("dup-sens-broad", DuplicateSensitivity::Broad),
-                        ]
-                        .map(|(id, sens)| {
-                            Button::new(id)
-                                .label(sens.label())
-                                .selected(current == sens)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_duplicate_sensitivity(sens, cx);
-                                }))
-                        }),
-                    ),
-            )
-            .when(has_redundant, |row| {
-                row.child(
-                    Button::new("duplicates-check-all")
-                        .xsmall()
-                        .outline()
-                        .icon(Icons::Copy)
-                        .label("Check All Redundant")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.check_redundant(this.duplicates.groups.clone(), cx);
-                        })),
-                )
-                .child(
-                    Button::new("duplicates-trash-all")
-                        .xsmall()
-                        .danger()
-                        .icon(Icons::Trash)
-                        .label("Trash Redundant")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trash_redundant(this.duplicates.groups.clone(), cx);
-                        })),
-                )
-            })
+        h_flex().gap_2().items_center().child(
+            ButtonGroup::new("duplicates-sensitivity")
+                .xsmall()
+                .compact()
+                .children(
+                    [
+                        ("dup-sens-strict", DuplicateSensitivity::Strict),
+                        ("dup-sens-balanced", DuplicateSensitivity::Balanced),
+                        ("dup-sens-broad", DuplicateSensitivity::Broad),
+                    ]
+                    .map(|(id, sens)| {
+                        Button::new(id)
+                            .label(sens.label())
+                            .selected(current == sens)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_duplicate_sensitivity(sens, cx);
+                            }))
+                    }),
+                ),
+        )
     }
 
     pub(super) fn render_duplicates_tab(
@@ -555,7 +529,7 @@ impl StorageView {
         }
 
         let summary_strip =
-            render_duplicates_summary(group_count, redundant_count, reclaimable, cx);
+            Self::render_duplicates_summary(group_count, redundant_count, reclaimable, cx);
         let list = self.render_duplicate_group_list(cx);
         let loupe = self.render_compare_loupe(&active_group, candidate_ix, cx);
         let border = cx.theme().border.opacity(0.6);
@@ -954,6 +928,74 @@ impl StorageView {
         }
         cx.notify();
     }
+    fn render_duplicates_summary(
+        group_count: usize,
+        redundant_count: usize,
+        reclaimable: u64,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let summary_text: SharedString = format!(
+            "{group_count} {} · {redundant_count} redundant · {} reclaimable",
+            if group_count == 1 { "group" } else { "groups" },
+            format_size(reclaimable),
+        )
+        .into();
+        h_flex()
+            .id("duplicates-summary")
+            .test_support()
+            .role(Role::Status)
+            .aria_label(summary_text.clone())
+            .flex_shrink_0()
+            .w_full()
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.6))
+            .bg(theme
+                .sidebar
+                .opacity(if theme.is_dark() { 0.3 } else { 0.4 }))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(summary_text),
+            )
+            .when(redundant_count > 0, |bar| {
+                bar.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Button::new("duplicates-check-all")
+                                .xsmall()
+                                .outline()
+                                .icon(Icons::Copy)
+                                .label("Check All Redundant")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.check_redundant(this.duplicates.groups.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("duplicates-trash-all")
+                                .xsmall()
+                                .danger()
+                                .icon(Icons::Trash)
+                                .label("Trash Redundant")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trash_redundant(this.duplicates.groups.clone(), cx);
+                                })),
+                        ),
+                )
+            })
+    }
 }
 
 fn render_duplicates_loading(cx: &App) -> AnyElement {
@@ -999,44 +1041,6 @@ fn render_duplicates_empty(cx: &App) -> AnyElement {
                 ),
         )
         .into_any_element()
-}
-
-fn render_duplicates_summary(
-    group_count: usize,
-    redundant_count: usize,
-    reclaimable: u64,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let summary_text: SharedString = format!(
-        "{group_count} {} · {redundant_count} redundant · {} reclaimable",
-        if group_count == 1 { "group" } else { "groups" },
-        format_size(reclaimable),
-    )
-    .into();
-    h_flex()
-        .id("duplicates-summary")
-        .test_support()
-        .role(Role::Status)
-        .aria_label(summary_text.clone())
-        .flex_shrink_0()
-        .w_full()
-        .px_3()
-        .py_1p5()
-        .items_center()
-        .justify_between()
-        .border_b_1()
-        .border_color(theme.border.opacity(0.6))
-        .bg(theme
-            .sidebar
-            .opacity(if theme.is_dark() { 0.3 } else { 0.4 }))
-        .child(
-            div()
-                .text_xs()
-                .font_features(TABULAR_FIGURES.clone())
-                .text_color(theme.muted_foreground)
-                .child(summary_text),
-        )
 }
 
 fn loupe_badge_text(member: &DuplicateMember) -> SharedString {

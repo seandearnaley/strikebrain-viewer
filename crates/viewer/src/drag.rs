@@ -64,6 +64,10 @@ impl DraggedItems {
         self.node.filter(|_| self.top_level_folder)
     }
 
+    pub(crate) fn paths(&self, cx: &App) -> Vec<PathBuf> {
+        self.entries(cx).into_iter().map(|(path, _)| path).collect()
+    }
+
     /// Builds a drag handle for a Stage Search hit.
     #[must_use]
     pub(crate) fn for_search_hit(

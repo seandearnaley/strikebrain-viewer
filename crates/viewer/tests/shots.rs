@@ -18,9 +18,12 @@ use gpui_kit::{
     HeadlessAppContext, InputEvent as _, Pixels, ScrollDelta, Size, WindowBounds, WindowOptions,
     point, px, size,
 };
-use viewer::keys::{CheckForUpdates, SelectAllFiles, ToggleShowIgnored, ToggleSidebar};
+use viewer::keys::{
+    CheckForUpdates, MoveToTrash, RenameItem, SelectAllFiles, ToggleShowIgnored, ToggleSidebar,
+};
 use viewer::{
-    AppAssets, AppView, Launch, Owner, ScanStatus, Session, UpdateOptions, UpdateSettings,
+    AppAssets, AppView, Launch, Owner, ScanStatus, Session, TrashBackend, UpdateOptions,
+    UpdateSettings,
 };
 
 /// A small project with nested folders, sizes and a long name.
@@ -1731,11 +1734,76 @@ fn main() {
             &dir,
             &format!("drop-overlay-{suffix}"),
         ));
+
+        file_ops_shots(&dir, mode, suffix, &mut written);
     }
 
     for path in written {
         println!("wrote {}", path.display());
     }
+}
+
+fn file_ops_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut Vec<PathBuf>) {
+    let (_project, root) = folder(
+        "workspace",
+        &[
+            ("assets/hero.png", "png"),
+            ("draft.md", "# Draft"),
+            ("notes.md", "# Notes"),
+            ("old.log", "stale"),
+            ("README.md", "# Workspace"),
+        ],
+    );
+    let trash = tempfile::tempdir().expect("temp trash");
+    let mut cx = context();
+    let (handle, view) = open_with(
+        &mut cx,
+        Launch::Folders(vec![root]),
+        size(px(960.), px(560.)),
+        Session {
+            trash_backend: TrashBackend::Directory(trash.path().to_owned()),
+            ..Session::default()
+        },
+    );
+    let old = node(&mut cx, &view, "old.log");
+    cx.update_window(handle, |_, window, cx| window.click(old, cx))
+        .expect("select old.log");
+    dispatch(&mut cx, handle, MoveToTrash);
+    for name in ["notes.md", "README.md"] {
+        let item = node(&mut cx, &view, name);
+        cx.update_window(handle, |_, window, cx| {
+            window.within(item).click("check", cx);
+        })
+        .expect("check row");
+    }
+    let draft = node(&mut cx, &view, "draft.md");
+    cx.update_window(handle, |_, window, cx| {
+        window.click(draft, cx);
+        window.press("secondary-x", cx);
+    })
+    .expect("cut draft.md");
+    cx.run_until_parked();
+    cx.advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    written.push(capture(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("file-ops-{suffix}"),
+    ));
+
+    let notes = node(&mut cx, &view, "notes.md");
+    cx.update_window(handle, |_, window, cx| window.click(notes, cx))
+        .expect("focus notes.md");
+    dispatch(&mut cx, handle, RenameItem);
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("inline-rename-{suffix}"),
+    ));
 }
 
 #[expect(

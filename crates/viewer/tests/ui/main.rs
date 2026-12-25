@@ -10,6 +10,7 @@ mod checks;
 mod commands;
 mod context_menu;
 mod drag_drop;
+mod file_ops;
 mod files;
 mod filter;
 mod find;

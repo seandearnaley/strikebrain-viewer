@@ -48,6 +48,8 @@ macro_rules! secondary {
 /// The key context the explorer's tree declares.
 pub(crate) const EXPLORER: &str = "Explorer";
 
+pub(crate) const INLINE_RENAME: &str = "InlineRename";
+
 /// The key context around the explorer's filter input.
 pub(crate) const FILTER: &str = "Filter";
 
@@ -118,6 +120,7 @@ actions!(
         /// Removes the focused top-level row: a folder, or a file opened on
         /// its own.
         RemoveFolder,
+        CancelRename,
     ]
 );
 
@@ -558,6 +561,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("space", ToggleCheck, explorer),
         KeyBinding::new("enter", ShowFile, explorer),
         KeyBinding::new("escape", ClearFilter, explorer),
+        KeyBinding::new("escape", CancelRename, Some(INLINE_RENAME)),
         KeyBinding::new(secondary!("f"), FocusFilter, explorer),
         KeyBinding::new("tab", NextPane, explorer),
         KeyBinding::new("shift-tab", PreviousPane, explorer),

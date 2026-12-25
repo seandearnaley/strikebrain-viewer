@@ -186,6 +186,7 @@ pub(crate) enum StateEvent {
     ConceptRequested,
     /// Deferred launch restore updated the sidebar filter query out-of-band.
     FilterSynced,
+    InlineRenamePending,
 }
 
 /// What the tree showed before a change of folders: see
@@ -311,6 +312,7 @@ pub struct AppState {
     trash_backend: TrashBackend,
     clipboard_backend: ClipboardBackend,
     pending_focus_path: Option<PathBuf>,
+    pending_inline_rename: Option<PathBuf>,
 }
 
 /// See [`AppState::probe_top_row`].
@@ -416,6 +418,7 @@ impl AppState {
             trash_backend: options.trash_backend,
             clipboard_backend: options.clipboard_backend,
             pending_focus_path: None,
+            pending_inline_rename: None,
         };
         // The filter and the rules apply to the first scans already.
         let waiting = options.view.map(|view| state.take_view(view));
