@@ -1,6 +1,6 @@
 # Strikebrain Viewer
 
-A native viewer for folders of text, images, audio, and video, for macOS, Linux and Windows: a file tree on the left, holding as many folders as you add, where you filter and check files, and a stage on the right. Check two or more files and the stage shows them as a gallery, a grid of thumbnails, waveforms, contact strips, and the tops of text files; open one and it fills the stage, where ← and → move through the rest. It is written in Rust on GPUI through GPUI Kit.
+A native viewer for folders of text, images, PDFs, audio, and video, for macOS, Linux and Windows: a file tree on the left, holding as many folders as you add, where you filter and check files, and a stage on the right. Check two or more files and the stage shows them as a gallery, a grid of thumbnails, first pages, waveforms, contact strips, and the tops of text files; open one and it fills the stage, where ← and → move through the rest. It is written in Rust on GPUI through GPUI Kit.
 
 ## Install
 
@@ -60,7 +60,7 @@ The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks
 
 | Key | Tree | Gallery | Stage | Presentation |
 | --- | --- | --- | --- | --- |
-| ↑ ↓ | Preview the previous or next row | Move focus up or down a row | Previous or next folder image, or scroll text | Browse folder images or scroll text |
+| ↑ ↓ | Preview the previous or next row | Move focus up or down a row | Previous or next folder image, or scroll text or a PDF | Browse folder images, scroll text or turn a PDF's pages |
 | → | Open folder, then first child | Next tile | Next file | Next file |
 | ← | Close folder, then parent | Previous tile | Previous file | Previous file |
 | Space | Check or uncheck | Present from the focused tile | Play or pause audio or video, otherwise present | Next file |
@@ -68,8 +68,8 @@ The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks
 | X | | | Select or deselect the file | Select or deselect the file |
 | T | | | Show a CSV or TSV file as a table or as text | The same |
 | Esc | Clear the filter | Back to the tree | Return to the folder, checked gallery, or tree | Leave, to the gallery or the file |
-| Home, End | Jump | First or last tile | Jump within text | Jump within text |
-| Page Up, Page Down | Jump | A screen of rows | Jump within text | Jump within text |
+| Home, End | Jump | First or last tile | Jump within text or a PDF | The same |
+| Page Up, Page Down | Jump | A screen of rows | Jump within text or a PDF | The same, or turn a PDF's pages |
 | ⌘F | Filter | Filter | Find in text, a table or Markdown, otherwise filter | |
 | ⌘K or ⇧⌘F | Stage Search | Stage Search | Stage Search | |
 | ⌘O | Add folders | Add folders | Add folders | |
@@ -79,7 +79,7 @@ The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks
 | ⌘R | Refresh | Refresh | Refresh | Refresh |
 | ⌥⌘F | Filter the tree | The same | The same | |
 | ⇧⌘L | The same as on the stage | | Show or hide related files | |
-| ⌘= ⌘- ⌘0 | The same as on the stage | | Zoom an image or the Atlas in, out, or to fit | Zoom an image in, out, or to fit |
+| ⌘= ⌘- ⌘0 | The same as on the stage | | Zoom an image, a PDF or the Atlas in, out, or to fit | Zoom an image in, out, or to fit |
 | ⇧⌘. | Show ignored files, or hide them | The same | The same | The same |
 | ⇧⌘R | Reveal the focused row in Finder | Reveal the file | Reveal the file | Reveal the file |
 | ⌥⌘C | Copy the focused row's path | Copy the file's path | Copy the file's path | Copy the file's path |
@@ -89,6 +89,8 @@ The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks
 On Windows and Linux, Ctrl stands for ⌘, F11 is fullscreen, Alt+← and Alt+→ go back and forward, and Ctrl+B hides or shows the explorer.
 
 Images are PNG, JPEG, HEIC, AVIF, WebP, GIF, TIFF, BMP, ICO and SVG. A camera RAW file (ARW, CR2, CR3, DNG, NEF, ORF, PEF, RAF, RW2) shows the largest JPEG preview the camera stored in it, at that preview's size.
+
+A PDF shows its pages in one column, with the page's number under them, and its first page as its thumbnail. Its links to pages, to the web and to local files work. The app does not search or select a PDF's text, fill in forms, or open a PDF that needs a password.
 
 On an open image, scroll to zoom around the pointer and drag to pan. Click the percentage for actual size (100%) or **Fit** to see the whole image. An image you open starts fitted. While one is zoomed in, moving to the previous or next file keeps the zoom and the place.
 

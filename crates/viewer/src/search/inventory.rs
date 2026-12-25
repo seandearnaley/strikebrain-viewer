@@ -347,7 +347,7 @@ pub(super) fn sniff(path: &Path) -> anyhow::Result<MediaKind> {
         Viewer::Image => MediaKind::Image,
         Viewer::Audio => MediaKind::Audio,
         Viewer::Video => MediaKind::Video,
-        Viewer::Markdown | Viewer::Code | Viewer::Unsupported => MediaKind::Text,
+        Viewer::Markdown | Viewer::Code | Viewer::Pdf | Viewer::Unsupported => MediaKind::Text,
     })
 }
 

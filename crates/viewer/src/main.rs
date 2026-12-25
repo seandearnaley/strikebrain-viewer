@@ -2,10 +2,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use viewer::{AppAssets, StateStore, open_main_window, path_from_url};
+use viewer::{
+    AppAssets, DRAW_PDF_PAGES, StateStore, draw_pdf_pages, open_main_window, path_from_url,
+};
 
 /// What `--help` prints.
 const USAGE: &str = "\
@@ -18,17 +21,25 @@ file: in an open folder that holds it, or on its own.
   -V, --version  Print the version and exit";
 
 #[expect(clippy::print_stdout, reason = "--help and --version answer on stdout")]
-fn main() {
+fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == DRAW_PDF_PAGES)
+    {
+        return draw_pdf_pages();
+    }
     let flag = |short: &str, long: &str| {
         std::env::args_os()
             .skip(1)
             .any(|arg| arg == short || arg == long)
     };
     if flag("-V", "--version") {
-        return println!("strikebrain-viewer {}", env!("CARGO_PKG_VERSION"));
+        println!("strikebrain-viewer {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
     }
     if flag("-h", "--help") {
-        return println!("{USAGE}");
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
     }
     // `strikebrain-viewer <folder or file>...` opens those folders, or with
     // none the folders open last time, as they were seen, and shows each
@@ -67,4 +78,5 @@ fn main() {
         })
         .detach();
     });
+    ExitCode::SUCCESS
 }

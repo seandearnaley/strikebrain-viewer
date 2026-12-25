@@ -38,6 +38,7 @@ use super::super::picture::{
     THUMBNAIL_PIXEL_BYTES, check_svg, decode_within, scales_within_limits,
 };
 use super::disk_cache::{self, CachedFrame, DiskCache};
+use crate::pdf::{DOCUMENT_LIMIT, Refused, first_page};
 
 const MAX_DECODE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
@@ -157,10 +158,12 @@ fn try_read(
     // A cached picture was already decoded successfully. On a miss always
     // inspect the header before choosing a decoder, even for a media extension.
     let by_name = viewer_for(name, &[]);
-    if by_name == Viewer::Image
-        && meta_stamp.len() <= image_limit(name, &[])
-        && let Some((image, whole)) = cache.and_then(|c| c.get(path, meta_stamp, fit))
-    {
+    let within_limit = match by_name {
+        Viewer::Image => meta_stamp.len() <= image_limit(name, &[]),
+        Viewer::Pdf => meta_stamp.len() <= DOCUMENT_LIMIT,
+        _ => false,
+    };
+    if within_limit && let Some((image, whole)) = cache.and_then(|c| c.get(path, meta_stamp, fit)) {
         return Ok(Read::Image {
             stamp: meta_stamp,
             image,
@@ -179,7 +182,8 @@ fn try_read(
     Ok(match viewer_for(name, &bytes) {
         Viewer::Unsupported => unsupported,
         Viewer::Image if stamp.len() > image_limit(name, &bytes) => unsupported,
-        Viewer::Image | Viewer::Audio | Viewer::Video if stopped() => Read::Stopped,
+        Viewer::Pdf if stamp.len() > DOCUMENT_LIMIT => unsupported,
+        Viewer::Image | Viewer::Audio | Viewer::Video | Viewer::Pdf if stopped() => Read::Stopped,
         Viewer::Image => {
             if (by_name != Viewer::Image || stamp != meta_stamp)
                 && let Some(cache) = cache
@@ -206,6 +210,7 @@ fn try_read(
                 None => unsupported,
             }
         }
+        Viewer::Pdf => read_first_page(path, file, stamp, fit, cache, stop),
         kind @ (Viewer::Audio | Viewer::Video) => read_media(path, kind, stamp, fit, cache, stop),
         _ if stamp.len() > TEXT_LIMIT => unsupported,
         _ => Read::Text {
@@ -213,6 +218,46 @@ fn try_read(
             head: head(&bytes, stamp.len() <= HEAD_LEN as u64),
         },
     })
+}
+
+fn read_first_page(
+    path: &Path,
+    file: fs::File,
+    stamp: Stamp,
+    fit: (u32, u32),
+    cache: Option<&DiskCache>,
+    stop: &AtomicBool,
+) -> Read {
+    let unsupported = Read::Unsupported { stamp: Some(stamp) };
+    let target_box = if cache.is_some() {
+        let bucket = disk_cache::bucket_px(fit);
+        (bucket, bucket)
+    } else {
+        fit
+    };
+    let (tile, bgra) = match first_page(path, file, stamp, target_box, stop) {
+        Ok(drawn) => drawn,
+        Err(Refused::Stopped) => return Read::Stopped,
+        Err(_) => return unsupported,
+    };
+    let (width, height) = (tile.width, tile.height);
+    if let Some(cache) = cache {
+        let frame = CachedFrame {
+            width,
+            height,
+            whole: false,
+            bgra: &bgra,
+        };
+        cache.put(path, stamp, fit, frame);
+    }
+    disk_cache::fit_bgra_to_image(width, height, false, bgra, fit).map_or(
+        unsupported,
+        |(image, whole)| Read::Image {
+            stamp,
+            image,
+            whole,
+        },
+    )
 }
 
 fn read_media(

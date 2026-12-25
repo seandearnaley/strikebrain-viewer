@@ -186,6 +186,12 @@ impl Stage {
             && self.asked.folder.is_none()
     }
 
+    fn shows_pdf(&self) -> bool {
+        matches!(self.content, Content::Pdf(_))
+            && self.asked.mode == super::StageMode::File
+            && self.asked.folder.is_none()
+    }
+
     fn is_atlas_active(&self) -> bool {
         self.asked.folder.is_some()
             && self.asked.folder_layout == crate::FolderLayout::Atlas
@@ -200,6 +206,10 @@ impl Stage {
         }
         if self.is_atlas_active() {
             self.atlas.update(cx, super::AtlasView::zoom_in);
+            return;
+        }
+        if self.shows_pdf() {
+            self.pdf.update(cx, |pdf, cx| pdf.step_scale(ZOOM_STEP, cx));
             return;
         }
         if !self.can_zoom_image() {
@@ -223,6 +233,11 @@ impl Stage {
             self.atlas.update(cx, super::AtlasView::zoom_out);
             return;
         }
+        if self.shows_pdf() {
+            self.pdf
+                .update(cx, |pdf, cx| pdf.step_scale(ZOOM_STEP.recip(), cx));
+            return;
+        }
         if !self.can_zoom_image() {
             return;
         }
@@ -242,6 +257,10 @@ impl Stage {
         }
         if self.is_atlas_active() {
             self.atlas.update(cx, super::AtlasView::zoom_reset);
+            return;
+        }
+        if self.shows_pdf() {
+            self.pdf.update(cx, |pdf, cx| pdf.set_scale(None, cx));
             return;
         }
         if !self.can_zoom_image() {
@@ -292,7 +311,7 @@ impl Stage {
             Some(Err(_)) => {
                 let muted = cx.theme().muted_foreground;
                 return viewport
-                    .child(unsupported(file.name.clone(), Some(len), muted))
+                    .child(unsupported(file.name.clone(), Some(len), None, muted))
                     .into_any_element();
             }
             None => return viewport.into_any_element(),
@@ -678,7 +697,31 @@ fn hud_zoom_buttons(
     scale: f32,
     is_fitted: bool,
     window: &Window,
-) -> Vec<Button> {
+) -> impl Iterator<Item = Button> {
+    zoom_buttons(
+        stage,
+        (scale, is_fitted),
+        "Fit image to window",
+        window,
+        move |stage, target, cx| {
+            if let Some(scale) = target {
+                stage.zoom.set_scale(frame, scale, Point::default());
+            } else {
+                stage.zoom.reset();
+            }
+            cx.notify();
+        },
+    )
+}
+
+pub(super) fn zoom_buttons(
+    stage: &Entity<Stage>,
+    (scale, is_fitted): (f32, bool),
+    fit: &'static str,
+    window: &Window,
+    set: impl Fn(&mut Stage, Option<f32>, &mut Context<Stage>) + Clone + 'static,
+) -> impl Iterator<Item = Button> {
+    let is_actual = !is_fitted && (scale - 1.).abs() < 0.005;
     [
         (
             "zoom-out",
@@ -691,7 +734,7 @@ fn hud_zoom_buttons(
             "zoom-actual",
             format!("{:.0}%", scale * 100.),
             "Actual size (100%)",
-            !is_fitted && (scale - 1.).abs() < 0.005,
+            is_actual,
             Some(1.),
         ),
         (
@@ -701,16 +744,11 @@ fn hud_zoom_buttons(
             false,
             Some(scale * ZOOM_STEP),
         ),
-        (
-            "zoom-fit",
-            "Fit".to_owned(),
-            "Fit image to window",
-            is_fitted,
-            None,
-        ),
+        ("zoom-fit", "Fit".to_owned(), fit, is_fitted, None),
     ]
     .into_iter()
-    .map(|(id, label, tip, selected, target)| {
+    .map(move |(id, label, tip, selected, target)| {
+        let set = set.clone();
         Button::new(id)
             .label(label)
             .small()
@@ -720,15 +758,9 @@ fn hud_zoom_buttons(
             .tooltip(tip)
             .accessibility_label(tip)
             .on_click(window.listener_for(stage, move |stage, _, _, cx| {
-                if let Some(scale) = target {
-                    stage.zoom.set_scale(frame, scale, Point::default());
-                } else {
-                    stage.zoom.reset();
-                }
-                cx.notify();
+                set(stage, target, cx);
             }))
     })
-    .collect()
 }
 
 #[expect(

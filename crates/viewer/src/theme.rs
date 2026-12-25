@@ -194,6 +194,14 @@ pub(crate) const fn presentation_backdrop() -> Hsla {
     gpui_kit::black()
 }
 
+pub(crate) const fn page_paper() -> Hsla {
+    gpui_kit::white()
+}
+
+pub(crate) fn page_ink() -> Hsla {
+    gpui_kit::black().opacity(0.6)
+}
+
 pub(crate) fn popover_shadow_ink(alpha: f32) -> Hsla {
     gpui_kit::black().opacity(alpha)
 }

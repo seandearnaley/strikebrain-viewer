@@ -155,6 +155,7 @@ impl Stage {
             | Content::Image(..)
             | Content::Audio(_)
             | Content::Video(_)
+            | Content::Pdf(_)
             | Content::Unsupported { .. } => {}
         }
         cx.notify();
@@ -266,6 +267,7 @@ impl Stage {
             | Content::Image(..)
             | Content::Audio(_)
             | Content::Video(_)
+            | Content::Pdf(_)
             | Content::Unsupported { .. } => {}
         }
         cx.notify();
@@ -293,6 +295,7 @@ impl Stage {
             | Content::Image(..)
             | Content::Audio(_)
             | Content::Video(_)
+            | Content::Pdf(_)
             | Content::Unsupported { .. } => (0, 0),
         }
     }

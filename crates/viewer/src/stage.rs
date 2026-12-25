@@ -56,6 +56,7 @@ mod inspector;
 mod links;
 pub(crate) mod load;
 mod loading;
+mod pdf;
 pub(crate) mod picture;
 pub(crate) mod raw;
 mod related;
@@ -95,6 +96,7 @@ pub use gallery::GalleryProbe;
 use images::StageImages;
 use inspector::InspectorOverlay;
 use load::Stamp;
+use pdf::PdfView;
 use related::RelatedRail;
 use search::StageSearch;
 use storage::StorageView;
@@ -272,9 +274,11 @@ enum Content {
     Markdown(File),
     Code(File),
     Table(File),
+    Pdf(File),
     Unsupported {
         name: SharedString,
         size: Option<u64>,
+        why: Option<&'static str>,
     },
 }
 
@@ -342,6 +346,8 @@ pub struct StageProbe {
     document_image_bytes: usize,
     texts: usize,
     text_bytes: usize,
+    pdf_tiles: usize,
+    pdf_link_bytes: usize,
     scroll: f32,
     wraps: bool,
     audio: AudioProbe,
@@ -395,6 +401,16 @@ impl StageProbe {
     #[must_use]
     pub fn text_bytes(&self) -> usize {
         self.text_bytes
+    }
+
+    #[must_use]
+    pub fn pdf_tiles(&self) -> usize {
+        self.pdf_tiles
+    }
+
+    #[must_use]
+    pub fn pdf_link_bytes(&self) -> usize {
+        self.pdf_link_bytes
     }
 
     /// Whether the code view shows prose: lines wrapped, none numbered.
@@ -494,6 +510,8 @@ pub(crate) struct Stage {
     audio_engine: AudioEngine,
     audio: Entity<AudioView>,
     video: Entity<VideoView>,
+    pdf: Entity<PdfView>,
+    pdf_status: Option<pdf::Status>,
     zoom: zoom::Zoom,
     presents_check: bool,
     texts: Lru<Arc<Path>, CachedText>,
@@ -670,6 +688,7 @@ impl Stage {
                 this.sync_related(false, window, cx);
             });
         let media_observers = Self::wire_media_observers(&views.audio, &views.video, window, cx);
+        let pdf = Self::wire_pdf(window, cx);
         let compare_observer = cx.observe(&views.compare, |this, _, cx| {
             this.sync_inspector(false, cx);
         });
@@ -685,6 +704,8 @@ impl Stage {
             audio_engine,
             audio: views.audio,
             video: views.video,
+            pdf,
+            pdf_status: None,
             zoom: zoom::Zoom::default(),
             presents_check: false,
             texts: Lru::new(TEXT_CACHE_BYTES),
@@ -717,6 +738,30 @@ impl Stage {
         };
         this.sync(window, cx);
         this
+    }
+
+    fn wire_pdf(window: &mut Window, cx: &mut Context<Self>) -> Entity<PdfView> {
+        let pdf = cx.new(PdfView::new);
+        cx.observe(&pdf, |this, pdf, cx| {
+            let status = pdf.read(cx).status();
+            if this.pdf_status != status {
+                this.pdf_status = status;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &pdf,
+            window,
+            |this, _, follow: &pdf::FollowAddress, window, cx| {
+                if let Content::Pdf(file) = &this.content {
+                    let source = Arc::clone(&file.path);
+                    this.follow_address(&source, &follow.0, window, cx);
+                }
+            },
+        )
+        .detach();
+        pdf
     }
 
     fn wire_media_observers(
@@ -849,6 +894,7 @@ impl Stage {
             Content::Code(_) => self.text_views.code_scroll(cx),
             Content::Table(_) => self.table.scrolled(cx),
             Content::Markdown(_) => self.text_views.markdown_scroll(cx),
+            Content::Pdf(_) => self.pdf.read(cx).scrolled(),
             Content::Blank
             | Content::Image(..)
             | Content::Audio(_)
@@ -867,6 +913,8 @@ impl Stage {
             document_image_bytes: self.text_views.images.read(cx).bytes(),
             texts: self.texts.len(),
             text_bytes: self.texts.used(),
+            pdf_tiles: self.pdf.read(cx).tiles(),
+            pdf_link_bytes: self.pdf.read(cx).link_bytes(),
             audio: AudioProbe {
                 playback: if self.audio.read(cx).is_playing() {
                     AudioPlayback::Stage
@@ -948,7 +996,8 @@ impl Stage {
     }
 
     fn has_bar(&self) -> bool {
-        self.asked.has_bar() || (!self.asked.presenting && self.shows_table().is_some())
+        let has_controls = self.shows_table().is_some() || matches!(self.content, Content::Pdf(_));
+        self.asked.has_bar() || (!self.asked.presenting && has_controls)
     }
 
     fn toggle_table(&mut self, _: &ToggleTable, window: &mut Window, cx: &mut Context<Self>) {
@@ -1200,6 +1249,7 @@ impl Stage {
             Content::Code(_) => self.text_views.scroll_code(scroll, cx),
             Content::Table(_) => self.table.scroll(scroll, cx),
             Content::Markdown(_) => self.text_views.scroll_markdown(scroll, cx),
+            Content::Pdf(_) => self.pdf.update(cx, |pdf, cx| pdf.scroll(scroll, cx)),
             Content::Blank
             | Content::Image(..)
             | Content::Audio(_)

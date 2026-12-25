@@ -775,6 +775,7 @@ pub(crate) fn file_icon(extension: &str) -> AssetIcon {
             | "log"
             | "csv"
             | "tsv"
+            | "pdf"
     ) {
         AssetIcon::FileText
     } else if is_binary_extension(extension) {
@@ -829,6 +830,7 @@ mod tests {
         assert_eq!(file_icon("txt"), AssetIcon::FileText);
         assert_eq!(file_icon(""), AssetIcon::FileText);
         assert_eq!(file_icon("csv"), AssetIcon::FileText);
+        assert_eq!(file_icon("pdf"), AssetIcon::FileText);
         assert_eq!(file_icon("rs"), AssetIcon::FileCode);
         assert_eq!(file_icon("toml"), AssetIcon::FileCode);
         assert_eq!(file_icon("zip"), AssetIcon::File);
