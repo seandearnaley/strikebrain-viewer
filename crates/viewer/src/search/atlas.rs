@@ -1227,6 +1227,7 @@ pub(crate) fn resolve_concept_pole(
 ) -> Result<ConceptPole> {
     let trimmed = phrase.trim();
     anyhow::ensure!(!trimmed.is_empty(), "Concept axis pole cannot be empty");
+    let _lease = pack::lease(store)?;
     let encoded = pack::installed_for(store, settings.profile)
         .then(|| actor::for_store(store, settings).encode_query(trimmed));
     concept_pole(trimmed, encoded, nodes, centroids)

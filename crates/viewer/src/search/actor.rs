@@ -346,12 +346,29 @@ impl<B: ActorBackend> Actor<B> {
         formatted: Vec<String>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Vec<Vec<f32>>> {
+        self.encode_passages_with_priority(Priority::Background, formatted, cancel)
+    }
+
+    pub(super) fn encode_passages_interactive(
+        &self,
+        formatted: Vec<String>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.encode_passages_with_priority(Priority::Interactive, formatted, cancel)
+    }
+
+    fn encode_passages_with_priority(
+        &self,
+        priority: Priority,
+        formatted: Vec<String>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Vec<f32>>> {
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("Paused");
         }
         let (tx, rx) = mpsc::channel();
         self.enqueue(
-            Priority::Background,
+            priority,
             Work::Passages {
                 formatted,
                 cancel: Arc::clone(cancel),
@@ -368,12 +385,31 @@ impl<B: ActorBackend> Actor<B> {
         max_soft_tokens: usize,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Vec<Vec<f32>>> {
+        self.encode_images_with_priority(Priority::Background, images, max_soft_tokens, cancel)
+    }
+
+    pub(super) fn encode_images_interactive(
+        &self,
+        images: Vec<RgbImage>,
+        max_soft_tokens: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.encode_images_with_priority(Priority::Interactive, images, max_soft_tokens, cancel)
+    }
+
+    fn encode_images_with_priority(
+        &self,
+        priority: Priority,
+        images: Vec<RgbImage>,
+        max_soft_tokens: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Vec<f32>>> {
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("Paused");
         }
         let (tx, rx) = mpsc::channel();
         self.enqueue(
-            Priority::Background,
+            priority,
             Work::Images {
                 images,
                 max_soft_tokens,
@@ -397,9 +433,38 @@ impl<B: ActorBackend> Actor<B> {
             .context("Missing image embedding")
     }
 
+    pub(super) fn encode_image_interactive(
+        &self,
+        rgb: RgbImage,
+        max_soft_tokens: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<f32>> {
+        self.encode_images_interactive(vec![rgb], max_soft_tokens, cancel)?
+            .into_iter()
+            .next()
+            .context("Missing image embedding")
+    }
+
     /// Encodes a batch of 16 kHz mono audio windows at [`Priority::Background`].
     pub(super) fn encode_audios(
         &self,
+        clips_16k_mono: Vec<Vec<f32>>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.encode_audios_with_priority(Priority::Background, clips_16k_mono, cancel)
+    }
+
+    pub(super) fn encode_audios_interactive(
+        &self,
+        clips_16k_mono: Vec<Vec<f32>>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.encode_audios_with_priority(Priority::Interactive, clips_16k_mono, cancel)
+    }
+
+    fn encode_audios_with_priority(
+        &self,
+        priority: Priority,
         clips_16k_mono: Vec<Vec<f32>>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Vec<Vec<f32>>> {
@@ -408,7 +473,7 @@ impl<B: ActorBackend> Actor<B> {
         }
         let (tx, rx) = mpsc::channel();
         self.enqueue(
-            Priority::Background,
+            priority,
             Work::Audios {
                 clips_16k_mono,
                 cancel: Arc::clone(cancel),
@@ -431,7 +496,9 @@ impl<B: ActorBackend> Actor<B> {
             if !state.loaded && state.lifecycle != WorkerLifecycle::Busy {
                 drop(state);
                 for work in drained {
-                    work.fail(anyhow!("Search runtime unloading"));
+                    work.fail(anyhow::Error::new(ModelLoadError(
+                        "Search runtime unloading".to_owned(),
+                    )));
                 }
                 return;
             }
@@ -442,7 +509,9 @@ impl<B: ActorBackend> Actor<B> {
             (target_ack, drained, is_busy)
         };
         for work in drained {
-            work.fail(anyhow!("Search runtime unloading"));
+            work.fail(anyhow::Error::new(ModelLoadError(
+                "Search runtime unloading".to_owned(),
+            )));
         }
         let mut killed = force_kill && is_busy;
         if killed {
@@ -551,6 +620,17 @@ fn worker_loop<B: ActorBackend>(
                     state.loaded = true;
                     state.active_device = Some(device);
                     state.load_count += 1;
+                    if state.unload_requested {
+                        drop_backend(&mut backend, &mut state);
+                        state.unload_requested = false;
+                        state.unload_ack += 1;
+                        cv.notify_all();
+                        drop(state);
+                        work.fail(anyhow::Error::new(ModelLoadError(
+                            "Search runtime unloading".to_owned(),
+                        )));
+                        continue;
+                    }
                 }
                 Err(error) => {
                     work.fail(anyhow::Error::new(ModelLoadError(format!("{error:#}"))));

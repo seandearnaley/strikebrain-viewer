@@ -491,18 +491,8 @@ fn dot_f32(a: &[f32; WIDTH], b: &[f32; WIDTH]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "score is clamped to 0..=1 before scaling to 0..=100"
-)]
 fn honest_percent(score: f32) -> u8 {
-    let clamped = score.clamp(0.0, 1.0);
-    if clamped >= 0.9995 {
-        100
-    } else {
-        ((clamped * 100.0).round() as u8).min(99)
-    }
+    super::slab::similarity_pct(score)
 }
 
 #[cfg(test)]

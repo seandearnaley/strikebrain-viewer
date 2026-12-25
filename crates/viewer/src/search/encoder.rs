@@ -568,7 +568,7 @@ pub(super) fn encode_image_bytes(
     );
     let tokens = settings.vision_detail.max_tokens();
     let rgb = decode_oriented_rgb_bytes(bytes, tokens)?;
-    actor.encode_image(rgb, tokens, cancel)
+    actor.encode_image_interactive(rgb, tokens, cancel)
 }
 
 /// Encodes an in-memory 16 kHz mono audio slice through the shared audio encoder.
@@ -591,7 +591,7 @@ pub(super) fn encode_audio_slice(
         .iter()
         .map(|&s| f32::from(s) / 32768.0)
         .collect();
-    let mut out = actor.encode_audios(vec![clip], cancel)?;
+    let mut out = actor.encode_audios_interactive(vec![clip], cancel)?;
     out.pop()
         .ok_or_else(|| anyhow::anyhow!("Missing audio slice embedding"))
 }
@@ -628,7 +628,7 @@ pub(super) fn encode_seed_vectors(
             let (fresh, _) = open_regular(path)?.context("Seed image is no longer readable")?;
             let tokens = settings.vision_detail.max_tokens();
             let rgb = decode_oriented_rgb(fresh, tokens)?;
-            actor.encode_image(rgb, tokens, cancel)
+            actor.encode_image_interactive(rgb, tokens, cancel)
         }
         Viewer::Audio => {
             ensure!(
@@ -643,7 +643,7 @@ pub(super) fn encode_seed_vectors(
                 .map(|w| w.samples)
                 .collect();
             ensure!(!clips.is_empty(), "Empty audio seed file");
-            let encoded = actor.encode_audios(clips, cancel)?;
+            let encoded = actor.encode_audios_interactive(clips, cancel)?;
             Ok(encoded.into_iter().flatten().collect())
         }
         Viewer::Video => {
@@ -657,7 +657,7 @@ pub(super) fn encode_seed_vectors(
             let video_tokens = settings.vision_detail.video_max_tokens();
             let frame_images: Vec<RgbImage> = frames.into_iter().map(|f| f.image).collect();
             let mut vectors: Vec<f32> = actor
-                .encode_images(frame_images, video_tokens, cancel)?
+                .encode_images_interactive(frame_images, video_tokens, cancel)?
                 .into_iter()
                 .flatten()
                 .collect();
@@ -671,7 +671,12 @@ pub(super) fn encode_seed_vectors(
                     .map(|w| w.samples)
                     .collect();
                 if !clips.is_empty() {
-                    vectors.extend(actor.encode_audios(clips, cancel)?.into_iter().flatten());
+                    vectors.extend(
+                        actor
+                            .encode_audios_interactive(clips, cancel)?
+                            .into_iter()
+                            .flatten(),
+                    );
                 }
             }
             Ok(vectors)
@@ -686,7 +691,7 @@ pub(super) fn encode_seed_vectors(
                 .map(|(p, _)| format_passage(Path::new(name), p))
                 .collect();
             ensure!(!passages.is_empty(), "Empty text seed file");
-            let encoded = actor.encode_passages(passages, cancel)?;
+            let encoded = actor.encode_passages_interactive(passages, cancel)?;
             Ok(encoded.into_iter().flatten().collect())
         }
         Viewer::Unsupported => anyhow::bail!("Unsupported seed file format"),

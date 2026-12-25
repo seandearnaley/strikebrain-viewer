@@ -77,18 +77,8 @@ fn files_bytes_identical(a: &Path, b: &Path, expected_size: u64) -> bool {
 }
 
 /// Formats a cosine similarity score as a percentage without rounding non-exact pairs up to 100%.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped cosine similarity maps to integer percentage without falsely rounding up to 100"
-)]
 pub(super) fn similarity_pct(score: f32) -> u8 {
-    let clamped = score.clamp(0.0, 1.0);
-    if clamped >= 0.9999 {
-        100
-    } else {
-        ((clamped * 100.0).floor() as u8).min(99)
-    }
+    crate::search::slab::similarity_pct(score)
 }
 
 fn disk_allocated_bytes(meta: &std::fs::Metadata) -> u64 {

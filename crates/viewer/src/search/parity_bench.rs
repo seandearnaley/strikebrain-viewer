@@ -582,6 +582,7 @@ fn process_resident_bytes(pid: u32) -> Result<u64> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = Command::new("powershell")
+        .env_remove("PSModulePath")
         .args([
             "-NoProfile",
             "-Command",
