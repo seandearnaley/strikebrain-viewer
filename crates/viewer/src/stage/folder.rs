@@ -548,7 +548,13 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
                 .external_drag_payload(crate::drag::external_payload)
         })
         .context_menu(move |menu, _, cx| {
-            crate::context_menu::build_node_menu(menu, &menu_state, node, None, cx)
+            crate::context_menu::build_node_menu(
+                menu,
+                &menu_state,
+                node,
+                crate::context_menu::IndexMenuActions::default(),
+                cx,
+            )
         })
 }
 

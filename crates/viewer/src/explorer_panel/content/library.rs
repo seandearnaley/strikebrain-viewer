@@ -394,13 +394,6 @@ impl Library {
     pub(super) fn policy(&self, root: &Path) -> FolderIndexPolicy {
         self.policies.get(root).cloned().unwrap_or_default()
     }
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to Index Settings folder controls in STR-142"
-        )
-    )]
     pub(super) fn set_policy(&mut self, root: &Path, policy: FolderIndexPolicy) {
         let clean = policy.sanitized();
         if clean.is_default() {
@@ -579,24 +572,10 @@ impl ExplorerPanel {
         self.content.library.policies.clone()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to Index Settings folder controls in STR-142"
-        )
-    )]
     pub(crate) fn folder_policy(&self, root: &Path) -> FolderIndexPolicy {
         self.content.library.policy(root)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to Index Settings folder controls in STR-142"
-        )
-    )]
     pub(crate) fn set_folder_policy(
         &mut self,
         root: &Path,
@@ -634,13 +613,6 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to Index Settings folder controls in STR-142"
-        )
-    )]
     pub(crate) fn set_folder_enabled(
         &mut self,
         root: &Path,
@@ -652,13 +624,6 @@ impl ExplorerPanel {
         self.set_folder_policy(root, policy, cx);
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to Index Settings folder controls in STR-142"
-        )
-    )]
     pub(crate) fn set_folder_kind(
         &mut self,
         root: &Path,
@@ -671,13 +636,6 @@ impl ExplorerPanel {
         self.set_folder_policy(root, policy, cx);
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to Index Settings folder controls in STR-142"
-        )
-    )]
     pub(crate) fn exclude_subfolder_from_index(
         &mut self,
         root: &Path,
@@ -690,13 +648,6 @@ impl ExplorerPanel {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to Index Settings folder controls in STR-142"
-        )
-    )]
     pub(crate) fn include_subfolder_in_index(
         &mut self,
         root: &Path,
@@ -709,13 +660,6 @@ impl ExplorerPanel {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to Index Settings Issues tab in STR-142/STR-143"
-        )
-    )]
     pub(crate) fn retry_folder_issues(&mut self, root: &Path, cx: &mut Context<Self>) {
         let Some(store) = self.content.store.clone() else {
             return;

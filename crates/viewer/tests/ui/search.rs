@@ -484,6 +484,13 @@ async fn removing_model_stops_hidden_stage_search_worker_before_deleting(cx: &mu
     // Open Index Settings and remove the model; the app must stop the hidden worker
     // and wait for `use.lock` to release before deleting the model directory.
     click(cx, handle, "index-settings");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.within("index-settings-tabs")
+            .click(ElementId::from(2usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     click(cx, handle, "remove-model");
     click(cx, handle, "ok");
 

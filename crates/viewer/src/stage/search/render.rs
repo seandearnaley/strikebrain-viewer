@@ -2306,7 +2306,13 @@ fn build_hit_context_menu(
     cx: &App,
 ) -> gpui_kit::component::menu::PopupMenu {
     let menu = match node {
-        Some(node) => crate::context_menu::build_node_menu(menu, state, node, None, cx),
+        Some(node) => crate::context_menu::build_node_menu(
+            menu,
+            state,
+            node,
+            crate::context_menu::IndexMenuActions::default(),
+            cx,
+        ),
         None => crate::context_menu::build_path_menu(menu, state, path.to_path_buf()),
     };
     append_steering_menu_items(menu, search, path)

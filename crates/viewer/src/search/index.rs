@@ -265,21 +265,7 @@ pub(crate) struct StoredIndex {
     pub path: PathBuf,
     pub label: String,
     pub bytes: u64,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "displayed on Index Settings folder cards in STR-142"
-        )
-    )]
     pub indexed_count: usize,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "displayed on Index Settings folder cards in STR-142"
-        )
-    )]
     pub issue_summary: FolderIssueSummary,
 }
 
@@ -434,10 +420,6 @@ pub(crate) fn read_all_issues(base: &Path, profile: ModelProfile) -> Result<Vec<
     Ok(all)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Retry Folder in STR-142/STR-143")
-)]
 pub(crate) fn clear_folder_failures(base: &Path, profile: ModelProfile, root: &Path) -> Result<()> {
     let path = index_path(base, profile, root);
     if !path.try_exists()? {

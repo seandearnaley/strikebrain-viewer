@@ -104,18 +104,10 @@ pub(crate) struct FolderIssueSummary {
 }
 
 impl FolderIssueSummary {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Index Settings folder cards in STR-142")
-    )]
     pub(crate) const fn total(self) -> usize {
         self.errors + self.warnings
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Index Settings folder cards in STR-142")
-    )]
     pub(crate) const fn is_empty(self) -> bool {
         self.total() == 0
     }
