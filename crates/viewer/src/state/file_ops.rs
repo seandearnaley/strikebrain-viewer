@@ -80,6 +80,77 @@ impl AppState {
             .truncate(MAX_RECENT_MOVE_DESTINATIONS);
     }
 
+    #[must_use]
+    pub(crate) fn shows_compare(&self) -> bool {
+        self.compare_items.len() >= 2
+    }
+
+    #[must_use]
+    pub(crate) fn compare_items(&self) -> &[PathBuf] {
+        &self.compare_items
+    }
+
+    #[must_use]
+    pub(crate) const fn compare_total(&self) -> usize {
+        self.compare_total
+    }
+
+    pub(crate) fn open_compare(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
+        let mut unique = Vec::new();
+        for path in paths {
+            if path.is_absolute() && !path.is_dir() && !unique.contains(&path) {
+                unique.push(path);
+            }
+        }
+        let total = unique.len();
+        if total < 2 {
+            return false;
+        }
+        unique.truncate(crate::stage::compare::MAX_COMPARE_PANES);
+        self.presenting = false;
+        self.compare_items = unique;
+        self.compare_total = total;
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn close_compare(&mut self, cx: &mut Context<Self>) {
+        if !self.compare_items.is_empty() {
+            self.compare_items.clear();
+            self.compare_total = 0;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_compare_winner(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.compare_items.clear();
+        self.compare_total = 0;
+        self.open_search_hit(path, None, None, None, false, cx);
+    }
+
+    pub(crate) fn prune_missing_compare_items(&mut self, cx: &mut Context<Self>) {
+        if self.compare_items.is_empty() {
+            return;
+        }
+        let before = self.compare_items.len();
+        self.compare_items
+            .retain(|path| crate::file_ops::path_exists_no_follow(path));
+        if self.compare_items.len() == before {
+            return;
+        }
+        self.compare_total = self.compare_total.min(self.compare_items.len());
+        if self.compare_items.len() == 1 {
+            let winner = self.compare_items.remove(0);
+            self.compare_total = 0;
+            self.open_search_hit(&winner, None, None, None, false, cx);
+        } else if self.compare_items.is_empty() {
+            self.compare_total = 0;
+            cx.notify();
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_file_clipboard(
         &mut self,
         op: FileClipboardOp,
@@ -174,6 +245,7 @@ impl AppState {
         for key in keys_to_scan {
             self.start_scan(key, CacheMode::Rebuild, cx);
         }
+        self.prune_missing_compare_items(cx);
     }
 
     pub(crate) fn set_pending_inline_rename(&mut self, path: PathBuf) {

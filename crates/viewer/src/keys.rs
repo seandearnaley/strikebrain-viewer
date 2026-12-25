@@ -195,6 +195,7 @@ actions!(
         ToggleSidebar,
         /// Shows or hides the Stage Related neighbor rail.
         ToggleRelated,
+        CompareSelected,
         /// Browse the current folder as thumbnails.
         FolderGalleryView,
         /// Browse the current folder in columns.
@@ -590,6 +591,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(FULL_SCREEN, ToggleFullScreen, None),
         KeyBinding::new(SIDEBAR, ToggleSidebar, None),
         KeyBinding::new(secondary!("shift-l"), ToggleRelated, None),
+        KeyBinding::new(secondary!("shift-d"), CompareSelected, None),
         KeyBinding::new(secondary!("1"), FolderGalleryView, None),
         KeyBinding::new(secondary!("2"), FolderListView, None),
         KeyBinding::new(secondary!("3"), FolderStorageView, None),
@@ -823,6 +825,7 @@ mod tests {
         assert_bound(secondary!("shift-."), None, &ToggleShowIgnored);
         assert_bound(secondary!("shift-r"), None, &Reveal);
         assert_bound(secondary!("alt-c"), None, &CopyPath);
+        assert_bound(secondary!("shift-d"), None, &CompareSelected);
         assert_bound(FULL_SCREEN, None, &ToggleFullScreen);
         assert_bound(SIDEBAR, None, &ToggleSidebar);
         assert_bound(BACK, None, &GoBack);

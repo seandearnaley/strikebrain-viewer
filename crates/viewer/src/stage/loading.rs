@@ -33,33 +33,33 @@ impl Stage {
         }
         self.drop_link_if_its_document_was_left(cx);
         let was = std::mem::replace(&mut self.asked, asked);
-        let shows = |asked: Asked| {
-            let folder = asked.folder.is_some();
-            (asked.presenting, asked.gallery, asked.search, folder)
-        };
+        let shows = |asked: Asked| (asked.presenting, asked.mode, asked.folder.is_some());
         if shows(was) != shows(asked) || !self.shows_asked_file(cx) {
             self.zoom.clear_crop();
         }
-        if asked.presenting || asked.search || asked.gallery || asked.folder.is_some() {
+        if asked.presenting || asked.mode != super::StageMode::File || asked.folder.is_some() {
             self.close_find(false, window, cx);
         }
-        if was.search && !asked.search {
+        if was.is_search() && !asked.is_search() {
             self.search.update(cx, super::StageSearch::on_hidden);
             if self.search.read(cx).contains_focused(window, cx) {
                 window.focus(&self.focus_handle, cx);
             }
         }
-        if (was.gallery || was.folder.is_some()) && !asked.gallery && asked.folder.is_none() {
+        if (was.is_gallery() || was.folder.is_some())
+            && !asked.is_gallery()
+            && asked.folder.is_none()
+        {
             self.gallery
                 .update(cx, |gallery, _| gallery.stop_audition());
         }
         self.sync_hidden_folder_views(was, asked, cx);
-        let is_file_view = !asked.search && !asked.gallery && asked.folder.is_none();
+        let is_file_view = asked.mode == super::StageMode::File && asked.folder.is_none();
         if !is_file_view {
             self.images.update(cx, |images, cx| images.leave_stage(cx));
             self.text_views.leave_images(cx);
         }
-        if asked.search {
+        if asked.is_search() || asked.is_compare() {
             self.load = None;
             self.preload = None;
             self.clear_media_players(cx);
@@ -82,16 +82,16 @@ impl Stage {
             cx.notify();
             return;
         }
-        if asked.gallery {
+        if asked.is_gallery() {
             self.load = None;
             self.preload = None;
             self.clear_media_players(cx);
-            if !was.gallery {
+            if !was.is_gallery() {
                 self.zoom = super::zoom::Zoom::default();
                 self.focus_from_view(window, cx);
             }
-        } else if asked.staged != was.staged || was.gallery || was.search {
-            if (was.gallery || was.search) && !self.shows_asked_file(cx) {
+        } else if asked.staged != was.staged || was.mode != super::StageMode::File {
+            if was.mode != super::StageMode::File && !self.shows_asked_file(cx) {
                 self.content = Content::Blank;
                 self.showing = None;
             }
@@ -101,9 +101,8 @@ impl Stage {
             (
                 asked.position,
                 asked.presenting,
-                asked.gallery,
+                asked.mode,
                 asked.folder_layout,
-                asked.search,
                 asked.related,
                 asked.back,
             )
@@ -115,7 +114,8 @@ impl Stage {
     }
 
     fn sync_hidden_folder_views(&mut self, was: Asked, asked: Asked, cx: &mut Context<Self>) {
-        let active_folder = !asked.search && !asked.presenting && asked.folder.is_some();
+        let active_folder =
+            asked.mode == super::StageMode::File && !asked.presenting && asked.folder.is_some();
         let was_storage = was.folder.is_some() && was.folder_layout == crate::FolderLayout::Storage;
         let is_storage = active_folder && asked.folder_layout == crate::FolderLayout::Storage;
         if was_storage && !is_storage {
@@ -129,7 +129,8 @@ impl Stage {
     }
 
     fn sync_active_folder_view(&mut self, was: Asked, asked: Asked, cx: &mut Context<Self>) {
-        let active_folder = !asked.search && !asked.presenting && asked.folder.is_some();
+        let active_folder =
+            asked.mode == super::StageMode::File && !asked.presenting && asked.folder.is_some();
         if active_folder && asked.folder_layout == crate::FolderLayout::Storage {
             self.storage.update(cx, StorageView::sync);
         } else if active_folder && asked.folder_layout == crate::FolderLayout::Atlas {

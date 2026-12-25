@@ -18,6 +18,7 @@ type ActionHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 #[derive(IntoElement)]
 pub(super) struct SelectionBar {
     count: usize,
+    on_compare: ActionHandler,
     on_copy: ActionHandler,
     on_move: ActionHandler,
     on_trash: ActionHandler,
@@ -27,6 +28,7 @@ pub(super) struct SelectionBar {
 impl SelectionBar {
     pub(super) fn new(
         count: usize,
+        on_compare: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_move: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_trash: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -34,6 +36,7 @@ impl SelectionBar {
     ) -> Self {
         Self {
             count,
+            on_compare: Rc::new(on_compare),
             on_copy: Rc::new(on_copy),
             on_move: Rc::new(on_move),
             on_trash: Rc::new(on_trash),
@@ -52,10 +55,12 @@ impl RenderOnce for SelectionBar {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let text: SharedString = format!("{} selected", grouped(self.count)).into();
+        let on_compare = self.on_compare;
         let on_copy = self.on_copy;
         let on_move = self.on_move;
         let on_trash = self.on_trash;
         let on_clear = self.on_clear;
+        let can_compare = self.count >= 2;
 
         div()
             .absolute()
@@ -82,6 +87,15 @@ impl RenderOnce for SelectionBar {
                     .text_color(theme.popover_foreground)
                     .shadow_md()
                     .child(div().pr_1().text_sm().child(text))
+                    .children(can_compare.then(|| {
+                        Button::new("selection-compare")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(Icons::Columns2).text_color(theme.muted_foreground))
+                            .tooltip("Compare")
+                            .accessibility_label("Compare")
+                            .on_click(move |event, window, cx| on_compare(event, window, cx))
+                    }))
                     .child(
                         Button::new("selection-copy")
                             .ghost()

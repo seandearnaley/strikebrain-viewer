@@ -327,7 +327,7 @@ impl Stage {
 impl Render for Stage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
-        if self.asked.search {
+        if self.asked.is_search() {
             let theme = cx.theme();
             return div().relative().size_full().child(
                 v_flex()
@@ -339,12 +339,18 @@ impl Render for Stage {
                     .child(self.search.clone()),
             );
         }
-        let storage =
-            self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Storage;
-        let atlas =
-            self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Atlas;
-        let gallery = self.asked.gallery || (self.asked.folder.is_some() && !storage && !atlas);
-        let content = if storage {
+        let compare = self.asked.is_compare();
+        let storage = !compare
+            && self.asked.folder.is_some()
+            && self.asked.folder_layout == crate::FolderLayout::Storage;
+        let atlas = !compare
+            && self.asked.folder.is_some()
+            && self.asked.folder_layout == crate::FolderLayout::Atlas;
+        let gallery = !compare
+            && (self.asked.is_gallery() || (self.asked.folder.is_some() && !storage && !atlas));
+        let content = if compare {
+            Some(self.compare.clone().into_any_element())
+        } else if storage {
             Some(self.storage.clone().into_any_element())
         } else if atlas {
             Some(self.atlas.clone().into_any_element())
@@ -353,7 +359,8 @@ impl Render for Stage {
         } else {
             self.render_content(window, cx)
         };
-        let bar = (!self.has_image_hud(cx)
+        let bar = (!compare
+            && !self.has_image_hud(cx)
             && (self.asked.position.is_some() || self.asked.back.is_some()))
         .then(|| self.render_bar(cx));
         let theme = cx.theme();
@@ -362,6 +369,7 @@ impl Render for Stage {
             (self.find.is_open() && self.can_find_in_file()).then(|| self.render_find_bar(cx));
         let show_related = self.asked.related.is_open()
             && !self.asked.presenting
+            && !compare
             && !storage
             && !atlas
             && !gallery

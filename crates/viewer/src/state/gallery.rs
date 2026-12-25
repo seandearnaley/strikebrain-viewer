@@ -194,6 +194,8 @@ impl AppState {
     /// Opens the full-width Stage Search view and records it in navigation
     /// history so Back returns directly to Search after opening a match.
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        self.compare_items.clear();
+        self.compare_total = 0;
         if self.presenting {
             return;
         }

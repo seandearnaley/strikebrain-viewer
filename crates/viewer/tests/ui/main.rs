@@ -8,6 +8,7 @@ mod audio;
 mod bar;
 mod checks;
 mod commands;
+mod compare;
 mod context_menu;
 mod drag_drop;
 mod file_ops;
