@@ -59,7 +59,10 @@ impl Stage {
         if !is_file_view {
             self.images.update(cx, |images, cx| images.leave_stage(cx));
             self.text_views.leave_images(cx);
+            self.pdf.update(cx, |pdf, cx| pdf.rest(cx));
         }
+        self.pdf
+            .update(cx, |pdf, cx| pdf.present(asked.presenting, cx));
         if asked.is_search() || asked.is_compare() {
             self.load = None;
             self.preload = None;
@@ -99,6 +102,8 @@ impl Stage {
                 self.showing = None;
             }
             self.start_load(window, cx);
+        } else {
+            self.reveal_fragment(window, cx);
         }
         let shape = |asked: Asked| {
             (
@@ -199,6 +204,7 @@ impl Stage {
             let content = Content::Unsupported {
                 name: file.name,
                 size: file.size,
+                why: None,
             };
             return self.show(content, None, window, cx);
         }
@@ -252,6 +258,7 @@ impl Stage {
                 | Content::Video(shown)
                 | Content::Markdown(shown)
                 | Content::Table(shown)
+                | Content::Pdf(shown)
                 | Content::Code(shown) = &mut self.content
                 {
                     shown.staged = file.staged;
@@ -303,11 +310,28 @@ impl Stage {
                 };
                 pair
             }
+            Loaded::Pdf { stamp, document } => {
+                self.pdf.update(cx, |pdf, cx| {
+                    pdf.show(document, file.name.clone(), cx);
+                });
+                let showing = Showing::new(&file, Viewer::Pdf, Some(stamp));
+                (Content::Pdf(file), showing)
+            }
+            Loaded::Unreadable { len, why } => {
+                let showing = Showing::new(&file, Viewer::Unsupported, None);
+                let content = Content::Unsupported {
+                    name: file.name,
+                    size: Some(len),
+                    why: Some(why),
+                };
+                (content, showing)
+            }
             Loaded::Unsupported { len } => {
                 let showing = Showing::new(&file, Viewer::Unsupported, None);
                 let content = Content::Unsupported {
                     name: file.name,
                     size: len.or(file.size),
+                    why: None,
                 };
                 (content, showing)
             }
@@ -449,6 +473,7 @@ impl Stage {
             | Content::Video(f)
             | Content::Markdown(f)
             | Content::Table(f)
+            | Content::Pdf(f)
             | Content::Code(f) => Some(Arc::clone(&f.path)),
             Content::Blank | Content::Unsupported { .. } => self.asked_file(cx).map(|f| f.path),
         };
@@ -494,7 +519,9 @@ impl Stage {
             | Content::Code(f)
             | Content::Table(f)
             | Content::Markdown(f) => Some(Arc::clone(&f.path)),
-            Content::Blank | Content::Image(..) | Content::Unsupported { .. } => None,
+            Content::Blank | Content::Image(..) | Content::Pdf(_) | Content::Unsupported { .. } => {
+                None
+            }
         };
         let Some(path) = shown_path else {
             return;
@@ -582,6 +609,9 @@ impl Stage {
         }
         if !matches!(content, Content::Video(_)) {
             self.video.update(cx, super::video::VideoView::clear);
+        }
+        if !matches!(content, Content::Pdf(_)) {
+            self.pdf.update(cx, super::pdf::PdfView::clear);
         }
         if !matches!(content, Content::Image(..)) {
             self.images.update(cx, |images, cx| images.leave_stage(cx));

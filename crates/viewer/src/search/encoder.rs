@@ -718,7 +718,7 @@ pub(super) fn encode_seed_vectors(
             let encoded = actor.encode_passages_interactive(passages, cancel)?;
             Ok(encoded.into_iter().flatten().collect())
         }
-        Viewer::Unsupported => anyhow::bail!("Unsupported seed file format"),
+        Viewer::Pdf | Viewer::Unsupported => anyhow::bail!("Unsupported seed file format"),
     }
 }
 

@@ -12,6 +12,7 @@ pub mod keys;
 mod launch;
 mod menus;
 pub(crate) mod metadata;
+mod pdf;
 mod persist;
 mod row;
 mod search;
@@ -30,6 +31,7 @@ pub use audio::AudioOutput;
 pub use drag::ExternalDragProbe;
 pub use file_ops::{ClipboardBackend, TrashBackend};
 pub use launch::{open_main_window, path_from_url};
+pub use pdf::{DRAW_PDF_PAGES, draw_pdf_pages, draw_pdf_pages_with};
 pub use persist::{
     APP_ID, Plan, STATE_FILE_VAR, Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView,
     SavedWindow, StateStore, fit, plan_launch,

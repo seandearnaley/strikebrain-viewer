@@ -11,6 +11,7 @@ use markdown::mdast::Node;
 use percent_encoding::percent_decode_str;
 use url::Url;
 
+use super::text::is_web_or_mail;
 use super::{Content, Stage};
 
 fn destination(source: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
@@ -64,6 +65,20 @@ pub(super) struct FollowedLink {
 }
 
 impl Stage {
+    pub(super) fn follow_address(
+        &mut self,
+        source: &Path,
+        address: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_web_or_mail(address) {
+            cx.open_url(address);
+        } else {
+            self.follow_link(source, address, window, cx);
+        }
+    }
+
     pub(super) fn follow_link(
         &mut self,
         source: &Path,
@@ -138,6 +153,12 @@ impl Stage {
     /// The text view parses asynchronously. Match the rendered revision to
     /// the source before translating the heading's byte range into a scroll.
     pub(super) fn reveal_fragment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Pdf(file) = &self.content
+            && self.asked_file_path(cx).as_deref() == Some(file.path.as_ref())
+        {
+            let section = self.state.read(cx).fragment().map(str::to_owned);
+            self.pdf.update(cx, |pdf, cx| pdf.reveal(section, cx));
+        }
         let Content::Markdown(file) = &self.content else {
             self.section = None;
             return;

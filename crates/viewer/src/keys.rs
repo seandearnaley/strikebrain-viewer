@@ -210,11 +210,11 @@ actions!(
         FolderStorageView,
         /// Explore the current folder as a 2D Semantic Atlas.
         FolderAtlasView,
-        /// Zooms in on the image on the stage.
+        /// Zooms in on the image or PDF on the stage.
         ZoomIn,
-        /// Zooms out on the image on the stage.
+        /// Zooms out on the image or PDF on the stage.
         ZoomOut,
-        /// Fits the image on the stage to the viewport.
+        /// Fits the image or PDF on the stage to the viewport.
         ZoomReset,
         /// Shows what the stage showed before.
         GoBack,

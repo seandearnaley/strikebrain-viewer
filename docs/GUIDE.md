@@ -52,7 +52,7 @@ A folder has four layouts, in its toolbar and on ⌘1 to ⌘4. The app remembers
 
 | Layout | What it shows |
 | --- | --- |
-| **Gallery** | Thumbnails, waveforms, frame strips, and the tops of text files |
+| **Gallery** | Thumbnails, first pages, waveforms, frame strips, and the tops of text files |
 | **List** | Name, type and size; click a heading to sort, and again to reverse |
 | **Storage** | What takes the space on disk: see [Storage](#storage) |
 | **Atlas** | A map of the folder's indexed files, like beside like: see [Discover](#discover) |
@@ -141,6 +141,10 @@ Audio files can be up to 256 MiB and videos up to 4 GiB. A soundtrack has the sa
 
 **Tables** (CSV, TSV) open as a read-only table with the header row in place. **T** switches between the table and the plain text, and ⌘C copies the selected cell. A file that does not parse as a table opens as text.
 
+**PDFs** show their pages in one column, with the page's number under them, and their first page as the thumbnail. In a presentation, ↑ and ↓ turn the pages. Links to pages, to the web and to local files work. The app does not search or select a PDF's text, fill in forms, or open a PDF that needs a password.
+
+PDFs, tables, HEIC, AVIF and camera RAW are newer than version 0.11.0.
+
 ## Keys
 
 On Windows and Linux, read Ctrl for ⌘ and Alt for ⌥, except where a row says otherwise.
@@ -160,7 +164,7 @@ On Windows and Linux, read Ctrl for ⌘ and Alt for ⌥, except where a row says
 | ⌘[ ⌘] | Back, Forward | Alt+← Alt+→ |
 | ⌃⌘S | Hide or show the sidebar | Ctrl+B |
 | ⌃⌘F | Fullscreen, or back | F11 |
-| ⌘= ⌘- ⌘0 | Zoom an image or the Atlas in, out, or to fit | |
+| ⌘= ⌘- ⌘0 | Zoom an image, a PDF or the Atlas in, out, or to fit | |
 | ⌘R | Refresh | |
 | ⇧⌘. | Show or hide ignored files | |
 | ⇧⌘R | Reveal in Finder, or the system's file manager | |
@@ -183,7 +187,7 @@ On Windows and Linux, read Ctrl for ⌘ and Alt for ⌥, except where a row says
 
 | Key | Sidebar | Gallery | Open file | Presentation |
 | --- | --- | --- | --- | --- |
-| ↑ ↓ | Preview the previous or next row | Move up or down a row | Previous or next folder image, or scroll text | The same as an open file |
+| ↑ ↓ | Preview the previous or next row | Move up or down a row | Previous or next folder image, or scroll text or a PDF | The same, but turn a PDF's pages |
 | → | Open the folder, then its first child | Next tile | Next file | Next file |
 | ← | Close the folder, then go to its parent | Previous tile | Previous file | Previous file |
 | Space | Check or uncheck | Present from this tile | Play or pause, otherwise present | Next file |
@@ -191,8 +195,8 @@ On Windows and Linux, read Ctrl for ⌘ and Alt for ⌥, except where a row says
 | X | | | Select or deselect the file | The same |
 | T | | | Show a CSV or TSV file as a table or as text | The same |
 | Esc | Clear the filter | Back to the sidebar | Back to the folder or gallery | Leave |
-| Home, End | First or last row | First or last tile | Top or bottom of the text | Top or bottom of the text |
-| Page Up, Page Down | A screen of rows | A screen of rows | A screen of text | A screen of text |
+| Home, End | First or last row | First or last tile | Top or bottom of the text or PDF | The same |
+| Page Up, Page Down | A screen of rows | A screen of rows | A screen of text or a PDF | The same, or turn a PDF's pages |
 
 In the player, **L** loops and **M** mutes. In Storage, Backspace or ⌘↑ (Alt+↑ on Windows and Linux) goes to the parent folder.
 

@@ -27,6 +27,9 @@ mod launch;
 mod layout;
 mod menus;
 mod move_to;
+mod pdf;
+#[path = "../support/pdf.rs"]
+mod pdf_support;
 mod persist;
 mod polish;
 mod presentation;

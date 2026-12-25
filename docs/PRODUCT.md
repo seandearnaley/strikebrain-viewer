@@ -4,7 +4,7 @@ These principles define what Strikebrain Viewer is, how it behaves when trade-of
 
 ## What the product is now
 
-Strikebrain Viewer is a fast, local-first native desktop instrument for exploring, inspecting, understanding, and curating large libraries of text, code, images, audio, and video across macOS, Windows, and Linux.
+Strikebrain Viewer is a fast, local-first native desktop instrument for exploring, inspecting, understanding, and curating large libraries of text, code, images, PDFs, audio, and video across macOS, Windows, and Linux.
 
 What began as a million-file tree beside a quick stage has matured into a unified multimodal workspace over the same folders:
 
@@ -61,6 +61,7 @@ The ideal Strikebrain Viewer is a single self-contained native binary. Every ext
 
 - Prefer pure Rust crates (already in the dependency graph when possible) and native OS capabilities over spawning external tools.
 - Ship a bundled sidecar (today: `llama-server` for cross-platform GPU multimodal embeddings) or call an optional host tool (today: `ffmpeg` / `ffprobe` for codecs beyond built-in H.264 and MJPEG) only when native alternatives cannot yet meet quality, performance, or build-time requirements — and revisit that trade-off as native options mature.
+- Starting the app's own program again, as it does to draw PDF pages apart from the window, adds no binary to ship or sign. Use it to contain a decoder for untrusted files, by the rules in [SECURITY.md](SECURITY.md).
 - Core workflows must never depend on a user installing third-party host binaries.
 
 ### 7. Keep the default surface quiet; earn every control

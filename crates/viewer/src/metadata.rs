@@ -194,6 +194,7 @@ pub(crate) fn inspect_file(path: &Path, stop: &AtomicBool) -> Option<FileMetadat
                 MediaDetail::Text(inspect_text(file, head, size, &lang)),
             )
         }
+        Viewer::Pdf => ("PDF", MediaDetail::Other),
         Viewer::Unsupported => ("File", MediaDetail::Other),
     };
 
