@@ -547,10 +547,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("local sample.mp4");
         for program in ["ffmpeg", "ffprobe"] {
-            if Request::new(&stop, 6)
-                .run(Command::new(program).arg("-version"), PROBE_BYTES)
-                .is_err()
+            if let Err(err) =
+                Request::new(&stop, 6).run(Command::new(program).arg("-version"), PROBE_BYTES)
             {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "{program} is required in CI: {err}"
+                );
                 return;
             }
         }

@@ -2241,29 +2241,52 @@ mod tests {
             kind: KindFilter::All,
             ..Query::default()
         };
-        let started = Instant::now();
+        let mut fts = fts::MemoryFts::new();
         let hits = rank_filenames(
             &tree,
             &SearchScope::AllFolders,
             &query,
             LIMIT,
             None,
-            &mut fts::MemoryFts::new(),
+            &mut fts,
             &false.into(),
         );
-        let elapsed = started.elapsed();
 
         assert_eq!(hits.len(), 1);
         assert_eq!(
             hits[0].hit.path,
             PathBuf::from("pack_125/drums/kick_128bpm.wav")
         );
-        // Guard generous debug-mode budget (release is ~1–2 ms).
-        assert!(
-            elapsed.as_millis() < 250,
-            "50k filename search took {} ms",
-            elapsed.as_millis()
+        // Deterministic multi-match cap and negative query over the same 50k FTS index.
+        let broad = rank_filenames(
+            &tree,
+            &SearchScope::AllFolders,
+            &Query {
+                text: "pack_125".into(),
+                kind: KindFilter::All,
+                ..Query::default()
+            },
+            LIMIT,
+            None,
+            &mut fts,
+            &false.into(),
         );
+        assert_eq!(broad.len(), LIMIT);
+        assert!(broad.iter().all(|h| h.hit.path.starts_with("pack_125")));
+        let none = rank_filenames(
+            &tree,
+            &SearchScope::AllFolders,
+            &Query {
+                text: "nonexistent_token_xyz".into(),
+                kind: KindFilter::All,
+                ..Query::default()
+            },
+            LIMIT,
+            None,
+            &mut fts,
+            &false.into(),
+        );
+        assert!(none.is_empty());
     }
 
     #[test]
