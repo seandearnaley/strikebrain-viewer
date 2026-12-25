@@ -156,7 +156,10 @@ impl GroupsOnDisk {
             groups = detect_near_duplicates(&on_disk, threshold, stop);
         }
         let mut allocated_bytes = HashMap::new();
+        #[cfg(unix)]
         let mut hardlink_redundant = HashSet::new();
+        #[cfg(not(unix))]
+        let hardlink_redundant = HashSet::new();
         for group in &mut groups {
             if stop.load(Ordering::Relaxed) {
                 break;

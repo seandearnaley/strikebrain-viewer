@@ -38,10 +38,12 @@ fn destination(source: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
 #[cfg(windows)]
 fn same_windows_prefix(source: &Path, target: &Path) -> bool {
     use std::path::{Component, Prefix};
-    let prefix = |path: &Path| match path.components().next() {
-        Some(Component::Prefix(p)) => Some(p.kind()),
-        _ => None,
-    };
+    fn prefix(path: &Path) -> Option<Prefix<'_>> {
+        match path.components().next() {
+            Some(Component::Prefix(p)) => Some(p.kind()),
+            _ => None,
+        }
+    }
     match (prefix(source), prefix(target)) {
         (
             Some(Prefix::Disk(a) | Prefix::VerbatimDisk(a)),
@@ -359,9 +361,10 @@ mod tests {
         let cross_drive = destination(Path::new(r"C:\docs\a.md"), "file:///D:/other.md");
         assert_eq!(cross_drive, None);
         let same_drive = destination(Path::new(r"C:\docs\a.md"), "file:///c:/docs/b.md");
-        assert_eq!(
-            same_drive.map(|(p, _)| p),
-            Some(PathBuf::from(r"c:\docs\b.md"))
+        assert!(
+            same_drive.is_some_and(|(p, _)| {
+                p.to_string_lossy().eq_ignore_ascii_case(r"C:\docs\b.md")
+            })
         );
     }
 }
