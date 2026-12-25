@@ -5,6 +5,8 @@
 
 mod external;
 
+pub(crate) use external::{ToolTimeout, ffmpeg_stamp};
+
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;

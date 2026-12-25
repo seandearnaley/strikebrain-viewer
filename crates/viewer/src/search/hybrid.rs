@@ -3,11 +3,11 @@
 //! two-phase progressive delivery.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -687,7 +687,7 @@ fn algebra_query_vector(
     reason = "scores positive/negative seed sets with optional text anchor and exclusions"
 )]
 fn score_seed_algebra(
-    slab: &VectorSlab,
+    vectors: &MultiRootVectors,
     positives: &[Vec<f32>],
     negatives: &[Vec<f32>],
     text_anchor: Option<&[f32]>,
@@ -696,16 +696,16 @@ fn score_seed_algebra(
     min_score: f32,
     limit: usize,
 ) -> Vec<Hit> {
-    if slab.is_empty() || limit == 0 {
+    if vectors.is_empty() || limit == 0 {
         return Vec::new();
     }
     if positives.len() == 1 && negatives.is_empty() {
-        return slab.rank_similar_excluding(&positives[0], excluded, filter, min_score, limit);
+        return vectors.rank_similar_excluding(&positives[0], excluded, filter, min_score, limit);
     }
     let Some(combined) = combine_rocchio(positives, negatives, text_anchor) else {
         return Vec::new();
     };
-    slab.rank_similar_excluding(&combined, excluded, filter, min_score, limit)
+    vectors.rank_similar_excluding(&combined, excluded, filter, min_score, limit)
 }
 
 /// Executes a zero-re-encode "Find Similar" / multi-seed query directly against
@@ -786,7 +786,7 @@ pub(crate) fn find_similar_cached(
             }
         }
         let hits = score_seed_algebra(
-            &vec_store.slab,
+            &vec_store,
             &positives,
             &negatives,
             None,
@@ -832,49 +832,204 @@ pub(crate) fn find_related_cached(
     super::slab_cache::related_hits(store, profile, roots, target, min_score, limit)
 }
 
-/// Multi-root vector cache backing Phase 2 semantic scoring via [`VectorSlab`].
+struct ScopedSlab {
+    root: PathBuf,
+    scope: Option<PathBuf>,
+    slab: Arc<RwLock<VectorSlab>>,
+}
+
+impl ScopedSlab {
+    fn contains_path(&self, path: &Path) -> bool {
+        self.scope
+            .as_deref()
+            .map_or_else(|| path.starts_with(&self.root), |dir| path.starts_with(dir))
+    }
+
+    fn indexed_count(&self, kind: KindFilter) -> usize {
+        let guard = self.slab.read().unwrap_or_else(PoisonError::into_inner);
+        self.scope.as_deref().map_or_else(
+            || guard.indexed_count(kind),
+            |dir| guard.indexed_count_in_scope(kind, dir),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        let guard = self.slab.read().unwrap_or_else(PoisonError::into_inner);
+        self.scope.as_deref().map_or_else(
+            || guard.is_empty(),
+            |dir| guard.indexed_count_in_scope(KindFilter::All, dir) == 0,
+        )
+    }
+}
+
+/// Multi-root vector view backed directly by shared resident [`VectorSlab`]s.
 struct MultiRootVectors {
-    scopes: Vec<(PathBuf, PathBuf)>,
-    slab: VectorSlab,
+    slabs: Vec<ScopedSlab>,
+    overlay: VectorSlab,
 }
 
 impl MultiRootVectors {
     fn load(store: &Path, profile: ModelProfile, scopes: Vec<(PathBuf, PathBuf)>) -> Result<Self> {
-        let loaded = super::slab_cache::entries_for_scopes(store, profile, &scopes)?;
+        let mut slabs = Vec::with_capacity(scopes.len());
+        for (root, sub_scope) in scopes {
+            let slab = super::slab_cache::get_or_load(store, profile, &root)?;
+            let scope = (sub_scope != root).then_some(sub_scope);
+            slabs.push(ScopedSlab { root, scope, slab });
+        }
         Ok(Self {
-            scopes,
-            slab: VectorSlab::from_entries(loaded),
+            slabs,
+            overlay: VectorSlab::default(),
         })
     }
 
     fn in_scope(&self, path: &Path) -> bool {
-        self.scopes
-            .iter()
-            .any(|(_, sub_scope)| path.starts_with(sub_scope))
+        self.slabs.iter().any(|s| s.contains_path(path))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.overlay.is_empty() && self.slabs.iter().all(ScopedSlab::is_empty)
+    }
+
+    fn len(&self) -> usize {
+        self.indexed_count(KindFilter::All)
     }
 
     fn include(&mut self, delta: Vec<Entry>) {
         for entry in delta {
-            if self.in_scope(&entry.hit.path) {
-                self.slab.upsert(entry);
+            if !self.in_scope(&entry.hit.path) {
+                continue;
+            }
+            let in_shared = self.slabs.iter().any(|s| {
+                s.contains_path(&entry.hit.path)
+                    && s.slab
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .has_current_entry(&entry.hit.path, entry.hit.size, entry.hit.modified)
+            });
+            if in_shared {
+                self.overlay
+                    .remove_paths(std::slice::from_ref(&entry.hit.path));
+            } else {
+                self.overlay.upsert(entry);
             }
         }
     }
 
     fn remove_paths(&mut self, removed: &[PathBuf]) -> bool {
-        self.slab.remove_paths(removed)
+        let removed_overlay = self.overlay.remove_paths(removed);
+        removed_overlay || removed.iter().any(|p| self.in_scope(p))
     }
 
     fn vectors_for(&self, path: &Path) -> Option<Vec<f32>> {
-        self.slab.seed_vectors_for(path)
+        if let Some(vecs) = self.overlay.seed_vectors_for(path) {
+            return Some(vecs);
+        }
+        for scoped in &self.slabs {
+            if scoped.contains_path(path) {
+                let guard = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
+                if let Some(vecs) = guard.seed_vectors_for(path) {
+                    return Some(vecs);
+                }
+            }
+        }
+        None
     }
 
-    const fn indexed_count(&self, kind: KindFilter) -> usize {
-        self.slab.indexed_count(kind)
+    fn indexed_count(&self, kind: KindFilter) -> usize {
+        self.slabs
+            .iter()
+            .map(|s| s.indexed_count(kind))
+            .sum::<usize>()
+            + self.overlay.indexed_count(kind)
+    }
+
+    fn rank_semantic(
+        &self,
+        vector: &[f32],
+        filter: FileFilter,
+        min_score: f32,
+        limit: usize,
+    ) -> Vec<Hit> {
+        if self.slabs.len() == 1 && self.overlay.is_empty() {
+            let scoped = &self.slabs[0];
+            let guard = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
+            return guard
+                .rank_semantic_scored(vector, scoped.scope.as_deref(), filter, min_score, limit)
+                .into_iter()
+                .map(|(_, hit)| hit)
+                .collect();
+        }
+        let mut combined = Vec::new();
+        for scoped in &self.slabs {
+            let guard = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
+            combined.extend(guard.rank_semantic_scored(
+                vector,
+                scoped.scope.as_deref(),
+                filter,
+                min_score,
+                limit,
+            ));
+        }
+        if !self.overlay.is_empty() {
+            combined.extend(
+                self.overlay
+                    .rank_semantic_scored(vector, None, filter, min_score, limit),
+            );
+        }
+        merge_scored_hits(combined, limit)
+    }
+
+    fn rank_similar_excluding(
+        &self,
+        seed_vectors: &[f32],
+        excluded: &[PathBuf],
+        filter: FileFilter,
+        min_score: f32,
+        limit: usize,
+    ) -> Vec<Hit> {
+        if self.slabs.len() == 1 && self.overlay.is_empty() {
+            let scoped = &self.slabs[0];
+            let guard = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
+            return guard
+                .rank_similar_excluding_scored(
+                    seed_vectors,
+                    scoped.scope.as_deref(),
+                    excluded,
+                    filter,
+                    min_score,
+                    limit,
+                )
+                .into_iter()
+                .map(|(_, hit)| hit)
+                .collect();
+        }
+        let mut combined = Vec::new();
+        for scoped in &self.slabs {
+            let guard = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
+            combined.extend(guard.rank_similar_excluding_scored(
+                seed_vectors,
+                scoped.scope.as_deref(),
+                excluded,
+                filter,
+                min_score,
+                limit,
+            ));
+        }
+        if !self.overlay.is_empty() {
+            combined.extend(self.overlay.rank_similar_excluding_scored(
+                seed_vectors,
+                None,
+                excluded,
+                filter,
+                min_score,
+                limit,
+            ));
+        }
+        merge_scored_hits(combined, limit)
     }
 
     fn rank_text(&self, vector: &[f32], query: &Query) -> Vec<Hit> {
-        self.slab.rank_semantic(
+        self.rank_semantic(
             vector,
             FileFilter::new(query.kind, query.options),
             query.options.sensitivity.semantic_min_score(),
@@ -886,6 +1041,21 @@ impl MultiRootVectors {
                 .max(SIGNAL_LIMIT),
         )
     }
+}
+
+fn merge_scored_hits(mut combined: Vec<(f32, Hit)>, limit: usize) -> Vec<Hit> {
+    combined.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    let mut seen = HashSet::with_capacity(combined.len().min(limit));
+    let mut out = Vec::with_capacity(combined.len().min(limit));
+    for (_, hit) in combined {
+        if seen.insert(hit.path.clone()) {
+            out.push(hit);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Parameters for a two-phase progressive multi-root hybrid search session.
@@ -1157,7 +1327,7 @@ impl HybridSession {
         let text_anchor = self.text_vector(query);
         let filter = FileFilter::new(query.kind, query.options);
         let similar_hits = score_seed_algebra(
-            &vec_store.slab,
+            vec_store,
             positives,
             negatives,
             text_anchor,
@@ -1168,7 +1338,7 @@ impl HybridSession {
         );
         let mut text_semantic = Vec::new();
         if let Some(vector) = text_anchor.filter(|_| !positives.is_empty()) {
-            text_semantic = vec_store.slab.rank_semantic(
+            text_semantic = vec_store.rank_semantic(
                 vector,
                 filter,
                 query.options.sensitivity.semantic_min_score(),
@@ -1486,7 +1656,7 @@ impl HybridSession {
         let semantic = semantic_hits.len();
         let (fused, capped) = self.fuse_with_lexical(query, semantic_hits);
         let indexed = vec_store.indexed_count(query.kind);
-        let entries_len = vec_store.slab.len();
+        let entries_len = vec_store.len();
         let query_vector = text_vector.map(Arc::from);
         let out = Results {
             query: query.clone(),
@@ -1655,7 +1825,7 @@ impl HybridSession {
     fn awaits_encoding(&self, query: &Query) -> bool {
         self.wants_text_vector(query)
             && self.text_vector(query).is_none()
-            && self.vectors.as_ref().is_some_and(|v| !v.slab.is_empty())
+            && self.vectors.as_ref().is_some_and(|v| !v.is_empty())
     }
 
     /// Answers `query`, then whatever `commands` asks for, until its sender
@@ -2151,8 +2321,12 @@ mod tests {
         let drop_a = root.join("drop_a.png");
         let added = root.join("added.md");
         let mut store = MultiRootVectors {
-            scopes: vec![(root.clone(), root)],
-            slab: VectorSlab::from_entries([
+            slabs: vec![ScopedSlab {
+                root,
+                scope: None,
+                slab: Arc::new(RwLock::new(VectorSlab::default())),
+            }],
+            overlay: VectorSlab::from_entries([
                 Entry {
                     hit: make_hit(keep.to_str().unwrap(), false),
                     vectors: unit_f16(0),
@@ -2173,14 +2347,13 @@ mod tests {
         assert_eq!(store.indexed_count(KindFilter::All), 3);
         assert_eq!(store.indexed_count(KindFilter::Images), 1);
 
-        // Removing `drop_a` via incremental delta updates entries, positions, and image count in O(1).
         assert!(store.remove_paths(std::slice::from_ref(&drop_a)));
         assert_eq!(store.indexed_count(KindFilter::All), 2);
         assert_eq!(store.indexed_count(KindFilter::Images), 0);
         assert_eq!(store.indexed_count(KindFilter::Text), 2);
-        assert!(!store.slab.contains_path(&drop_a));
-        assert!(store.slab.contains_path(&added));
-        assert!(store.slab.contains_path(&keep));
+        assert!(!store.overlay.contains_path(&drop_a));
+        assert!(store.overlay.contains_path(&added));
+        assert!(store.overlay.contains_path(&keep));
     }
 
     #[test]
@@ -3244,5 +3417,109 @@ mod tests {
         .unwrap()
         .hits;
         assert!(semantic_only.is_empty());
+    }
+
+    #[test]
+    fn multi_root_vectors_shares_resident_slabs_and_matches_combined_ranking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root_a = tmp.path().join("alpha");
+        let root_b = tmp.path().join("beta");
+        std::fs::create_dir_all(root_a.join("keep")).unwrap();
+        std::fs::create_dir_all(root_a.join("skip")).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        let a_keep = root_a.join("keep/a.txt");
+        let a_skip = root_a.join("skip/s.txt");
+        let b_top = root_b.join("b.txt");
+        for p in [&a_keep, &a_skip, &b_top] {
+            std::fs::write(p, "text").unwrap();
+        }
+        let profile = ModelProfile::BalancedQ8;
+        crate::search::seed_vectors_for_test(
+            &store,
+            &root_a,
+            &[
+                (a_keep.as_path(), blend_vec(0, 1, 0.85), Vec::new()),
+                (a_skip.as_path(), blend_vec(0, 1, 0.99), Vec::new()),
+            ],
+        )
+        .unwrap();
+        crate::search::seed_vectors_for_test(
+            &store,
+            &root_b,
+            &[(b_top.as_path(), blend_vec(0, 1, 0.92), Vec::new())],
+        )
+        .unwrap();
+
+        let cached_a = super::super::slab_cache::get_or_load(&store, profile, &root_a).unwrap();
+        let cached_b = super::super::slab_cache::get_or_load(&store, profile, &root_b).unwrap();
+
+        let all = MultiRootVectors::load(
+            &store,
+            profile,
+            vec![
+                (root_a.clone(), root_a.clone()),
+                (root_b.clone(), root_b.clone()),
+            ],
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&all.slabs[0].slab, &cached_a));
+        assert!(Arc::ptr_eq(&all.slabs[1].slab, &cached_b));
+        assert!(all.overlay.is_empty());
+        assert_eq!(all.indexed_count(KindFilter::All), 3);
+
+        let q = Query {
+            text: "q".into(),
+            ..Query::default()
+        };
+        let ranked_all: Vec<_> = all
+            .rank_text(&unit_vec(0), &q)
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        assert_eq!(
+            ranked_all,
+            vec![a_skip.clone(), b_top.clone(), a_keep.clone()]
+        );
+
+        let scoped =
+            MultiRootVectors::load(&store, profile, vec![(root_a.clone(), root_a.join("keep"))])
+                .unwrap();
+        assert!(Arc::ptr_eq(&scoped.slabs[0].slab, &cached_a));
+        assert_eq!(scoped.indexed_count(KindFilter::All), 1);
+        let ranked_scoped: Vec<_> = scoped
+            .rank_text(&unit_vec(0), &q)
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        assert_eq!(ranked_scoped, vec![a_keep.clone()]);
+
+        let mut live = all;
+        let fresh = root_b.join("c.txt");
+        std::fs::write(&fresh, "new").unwrap();
+        let entry = Entry {
+            hit: Hit {
+                path: fresh.clone(),
+                kind: MediaKind::Text,
+                size: 3,
+                modified: 42,
+                provenance: MatchProvenance::default(),
+                snippet: None,
+                span: None,
+            },
+            vectors: unit_f16(0),
+            spans: Vec::new(),
+        };
+        super::super::slab_cache::record_commits(
+            &store,
+            profile,
+            &root_b,
+            std::slice::from_ref(&entry),
+        );
+        live.include(vec![entry]);
+        assert!(live.overlay.is_empty());
+        assert_eq!(live.indexed_count(KindFilter::All), 4);
+        assert!(live.remove_paths(std::slice::from_ref(&fresh)));
     }
 }

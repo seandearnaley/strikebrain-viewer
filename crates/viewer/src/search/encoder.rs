@@ -187,6 +187,18 @@ impl std::error::Error for Undecodable {
     }
 }
 
+fn classify_video_decode_error(err: anyhow::Error, cancel: &AtomicBool) -> anyhow::Error {
+    if cancel.load(Ordering::Relaxed)
+        || err
+            .chain()
+            .any(|cause| cause.is::<crate::video::ToolTimeout>() || is_read_failure(cause))
+    {
+        err
+    } else {
+        Undecodable::mark(err)
+    }
+}
+
 fn is_read_failure(cause: &(dyn std::error::Error + 'static)) -> bool {
     let read = match cause.downcast_ref::<SymphoniaError>() {
         Some(SymphoniaError::IoError(error)) => Some(error),
@@ -1612,10 +1624,15 @@ fn encode_video_file(
     log: &super::Journal,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<EncodedFile> {
-    let (file, cache) = source.into_parts();
+    let (mut file, cache) = source.into_parts();
+    fail_if_unreadable(&mut file).context("Read video file")?;
     let (meta, frames) =
-        crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)?;
-    ensure!(!frames.is_empty(), "No decodable frames in video");
+        crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)
+            .map_err(|err| classify_video_decode_error(err, cancel))?;
+    ensure!(
+        !frames.is_empty(),
+        Undecodable::because("No decodable frames in video")
+    );
 
     let (soundtrack, audio_windows) = video_audio_windows(
         file,

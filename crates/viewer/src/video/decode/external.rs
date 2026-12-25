@@ -1,8 +1,9 @@
 //! Optional local media tools. Each request shares one deadline across
 //! metadata probing and all sampled frames, including separate long seeks.
 
+use std::fmt;
 use std::io::{self, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -10,39 +11,66 @@ use std::time::{Duration, Instant};
 
 static LEGACY_VSYNC: AtomicBool = AtomicBool::new(false);
 
-fn resolve_media_tool(name: &'static str) -> &'static Path {
-    #[cfg(target_os = "macos")]
-    {
-        use std::path::PathBuf;
-        use std::sync::OnceLock;
-        static FFMPEG_BIN: OnceLock<PathBuf> = OnceLock::new();
-        static FFPROBE_BIN: OnceLock<PathBuf> = OnceLock::new();
-        let slot = if name == "ffprobe" {
-            &FFPROBE_BIN
-        } else {
-            &FFMPEG_BIN
-        };
-        slot.get_or_init(|| {
-            if let Some(path_var) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&path_var) {
-                    let cand = dir.join(name);
-                    if cand.is_file() {
-                        return cand;
-                    }
-                }
-            }
-            for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-                let cand = Path::new(dir).join(name);
-                if cand.is_file() {
-                    return cand;
-                }
-            }
-            PathBuf::from(name)
-        })
-        .as_path()
+#[derive(Debug)]
+pub(crate) struct ToolTimeout;
+
+impl fmt::Display for ToolTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Media tool timed out")
     }
-    #[cfg(not(target_os = "macos"))]
-    Path::new(name)
+}
+
+impl std::error::Error for ToolTimeout {}
+
+#[derive(Debug)]
+struct ToolMissing(String);
+
+impl fmt::Display for ToolMissing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Media tool not found: {}", self.0)
+    }
+}
+
+impl std::error::Error for ToolMissing {}
+
+fn find_media_tool(name: &str) -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(&exe);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let cand = Path::new(dir).join(&exe);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Size and mtime of the installed `ffmpeg` binary, used to retry cached video failures on install or upgrade.
+pub(crate) fn ffmpeg_stamp() -> Option<(u64, i64)> {
+    let path = find_media_tool("ffmpeg")?;
+    let meta = std::fs::metadata(path).ok()?;
+    let secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    Some((meta.len(), secs))
+}
+
+fn resolve_media_tool(name: &'static str) -> PathBuf {
+    find_media_tool(name).unwrap_or_else(|| PathBuf::from(name))
 }
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -85,7 +113,7 @@ impl<'a> Request<'a> {
         );
         self.deadline
             .checked_duration_since(Instant::now())
-            .context("Media tool timed out")
+            .ok_or_else(|| anyhow::Error::new(ToolTimeout))
     }
 
     pub(super) fn run(&self, command: &mut Command, limit: usize) -> Result<Vec<u8>> {
@@ -97,7 +125,16 @@ impl<'a> Request<'a> {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    anyhow::Error::new(ToolMissing(
+                        command.get_program().to_string_lossy().into_owned(),
+                    ))
+                } else {
+                    err.into()
+                }
+            })?;
         self.finish(&mut child, limit)
     }
 

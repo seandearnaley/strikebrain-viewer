@@ -53,17 +53,16 @@ pub(super) struct CheckPolicy {
     pub media_vectors_enabled: bool,
     pub image_vision_tokens: usize,
     pub video_vision_tokens: usize,
+    pub ffmpeg_stamp: Option<(u64, i64)>,
 }
 
 impl CheckPolicy {
-    pub(super) const fn from_settings(
-        settings: SearchSettings,
-        media_vectors_enabled: bool,
-    ) -> Self {
+    pub(super) fn from_settings(settings: SearchSettings, media_vectors_enabled: bool) -> Self {
         Self {
             media_vectors_enabled,
             image_vision_tokens: settings.vision_detail.max_tokens(),
             video_vision_tokens: settings.vision_detail.video_max_tokens(),
+            ffmpeg_stamp: crate::video::ffmpeg_stamp(),
         }
     }
 
@@ -90,7 +89,18 @@ impl Default for CheckPolicy {
             media_vectors_enabled: false,
             image_vision_tokens: VisionDetail::default().max_tokens(),
             video_vision_tokens: VisionDetail::default().video_max_tokens(),
+            ffmpeg_stamp: None,
         }
+    }
+}
+
+fn failure_version(kind: MediaKind, ffmpeg_stamp: Option<(u64, i64)>) -> String {
+    if kind != MediaKind::Video {
+        return APP_VERSION.to_owned();
+    }
+    match ffmpeg_stamp {
+        Some((len, mtime)) => format!("{APP_VERSION}+ffmpeg:{len}:{mtime}"),
+        None => format!("{APP_VERSION}-noffmpeg"),
     }
 }
 
@@ -391,7 +401,7 @@ impl Index {
 
     /// Preloads all cached file stamps and lexical metadata rows into RAM in
     /// one sequential scan so warm re-index passes avoid per-file SQLite queries.
-    pub(super) fn preload_warm(&self) -> Result<WarmSnapshot> {
+    pub(super) fn preload_warm(&self, ffmpeg_stamp: Option<(u64, i64)>) -> Result<WarmSnapshot> {
         let mut files = HashMap::new();
         {
             let mut stmt = self.db.prepare(
@@ -426,11 +436,14 @@ impl Index {
             }
         }
         let mut failed_files = HashMap::new();
+        let video_ver = failure_version(MediaKind::Video, ffmpeg_stamp);
         {
             let mut stmt = self.db.prepare(
-                "SELECT path, size, mtime, media_kind, reason FROM failed_files WHERE app_version = ?",
+                "SELECT path, size, mtime, media_kind, reason FROM failed_files
+                 WHERE (media_kind != ?1 AND app_version = ?2)
+                    OR (media_kind = ?1 AND app_version = ?3)",
             )?;
-            let mut rows = stmt.query([APP_VERSION])?;
+            let mut rows = stmt.query(params![MediaKind::Video as i64, APP_VERSION, video_ver])?;
             while let Some(row) = rows.next()? {
                 let key: String = row.get(0)?;
                 failed_files.insert(key, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
@@ -736,7 +749,13 @@ impl Index {
         })
     }
 
-    pub(super) fn record_failure(&self, path: &Path, kind: MediaKind, reason: &str) -> Result<()> {
+    pub(super) fn record_failure(
+        &self,
+        path: &Path,
+        kind: MediaKind,
+        reason: &str,
+        ffmpeg_stamp: Option<(u64, i64)>,
+    ) -> Result<()> {
         let Some(key) = path.strip_prefix(&self.root)?.to_str() else {
             return Ok(());
         };
@@ -765,11 +784,12 @@ impl Index {
         } else {
             reason
         };
+        let version = failure_version(kind, ffmpeg_stamp);
         self.db
             .prepare_cached(
                 "INSERT OR REPLACE INTO failed_files(path, size, mtime, media_kind, reason, app_version) VALUES(?,?,?,?,?,?)",
             )?
-            .execute(params![key, size, stamp, kind as i64, clipped, APP_VERSION])?;
+            .execute(params![key, size, stamp, kind as i64, clipped, version])?;
         self.db
             .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
             .execute([key])?;
@@ -2303,7 +2323,7 @@ mod library_tests {
                     .unwrap();
             }
             let mut index = Index::open(&store, profile, &root).unwrap();
-            let warm = index.preload_warm().unwrap();
+            let warm = index.preload_warm(None).unwrap();
             assert!(matches!(
                 index
                     .probe_file(&path, MediaKind::Video, policy, &warm)
@@ -2428,16 +2448,19 @@ mod library_tests {
             media_vectors_enabled: true,
             image_vision_tokens: VisionDetail::Balanced.max_tokens(),
             video_vision_tokens: VisionDetail::Balanced.video_max_tokens(),
+            ..CheckPolicy::default()
         };
         let detailed = CheckPolicy {
             media_vectors_enabled: true,
             image_vision_tokens: VisionDetail::Detailed.max_tokens(),
             video_vision_tokens: VisionDetail::Detailed.video_max_tokens(),
+            ..CheckPolicy::default()
         };
         let fast = CheckPolicy {
             media_vectors_enabled: true,
             image_vision_tokens: VisionDetail::Fast.max_tokens(),
             video_vision_tokens: VisionDetail::Fast.video_max_tokens(),
+            ..CheckPolicy::default()
         };
 
         let mut db = Index::open(&store, profile, &root).unwrap();
@@ -2467,7 +2490,7 @@ mod library_tests {
         // Switching Balanced (140t) -> Detailed (280t) invalidates ONLY photos;
         // text and video (which stays at 140t) remain warm cache hits.
         let mut db = Index::open(&store, profile, &root).unwrap();
-        let warm = db.preload_warm().unwrap();
+        let warm = db.preload_warm(None).unwrap();
         assert!(matches!(
             db.probe_file(&note, MediaKind::Text, detailed, &warm)
                 .unwrap(),
@@ -2512,14 +2535,14 @@ mod library_tests {
         let profile = ModelProfile::BalancedQ8;
         let policy = CheckPolicy::default();
         let probe = |db: &mut Index| {
-            let warm = db.preload_warm().unwrap();
+            let warm = db.preload_warm(policy.ffmpeg_stamp).unwrap();
             db.probe_file(&broken, MediaKind::Image, policy, &warm)
                 .unwrap()
         };
         let mut db = Index::open(&store, profile, &root).unwrap();
         assert!(matches!(probe(&mut db), ProbeOutcome::NeedsEncode(_)));
         db.begin_batch().unwrap();
-        db.record_failure(&broken, MediaKind::Image, "invalid png header")
+        db.record_failure(&broken, MediaKind::Image, "invalid png header", None)
             .unwrap();
         db.commit_batch().unwrap();
         drop(db);
@@ -2536,10 +2559,73 @@ mod library_tests {
             matches!(probe(&mut db), ProbeOutcome::NeedsEncode(_)),
             "another build may decode it"
         );
-        db.record_failure(&broken, MediaKind::Image, "invalid png header")
+        db.record_failure(&broken, MediaKind::Image, "invalid png header", None)
             .unwrap();
 
         fs::write(&broken, b"replaced with longer valid bytes").unwrap();
         assert!(matches!(probe(&mut db), ProbeOutcome::NeedsEncode(_)));
+    }
+
+    #[test]
+    fn video_failures_cache_until_ffmpeg_changes_or_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("lib");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mkv");
+        fs::write(&clip, b"corrupt video bytes").unwrap();
+
+        let profile = ModelProfile::BalancedQ8;
+        let mut db = Index::open(&store, profile, &root).unwrap();
+
+        db.record_failure(&clip, MediaKind::Video, "unsupported codec", None)
+            .unwrap();
+        let no_ffmpeg = CheckPolicy {
+            ffmpeg_stamp: None,
+            ..CheckPolicy::default()
+        };
+        let warm_none = db.preload_warm(None).unwrap();
+        assert!(matches!(
+            db.probe_file(&clip, MediaKind::Video, no_ffmpeg, &warm_none)
+                .unwrap(),
+            ProbeOutcome::CachedFailure(ref r) if r == "unsupported codec"
+        ));
+
+        let installed = Some((1_000_000, 1_700_000_000));
+        let with_ffmpeg = CheckPolicy {
+            ffmpeg_stamp: installed,
+            ..CheckPolicy::default()
+        };
+        let warm_installed = db.preload_warm(installed).unwrap();
+        assert!(matches!(
+            db.probe_file(&clip, MediaKind::Video, with_ffmpeg, &warm_installed)
+                .unwrap(),
+            ProbeOutcome::NeedsEncode(_)
+        ));
+
+        db.record_failure(&clip, MediaKind::Video, "corrupt stream", installed)
+            .unwrap();
+        let warm_installed = db.preload_warm(installed).unwrap();
+        assert!(matches!(
+            db.probe_file(&clip, MediaKind::Video, with_ffmpeg, &warm_installed)
+                .unwrap(),
+            ProbeOutcome::CachedFailure(ref r) if r == "corrupt stream"
+        ));
+
+        let upgraded = Some((1_100_000, 1_750_000_000));
+        let warm_upgraded = db.preload_warm(upgraded).unwrap();
+        assert!(matches!(
+            db.probe_file(
+                &clip,
+                MediaKind::Video,
+                CheckPolicy {
+                    ffmpeg_stamp: upgraded,
+                    ..CheckPolicy::default()
+                },
+                &warm_upgraded
+            )
+            .unwrap(),
+            ProbeOutcome::NeedsEncode(_)
+        ));
     }
 }

@@ -46,11 +46,78 @@ const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "mkv", "webm", "m4v"];
 /// (`Cargo.lock` is text). Extensions that are often text, such as `obj`
 /// (Wavefront meshes) and `dat`, are left to the NUL test in [`viewer_for`].
 const BINARY_EXTENSIONS: &[&str] = &[
-    "7z", "a", "arw", "avi", "avif", "bin", "br", "bz2", "class", "cr2", "db", "dll", "dmg", "dng",
-    "doc", "docx", "dylib", "eot", "exe", "flv", "gz", "heic", "heif", "iso", "jar", "lz4", "lzma",
-    "nef", "o", "odp", "ods", "odt", "otf", "pdf", "ppt", "pptx", "psd", "pyc", "rar", "raw", "so",
-    "sqlite", "sqlite3", "tar", "tgz", "ttf", "war", "wasm", "wma", "wmv", "woff", "woff2", "xcf",
-    "xls", "xlsx", "xz", "zip", "zst",
+    "7z",
+    "a",
+    "appimage",
+    "arw",
+    "avi",
+    "avif",
+    "bin",
+    "br",
+    "bz2",
+    "class",
+    "cr2",
+    "cr3",
+    "db",
+    "deb",
+    "dll",
+    "dmg",
+    "dng",
+    "doc",
+    "docx",
+    "dylib",
+    "eot",
+    "exe",
+    "flv",
+    "gguf",
+    "gz",
+    "heic",
+    "heif",
+    "iso",
+    "jar",
+    "lz4",
+    "lzma",
+    "msi",
+    "nef",
+    "o",
+    "odp",
+    "ods",
+    "odt",
+    "onnx",
+    "orf",
+    "otf",
+    "parquet",
+    "pdf",
+    "pef",
+    "pkg",
+    "ppt",
+    "pptx",
+    "psd",
+    "pyc",
+    "raf",
+    "rar",
+    "raw",
+    "rpm",
+    "rw2",
+    "safetensors",
+    "so",
+    "sqlite",
+    "sqlite3",
+    "tar",
+    "tgz",
+    "ttf",
+    "war",
+    "wasm",
+    "wma",
+    "wmv",
+    "woff",
+    "woff2",
+    "xcf",
+    "xls",
+    "xlsx",
+    "xz",
+    "zip",
+    "zst",
 ];
 
 /// How many bytes of a file's start [`viewer_for`] expects.
@@ -85,7 +152,9 @@ pub fn is_binary_extension(ext: &str) -> bool {
         .any(|e| e.eq_ignore_ascii_case(ext))
 }
 
-const CAMERA_RAW_EXTENSIONS: [&str; 5] = ["arw", "cr2", "dng", "nef", "raw"];
+const CAMERA_RAW_EXTENSIONS: [&str; 10] = [
+    "arw", "cr2", "cr3", "dng", "nef", "orf", "pef", "raf", "raw", "rw2",
+];
 
 fn is_camera_raw_extension(ext: &str) -> bool {
     CAMERA_RAW_EXTENSIONS
@@ -282,6 +351,27 @@ mod tests {
         assert_eq!(viewer_for("paper.pdf", b"%PDF-1.7"), Viewer::Unsupported);
         assert_eq!(viewer_for("archive.tar.GZ", TEXT), Viewer::Unsupported);
         assert_eq!(viewer_for("legacy.avi", b""), Viewer::Unsupported);
+        for ext in [
+            "appimage",
+            "cr3",
+            "deb",
+            "gguf",
+            "msi",
+            "onnx",
+            "orf",
+            "parquet",
+            "pef",
+            "pkg",
+            "raf",
+            "rpm",
+            "rw2",
+            "safetensors",
+        ] {
+            assert!(is_binary_extension(ext), "{ext}");
+            assert!(!KindFilter::Text.passes(ext), "{ext}");
+            assert_eq!(viewer_for(&format!("item.{ext}"), b""), Viewer::Unsupported);
+        }
+        assert!(BINARY_EXTENSIONS.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]
@@ -371,7 +461,9 @@ mod tests {
 
     #[test]
     fn camera_raw_extensions_win_over_tiff_header() {
-        for ext in ["dng", "DNG", "cr2", "nef", "arw", "raw"] {
+        for ext in [
+            "dng", "DNG", "cr2", "cr3", "nef", "arw", "orf", "pef", "raf", "raw", "rw2",
+        ] {
             assert_eq!(
                 viewer_for(&format!("shot.{ext}"), b"II*\0\x08\0\0\0"),
                 Viewer::Unsupported,
