@@ -70,10 +70,7 @@ const MAX_NESTED_TILES: usize = 12;
 /// Computes a squarified treemap of `root`'s children within `width x height`.
 /// Large directories are subdivided one level deeper so internal space hogs show immediately.
 /// All positive-size children are accounted for without distorting tile areas.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "shares convert f64 ratios to f32 display proportions"
-)]
+#[cfg(test)]
 pub(super) fn layout(
     report: &StorageReport,
     slice: &StorageSlice,
@@ -82,10 +79,27 @@ pub(super) fn layout(
     width: f32,
     height: f32,
 ) -> Vec<TreemapRect> {
+    let sorted = slice.children_sorted(report, root, metric);
+    layout_with_children(report, slice, root, &sorted, metric, width, height)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "shares convert f64 ratios to f32 display proportions"
+)]
+pub(super) fn layout_with_children(
+    report: &StorageReport,
+    slice: &StorageSlice,
+    root: StorageId,
+    sorted_children: &[StorageId],
+    metric: SizeMetric,
+    width: f32,
+    height: f32,
+) -> Vec<TreemapRect> {
     if width <= 1.0 || height <= 1.0 {
         return Vec::new();
     }
-    let items = capped_items(report, slice, root, metric, MAX_TILES);
+    let items = capped_items_from(report, slice, root, sorted_children, metric, MAX_TILES);
     if items.is_empty() {
         return Vec::new();
     }
@@ -158,10 +172,6 @@ pub(super) fn layout(
 /// Collects positive-size children of `parent`, keeping at most `cap` tiles and
 /// folding any overflow into one [`TreemapTarget::Others`] tile so total weight
 /// is strictly conserved.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "byte counts are converted to floating point only for proportional pixel layout"
-)]
 fn capped_items(
     report: &StorageReport,
     slice: &StorageSlice,
@@ -169,9 +179,25 @@ fn capped_items(
     metric: SizeMetric,
     cap: usize,
 ) -> Vec<Item> {
-    let positive: Vec<(StorageId, u64)> = slice
-        .children_sorted(report, parent, metric)
-        .into_iter()
+    let sorted = slice.children_sorted(report, parent, metric);
+    capped_items_from(report, slice, parent, &sorted, metric, cap)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "byte counts are converted to floating point only for proportional pixel layout"
+)]
+fn capped_items_from(
+    report: &StorageReport,
+    slice: &StorageSlice,
+    parent: StorageId,
+    sorted_children: &[StorageId],
+    metric: SizeMetric,
+    cap: usize,
+) -> Vec<Item> {
+    let positive: Vec<(StorageId, u64)> = sorted_children
+        .iter()
+        .copied()
         .filter_map(|id| {
             let bytes = slice.size(report, id).get(metric);
             (bytes > 0).then_some((id, bytes))

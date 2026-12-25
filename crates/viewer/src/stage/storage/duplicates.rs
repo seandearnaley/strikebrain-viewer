@@ -946,8 +946,10 @@ impl StorageView {
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let summary_text: SharedString = format!(
-            "{group_count} {} · {redundant_count} redundant · {} reclaimable",
+            "{} {} · {} redundant · {} reclaimable",
+            crate::explorer_panel::grouped(group_count),
             if group_count == 1 { "group" } else { "groups" },
+            crate::explorer_panel::grouped(redundant_count),
             format_size(reclaimable),
         )
         .into();

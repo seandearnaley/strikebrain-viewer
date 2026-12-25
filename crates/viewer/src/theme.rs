@@ -194,6 +194,10 @@ pub(crate) const fn presentation_backdrop() -> Hsla {
     gpui_kit::black()
 }
 
+pub(crate) fn popover_shadow_ink(alpha: f32) -> Hsla {
+    gpui_kit::black().opacity(alpha)
+}
+
 /// The primary button: white text on primary blue at 4.5:1 or more. Dark
 /// mode's primary is too light for white text (3.7:1), so its buttons take
 /// light mode's blue, a step darker on hover and press.

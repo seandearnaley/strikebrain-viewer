@@ -320,6 +320,7 @@ impl StorageView {
             return;
         }
         if !was.is_some_and(|was| key.is_newer(was)) {
+            self.topics.forget_tiles();
             self.topics.indexed = None;
             self.topics.selected_topic = 0;
             self.topics.hovered_topic = None;
@@ -651,7 +652,7 @@ fn topic_tile_meta(tile: &TopicTile, pct: f32) -> SharedString {
             "{} · {:.1}% · {} {}",
             format_size(tile.bytes),
             pct,
-            tile.file_count,
+            crate::explorer_panel::grouped(tile.file_count),
             if tile.file_count == 1 {
                 "file"
             } else {

@@ -626,7 +626,7 @@ pub(crate) fn topic_header(
                 .font_features(TABULAR_FIGURES.clone())
                 .text_size(px(10.))
                 .text_color(ink)
-                .child(topic.items.len().to_string()),
+                .child(crate::explorer_panel::grouped(topic.items.len())),
         )
         .into_any_element()
 }

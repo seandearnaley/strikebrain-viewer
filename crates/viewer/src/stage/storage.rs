@@ -156,7 +156,7 @@ impl IndexedFiles {
                 && folder::names_pass(&query, roots, &item.path)
                 && self
                     .bucket
-                    .is_none_or(|wanted| bucket_of_path(report, &item.path) == wanted)
+                    .is_none_or(|wanted| bucket_of_path(report, &self.root, &item.path) == wanted)
         });
         if files.is_empty() {
             return Err(NoFiles::NoneMatch);
@@ -165,7 +165,7 @@ impl IndexedFiles {
     }
 }
 
-fn bucket_of_path(report: Option<&StorageReport>, path: &Path) -> HiddenBucket {
+fn bucket_of_path(report: Option<&StorageReport>, root: &Path, path: &Path) -> HiddenBucket {
     if let Some(report) = report {
         if let Some(id) = report.node_for_abs(path) {
             return report.node(id).flags.bucket();
@@ -180,13 +180,20 @@ fn bucket_of_path(report: Option<&StorageReport>, path: &Path) -> HiddenBucket {
             }
         }
     }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if name == ".git" {
-        HiddenBucket::Git
-    } else if name.starts_with('.') {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut dotfile = false;
+    for component in rel.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            continue;
+        };
+        if name == ".git" {
+            return HiddenBucket::Git;
+        }
+        if name.starts_with('.') && name != "." && name != ".." {
+            dotfile = true;
+        }
+    }
+    if dotfile {
         HiddenBucket::Dotfile
     } else {
         HiddenBucket::Visible
@@ -1093,7 +1100,8 @@ impl StorageView {
         if self.shown.is_none() {
             return;
         }
-        let len = self.rows().len();
+        let rows = self.rows();
+        let len = rows.len();
         if len == 0 {
             self.focused_index = None;
             return;
@@ -1110,7 +1118,12 @@ impl StorageView {
             StorageTab::Charts => {
                 self.breakdown_scroll
                     .scroll_to_item(next, ScrollStrategy::Nearest);
-                self.sync_hover_to_focus();
+                if self.shows_breakdown() {
+                    self.hovered = match rows.get(next) {
+                        Some(Row::Node(id)) => Some(*id),
+                        _ => None,
+                    };
+                }
             }
             StorageTab::Extensions => {
                 self.ext_scroll
@@ -1854,11 +1867,15 @@ impl StorageView {
                 let _alive = entity.update(cx, |this, cx| this.jump_breakdown_tail(ix, cx));
             })
         };
+        let children: Arc<[StorageId]> = slice
+            .children_sorted(report, self.selected, self.metric)
+            .into();
         let viz = match self.chart_mode {
             ChartMode::Treemap => div().size_full().p_2().flex().child(charts::render_treemap(
                 self.state.clone(),
                 Arc::clone(report),
                 Arc::clone(slice),
+                Arc::clone(&children),
                 self.selected,
                 self.metric,
                 self.hovered,
@@ -1887,9 +1904,6 @@ impl StorageView {
                 cx,
             )),
         };
-        let children: Arc<[StorageId]> = slice
-            .children_sorted(report, self.selected, self.metric)
-            .into();
         let breakdown = charts::render_breakdown_list(
             self.state.clone(),
             Arc::clone(report),
@@ -3497,5 +3511,22 @@ mod tests {
             storage.open_focused(cx);
         });
         assert_eq!(dashboard.folder(cx), "", "still the whole folder");
+    }
+
+    #[test]
+    fn bucket_of_path_detects_git_and_dot_ancestors_without_report() {
+        let root = Path::new("/tmp/project");
+        assert_eq!(
+            bucket_of_path(None, root, Path::new("/tmp/project/.git/objects/aa")),
+            HiddenBucket::Git
+        );
+        assert_eq!(
+            bucket_of_path(None, root, Path::new("/tmp/project/.cache/thumbs/a.png")),
+            HiddenBucket::Dotfile
+        );
+        assert_eq!(
+            bucket_of_path(None, root, Path::new("/tmp/project/src/main.rs")),
+            HiddenBucket::Visible
+        );
     }
 }
