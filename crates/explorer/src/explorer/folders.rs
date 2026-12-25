@@ -65,11 +65,7 @@ impl Explorer {
         current: Option<HeldNode>,
     ) -> Result<(IdMap, Option<HeldNode>), TreeError> {
         let (plan, carried) = self.plan(folder, Place::At(at));
-        let (map, current, added) = self.rejoin(&plan, Some(folder), carried, current)?;
-        if let Some(added) = added {
-            self.expanded.insert(added.index());
-            self.rebuild_rows();
-        }
+        let (map, current) = self.rejoin(&plan, Some(folder), carried, current, true)?;
         Ok((map, current))
     }
 
@@ -92,7 +88,7 @@ impl Explorer {
         current: Option<HeldNode>,
     ) -> Result<(IdMap, Option<HeldNode>), TreeError> {
         let (plan, carried) = self.plan(folder, Place::For(top.detach()));
-        let (map, current, _) = self.rejoin(&plan, Some(folder), carried, current)?;
+        let (map, current) = self.rejoin(&plan, Some(folder), carried, current, false)?;
         Ok((map, current))
     }
 
@@ -147,8 +143,8 @@ impl Explorer {
         plan: &[Source],
         current: Option<HeldNode>,
     ) -> (IdMap, Option<HeldNode>) {
-        let (map, current, _) = self
-            .rejoin(plan, None, Vec::new(), current)
+        let (map, current) = self
+            .rejoin(plan, None, Vec::new(), current, false)
             .expect("fewer nodes than the tree on view fit");
         (map, current)
     }
@@ -215,7 +211,8 @@ impl Explorer {
         scanned: Option<&Tree>,
         carried: Vec<(NodeId, NodeId)>,
         current: Option<HeldNode>,
-    ) -> Result<(IdMap, Option<HeldNode>, Option<NodeId<'static>>), TreeError> {
+        expand_added: bool,
+    ) -> Result<(IdMap, Option<HeldNode>), TreeError> {
         let parts: Vec<(&Tree, NodeId)> = plan
             .iter()
             .filter_map(|source| match *source {
@@ -242,8 +239,9 @@ impl Explorer {
         let current = current
             .and_then(|current| self.carry_current(&map, current))
             .map(|current| tree.hold(current));
-        self.install_tree(Arc::new(tree), &map);
-        Ok((map, current, added))
+        let extra_expanded = expand_added.then_some(added).flatten().map(NodeId::index);
+        self.install_tree(Arc::new(tree), &map, extra_expanded);
+        Ok((map, current))
     }
 }
 

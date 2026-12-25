@@ -168,6 +168,7 @@ pub(super) fn render_treemap(
     state: Entity<AppState>,
     report: Arc<StorageReport>,
     slice: Arc<StorageSlice>,
+    focus_children: Arc<[StorageId]>,
     focus: StorageId,
     metric: SizeMetric,
     hovered: Option<StorageId>,
@@ -215,6 +216,7 @@ pub(super) fn render_treemap(
                 &style,
                 &report,
                 &slice,
+                &focus_children,
                 focus,
                 metric,
                 hovered,
@@ -240,6 +242,7 @@ fn render_treemap_contents(
     style: &TileStyle,
     report: &StorageReport,
     slice: &StorageSlice,
+    focus_children: &[StorageId],
     focus: StorageId,
     metric: SizeMetric,
     hovered: Option<StorageId>,
@@ -251,13 +254,14 @@ fn render_treemap_contents(
     on_clear_filter: Option<ClearFilterFn>,
     cx: &App,
 ) -> AnyElement {
-    let rects = treemap::layout(report, slice, focus, metric, width, height);
+    let rects =
+        treemap::layout_with_children(report, slice, focus, focus_children, metric, width, height);
     if rects.is_empty() {
         return empty_chart(slice.is_filtered(), on_clear_filter, cx);
     }
-    let direct_rank: std::collections::HashMap<StorageId, usize> = slice
-        .children_sorted(report, focus, metric)
-        .into_iter()
+    let direct_rank: std::collections::HashMap<StorageId, usize> = focus_children
+        .iter()
+        .copied()
         .enumerate()
         .map(|(ix, id)| (id, ix))
         .collect();
@@ -406,13 +410,14 @@ fn render_treemap_tile(
                         tile_text,
                     ))
                 })
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
                     crate::context_menu::build_storage_menu(
                         menu,
                         &menu_state,
                         kind,
                         menu_abs.clone(),
                         open_handler.clone(),
+                        cx,
                     )
                 }),
         )
@@ -490,6 +495,8 @@ fn render_others_tile(
         .child(
             div()
                 .id(("treemap-others-body", parent.index()))
+                .role(Role::Button)
+                .aria_label(label.clone())
                 .size_full()
                 .rounded(px(3.))
                 .border_1()
@@ -958,13 +965,14 @@ fn render_breakdown_row(
                 })
                 .child(pct_cell(pct, cx))
                 .child(size_cell_right(bytes, cx))
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
                     crate::context_menu::build_storage_menu(
                         menu,
                         &menu_state,
                         kind,
                         menu_abs.clone(),
                         open_handler.clone(),
+                        cx,
                     )
                 }),
         )

@@ -2,9 +2,11 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::explorer_panel::grouped;
+
 use super::{
-    FileOpError, TrashBackend, display_name, map_io_error, move_path, path_exists_no_follow,
-    trash_entries,
+    FileOpError, TrashBackend, display_name, is_case_only_same_entry, map_io_error, move_path,
+    path_exists_no_follow, trash_entries,
 };
 
 const MAX_UNDO_DEPTH: usize = 24;
@@ -18,30 +20,43 @@ pub(crate) struct TrashedEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UndoEntry {
-    Moved { pairs: Vec<(PathBuf, PathBuf)> },
-    Renamed { from: PathBuf, to: PathBuf },
-    Copied { created: Vec<PathBuf> },
-    CreatedFolder { path: PathBuf },
-    Trashed { items: Vec<TrashedEntry> },
+    Moved {
+        pairs: Vec<(PathBuf, PathBuf)>,
+        replaced: Vec<TrashedEntry>,
+    },
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Copied {
+        created: Vec<PathBuf>,
+        replaced: Vec<TrashedEntry>,
+    },
+    CreatedFolder {
+        path: PathBuf,
+    },
+    Trashed {
+        items: Vec<TrashedEntry>,
+    },
 }
 
 impl UndoEntry {
     #[must_use]
     pub(crate) fn label(&self) -> String {
         match self {
-            Self::Moved { pairs } => {
+            Self::Moved { pairs, .. } => {
                 if pairs.len() == 1 {
                     format!("Undo Move '{}'", display_name(&pairs[0].0))
                 } else {
-                    format!("Undo Move {} items", pairs.len())
+                    format!("Undo Move {} items", grouped(pairs.len()))
                 }
             }
             Self::Renamed { to, .. } => format!("Undo Rename '{}'", display_name(to)),
-            Self::Copied { created } => {
+            Self::Copied { created, .. } => {
                 if created.len() == 1 {
                     format!("Undo Copy '{}'", display_name(&created[0]))
                 } else {
-                    format!("Undo Copy {} items", created.len())
+                    format!("Undo Copy {} items", grouped(created.len()))
                 }
             }
             Self::CreatedFolder { path } => format!("Undo New Folder '{}'", display_name(path)),
@@ -49,7 +64,7 @@ impl UndoEntry {
                 if items.len() == 1 {
                     format!("Undo Trash '{}'", display_name(&items[0].original))
                 } else {
-                    format!("Undo Trash {} items", items.len())
+                    format!("Undo Trash {} items", grouped(items.len()))
                 }
             }
         }
@@ -61,6 +76,14 @@ pub(crate) struct UndoOutcome {
     pub(crate) summary: String,
     pub(crate) affected_paths: Vec<PathBuf>,
     pub(crate) focus_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UndoFailure {
+    pub(crate) error: FileOpError,
+    pub(crate) affected_paths: Vec<PathBuf>,
+    pub(crate) focus_path: Option<PathBuf>,
+    pub(crate) remaining: Option<UndoEntry>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -86,6 +109,7 @@ impl UndoStack {
         !self.entries.is_empty()
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn peek_label(&self) -> Option<String> {
         self.entries.back().map(UndoEntry::label)
@@ -95,32 +119,62 @@ impl UndoStack {
 pub(crate) fn execute_undo(
     entry: UndoEntry,
     trash_backend: &TrashBackend,
-) -> Result<UndoOutcome, FileOpError> {
+) -> Result<UndoOutcome, Box<UndoFailure>> {
     match entry {
-        UndoEntry::Moved { pairs } => undo_moved(pairs),
+        UndoEntry::Moved { pairs, replaced } => undo_moved(pairs, replaced),
         UndoEntry::Renamed { from, to } => undo_renamed(from, to),
-        UndoEntry::Copied { created } => undo_copied(created, trash_backend),
+        UndoEntry::Copied { created, replaced } => undo_copied(created, replaced, trash_backend),
         UndoEntry::CreatedFolder { path } => undo_created_folder(path, trash_backend),
         UndoEntry::Trashed { items } => undo_trashed(items),
     }
 }
 
-fn undo_moved(pairs: Vec<(PathBuf, PathBuf)>) -> Result<UndoOutcome, FileOpError> {
-    let mut affected = Vec::with_capacity(pairs.len() * 2);
+fn undo_moved(
+    mut pairs: Vec<(PathBuf, PathBuf)>,
+    replaced: Vec<TrashedEntry>,
+) -> Result<UndoOutcome, Box<UndoFailure>> {
+    let mut affected = Vec::with_capacity(pairs.len() * 2 + replaced.len());
     let mut focus = None;
-    for (original, current) in pairs.into_iter().rev() {
-        if !path_exists_no_follow(&current) {
-            return Err(FileOpError::NotFound(current));
+    while let Some((original, current)) = pairs.pop() {
+        let step_err = if !path_exists_no_follow(&current) {
+            Some(FileOpError::NotFound(current.clone()))
+        } else if path_exists_no_follow(&original) {
+            Some(FileOpError::AlreadyExists(original.clone()))
+        } else {
+            move_path(&current, &original).err()
+        };
+        if let Some(error) = step_err {
+            pairs.push((original, current));
+            return Err(Box::new(UndoFailure {
+                error,
+                affected_paths: affected,
+                focus_path: focus,
+                remaining: Some(UndoEntry::Moved { pairs, replaced }),
+            }));
         }
-        if path_exists_no_follow(&original) {
-            return Err(FileOpError::AlreadyExists(original));
-        }
-        move_path(&current, &original)?;
         if focus.is_none() {
             focus = Some(original.clone());
         }
         affected.push(current);
         affected.push(original);
+    }
+    if !replaced.is_empty() {
+        match restore_trashed_entries(replaced) {
+            Ok((restored_paths, restored_focus)) => {
+                if focus.is_none() {
+                    focus = restored_focus;
+                }
+                affected.extend(restored_paths);
+            }
+            Err(mut failure) => {
+                affected.extend(failure.affected_paths);
+                failure.affected_paths = affected;
+                if failure.focus_path.is_none() {
+                    failure.focus_path = focus;
+                }
+                return Err(failure);
+            }
+        }
     }
     Ok(UndoOutcome {
         summary: "Moved back".to_owned(),
@@ -129,17 +183,31 @@ fn undo_moved(pairs: Vec<(PathBuf, PathBuf)>) -> Result<UndoOutcome, FileOpError
     })
 }
 
-fn undo_renamed(from: PathBuf, to: PathBuf) -> Result<UndoOutcome, FileOpError> {
-    if !path_exists_no_follow(&to) {
-        return Err(FileOpError::NotFound(to));
+fn undo_renamed(from: PathBuf, to: PathBuf) -> Result<UndoOutcome, Box<UndoFailure>> {
+    let Ok(to_meta) = fs::symlink_metadata(&to) else {
+        return Err(Box::new(UndoFailure {
+            error: FileOpError::NotFound(to.clone()),
+            affected_paths: Vec::new(),
+            focus_path: None,
+            remaining: Some(UndoEntry::Renamed { from, to }),
+        }));
+    };
+    if path_exists_no_follow(&from) && !is_case_only_same_entry(&to, &to_meta, &from) {
+        return Err(Box::new(UndoFailure {
+            error: FileOpError::AlreadyExists(from.clone()),
+            affected_paths: Vec::new(),
+            focus_path: None,
+            remaining: Some(UndoEntry::Renamed { from, to }),
+        }));
     }
-    let same_case_only = from.file_name().zip(to.file_name()).is_some_and(|(a, b)| {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-    });
-    if path_exists_no_follow(&from) && !same_case_only {
-        return Err(FileOpError::AlreadyExists(from));
+    if let Err(err) = fs::rename(&to, &from) {
+        return Err(Box::new(UndoFailure {
+            error: map_io_error(&to, &err),
+            affected_paths: Vec::new(),
+            focus_path: None,
+            remaining: Some(UndoEntry::Renamed { from, to }),
+        }));
     }
-    fs::rename(&to, &from).map_err(|err| map_io_error(&to, &err))?;
     Ok(UndoOutcome {
         summary: format!("Restored name '{}'", display_name(&from)),
         affected_paths: vec![to, from.clone()],
@@ -149,28 +217,60 @@ fn undo_renamed(from: PathBuf, to: PathBuf) -> Result<UndoOutcome, FileOpError> 
 
 fn undo_copied(
     created: Vec<PathBuf>,
+    replaced: Vec<TrashedEntry>,
     trash_backend: &TrashBackend,
-) -> Result<UndoOutcome, FileOpError> {
+) -> Result<UndoOutcome, Box<UndoFailure>> {
     let existing: Vec<PathBuf> = created
-        .into_iter()
+        .iter()
         .filter(|path| path_exists_no_follow(path))
+        .cloned()
         .collect();
-    if !existing.is_empty() {
-        let _ = trash_entries(&existing, trash_backend)?;
+    if !existing.is_empty()
+        && let Err(error) = trash_entries(&existing, trash_backend)
+    {
+        return Err(Box::new(UndoFailure {
+            error,
+            affected_paths: Vec::new(),
+            focus_path: None,
+            remaining: Some(UndoEntry::Copied { created, replaced }),
+        }));
+    }
+    let mut affected = existing;
+    let mut focus = None;
+    if !replaced.is_empty() {
+        match restore_trashed_entries(replaced) {
+            Ok((restored_paths, restored_focus)) => {
+                focus = restored_focus;
+                affected.extend(restored_paths);
+            }
+            Err(mut failure) => {
+                affected.extend(failure.affected_paths);
+                failure.affected_paths = affected;
+                return Err(failure);
+            }
+        }
     }
     Ok(UndoOutcome {
         summary: "Undid copy".to_owned(),
-        affected_paths: existing,
-        focus_path: None,
+        affected_paths: affected,
+        focus_path: focus,
     })
 }
 
 fn undo_created_folder(
     path: PathBuf,
     trash_backend: &TrashBackend,
-) -> Result<UndoOutcome, FileOpError> {
-    if path_exists_no_follow(&path) && fs::remove_dir(&path).is_err() {
-        let _ = trash_entries(std::slice::from_ref(&path), trash_backend)?;
+) -> Result<UndoOutcome, Box<UndoFailure>> {
+    if path_exists_no_follow(&path)
+        && fs::remove_dir(&path).is_err()
+        && let Err(error) = trash_entries(std::slice::from_ref(&path), trash_backend)
+    {
+        return Err(Box::new(UndoFailure {
+            error,
+            affected_paths: Vec::new(),
+            focus_path: None,
+            remaining: Some(UndoEntry::CreatedFolder { path }),
+        }));
     }
     Ok(UndoOutcome {
         summary: format!("Removed '{}'", display_name(&path)),
@@ -179,41 +279,60 @@ fn undo_created_folder(
     })
 }
 
-fn undo_trashed(items: Vec<TrashedEntry>) -> Result<UndoOutcome, FileOpError> {
+fn restore_trashed_entries(
+    mut items: Vec<TrashedEntry>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), Box<UndoFailure>> {
     let mut affected = Vec::with_capacity(items.len());
     let mut focus = None;
-    let mut restored_count = 0_usize;
-    for item in items.into_iter().rev() {
-        let Some(trashed) = item.trashed else {
+    while let Some(item) = items.pop() {
+        let Some(trashed) = item.trashed.as_ref() else {
             continue;
         };
-        if !path_exists_no_follow(&trashed) {
-            return Err(FileOpError::NotFound(trashed));
+        let step_err = if !path_exists_no_follow(trashed) {
+            Some(FileOpError::NotFound(trashed.clone()))
+        } else if path_exists_no_follow(&item.original) {
+            Some(FileOpError::AlreadyExists(item.original.clone()))
+        } else {
+            let parent_err = item
+                .original
+                .parent()
+                .filter(|parent| !path_exists_no_follow(parent))
+                .and_then(|parent| {
+                    fs::create_dir_all(parent)
+                        .err()
+                        .map(|err| map_io_error(parent, &err))
+                });
+            parent_err.or_else(|| move_path(trashed, &item.original).err())
+        };
+        if let Some(error) = step_err {
+            items.push(item);
+            return Err(Box::new(UndoFailure {
+                error,
+                affected_paths: affected,
+                focus_path: focus,
+                remaining: Some(UndoEntry::Trashed { items }),
+            }));
         }
-        if path_exists_no_follow(&item.original) {
-            return Err(FileOpError::AlreadyExists(item.original));
-        }
-        if let Some(parent) = item.original.parent()
-            && !path_exists_no_follow(parent)
-        {
-            fs::create_dir_all(parent).map_err(|err| map_io_error(parent, &err))?;
-        }
-        move_path(&trashed, &item.original)?;
         if let Some(info) = item.trashinfo {
             let _removed = fs::remove_file(info);
         }
-        restored_count += 1;
         if focus.is_none() {
             focus = Some(item.original.clone());
         }
         affected.push(item.original);
     }
+    Ok((affected, focus))
+}
+
+fn undo_trashed(items: Vec<TrashedEntry>) -> Result<UndoOutcome, Box<UndoFailure>> {
+    let (affected, focus) = restore_trashed_entries(items)?;
+    let restored_count = affected.len();
     let summary = if restored_count == 1
         && let Some(path) = affected.first()
     {
         format!("Restored '{}'", display_name(path))
     } else {
-        format!("Restored {restored_count} items")
+        format!("Restored {} items", grouped(restored_count))
     };
     Ok(UndoOutcome {
         summary,

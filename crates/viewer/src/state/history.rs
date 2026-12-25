@@ -143,6 +143,7 @@ impl AppState {
     /// Shows `step`, which can be shown, adding no step: a file in the file
     /// view, checked or not; the gallery with `current`'s tile focused.
     fn show_step(&mut self, step: Step, cx: &mut Context<Self>) {
+        self.clear_compare_silently();
         self.pending_link = None;
         self.fragment = None;
         match step {

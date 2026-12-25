@@ -82,6 +82,10 @@ const STORAGE_DOTFILE: Pair = ((178., 54., 34.), (178., 48., 40.));
 const STORAGE_FREE: Pair = ((146., 46., 34.), (146., 44., 44.));
 const STORAGE_OTHER_VOLUME: Pair = ((30., 8., 72.), (30., 6., 34.));
 
+pub(crate) const AUDIO_THUMB_BASELINE_BGRA: [u8; 4] = [138, 146, 158, 52];
+pub(crate) const AUDIO_THUMB_PEAK_BGRA: [u8; 4] = [235, 145, 72, 118];
+pub(crate) const AUDIO_THUMB_RMS_BGRA: [u8; 4] = [245, 158, 79, 232];
+
 // Accessible foreground text tokens for storage badges, volume free callout,
 // and extension hidden-bytes column (all >= 4.5:1 WCAG AA on background/sidebar).
 const STORAGE_VISIBLE_TEXT: Pair = ((214., 58., 40.), (214., 70., 72.));
@@ -196,6 +200,10 @@ pub(crate) const fn page_paper() -> Hsla {
 
 pub(crate) fn page_ink() -> Hsla {
     gpui_kit::black().opacity(0.6)
+}
+
+pub(crate) fn popover_shadow_ink(alpha: f32) -> Hsla {
+    gpui_kit::black().opacity(alpha)
 }
 
 /// The primary button: white text on primary blue at 4.5:1 or more. Dark

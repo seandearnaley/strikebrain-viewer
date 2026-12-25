@@ -390,7 +390,8 @@ impl AtlasView {
                     return None;
                 }
                 let color = palette.item_color(HiddenFlags::NONE, cluster.id);
-                let text: SharedString = format!("{} · {}", cluster.label, cluster.count).into();
+                let text: SharedString =
+                    format!("{} · {}", cluster.label, grouped(cluster.count)).into();
                 Some(
                     div()
                         .id(("atlas-cluster-label", cluster.id))
@@ -714,7 +715,7 @@ impl AtlasView {
         let (cutoff_ns, _, visible, total) = self.drift_state(cx)?;
         let theme = cx.theme();
         let date_text: SharedString = format_date_ns(cutoff_ns).into();
-        let count_text: SharedString = format!("{visible}/{total}").into();
+        let count_text: SharedString = format!("{}/{}", grouped(visible), grouped(total)).into();
         let right = px(OVERLAY_INSET_PX + INSPECTOR_OCCUPIED_PX * inspector_progress);
         let pill = h_flex()
             .id("atlas-drift-bar")
@@ -740,7 +741,11 @@ impl AtlasView {
                     .text_color(theme.foreground)
                     .child(date_text),
             )
-            .child(div().w(px(140.)).child(Slider::new(&self.drift.slider)))
+            .child(
+                div()
+                    .w(px(140.))
+                    .child(Slider::new(&self.drift.slider).accessibility_label("Timeline")),
+            )
             .child(
                 div()
                     .id("atlas-drift-count")

@@ -523,9 +523,17 @@ fn part_path(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
 fn locked(base: &Path) -> Result<File> {
     fs::create_dir_all(base)?;
-    let lock = File::create(base.join("install.lock"))?;
+    let lock = open_lock(&base.join("install.lock"))?;
     lock.try_lock()
         .context("Another window is changing the search model")?;
     Ok(lock)
@@ -567,14 +575,14 @@ fn partial_bytes_target(base: &Path, target: InstallTarget) -> Result<u64> {
 
 pub(super) fn lease(base: &Path) -> Result<File> {
     fs::create_dir_all(base)?;
-    let lock = File::create(base.join("use.lock"))?;
+    let lock = open_lock(&base.join("use.lock"))?;
     lock.lock_shared()?;
     Ok(lock)
 }
 
 pub(crate) fn remove_model_for(base: &Path, profile: ModelProfile) -> Result<()> {
     let _lock = locked(base)?;
-    let readers = File::create(base.join("use.lock"))?;
+    let readers = open_lock(&base.join("use.lock"))?;
     readers
         .try_lock()
         .context("Close active content searches before removing the model")?;
@@ -586,7 +594,7 @@ pub(crate) fn remove_model_for(base: &Path, profile: ModelProfile) -> Result<()>
 
 pub(crate) fn remove_media_for(base: &Path, profile: ModelProfile) -> Result<()> {
     let _lock = locked(base)?;
-    let readers = File::create(base.join("use.lock"))?;
+    let readers = open_lock(&base.join("use.lock"))?;
     readers
         .try_lock()
         .context("Close active content searches before removing the media encoder")?;
@@ -853,7 +861,8 @@ fn install_assets_into(
 
 fn publish_target(base: &Path, staging: &Path, dest: &Path, damaged: &Path) -> Result<()> {
     let _readers_lock = if dest.try_exists()? {
-        let readers = File::create(base.join("use.lock"))?;
+        super::actor::unload_store(base, None);
+        let readers = open_lock(&base.join("use.lock"))?;
         readers
             .try_lock()
             .context("Stop searching and indexing before repairing the model")?;

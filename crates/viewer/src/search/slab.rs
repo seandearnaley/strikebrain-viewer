@@ -217,10 +217,19 @@ fn normalize_in_place(vec: &mut [f32]) {
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "cosine score is clamped to 0.0..=1.0 before scaling to 0..=100"
+    reason = "cosine score is clamped to 0.0..=1.0 before scaling to 0..=100 without falsely rounding non-exact matches up to 100"
 )]
+pub(crate) fn similarity_pct(score: f32) -> u8 {
+    let clamped = score.clamp(0.0, 1.0);
+    if clamped >= 0.9999 {
+        100
+    } else {
+        ((clamped * 100.0).round() as u8).min(99)
+    }
+}
+
 fn score_to_pct(score: f32) -> u8 {
-    (score.clamp(0.0, 1.0) * 100.0).round() as u8
+    similarity_pct(score)
 }
 
 /// Minimum peak cosine similarity required before displaying a sub-file
@@ -439,6 +448,16 @@ impl VectorSlab {
             .get(path)
             .and_then(|&idx| self.files.get(idx))
             .is_some_and(|rec| rec.hit.size == size && rec.hit.modified == modified)
+    }
+
+    pub(crate) fn kind_of(&self, path: &Path) -> Option<MediaKind> {
+        self.positions
+            .get(path)
+            .and_then(|&idx| self.file_kinds.get(idx).copied())
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.positions.keys().map(PathBuf::as_path)
     }
 
     pub(crate) fn indexed_count_in_scope(&self, kind: KindFilter, scope: &Path) -> usize {
@@ -1116,7 +1135,6 @@ impl VectorSlab {
             + self.files.len() * 160
     }
 
-    #[cfg(test)]
     pub(super) fn contains_path(&self, path: &Path) -> bool {
         self.positions.contains_key(path)
     }

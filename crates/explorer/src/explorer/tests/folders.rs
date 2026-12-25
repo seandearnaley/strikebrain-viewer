@@ -881,3 +881,22 @@ fn a_folders_share_follows_sizes_that_arrive_while_it_is_on_screen() {
     assert!(late.set_sizes(&[0, 200]));
     assert_eq!(shares(&explorer), [Some(1_250), Some(5_000), Some(10_000)]);
 }
+
+#[test]
+fn restoring_a_standalone_checked_file_preserves_its_check_state() {
+    let file_path = PathBuf::from(abs("/w/solo.png"));
+    let tree = Tree::file(&file_path, 42);
+    let mut explorer = Explorer::empty();
+    explorer.add_folder(&tree, 0, None).unwrap();
+    let id = explorer.tree().find_abs(&file_path).unwrap().detach();
+    explorer.toggle_check(id);
+    assert!(explorer.is_selected(id));
+
+    let saved = explorer.snapshot();
+    assert_eq!(saved.folders().len(), 1);
+    let mut restored = Explorer::empty();
+    restored.add_folder(&tree, 0, None).unwrap();
+    let restored_id = restored.tree().find_abs(&file_path).unwrap().detach();
+    assert!(restored.restore_folder(&saved.folders()[0]));
+    assert!(restored.is_selected(restored_id));
+}

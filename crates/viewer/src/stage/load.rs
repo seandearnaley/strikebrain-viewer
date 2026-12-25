@@ -280,13 +280,23 @@ pub(super) fn read_whole_picture(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
     if !fs::metadata(path)?.is_file() {
         return Err(not_a_file());
     }
-    let (file, metadata) = open_regular(path)?.ok_or_else(not_a_file)?;
+    let (mut file, metadata) = open_regular(path)?.ok_or_else(not_a_file)?;
     let stamp = Stamp::of(&metadata);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    if stamp.len > image_limit(&name, &[]) {
+    if raw::is_raw(Path::new(&*name)) {
+        if stamp.len > image_limit(&name, &[]) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let bytes = read_picture(file, Vec::new(), stamp.len, &name)?;
+        return Ok((stamp, bytes.ok_or(io::ErrorKind::FileTooLarge)?));
+    }
+    let mut head = Vec::with_capacity(21);
+    file.by_ref().take(21).read_to_end(&mut head)?;
+    let limit = image_limit(&name, &head);
+    if stamp.len > limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    let bytes = read_picture(file, Vec::new(), stamp.len, &name)?;
+    let bytes = read_picture(file, head, stamp.len, &name)?;
     Ok((stamp, bytes.ok_or(io::ErrorKind::FileTooLarge)?))
 }
 
@@ -305,10 +315,11 @@ pub(super) fn read_picture(
     if raw::is_raw(Path::new(name)) {
         return Ok(raw::preview(file)?.map(|preview| preview.jpeg));
     }
-    let len = usize::try_from(len.min(IMAGE_LIMIT)).unwrap_or(usize::MAX);
+    let limit = image_limit(name, &bytes);
+    let len = usize::try_from(len.min(limit)).unwrap_or(usize::MAX);
     bytes.reserve_exact(len.saturating_sub(bytes.len()).saturating_add(1));
     // One byte past the largest limit tells a file that grew since.
-    let rest = (IMAGE_LIMIT + 1).saturating_sub(bytes.len() as u64);
+    let rest = (limit + 1).saturating_sub(bytes.len() as u64);
     file.take(rest).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= image_limit(name, &bytes)).then_some(bytes))
 }

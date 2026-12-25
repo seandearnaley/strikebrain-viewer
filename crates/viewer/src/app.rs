@@ -232,6 +232,8 @@ pub struct AppView {
     update_settings: UpdateSettings,
     /// Active platform file drag over the window (cleared on exit, drop, or presentation).
     external_drag: Option<ExternalDrag>,
+    file_op_running: bool,
+    pending_file_ops: std::collections::VecDeque<file_ops::QueuedFileOp>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -343,6 +345,8 @@ impl AppView {
             updater,
             update_settings,
             external_drag: None,
+            file_op_running: false,
+            pending_file_ops: std::collections::VecDeque::new(),
             _subscriptions: subscriptions,
         };
         view.window = Some(view.place(window, cx));
@@ -967,14 +971,24 @@ impl AppView {
     fn pointed(&self, window: &Window, cx: &App) -> Option<PathBuf> {
         let on_stage = self.focused_pane(window, cx) == Some(Pane::Stage);
         if on_stage {
-            let stage = self.stage.read(cx);
-            if self.state.read(cx).shows_search() {
-                // Never the file shown before: it is not on screen.
-                return stage.search().read(cx).selected_path();
+            let state = self.state.read(cx);
+            let pane_stage = self.stage.read(cx);
+            if state.shows_compare() {
+                return pane_stage.active_compare_path(cx);
             }
-            let selected = stage.storage_pointed(cx);
-            if let Some(path) = selected.or_else(|| stage.atlas_pointed(cx)) {
+            if state.shows_search() {
+                // Never the file shown before: it is not on screen.
+                return pane_stage.search().read(cx).selected_path();
+            }
+            let selected = pane_stage.storage_pointed(cx);
+            if let Some(path) = selected.or_else(|| pane_stage.atlas_pointed(cx)) {
                 return Some(path);
+            }
+            if let Some(node) = pane_stage.gallery_pointed(cx)
+                && let Some(explorer) = state.explorer()
+                && let Some(id) = explorer.tree().node(node)
+            {
+                return Some(explorer.tree().abs_path(id));
             }
         }
         self.state.read(cx).pointed(on_stage)
@@ -1268,7 +1282,6 @@ impl Render for AppView {
             }))
             .on_action(cx.listener(Self::focus_explorer))
             .on_action(cx.listener(Self::start_presenting))
-            .on_action(cx.listener(Self::compare_selected))
             .on_action(cx.listener(Self::toggle_show_ignored))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::reveal))
@@ -1333,6 +1346,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_related))
             .on_action(cx.listener(Self::toggle_inspector))
+            .on_action(cx.listener(Self::compare_selected))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .map(|el| Self::bind_file_op_actions(el, cx))

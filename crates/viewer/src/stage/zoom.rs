@@ -464,36 +464,51 @@ impl Stage {
             .on_mouse_move(window.listener_for(
                 entity,
                 move |stage, event: &gpui_kit::MouseMoveEvent, _, cx| {
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        stage.zoom.drag = None;
-                        return;
-                    }
-                    if let Some((start, _)) = stage.zoom.crop_drag {
-                        stage.zoom.crop_drag = Some((start, event.position));
-                        cx.notify();
-                        return;
-                    }
-                    if let Some(last) = stage.zoom.drag {
-                        let scale = stage.zoom.scale.unwrap_or(fit);
-                        let offset = frame.offset(stage.zoom.pan, scale);
-                        stage.zoom.pan = frame.pan(offset + (event.position - last), scale);
-                        stage.zoom.drag = Some(event.position);
-                        cx.notify();
-                    }
+                    stage.handle_image_mouse_move(event, frame, fit, cx);
                 },
             ))
             .on_mouse_up(
                 MouseButton::Left,
                 window.listener_for(entity, move |stage, _, window, cx| {
+                    stage.zoom.drag = None;
                     stage.finish_image_crop(&up_geom, window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 window.listener_for(entity, move |stage, _, window, cx| {
+                    stage.zoom.drag = None;
                     stage.finish_image_crop(&up_out_geom, window, cx);
                 }),
             )
+    }
+
+    fn handle_image_mouse_move(
+        &mut self,
+        event: &gpui_kit::MouseMoveEvent,
+        frame: Frame,
+        fit: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.zoom.drag = None;
+            if self.zoom.crop_drag.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some((start, _)) = self.zoom.crop_drag {
+            self.zoom.crop_drag = Some((start, event.position));
+            cx.notify();
+            return;
+        }
+        if let Some(last) = self.zoom.drag {
+            let scale = self.zoom.scale.unwrap_or(fit);
+            let offset = frame.offset(self.zoom.pan, scale);
+            self.zoom.pan = frame.pan(offset + (event.position - last), scale);
+            self.zoom.drag = Some(event.position);
+            cx.notify();
+        }
     }
 
     fn finish_image_crop(

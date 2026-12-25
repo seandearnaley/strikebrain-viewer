@@ -120,6 +120,9 @@ impl InspectorOverlay {
             self.clear(cx);
             return;
         };
+        if self.target.as_ref() != Some(&path) {
+            self.metadata = None;
+        }
         self.target = Some(path.clone());
         self.loading = true;
         self.copied = None;
@@ -468,6 +471,7 @@ impl Render for InspectorOverlay {
             .bottom(px(self.bottom_offset_px))
             .right(px(OVERLAY_INSET_PX))
             .w(px(INSPECTOR_WIDTH_PX))
+            .max_w(gpui_kit::relative(0.92))
             .popover_style(cx)
             .rounded(theme.radius_lg)
             .overflow_hidden()

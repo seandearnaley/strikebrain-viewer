@@ -19,6 +19,7 @@ enum Notice {
 
 #[derive(Default)]
 struct Observers {
+    force: bool,
     last: Option<Progress>,
     listeners: Vec<mpsc::Sender<Notice>>,
 }
@@ -69,7 +70,7 @@ pub(in crate::search) fn install_with_force(
     mut report: impl FnMut(Progress),
 ) -> Result<PathBuf> {
     let key = (base.to_owned(), target);
-    share(&key, cancel, &mut report, |report| {
+    share(&key, force, cancel, &mut report, |report| {
         super::install_target_files(base, target, force, cancel, report).map(drop)
     })?;
     Ok(super::target_dir(base, target))
@@ -77,12 +78,13 @@ pub(in crate::search) fn install_with_force(
 
 fn share(
     key: &Key,
+    force: bool,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(Progress),
     install: impl FnOnce(&mut dyn FnMut(Progress)) -> Result<()>,
 ) -> Result<()> {
-    while let Some(updates) = join(key, report) {
-        if follows_to_the_end(updates, cancel, report)? {
+    while let Some((updates, owner_force)) = join(key, force, report) {
+        if follows_to_the_end(&updates, cancel, report)? && (!force || owner_force) {
             return Ok(());
         }
     }
@@ -101,35 +103,46 @@ fn share(
     result
 }
 
-fn join(key: &Key, report: &mut dyn FnMut(Progress)) -> Option<mpsc::Receiver<Notice>> {
+fn join(
+    key: &Key,
+    force: bool,
+    report: &mut dyn FnMut(Progress),
+) -> Option<(mpsc::Receiver<Notice>, bool)> {
     match active().entry(key.clone()) {
         Entry::Occupied(mut entry) => {
             let observers = entry.get_mut();
             let (tx, rx) = mpsc::channel();
-            if let Some(progress) = observers.last {
+            if (!force || observers.force)
+                && let Some(progress) = observers.last
+            {
                 report(progress);
             }
             observers.listeners.push(tx);
-            Some(rx)
+            Some((rx, observers.force))
         }
         Entry::Vacant(entry) => {
-            entry.insert(Observers::default());
+            entry.insert(Observers {
+                force,
+                ..Observers::default()
+            });
             None
         }
     }
 }
 
 fn follows_to_the_end(
-    updates: mpsc::Receiver<Notice>,
+    updates: &mpsc::Receiver<Notice>,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(Progress),
 ) -> Result<bool> {
-    for update in updates {
+    loop {
         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-        match update {
-            Notice::Progress(progress) => report(progress),
-            Notice::Installed => return Ok(true),
-            Notice::Failed(error) => bail!(error),
+        match updates.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(Notice::Progress(progress)) => report(progress),
+            Ok(Notice::Installed) => return Ok(true),
+            Ok(Notice::Failed(error)) => bail!(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "Paused");
@@ -155,7 +168,11 @@ mod tests {
         let (finish, finished) = mpsc::channel::<Result<()>>();
         let thread = thread::spawn({
             let (key, cancel) = (key.clone(), Arc::clone(&cancel));
-            move || share(&key, &cancel, &mut |_| {}, |_| finished.recv().unwrap())
+            move || {
+                share(&key, false, &cancel, &mut |_| {}, |_| {
+                    finished.recv().unwrap()
+                })
+            }
         });
         Job {
             cancel,

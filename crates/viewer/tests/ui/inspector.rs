@@ -4,7 +4,7 @@ use std::path::Path;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use image::{ImageFormat, Rgb, RgbImage};
-use viewer::keys::{CompareSelected, ExpandAll, OpenSearch, ToggleInspector};
+use viewer::keys::{CompareSelected, ExpandAll, OpenSearch, ToggleInspector, ToggleRelated};
 use viewer::{Launch, Session};
 
 use crate::{
@@ -195,6 +195,18 @@ fn cmd_i_toggles_floating_inspector_with_zero_layout_shift_and_copies_ai_prompt(
         clipboard(cx).as_deref(),
         Some("sunlit obsidian cathedral, volumetric haze")
     );
+
+    dispatch(cx, handle, ToggleRelated);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let insp = w.find("stage-inspector").bounds();
+        let rail = w.find("stage-related-rail").bounds();
+        assert!(insp.right() <= rail.left());
+    })
+    .unwrap();
+    dispatch(cx, handle, ToggleRelated);
+    cx.run_until_parked();
 
     let second = node_at(cx, &view, &comfy_path);
     click(cx, handle, row(second));

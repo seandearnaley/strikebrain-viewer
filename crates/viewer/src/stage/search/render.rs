@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use explorer::{Check, HeldNode, KindFilter, format_size};
 use gpui_kit::assets::IconName as Icons;
-use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState, RoleOverride};
+use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
@@ -639,7 +639,7 @@ impl StageSearch {
                         .separator()
                         .item(
                             PopupMenuItem::new("Reset Filters").on_click(move |_, _, cx| {
-                                reset_entity.update(cx, StageSearch::reset_options);
+                                reset_entity.update(cx, StageSearch::reset_metadata_filters);
                             }),
                         );
                 }
@@ -1731,6 +1731,7 @@ impl StageSearch {
 
     fn render_grid_card(ctx: CardCtx<'_>, cx: &Context<Self>) -> AnyElement {
         let name = file_name(&ctx.hit.path);
+        let is_cut = ctx.state_entity.read(cx).is_path_cut(&ctx.hit.path);
         let parent = relative_parent(&ctx.hit.path, ctx.roots);
         let badge = provenance_label(&ctx.hit);
         let ix = ctx.index;
@@ -1740,13 +1741,7 @@ impl StageSearch {
         let menu_search = cx.entity();
         let menu_node = ctx.node_info.map(|(node, _)| node);
         let menu_path = ctx.hit.path;
-        let drag = menu_path.is_absolute().then(|| {
-            crate::drag::DraggedItems::for_search_hit(
-                menu_state.clone(),
-                menu_path.clone(),
-                menu_node,
-            )
-        });
+        let drag = search_hit_drag(&menu_state, &menu_path, menu_node);
 
         v_flex()
             .id(("search-hit", ix))
@@ -1764,6 +1759,7 @@ impl StageSearch {
             .w(ctx.size.width)
             .gap_1p5()
             .cursor_pointer()
+            .when(is_cut, |card| card.opacity(0.45))
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 this.set_hover(ix, *hovered, window, cx);
             }))
@@ -1785,6 +1781,7 @@ impl StageSearch {
     fn render_list_row(ctx: RowCtx<'_>, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let name = file_name(&ctx.hit.path);
+        let is_cut = ctx.state_entity.read(cx).is_path_cut(&ctx.hit.path);
         let ext = file_ext(&ctx.hit.path);
         let parent = relative_parent(&ctx.hit.path, ctx.roots);
         let badge = provenance_label(&ctx.hit);
@@ -1793,6 +1790,7 @@ impl StageSearch {
         let check = ctx.node_info.map(|(id, state)| {
             render_hit_checkbox(
                 ("search-check", ix),
+                &name,
                 state,
                 ctx.reveal_check,
                 ctx.state_entity.clone(),
@@ -1815,13 +1813,7 @@ impl StageSearch {
         let menu_search = cx.entity();
         let menu_node = ctx.node_info.map(|(node, _)| node);
         let menu_path = ctx.hit.path;
-        let drag = menu_path.is_absolute().then(|| {
-            crate::drag::DraggedItems::for_search_hit(
-                menu_state.clone(),
-                menu_path.clone(),
-                menu_node,
-            )
-        });
+        let drag = search_hit_drag(&menu_state, &menu_path, menu_node);
         let hover = theme
             .accent
             .opacity(if theme.is_dark() { 0.5 } else { 0.6 });
@@ -1842,6 +1834,7 @@ impl StageSearch {
             .border_b_1()
             .border_color(theme.border.opacity(0.6))
             .cursor_pointer()
+            .when(is_cut, |row| row.opacity(0.45))
             .when(selected, |row| row.bg(theme.accent))
             .when(!selected, |row| row.hover(move |s| s.bg(hover)))
             .when(ctx.focus == HitFocus::Ringed, |row| {
@@ -2001,9 +1994,11 @@ struct RowCtx<'a> {
 fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let ext = file_ext(&ctx.hit.path);
+    let check_name = file_name(&ctx.hit.path);
     let check_overlay = ctx.node_info.map(|(id, check)| {
         render_hit_checkbox(
             ("search-check", ctx.index),
+            &check_name,
             check,
             ctx.reveal_check,
             ctx.state_entity.clone(),
@@ -2313,7 +2308,7 @@ fn build_hit_context_menu(
             crate::context_menu::IndexMenuActions::default(),
             cx,
         ),
-        None => crate::context_menu::build_path_menu(menu, state, path.to_path_buf()),
+        None => crate::context_menu::build_path_menu(menu, state, path.to_path_buf(), cx),
     };
     append_steering_menu_items(menu, search, path)
 }
@@ -2861,8 +2856,18 @@ fn render_video_card_preview(
         .into_any_element()
 }
 
+fn search_hit_drag(
+    state: &gpui_kit::Entity<crate::state::AppState>,
+    path: &Path,
+    node: Option<HeldNode>,
+) -> Option<crate::drag::DraggedItems> {
+    path.is_absolute()
+        .then(|| crate::drag::DraggedItems::for_search_hit(state.clone(), path.to_path_buf(), node))
+}
+
 fn render_hit_checkbox(
     id: (&'static str, usize),
+    name: &str,
     check: Check,
     show: bool,
     state: gpui_kit::Entity<crate::state::AppState>,
@@ -2886,9 +2891,9 @@ fn render_hit_checkbox(
         theme.primary
     };
     Checkbox::new(id)
-        .role(RoleOverride::Presentational)
         .state(cb_state)
         .tab_stop(false)
+        .accessibility_label(format!("Select {name}"))
         .on_change(move |_, _, _, cx| {
             cx.stop_propagation();
             state.update(cx, |s, cx| s.toggle_check(node, cx));

@@ -74,6 +74,7 @@ const LOADS: usize = 4;
 const UNREADABLE: &str = "Couldn't read search index";
 
 const NOT_INDEXED: &str = "No indexed files in this folder";
+const NOT_INDEXED_FILES: &str = "No indexed files";
 
 /// What the gallery draws from the state: it redraws when this changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -314,6 +315,7 @@ impl Gallery {
                         for load in this.loading.values() {
                             load.stop.store(true, Ordering::Relaxed);
                         }
+                        this.stop_audition();
                         this.clear_hover_strip(None, cx);
                     }
                     this.seen = seen;
@@ -333,6 +335,7 @@ impl Gallery {
             }),
         ];
         cx.on_release(|this, cx| {
+            this.stop_audition();
             this.hover_strip_load = None;
             if let Some((_, frames)) = this.hover_strip.take() {
                 for image in frames {
@@ -545,15 +548,21 @@ impl Gallery {
                         .collect();
                     let indexed = paths.iter().any(|path| centroids.contains_key(path));
                     let found = indexed.then(|| Arrangement::find(mode, &paths, &centroids));
-                    let of_the_folder = |path: &PathBuf| path.parent() == folder.as_deref();
                     let is_in = |root: &PathBuf| paths.iter().any(|path| path.starts_with(root));
                     let ungrouped_for = if indexed || paths.is_empty() || !is_loaded {
                         None
                     } else if unreadable.iter().any(is_in) {
                         Some(UNREADABLE)
                     } else {
-                        let filtered_out = centroids.keys().any(of_the_folder);
-                        (!filtered_out).then_some(NOT_INDEXED)
+                        let filtered_out = folder.as_deref().is_some_and(|dir| {
+                            centroids.keys().any(|path| path.parent() == Some(dir))
+                        });
+                        let label = if folder.is_some() {
+                            NOT_INDEXED
+                        } else {
+                            NOT_INDEXED_FILES
+                        };
+                        (!filtered_out).then_some(label)
                     };
                     (items, paths, ungrouped_for, found.flatten())
                 })

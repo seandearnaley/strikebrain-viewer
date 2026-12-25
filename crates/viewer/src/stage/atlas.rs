@@ -37,7 +37,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, BoxShadow, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, SvgRenderer, Task,
-    TestSupportExt as _, Window, div, hsla, point, px,
+    TestSupportExt as _, Window, div, point, px,
 };
 
 use crate::audio::{AudioEngine, Audition};
@@ -653,10 +653,11 @@ impl AtlasView {
     /// Selects every active-filter-matching node enclosed by world-space `polygon`.
     pub(super) fn apply_lasso_polygon(&mut self, polygon: &[Point2D], cx: &mut Context<Self>) {
         let shown = Rc::clone(&self.shown(cx).nodes);
+        let drift_cutoff = self.drift_state(cx).map(|(cut, _, _, _)| cut);
         let hits = self.layout.quadtree.query_polygon(polygon);
         self.lasso_selected = hits
             .into_iter()
-            .filter(|&idx| shown.get(idx) == Some(&true))
+            .filter(|&idx| self.is_node_interactive(idx, &shown, drift_cutoff))
             .collect();
         if !self.lasso_selected.is_empty() {
             self.last_lasso_count = self.lasso_selected.len();
@@ -1484,7 +1485,7 @@ fn render_empty(cx: &App) -> AnyElement {
                             .primary()
                             .small()
                             .icon(Icons::Sparkles)
-                            .label("Index Folder…")
+                            .label("Index Settings…")
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(
                                     Box::new(crate::keys::ManageContentSearch),
@@ -1534,7 +1535,7 @@ pub(super) fn presence_opacity(sample: PresenceSample) -> f32 {
 pub(super) fn scaled_popover_shadow(strength: f32, cx: &App) -> Vec<BoxShadow> {
     let s = strength.clamp(0.0, 1.0);
     let ring = cx.theme().foreground.alpha(0.10 * s);
-    let ink = hsla(0.0, 0.0, 0.0, 0.10 * s);
+    let ink = crate::theme::popover_shadow_ink(0.10 * s);
     vec![
         BoxShadow::new(px(0.), px(0.), ring)
             .blur_radius(px(0.))

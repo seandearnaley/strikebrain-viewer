@@ -194,11 +194,10 @@ impl AppState {
     /// Opens the full-width Stage Search view and records it in navigation
     /// history so Back returns directly to Search after opening a match.
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
-        self.compare_items.clear();
-        self.compare_total = 0;
         if self.presenting {
             return;
         }
+        self.clear_compare_silently();
         self.view = StageView::Search;
         self.record(Record::Add);
         cx.emit(StateEvent::SearchOpened);
@@ -221,6 +220,7 @@ impl AppState {
         if self.presenting {
             self.presenting = false;
         }
+        self.clear_compare_silently();
         self.search_seeds.clone_from(&seeds);
         self.pending_similar = Some(seeds);
         self.view = StageView::Search;
@@ -286,6 +286,7 @@ impl AppState {
         if self.presenting {
             self.presenting = false;
         }
+        self.clear_compare_silently();
         self.search_seeds = view
             .seeds
             .iter()
@@ -376,6 +377,7 @@ impl AppState {
         if self.presenting {
             self.presenting = false;
         }
+        self.clear_compare_silently();
         self.search_seeds = concept
             .positives
             .iter()
@@ -404,6 +406,7 @@ impl AppState {
     #[must_use]
     pub fn can_toggle_related(&self) -> bool {
         !self.is_empty()
+            && !self.shows_compare()
             && self.stage_title().is_some()
             && !matches!(
                 self.stage_view(),
@@ -584,6 +587,9 @@ impl AppState {
         if self.shows_search() {
             return Some("Search".into());
         }
+        if self.shows_compare() {
+            return Some("Compare".into());
+        }
         if self.shows_gallery() {
             return Some("Gallery".into());
         }
@@ -633,6 +639,7 @@ impl AppState {
 
     /// Opens the checked file `node` in the file view.
     fn open(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        self.clear_compare_silently();
         self.fragment = None;
         self.pending_link = None;
         self.pending_match = None;
@@ -674,6 +681,7 @@ impl AppState {
         if self.gallery_len() < 2 || self.presenting {
             return false;
         }
+        self.clear_compare_silently();
         self.view = StageView::Gallery;
         self.set_tile(self.nearest_tile(self.current));
         cx.emit(StateEvent::RevealTile);
@@ -793,6 +801,7 @@ impl AppState {
         if self.view == StageView::Search {
             return;
         }
+        self.clear_compare_silently();
         match self.gallery_len() {
             0 => {
                 self.current = None;
@@ -824,7 +833,8 @@ impl AppState {
     pub(super) fn settle_view(&mut self) {
         self.gallery_changes += 1;
         let len = self.gallery_len();
-        if (self.view == StageView::Gallery && len < 2)
+        if (self.view == StageView::Search && self.is_empty())
+            || (self.view == StageView::Gallery && len < 2)
             || (self.view == StageView::Folder
                 && !self.current.is_some_and(|current| {
                     self.explorer.as_ref().is_some_and(|e| {

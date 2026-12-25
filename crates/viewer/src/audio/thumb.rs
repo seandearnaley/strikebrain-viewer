@@ -81,9 +81,14 @@ fn render_waveform_bgra(peaks: &WaveformPeaks, width: u32, height: u32) -> Vec<u
     let mid_y = h / 2;
     let half_h = (draw_h / 2).max(2) as f32;
 
-    // Subtle 1 px center baseline so silent regions stay anchored.
     for x in pad_x..(pad_x + draw_w) {
-        blend_pixel(&mut bgra, w, x, mid_y, [148, 163, 184, 52]);
+        blend_pixel(
+            &mut bgra,
+            w,
+            x,
+            mid_y,
+            crate::theme::AUDIO_THUMB_BASELINE_BGRA,
+        );
     }
 
     // Normalize subtly against the track's own max peak so quiet samples still
@@ -103,10 +108,8 @@ fn render_waveform_bgra(peaks: &WaveformPeaks, width: u32, height: u32) -> Vec<u
     let stride = draw_w as f32 / n as f32;
     let bar_w = (stride * 0.64).round().max(1.0) as usize;
 
-    // BGRA colors: vivid studio-blue/indigo accent that reads crisply on both
-    // light zinc-50 and dark zinc-900 tile cards.
-    let peak_bgra = [235u8, 145, 72, 118]; // soft outer peak
-    let rms_bgra = [245u8, 158, 79, 232]; // crisp inner RMS core
+    let peak_bgra = crate::theme::AUDIO_THUMB_PEAK_BGRA;
+    let rms_bgra = crate::theme::AUDIO_THUMB_RMS_BGRA;
 
     for (i, &(peak, rms)) in peaks.buckets.iter().enumerate() {
         let x0 = pad_x + (i as f32 * stride).round() as usize;

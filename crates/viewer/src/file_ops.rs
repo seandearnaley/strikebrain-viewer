@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub(crate) use history::{TrashedEntry, UndoEntry, UndoOutcome, UndoStack};
+pub(crate) use history::{TrashedEntry, UndoEntry, UndoFailure, UndoOutcome, UndoStack};
 pub(crate) use platform::{copy_path, move_path, write_os_clipboard_files};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,12 +37,17 @@ pub(crate) struct FileClipboard {
     pub(crate) op: FileClipboardOp,
     pub(crate) paths: Vec<PathBuf>,
     cut_set: HashSet<PathBuf>,
+    os_snapshot: Option<Vec<PathBuf>>,
 }
 
 impl FileClipboard {
     #[must_use]
-    pub(crate) fn new(op: FileClipboardOp, paths: &[PathBuf]) -> Self {
-        let deduped = dedup_top_level(paths);
+    pub(crate) fn new(
+        op: FileClipboardOp,
+        paths: &[PathBuf],
+        os_snapshot: Option<Vec<PathBuf>>,
+    ) -> Self {
+        let deduped = dedup_paths_lexical(paths);
         let cut_set = if op == FileClipboardOp::Cut {
             deduped.iter().cloned().collect()
         } else {
@@ -52,7 +57,13 @@ impl FileClipboard {
             op,
             paths: deduped,
             cut_set,
+            os_snapshot,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn os_snapshot(&self) -> Option<&[PathBuf]> {
+        self.os_snapshot.as_deref()
     }
 
     #[must_use]
@@ -117,6 +128,12 @@ pub(crate) struct CopyOutcome {
 pub(crate) struct MoveOutcome {
     pub(crate) moved: Vec<(PathBuf, PathBuf)>,
     pub(crate) undo: Option<UndoEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TransferError<T> {
+    pub(crate) error: FileOpError,
+    pub(crate) partial: T,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +227,34 @@ pub(crate) fn display_name(path: &Path) -> String {
     )
 }
 
+fn dedup_paths_lexical(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut unique = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::with_capacity(paths.len());
+    for path in paths {
+        if path.is_absolute() && seen.insert(path.clone()) {
+            unique.push(path.clone());
+        }
+    }
+    if unique.len() <= 1 {
+        return unique;
+    }
+    let mut sorted = unique.clone();
+    sorted.sort();
+    let mut kept_set = HashSet::with_capacity(sorted.len());
+    let mut last_kept: Option<&Path> = None;
+    for path in &sorted {
+        if last_kept.is_some_and(|ancestor| path.starts_with(ancestor)) {
+            continue;
+        }
+        kept_set.insert(path.as_path());
+        last_kept = Some(path.as_path());
+    }
+    unique
+        .into_iter()
+        .filter(|path| kept_set.contains(path.as_path()))
+        .collect()
+}
+
 #[must_use]
 pub(crate) fn dedup_top_level(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut unique = Vec::with_capacity(paths.len());
@@ -219,17 +264,28 @@ pub(crate) fn dedup_top_level(paths: &[PathBuf]) -> Vec<PathBuf> {
             unique.push(path.clone());
         }
     }
-    let real_dirs: Vec<PathBuf> = unique
+    if unique.len() <= 1 {
+        return unique;
+    }
+    let real_dirs: HashSet<&Path> = unique
         .iter()
         .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir()))
+        .map(PathBuf::as_path)
+        .collect();
+    if real_dirs.is_empty() {
+        return unique;
+    }
+    let kept: Vec<PathBuf> = unique
+        .iter()
+        .filter(|path| {
+            !path
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| real_dirs.contains(ancestor))
+        })
         .cloned()
         .collect();
-    unique.retain(|path| {
-        !real_dirs
-            .iter()
-            .any(|dir| dir != path && path.starts_with(dir))
-    });
-    unique
+    kept
 }
 
 #[must_use]
@@ -282,6 +338,14 @@ pub(crate) fn unique_new_folder_name(dest_dir: &Path, base: &str) -> String {
     base.to_owned()
 }
 
+fn name_collision_key(name: &OsStr) -> String {
+    if cfg!(any(target_os = "macos", windows)) {
+        name.to_string_lossy().to_lowercase()
+    } else {
+        name.to_string_lossy().into_owned()
+    }
+}
+
 #[must_use]
 pub(crate) fn detect_conflicts(
     sources: &[PathBuf],
@@ -290,6 +354,8 @@ pub(crate) fn detect_conflicts(
 ) -> Vec<PathBuf> {
     let sources = dedup_top_level(sources);
     let mut conflicts = Vec::new();
+    let mut planned = HashSet::with_capacity(sources.len());
+    let mut seen_conflict = HashSet::new();
     for src in sources {
         let Some(name) = src.file_name() else {
             continue;
@@ -299,7 +365,10 @@ pub(crate) fn detect_conflicts(
             continue;
         }
         let target = dest_dir.join(name);
-        if path_exists_no_follow(&target) && !(is_move && target == src) {
+        let key = name_collision_key(name);
+        let batch_dup = !planned.insert(key);
+        let disk_dup = path_exists_no_follow(&target) && !(is_move && target == src);
+        if (disk_dup || batch_dup) && seen_conflict.insert(target.clone()) {
             conflicts.push(target);
         }
     }
@@ -310,88 +379,196 @@ pub(crate) fn copy_entries(
     sources: &[PathBuf],
     dest_dir: &Path,
     policy: ConflictPolicy,
-) -> Result<CopyOutcome, FileOpError> {
-    ensure_directory(dest_dir)?;
+    trash_backend: &TrashBackend,
+) -> Result<CopyOutcome, Box<TransferError<CopyOutcome>>> {
+    if let Err(error) = ensure_directory(dest_dir) {
+        return Err(Box::new(TransferError {
+            error,
+            partial: CopyOutcome {
+                created: Vec::new(),
+                undo: None,
+            },
+        }));
+    }
     let sources = dedup_top_level(sources);
     let mut created = Vec::new();
+    let mut replaced = Vec::new();
+    let mut written_keys = HashSet::with_capacity(sources.len());
+    let finish_copy = |created: Vec<PathBuf>, replaced: Vec<TrashedEntry>| {
+        let undo = (!created.is_empty() || !replaced.is_empty()).then(|| UndoEntry::Copied {
+            created: created.clone(),
+            replaced,
+        });
+        CopyOutcome { created, undo }
+    };
     for src in sources {
-        let meta = fs::symlink_metadata(&src).map_err(|err| map_io_error(&src, &err))?;
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(meta) => meta,
+            Err(err) => {
+                return Err(Box::new(TransferError {
+                    error: map_io_error(&src, &err),
+                    partial: finish_copy(created, replaced),
+                }));
+            }
+        };
         let is_dir = meta.file_type().is_dir();
         if is_dir && is_same_or_descendant(&src, dest_dir) {
-            return Err(FileOpError::SelfNesting(src));
+            return Err(Box::new(TransferError {
+                error: FileOpError::SelfNesting(src),
+                partial: finish_copy(created, replaced),
+            }));
         }
         let Some(name) = src.file_name() else {
-            return Err(FileOpError::InvalidName("Missing file name".to_owned()));
+            return Err(Box::new(TransferError {
+                error: FileOpError::InvalidName("Missing file name".to_owned()),
+                partial: finish_copy(created, replaced),
+            }));
         };
         let same_parent = same_directory(src.parent(), dest_dir);
+        let key = name_collision_key(name);
         let target = if same_parent {
             unique_copy_path(dest_dir, name, is_dir)
         } else {
             let direct = dest_dir.join(name);
-            if path_exists_no_follow(&direct) {
+            let written_here = written_keys.contains(&key);
+            if path_exists_no_follow(&direct) || written_here {
                 match policy {
-                    ConflictPolicy::Fail => return Err(FileOpError::AlreadyExists(direct)),
+                    ConflictPolicy::Fail => {
+                        return Err(Box::new(TransferError {
+                            error: FileOpError::AlreadyExists(direct),
+                            partial: finish_copy(created, replaced),
+                        }));
+                    }
                     ConflictPolicy::Skip => continue,
                     ConflictPolicy::KeepBoth => unique_copy_path(dest_dir, name, is_dir),
-                    ConflictPolicy::Replace => {
-                        remove_path_no_follow(&direct)?;
-                        direct
+                    ConflictPolicy::Replace if written_here => {
+                        unique_copy_path(dest_dir, name, is_dir)
                     }
+                    ConflictPolicy::Replace => match trash_one(&direct, trash_backend) {
+                        Ok(trashed) => {
+                            replaced.push(trashed);
+                            direct
+                        }
+                        Err(error) => {
+                            return Err(Box::new(TransferError {
+                                error,
+                                partial: finish_copy(created, replaced),
+                            }));
+                        }
+                    },
                 }
             } else {
                 direct
             }
         };
-        copy_path(&src, &target)?;
+        if let Err(error) = copy_path(&src, &target) {
+            return Err(Box::new(TransferError {
+                error,
+                partial: finish_copy(created, replaced),
+            }));
+        }
+        if let Some(target_name) = target.file_name() {
+            written_keys.insert(name_collision_key(target_name));
+        }
         created.push(target);
     }
-    let undo = (!created.is_empty()).then(|| UndoEntry::Copied {
-        created: created.clone(),
-    });
-    Ok(CopyOutcome { created, undo })
+    Ok(finish_copy(created, replaced))
 }
 
 pub(crate) fn move_entries(
     sources: &[PathBuf],
     dest_dir: &Path,
     policy: ConflictPolicy,
-) -> Result<MoveOutcome, FileOpError> {
-    ensure_directory(dest_dir)?;
+    trash_backend: &TrashBackend,
+) -> Result<MoveOutcome, Box<TransferError<MoveOutcome>>> {
+    if let Err(error) = ensure_directory(dest_dir) {
+        return Err(Box::new(TransferError {
+            error,
+            partial: MoveOutcome {
+                moved: Vec::new(),
+                undo: None,
+            },
+        }));
+    }
     let sources = dedup_top_level(sources);
     let mut moved = Vec::new();
+    let mut replaced = Vec::new();
+    let mut written_keys = HashSet::with_capacity(sources.len());
+    let finish_move = |moved: Vec<(PathBuf, PathBuf)>, replaced: Vec<TrashedEntry>| {
+        let undo = (!moved.is_empty() || !replaced.is_empty()).then(|| UndoEntry::Moved {
+            pairs: moved.clone(),
+            replaced,
+        });
+        MoveOutcome { moved, undo }
+    };
     for src in sources {
-        let meta = fs::symlink_metadata(&src).map_err(|err| map_io_error(&src, &err))?;
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(meta) => meta,
+            Err(err) => {
+                return Err(Box::new(TransferError {
+                    error: map_io_error(&src, &err),
+                    partial: finish_move(moved, replaced),
+                }));
+            }
+        };
         let is_dir = meta.file_type().is_dir();
         if is_dir && is_same_or_descendant(&src, dest_dir) {
-            return Err(FileOpError::SelfNesting(src));
+            return Err(Box::new(TransferError {
+                error: FileOpError::SelfNesting(src),
+                partial: finish_move(moved, replaced),
+            }));
         }
         let Some(name) = src.file_name() else {
-            return Err(FileOpError::InvalidName("Missing file name".to_owned()));
+            return Err(Box::new(TransferError {
+                error: FileOpError::InvalidName("Missing file name".to_owned()),
+                partial: finish_move(moved, replaced),
+            }));
         };
         if same_directory(src.parent(), dest_dir) {
             continue;
         }
         let direct = dest_dir.join(name);
-        let target = if path_exists_no_follow(&direct) {
+        let key = name_collision_key(name);
+        let written_here = written_keys.contains(&key);
+        let target = if path_exists_no_follow(&direct) || written_here {
             match policy {
-                ConflictPolicy::Fail => return Err(FileOpError::AlreadyExists(direct)),
+                ConflictPolicy::Fail => {
+                    return Err(Box::new(TransferError {
+                        error: FileOpError::AlreadyExists(direct),
+                        partial: finish_move(moved, replaced),
+                    }));
+                }
                 ConflictPolicy::Skip => continue,
                 ConflictPolicy::KeepBoth => unique_copy_path(dest_dir, name, is_dir),
-                ConflictPolicy::Replace => {
-                    remove_path_no_follow(&direct)?;
-                    direct
-                }
+                ConflictPolicy::Replace if written_here => unique_copy_path(dest_dir, name, is_dir),
+                ConflictPolicy::Replace => match trash_one(&direct, trash_backend) {
+                    Ok(trashed) => {
+                        replaced.push(trashed);
+                        direct
+                    }
+                    Err(error) => {
+                        return Err(Box::new(TransferError {
+                            error,
+                            partial: finish_move(moved, replaced),
+                        }));
+                    }
+                },
             }
         } else {
             direct
         };
-        move_path(&src, &target)?;
+        if let Err(error) = move_path(&src, &target) {
+            return Err(Box::new(TransferError {
+                error,
+                partial: finish_move(moved, replaced),
+            }));
+        }
+        if let Some(target_name) = target.file_name() {
+            written_keys.insert(name_collision_key(target_name));
+        }
         moved.push((src, target));
     }
-    let undo = (!moved.is_empty()).then(|| UndoEntry::Moved {
-        pairs: moved.clone(),
-    });
-    Ok(MoveOutcome { moved, undo })
+    Ok(finish_move(moved, replaced))
 }
 
 pub(crate) fn rename_entry(path: &Path, new_name: &str) -> Result<RenameOutcome, FileOpError> {
@@ -496,7 +673,7 @@ pub(crate) fn delete_permanently(paths: &[PathBuf]) -> Result<Vec<PathBuf>, File
 pub(crate) fn undo_entry(
     entry: UndoEntry,
     trash_backend: &TrashBackend,
-) -> Result<UndoOutcome, FileOpError> {
+) -> Result<UndoOutcome, Box<UndoFailure>> {
     history::execute_undo(entry, trash_backend)
 }
 
@@ -604,7 +781,7 @@ fn same_directory(parent: Option<&Path>, dest_dir: &Path) -> bool {
     }
 }
 
-fn is_case_only_same_entry(src: &Path, src_meta: &fs::Metadata, dst: &Path) -> bool {
+pub(super) fn is_case_only_same_entry(src: &Path, src_meta: &fs::Metadata, dst: &Path) -> bool {
     let (Some(src_name), Some(dst_name)) = (src.file_name(), dst.file_name()) else {
         return false;
     };
@@ -619,10 +796,18 @@ fn is_case_only_same_entry(src: &Path, src_meta: &fs::Metadata, dst: &Path) -> b
             src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino()
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = src_meta;
-        true
+        match (explorer::canonical(src), explorer::canonical(dst)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = src_meta;
+        false
     }
 }
 
@@ -724,14 +909,19 @@ mod tests {
         let src = dir.path().join("note.txt");
         fs::write(&src, "hello").unwrap();
 
-        let outcome =
-            copy_entries(std::slice::from_ref(&src), dir.path(), ConflictPolicy::Fail).unwrap();
+        let backend = TrashBackend::Directory(trash.path().to_owned());
+        let outcome = copy_entries(
+            std::slice::from_ref(&src),
+            dir.path(),
+            ConflictPolicy::Fail,
+            &backend,
+        )
+        .unwrap();
         assert_eq!(outcome.created.len(), 1);
         let dup = &outcome.created[0];
         assert_eq!(dup.file_name().unwrap(), "note copy.txt");
         assert_eq!(fs::read_to_string(dup).unwrap(), "hello");
 
-        let backend = TrashBackend::Directory(trash.path().to_owned());
         let undone = undo_entry(outcome.undo.unwrap(), &backend).unwrap();
         assert!(!path_exists_no_follow(dup));
         assert!(path_exists_no_follow(&src));
@@ -748,7 +938,13 @@ mod tests {
         let file = sub.join("a.txt");
         fs::write(&file, "payload").unwrap();
 
-        let moved = move_entries(std::slice::from_ref(&sub), &dest, ConflictPolicy::Fail).unwrap();
+        let moved = move_entries(
+            std::slice::from_ref(&sub),
+            &dest,
+            ConflictPolicy::Fail,
+            &TrashBackend::Unavailable,
+        )
+        .unwrap();
         let new_sub = dest.join("sub");
         assert!(!path_exists_no_follow(&sub));
         assert_eq!(
@@ -771,16 +967,37 @@ mod tests {
         fs::create_dir_all(&child).unwrap();
 
         assert!(matches!(
-            move_entries(std::slice::from_ref(&parent), &parent, ConflictPolicy::Fail),
-            Err(FileOpError::SelfNesting(_))
+            move_entries(
+                std::slice::from_ref(&parent),
+                &parent,
+                ConflictPolicy::Fail,
+                &TrashBackend::Unavailable,
+            )
+            .unwrap_err()
+            .error,
+            FileOpError::SelfNesting(_)
         ));
         assert!(matches!(
-            move_entries(std::slice::from_ref(&parent), &child, ConflictPolicy::Fail),
-            Err(FileOpError::SelfNesting(_))
+            move_entries(
+                std::slice::from_ref(&parent),
+                &child,
+                ConflictPolicy::Fail,
+                &TrashBackend::Unavailable,
+            )
+            .unwrap_err()
+            .error,
+            FileOpError::SelfNesting(_)
         ));
         assert!(matches!(
-            copy_entries(std::slice::from_ref(&parent), &child, ConflictPolicy::Fail),
-            Err(FileOpError::SelfNesting(_))
+            copy_entries(
+                std::slice::from_ref(&parent),
+                &child,
+                ConflictPolicy::Fail,
+                &TrashBackend::Unavailable,
+            )
+            .unwrap_err()
+            .error,
+            FileOpError::SelfNesting(_)
         ));
     }
 
@@ -854,8 +1071,16 @@ mod tests {
             vec![dst.clone()]
         );
 
-        let skipped =
-            copy_entries(std::slice::from_ref(&src), &dst_dir, ConflictPolicy::Skip).unwrap();
+        let trash = tempfile::tempdir().unwrap();
+        let backend = TrashBackend::Directory(trash.path().to_owned());
+
+        let skipped = copy_entries(
+            std::slice::from_ref(&src),
+            &dst_dir,
+            ConflictPolicy::Skip,
+            &backend,
+        )
+        .unwrap();
         assert_eq!(skipped.created, Vec::<PathBuf>::new());
         assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
 
@@ -863,18 +1088,59 @@ mod tests {
             std::slice::from_ref(&src),
             &dst_dir,
             ConflictPolicy::KeepBoth,
+            &backend,
         )
         .unwrap();
         assert_eq!(both.created[0].file_name().unwrap(), "a copy.txt");
         assert_eq!(fs::read_to_string(&both.created[0]).unwrap(), "new");
 
-        copy_entries(
+        let replaced = copy_entries(
             std::slice::from_ref(&src),
             &dst_dir,
             ConflictPolicy::Replace,
+            &backend,
         )
         .unwrap();
         assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+        undo_entry(replaced.undo.unwrap(), &backend).unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+    }
+
+    #[test]
+    fn same_name_multi_source_transfer_detects_conflict_and_preserves_first_under_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = tempfile::tempdir().unwrap();
+        let backend = TrashBackend::Directory(trash.path().to_owned());
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let file_a = dir_a.join("notes.txt");
+        let file_b = dir_b.join("notes.txt");
+        fs::write(&file_a, "from-a").unwrap();
+        fs::write(&file_b, "from-b").unwrap();
+
+        let sources = vec![file_a.clone(), file_b.clone()];
+        assert_eq!(
+            detect_conflicts(&sources, &dest, true),
+            vec![dest.join("notes.txt")]
+        );
+
+        let moved = move_entries(&sources, &dest, ConflictPolicy::Replace, &backend).unwrap();
+        assert_eq!(moved.moved.len(), 2);
+        assert_eq!(
+            fs::read_to_string(dest.join("notes.txt")).unwrap(),
+            "from-a"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("notes copy.txt")).unwrap(),
+            "from-b"
+        );
+        undo_entry(moved.undo.unwrap(), &backend).unwrap();
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "from-a");
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "from-b");
     }
 
     #[cfg(unix)]
@@ -894,7 +1160,13 @@ mod tests {
 
         let dest = dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
-        copy_entries(std::slice::from_ref(&folder), &dest, ConflictPolicy::Fail).unwrap();
+        copy_entries(
+            std::slice::from_ref(&folder),
+            &dest,
+            ConflictPolicy::Fail,
+            &TrashBackend::Unavailable,
+        )
+        .unwrap();
         let copied_link = dest.join("folder").join("link_to_outside");
         assert!(
             fs::symlink_metadata(&copied_link)

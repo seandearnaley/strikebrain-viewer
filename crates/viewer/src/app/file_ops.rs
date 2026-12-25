@@ -25,6 +25,24 @@ use super::{AppView, Pane};
 
 struct FileOpToast;
 
+pub(super) enum QueuedFileOp {
+    Transfer {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        policy: ConflictPolicy,
+        clear_clipboard: bool,
+    },
+    Trash(Vec<PathBuf>),
+    PermanentDelete(Vec<PathBuf>),
+    Rename {
+        path: PathBuf,
+        new_name: String,
+    },
+    NewFolder(PathBuf),
+    Undo,
+}
+
 type RenameSubmitFn = Box<dyn Fn(String, &mut Window, &mut App)>;
 
 struct RenameDialogView {
@@ -140,7 +158,7 @@ impl AppView {
                 dest_dir,
                 is_move,
             } => {
-                Self::start_transfer(
+                self.start_transfer(
                     sources.clone(),
                     dest_dir.clone(),
                     *is_move,
@@ -156,7 +174,7 @@ impl AppView {
                 self.execute_rename(path.clone(), new_name.clone(), window, cx);
             }
             FileOpRequest::NewFolder(parent) => {
-                Self::create_new_folder(parent.clone(), window, cx);
+                self.create_new_folder(parent.clone(), window, cx);
             }
         }
     }
@@ -254,6 +272,9 @@ impl AppView {
     }
 
     fn start_rename(&self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.is_absolute() || self.state.read(cx).is_top_level_path(path) {
+            return;
+        }
         if !self.explorer_hidden
             && self.explorer.update(cx, |panel, cx| {
                 panel.begin_inline_rename(path.to_path_buf(), window, cx)
@@ -271,7 +292,7 @@ impl AppView {
         let Some(parent) = self.paste_destination(window, cx) else {
             return;
         };
-        Self::create_new_folder(parent, window, cx);
+        self.create_new_folder(parent, window, cx);
     }
 
     fn editing_text_or_dialog(window: &mut Window, cx: &mut App) -> bool {
@@ -372,7 +393,9 @@ impl AppView {
         let path = match self.focused_pane(window, cx) {
             Some(Pane::Stage) => {
                 let pane_stage = self.stage.read(cx);
-                if state.shows_search() {
+                if state.shows_compare() {
+                    pane_stage.active_compare_path(cx)
+                } else if state.shows_search() {
                     pane_stage.search().read(cx).selected_path()
                 } else if let Some(path) = pane_stage
                     .storage_pointed(cx)
@@ -404,7 +427,10 @@ impl AppView {
         let candidate = match self.focused_pane(window, cx) {
             Some(Pane::Stage) => {
                 let pane_stage = self.stage.read(cx);
-                if let Some(dir) = pane_stage.storage_current_dir(cx) {
+                if state.shows_compare() {
+                    let path = pane_stage.active_compare_path(cx)?;
+                    directory_of(&path)
+                } else if let Some(dir) = pane_stage.storage_current_dir(cx) {
                     Some(dir)
                 } else if state.stage_view() == StageView::Folder {
                     let (explorer, id) = state.current_node()?;
@@ -461,21 +487,16 @@ impl AppView {
     fn resolve_clipboard_sources(&self, cx: &App) -> Option<(Vec<PathBuf>, bool, bool)> {
         let external = external_clipboard_paths(cx);
         let in_app = self.state.read(cx).file_clipboard().cloned();
-        if let Some(clip) = &in_app
-            && clip.op == FileClipboardOp::Cut
-        {
-            if let Some(ext) = external
-                && ext != clip.paths
-            {
-                return Some((ext, false, false));
+        if let Some(clip) = &in_app {
+            if let Some(ext) = external {
+                let changed_externally = clip.os_snapshot() != Some(ext.as_slice());
+                if changed_externally {
+                    return Some((ext, false, false));
+                }
             }
-            return Some((clip.paths.clone(), true, true));
+            return Some((clip.paths.clone(), clip.op == FileClipboardOp::Cut, true));
         }
-        if let Some(ext) = external {
-            let from_in_app = in_app.as_ref().is_some_and(|clip| clip.paths == ext);
-            return Some((ext, false, from_in_app));
-        }
-        in_app.map(|clip| (clip.paths, clip.op == FileClipboardOp::Cut, true))
+        external.map(|ext| (ext, false, false))
     }
 
     fn paste_into(
@@ -488,15 +509,32 @@ impl AppView {
         let Some((sources, was_cut, clear_clipboard)) = self.resolve_clipboard_sources(cx) else {
             return;
         };
+        let is_move = force_move || was_cut;
+        let sources = self.filter_mutable_paths(sources, !is_move, cx);
         if sources.is_empty() {
             return;
         }
-        let is_move = force_move || was_cut;
         let clear_after = is_move && clear_clipboard;
-        Self::start_transfer(sources, dest_dir, is_move, clear_after, window, cx);
+        self.start_transfer(sources, dest_dir, is_move, clear_after, window, cx);
+    }
+
+    fn filter_mutable_paths(
+        &self,
+        paths: Vec<PathBuf>,
+        allow_top_level: bool,
+        cx: &App,
+    ) -> Vec<PathBuf> {
+        let state = self.state.read(cx);
+        paths
+            .into_iter()
+            .filter(|path| {
+                path.is_absolute() && (allow_top_level || !state.is_top_level_path(path))
+            })
+            .collect()
     }
 
     pub(super) fn start_transfer(
+        &self,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
         is_move: bool,
@@ -504,6 +542,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sources = self.filter_mutable_paths(sources, !is_move, cx);
         if sources.is_empty() {
             return;
         }
@@ -517,12 +556,14 @@ impl AppView {
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
                 if conflicts.is_empty() {
-                    this.execute_transfer(
-                        sources,
-                        dest_dir,
-                        is_move,
-                        ConflictPolicy::Fail,
-                        clear_clipboard,
+                    this.enqueue_file_op(
+                        QueuedFileOp::Transfer {
+                            sources,
+                            dest_dir,
+                            is_move,
+                            policy: ConflictPolicy::Fail,
+                            clear_clipboard,
+                        },
                         window,
                         cx,
                     );
@@ -632,11 +673,76 @@ impl AppView {
         });
     }
 
+    fn enqueue_file_op(&mut self, op: QueuedFileOp, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_file_ops.push_back(op);
+        self.drain_file_op_queue(window, cx);
+    }
+
+    fn finish_file_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_op_running = false;
+        self.drain_file_op_queue(window, cx);
+    }
+
+    fn drain_file_op_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_op_running {
+            return;
+        }
+        while let Some(next) = self.pending_file_ops.pop_front() {
+            match next {
+                QueuedFileOp::Transfer {
+                    sources,
+                    dest_dir,
+                    is_move,
+                    policy,
+                    clear_clipboard,
+                } => {
+                    self.file_op_running = true;
+                    self.run_transfer_now(
+                        sources,
+                        dest_dir,
+                        is_move,
+                        policy,
+                        clear_clipboard,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                QueuedFileOp::Trash(paths) => {
+                    self.file_op_running = true;
+                    self.run_trash_now(paths, window, cx);
+                    return;
+                }
+                QueuedFileOp::PermanentDelete(paths) => {
+                    self.file_op_running = true;
+                    self.run_permanent_delete_now(paths, window, cx);
+                    return;
+                }
+                QueuedFileOp::Rename { path, new_name } => {
+                    self.file_op_running = true;
+                    self.run_rename_now(path, new_name, window, cx);
+                    return;
+                }
+                QueuedFileOp::NewFolder(parent) => {
+                    self.file_op_running = true;
+                    Self::run_new_folder_now(parent, window, cx);
+                    return;
+                }
+                QueuedFileOp::Undo => {
+                    if self.run_undo_now(window, cx) {
+                        self.file_op_running = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "transfer execution carries source list, destination, mode, policy, and clipboard cleanup flag"
     )]
-    fn execute_transfer(
+    fn run_transfer_now(
         &mut self,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
@@ -646,72 +752,96 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut to_release = Vec::new();
         if is_move {
-            self.stage
-                .update(cx, |stage, cx| stage.release_handles_for(&sources, cx));
+            to_release.extend(sources.iter().cloned());
         }
+        if policy == ConflictPolicy::Replace {
+            for src in &sources {
+                if let Some(name) = src.file_name() {
+                    to_release.push(dest_dir.join(name));
+                }
+            }
+        }
+        if !to_release.is_empty() {
+            self.stage
+                .update(cx, |stage, cx| stage.release_handles_for(&to_release, cx));
+        }
+        let backend: TrashBackend = self.state.read(cx).trash_backend().clone();
         let dest_for_msg = dest_dir.clone();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
                     if is_move {
-                        file_ops::move_entries(&sources, &dest_dir, policy).map(|res| {
-                            let mut affected = Vec::with_capacity(res.moved.len() * 2 + 1);
-                            let focus = res.moved.first().map(|(_, to)| to.clone());
-                            for (from, to) in &res.moved {
-                                affected.push(from.clone());
-                                affected.push(to.clone());
+                        match file_ops::move_entries(&sources, &dest_dir, policy, &backend) {
+                            Ok(res) => Ok(unpack_move_outcome(res, &dest_dir)),
+                            Err(err) => {
+                                Err((err.error, unpack_move_outcome(err.partial, &dest_dir)))
                             }
-                            affected.push(dest_dir);
-                            let count = res.moved.len();
-                            (affected, focus, res.undo, count)
-                        })
+                        }
                     } else {
-                        file_ops::copy_entries(&sources, &dest_dir, policy).map(|res| {
-                            let focus = res.created.first().cloned();
-                            let count = res.created.len();
-                            let mut affected = res.created;
-                            affected.push(dest_dir);
-                            (affected, focus, res.undo, count)
-                        })
+                        match file_ops::copy_entries(&sources, &dest_dir, policy, &backend) {
+                            Ok(res) => Ok(unpack_copy_outcome(res, &dest_dir)),
+                            Err(err) => {
+                                Err((err.error, unpack_copy_outcome(err.partial, &dest_dir)))
+                            }
+                        }
                     }
                 })
                 .await;
-            let _alive = this.update_in(cx, |this, window, cx| match outcome {
-                Ok((affected, focus, undo, count)) => {
-                    if clear_clipboard {
-                        this.state.update(cx, AppState::clear_file_clipboard);
-                    }
-                    let undo_tip = undo.as_ref().map(UndoEntry::label);
-                    if let Some(entry) = undo {
-                        this.state
-                            .update(cx, |state, cx| state.push_undo_entry(entry, cx));
-                    }
-                    if count > 0 {
-                        if is_move {
-                            this.state
-                                .update(cx, |s, _| s.record_move_destination(dest_for_msg.clone()));
+            let _alive = this.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok((affected, focus, undo, count)) => {
+                        if clear_clipboard {
+                            this.state.update(cx, AppState::clear_file_clipboard);
                         }
-                        this.after_disk_change(&affected, focus, cx);
-                        let verb = if is_move { "Moved" } else { "Copied" };
-                        let message = format!(
-                            "{verb} {} to '{}'",
-                            item_count_label(count),
-                            display_name(&dest_for_msg)
-                        );
-                        Self::push_undo_toast(message, undo_tip, window, cx);
+                        let undo_tip = undo.as_ref().map(UndoEntry::label);
+                        if let Some(entry) = undo {
+                            this.state
+                                .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+                        }
+                        if count > 0 {
+                            if is_move {
+                                this.state.update(cx, |s, _| {
+                                    s.record_move_destination(dest_for_msg.clone());
+                                });
+                            }
+                            this.after_disk_change(&affected, focus, cx);
+                            let verb = if is_move { "Moved" } else { "Copied" };
+                            let message = format!(
+                                "{verb} {} to '{}'",
+                                item_count_label(count),
+                                display_name(&dest_for_msg)
+                            );
+                            Self::push_undo_toast(message, undo_tip, window, cx);
+                        }
+                    }
+                    Err((err, (affected, focus, undo, count))) => {
+                        if let Some(entry) = undo {
+                            this.state
+                                .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+                        }
+                        if count > 0 {
+                            this.after_disk_change(&affected, focus, cx);
+                        }
+                        push_error_toast(&err, window, cx);
                     }
                 }
-                Err(err) => push_error_toast(&err, window, cx),
+                this.finish_file_op(window, cx);
             });
         })
         .detach();
     }
 
     fn start_trash(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.filter_mutable_paths(paths, false, cx);
         if paths.is_empty() {
             return;
         }
+        self.enqueue_file_op(QueuedFileOp::Trash(paths), window, cx);
+    }
+
+    fn run_trash_now(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.stage
             .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
         let backend: TrashBackend = self.state.read(cx).trash_backend().clone();
@@ -719,31 +849,34 @@ impl AppView {
             let result = cx
                 .background_spawn(async move { file_ops::trash_entries(&paths, &backend) })
                 .await;
-            let _alive = this.update_in(cx, |this, window, cx| match result {
-                Ok(outcome) => {
-                    let count = outcome.entries.len();
-                    let affected: Vec<PathBuf> =
-                        outcome.entries.iter().map(|e| e.original.clone()).collect();
-                    let single_name =
-                        (count == 1).then(|| display_name(&outcome.entries[0].original));
-                    let undo_tip = outcome.undo.as_ref().map(UndoEntry::label);
-                    if let Some(entry) = outcome.undo {
-                        this.state
-                            .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+            let _alive = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(outcome) => {
+                        let count = outcome.entries.len();
+                        let affected: Vec<PathBuf> =
+                            outcome.entries.iter().map(|e| e.original.clone()).collect();
+                        let single_name =
+                            (count == 1).then(|| display_name(&outcome.entries[0].original));
+                        let undo_tip = outcome.undo.as_ref().map(UndoEntry::label);
+                        if let Some(entry) = outcome.undo {
+                            this.state
+                                .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+                        }
+                        if count > 0 {
+                            this.after_disk_change(&affected, None, cx);
+                            let message = match single_name {
+                                Some(name) => format!("Moved '{name}' to Trash"),
+                                None => format!("Moved {} to Trash", item_count_label(count)),
+                            };
+                            Self::push_undo_toast(message, undo_tip, window, cx);
+                        }
                     }
-                    if count > 0 {
-                        this.after_disk_change(&affected, None, cx);
-                        let message = match single_name {
-                            Some(name) => format!("Moved '{name}' to Trash"),
-                            None => format!("Moved {} to Trash", item_count_label(count)),
-                        };
-                        Self::push_undo_toast(message, undo_tip, window, cx);
+                    Err(FileOpError::TrashUnavailable { paths, .. }) => {
+                        Self::open_permanent_delete_dialog(paths, window, cx);
                     }
+                    Err(err) => push_error_toast(&err, window, cx),
                 }
-                Err(FileOpError::TrashUnavailable { paths, .. }) => {
-                    Self::open_permanent_delete_dialog(paths, window, cx);
-                }
-                Err(err) => push_error_toast(&err, window, cx),
+                this.finish_file_op(window, cx);
             });
         })
         .detach();
@@ -796,25 +929,41 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let paths = self.filter_mutable_paths(paths, false, cx);
+        if paths.is_empty() {
+            return;
+        }
+        self.enqueue_file_op(QueuedFileOp::PermanentDelete(paths), window, cx);
+    }
+
+    fn run_permanent_delete_now(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stage
             .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move { file_ops::delete_permanently(&paths) })
                 .await;
-            let _alive = this.update_in(cx, |this, window, cx| match result {
-                Ok(deleted) => {
-                    if !deleted.is_empty() {
-                        this.after_disk_change(&deleted, None, cx);
-                        let msg = if deleted.len() == 1 {
-                            format!("Deleted '{}'", display_name(&deleted[0]))
-                        } else {
-                            format!("Deleted {}", item_count_label(deleted.len()))
-                        };
-                        Self::push_undo_toast(msg, None, window, cx);
+            let _alive = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(deleted) => {
+                        if !deleted.is_empty() {
+                            this.after_disk_change(&deleted, None, cx);
+                            let msg = if deleted.len() == 1 {
+                                format!("Deleted '{}'", display_name(&deleted[0]))
+                            } else {
+                                format!("Deleted {}", item_count_label(deleted.len()))
+                            };
+                            Self::push_undo_toast(msg, None, window, cx);
+                        }
                     }
+                    Err(err) => push_error_toast(&err, window, cx),
                 }
-                Err(err) => push_error_toast(&err, window, cx),
+                this.finish_file_op(window, cx);
             });
         })
         .detach();
@@ -878,6 +1027,19 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !path.is_absolute() || self.state.read(cx).is_top_level_path(&path) {
+            return;
+        }
+        self.enqueue_file_op(QueuedFileOp::Rename { path, new_name }, window, cx);
+    }
+
+    fn run_rename_now(
+        &mut self,
+        path: PathBuf,
+        new_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stage.update(cx, |stage, cx| {
             stage.release_handles_for(std::slice::from_ref(&path), cx);
         });
@@ -885,30 +1047,37 @@ impl AppView {
             let result = cx
                 .background_spawn(async move { file_ops::rename_entry(&path, &new_name) })
                 .await;
-            let _alive = this.update_in(cx, |this, window, cx| match result {
-                Ok(outcome) => {
-                    if outcome.from != outcome.to {
-                        let renamed_to = display_name(&outcome.to);
-                        let affected = vec![outcome.from, outcome.to.clone()];
-                        let undo_tip = Some(outcome.undo.label());
-                        this.state
-                            .update(cx, |state, cx| state.push_undo_entry(outcome.undo, cx));
-                        this.after_disk_change(&affected, Some(outcome.to), cx);
-                        Self::push_undo_toast(
-                            format!("Renamed to '{renamed_to}'"),
-                            undo_tip,
-                            window,
-                            cx,
-                        );
+            let _alive = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(outcome) => {
+                        if outcome.from != outcome.to {
+                            let renamed_to = display_name(&outcome.to);
+                            let affected = vec![outcome.from, outcome.to.clone()];
+                            let undo_tip = Some(outcome.undo.label());
+                            this.state
+                                .update(cx, |state, cx| state.push_undo_entry(outcome.undo, cx));
+                            this.after_disk_change(&affected, Some(outcome.to), cx);
+                            Self::push_undo_toast(
+                                format!("Renamed to '{renamed_to}'"),
+                                undo_tip,
+                                window,
+                                cx,
+                            );
+                        }
                     }
+                    Err(err) => push_error_toast(&err, window, cx),
                 }
-                Err(err) => push_error_toast(&err, window, cx),
+                this.finish_file_op(window, cx);
             });
         })
         .detach();
     }
 
-    fn create_new_folder(parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn create_new_folder(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.enqueue_file_op(QueuedFileOp::NewFolder(parent), window, cx);
+    }
+
+    fn run_new_folder_now(parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -916,29 +1085,36 @@ impl AppView {
                     file_ops::create_folder(&parent, &name)
                 })
                 .await;
-            let _alive = this.update_in(cx, |this, window, cx| match result {
-                Ok((created, undo)) => {
-                    let name = display_name(&created);
-                    let affected = vec![created.clone()];
-                    let undo_tip = Some(undo.label());
-                    this.state.update(cx, |state, cx| {
-                        state.push_undo_entry(undo, cx);
-                        if !this.explorer_hidden {
-                            state.set_pending_inline_rename(created.clone());
-                        }
-                    });
-                    this.after_disk_change(&affected, Some(created), cx);
-                    Self::push_undo_toast(format!("Created '{name}'"), undo_tip, window, cx);
+            let _alive = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok((created, undo)) => {
+                        let name = display_name(&created);
+                        let affected = vec![created.clone()];
+                        let undo_tip = Some(undo.label());
+                        this.state.update(cx, |state, cx| {
+                            state.push_undo_entry(undo, cx);
+                            if !this.explorer_hidden {
+                                state.set_pending_inline_rename(created.clone());
+                            }
+                        });
+                        this.after_disk_change(&affected, Some(created), cx);
+                        Self::push_undo_toast(format!("Created '{name}'"), undo_tip, window, cx);
+                    }
+                    Err(err) => push_error_toast(&err, window, cx),
                 }
-                Err(err) => push_error_toast(&err, window, cx),
+                this.finish_file_op(window, cx);
             });
         })
         .detach();
     }
 
     fn run_file_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enqueue_file_op(QueuedFileOp::Undo, window, cx);
+    }
+
+    fn run_undo_now(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(entry) = self.state.update(cx, AppState::pop_undo_entry) else {
-            return;
+            return false;
         };
         let release = undo_paths_to_release(&entry);
         if !release.is_empty() {
@@ -950,16 +1126,28 @@ impl AppView {
             let result = cx
                 .background_spawn(async move { file_ops::undo_entry(entry, &backend) })
                 .await;
-            let _alive = this.update_in(cx, |this, window, cx| match result {
-                Ok(outcome) => {
-                    this.after_disk_change(&outcome.affected_paths, outcome.focus_path, cx);
-                    let next_tip = this.state.read(cx).undo_file_op_label();
-                    Self::push_undo_toast(outcome.summary, next_tip.filter(|_| false), window, cx);
+            let _alive = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(outcome) => {
+                        this.after_disk_change(&outcome.affected_paths, outcome.focus_path, cx);
+                        Self::push_undo_toast(outcome.summary, None, window, cx);
+                    }
+                    Err(failure) => {
+                        if let Some(remaining) = failure.remaining {
+                            this.state
+                                .update(cx, |state, cx| state.push_undo_entry(remaining, cx));
+                        }
+                        if !failure.affected_paths.is_empty() {
+                            this.after_disk_change(&failure.affected_paths, failure.focus_path, cx);
+                        }
+                        push_error_toast(&failure.error, window, cx);
+                    }
                 }
-                Err(err) => push_error_toast(&err, window, cx),
+                this.finish_file_op(window, cx);
             });
         })
         .detach();
+        true
     }
 
     fn after_disk_change(
@@ -1033,12 +1221,14 @@ fn conflict_action_button(
         .on_click(move |_, window, cx| {
             window.close_dialog(cx);
             let _alive = view.update(cx, |this, cx| {
-                this.execute_transfer(
-                    sources.clone(),
-                    dest_dir.clone(),
-                    is_move,
-                    policy,
-                    clear_clipboard,
+                this.enqueue_file_op(
+                    QueuedFileOp::Transfer {
+                        sources: sources.clone(),
+                        dest_dir: dest_dir.clone(),
+                        is_move,
+                        policy,
+                        clear_clipboard,
+                    },
                     window,
                     cx,
                 );
@@ -1090,11 +1280,43 @@ fn item_count_label(count: usize) -> String {
     }
 }
 
+fn unpack_move_outcome(
+    res: file_ops::MoveOutcome,
+    dest_dir: &Path,
+) -> (Vec<PathBuf>, Option<PathBuf>, Option<UndoEntry>, usize) {
+    let mut affected = Vec::with_capacity(res.moved.len() * 2 + 1);
+    let focus = res.moved.first().map(|(_, to)| to.clone());
+    for (from, to) in &res.moved {
+        affected.push(from.clone());
+        affected.push(to.clone());
+    }
+    if !res.moved.is_empty() {
+        affected.push(dest_dir.to_path_buf());
+    }
+    let count = res.moved.len();
+    (affected, focus, res.undo, count)
+}
+
+fn unpack_copy_outcome(
+    res: file_ops::CopyOutcome,
+    dest_dir: &Path,
+) -> (Vec<PathBuf>, Option<PathBuf>, Option<UndoEntry>, usize) {
+    let focus = res.created.first().cloned();
+    let count = res.created.len();
+    let mut affected = res.created;
+    if count > 0 {
+        affected.push(dest_dir.to_path_buf());
+    }
+    (affected, focus, res.undo, count)
+}
+
 fn undo_paths_to_release(entry: &UndoEntry) -> Vec<PathBuf> {
     match entry {
-        UndoEntry::Moved { pairs } => pairs.iter().map(|(_, current)| current.clone()).collect(),
+        UndoEntry::Moved { pairs, .. } => {
+            pairs.iter().map(|(_, current)| current.clone()).collect()
+        }
         UndoEntry::Renamed { to, .. } => vec![to.clone()],
-        UndoEntry::Copied { created } => created.clone(),
+        UndoEntry::Copied { created, .. } => created.clone(),
         UndoEntry::CreatedFolder { path } => vec![path.clone()],
         UndoEntry::Trashed { .. } => Vec::new(),
     }

@@ -347,6 +347,8 @@ fn inline_rename_preserves_extension_cancels_on_escape_and_commits_with_undo(
     dispatch(cx, handle, RenameItem);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        window.input("hero", cx);
+        window.press("space", cx);
         window.input("banner", cx);
         window.press("enter", cx);
     })
@@ -355,9 +357,10 @@ fn inline_rename_preserves_extension_cancels_on_escape_and_commits_with_undo(
 
     assert!(!dir.path().join("photo.png").exists());
     assert_eq!(
-        fs::read_to_string(dir.path().join("banner.png")).unwrap(),
+        fs::read_to_string(dir.path().join("hero banner.png")).unwrap(),
         "png-bytes"
     );
+    assert_eq!(read(cx, &view, AppState::selected_count), 0);
 
     press(cx, handle, "secondary-z");
     assert_eq!(

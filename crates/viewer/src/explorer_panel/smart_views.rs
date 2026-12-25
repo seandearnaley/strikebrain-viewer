@@ -29,7 +29,7 @@ pub(super) struct SmartViewsUi {
     rename: Option<RenameSession>,
     concepts_collapsed: bool,
     concept_rename: Option<RenameSession>,
-    confirm_delete_concept: Option<String>,
+    pub(super) confirm_delete_concept: Option<String>,
 }
 
 impl ExplorerPanel {
@@ -409,15 +409,6 @@ impl ExplorerPanel {
             .items_center()
             .cursor_pointer()
             .hover(|s| s.bg(theme.sidebar_accent))
-            .when(confirming, |row| {
-                row.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.smart_views.confirm_delete_concept = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.smart_views.confirm_delete_concept = None;
                 this.state.update(cx, |s, cx| s.open_concept(&open_id, cx));

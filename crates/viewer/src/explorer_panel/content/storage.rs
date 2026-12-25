@@ -184,6 +184,9 @@ impl Render for IndexSettingsView {
 
 impl ExplorerPanel {
     pub(crate) fn manage_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) && self.content.settings.is_none() {
+            return;
+        }
         self.content.settings_tab = None;
         self.content.initial_settings_tab = None;
         self.content.issues_folder_filter = None;
@@ -196,6 +199,9 @@ impl ExplorerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if window.has_active_dialog(cx) && self.content.settings.is_none() {
+            return;
+        }
         self.content.settings_tab = Some(SettingsTab::Issues);
         self.content.initial_settings_tab = Some(SettingsTab::Issues);
         self.content.issues_folder_filter = root;
@@ -203,10 +209,13 @@ impl ExplorerPanel {
     }
 
     fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.storage_operation(None, cx);
         if window.has_active_dialog(cx) {
+            if self.content.settings.is_some() {
+                self.storage_operation(None, cx);
+            }
             return;
         }
+        self.storage_operation(None, cx);
         let panel = cx.entity();
         let body = cx.new(|cx| IndexSettingsView::new(panel.clone(), cx));
         let on_close = panel.downgrade();
@@ -500,6 +509,37 @@ impl ExplorerPanel {
         .detach();
     }
 
+    pub(super) fn refresh_storage_quiet(&mut self, cx: &mut Context<Self>) {
+        if self.content.settings.is_none() || self.content.library.is_removing() {
+            return;
+        }
+        let Some(dir) = self.content.store.clone() else {
+            return;
+        };
+        let settings = self.content.search_settings;
+        let thumb_dir = self.content.thumbnail_cache_dir.clone();
+        self.content.settings_generation += 1;
+        let generation = self.content.settings_generation;
+        let task =
+            cx.background_spawn(async move { Storage::read(&dir, settings, thumb_dir.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let storage = task.await;
+            let _alive = this.update(cx, |this, cx| {
+                if this.content.settings.is_none()
+                    || this.content.settings_generation != generation
+                    || this.content.library.is_removing()
+                {
+                    return;
+                }
+                if let Ok(storage) = storage {
+                    this.apply_loaded_storage(storage, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn storage_operation(&mut self, remove: Option<Remove>, cx: &mut Context<Self>) {
         let Some(dir) = self.content.store.clone() else {
             self.content.settings = Some(Settings::Error(
@@ -508,6 +548,11 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
+        if remove.is_none() && self.content.library.is_removing() {
+            self.content.settings = Some(Settings::Reading);
+            cx.notify();
+            return;
+        }
         self.content.stop_verify();
         let settings = self.content.search_settings;
         let profile = settings.profile;

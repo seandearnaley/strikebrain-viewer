@@ -42,6 +42,10 @@ pub(crate) const AUDIO_FILE_LIMIT: u64 = 256 * 1024 * 1024;
 /// one-shot, loop, and full-length track).
 const MAX_PLAYBACK_SAMPLES: usize = 32 * 1024 * 1024;
 
+const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
+const MAX_INDEX_MONO_SAMPLES: usize = 16 * 1024 * 1024;
+const MAX_INITIAL_RESERVE_SAMPLES: usize = 1024 * 1024;
+
 /// Default horizontal waveform bin count for the full Stage Waveform Player.
 pub(crate) const STAGE_WAVEFORM_BINS: usize = 240;
 
@@ -677,7 +681,8 @@ pub(crate) fn decode_waveform_peaks_streaming(
     if hinted_ms > 30_000
         && let Some(total_frames) = hinted_frames
         && total_frames > bins as u64 * 256
-        && let Some(peaks) = sample_peaks_by_seek(
+    {
+        if let Some(peaks) = sample_peaks_by_seek(
             format.as_mut(),
             decoder.as_mut(),
             track_id,
@@ -685,16 +690,17 @@ pub(crate) fn decode_waveform_peaks_streaming(
             bins,
             &mut meta,
             cancel,
-        )?
-    {
-        if let Some(rev) = format.metadata().current() {
-            apply_metadata_revision(&mut meta, rev);
+        )? {
+            if let Some(rev) = format.metadata().current() {
+                apply_metadata_revision(&mut meta, rev);
+            }
+            complete_metadata(&mut meta, &riff_meta, path);
+            if meta.sample_rate > 0 {
+                meta.duration_ms = total_frames.saturating_mul(1000) / u64::from(meta.sample_rate);
+            }
+            return Ok((meta, peaks));
         }
-        complete_metadata(&mut meta, &riff_meta, path);
-        if meta.sample_rate > 0 {
-            meta.duration_ms = total_frames.saturating_mul(1000) / u64::from(meta.sample_rate);
-        }
-        return Ok((meta, peaks));
+        rewind_or_reopen_audio(path, &hint, track_id, &mut format, &mut decoder)?;
     }
 
     let (peaks, total_frames) = stream_peaks_all_packets(
@@ -722,6 +728,49 @@ pub(crate) fn decode_waveform_peaks_streaming(
     Ok((meta, peaks))
 }
 
+fn rewind_or_reopen_audio(
+    path: &Path,
+    hint: &Hint,
+    track_id: u32,
+    format: &mut Box<dyn FormatReader>,
+    decoder: &mut Box<dyn AudioDecoder>,
+) -> Result<()> {
+    if format
+        .seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::try_new(0, 0).expect("zero time is valid"),
+                track_id: Some(track_id),
+            },
+        )
+        .is_ok()
+    {
+        decoder.reset();
+        return Ok(());
+    }
+    let reopened = open_audio(path)?;
+    let mss = MediaSourceStream::new(Box::new(reopened), MediaSourceStreamOptions::default());
+    *format = symphonia::default::get_probe()
+        .probe(
+            hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("re-probe audio after seek fallback: {e}"))?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| anyhow!("no audio track found"))?;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(symphonia::core::codecs::CodecParameters::audio)
+        .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
+        .clone();
+    *decoder = decoder_for(track, &params)?;
+    Ok(())
+}
+
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -739,6 +788,8 @@ fn sample_peaks_by_seek(
     let mut buckets = Vec::with_capacity(bins);
     let mut scratch = Vec::new();
     let window_frames = (total_frames / bins as u64).clamp(512, 4096) as usize;
+    let max_failed_seeks = (bins / 8).max(1);
+    let mut failed_seeks = 0_usize;
 
     for bin in 0..bins {
         ensure!(!cancel.load(Ordering::Relaxed), "Audio decode cancelled");
@@ -760,7 +811,8 @@ fn sample_peaks_by_seek(
             )
             .is_err()
         {
-            if bin == 0 {
+            failed_seeks += 1;
+            if bin == 0 || failed_seeks > max_failed_seeks {
                 return Ok(None);
             }
             buckets.push((0.0, 0.0));
@@ -771,7 +823,11 @@ fn sample_peaks_by_seek(
         let mut peak = 0.0_f32;
         let mut sum_sq = 0.0_f64;
         let mut count = 0_usize;
-        for _ in 0..8 {
+        let mut matched_packets = 0_usize;
+        for _ in 0..64 {
+            if matched_packets >= 8 {
+                break;
+            }
             if cancel.load(Ordering::Relaxed) {
                 anyhow::bail!("Audio decode cancelled");
             }
@@ -781,6 +837,7 @@ fn sample_peaks_by_seek(
             if packet.track_id != track_id {
                 continue;
             }
+            matched_packets += 1;
             let Ok(audio_buf) = decoder.decode(&packet) else {
                 continue;
             };
@@ -864,7 +921,7 @@ fn stream_peaks_all_packets(
                 continue;
             }
             Err(err) => {
-                if total_frames > 0 {
+                if total_frames > 0 && is_packet_damage(&err) {
                     break;
                 }
                 return Err(anyhow!("read audio packet: {err}"));
@@ -1264,6 +1321,10 @@ fn decode_mono_from_source(
     Ok((meta, mono))
 }
 
+fn is_packet_damage(err: &SymphoniaError) -> bool {
+    !matches!(err, SymphoniaError::IoError(io) if io.kind() != ErrorKind::InvalidData)
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "channel count is a small integer (<= 32) used for mono downmix averaging"
@@ -1276,6 +1337,11 @@ fn decode_track_mono(
     max_seconds: u64,
     meta: &mut AudioMetadata,
 ) -> Result<(Vec<f32>, u64)> {
+    ensure!(
+        meta.sample_rate <= MAX_AUDIO_SAMPLE_RATE,
+        "Audio sample rate exceeds supported limit: {} Hz",
+        meta.sample_rate
+    );
     let mut mono = Vec::new();
     let mut scratch = Vec::new();
     let mut total_frames: u64 = 0;
@@ -1283,9 +1349,11 @@ fn decode_track_mono(
     if let Some(n_frames) = hinted_frames
         && meta.sample_rate > 0
     {
-        let cap = max_seconds.saturating_mul(u64::from(meta.sample_rate));
+        let cap = max_seconds
+            .saturating_mul(u64::from(meta.sample_rate))
+            .min(MAX_INDEX_MONO_SAMPLES as u64);
         if let Ok(est) = usize::try_from(n_frames.min(cap)) {
-            mono.reserve(est);
+            mono.reserve(est.min(MAX_INITIAL_RESERVE_SAMPLES));
         }
     }
 
@@ -1301,8 +1369,7 @@ fn decode_track_mono(
                 continue;
             }
             Err(err) => {
-                let is_damage = !matches!(&err, SymphoniaError::IoError(io) if io.kind() != ErrorKind::InvalidData);
-                if total_frames > 0 && is_damage {
+                if total_frames > 0 && is_packet_damage(&err) {
                     break;
                 }
                 return Err(err).context("read audio packet");
@@ -1328,6 +1395,11 @@ fn decode_track_mono(
         if meta.sample_rate == 0 {
             meta.sample_rate = spec.rate();
         }
+        ensure!(
+            meta.sample_rate <= MAX_AUDIO_SAMPLE_RATE,
+            "Audio sample rate exceeds supported limit: {} Hz",
+            meta.sample_rate
+        );
         let ch = spec.channels().count().max(1);
         if meta.channels == 0 {
             meta.channels = u16::try_from(ch).unwrap_or(u16::MAX);
@@ -1335,7 +1407,8 @@ fn decode_track_mono(
 
         let max_frames =
             usize::try_from(max_seconds.saturating_mul(u64::from(meta.sample_rate.max(1))))
-                .unwrap_or(usize::MAX);
+                .unwrap_or(usize::MAX)
+                .min(MAX_INDEX_MONO_SAMPLES);
         let remaining = max_frames.saturating_sub(mono.len());
         if remaining == 0 {
             break;
@@ -1380,7 +1453,7 @@ fn decode_track_packets(
         && channels > 0
         && let Ok(est) = usize::try_from(n_frames.saturating_mul(channels as u64))
     {
-        samples.reserve(est.min(sample_limit));
+        samples.reserve(est.min(sample_limit).min(MAX_INITIAL_RESERVE_SAMPLES));
     }
 
     loop {
@@ -1396,7 +1469,7 @@ fn decode_track_packets(
                 continue;
             }
             Err(err) => {
-                if total_frames > 0 {
+                if total_frames > 0 && is_packet_damage(&err) {
                     break;
                 }
                 return Err(anyhow!("read audio packet: {err}"));
@@ -2332,5 +2405,17 @@ mod tests {
             tail_peak > 0.65,
             "expected loud tail slice, got {tail_peak}"
         );
+    }
+
+    #[test]
+    fn forged_huge_sample_rate_header_is_rejected_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("forged.wav");
+        write_test_wav(&wav, 44_100, 1, &[0_i16; 64], None, None).unwrap();
+        let mut bytes = std::fs::read(&wav).unwrap();
+        bytes[24..28].copy_from_slice(&1_000_000_000_u32.to_le_bytes());
+        std::fs::write(&wav, &bytes).unwrap();
+        let file = File::open(&wav).unwrap();
+        let _err = decode_mono_from_file(file, &wav, 30).unwrap_err();
     }
 }

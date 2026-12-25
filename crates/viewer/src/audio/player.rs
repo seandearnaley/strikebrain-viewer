@@ -214,38 +214,75 @@ enum Device {
 const OUTPUT_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
-struct OutputDevice(Mutex<(Device, Option<Instant>)>);
+struct OutputDeviceState {
+    device: Device,
+    opened_at: Option<Instant>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct OutputDevice(Mutex<OutputDeviceState>);
 
 impl OutputDevice {
     fn get(&self) -> Device {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).0
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).device
     }
 
+    #[cfg(test)]
     fn set(&self, device: Device) {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.0 = device;
-        guard.1 = None;
+        guard.device = device;
+        guard.opened_at = None;
+        guard.generation = guard.generation.wrapping_add(1);
     }
 
-    fn must_open(&self, now: Instant) -> bool {
+    fn must_open(&self, now: Instant) -> Option<u64> {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let idle = matches!(guard.0, Device::Closed | Device::Missing);
+        let idle = matches!(guard.device, Device::Closed | Device::Missing);
         if idle {
-            guard.0 = Device::Opening;
-            guard.1 = Some(now);
+            guard.device = Device::Opening;
+            guard.opened_at = Some(now);
+            guard.generation = guard.generation.wrapping_add(1);
+            Some(guard.generation)
+        } else {
+            None
         }
-        idle
+    }
+
+    fn finish_open(&self, generation: u64, succeeded: bool) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.generation != generation || guard.device != Device::Opening {
+            return false;
+        }
+        guard.device = if succeeded {
+            Device::Open
+        } else {
+            Device::Missing
+        };
+        guard.opened_at = None;
+        succeeded
+    }
+
+    fn mark_lost(&self, generation: u64) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.generation != generation {
+            return false;
+        }
+        guard.device = Device::Closed;
+        guard.opened_at = None;
+        true
     }
 
     fn expire_opening(&self, now: Instant) -> bool {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.0 == Device::Opening
-            && guard.1.is_some_and(|started| {
+        if guard.device == Device::Opening
+            && guard.opened_at.is_some_and(|started| {
                 now.saturating_duration_since(started) >= OUTPUT_OPEN_TIMEOUT
             })
         {
-            guard.0 = Device::Missing;
-            guard.1 = None;
+            guard.device = Device::Missing;
+            guard.opened_at = None;
+            guard.generation = guard.generation.wrapping_add(1);
             true
         } else {
             false
@@ -709,34 +746,42 @@ impl AudioEngine {
     /// one is open, so `AudioEngine` stays `Send + Sync` on every OS and never
     /// blocks startup when no audio is played.
     fn open_output(&self) {
-        if self.output == AudioOutput::Silent || !self.state.device.must_open(self.now()) {
+        if self.output == AudioOutput::Silent {
             return;
         }
+        let Some(generation) = self.state.device.must_open(self.now()) else {
+            return;
+        };
         let state = Arc::clone(&self.state);
         let spawned = std::thread::Builder::new()
             .name("audio-out".to_owned())
-            .spawn(move || run_output(&state));
+            .spawn(move || run_output(&state, generation));
         if spawned.is_err() {
-            self.state.device.set(Device::Missing);
+            let _ = self.state.device.finish_open(generation, false);
             self.state.set_output_error(Some("No audio output device"));
         }
     }
 }
 
-fn run_output(state: &Arc<SharedState>) {
+fn run_output(state: &Arc<SharedState>, generation: u64) {
     let (lost_tx, lost_rx) = mpsc::channel();
     let stream = open_cpal_stream(state, lost_tx).filter(|stream| stream.play().is_ok());
     if stream.is_none() {
-        state.device.set(Device::Missing);
-        state.set_output_error(Some("No audio output device"));
+        if state.device.finish_open(generation, false) || state.device.get() == Device::Missing {
+            state.set_output_error(Some("No audio output device"));
+        }
         return;
     }
-    state.device.set(Device::Open);
+    if !state.device.finish_open(generation, true) {
+        drop(stream);
+        return;
+    }
     state.set_output_error(None);
     let _lost = lost_rx.recv();
-    state.playing.store(false, Ordering::Release);
-    state.device.set(Device::Closed);
-    state.set_output_error(Some("Audio output lost"));
+    if state.device.mark_lost(generation) {
+        state.playing.store(false, Ordering::Release);
+        state.set_output_error(Some("Audio output lost"));
+    }
 }
 
 fn loses_the_device(error: ErrorKind) -> bool {
@@ -1542,11 +1587,18 @@ mod tests {
         let now = Instant::now();
         for lost in [Device::Closed, Device::Missing] {
             device.set(lost);
-            assert!(device.must_open(now));
-            assert!(!device.must_open(now), "it is being opened");
-            device.set(Device::Open);
-            assert!(!device.must_open(now));
+            let gen_id = device.must_open(now).expect("must open");
+            assert!(device.must_open(now).is_none(), "it is being opened");
+            assert!(device.finish_open(gen_id, true));
+            assert!(device.must_open(now).is_none());
         }
+        device.set(Device::Closed);
+        let stale_gen = device.must_open(now).expect("start slow open");
+        assert!(device.expire_opening(now + OUTPUT_OPEN_TIMEOUT));
+        assert_eq!(device.get(), Device::Missing);
+        assert!(!device.finish_open(stale_gen, true));
+        assert_eq!(device.get(), Device::Missing);
+        assert!(!device.mark_lost(stale_gen));
         assert!(loses_the_device(ErrorKind::DeviceNotAvailable));
         assert!(loses_the_device(ErrorKind::StreamInvalidated));
         assert!(!loses_the_device(ErrorKind::DeviceChanged));
@@ -1570,7 +1622,7 @@ mod tests {
         assert_eq!(position_in_100_ms(cx), 100);
 
         let hung = AudioEngine::new(AudioOutput::System, cx.executor());
-        assert!(hung.state.device.must_open(hung.now()));
+        assert!(hung.state.device.must_open(hung.now()).is_some());
         hung.load(Path::new("/b.wav").into(), &sample_decoded(1000), 0, true);
         cx.executor().advance_clock(Duration::from_secs(2));
         let snap = hung.snapshot();

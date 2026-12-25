@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex,
+};
 use gpui_kit::{
     App, ClickEvent, InteractiveElement as _, IntoElement, ParentElement as _, Rems, RenderOnce,
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
@@ -18,6 +20,7 @@ type ActionHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 #[derive(IntoElement)]
 pub(super) struct SelectionBar {
     count: usize,
+    can_mutate: bool,
     on_compare: ActionHandler,
     on_copy: ActionHandler,
     on_move: ActionHandler,
@@ -28,6 +31,7 @@ pub(super) struct SelectionBar {
 impl SelectionBar {
     pub(super) fn new(
         count: usize,
+        can_mutate: bool,
         on_compare: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_move: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -36,6 +40,7 @@ impl SelectionBar {
     ) -> Self {
         Self {
             count,
+            can_mutate,
             on_compare: Rc::new(on_compare),
             on_copy: Rc::new(on_copy),
             on_move: Rc::new(on_move),
@@ -109,6 +114,7 @@ impl RenderOnce for SelectionBar {
                         Button::new("selection-move")
                             .ghost()
                             .xsmall()
+                            .disabled(!self.can_mutate)
                             .icon(Icon::new(Icons::FolderInput).text_color(theme.muted_foreground))
                             .tooltip("Move to…")
                             .accessibility_label("Move to…")
@@ -118,6 +124,7 @@ impl RenderOnce for SelectionBar {
                         Button::new("selection-trash")
                             .ghost()
                             .xsmall()
+                            .disabled(!self.can_mutate)
                             .icon(Icon::new(Icons::Trash).text_color(theme.danger))
                             .tooltip("Move to Trash")
                             .accessibility_label("Move to Trash")

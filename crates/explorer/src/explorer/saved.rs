@@ -233,6 +233,9 @@ fn check_saved(tree: &Tree, from: NodeId, saved: &SavedSelection, checked: &mut 
     for file in find_all(tree, from, &saved.files) {
         checked.insert(file.index());
     }
+    if tree.is_file(from) && saved.files.iter().any(String::is_empty) {
+        checked.insert(from.index());
+    }
 }
 
 /// The nodes below `from` at `paths`: relative to it, `/`-separated, as

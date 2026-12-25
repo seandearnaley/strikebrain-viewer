@@ -92,21 +92,29 @@ impl FolderIndexPolicy {
     }
 
     #[must_use]
-    pub fn is_excluded_rel(&self, rel: &str) -> bool {
+    pub fn excluding_ancestor(&self, rel: &str) -> Option<&str> {
         if self.excluded_subfolders.is_empty() {
-            return false;
+            return None;
         }
         let normalized = rel.replace('\\', "/");
         let trimmed = normalized.trim_matches('/');
         if trimmed.is_empty() {
-            return false;
+            return None;
         }
-        self.excluded_subfolders.iter().any(|excl| {
-            trimmed == excl
-                || trimmed
-                    .strip_prefix(excl.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+        self.excluded_subfolders
+            .iter()
+            .find(|excl| {
+                trimmed == excl.as_str()
+                    || trimmed
+                        .strip_prefix(excl.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn is_excluded_rel(&self, rel: &str) -> bool {
+        self.excluding_ancestor(rel).is_some()
     }
 
     pub fn exclude_subfolder(&mut self, rel: &str) -> bool {
@@ -181,6 +189,14 @@ mod tests {
 
         assert!(policy.is_excluded_rel("CLASSIC/SteamLibrary"));
         assert!(policy.is_excluded_rel("CLASSIC/SteamLibrary/game.png"));
+        assert_eq!(
+            policy.excluding_ancestor("CLASSIC/SteamLibrary/steamapps/common"),
+            Some("CLASSIC/SteamLibrary")
+        );
+        assert_eq!(
+            policy.excluding_ancestor("CLASSIC/SteamLibrary2/game.png"),
+            None
+        );
         assert!(!policy.is_excluded_rel("CLASSIC/SteamLibrary2/game.png"));
         assert!(!policy.is_excluded_rel("CLASSIC/STABLE_WORK/img.png"));
 

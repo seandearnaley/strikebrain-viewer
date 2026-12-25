@@ -232,6 +232,7 @@ impl Stage {
 /// Match rendered heading text, including duplicate-heading suffixes. The
 /// parser's source positions distinguish headings from identical body text.
 fn heading(source: &str, fragment: &str) -> Option<Range<usize>> {
+    let target = fragment.to_lowercase();
     let doc = markdown::to_mdast(source, &markdown::ParseOptions::gfm()).ok()?;
     let mut stack = vec![&doc];
     let mut seen = HashSet::new();
@@ -250,7 +251,7 @@ fn heading(source: &str, fragment: &str) -> Option<Range<usize>> {
                 n += 1;
                 slug = format!("{base}-{n}");
             }
-            if slug == fragment {
+            if slug == target {
                 let pos = node.position()?;
                 return Some(pos.start.offset..pos.end.offset);
             }
@@ -352,6 +353,14 @@ mod tests {
             let asked = stage.update(cx, |stage, cx| stage.asked_file_path(cx));
             assert_eq!(asked.as_ref(), Some(on_stage), "{order:?}");
         }
+    }
+
+    #[test]
+    fn heading_matches_mixed_case_fragments() {
+        let doc = "# Overview\n\n## Getting Started\n\nBody text.\n";
+        assert!(heading(doc, "Getting-Started").is_some());
+        assert!(heading(doc, "OVERVIEW").is_some());
+        assert!(heading(doc, "missing").is_none());
     }
 
     #[cfg(unix)]

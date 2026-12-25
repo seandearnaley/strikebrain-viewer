@@ -76,11 +76,11 @@ impl VideoMetadata {
         }
     }
 
-    /// Resolution label (e.g. `1920×1080`), or empty when unknown.
+    /// Resolution label (e.g. `1920 × 1080`), or empty when unknown.
     #[must_use]
     pub(crate) fn resolution_label(&self) -> String {
         if self.width > 0 && self.height > 0 {
-            format!("{}×{}", self.width, self.height)
+            format!("{} × {}", self.width, self.height)
         } else {
             String::new()
         }
@@ -575,20 +575,16 @@ pub(crate) fn extract_index_frames(
     }
     let budget = max_frames.min(adaptive_frame_budget(meta.duration_ms));
     let mut kept: Vec<DecodedVideoFrame> = Vec::with_capacity(budget);
-    for frame in &pool {
+    for frame in pool {
         if kept
             .last()
             .is_none_or(|prev| mean_luma_diff(&prev.image, &frame.image) >= 6.0)
         {
-            kept.push(frame.clone());
+            kept.push(frame);
         }
     }
     if kept.len() > budget {
         kept = pick_evenly(kept, budget);
-    } else if kept.is_empty()
-        && let Some(first) = pool.into_iter().next()
-    {
-        kept.push(first);
     }
     Ok((meta, kept))
 }
@@ -1208,21 +1204,41 @@ pub(crate) fn yuv_frame_to_rgb_scaled(frame: &H264Frame, max_dim: u32) -> RgbIma
     let src_height = src_h as usize;
     let dst_width = dst_w as usize;
     let dst_height = dst_h as usize;
+    let bps = frame.bytes_per_sample();
+    if frame.y.len() < src_width.saturating_mul(src_height).saturating_mul(bps) {
+        return RgbImage::new(dst_w, dst_h);
+    }
     let chroma_w = frame.chroma_width() as usize;
+    let chroma_h = frame.chroma_height() as usize;
+    let chroma_bytes = chroma_w.saturating_mul(chroma_h).saturating_mul(bps);
+    let has_chroma = chroma_w > 0
+        && chroma_h > 0
+        && frame.u.len() >= chroma_bytes
+        && frame.v.len() >= chroma_bytes;
     let shift_y = usize::from(frame.chroma_format == ChromaFormat::Yuv420);
     let bit_shift = frame.bit_depth.saturating_sub(8);
     let mut rgb = vec![0u8; dst_width.saturating_mul(dst_height).saturating_mul(3)];
 
     for dst_row in 0..dst_height {
         let src_row = (((dst_row * 2 + 1) * src_height) / (dst_height * 2)).min(src_height - 1);
-        let chroma_row = (src_row >> shift_y) * chroma_w;
+        let chroma_row = if has_chroma {
+            (src_row >> shift_y).min(chroma_h - 1) * chroma_w
+        } else {
+            0
+        };
         let luma_row = src_row * src_width;
         for dst_col in 0..dst_width {
             let src_col = (((dst_col * 2 + 1) * src_width) / (dst_width * 2)).min(src_width - 1);
-            let chroma_col = src_col >> 1;
             let luma_sample = i32::from(frame.sample(&frame.y, luma_row + src_col) >> bit_shift);
-            let blue_diff = i32::from(frame.sample(&frame.u, chroma_row + chroma_col) >> bit_shift);
-            let red_diff = i32::from(frame.sample(&frame.v, chroma_row + chroma_col) >> bit_shift);
+            let (blue_diff, red_diff) = if has_chroma {
+                let chroma_col = (src_col >> 1).min(chroma_w - 1);
+                (
+                    i32::from(frame.sample(&frame.u, chroma_row + chroma_col) >> bit_shift),
+                    i32::from(frame.sample(&frame.v, chroma_row + chroma_col) >> bit_shift),
+                )
+            } else {
+                (128, 128)
+            };
 
             let luma = (luma_sample - 16).max(0);
             let chroma_u = blue_diff - 128;
@@ -1251,19 +1267,40 @@ pub(crate) fn yuv_frame_to_rgb_scaled(frame: &H264Frame, max_dim: u32) -> RgbIma
 pub(crate) fn yuv_frame_to_rgb(frame: &H264Frame) -> RgbImage {
     let width = frame.width as usize;
     let height = frame.height as usize;
+    let bps = frame.bytes_per_sample();
+    if width == 0 || height == 0 || frame.y.len() < width.saturating_mul(height).saturating_mul(bps)
+    {
+        return RgbImage::new(frame.width.max(1), frame.height.max(1));
+    }
     let chroma_w = frame.chroma_width() as usize;
+    let chroma_h = frame.chroma_height() as usize;
+    let chroma_bytes = chroma_w.saturating_mul(chroma_h).saturating_mul(bps);
+    let has_chroma = chroma_w > 0
+        && chroma_h > 0
+        && frame.u.len() >= chroma_bytes
+        && frame.v.len() >= chroma_bytes;
     let shift_y = usize::from(frame.chroma_format == ChromaFormat::Yuv420);
     let bit_shift = frame.bit_depth.saturating_sub(8);
     let mut rgb = vec![0u8; width.saturating_mul(height).saturating_mul(3)];
 
     for row in 0..height {
-        let chroma_row = (row >> shift_y) * chroma_w;
+        let chroma_row = if has_chroma {
+            (row >> shift_y).min(chroma_h - 1) * chroma_w
+        } else {
+            0
+        };
         let luma_row = row * width;
         for col in 0..width {
-            let chroma_col = col >> 1;
             let luma_sample = i32::from(frame.sample(&frame.y, luma_row + col) >> bit_shift);
-            let blue_diff = i32::from(frame.sample(&frame.u, chroma_row + chroma_col) >> bit_shift);
-            let red_diff = i32::from(frame.sample(&frame.v, chroma_row + chroma_col) >> bit_shift);
+            let (blue_diff, red_diff) = if has_chroma {
+                let chroma_col = (col >> 1).min(chroma_w - 1);
+                (
+                    i32::from(frame.sample(&frame.u, chroma_row + chroma_col) >> bit_shift),
+                    i32::from(frame.sample(&frame.v, chroma_row + chroma_col) >> bit_shift),
+                )
+            } else {
+                (128, 128)
+            };
 
             let luma = (luma_sample - 16).max(0);
             let chroma_u = blue_diff - 128;
@@ -2221,5 +2258,36 @@ mod tests {
         assert_eq!((rot90.width(), rot90.height()), (2, 4));
         let rot270 = apply_rotation(img, 270);
         assert_eq!((rot270.width(), rot270.height()), (2, 4));
+    }
+
+    #[test]
+    fn yuv_conversion_handles_odd_dimension_monochrome_and_short_chroma() {
+        let odd = H264Frame {
+            width: 15,
+            height: 15,
+            y: vec![128; 15 * 15],
+            u: vec![128; 7 * 7],
+            v: vec![128; 7 * 7],
+            pic_order_cnt: 0,
+            chroma_format: ChromaFormat::Yuv420,
+            bit_depth: 8,
+        };
+        let full = yuv_frame_to_rgb(&odd);
+        assert_eq!((full.width(), full.height()), (15, 15));
+        let scaled = yuv_frame_to_rgb_scaled(&odd, 8);
+        assert_eq!((scaled.width(), scaled.height()), (8, 8));
+
+        let tiny = H264Frame {
+            width: 1,
+            height: 1,
+            y: vec![235],
+            u: Vec::new(),
+            v: Vec::new(),
+            pic_order_cnt: 0,
+            chroma_format: ChromaFormat::Yuv420,
+            bit_depth: 8,
+        };
+        let tiny_rgb = yuv_frame_to_rgb(&tiny);
+        assert_eq!((tiny_rgb.width(), tiny_rgb.height()), (1, 1));
     }
 }

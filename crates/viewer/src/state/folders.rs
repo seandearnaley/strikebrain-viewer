@@ -279,6 +279,13 @@ pub(super) struct PendingLink {
     fragment: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResolvedKind {
+    Folder,
+    File,
+    BrokenAlias,
+}
+
 impl AppState {
     /// Shows the system folder picker and adds the folders chosen.
     pub fn prompt_for_folders(cx: &mut Context<Self>) {
@@ -629,7 +636,7 @@ impl AppState {
         key: u64,
         generation: u64,
         resolved: PathBuf,
-        is_file: bool,
+        kind: ResolvedKind,
         cx: &mut Context<Self>,
     ) -> Option<PathBuf> {
         let pos = self.folders.iter().position(|f| f.key == key)?;
@@ -639,8 +646,24 @@ impl AppState {
         let Some(pending) = self.folders[pos].pending_resolve.take() else {
             return Some(self.folders[pos].path.clone());
         };
-        if is_file {
+        if kind == ResolvedKind::File {
             return self.reconcile_resolved_file(pos, &pending, resolved, cx);
+        }
+        if kind == ResolvedKind::BrokenAlias {
+            self.record_batch_resolution(pending.batch, None, None, cx);
+            let already_open = self
+                .folders
+                .iter()
+                .any(|f| f.key != key && f.path == resolved);
+            if already_open {
+                let asked = self.remove_placeholder(pos);
+                self.finish_removed_resolve(asked, cx);
+                return None;
+            }
+            let folder = &mut self.folders[pos];
+            folder.file = true;
+            folder.path.clone_from(&resolved);
+            return Some(resolved);
         }
 
         if pending.announce {
@@ -1171,8 +1194,18 @@ impl AppState {
             self.set_focus(node, at);
         }
         if none_left {
+            self.clear_compare_silently();
             self.explorer = None;
             self.focus = None;
+        } else if !self.compare_items.is_empty() {
+            let before = self.compare_items.len();
+            self.compare_items.retain(|item| !item.starts_with(&path));
+            if self.compare_items.len() != before {
+                self.compare_total = self.compare_total.min(self.compare_items.len());
+                if self.compare_items.len() < 2 {
+                    self.clear_compare_silently();
+                }
+            }
         }
         if self.folders.is_empty() {
             self.restore = None;
@@ -1409,7 +1442,13 @@ mod tests {
                         folder.scan_task = None;
                     }
                     if state
-                        .reconcile_resolved_path(key, generation, path.clone(), true, cx)
+                        .reconcile_resolved_path(
+                            key,
+                            generation,
+                            path.clone(),
+                            super::ResolvedKind::File,
+                            cx,
+                        )
                         .is_some()
                     {
                         let tree = explorer::scan(
@@ -1454,7 +1493,13 @@ mod tests {
             (state.folders[1].key, state.folders[1].generation)
         });
         state.update(cx, |state, cx| {
-            let gone = state.reconcile_resolved_path(listed, generation, wanted.clone(), false, cx);
+            let gone = state.reconcile_resolved_path(
+                listed,
+                generation,
+                wanted.clone(),
+                super::ResolvedKind::Folder,
+                cx,
+            );
             assert_eq!(gone, None);
             // Meanwhile the tree shrinks under it.
             for name in ["a", "b", "c"] {
@@ -1465,7 +1510,13 @@ mod tests {
         cx.run_until_parked();
         state.update(cx, |state, cx| {
             let (key, generation) = (state.folders[1].key, state.folders[1].generation);
-            state.reconcile_resolved_path(key, generation, slow.clone(), false, cx);
+            state.reconcile_resolved_path(
+                key,
+                generation,
+                slow.clone(),
+                super::ResolvedKind::Folder,
+                cx,
+            );
             let focus = state.focus().expect("the row asked for has focus");
             assert_eq!(state.listed(&wanted), Some(focus));
         });

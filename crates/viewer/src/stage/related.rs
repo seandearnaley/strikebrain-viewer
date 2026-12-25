@@ -30,6 +30,7 @@ use super::Load;
 use super::gallery::disk_cache::DiskCache;
 use super::gallery::read::{self as thumb_read, Read as ThumbRead};
 use super::gallery::thumbs::{Look, Reading, Thumbs};
+use crate::keys::{Present, ScrollDown, ScrollToBottom, ScrollToTop, ScrollUp};
 use crate::menus::REVEAL;
 use crate::row::file_icon;
 use crate::search::slab_cache::MomentQuery;
@@ -90,7 +91,7 @@ pub(crate) struct RelatedRail {
     active_moment: Option<SharedString>,
     asked_moment: Option<u64>,
     hits: Vec<Hit>,
-    error: Option<SharedString>,
+    failed: bool,
     loading: bool,
     load: Option<NeighborLoad>,
     read_next: Option<(RelatedQuery, NeighborsOf)>,
@@ -130,7 +131,7 @@ impl RelatedRail {
             active_moment: None,
             asked_moment: None,
             hits: Vec::new(),
-            error: None,
+            failed: false,
             loading: false,
             load: None,
             read_next: None,
@@ -153,49 +154,53 @@ impl RelatedRail {
         out
     }
 
-    fn handle_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let ordered = self.ordered_hits();
-        if ordered.is_empty() {
+    fn move_focus_down(&mut self, cx: &mut Context<Self>) {
+        let count = self.ordered_hits().len();
+        if count == 0 {
             return;
         }
-        let last = ordered.len() - 1;
-        match ev.keystroke.key.as_str() {
-            "down" => {
-                self.focused_index = Some(self.focused_index.map_or(0, |ix| (ix + 1).min(last)));
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "up" => {
-                self.focused_index =
-                    Some(self.focused_index.map_or(last, |ix| ix.saturating_sub(1)));
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "home" => {
-                self.focused_index = Some(0);
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "end" => {
-                self.focused_index = Some(last);
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "enter" | "space" => {
-                if let Some(hit) = self.focused_index.and_then(|ix| ordered.get(ix)) {
-                    let path = hit.path.clone();
-                    let start_ms = hit.span.map(|s| s.start_ms);
-                    cx.stop_propagation();
-                    self.open_neighbor(&path, start_ms, cx);
-                }
-            }
-            _ => {}
+        let last = count - 1;
+        self.focused_index = Some(self.focused_index.map_or(0, |ix| (ix + 1).min(last)));
+        cx.notify();
+    }
+
+    fn move_focus_up(&mut self, cx: &mut Context<Self>) {
+        let count = self.ordered_hits().len();
+        if count == 0 {
+            return;
+        }
+        let last = count - 1;
+        self.focused_index = Some(self.focused_index.map_or(last, |ix| ix.saturating_sub(1)));
+        cx.notify();
+    }
+
+    fn move_focus_first(&mut self, cx: &mut Context<Self>) {
+        if !self.ordered_hits().is_empty() {
+            self.focused_index = Some(0);
+            cx.notify();
+        }
+    }
+
+    fn move_focus_last(&mut self, cx: &mut Context<Self>) {
+        let count = self.ordered_hits().len();
+        if count > 0 {
+            self.focused_index = Some(count - 1);
+            cx.notify();
+        }
+    }
+
+    fn open_focused(&mut self, cx: &mut Context<Self>) {
+        let ordered = self.ordered_hits();
+        if let Some(hit) = self.focused_index.and_then(|ix| ordered.get(ix)) {
+            let path = hit.path.clone();
+            let start_ms = hit.span.map(|s| s.start_ms);
+            self.open_neighbor(&path, start_ms, cx);
         }
     }
 
     /// Clears active results and cancels any in-flight neighbor or thumbnail loads.
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.target.is_none() && self.hits.is_empty() && self.error.is_none() && !self.loading {
+        if self.target.is_none() && self.hits.is_empty() && !self.failed && !self.loading {
             return;
         }
         self.focused_index = None;
@@ -203,7 +208,7 @@ impl RelatedRail {
         self.active_moment = None;
         self.asked_moment = None;
         self.hits.clear();
-        self.error = None;
+        self.failed = false;
         self.loading = false;
         self.load = None;
         self.read_next = None;
@@ -294,14 +299,17 @@ impl RelatedRail {
                 this.loading = false;
                 if let Some(whole) = whole {
                     this.active_moment = None;
-                    this.error = whole.as_ref().err().map(|err| format!("{err:#}").into());
+                    this.failed = whole.is_err();
                     this.hits = whole.unwrap_or_default();
                 }
                 if let Some((hits, label)) = part {
-                    this.active_moment = label.map(SharedString::from);
                     if !hits.is_empty() {
-                        this.error = None;
+                        this.active_moment = label.map(SharedString::from);
+                        this.failed = false;
                         this.hits = hits;
+                    } else if of == NeighborsOf::PartAtMoment {
+                        this.active_moment = None;
+                        this.hits.clear();
                     }
                 }
                 if this.focused_index.is_some_and(|ix| ix >= this.hits.len()) {
@@ -573,7 +581,9 @@ impl RelatedRail {
                 this.open_neighbor(&open_path, start_ms, cx);
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                if !ev.keystroke.modifiers.modified()
+                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                {
                     cx.stop_propagation();
                     this.focused_index = Some(flat_ix);
                     this.open_neighbor(&key_path, start_ms, cx);
@@ -662,7 +672,7 @@ impl Render for RelatedRail {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let roots = self.state.read(cx).root_folders();
-        let rail_focused = self.focus_handle.is_focused(window);
+        let rail_focused = self.focus_handle.contains_focused(window, cx);
         let body: AnyElement = if self.loading {
             div()
                 .id("related-loading")
@@ -673,7 +683,7 @@ impl Render for RelatedRail {
                 .justify_center()
                 .child(Spinner::new().small().color(theme.primary))
                 .into_any_element()
-        } else if self.error.is_some() {
+        } else if self.failed {
             div()
                 .id("related-error")
                 .test_support()
@@ -727,10 +737,13 @@ impl Render for RelatedRail {
             .role(Role::Region)
             .aria_label("Related")
             .track_focus(&self.focus_handle)
+            .key_context(crate::keys::STAGE)
             .tab_index(0)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                this.handle_key(ev, cx);
-            }))
+            .on_action(cx.listener(|this, _: &ScrollDown, _, cx| this.move_focus_down(cx)))
+            .on_action(cx.listener(|this, _: &ScrollUp, _, cx| this.move_focus_up(cx)))
+            .on_action(cx.listener(|this, _: &ScrollToTop, _, cx| this.move_focus_first(cx)))
+            .on_action(cx.listener(|this, _: &ScrollToBottom, _, cx| this.move_focus_last(cx)))
+            .on_action(cx.listener(|this, _: &Present, _, cx| this.open_focused(cx)))
             .flex_shrink_0()
             .w(px(RAIL_WIDTH))
             .h_full()

@@ -576,8 +576,17 @@ fn render_folder_queue(panel: &Entity<ExplorerPanel>, sources: &[Source], cx: &A
             .unwrap_or(source.root.as_os_str())
             .to_string_lossy()
             .into_owned();
-        let status = source.status(false);
+        let policy = panel.read(cx).folder_policy(&source.root);
+        let status = if !policy.enabled {
+            "Auto-index off".to_owned()
+        } else if !policy.any_kind_enabled() {
+            "No file types selected".to_owned()
+        } else {
+            source.status(false)
+        };
         let can_prioritize = !source.offline
+            && policy.enabled
+            && policy.any_kind_enabled()
             && source.queue != QueueState::Excluded
             && (source.queue == QueueState::Pending || source.error.is_some());
         let root_path: PathBuf = source.root.clone();

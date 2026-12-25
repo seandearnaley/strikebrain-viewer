@@ -465,30 +465,27 @@ impl Updater {
         );
         let version = swap.version.clone();
         let mut lease = swap.lease.take();
-        let checking = cx.background_spawn(async move {
-            let result = macos::check_staged(&installed, &staged, &signer, &version, &mut lease);
-            (result, lease)
+        let swapping = cx.background_spawn(async move {
+            macos::check_staged(&installed, &staged, &signer, &version, &mut lease)?;
+            macos::swap(&installed, &staged, lease)
         });
         self.step = Some(cx.spawn(async move |this, cx| {
-            let (checked, lease) = checking.await;
-            swap.lease = lease;
-            this.update(cx, |this, cx| this.swapped(checked, swap, cx))
+            let outcome = swapping.await;
+            this.update(cx, |this, cx| this.swapped(outcome, swap, cx))
                 .unwrap_or_default();
         }));
     }
 
     #[cfg(target_os = "macos")]
-    fn swapped(&mut self, checked: Result<(), macos::Error>, swap: Swap, cx: &mut Context<Self>) {
+    fn swapped(&mut self, outcome: Result<(), macos::Error>, swap: Swap, cx: &mut Context<Self>) {
         let Swap {
             version,
             installed,
-            staged,
-            lease,
             image,
             asset,
             ..
         } = swap;
-        match checked.and_then(|()| macos::swap(&installed, &staged, lease)) {
+        match outcome {
             Ok(()) => {
                 cx.set_restart_path(installed);
                 cx.restart();
