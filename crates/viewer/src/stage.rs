@@ -871,7 +871,7 @@ impl Stage {
             self.compare.update(cx, CompareView::focus_next);
             return;
         }
-        self.state.update(cx, AppState::show_next);
+        self.step(AppState::show_next, cx);
     }
 
     fn previous_file(&mut self, _: &PreviousFile, _: &mut Window, cx: &mut Context<Self>) {
@@ -879,7 +879,20 @@ impl Stage {
             self.compare.update(cx, CompareView::focus_previous);
             return;
         }
-        self.state.update(cx, AppState::show_previous);
+        self.step(AppState::show_previous, cx);
+    }
+
+    fn step(
+        &mut self,
+        step: impl FnOnce(&mut AppState, &mut Context<AppState>),
+        cx: &mut Context<Self>,
+    ) {
+        let from = self.state.read(cx).pointed(true);
+        self.state.update(cx, step);
+        if let Some((from, to)) = from.zip(self.state.read(cx).pointed(true)) {
+            let showing = self.showing.as_ref().map(|showing| &*showing.path);
+            self.zoom.step(showing, &from, to);
+        }
     }
 
     fn present(&mut self, _: &Present, _: &mut Window, cx: &mut Context<Self>) {
@@ -1112,9 +1125,8 @@ impl Stage {
             };
             if let Some(kind) = step_kind {
                 if matches!(scroll, Scroll::Up | Scroll::Down) {
-                    self.state.update(cx, |state, cx| {
-                        state.step_folder_of_kind(kind, matches!(scroll, Scroll::Down), cx);
-                    });
+                    let forward = matches!(scroll, Scroll::Down);
+                    self.step(|state, cx| state.step_folder_of_kind(kind, forward, cx), cx);
                 }
                 return;
             }

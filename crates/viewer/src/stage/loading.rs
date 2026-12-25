@@ -563,7 +563,9 @@ impl Stage {
         };
         if !same_view {
             self.clear_heatmap(cx);
-            self.zoom = super::zoom::Zoom::default();
+            self.zoom = self
+                .zoom
+                .arriving_at(showing.as_ref().map(|now| &*now.path));
             self.close_find(false, window, cx);
             self.focus_from_view(window, cx);
         }
