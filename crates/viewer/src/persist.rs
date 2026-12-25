@@ -26,7 +26,8 @@ use explorer::{KindFilter, SavedFolder, Sort, ViewSnapshot};
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, size};
 
 use crate::search::{
-    ComputeMode, MediaIndexing, ModelProfile, SearchMode, SeedPolarity, Sensitivity, VisionDetail,
+    ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode, SeedPolarity,
+    Sensitivity, VisionDetail,
 };
 use crate::state::{Launch, StageView};
 use crate::theme::Appearance;
@@ -200,6 +201,7 @@ pub struct Saved {
     pub smart_views: Vec<SavedSmartView>,
     /// Saved Personal Concepts (`STR-106`).
     pub concepts: Vec<SavedConcept>,
+    pub folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
 }
 
 impl Default for Saved {
@@ -219,6 +221,7 @@ impl Default for Saved {
             appearance: Appearance::System,
             smart_views: Vec::new(),
             concepts: Vec::new(),
+            folder_index_policies: BTreeMap::new(),
         }
     }
 }
@@ -264,6 +267,7 @@ pub struct Plan {
     pub smart_views: Vec<SavedSmartView>,
     /// Saved Personal Concepts restored into the sidebar.
     pub concepts: Vec<SavedConcept>,
+    pub folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
 }
 
 /// Decides what a launch opens. Folders from the command line open, or
@@ -353,6 +357,7 @@ pub(crate) fn plan_launch_resolved(
         appearance: saved.appearance,
         smart_views: saved.smart_views,
         concepts: saved.concepts,
+        folder_index_policies: saved.folder_index_policies,
     };
     (plan, resolved_open)
 }
@@ -469,6 +474,7 @@ pub(crate) struct Snapshot {
     pub(crate) appearance: Appearance,
     pub(crate) smart_views: Vec<SavedSmartView>,
     pub(crate) concepts: Vec<SavedConcept>,
+    pub(crate) folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
 }
 
 /// The view in a [`Snapshot`].
@@ -539,6 +545,7 @@ impl Snapshot {
             appearance: self.appearance,
             smart_views: self.smart_views,
             concepts: self.concepts,
+            folder_index_policies: self.folder_index_policies,
         }
     }
 }
@@ -884,8 +891,42 @@ impl Versions<'_, Saved> {
                 |a, b| a.id == b.id,
                 TakenOut::StaysOut,
             ),
+            folder_index_policies: merge_policy_maps(self.part(|s| &s.folder_index_policies)),
         }
     }
+}
+
+fn merge_policy_maps(
+    Versions { base, disk, local }: Versions<'_, BTreeMap<PathBuf, FolderIndexPolicy>>,
+) -> BTreeMap<PathBuf, FolderIndexPolicy> {
+    if local == base {
+        return disk.clone();
+    }
+    if disk == base {
+        return local.clone();
+    }
+    let mut merged = BTreeMap::new();
+    for (root, theirs) in disk {
+        let before = base.get(root);
+        match local.get(root) {
+            Some(ours) if before == Some(ours) => {
+                merged.insert(root.clone(), theirs.clone());
+            }
+            Some(ours) => {
+                merged.insert(root.clone(), ours.clone());
+            }
+            None if before.is_none() => {
+                merged.insert(root.clone(), theirs.clone());
+            }
+            None => {}
+        }
+    }
+    for (root, ours) in local {
+        if !disk.contains_key(root) && base.get(root) != Some(ours) {
+            merged.insert(root.clone(), ours.clone());
+        }
+    }
+    merged
 }
 
 /// Writes `bytes` to a new file at `path` and waits until they are on disk.

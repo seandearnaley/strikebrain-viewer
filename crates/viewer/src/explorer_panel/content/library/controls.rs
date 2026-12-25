@@ -296,7 +296,7 @@ impl super::Source {
             if r.complete {
                 format!("{} indexed", grouped(r.indexed))
             } else {
-                let done = r.indexed + r.failed;
+                let done = r.done();
                 let phase_prefix = match self.phase.as_ref() {
                     Some(IndexPhase::LoadingModel { .. }) => return self.phase_summary(),
                     Some(IndexPhase::Finalizing) => return "Finalizing…".into(),

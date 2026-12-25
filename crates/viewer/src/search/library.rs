@@ -20,6 +20,7 @@ use super::encoder::{
 use super::hybrid::{self, HybridRequest};
 use super::index::{self, CheckPolicy, Index, PreparedFile, ProbeOutcome, WarmSnapshot};
 use super::pack::{self, ComputeMode, SearchSettings};
+use super::policy::FolderIndexPolicy;
 use super::results::MediaKind;
 use super::{Entry, Inventory, Query, Results};
 
@@ -864,11 +865,12 @@ impl<'a> BuildCtx<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "build accepts the store, settings, listing, cancellation, search listener, optional active-folder focus, and progress sink"
+    reason = "build accepts the store, settings, folder policy, listing, cancellation, search listener, optional active-folder focus, and progress sink"
 )]
 pub(crate) fn build(
     store: &Path,
     settings: SearchSettings,
+    folder_policy: &FolderIndexPolicy,
     tree: &Tree,
     root: &Path,
     cancel: &Arc<AtomicBool>,
@@ -892,8 +894,14 @@ pub(crate) fn build(
         let mut db = Index::open(store, settings.profile, root)?.with_cancel(Arc::clone(cancel));
         let warm = db.preload_warm(policy.ffmpeg_stamp)?;
         let actor = actor::for_store(store, settings);
-        let mut inventory =
-            Inventory::for_source(tree, top, store, log, cancel, |scanned, total| {
+        let mut inventory = Inventory::for_source(
+            tree,
+            top,
+            store,
+            folder_policy,
+            log,
+            cancel,
+            |scanned, total| {
                 publish(Progress {
                     encoded_delta: 0,
                     slab_changed: false,
@@ -906,7 +914,8 @@ pub(crate) fn build(
                     changes: Vec::new(),
                     removed: Vec::new(),
                 });
-            })?;
+            },
+        )?;
         let mut counts = inventory.results();
         counts.complete = false;
         publish(Progress {
@@ -976,7 +985,7 @@ fn finalize_build(
     let counts = inventory.results();
     ctx.log.event(
         "index_summary",
-        json!({"indexed":counts.indexed,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
+        json!({"indexed":counts.indexed,"ignored":counts.ignored,"excluded":counts.excluded,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
     )?;
     let slab_changed = ctx.slab_changed_since_publish || !removed.is_empty();
     publish(Progress {
@@ -1053,6 +1062,7 @@ mod tests {
         build(
             &store,
             settings,
+            &FolderIndexPolicy::default(),
             &tree,
             &root,
             &cancel,
@@ -1111,6 +1121,7 @@ mod tests {
         build(
             &store,
             settings,
+            &FolderIndexPolicy::default(),
             &tree,
             &root,
             &cancel,
@@ -1164,6 +1175,7 @@ mod tests {
         let paused = build(
             &store,
             settings,
+            &FolderIndexPolicy::default(),
             &tree,
             &root,
             &cancel,
@@ -1180,6 +1192,7 @@ mod tests {
             build(
                 &store,
                 settings,
+                &FolderIndexPolicy::default(),
                 &tree,
                 &root,
                 &cancel,
@@ -1253,6 +1266,7 @@ mod tests {
         build(
             &store,
             settings,
+            &FolderIndexPolicy::default(),
             &tree,
             &root,
             &cancel,
@@ -1263,8 +1277,8 @@ mod tests {
         .unwrap();
         let counts = last.unwrap();
         assert_eq!(
-            (counts.failed, counts.total),
-            (5, 5),
+            (counts.failed, counts.ignored, counts.total),
+            (4, 1, 5),
             "{:?}",
             counts.details
         );
@@ -1300,5 +1314,65 @@ mod tests {
             !is_kept(&mut db, "broken.mkv", &warm_changed, changed_policy),
             "installing or updating ffmpeg retries failed videos"
         );
+    }
+
+    #[test]
+    fn disabling_a_modality_or_excluding_a_subfolder_prunes_stale_entries_on_reconcile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let store = root.join("store");
+        let settings = SearchSettings::default();
+        let profile = settings.profile;
+        pack::create_sparse_installed(&store);
+        pack::create_sparse_media_for(&store, profile);
+        let kept_img = root.join("art/hero.png");
+        let excluded_txt = root.join("art/hero_settings.txt");
+        let excluded_dir_img = root.join("SteamLibrary/asset.png");
+        std::fs::create_dir_all(kept_img.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(excluded_dir_img.parent().unwrap()).unwrap();
+        std::fs::write(&kept_img, b"png").unwrap();
+        std::fs::write(&excluded_txt, b"prompt settings").unwrap();
+        std::fs::write(&excluded_dir_img, b"png").unwrap();
+
+        let mut db = Index::open(&store, profile, &root).unwrap();
+        let check_policy = CheckPolicy::from_settings(settings, true);
+        for (path, kind) in [
+            (&kept_img, MediaKind::Image),
+            (&excluded_txt, MediaKind::Text),
+            (&excluded_dir_img, MediaKind::Image),
+        ] {
+            db.checkpoint(path, kind, check_policy, |_| {
+                Ok(encoder::EncodedFile::vectors_only(vec![0.5; WIDTH]))
+            })
+            .unwrap();
+        }
+        drop(db);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
+        let mut folder_policy = FolderIndexPolicy {
+            text: false,
+            ..FolderIndexPolicy::default()
+        };
+        assert!(folder_policy.exclude_subfolder("SteamLibrary"));
+        let mut pruned = Vec::new();
+        build(
+            &store,
+            settings,
+            &folder_policy,
+            &tree,
+            &root,
+            &cancel,
+            &false.into(),
+            None,
+            |progress| pruned.extend(progress.removed),
+        )
+        .unwrap();
+
+        let entries = index::library_entries(&store, profile, &root, &root).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].hit.path, kept_img);
+        assert!(pruned.contains(&excluded_txt));
+        assert!(pruned.contains(&excluded_dir_img));
     }
 }

@@ -215,6 +215,7 @@ impl Content {
         let mut content = Self {
             library: library::Library::new(
                 session.indexing_paused,
+                session.folder_index_policies.clone(),
                 session
                     .index_executor
                     .map_or_else(|| cx.background_executor().clone(), |factory| factory()),

@@ -78,6 +78,7 @@ pub fn open_main_window(
         appearance: saved.appearance,
         smart_views: saved.smart_views,
         concepts: saved.concepts,
+        folder_index_policies: saved.folder_index_policies,
         store,
         watch,
         audio_output: crate::AudioOutput::System,

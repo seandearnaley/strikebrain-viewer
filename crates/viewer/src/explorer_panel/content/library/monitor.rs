@@ -365,7 +365,7 @@ fn render_progress_block(library: &super::Library, source: &Source, cx: &App) ->
     };
     let (left_text, right_text) = match source.counts.as_ref() {
         Some(counts) if counts.total > 0 => {
-            let done = counts.indexed + counts.failed;
+            let done = counts.done();
             let left = if counts.failed > 0 {
                 format!(
                     "{} / {} files · {} skipped",

@@ -8,6 +8,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::Results;
+use super::issues::{IssueSeverity, classify_issue, is_bundle_dir_name, is_routine_skip_reason};
+use super::policy::FolderIndexPolicy;
 use super::results::MediaKind;
 
 const ISSUE_LIMIT: usize = 8;
@@ -18,7 +20,10 @@ struct Group<'t> {
     /// Taken from `pending`, and not yet recorded.
     in_flight: usize,
     indexed: usize,
+    ignored: usize,
     failed: usize,
+    errors: usize,
+    warnings: usize,
     details: Vec<String>,
 }
 
@@ -30,7 +35,7 @@ impl<'t> Group<'t> {
     }
 
     fn total(&self) -> usize {
-        self.pending.len() + self.in_flight + self.indexed + self.failed
+        self.pending.len() + self.in_flight + self.indexed + self.ignored + self.failed
     }
 }
 
@@ -40,6 +45,7 @@ pub(super) struct Inventory<'t> {
     audio: Group<'t>,
     videos: Group<'t>,
     text: Group<'t>,
+    excluded_count: usize,
     priority_range: Option<Range<usize>>,
     pub(super) unreadable: bool,
 }
@@ -56,6 +62,7 @@ impl<'t> Inventory<'t> {
         tree: &'t Tree,
         top: NodeId<'t>,
         store: &Path,
+        policy: &FolderIndexPolicy,
         log: &super::Journal,
         cancel: &std::sync::atomic::AtomicBool,
         mut on_scan: impl FnMut(usize, usize),
@@ -64,11 +71,15 @@ impl<'t> Inventory<'t> {
         if tree.abs_path(top).starts_with(&excluded) {
             return Ok(Self::default());
         }
+        if !policy.any_kind_enabled() {
+            return Ok(Self::default());
+        }
         let skip = tree.find_abs(&excluded).map(|id| tree.subtree(id));
         let mut inventory = Self::default();
         let range = tree.subtree(top);
         let total_nodes = range.len();
         let mut visited = 0usize;
+        let mut skip_until = 0usize;
         let mut last_report = Instant::now();
         for id in tree.ids().skip(range.start).take(range.len()).filter(|id| {
             !skip
@@ -83,13 +94,27 @@ impl<'t> Inventory<'t> {
                     last_report = Instant::now();
                 }
             }
+            if id.index() < skip_until {
+                if tree.kind(id) == Kind::File {
+                    inventory.excluded_count += 1;
+                }
+                continue;
+            }
             let kind = tree.kind(id);
+            if kind == Kind::Dir && id != top {
+                let rel = tree.path_from(top, id);
+                if is_bundle_dir_name(tree.name(id)) || policy.is_excluded_rel(&rel) {
+                    skip_until = skip_until.max(tree.subtree(id).end);
+                    continue;
+                }
+            }
             if kind != Kind::File {
                 inventory.unreadable |= kind == Kind::Unreadable;
                 continue;
             }
             let ext = tree.extension(id);
             if ext.eq_ignore_ascii_case("svg") || is_binary_extension(ext) {
+                inventory.excluded_count += 1;
                 continue;
             }
             let media = if ext.is_empty() {
@@ -109,6 +134,10 @@ impl<'t> Inventory<'t> {
             } else {
                 MediaKind::from_ext(ext)
             };
+            if !policy.includes_kind(media) {
+                inventory.excluded_count += 1;
+                continue;
+            }
             inventory.group(media).pending.push_back(id);
         }
         Ok(inventory)
@@ -226,9 +255,19 @@ impl<'t> Inventory<'t> {
                 Err(error)
             }
             Err(error) => {
+                let raw = format!("{error:#}");
+                if is_routine_skip_reason(&raw) {
+                    group.ignored += 1;
+                    return Ok(None);
+                }
+                let (severity, _, summary) = classify_issue(media, &raw);
                 group.failed += 1;
+                match severity {
+                    IssueSeverity::Error => group.errors += 1,
+                    IssueSeverity::Warning => group.warnings += 1,
+                }
                 if group.details.len() < ISSUE_LIMIT {
-                    group.details.push(format!("{} · {error:#}", path()));
+                    group.details.push(format!("{} · {summary}", path()));
                 }
                 Ok(None)
             }
@@ -271,11 +310,17 @@ impl<'t> Inventory<'t> {
     }
 
     pub(super) fn results(&self) -> Results {
-        let mut r = Results::default();
+        let mut r = Results {
+            excluded: self.excluded_count,
+            ..Results::default()
+        };
         for group in [&self.images, &self.audio, &self.videos, &self.text] {
             r.total += group.total();
             r.indexed += group.indexed;
+            r.ignored += group.ignored;
             r.failed += group.failed;
+            r.errors += group.errors;
+            r.warnings += group.warnings;
             r.details.extend(
                 group
                     .details
@@ -284,7 +329,7 @@ impl<'t> Inventory<'t> {
                     .cloned(),
             );
         }
-        r.complete = r.indexed + r.failed == r.total;
+        r.complete = r.done() == r.total;
         r
     }
 }
@@ -312,10 +357,22 @@ mod tests {
 
     /// The files under the root of `tree`, sorted by kind.
     fn inventory(tree: &Tree) -> Inventory<'_> {
+        inventory_with_policy(tree, &FolderIndexPolicy::default())
+    }
+
+    fn inventory_with_policy<'t>(tree: &'t Tree, policy: &FolderIndexPolicy) -> Inventory<'t> {
         let store = tempfile::tempdir().unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         super::super::Journal::run(store.path(), "test", None, &cancel, |log| {
-            Inventory::for_source(tree, NodeId::ROOT, store.path(), log, &cancel, |_, _| {})
+            Inventory::for_source(
+                tree,
+                NodeId::ROOT,
+                store.path(),
+                policy,
+                log,
+                &cancel,
+                |_, _| {},
+            )
         })
         .unwrap()
     }
@@ -445,8 +502,17 @@ mod tests {
         std::fs::remove_file(&missing_after_scan).unwrap();
 
         let cancel = std::sync::atomic::AtomicBool::new(false);
+        let default_policy = FolderIndexPolicy::default();
         let inventory = super::super::Journal::run(&store, "test", None, &cancel, |log| {
-            Inventory::for_source(&tree, NodeId::ROOT, &store, log, &cancel, |_, _| {})
+            Inventory::for_source(
+                &tree,
+                NodeId::ROOT,
+                &store,
+                &default_policy,
+                log,
+                &cancel,
+                |_, _| {},
+            )
         })
         .unwrap();
         let results = inventory.results();
@@ -489,5 +555,64 @@ mod tests {
         assert_eq!((tree.name(third), kind3), ("readme.md", MediaKind::Text));
         let (fourth, kind4) = inventory.next().unwrap();
         assert_eq!((tree.name(fourth), kind4), ("img1.png", MediaKind::Image));
+    }
+
+    #[test]
+    fn policy_filters_modalities_subfolders_and_app_bundles() {
+        let tree = Tree::from_paths(&[
+            "art/img1.png",
+            "art/img1_settings.txt",
+            "art/song.wav",
+            "art/clip.mp4",
+            "SteamLibrary/assets/sprite.png",
+            "Game.app/Contents/Resources/icon.png",
+            "Game.app/Contents/Info.plist",
+        ])
+        .unwrap();
+        let mut policy = FolderIndexPolicy {
+            enabled: true,
+            images: true,
+            audio: false,
+            video: false,
+            text: false,
+            excluded_subfolders: Vec::new(),
+        };
+        assert!(policy.exclude_subfolder("SteamLibrary"));
+        let mut inv = inventory_with_policy(&tree, &policy);
+        let mut names = Vec::new();
+        while let Some((id, kind)) = inv.next() {
+            names.push((tree.path(id), kind));
+            inv.record_file(kind, Ok(()), || tree.path(id)).unwrap();
+        }
+        assert_eq!(names, [("art/img1.png".to_owned(), MediaKind::Image)]);
+        let results = inv.results();
+        assert!(results.complete);
+        assert_eq!(results.indexed, 1);
+        assert_eq!(results.failed, 0);
+        assert_eq!(results.excluded, 6);
+    }
+
+    #[test]
+    fn routine_skips_count_as_ignored_while_real_failures_split_errors_and_warnings() {
+        let tree = Tree::from_paths(&["empty.txt", "bin.dat", "bad.png", "locked.md"]).unwrap();
+        let mut inv = inventory(&tree);
+        while let Some((id, media)) = inv.next() {
+            let name = tree.name(id);
+            let err = match name {
+                "empty.txt" => anyhow::anyhow!("Empty text file"),
+                "bin.dat" => anyhow::anyhow!("Unsupported binary file"),
+                "bad.png" => anyhow::anyhow!("Identify image format: unknown"),
+                _ => anyhow::anyhow!("Permission denied (os error 13)"),
+            };
+            inv.record_file::<()>(media, Err(err), || name.to_owned())
+                .unwrap();
+        }
+        let results = inv.results();
+        assert!(results.complete);
+        assert_eq!(results.ignored, 2);
+        assert_eq!(results.failed, 2);
+        assert_eq!(results.errors, 1);
+        assert_eq!(results.warnings, 1);
+        assert_eq!(results.details.len(), 2);
     }
 }

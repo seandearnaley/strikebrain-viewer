@@ -112,6 +112,7 @@ pub struct Session {
     pub smart_views: Vec<crate::persist::SavedSmartView>,
     /// Saved Personal Concepts shown in the sidebar (`STR-106`).
     pub concepts: Vec<crate::persist::SavedConcept>,
+    pub folder_index_policies: std::collections::BTreeMap<PathBuf, crate::FolderIndexPolicy>,
     /// Where to save. `None` saves nothing.
     pub store: Option<StateStore>,
     /// Rescan a folder when it changes on disk.
@@ -825,6 +826,7 @@ impl AppView {
             appearance: self.appearance,
             smart_views: self.state.read(cx).smart_views().to_vec(),
             concepts: self.state.read(cx).concepts().to_vec(),
+            folder_index_policies: self.explorer.read(cx).folder_index_policies(),
         };
         let ticket = store.ticket();
         Some(cx.background_spawn(async move {
