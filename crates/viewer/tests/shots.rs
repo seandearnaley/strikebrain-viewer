@@ -1737,6 +1737,7 @@ fn main() {
 
         file_ops_shots(&dir, mode, suffix, &mut written);
         index_management_shots(&dir, mode, suffix, &mut written);
+        move_to_shots(&dir, mode, suffix, &mut written);
     }
 
     for path in written {
@@ -1979,6 +1980,124 @@ fn index_management_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &m
         mode,
         dir,
         &format!("index-settings-issues-{suffix}"),
+    ));
+}
+
+fn seed_move_to_shot_folders(
+    store: &Path,
+) -> (tempfile::TempDir, PathBuf, tempfile::TempDir, PathBuf) {
+    let (dl_dir, downloads) = folder(
+        "Downloads",
+        &[
+            ("portrait_study_09.png", "portrait"),
+            ("old_draft.png", "draft"),
+        ],
+    );
+    let downloads = explorer::canonical(&downloads).expect("downloads exists");
+    let (art_dir, art) = folder(
+        "art",
+        &[
+            ("Portraits/portrait_01.png", "p1"),
+            ("Portraits/portrait_02.png", "p2"),
+            ("Portraits/portrait_03.png", "p3"),
+            ("Character_Studies/study_01.png", "s1"),
+            ("Character_Studies/study_02.png", "s2"),
+            ("Landscapes/mountain_01.png", "l1"),
+            ("Landscapes/sunset_02.png", "l2"),
+            ("Archive_2026/old_01.png", "a1"),
+        ],
+    );
+    let art = explorer::canonical(&art).expect("art exists");
+
+    index(store, &downloads, &[("portrait_study_09.png", 0, 0.99)]).expect("seed downloads");
+    index(
+        store,
+        &art,
+        &[
+            ("Portraits/portrait_01.png", 0, 0.98),
+            ("Portraits/portrait_02.png", 0, 0.96),
+            ("Portraits/portrait_03.png", 0, 0.97),
+            ("Character_Studies/study_01.png", 0, 0.84),
+            ("Character_Studies/study_02.png", 0, 0.80),
+            ("Landscapes/mountain_01.png", 10, 0.99),
+            ("Landscapes/sunset_02.png", 10, 0.98),
+            ("Archive_2026/old_01.png", 20, 0.99),
+        ],
+    )
+    .expect("seed art");
+    (dl_dir, downloads, art_dir, art)
+}
+
+fn move_to_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut Vec<PathBuf>) {
+    use gpui_kit::Action as _;
+    let store = tempfile::tempdir().expect("temp move store");
+    let (_dl_dir, downloads, _art_dir, art) = seed_move_to_shot_folders(store.path());
+
+    let mut cx = context();
+    let (handle, view) = open_with(
+        &mut cx,
+        Launch::Folders(vec![downloads.clone(), art.clone()]),
+        size(px(1000.), px(640.)),
+        Session {
+            search_dir: Some(store.path().to_owned()),
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::ExpandAll.boxed_clone(), cx);
+    })
+    .expect("expand all");
+    cx.run_until_parked();
+
+    let draft_path = downloads.join("old_draft.png");
+    let draft_ix = cx.update(|cx| {
+        let state = view.read(cx).state().read(cx);
+        let tree = state.explorer().expect("explorer").tree();
+        tree.find_abs(&draft_path).expect("draft file").index()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("row", draft_ix), cx);
+        window.dispatch_action(viewer::keys::MoveTo.boxed_clone(), cx);
+    })
+    .expect("open move dialog for recent seed");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("archive", cx);
+    })
+    .expect("filter archive");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .expect("move draft to archive");
+    cx.run_until_parked();
+
+    let src_path = downloads.join("portrait_study_09.png");
+    let src_ix = cx.update(|cx| {
+        let state = view.read(cx).state().read(cx);
+        let tree = state.explorer().expect("explorer").tree();
+        tree.find_abs(&src_path).expect("src file").index()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("row", src_ix), cx);
+    })
+    .expect("select source file");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::MoveTo.boxed_clone(), cx);
+    })
+    .expect("open move dialog");
+    cx.run_until_parked();
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("move-to-{suffix}"),
     ));
 }
 

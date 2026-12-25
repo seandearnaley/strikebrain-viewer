@@ -23,6 +23,7 @@
 //! the system's alert.
 
 mod file_ops;
+mod move_dialog;
 
 use std::path::PathBuf;
 use std::time::Duration;
