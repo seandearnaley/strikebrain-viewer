@@ -281,7 +281,7 @@ fn always_skipped(entry: &DirEntry) -> bool {
 }
 
 /// A walker over `root` with this app's ignore rules and no other filter.
-pub(crate) fn rules(root: &Path, options: ScanOptions) -> WalkBuilder {
+fn rules(root: &Path, options: ScanOptions) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     if options.show_ignored {
         builder.standard_filters(false);
@@ -310,7 +310,7 @@ fn matcher(root: &Path, options: ScanOptions) -> IncrementalIgnore {
 
 /// Whether `root` or a folder above it holds `.git`, a folder or (for a
 /// worktree or submodule) a file: the test `ignore` makes for a repository.
-fn inside_git_work_tree(root: &Path) -> bool {
+pub(crate) fn inside_git_work_tree(root: &Path) -> bool {
     root.ancestors()
         .any(|dir| fs::metadata(dir.join(".git")).is_ok())
 }

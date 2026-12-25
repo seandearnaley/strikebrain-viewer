@@ -410,6 +410,7 @@ impl VectorSlab {
     }
 
     /// Number of indexed files stored in this slab.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn len(&self) -> usize {
         self.files.len()
@@ -431,6 +432,13 @@ impl VectorSlab {
             KindFilter::Video => self.counts[MediaKind::Video.as_index()],
             KindFilter::Text => self.counts[MediaKind::Text.as_index()],
         }
+    }
+
+    pub(crate) fn has_current_entry(&self, path: &Path, size: u64, modified: i64) -> bool {
+        self.positions
+            .get(path)
+            .and_then(|&idx| self.files.get(idx))
+            .is_some_and(|rec| rec.hit.size == size && rec.hit.modified == modified)
     }
 
     pub(crate) fn indexed_count_in_scope(&self, kind: KindFilter, scope: &Path) -> usize {
@@ -608,6 +616,7 @@ impl VectorSlab {
     }
 
     /// Ranks indexed files against one unit-normalized `WIDTH`-dim `query_vec`.
+    #[cfg(test)]
     pub(crate) fn rank_semantic(
         &self,
         query_vec: &[f32],
@@ -615,11 +624,26 @@ impl VectorSlab {
         min_score: f32,
         limit: usize,
     ) -> Vec<Hit> {
+        self.rank_semantic_scored(query_vec, None, filter, min_score, limit)
+            .into_iter()
+            .map(|(_, hit)| hit)
+            .collect()
+    }
+
+    pub(crate) fn rank_semantic_scored(
+        &self,
+        query_vec: &[f32],
+        scope: Option<&Path>,
+        filter: FileFilter,
+        min_score: f32,
+        limit: usize,
+    ) -> Vec<(f32, Hit)> {
         let Ok(query_vec) = query_vec.try_into() else {
             return Vec::new();
         };
         self.rank_queries_with_threshold(
             &[query_vec],
+            scope,
             &ExcludeSet::None,
             filter,
             min_score,
@@ -638,6 +662,21 @@ impl VectorSlab {
         min_score: f32,
         limit: usize,
     ) -> Vec<Hit> {
+        self.rank_similar_excluding_scored(seed_vectors, None, exclude, filter, min_score, limit)
+            .into_iter()
+            .map(|(_, hit)| hit)
+            .collect()
+    }
+
+    pub(crate) fn rank_similar_excluding_scored(
+        &self,
+        seed_vectors: &[f32],
+        scope: Option<&Path>,
+        exclude: &[PathBuf],
+        filter: FileFilter,
+        min_score: f32,
+        limit: usize,
+    ) -> Vec<(f32, Hit)> {
         let seed_count = seed_vectors.len() / WIDTH;
         if seed_count == 0 || limit == 0 {
             return Vec::new();
@@ -649,6 +688,7 @@ impl VectorSlab {
         let excluded = self.build_exclude_set(exclude);
         self.rank_queries_with_threshold(
             &queries,
+            scope,
             &excluded,
             filter,
             min_score,
@@ -679,27 +719,43 @@ impl VectorSlab {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal ranking entry threads query vectors, optional scope, exclusions, filter, threshold, and limit"
+    )]
     fn rank_queries_with_threshold(
         &self,
         queries: &[&[f32; WIDTH]],
+        scope: Option<&Path>,
         excluded: &ExcludeSet,
         filter: FileFilter,
         min_score: f32,
         limit: usize,
         funnel_threshold: usize,
-    ) -> Vec<Hit> {
+    ) -> Vec<(f32, Hit)> {
         if queries.is_empty() || limit == 0 || self.files.is_empty() {
             return Vec::new();
         }
         if self.live_vectors >= funnel_threshold {
-            self.rank_funnel(queries, excluded, filter, min_score, limit)
+            self.rank_funnel(queries, scope, excluded, filter, min_score, limit)
         } else {
-            self.rank_exact(queries, excluded, filter, min_score, limit)
+            self.rank_exact(queries, scope, excluded, filter, min_score, limit)
         }
     }
 
-    fn admits(&self, file_idx: usize, excluded: &ExcludeSet, filter: FileFilter) -> bool {
+    fn admits(
+        &self,
+        file_idx: usize,
+        scope: Option<&Path>,
+        excluded: &ExcludeSet,
+        filter: FileFilter,
+    ) -> bool {
         if excluded.contains(file_idx) || !filter.admits_kind(self.file_kinds[file_idx]) {
+            return false;
+        }
+        if let Some(dir) = scope
+            && !self.files[file_idx].hit.path.starts_with(dir)
+        {
             return false;
         }
         !filter.reads_metadata() || {
@@ -711,16 +767,17 @@ impl VectorSlab {
     fn rank_exact(
         &self,
         queries: &[&[f32; WIDTH]],
+        folder: Option<&Path>,
         excluded: &ExcludeSet,
         filter: FileFilter,
         min_score: f32,
         limit: usize,
-    ) -> Vec<Hit> {
+    ) -> Vec<(f32, Hit)> {
         let mut scratch = [0.0_f32; WIDTH];
         let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(self.files.len()));
 
         for (file_idx, record) in self.files.iter().enumerate() {
-            if !self.admits(file_idx, excluded, filter) {
+            if !self.admits(file_idx, folder, excluded, filter) {
                 continue;
             }
             let (score, best_vec) = self.best_file_cosine(record, queries, &mut scratch);
@@ -729,22 +786,23 @@ impl VectorSlab {
             }
             insert_top(&mut top, limit, (score, file_idx, best_vec));
         }
-        self.materialize_hits(top)
+        self.materialize_scored_hits(top)
     }
 
     fn rank_funnel(
         &self,
         queries: &[&[f32; WIDTH]],
+        folder: Option<&Path>,
         excluded: &ExcludeSet,
         filter: FileFilter,
         min_score: f32,
         limit: usize,
-    ) -> Vec<Hit> {
+    ) -> Vec<(f32, Hit)> {
         let query_codes: Vec<BinaryCode> =
             queries.iter().map(|q| BinaryCode::from_f32(*q)).collect();
         let mut best_hamming = vec![u16::MAX; self.files.len()];
         let admitted: Vec<bool> = (0..self.files.len())
-            .map(|file_idx| self.admits(file_idx, excluded, filter))
+            .map(|file_idx| self.admits(file_idx, folder, excluded, filter))
             .collect();
 
         // Stage 1: linear scan over 32-byte binary codes.
@@ -818,7 +876,7 @@ impl VectorSlab {
             }
             insert_top(&mut top, limit, (score, file_idx, best_vec));
         }
-        self.materialize_hits(top)
+        self.materialize_scored_hits(top)
     }
 
     fn best_file_cosine(
@@ -846,7 +904,7 @@ impl VectorSlab {
         (best, best_idx)
     }
 
-    fn materialize_hits(&self, top: Vec<(f32, usize, usize)>) -> Vec<Hit> {
+    fn materialize_scored_hits(&self, top: Vec<(f32, usize, usize)>) -> Vec<(f32, Hit)> {
         top.into_iter()
             .map(|(score, file_idx, best_vec)| {
                 let record = &self.files[file_idx];
@@ -857,7 +915,7 @@ impl VectorSlab {
                     ..MatchProvenance::default()
                 };
                 hit.span = record.spans.get(best_vec).copied();
-                hit
+                (score, hit)
             })
             .collect()
     }
@@ -896,6 +954,7 @@ impl VectorSlab {
         items
     }
 
+    #[cfg(test)]
     pub(crate) fn entries_in_scope(&self, scope: &Path) -> Vec<Entry> {
         let mut out = Vec::with_capacity(self.files.len());
         for record in &self.files {
@@ -982,12 +1041,7 @@ impl VectorSlab {
         let mut top: Vec<(f32, usize, usize)> = Vec::with_capacity(limit.min(self.files.len()));
 
         for (file_idx, record) in self.files.iter().enumerate() {
-            if !self.admits(file_idx, &ExcludeSet::None, filter) {
-                continue;
-            }
-            if let Some(dir) = scope
-                && !record.hit.path.starts_with(dir)
-            {
+            if !self.admits(file_idx, scope, &ExcludeSet::None, filter) {
                 continue;
             }
             let start = record.vec_start * WIDTH;
@@ -1222,6 +1276,7 @@ pub(super) mod tests {
 
         let exact = slab.rank_queries_with_threshold(
             &[query.as_slice().try_into().unwrap()],
+            None,
             &ExcludeSet::None,
             KindFilter::All.into(),
             0.15,
@@ -1233,7 +1288,7 @@ pub(super) mod tests {
         assert_eq!(exact.len(), 20);
         assert_eq!(funnel.len(), 20);
 
-        let exact_paths: HashSet<&PathBuf> = exact.iter().map(|h| &h.path).collect();
+        let exact_paths: HashSet<&PathBuf> = exact.iter().map(|(_, h)| &h.path).collect();
         let overlap = funnel
             .iter()
             .filter(|h| exact_paths.contains(&h.path))
@@ -1242,7 +1297,7 @@ pub(super) mod tests {
             overlap, 20,
             "funnel top-20 should recover all 20 planted matches on 3,000 vectors"
         );
-        assert_eq!(funnel[0].path, exact[0].path);
+        assert_eq!(funnel[0].path, exact[0].1.path);
     }
 
     #[test]

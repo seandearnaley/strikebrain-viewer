@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ignore::IncrementalIgnore;
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-use crate::scan::{ScanOptions, resolve_root, rules};
+use crate::scan::{inside_git_work_tree, resolve_root};
 use crate::tree::{extension_of, push_lowercase};
 use crate::{
     Kind, KindFilter, ScanError, TreeError, compare_names, is_audio_extension, is_binary_extension,
@@ -658,14 +659,7 @@ where
             .to_string_lossy()
             .as_ref(),
     );
-    let root_ignore = rules(
-        &root,
-        ScanOptions {
-            show_ignored: false,
-        },
-    )
-    .build_matchers()
-    .pop();
+    let root_ignore = IgnoreLayer::for_root(&root);
     let threads =
         std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_STORAGE_THREADS));
 
@@ -680,6 +674,7 @@ where
                 dir_id: ROOT_KEY,
                 abs_path: root.clone(),
                 rel_os: PathBuf::new(),
+                ignore: root_ignore,
             }]),
             active: 0,
         }),
@@ -697,8 +692,7 @@ where
 
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            let matcher = root_ignore.clone();
-            scope.spawn(|| worker_loop(&shared, matcher));
+            scope.spawn(|| worker_loop(&shared));
         }
     });
 
@@ -833,10 +827,187 @@ impl Counters {
     }
 }
 
+struct IgnoreLayer {
+    parent: Option<Arc<Self>>,
+    ignore: Gitignore,
+    gitignore: Gitignore,
+    git_exclude: Gitignore,
+    has_git: bool,
+    global: Arc<Gitignore>,
+    require_git: bool,
+}
+
+impl IgnoreLayer {
+    fn for_root(root: &Path) -> Arc<Self> {
+        let global = Arc::new(GitignoreBuilder::new(root).build_global().0);
+        let in_git = inside_git_work_tree(root);
+        let mut layer = Arc::new(Self {
+            parent: None,
+            ignore: Gitignore::empty(),
+            gitignore: Gitignore::empty(),
+            git_exclude: Gitignore::empty(),
+            has_git: false,
+            global,
+            require_git: in_git,
+        });
+        if !in_git {
+            return layer;
+        }
+        let mut ancestors: Vec<&Path> = root.ancestors().skip(1).collect();
+        ancestors.reverse();
+        for ancestor in ancestors {
+            let git_meta = fs::metadata(ancestor.join(".git")).ok();
+            let has_git = git_meta.is_some();
+            let ignore = load_ignore_file(&ancestor.join(".ignore"));
+            let gitignore = load_ignore_file(&ancestor.join(".gitignore"));
+            let git_exclude = git_meta.map_or_else(Gitignore::empty, |meta| {
+                if meta.is_dir() {
+                    load_git_exclude(ancestor, &ancestor.join(".git"))
+                } else {
+                    resolve_git_commondir(ancestor).map_or_else(Gitignore::empty, |git_dir| {
+                        load_git_exclude(ancestor, &git_dir)
+                    })
+                }
+            });
+            if has_git || !ignore.is_empty() || !gitignore.is_empty() || !git_exclude.is_empty() {
+                layer = Arc::new(Self {
+                    parent: Some(Arc::clone(&layer)),
+                    ignore,
+                    gitignore,
+                    git_exclude,
+                    has_git,
+                    global: Arc::clone(&layer.global),
+                    require_git: true,
+                });
+            }
+        }
+        layer
+    }
+
+    fn for_dir(self: &Arc<Self>, dir: &Path, entries: &[bulk::DirEntryMeta]) -> Arc<Self> {
+        let mut has_ignore = false;
+        let mut has_gitignore = false;
+        let mut git_kind = None;
+        for entry in entries {
+            if entry.file_name == ".ignore" {
+                has_ignore = true;
+            } else if entry.file_name == ".gitignore" {
+                has_gitignore = true;
+            } else if entry.file_name == ".git" {
+                git_kind = Some(entry.kind);
+            }
+        }
+        if !has_ignore && !has_gitignore && git_kind.is_none() {
+            return Arc::clone(self);
+        }
+        let ignore = if has_ignore {
+            load_ignore_file(&dir.join(".ignore"))
+        } else {
+            Gitignore::empty()
+        };
+        let gitignore = if has_gitignore {
+            load_ignore_file(&dir.join(".gitignore"))
+        } else {
+            Gitignore::empty()
+        };
+        let has_git = git_kind.is_some();
+        let git_exclude = match git_kind {
+            Some(Kind::Dir) => load_git_exclude(dir, &dir.join(".git")),
+            Some(Kind::File | Kind::Symlink) => resolve_git_commondir(dir)
+                .map_or_else(Gitignore::empty, |git_dir| load_git_exclude(dir, &git_dir)),
+            _ => Gitignore::empty(),
+        };
+        if !has_git && ignore.is_empty() && gitignore.is_empty() && git_exclude.is_empty() {
+            return Arc::clone(self);
+        }
+        Arc::new(Self {
+            parent: Some(Arc::clone(self)),
+            ignore,
+            gitignore,
+            git_exclude,
+            has_git,
+            global: Arc::clone(&self.global),
+            require_git: self.require_git,
+        })
+    }
+
+    fn is_ignored(&self, abs_path: &Path, is_dir: bool) -> bool {
+        let mut m_ignore = Match::None;
+        let mut m_gi = Match::None;
+        let mut m_gi_exclude = Match::None;
+        let mut saw_git = false;
+        let mut any_git = !self.require_git;
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            if node.has_git {
+                any_git = true;
+            }
+            if m_ignore.is_none() {
+                m_ignore = node.ignore.matched(abs_path, is_dir);
+            }
+            if !saw_git && m_gi.is_none() {
+                m_gi = node.gitignore.matched(abs_path, is_dir);
+            }
+            if !saw_git && m_gi_exclude.is_none() {
+                m_gi_exclude = node.git_exclude.matched(abs_path, is_dir);
+            }
+            saw_git |= node.has_git;
+            cur = node.parent.as_deref();
+        }
+        if !any_git {
+            m_gi = Match::None;
+            m_gi_exclude = Match::None;
+        }
+        let m_global = if any_git {
+            self.global.matched(abs_path, is_dir)
+        } else {
+            Match::None
+        };
+        m_ignore.or(m_gi).or(m_gi_exclude).or(m_global).is_ignore()
+    }
+}
+
+fn load_ignore_file(path: &Path) -> Gitignore {
+    Gitignore::new(path).0
+}
+
+fn load_git_exclude(root: &Path, git_dir: &Path) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(root);
+    let _ = builder.add(git_dir.join("info").join("exclude"));
+    builder.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+fn resolve_git_commondir(dir: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(dir.join(".git")).ok()?;
+    let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let git_dir = Path::new(raw);
+    let git_dir = if git_dir.is_absolute() {
+        git_dir.to_path_buf()
+    } else {
+        dir.join(git_dir)
+    };
+    if let Ok(common) = fs::read_to_string(git_dir.join("commondir")) {
+        let common = common.trim();
+        if !common.is_empty() {
+            let path = Path::new(common);
+            return Some(if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                git_dir.join(path)
+            });
+        }
+    }
+    Some(git_dir)
+}
+
 struct WorkItem {
     dir_id: usize,
     abs_path: PathBuf,
     rel_os: PathBuf,
+    ignore: Arc<IgnoreLayer>,
 }
 
 struct WorkQueue {
@@ -1303,10 +1474,7 @@ fn finish_top(heap: BinaryHeap<Reverse<RankedFile>>) -> Vec<TopFile> {
     items.into_iter().map(|r| r.file).collect()
 }
 
-fn worker_loop<F: FnMut(StorageReport, StorageProgress) + Send>(
-    shared: &SharedScan<'_, F>,
-    mut matcher: Option<IncrementalIgnore>,
-) {
+fn worker_loop<F: FnMut(StorageReport, StorageProgress) + Send>(shared: &SharedScan<'_, F>) {
     let mut totals = WorkerStats::default();
     let mut dirs_since_flush = 0_u32;
 
@@ -1327,7 +1495,7 @@ fn worker_loop<F: FnMut(StorageReport, StorageProgress) + Send>(
             &item.rel_os,
             &parent_rel,
             parent_flags,
-            matcher.as_mut(),
+            &item.ignore,
             shared.cancel,
             &shared.hardlinks,
             &mut totals,
@@ -1398,18 +1566,19 @@ struct PendingSubdir {
     rel_os: PathBuf,
     abs_path: PathBuf,
     flags: HiddenFlags,
+    ignore: Arc<IgnoreLayer>,
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker directory scan receives pre-allocated path, ignore matcher, and stats buffers"
+    reason = "worker directory scan receives pre-allocated path, ignore layer, and stats buffers"
 )]
 fn scan_dir(
     dir_path: &Path,
     parent_rel_os: &Path,
     parent_rel: &str,
     parent_flags: HiddenFlags,
-    mut matcher: Option<&mut IncrementalIgnore>,
+    parent_ignore: &Arc<IgnoreLayer>,
     cancel: &AtomicBool,
     hardlinks: &bulk::SeenHardlinks,
     totals: &mut WorkerStats,
@@ -1418,6 +1587,12 @@ fn scan_dir(
     let listing = bulk::read_dir_listing(dir_path, cancel, &mut totals.bulk_buf)?;
     #[cfg(not(target_os = "macos"))]
     let listing = bulk::read_dir_listing(dir_path, cancel)?;
+
+    let dir_ignore = if parent_flags.is_git_internal() || parent_flags.is_ignored() {
+        Arc::clone(parent_ignore)
+    } else {
+        parent_ignore.for_dir(dir_path, &listing.entries)
+    };
 
     let mut path_buf = dir_path.to_path_buf();
     let mut rel_buf = parent_rel_os.to_path_buf();
@@ -1433,13 +1608,7 @@ fn scan_dir(
         path_buf.push(&entry.file_name);
         rel_buf.push(&entry.file_name);
         let is_dir = entry.kind == Kind::Dir;
-        let flags = classify_entry(
-            parent_flags,
-            &entry.name,
-            &rel_buf,
-            is_dir,
-            matcher.as_deref_mut(),
-        );
+        let flags = classify_entry(parent_flags, &entry.name, &path_buf, is_dir, &dir_ignore);
         if is_dir {
             subdirs.push(PendingSubdir {
                 rel_path: join_rel(parent_rel, &entry.name),
@@ -1448,6 +1617,7 @@ fn scan_dir(
                 name: Arc::from(entry.name.as_str()),
                 native_name: entry.native_name(),
                 flags,
+                ignore: Arc::clone(&dir_ignore),
             });
             totals.items += 1;
         } else {
@@ -1484,16 +1654,12 @@ fn scan_dir(
 fn classify_entry(
     parent_flags: HiddenFlags,
     name: &str,
-    rel_path: &Path,
+    abs_path: &Path,
     is_dir: bool,
-    matcher: Option<&mut IncrementalIgnore>,
+    ignore: &IgnoreLayer,
 ) -> HiddenFlags {
     let mut flags = parent_flags.with(name_flags(name));
-    if !flags.is_git_internal()
-        && !flags.is_ignored()
-        && let Some(matcher) = matcher
-        && matcher.matched(rel_path, is_dir).is_ignore()
-    {
+    if !flags.is_git_internal() && !flags.is_ignored() && ignore.is_ignored(abs_path, is_dir) {
         flags = flags.with(HiddenFlags::IGNORED);
     }
     flags
@@ -1565,6 +1731,7 @@ fn commit_dir_result<F>(
                         dir_id: child_id,
                         abs_path: sub.abs_path,
                         rel_os: sub.rel_os,
+                        ignore: sub.ignore,
                     });
                 }
                 let dir = &mut state.dirs[dir_id];
@@ -2604,5 +2771,120 @@ mod tests {
         let err = scan_storage_progressive(dir.path(), &AtomicBool::new(true), None, |_, _| {})
             .unwrap_err();
         assert!(matches!(err, ScanError::Cancelled), "{err:?}");
+    }
+
+    #[test]
+    fn ignore_layer_reuses_parent_without_disk_probes_when_listing_has_no_ignore_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::canonical(dir.path()).unwrap();
+        let parent = super::IgnoreLayer::for_root(&root);
+        let plain = [bulk::DirEntryMeta {
+            file_name: std::ffi::OsString::from("notes.txt"),
+            name: "notes.txt".into(),
+            kind: Kind::File,
+            measured: None,
+        }];
+        let child = parent.for_dir(&root.join("missing_subdir"), &plain);
+        assert!(std::sync::Arc::ptr_eq(&parent, &child));
+    }
+
+    #[test]
+    fn storage_ignore_rules_match_scan_across_gitignore_ignore_and_git_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::canonical(dir.path()).unwrap();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::create_dir_all(repo.join("sub/deep")).unwrap();
+        fs::create_dir_all(repo.join("build")).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "*.exc\n").unwrap();
+        fs::write(repo.join(".gitignore"), "*.log\nbuild/\n!keep.log\n").unwrap();
+        fs::write(repo.join("sub/.ignore"), "secret.txt\n").unwrap();
+        fs::write(repo.join("sub/.gitignore"), "*.tmp\n").unwrap();
+
+        for rel in [
+            "a.txt",
+            "drop.log",
+            "keep.log",
+            "excluded.exc",
+            "build/out.bin",
+            "sub/ok.txt",
+            "sub/secret.txt",
+            "sub/scratch.tmp",
+            "sub/deep/nested.log",
+            "sub/deep/keep.log",
+        ] {
+            fs::write(repo.join(rel), b"data").unwrap();
+        }
+
+        let scan_tree = crate::scan(
+            &repo,
+            crate::ScanOptions::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let report = scan_storage(&repo, &AtomicBool::new(false), None).unwrap();
+
+        for rel in [
+            "a.txt",
+            "drop.log",
+            "keep.log",
+            "excluded.exc",
+            "build/out.bin",
+            "sub/ok.txt",
+            "sub/secret.txt",
+            "sub/scratch.tmp",
+            "sub/deep/nested.log",
+            "sub/deep/keep.log",
+        ] {
+            let abs = repo.join(rel);
+            let node = report.node_for_abs(&abs).unwrap();
+            let storage_ignored = report.node(node).flags.is_ignored();
+            let scan_listed = scan_tree.find_abs(&abs).is_some();
+            assert_eq!(
+                !storage_ignored, scan_listed,
+                "ignore mismatch for {rel}: storage_ignored={storage_ignored}, scan_listed={scan_listed}"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_respects_parent_repo_gitignore_and_worktree_git_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::canonical(dir.path()).unwrap();
+        let git_real = repo.join("real_git");
+        fs::create_dir_all(git_real.join("info")).unwrap();
+        fs::write(git_real.join("info/exclude"), "*.wt\n").unwrap();
+
+        let worktree = repo.join("wt");
+        let sub = worktree.join("pkg");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_real.display()),
+        )
+        .unwrap();
+        fs::write(worktree.join(".gitignore"), "*.gen\n").unwrap();
+        fs::write(sub.join("a.gen"), b"123").unwrap();
+        fs::write(sub.join("b.wt"), b"123").unwrap();
+        fs::write(sub.join("c.rs"), b"123").unwrap();
+
+        let report = scan_storage(&sub, &AtomicBool::new(false), None).unwrap();
+        assert!(
+            report
+                .node(report.node_for_abs(&sub.join("a.gen")).unwrap())
+                .flags
+                .is_ignored()
+        );
+        assert!(
+            report
+                .node(report.node_for_abs(&sub.join("b.wt")).unwrap())
+                .flags
+                .is_ignored()
+        );
+        assert!(
+            !report
+                .node(report.node_for_abs(&sub.join("c.rs")).unwrap())
+                .flags
+                .is_ignored()
+        );
     }
 }

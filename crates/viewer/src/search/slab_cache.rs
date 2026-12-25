@@ -383,20 +383,6 @@ pub(crate) fn centroids_for_scope(
     Ok(items)
 }
 
-pub(crate) fn entries_for_scopes(
-    store: &Path,
-    profile: ModelProfile,
-    scopes: &[(PathBuf, PathBuf)],
-) -> Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    for (root, sub_scope) in scopes {
-        let slab = get_or_load(store, profile, root)?;
-        let guard = slab.read().unwrap_or_else(PoisonError::into_inner);
-        out.extend(guard.entries_in_scope(sub_scope));
-    }
-    Ok(out)
-}
-
 pub(crate) fn file_segments(
     store: &Path,
     profile: ModelProfile,

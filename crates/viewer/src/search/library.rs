@@ -260,7 +260,7 @@ impl<'a> BuildCtx<'a> {
         if failed {
             db.keep_unread(&abs)?;
             if let Some(reason) = undecodable {
-                let _cached = db.record_failure(&abs, media, &reason);
+                let _cached = db.record_failure(&abs, media, &reason, self.policy.ffmpeg_stamp);
             }
         }
         Ok(recorded)
@@ -886,11 +886,11 @@ pub(crate) fn build(
             "Search model has been removed"
         );
         super::slab_cache::record_pass_began(store, settings.profile, root);
-        let mut db = Index::open(store, settings.profile, root)?.with_cancel(Arc::clone(cancel));
-        let warm = db.preload_warm()?;
         let media_vectors_enabled =
             settings.media_enabled && pack::media_installed_for(store, settings.profile);
         let policy = CheckPolicy::from_settings(settings, media_vectors_enabled);
+        let mut db = Index::open(store, settings.profile, root)?.with_cancel(Arc::clone(cancel));
+        let warm = db.preload_warm(policy.ffmpeg_stamp)?;
         let actor = actor::for_store(store, settings);
         let mut inventory =
             Inventory::for_source(tree, top, store, log, cancel, |scanned, total| {
@@ -1270,20 +1270,35 @@ mod tests {
         );
 
         let mut db = Index::open(&store, settings.profile, &root).unwrap();
-        let warm = db.preload_warm().unwrap();
         let policy = CheckPolicy::from_settings(settings, true);
-        let mut is_kept = |name: &str| {
+        let warm = db.preload_warm(policy.ffmpeg_stamp).unwrap();
+        let is_kept = |db: &mut Index, name: &str, warm: &WarmSnapshot, pol: CheckPolicy| {
             let path = root.join(name);
             let kind = MediaKind::from_path(&path);
-            let probe = db.probe_file(&path, kind, policy, &warm).unwrap();
+            let probe = db.probe_file(&path, kind, pol, warm).unwrap();
             matches!(probe, ProbeOutcome::CachedFailure(_))
         };
-        for name in ["empty.txt", "latin.txt", "broken.png", "broken.wav"] {
-            assert!(is_kept(name), "{name}");
+        for name in [
+            "empty.txt",
+            "latin.txt",
+            "broken.png",
+            "broken.wav",
+            "broken.mkv",
+        ] {
+            assert!(is_kept(&mut db, name, &warm, policy), "{name}");
         }
+        let changed_stamp = match policy.ffmpeg_stamp {
+            Some((len, mtime)) => Some((len + 1, mtime + 1)),
+            None => Some((1234, 5678)),
+        };
+        let changed_policy = CheckPolicy {
+            ffmpeg_stamp: changed_stamp,
+            ..policy
+        };
+        let warm_changed = db.preload_warm(changed_stamp).unwrap();
         assert!(
-            !is_kept("broken.mkv"),
-            "ffmpeg may be installed, or updated"
+            !is_kept(&mut db, "broken.mkv", &warm_changed, changed_policy),
+            "installing or updating ffmpeg retries failed videos"
         );
     }
 }
