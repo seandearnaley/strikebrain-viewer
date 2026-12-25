@@ -524,6 +524,7 @@ fn presentation_bindings() -> Vec<KeyBinding> {
             KeyBinding::new(SIDEBAR, NoAction, presentation),
             KeyBinding::new(secondary!("shift-l"), NoAction, presentation),
             KeyBinding::new(secondary!("i"), NoAction, presentation),
+            KeyBinding::new(secondary!("shift-d"), NoAction, presentation),
             KeyBinding::new(BACK, NoAction, presentation),
             KeyBinding::new(FORWARD, NoAction, presentation),
             KeyBinding::new(TRASH_KEY, NoAction, presentation),

@@ -101,19 +101,37 @@ impl AppState {
         self.compare_total
     }
 
+    pub(crate) fn clear_compare_silently(&mut self) {
+        self.compare_items.clear();
+        self.compare_total = 0;
+    }
+
     pub(crate) fn open_compare(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
-        let mut unique = Vec::new();
+        if self.presenting {
+            return false;
+        }
+        let tree = self.explorer.as_ref().map(explorer::Explorer::tree);
+        let mut seen = std::collections::HashSet::new();
+        let mut unique = Vec::with_capacity(crate::stage::compare::MAX_COMPARE_PANES);
+        let mut total = 0usize;
         for path in paths {
-            if path.is_absolute() && !path.is_dir() && !unique.contains(&path) {
-                unique.push(path);
+            if !path.is_absolute() {
+                continue;
+            }
+            let is_file = match tree.and_then(|t| t.find_abs(&path)) {
+                Some(id) => tree.is_some_and(|t| t.is_file(id)),
+                None => !path.is_dir(),
+            };
+            if is_file && seen.insert(path.clone()) {
+                total += 1;
+                if unique.len() < crate::stage::compare::MAX_COMPARE_PANES {
+                    unique.push(path);
+                }
             }
         }
-        let total = unique.len();
         if total < 2 {
             return false;
         }
-        unique.truncate(crate::stage::compare::MAX_COMPARE_PANES);
-        self.presenting = false;
         self.compare_items = unique;
         self.compare_total = total;
         cx.notify();
@@ -122,15 +140,13 @@ impl AppState {
 
     pub(crate) fn close_compare(&mut self, cx: &mut Context<Self>) {
         if !self.compare_items.is_empty() {
-            self.compare_items.clear();
-            self.compare_total = 0;
+            self.clear_compare_silently();
             cx.notify();
         }
     }
 
     pub(crate) fn open_compare_winner(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.compare_items.clear();
-        self.compare_total = 0;
+        self.clear_compare_silently();
         self.open_search_hit(path, None, None, None, false, cx);
     }
 

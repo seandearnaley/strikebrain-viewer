@@ -1171,8 +1171,18 @@ impl AppState {
             self.set_focus(node, at);
         }
         if none_left {
+            self.clear_compare_silently();
             self.explorer = None;
             self.focus = None;
+        } else if !self.compare_items.is_empty() {
+            let before = self.compare_items.len();
+            self.compare_items.retain(|item| !item.starts_with(&path));
+            if self.compare_items.len() != before {
+                self.compare_total = self.compare_total.min(self.compare_items.len());
+                if self.compare_items.len() < 2 {
+                    self.clear_compare_silently();
+                }
+            }
         }
         if self.folders.is_empty() {
             self.restore = None;

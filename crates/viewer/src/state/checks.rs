@@ -281,6 +281,7 @@ impl AppState {
             if !is_folder {
                 return;
             }
+            self.clear_compare_silently();
             self.current = Some(node);
             self.view = super::StageView::Folder;
             self.presenting = false;
@@ -331,6 +332,7 @@ impl AppState {
             tree.node(node).is_some_and(|id| tree.is_file(id))
         });
         if is_file {
+            self.clear_compare_silently();
             self.fragment = None;
             self.pending_link = None;
             self.current = Some(node);
@@ -422,7 +424,7 @@ impl AppState {
             StageView::File | StageView::FolderFile | StageView::Gallery => true,
             StageView::Folder | StageView::Search => false,
         };
-        !self.presenting && shows_files && self.current.is_some()
+        !self.presenting && !self.shows_compare() && shows_files && self.current.is_some()
     }
 
     /// Space or Enter on the stage: starts the presentation of the file on

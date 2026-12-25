@@ -40,6 +40,12 @@ impl Stage {
         if asked.presenting || asked.mode != super::StageMode::File || asked.folder.is_some() {
             self.close_find(false, window, cx);
         }
+        if was.is_compare()
+            && !asked.is_compare()
+            && self.compare.read(cx).focus_handle().is_focused(window)
+        {
+            window.focus(&self.focus_handle, cx);
+        }
         if was.is_search() && !asked.is_search() {
             self.search.update(cx, super::StageSearch::on_hidden);
             if self.search.read(cx).contains_focused(window, cx) {

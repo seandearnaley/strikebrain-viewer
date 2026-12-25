@@ -637,7 +637,7 @@ fn breadcrumbs(
     let model = state.read(cx);
     let Some((explorer, id)) = model
         .current_node()
-        .filter(|_| !model.shows_gallery() && !model.shows_search())
+        .filter(|_| !model.shows_gallery() && !model.shows_search() && !model.shows_compare())
     else {
         return title.into_any_element();
     };

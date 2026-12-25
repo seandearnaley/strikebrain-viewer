@@ -393,7 +393,9 @@ impl AppView {
         let path = match self.focused_pane(window, cx) {
             Some(Pane::Stage) => {
                 let pane_stage = self.stage.read(cx);
-                if state.shows_search() {
+                if state.shows_compare() {
+                    pane_stage.active_compare_path(cx)
+                } else if state.shows_search() {
                     pane_stage.search().read(cx).selected_path()
                 } else if let Some(path) = pane_stage
                     .storage_pointed(cx)
@@ -425,7 +427,10 @@ impl AppView {
         let candidate = match self.focused_pane(window, cx) {
             Some(Pane::Stage) => {
                 let pane_stage = self.stage.read(cx);
-                if let Some(dir) = pane_stage.storage_current_dir(cx) {
+                if state.shows_compare() {
+                    let path = pane_stage.active_compare_path(cx)?;
+                    directory_of(&path)
+                } else if let Some(dir) = pane_stage.storage_current_dir(cx) {
                     Some(dir)
                 } else if state.stage_view() == StageView::Folder {
                     let (explorer, id) = state.current_node()?;

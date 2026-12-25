@@ -71,9 +71,8 @@ struct ComparePane {
 }
 
 impl ComparePane {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, size: u64) -> Self {
         let name: SharedString = display_name(&path).into();
-        let size = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
         Self {
             path,
             name,
@@ -91,16 +90,28 @@ impl ComparePane {
                 format!("{w} × {h} · {size_str}")
             }
             CompareContent::Audio { meta, .. } => {
-                let dur = format_duration_ms(meta.duration_ms, false);
-                let rate = format_sample_rate(meta.sample_rate);
-                if let Some(bpm) = meta.bpm {
-                    format!("{dur} · {rate} · {bpm} BPM · {size_str}")
-                } else {
-                    format!("{dur} · {rate} · {size_str}")
+                let mut parts = Vec::with_capacity(4);
+                if meta.duration_ms > 0 {
+                    parts.push(format_duration_ms(meta.duration_ms, false));
                 }
+                let rate = meta.sample_rate_label();
+                if !rate.is_empty() {
+                    parts.push(rate);
+                }
+                if let Some(bpm) = meta.bpm {
+                    parts.push(format!("{bpm} BPM"));
+                }
+                if self.size > 0 {
+                    parts.push(size_str);
+                }
+                parts.join(" · ")
             }
             CompareContent::Video { meta, .. } if !meta.is_empty() => {
-                format!("{meta} · {size_str}")
+                if self.size > 0 {
+                    format!("{meta} · {size_str}")
+                } else {
+                    meta.to_string()
+                }
             }
             _ => size_str,
         }
@@ -159,6 +170,10 @@ impl CompareView {
         disk_cache: Option<Arc<DiskCache>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|this, cx| {
+            release_pane_images(this.panes.drain(..), cx);
+        })
+        .detach();
         let observe = cx.observe(&state, |this, _, cx| this.sync_from_state(cx));
         let focus_handle = cx.focus_handle();
         let svg = cx.svg_renderer();
@@ -308,7 +323,18 @@ impl CompareView {
         let generation = self.generation;
 
         let mut to_load = Vec::new();
-        for (ix, path) in items.into_iter().enumerate() {
+        let sizes: Vec<u64> = {
+            let state = self.state.read(cx);
+            let tree = state.explorer().map(explorer::Explorer::tree);
+            items
+                .iter()
+                .map(|path| {
+                    tree.and_then(|t| t.find_abs(path).and_then(|id| t.size(id)))
+                        .unwrap_or(0)
+                })
+                .collect()
+        };
+        for (ix, (path, size)) in items.into_iter().zip(sizes).enumerate() {
             if let Some(pane) = existing.remove(&path) {
                 if matches!(pane.content, CompareContent::Loading) {
                     to_load.push((ix, pane.path.clone()));
@@ -316,9 +342,10 @@ impl CompareView {
                 self.panes.push(pane);
             } else {
                 to_load.push((ix, path.clone()));
-                self.panes.push(ComparePane::new(path));
+                self.panes.push(ComparePane::new(path, size));
             }
         }
+        release_pane_images(existing.into_values(), cx);
         if self.active >= self.panes.len() {
             self.active = self.panes.len().saturating_sub(1);
         }
@@ -334,7 +361,7 @@ impl CompareView {
     fn clear_panes(&mut self, cx: &mut Context<Self>) {
         self.audition.stop();
         self.loads.clear();
-        self.panes.clear();
+        release_pane_images(self.panes.drain(..), cx);
         self.total_selected = 0;
         self.active = 0;
         self.zoom = 0.0;
@@ -356,7 +383,7 @@ impl CompareView {
         let svg = self.svg.clone();
         let disk_cache = self.disk_cache.clone();
         let task = cx.spawn(async move |this, cx| {
-            let loaded = cx
+            let (loaded_size, loaded) = cx
                 .background_spawn(async move {
                     load_pane_content(&path, &svg, disk_cache.as_deref(), &stop_bg)
                 })
@@ -366,11 +393,18 @@ impl CompareView {
             }
             let _alive = this.update(cx, |this, cx| {
                 if this.generation != generation {
+                    drop_content_images(loaded, cx);
                     return;
                 }
                 if let Some(pane) = this.panes.get_mut(ix) {
-                    pane.content = loaded;
+                    if let Some(size) = loaded_size {
+                        pane.size = size;
+                    }
+                    let old = std::mem::replace(&mut pane.content, loaded);
+                    drop_content_images(old, cx);
                     cx.notify();
+                } else {
+                    drop_content_images(loaded, cx);
                 }
             });
             Ok(())
@@ -443,33 +477,6 @@ impl CompareView {
             }
             "4" => {
                 self.select_pane(3, true, cx);
-                cx.stop_propagation();
-            }
-            "left" => {
-                if self.active > 0 {
-                    self.select_pane(self.active - 1, false, cx);
-                }
-                cx.stop_propagation();
-            }
-            "right" => {
-                if self.active + 1 < self.panes.len() {
-                    self.select_pane(self.active + 1, false, cx);
-                }
-                cx.stop_propagation();
-            }
-            "space" => {
-                if self
-                    .panes
-                    .get(self.active)
-                    .is_some_and(ComparePane::is_audio)
-                {
-                    self.toggle_audio_pane(self.active, cx);
-                    cx.stop_propagation();
-                }
-            }
-            "escape" => {
-                self.audition.stop();
-                self.state.update(cx, AppState::close_compare);
                 cx.stop_propagation();
             }
             _ => {}
@@ -810,10 +817,15 @@ impl CompareView {
     }
 
     fn handle_image_drag(&mut self, ix: usize, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
         let Some(drag) = self.drag else {
             return;
         };
         if drag.pane_ix != ix || self.effective_zoom(ix) <= 0.0 {
+            self.drag = None;
             return;
         }
         let dx = f32::from(event.position.x - drag.start_pos.x) / 180.0;
@@ -854,7 +866,7 @@ impl CompareView {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .cursor_grab()
+            .when(zoom > 0.0, gpui_kit::Styled::cursor_grab)
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 this.active = ix;
                 let dy = event.delta.pixel_delta(px(16.)).y;
@@ -878,12 +890,14 @@ impl CompareView {
                         this.set_zoom(next, cx);
                         return;
                     }
-                    let start_pan = this.effective_pan(ix);
-                    this.drag = Some(DragState {
-                        pane_ix: ix,
-                        start_pos: event.position,
-                        start_pan,
-                    });
+                    if this.effective_zoom(ix) > 0.0 {
+                        let start_pan = this.effective_pan(ix);
+                        this.drag = Some(DragState {
+                            pane_ix: ix,
+                            start_pos: event.position,
+                            start_pan,
+                        });
+                    }
                     cx.notify();
                 }),
             )
@@ -891,6 +905,12 @@ impl CompareView {
                 this.handle_image_drag(ix, event, cx);
             }))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.drag = None;
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, _| {
                     this.drag = None;
@@ -911,17 +931,20 @@ impl CompareView {
         let path = &self.panes[ix].path;
         let playing = self.audio_engine.is_playing_path(path);
         let letter = PANE_LABELS[ix.min(MAX_COMPARE_PANES - 1)];
-        let channels = match meta.channels {
-            1 => "Mono".to_owned(),
-            2 => "Stereo".to_owned(),
-            n => format!("{n} ch"),
-        };
-        let detail = format!(
-            "{} · {} · {}",
-            format_duration_ms(meta.duration_ms, false),
-            format_sample_rate(meta.sample_rate),
-            channels
-        );
+        let has_waveform = waveform.is_some();
+        let mut detail_parts = Vec::with_capacity(3);
+        if meta.duration_ms > 0 {
+            detail_parts.push(format_duration_ms(meta.duration_ms, false));
+        }
+        let rate = meta.sample_rate_label();
+        if !rate.is_empty() {
+            detail_parts.push(rate);
+        }
+        let channels = meta.channel_label();
+        if !channels.is_empty() {
+            detail_parts.push(channels);
+        }
+        let detail = detail_parts.join(" · ");
 
         v_flex()
             .id(("compare-audio-pane", ix))
@@ -952,7 +975,7 @@ impl CompareView {
                         waveform
                             .map(|wave| img(wave).size_full().object_fit(ObjectFit::Fill).p_2()),
                     )
-                    .when(meta.duration_ms == 0, |el| {
+                    .when(!has_waveform, |el| {
                         el.child(
                             Icon::new(Icons::AudioWaveform)
                                 .large()
@@ -976,16 +999,19 @@ impl CompareView {
                                 format!("Play {letter}")
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.toggle_audio_pane(ix, cx);
                             })),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_features(TABULAR_FIGURES.clone())
-                            .text_color(theme.muted_foreground)
-                            .child(detail),
-                    ),
+                    .when(!detail.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_features(TABULAR_FIGURES.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(detail),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1044,22 +1070,48 @@ impl Render for CompareView {
     }
 }
 
+fn drop_content_images(content: CompareContent, cx: &mut gpui_kit::App) {
+    match content {
+        CompareContent::Image { picture, .. } => cx.drop_image(picture.image, None),
+        CompareContent::Audio {
+            waveform: Some(image),
+            ..
+        }
+        | CompareContent::Video {
+            poster: Some(image),
+            ..
+        } => cx.drop_image(image, None),
+        CompareContent::Loading
+        | CompareContent::Audio { waveform: None, .. }
+        | CompareContent::Video { poster: None, .. }
+        | CompareContent::Text { .. }
+        | CompareContent::Other => {}
+    }
+}
+
+fn release_pane_images(panes: impl IntoIterator<Item = ComparePane>, cx: &mut gpui_kit::App) {
+    for pane in panes {
+        drop_content_images(pane.content, cx);
+    }
+}
+
 fn load_pane_content(
     path: &Path,
     svg: &SvgRenderer,
     disk_cache: Option<&DiskCache>,
     stop: &AtomicBool,
-) -> CompareContent {
+) -> (Option<u64>, CompareContent) {
     if stop.load(Ordering::Relaxed) {
-        return CompareContent::Other;
+        return (None, CompareContent::Other);
     }
     let Ok(Some((mut file, meta))) = open_regular(path) else {
-        return CompareContent::Other;
+        return (None, CompareContent::Other);
     };
+    let size = Some(meta.len());
     let name = display_name(path);
     let mut head = Vec::with_capacity(HEAD_LEN);
     let _read = file.by_ref().take(HEAD_LEN as u64).read_to_end(&mut head);
-    match viewer_for(&name, &head) {
+    let content = match viewer_for(&name, &head) {
         Viewer::Image => match picture::read(path, svg) {
             Ok(pic) => {
                 let sz = pic.size();
@@ -1125,7 +1177,8 @@ fn load_pane_content(
             }
         }
         Viewer::Unsupported => CompareContent::Other,
-    }
+    };
+    (size, content)
 }
 
 fn render_zoomed_image(
@@ -1171,20 +1224,4 @@ fn render_zoomed_image(
     })
     .size_full()
     .into_any_element()
-}
-
-fn format_sample_rate(hz: u32) -> String {
-    if hz == 0 {
-        return String::new();
-    }
-    if hz.is_multiple_of(1000) {
-        format!("{} kHz", hz / 1000)
-    } else {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "sample rates are small integers formatted to one decimal"
-        )]
-        let khz = hz as f32 / 1000.0;
-        format!("{khz:.1} kHz")
-    }
 }

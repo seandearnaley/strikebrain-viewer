@@ -400,6 +400,7 @@ impl AppState {
         self.settle_asked_inside(asked, cx);
         self.settle_asked_files(cx);
         self.settle_link(cx);
+        self.prune_missing_compare_items(cx);
         self.scan_settled(key, cx);
         (readable && !tree.has_sizes()).then_some(tree)
     }
