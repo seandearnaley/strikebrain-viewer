@@ -71,7 +71,8 @@ impl Kept {
                 StorageKind::File => Default::default(),
                 StorageKind::Dir | StorageKind::Unreadable => {
                     let mut buckets = StorageBuckets::default();
-                    let mut shows = passes[ix] && kind == KindFilter::All;
+                    let mut shows =
+                        passes[ix] && kind == KindFilter::All && !query.include().is_empty();
                     for child in report.children(node.id) {
                         buckets.add_assign(kept.buckets[child.index()]);
                         shows |= kept.shows[child.index()];

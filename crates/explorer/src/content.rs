@@ -236,6 +236,14 @@ fn audio_signature(head: &[u8]) -> bool {
         || head.starts_with(b"OggS")
 }
 
+fn is_ico_signature(head: &[u8]) -> bool {
+    head.len() >= 22
+        && head.starts_with(&[0, 0, 1, 0])
+        && u16::from_le_bytes([head[4], head[5]]) > 0
+        && head[9] == 0
+        && head.get(4..8) != Some(b"ftyp")
+}
+
 fn raster_signature(head: &[u8]) -> bool {
     head.starts_with(b"\xff\xd8\xff")
         || head.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -244,7 +252,7 @@ fn raster_signature(head: &[u8]) -> bool {
         || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
         || head.starts_with(b"II*\0")
         || head.starts_with(b"MM\0*")
-        || head.starts_with(&[0, 0, 1, 0])
+        || is_ico_signature(head)
         || (head.starts_with(b"BM") && head.get(6..10) == Some(&[0; 4]))
 }
 
@@ -483,5 +491,22 @@ mod tests {
             );
         }
         assert_eq!(viewer_for("scan.tif", b"II*\0\x08\0\0\0"), Viewer::Image);
+    }
+
+    #[test]
+    fn ico_signature_rejects_256_byte_ftyp_mp4_and_short_headers() {
+        let mut mp4_256 = vec![0_u8; 32];
+        mp4_256[..12].copy_from_slice(b"\x00\x00\x01\x00ftypmp42");
+        assert_eq!(viewer_for("clip.bin", &mp4_256), Viewer::Video);
+        assert_eq!(
+            viewer_for("short.bin", b"\x00\x00\x01\x00\x01\x00"),
+            Viewer::Unsupported
+        );
+        let mut bad_zero_count = [0_u8; 22];
+        bad_zero_count[..4].copy_from_slice(&[0, 0, 1, 0]);
+        assert_eq!(viewer_for("zero.bin", &bad_zero_count), Viewer::Unsupported);
+        let mut valid_ico = [0_u8; 22];
+        valid_ico[..6].copy_from_slice(&[0, 0, 1, 0, 1, 0]);
+        assert_eq!(viewer_for("icon.bin", &valid_ico), Viewer::Image);
     }
 }
