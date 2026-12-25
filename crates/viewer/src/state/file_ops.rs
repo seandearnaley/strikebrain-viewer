@@ -14,9 +14,21 @@ use super::AppState;
 pub(crate) enum FileOpRequest {
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
-    Paste { dest_dir: PathBuf, force_move: bool },
+    Paste {
+        dest_dir: PathBuf,
+        force_move: bool,
+    },
+    Transfer {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+    },
     Trash(Vec<PathBuf>),
     Rename(PathBuf),
+    CommitRename {
+        path: PathBuf,
+        new_name: String,
+    },
     NewFolder(PathBuf),
 }
 
@@ -141,21 +153,46 @@ impl AppState {
         }
     }
 
-    pub(super) fn settle_pending_focus_path(&mut self) {
-        let Some(target) = self.pending_focus_path.clone() else {
-            return;
-        };
-        let Some(explorer) = self.explorer.as_mut() else {
-            return;
-        };
+    pub(crate) fn set_pending_inline_rename(&mut self, path: PathBuf) {
+        self.pending_inline_rename = Some(path);
+    }
+
+    pub(crate) fn take_pending_inline_rename(&mut self) -> Option<PathBuf> {
+        self.pending_inline_rename.take()
+    }
+
+    pub(crate) fn reveal_path_for_rename(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let explorer = self.explorer.as_mut()?;
         let tree = std::sync::Arc::clone(explorer.tree());
-        let Some(id) = tree.find_abs(&target) else {
-            return;
-        };
-        if let Some(row) = explorer.reveal(id) {
-            let held = tree.hold(id);
-            self.set_focus(held, row);
-            self.pending_focus_path = None;
+        let id = tree.find_abs(path)?;
+        let row = explorer.reveal(id)?;
+        let held = tree.hold(id);
+        self.set_focus(held, row);
+        cx.notify();
+        Some(row)
+    }
+
+    pub(super) fn settle_pending_focus_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.pending_focus_path.clone()
+            && let Some(explorer) = self.explorer.as_mut()
+        {
+            let tree = std::sync::Arc::clone(explorer.tree());
+            if let Some(id) = tree.find_abs(&target)
+                && let Some(row) = explorer.reveal(id)
+            {
+                let held = tree.hold(id);
+                self.set_focus(held, row);
+                self.pending_focus_path = None;
+            }
+        }
+        if let Some(target) = self.pending_inline_rename.as_deref()
+            && self.node_on_disk(target).is_some()
+        {
+            cx.emit(super::StateEvent::InlineRenamePending);
         }
     }
 }

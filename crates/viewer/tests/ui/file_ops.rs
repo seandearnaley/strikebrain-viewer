@@ -1,0 +1,464 @@
+use std::fs;
+use std::time::Duration;
+
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ClipboardEntry, ClipboardItem, ElementId, Entity,
+    ExternalPaths, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, TestAppContext, point, px,
+};
+use viewer::keys::{MoveHere, MoveToTrash, NewFolder, RenameItem};
+use viewer::{AppState, AppView, Launch, Session, TrashBackend};
+
+use crate::{
+    click, dispatch, folder, node, node_at, open_app_with_session, press, read, row, rows_now,
+    type_query, under,
+};
+
+fn open_with_trash(
+    cx: &mut TestAppContext,
+    dir: &tempfile::TempDir,
+    trash: &tempfile::TempDir,
+) -> (AnyWindowHandle, Entity<AppView>) {
+    open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            trash_backend: TrashBackend::Directory(trash.path().to_owned()),
+            ..Session::default()
+        },
+    )
+}
+
+fn drag_row_onto(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    from: impl Into<ElementId>,
+    to: impl Into<ElementId>,
+    modifiers: Modifiers,
+) -> bool {
+    let (from, to) = (from.into(), to.into());
+    let (start, end) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.find(from).bounds().center(),
+                window.find(to).bounds().center(),
+            )
+        })
+        .expect("locate drag source and destination");
+    let highlighted = cx
+        .update_window(handle, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: start,
+                    button: MouseButton::Left,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(start.x + px(12.), start.y),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: end,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            let highlighted = window.try_find("drop-folder-target").is_some();
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: end,
+                    button: MouseButton::Left,
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            highlighted
+        })
+        .expect("execute drag onto folder");
+    cx.run_until_parked();
+    highlighted
+}
+
+#[gpui_kit::test]
+fn copy_and_paste_duplicates_in_same_folder_and_pastes_into_subfolder_with_undo(
+    cx: &mut TestAppContext,
+) {
+    let dir = folder(&[("a.txt", "alpha"), ("sub/existing.txt", "e")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+
+    let a = node(cx, &view, "a.txt");
+    click(cx, handle, row(a));
+    press(cx, handle, "secondary-c");
+    press(cx, handle, "secondary-v");
+
+    let dup = dir.path().join("a copy.txt");
+    assert_eq!(fs::read_to_string(&dup).unwrap(), "alpha");
+    assert!(rows_now(cx, handle).contains(&"a copy.txt".to_owned()));
+
+    press(cx, handle, "secondary-z");
+    assert!(!dup.exists());
+
+    let a = node(cx, &view, "a.txt");
+    click(cx, handle, row(a));
+    press(cx, handle, "secondary-c");
+    let sub = node(cx, &view, "sub");
+    click(cx, handle, row(sub));
+    press(cx, handle, "secondary-v");
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sub/a.txt")).unwrap(),
+        "alpha"
+    );
+    assert!(dir.path().join("a.txt").exists());
+}
+
+#[gpui_kit::test]
+fn cut_cancels_on_escape_and_moves_on_paste_with_undo(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "hello"), ("dest/keep.txt", "k")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+
+    let a = node(cx, &view, "a.txt");
+    click(cx, handle, row(a));
+    press(cx, handle, "secondary-x");
+    press(cx, handle, "escape");
+
+    let dest = node(cx, &view, "dest");
+    click(cx, handle, row(dest));
+    press(cx, handle, "secondary-v");
+    assert!(dir.path().join("a.txt").exists());
+    assert!(!dir.path().join("dest/a.txt").exists());
+
+    let a = node(cx, &view, "a.txt");
+    click(cx, handle, row(a));
+    press(cx, handle, "secondary-x");
+    let dest = node(cx, &view, "dest");
+    click(cx, handle, row(dest));
+    press(cx, handle, "secondary-v");
+
+    assert!(!dir.path().join("a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dest/a.txt")).unwrap(),
+        "hello"
+    );
+
+    press(cx, handle, "secondary-z");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "hello"
+    );
+    assert!(!dir.path().join("dest/a.txt").exists());
+}
+
+#[gpui_kit::test]
+fn move_here_and_external_clipboard_paths_paste_cleanly(cx: &mut TestAppContext) {
+    let dir = folder(&[("item.txt", "move me"), ("target/x.txt", "x")]);
+    let external = folder(&[("from_finder.txt", "external payload")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+
+    let item = node(cx, &view, "item.txt");
+    click(cx, handle, row(item));
+    press(cx, handle, "secondary-c");
+    let target = node(cx, &view, "target");
+    click(cx, handle, row(target));
+    dispatch(cx, handle, MoveHere);
+
+    assert!(!dir.path().join("item.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("target/item.txt")).unwrap(),
+        "move me"
+    );
+
+    let ext_file = explorer::canonical(external.path())
+        .unwrap()
+        .join("from_finder.txt");
+    cx.write_to_clipboard(ClipboardItem::from(ClipboardEntry::ExternalPaths(
+        ExternalPaths([ext_file].into_iter().collect()),
+    )));
+    let target = node(cx, &view, "target");
+    click(cx, handle, row(target));
+    press(cx, handle, "secondary-v");
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("target/from_finder.txt")).unwrap(),
+        "external payload"
+    );
+}
+
+#[gpui_kit::test]
+fn move_to_trash_restores_via_undo_toast_and_never_trashes_top_level_root(cx: &mut TestAppContext) {
+    let dir = folder(&[("keep.txt", "k"), ("gone.txt", "g")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+
+    let gone = node(cx, &view, "gone.txt");
+    click(cx, handle, row(gone));
+    dispatch(cx, handle, MoveToTrash);
+
+    assert!(!dir.path().join("gone.txt").exists());
+    assert_eq!(rows_now(cx, handle), under(dir.path(), &["keep.txt"]));
+
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    click(cx, handle, "file-op-undo");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("gone.txt")).unwrap(),
+        "g"
+    );
+    assert_eq!(
+        rows_now(cx, handle),
+        under(dir.path(), &["gone.txt", "keep.txt"])
+    );
+
+    let top = node_at(cx, &view, dir.path());
+    click(cx, handle, row(top));
+    dispatch(cx, handle, MoveToTrash);
+    assert!(read(cx, &view, AppState::is_empty));
+    assert!(dir.path().exists());
+    assert!(dir.path().join("keep.txt").exists());
+}
+
+#[gpui_kit::test]
+fn trash_unavailable_prompts_for_permanent_delete_confirmation(cx: &mut TestAppContext) {
+    let dir = folder(&[("smb.txt", "remote"), ("stay.txt", "s")]);
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            trash_backend: TrashBackend::Unavailable,
+            ..Session::default()
+        },
+    );
+
+    let smb = node(cx, &view, "smb.txt");
+    click(cx, handle, row(smb));
+    dispatch(cx, handle, MoveToTrash);
+
+    assert!(dir.path().join("smb.txt").exists());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let id = window
+            .find_by_label("Cancel")
+            .path()
+            .last()
+            .cloned()
+            .expect("Cancel button id");
+        window.click(id, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(dir.path().join("smb.txt").exists());
+
+    dispatch(cx, handle, MoveToTrash);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let id = window
+            .find_by_label("Delete Permanently")
+            .path()
+            .last()
+            .cloned()
+            .expect("Delete Permanently button id");
+        window.click(id, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dir.path().join("smb.txt").exists());
+    assert!(dir.path().join("stay.txt").exists());
+}
+
+#[gpui_kit::test]
+fn name_conflict_dialog_resolves_keep_both_and_replace(cx: &mut TestAppContext) {
+    let dir = folder(&[("src/a.txt", "new"), ("dst/a.txt", "old")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+
+    let src_dir = node(cx, &view, "src");
+    click(cx, handle, row(src_dir));
+    press(cx, handle, "right");
+    let src_a = node(cx, &view, "src/a.txt");
+    click(cx, handle, row(src_a));
+    press(cx, handle, "secondary-c");
+
+    let dst_dir = node(cx, &view, "dst");
+    click(cx, handle, row(dst_dir));
+    press(cx, handle, "secondary-v");
+
+    click(cx, handle, "conflict-keep-both");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dst/a.txt")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dst/a copy.txt")).unwrap(),
+        "new"
+    );
+
+    let dst_dir = node(cx, &view, "dst");
+    click(cx, handle, row(dst_dir));
+    press(cx, handle, "secondary-v");
+    click(cx, handle, "conflict-replace");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dst/a.txt")).unwrap(),
+        "new"
+    );
+}
+
+#[gpui_kit::test]
+fn inline_rename_preserves_extension_cancels_on_escape_and_commits_with_undo(
+    cx: &mut TestAppContext,
+) {
+    let dir = folder(&[("photo.png", "png-bytes")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+
+    let photo = node(cx, &view, "photo.png");
+    click(cx, handle, row(photo));
+    dispatch(cx, handle, RenameItem);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("inline-rename-input").visible());
+    })
+    .unwrap();
+    press(cx, handle, "escape");
+    assert!(dir.path().join("photo.png").exists());
+
+    dispatch(cx, handle, RenameItem);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("banner", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!dir.path().join("photo.png").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("banner.png")).unwrap(),
+        "png-bytes"
+    );
+
+    press(cx, handle, "secondary-z");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("photo.png")).unwrap(),
+        "png-bytes"
+    );
+}
+
+#[gpui_kit::test]
+fn new_folder_creates_unique_folder_and_enters_inline_rename(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, _) = open_with_trash(cx, &dir, &trash);
+
+    dispatch(cx, handle, NewFolder);
+    assert!(dir.path().join("Untitled Folder").is_dir());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("inline-rename-input").visible());
+        window.input("Exports", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(dir.path().join("Exports").is_dir());
+    assert!(!dir.path().join("Untitled Folder").exists());
+}
+
+#[gpui_kit::test]
+fn drag_file_onto_sidebar_folder_moves_and_modifier_drag_copies(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "alpha"), ("b.txt", "beta"), ("dest/k.txt", "k")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+
+    let a = node(cx, &view, "a.txt");
+    let dest = node(cx, &view, "dest");
+    let highlighted = drag_row_onto(cx, handle, row(a), row(dest), Modifiers::default());
+    assert!(highlighted);
+    assert!(!dir.path().join("a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dest/a.txt")).unwrap(),
+        "alpha"
+    );
+
+    let copy_modifiers = if cfg!(target_os = "macos") {
+        Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        }
+    } else {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    };
+    let b = node(cx, &view, "b.txt");
+    let dest = node(cx, &view, "dest");
+    let copy_highlighted = drag_row_onto(cx, handle, row(b), row(dest), copy_modifiers);
+    assert!(copy_highlighted);
+    assert!(dir.path().join("b.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dest/b.txt")).unwrap(),
+        "beta"
+    );
+
+    let dest = node(cx, &view, "dest");
+    let self_drop = drag_row_onto(cx, handle, row(dest), row(dest), Modifiers::default());
+    assert!(!self_drop);
+}
+
+#[gpui_kit::test]
+fn selection_bar_trash_works_and_filter_input_keeps_text_editing_shortcuts(
+    cx: &mut TestAppContext,
+) {
+    let dir = folder(&[("one.txt", "1"), ("two.txt", "2"), ("three.txt", "3")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+
+    for name in ["one.txt", "two.txt"] {
+        let item = node(cx, &view, name);
+        cx.update_window(handle, |_, window, cx| {
+            window.within(row(item)).click("check", cx);
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+
+    click(cx, handle, "selection-trash");
+    assert!(!dir.path().join("one.txt").exists());
+    assert!(!dir.path().join("two.txt").exists());
+    assert!(dir.path().join("three.txt").exists());
+
+    type_query(cx, handle, "three");
+    press(cx, handle, "secondary-z");
+    assert!(!dir.path().join("one.txt").exists());
+
+    press(cx, handle, "escape");
+    press(cx, handle, "escape");
+    press(cx, handle, "secondary-z");
+    assert!(dir.path().join("one.txt").exists());
+    assert!(dir.path().join("two.txt").exists());
+}

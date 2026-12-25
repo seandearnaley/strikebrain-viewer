@@ -15,9 +15,10 @@ mod smart_views;
 
 use std::cell::Cell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use explorer::{Explorer, HeldNode, NodeId};
+use explorer::{Explorer, HeldNode, Kind, NodeId};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{
@@ -39,12 +40,12 @@ use crate::context_menu::MenuHandler;
 use crate::drag::DraggedItems;
 
 use crate::keys::{
-    AddFolder, ClearFilter, Collapse, EXPLORER, EXPLORER_BODY, Expand, FocusFirst, FocusLast,
-    FocusNext, FocusNextPage, FocusPrevious, FocusPreviousPage, ManageContentSearch, RemoveFolder,
-    ShowFile, ToggleCheck,
+    AddFolder, CancelRename, ClearFilter, Collapse, EXPLORER, EXPLORER_BODY, Expand, FocusFirst,
+    FocusLast, FocusNext, FocusNextPage, FocusPrevious, FocusPreviousPage, ManageContentSearch,
+    RemoveFolder, ShowFile, ToggleCheck,
 };
 use crate::row::TreeRow;
-use crate::state::{AppState, DrawnRow, Motion, RowAction, StateEvent};
+use crate::state::{AppState, DrawnRow, FileOpRequest, Motion, RowAction, StateEvent};
 
 pub(crate) use content::{DoneGuard, IndexEvent, ModelDownloadState, WorkerDone};
 use selection_bar::SelectionBar;
@@ -71,6 +72,19 @@ struct DropIndicator {
     row_index: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FolderDropTarget {
+    node: HeldNode,
+    copy: bool,
+}
+
+struct InlineRename {
+    path: PathBuf,
+    original_name: String,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 /// The explorer pane. Owns keyboard focus for the tree, the filter input's
 /// state and the tree's scroll position; everything else lives in
 /// [`AppState`].
@@ -84,6 +98,8 @@ pub(crate) struct ExplorerPanel {
     tree_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Active top-level insertion line while dragging a folder or external drop over `#tree`.
     drop_indicator: Option<DropIndicator>,
+    drop_folder: Option<FolderDropTarget>,
+    inline_rename: Option<InlineRename>,
     /// Whether the focus ring shows: set by a key press that moves or lands
     /// focus in the tree, cleared by any pointer press in the pane.
     ring: bool,
@@ -166,6 +182,14 @@ impl ExplorerPanel {
                             }
                         });
                     }
+                    StateEvent::InlineRenamePending => {
+                        if let Some(path) = this
+                            .state
+                            .update(cx, |state, _| state.take_pending_inline_rename())
+                        {
+                            let _started = this.begin_inline_rename(path, window, cx);
+                        }
+                    }
                     // The gallery's, search's, and the window's own.
                     StateEvent::RevealTile
                     | StateEvent::FolderAdded
@@ -192,6 +216,8 @@ impl ExplorerPanel {
             scroll,
             tree_bounds: Rc::new(Cell::new(Bounds::default())),
             drop_indicator: None,
+            drop_folder: None,
+            inline_rename: None,
             ring: false,
             hovered_row: None,
             content,
@@ -453,6 +479,103 @@ impl ExplorerPanel {
         }
     }
 
+    pub(crate) fn begin_inline_rename(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(row) = self
+            .state
+            .update(cx, |state, cx| state.reveal_path_for_rename(&path, cx))
+        else {
+            return false;
+        };
+        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        let original_name = crate::file_ops::display_name(&path);
+        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir());
+        let stem_end = crate::file_ops::stem_selection_end(&original_name, is_dir);
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).default_value(original_name.clone());
+            state.focus(window, cx);
+            state.set_selections(vec![(0..stem_end, false)], cx);
+            state
+        });
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.commit_inline_rename(window, cx),
+                    InputEvent::Blur => this.blur_inline_rename(window, cx),
+                    InputEvent::Change | InputEvent::Focus => {}
+                },
+            );
+        self.inline_rename = Some(InlineRename {
+            path,
+            original_name,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+        true
+    }
+
+    fn commit_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self.inline_rename.take() else {
+            return;
+        };
+        let value = active.input.read(cx).value().to_string();
+        window.focus(&self.focus_handle, cx);
+        self.ring = true;
+        cx.notify();
+        if !value.is_empty() && value != active.original_name {
+            self.state.update(cx, |_, cx| {
+                AppState::request_file_op(
+                    FileOpRequest::CommitRename {
+                        path: active.path,
+                        new_name: value,
+                    },
+                    cx,
+                );
+            });
+        }
+    }
+
+    fn blur_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self.inline_rename.take() else {
+            return;
+        };
+        let value = active.input.read(cx).value().to_string();
+        cx.notify();
+        if !value.is_empty() && value != active.original_name {
+            self.state.update(cx, |_, cx| {
+                AppState::request_file_op(
+                    FileOpRequest::CommitRename {
+                        path: active.path,
+                        new_name: value,
+                    },
+                    cx,
+                );
+            });
+        } else {
+            let _ = window;
+        }
+    }
+
+    fn cancel_inline_rename(
+        &mut self,
+        _: &CancelRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_rename.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            self.ring = true;
+            cx.notify();
+        }
+    }
+
     /// Any pointer press in the pane, or on the window's title bar, hides
     /// the focus ring.
     pub(crate) fn pointer_down(&mut self, cx: &mut Context<Self>) {
@@ -510,6 +633,46 @@ impl ExplorerPanel {
             explorer,
             moving_folder.and_then(|moving| explorer.tree().node(moving)),
         )
+    }
+
+    fn folder_drop_target_at(
+        &self,
+        position: Point<Pixels>,
+        dragged: &DraggedItems,
+        modifiers: gpui_kit::Modifiers,
+        cx: &App,
+    ) -> Option<FolderDropTarget> {
+        let state = self.state.read(cx);
+        let explorer = state.explorer()?;
+        let row_ix = row_index_at(position, self.tree_bounds.get(), &self.scroll, explorer)?;
+        let tree = explorer.tree();
+        let id = *explorer.rows().get(row_ix)?;
+        if tree.kind(id) != Kind::Dir {
+            return None;
+        }
+        let dest_dir = tree.abs_path(id);
+        if !dest_dir.is_absolute() {
+            return None;
+        }
+        let sources = dragged.paths(cx);
+        if sources.is_empty() {
+            return None;
+        }
+        let copy = if cfg!(target_os = "macos") {
+            modifiers.alt
+        } else {
+            modifiers.control
+        };
+        let valid = sources.iter().all(|src| {
+            !state.is_top_level_path(src) && !crate::file_ops::is_same_or_descendant(src, &dest_dir)
+        }) && (copy
+            || sources
+                .iter()
+                .any(|src| src.parent() != Some(dest_dir.as_path())));
+        valid.then(|| FolderDropTarget {
+            node: tree.hold(id),
+            copy,
+        })
     }
 
     fn render_drop_indicator(&self, rows: usize, cx: &App) -> Option<AnyElement> {
@@ -574,6 +737,11 @@ impl ExplorerPanel {
             self.hovered_row,
             state.selected_count() > 0,
         );
+        let drop_folder_node = self.drop_folder.map(|target| target.node);
+        let rename_target = self
+            .inline_rename
+            .as_ref()
+            .map(|r| (r.path.as_path(), r.input.clone()));
         range
             .filter_map(|ix| Some((ix, explorer.row(ix)?)))
             .map(|(ix, row)| {
@@ -581,7 +749,12 @@ impl ExplorerPanel {
                 let node = explorer.tree().hold(id);
                 let drawn = DrawnRow { ix, node };
                 let folder = state.is_folder_row(node);
-                let is_cut = state.is_path_cut(&explorer.tree().abs_path(id));
+                let abs_path = explorer.tree().abs_path(id);
+                let is_cut = state.is_path_cut(&abs_path);
+                let rename_input = rename_target
+                    .as_ref()
+                    .filter(|(target_path, _)| *target_path == abs_path.as_path())
+                    .map(|(_, input)| input.clone());
                 let index = id.index();
                 let is_hovered = hovered == Some(index);
                 // Focused as the ring shows it: after a key press.
@@ -595,6 +768,8 @@ impl ExplorerPanel {
                 )
                 .current(current == Some(node))
                 .cut(is_cut)
+                .drop_target(drop_folder_node == Some(node))
+                .inline_rename(rename_input)
                 .reveal_check(is_hovered || any_selected)
                 .focused(focus == Some(node), ring)
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -671,6 +846,7 @@ impl ExplorerPanel {
             .on_action(cx.listener(Self::toggle_check))
             .on_action(cx.listener(Self::show_file))
             .on_action(cx.listener(Self::clear_filter))
+            .on_action(cx.listener(Self::cancel_inline_rename))
             .on_action(cx.listener(Self::remove_folder))
             .relative()
             .size_full()
@@ -701,32 +877,71 @@ impl ExplorerPanel {
             .flex_1()
             .min_h_0()
             .w_full()
-            .on_drag_move::<DraggedItems>(cx.listener(
-                |this, event: &DragMoveEvent<DraggedItems>, _, cx| {
-                    let Some(top_id) = event.drag(cx).reordered_folder() else {
-                        return;
-                    };
-                    let next = this.drop_indicator_at(event.event.position, Some(top_id), cx);
-                    if next != this.drop_indicator {
-                        this.drop_indicator = next;
-                        cx.notify();
-                    }
-                },
-            ))
-            .on_drop::<DraggedItems>(cx.listener(|this, dragged: &DraggedItems, _, cx| {
-                let indicator = this.drop_indicator.take();
-                if let (Some(top_id), Some(indicator)) = (dragged.reordered_folder(), indicator) {
-                    this.state.update(cx, |state, cx| {
-                        let _moved = state.move_folder(top_id, indicator.slot, cx);
-                    });
-                }
-                cx.notify();
-            }))
+            .on_drag_move::<DraggedItems>(cx.listener(Self::handle_tree_drag_move))
+            .on_drop::<DraggedItems>(cx.listener(Self::handle_tree_drop))
             .child(tree)
             .when(selected > 0, |area| {
                 area.child(Self::render_selection_bar(selected, cx))
             })
             .into_any_element()
+    }
+
+    fn handle_tree_drag_move(
+        &mut self,
+        event: &DragMoveEvent<DraggedItems>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dragged = event.drag(cx);
+        if let Some(top_id) = dragged.reordered_folder() {
+            let next = self.drop_indicator_at(event.event.position, Some(top_id), cx);
+            if next != self.drop_indicator || self.drop_folder.take().is_some() {
+                self.drop_indicator = next;
+                cx.notify();
+            }
+        } else {
+            let next = self.folder_drop_target_at(
+                event.event.position,
+                dragged,
+                event.event.modifiers,
+                cx,
+            );
+            if next != self.drop_folder || self.drop_indicator.take().is_some() {
+                self.drop_folder = next;
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_tree_drop(&mut self, dragged: &DraggedItems, _: &mut Window, cx: &mut Context<Self>) {
+        let indicator = self.drop_indicator.take();
+        let folder_target = self.drop_folder.take();
+        if let (Some(top_id), Some(indicator)) = (dragged.reordered_folder(), indicator) {
+            self.state.update(cx, |state, cx| {
+                let _moved = state.move_folder(top_id, indicator.slot, cx);
+            });
+        } else if let Some(target) = folder_target {
+            let dest_dir = self.state.read(cx).explorer().and_then(|explorer| {
+                let tree = explorer.tree();
+                Some(tree.abs_path(tree.node(target.node)?))
+            });
+            let sources = dragged.paths(cx);
+            if let Some(dest_dir) = dest_dir
+                && !sources.is_empty()
+            {
+                self.state.update(cx, |_, cx| {
+                    AppState::request_file_op(
+                        FileOpRequest::Transfer {
+                            sources,
+                            dest_dir,
+                            is_move: !target.copy,
+                        },
+                        cx,
+                    );
+                });
+            }
+        }
+        cx.notify();
     }
 
     fn render_selection_bar(selected: usize, cx: &Context<Self>) -> SelectionBar {
@@ -736,7 +951,7 @@ impl ExplorerPanel {
                 this.state.update(cx, |state, cx| {
                     let paths = state.selected_paths();
                     if !paths.is_empty() {
-                        AppState::request_file_op(crate::state::FileOpRequest::Copy(paths), cx);
+                        AppState::request_file_op(FileOpRequest::Copy(paths), cx);
                     }
                 });
             }),
@@ -748,7 +963,7 @@ impl ExplorerPanel {
                         .filter(|p| !state.is_top_level_path(p))
                         .collect();
                     if !paths.is_empty() {
-                        AppState::request_file_op(crate::state::FileOpRequest::Trash(paths), cx);
+                        AppState::request_file_op(FileOpRequest::Trash(paths), cx);
                     }
                 });
             }),
@@ -976,6 +1191,37 @@ fn row_height(scroll: &UniformListScrollHandle, rows: usize) -> Option<Pixels> {
     (rows > 0).then(|| size.contents.height / rows as f32)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "pointer position inside tree bounds maps cleanly to a non-negative visible row index"
+)]
+fn row_index_at(
+    position: Point<Pixels>,
+    tree_bounds: Bounds<Pixels>,
+    scroll: &UniformListScrollHandle,
+    explorer: &Explorer,
+) -> Option<usize> {
+    if tree_bounds.size.width <= px(1.)
+        || tree_bounds.size.height <= px(1.)
+        || !tree_bounds.contains(&position)
+    {
+        return None;
+    }
+    let rows = explorer.rows();
+    if rows.is_empty() {
+        return None;
+    }
+    let h = row_height(scroll, rows.len()).unwrap_or(px(28.));
+    let scroll_y = scroll.0.borrow().base_handle.offset().y;
+    let y_content = (position.y - tree_bounds.origin.y) - scroll_y;
+    if y_content < px(0.) {
+        return None;
+    }
+    let ix = (y_content.as_f32() / h.as_f32().max(1.0)).floor() as usize;
+    (ix < rows.len()).then_some(ix)
+}
+
 /// Maps a window-space pointer `position` inside `tree_bounds` to the nearest
 /// top-level folder insertion slot and visible row boundary (`STR-53`).
 fn drop_indicator_for(
@@ -1060,8 +1306,9 @@ fn drop_indicator_for(
 
 impl Render for ExplorerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.drop_indicator.is_some() && !cx.has_active_drag() {
+        if !cx.has_active_drag() {
             self.drop_indicator = None;
+            self.drop_folder = None;
         }
         let panel = v_flex()
             .size_full()

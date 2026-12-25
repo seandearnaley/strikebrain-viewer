@@ -28,12 +28,13 @@ use explorer::{
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState, RoleOverride};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    AccessibleAction, AnyView, App, AppContext as _, Context, Empty, Font, FontWeight, Hsla,
-    IntoElement, MouseButton, ParentElement as _, Pixels, Rems, Render, RenderOnce, Role,
+    AccessibleAction, AnyView, App, AppContext as _, Context, Empty, Entity, Font, FontWeight,
+    Hsla, IntoElement, MouseButton, ParentElement as _, Pixels, Rems, Render, RenderOnce, Role,
     SharedString, StatefulInteractiveElement, Styled as _, TestSupportExt as _, Toggled, Window,
     container_query, div, font, prelude::*, px, rems,
 };
@@ -92,6 +93,12 @@ enum CutState {
     Cut,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropTarget {
+    Normal,
+    Highlight,
+}
+
 /// One row, built fresh each frame from the engine's row view.
 #[derive(IntoElement)]
 pub(crate) struct TreeRow {
@@ -109,6 +116,8 @@ pub(crate) struct TreeRow {
     size_bps: Option<u16>,
     current: bool,
     cut: CutState,
+    drop_target: DropTarget,
+    rename_input: Option<Entity<InputState>>,
     /// Whether the checkbox indicator is revealed by hover or an active
     /// multi-selection (checked/mixed/ringed rows always reveal it).
     check_reveal: CheckReveal,
@@ -148,6 +157,8 @@ impl TreeRow {
             size_bps: row.size_bps,
             current: false,
             cut: CutState::Normal,
+            drop_target: DropTarget::Normal,
+            rename_input: None,
             check_reveal: CheckReveal::Hidden,
             focus: Focus::Elsewhere,
             tooltip: None,
@@ -218,6 +229,20 @@ impl TreeRow {
         self
     }
 
+    pub(crate) fn drop_target(mut self, highlight: bool) -> Self {
+        self.drop_target = if highlight {
+            DropTarget::Highlight
+        } else {
+            DropTarget::Normal
+        };
+        self
+    }
+
+    pub(crate) fn inline_rename(mut self, input: Option<Entity<InputState>>) -> Self {
+        self.rename_input = input;
+        self
+    }
+
     /// The keyboard focus row. `ring` draws the focus ring, which shows only
     /// after a key press.
     pub(crate) fn focused(mut self, focused: bool, ring: bool) -> Self {
@@ -258,7 +283,12 @@ impl RenderOnce for TreeRow {
         let tooltip = self.tooltip.clone();
         let on_hover = self.on_hover.clone();
         let context_menu = self.context_menu.clone();
-        let drag = self.drag.clone();
+        let drag = self
+            .rename_input
+            .is_none()
+            .then(|| self.drag.clone())
+            .flatten();
+        let drop_highlight = self.drop_target == DropTarget::Highlight;
 
         let row = div()
             .id(("row", self.index))
@@ -304,7 +334,10 @@ impl RenderOnce for TreeRow {
                     .tooltip(move |window, cx| build_tooltip(tooltip.clone(), window, cx))
             })
             .child(self.render_pill(current, accent, hover, radius))
-            .when(focus == Focus::Ringed, |row| {
+            .when(drop_highlight, |row| {
+                row.child(drop_folder_highlight(theme.primary, radius))
+            })
+            .when(focus == Focus::Ringed && !drop_highlight, |row| {
                 row.child(focus_ring(ring, radius))
             });
 
@@ -390,6 +423,45 @@ fn size_bar(kind: Kind, bps: u16, cx: &App) -> impl IntoElement + use<> {
         .bg(bar_color)
 }
 
+fn render_name_slot(
+    name: SharedString,
+    rename_input: Option<Entity<InputState>>,
+    current: bool,
+    foreground: Hsla,
+) -> gpui_kit::AnyElement {
+    if let Some(input) = rename_input {
+        div()
+            .id("inline-rename-slot")
+            .flex_1()
+            .min_w_0()
+            .key_context(crate::keys::INLINE_RENAME)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                Input::new(&input)
+                    .id("inline-rename-input")
+                    .xsmall()
+                    .h(px(22.))
+                    .w_full(),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .pl_0p5()
+            .truncate()
+            .text_sm()
+            .line_height(rems(1.))
+            .when(current, |label| label.font_weight(FontWeight::MEDIUM))
+            .text_color(foreground)
+            .child(name)
+            .into_any_element()
+    }
+}
+
 fn focus_ring(ring: Hsla, radius: Pixels) -> impl IntoElement {
     div()
         .id("ring")
@@ -402,6 +474,21 @@ fn focus_ring(ring: Hsla, radius: Pixels) -> impl IntoElement {
         .rounded(radius)
         .border_2()
         .border_color(ring)
+}
+
+fn drop_folder_highlight(primary: Hsla, radius: Pixels) -> impl IntoElement {
+    div()
+        .id("drop-folder-target")
+        .test_support()
+        .absolute()
+        .top(px(1.))
+        .bottom(px(1.))
+        .left(RING_INSET)
+        .right(RING_INSET)
+        .rounded(radius)
+        .bg(primary.opacity(0.14))
+        .border_2()
+        .border_color(primary)
 }
 
 /// How far to move the 12 px Type and Size text down so it sits on the
@@ -448,8 +535,9 @@ impl TreeRow {
         let muted_foreground = theme.muted_foreground;
         let current = self.current;
         let cut = self.cut;
+        let rename_input = self.rename_input.clone();
         let ext = self.ext.clone();
-        let remove = self.removable.then(|| self.remove_button(cx));
+        let remove = (self.removable && rename_input.is_none()).then(|| self.remove_button(cx));
 
         // 4 px here + 4 px on the outer row = 8 px, matching `columns::line`.
         h_flex()
@@ -482,18 +570,12 @@ impl TreeRow {
                             .gap_1()
                             .when(cut == CutState::Cut, |el| el.opacity(0.45))
                             .child(self.icon(cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .pl_0p5()
-                                    .truncate()
-                                    .text_sm()
-                                    .line_height(rems(1.))
-                                    .when(current, |name| name.font_weight(FontWeight::MEDIUM))
-                                    .text_color(theme.foreground)
-                                    .child(self.name),
-                            ),
+                            .child(render_name_slot(
+                                self.name,
+                                rename_input,
+                                current,
+                                theme.foreground,
+                            )),
                     ),
             )
             .when(columns.extension, |line| {
