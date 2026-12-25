@@ -149,7 +149,7 @@ impl AppView {
                     cx,
                 );
             }
-            FileOpRequest::MoveTo(paths) => Self::open_move_to_dialog(paths.clone(), window, cx),
+            FileOpRequest::MoveTo(paths) => self.open_move_dialog(paths.clone(), window, cx),
             FileOpRequest::Trash(paths) => self.start_trash(paths.clone(), window, cx),
             FileOpRequest::Rename(path) => self.start_rename(path, window, cx),
             FileOpRequest::CommitRename { path, new_name } => {
@@ -205,32 +205,8 @@ impl AppView {
         }
         let targets = self.action_targets(false, window, cx);
         if !targets.is_empty() {
-            Self::open_move_to_dialog(targets, window, cx);
+            self.open_move_dialog(targets, window, cx);
         }
-    }
-
-    fn open_move_to_dialog(sources: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if sources.is_empty() {
-            return;
-        }
-        let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Move".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picker.await else {
-                return;
-            };
-            let Some(dest_dir) = paths.into_iter().next() else {
-                return;
-            };
-            let _alive = this.update_in(cx, |_, window, cx| {
-                Self::start_transfer(sources, dest_dir, true, false, window, cx);
-            });
-        })
-        .detach();
     }
 
     fn action_move_to_trash(
@@ -517,7 +493,7 @@ impl AppView {
         Self::start_transfer(sources, dest_dir, is_move, clear_after, window, cx);
     }
 
-    fn start_transfer(
+    pub(super) fn start_transfer(
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
         is_move: bool,

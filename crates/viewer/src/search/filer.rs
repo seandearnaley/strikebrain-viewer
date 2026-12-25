@@ -41,10 +41,6 @@ pub(crate) struct FilerOutcome {
     pub missing_sources: Vec<PathBuf>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the Move to… dialog in STR-146")
-)]
 pub(crate) fn collect_candidate_dirs(tree: &Tree, sources: &[PathBuf]) -> Vec<CandidateDir> {
     let shared_parent = common_immediate_parent(sources);
     let mut out = Vec::new();
@@ -207,10 +203,6 @@ impl DirAccum {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the Move to… dialog in STR-146")
-)]
 pub(crate) fn rank_from_slabs(
     sources: &[PathBuf],
     candidates: &[CandidateDir],
@@ -386,7 +378,6 @@ fn build_source_query(
     (Some(pooled), analyzed, missing)
 }
 
-#[expect(dead_code, reason = "wired into the Move to… dialog in STR-146")]
 pub(crate) fn encode_unindexed_sources(
     store: &Path,
     settings: SearchSettings,
@@ -420,10 +411,6 @@ pub(crate) fn encode_unindexed_sources(
     encoded
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the Move to… dialog in STR-146")
-)]
 pub(crate) fn fuzzy_filter_dirs(
     query: &str,
     candidates: &[CandidateDir],

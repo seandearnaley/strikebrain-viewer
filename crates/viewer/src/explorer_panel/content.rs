@@ -345,6 +345,14 @@ impl ExplorerPanel {
         self.content.search_settings
     }
 
+    pub(crate) fn search_store(&self) -> Option<PathBuf> {
+        self.content.store.clone()
+    }
+
+    pub(crate) const fn has_installed_model(&self) -> bool {
+        self.content.store.is_some() && self.content.installed
+    }
+
     pub(in crate::explorer_panel) const fn has_index_model(&self) -> bool {
         self.content.store.is_some() && self.content.installed
     }

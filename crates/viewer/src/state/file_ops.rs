@@ -58,10 +58,18 @@ impl AppState {
         self.undo_stack.peek_label()
     }
 
-    #[expect(dead_code, reason = "read by the Move to… dialog in STR-146")]
     #[must_use]
     pub(crate) fn recent_move_destinations(&self) -> &[PathBuf] {
         &self.recent_move_destinations
+    }
+
+    #[must_use]
+    pub(crate) fn open_folder_roots(&self) -> Vec<PathBuf> {
+        self.folders
+            .iter()
+            .filter(|folder| !folder.file)
+            .map(|folder| folder.path.clone())
+            .collect()
     }
 
     pub(crate) fn record_move_destination(&mut self, dest: PathBuf) {
