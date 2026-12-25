@@ -1736,6 +1736,7 @@ fn main() {
         ));
 
         file_ops_shots(&dir, mode, suffix, &mut written);
+        index_management_shots(&dir, mode, suffix, &mut written);
     }
 
     for path in written {
@@ -1803,6 +1804,181 @@ fn file_ops_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut Vec<P
         mode,
         dir,
         &format!("inline-rename-{suffix}"),
+    ));
+}
+
+fn seed_shot_index_db(indexes: &Path, root: &Path, count: usize, fails: &[(&str, i64, &str)]) {
+    use sha2::Digest as _;
+    let key = hex::encode(sha2::Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let db = rusqlite::Connection::open(indexes.join(format!("{key}.sqlite"))).expect("db");
+    db.execute_batch(
+        "CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+             media_kind INTEGER NOT NULL, audio_vec INTEGER NOT NULL, vision_tokens INTEGER,
+             vectors BLOB NOT NULL, spans_ms BLOB) WITHOUT ROWID;
+         CREATE TABLE failed_files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+             media_kind INTEGER NOT NULL, reason TEXT NOT NULL, app_version TEXT NOT NULL) WITHOUT ROWID;
+         CREATE TABLE index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+         CREATE TABLE source(id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+    )
+    .expect("schema");
+    db.execute(
+        "INSERT INTO source VALUES(1, ?)",
+        [root.to_string_lossy().as_ref()],
+    )
+    .expect("source");
+    let zeros = vec![0_u8; 512];
+    for i in 0..count {
+        db.execute(
+            "INSERT INTO files VALUES(?, 1024, 1, 1, 0, NULL, ?, NULL)",
+            rusqlite::params![format!("item_{i}.png"), &zeros],
+        )
+        .expect("file");
+    }
+    for &(rel, kind, reason) in fails {
+        db.execute(
+            "INSERT INTO failed_files VALUES(?, 1024, 1, ?, ?, ?)",
+            rusqlite::params![rel, kind, reason, env!("CARGO_PKG_VERSION")],
+        )
+        .expect("fail");
+    }
+}
+
+fn install_shot_model_pack(store: &Path) -> PathBuf {
+    let model_dir = store.join("gguf-q8-6ea3e3a3");
+    std::fs::create_dir_all(&model_dir).expect("model dir");
+    std::fs::File::create(model_dir.join("embeddinggemma-2-Q8_0.gguf"))
+        .expect("sparse model")
+        .set_len(309_855_456)
+        .expect("size");
+    let media_dir = store.join("gguf-mmproj-q8-6ea3e3a3");
+    std::fs::create_dir_all(&media_dir).expect("media dir");
+    std::fs::File::create(media_dir.join("mmproj-embeddinggemma-2-Q8_0.gguf"))
+        .expect("sparse media")
+        .set_len(554_821_056)
+        .expect("size");
+    let profile = viewer::ModelProfile::BalancedQ8;
+    let revision: String = profile.revision().chars().take(8).collect();
+    let indexes = store.join(format!("indexes/gguf-{}-{revision}-256-v4", profile.id()));
+    std::fs::create_dir_all(&indexes).expect("indexes dir");
+    indexes
+}
+
+const DOWNLOADS_SHOT_FAILURES: &[(&str, i64, &str)] = &[
+    ("locked_notes.md", 0, "Permission denied (os error 13)"),
+    (
+        "Diagrams/diagram (1).png",
+        1,
+        "Identify image format: The image format could not be determined",
+    ),
+    (
+        "Diagrams/diagram (2).png",
+        1,
+        "Identify image format: The image format could not be determined",
+    ),
+    (
+        "Audio/Virus Classic.tiff",
+        1,
+        "The encoder or decoder for Tiff does not support the color type `Unknown(0)`",
+    ),
+    (
+        "Videos/clip_5.mp4",
+        3,
+        "probe video container: no suitable format reader found",
+    ),
+    (
+        "Videos/clip_6.mp4",
+        3,
+        "probe video container: no suitable format reader found",
+    ),
+];
+
+fn index_management_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut Vec<PathBuf>) {
+    let store = tempfile::tempdir().expect("temp index store");
+    let indexes = install_shot_model_pack(store.path());
+
+    let (_art_dir, art) = folder(
+        "art",
+        &[
+            ("CLASSIC/SteamLibrary/sprite.png", "png"),
+            ("CLASSIC/STABLE_WORK/render_001.png", "png"),
+            ("CLASSIC/STABLE_WORK/render_001_settings.txt", "prompt"),
+        ],
+    );
+    let art = explorer::canonical(&art).expect("art exists");
+    let (_dl_dir, downloads) = folder(
+        "Downloads",
+        &[
+            ("Diagrams/diagram (1).png", "bad"),
+            ("Diagrams/diagram (2).png", "bad"),
+            ("Audio/Virus Classic.tiff", "bad"),
+            ("Videos/clip_5.mp4", "bad"),
+            ("Videos/clip_6.mp4", "bad"),
+            ("locked_notes.md", "secret"),
+        ],
+    );
+    let downloads = explorer::canonical(&downloads).expect("downloads exists");
+    let (_desk_dir, desktop) = folder("Desktop", &[("notes.md", "# Notes")]);
+    let desktop = explorer::canonical(&desktop).expect("desktop exists");
+
+    seed_shot_index_db(&indexes, &art, 420, &[]);
+    seed_shot_index_db(&indexes, &downloads, 180, DOWNLOADS_SHOT_FAILURES);
+    seed_shot_index_db(&indexes, &desktop, 33, &[]);
+
+    let mut policies = std::collections::BTreeMap::new();
+    policies.insert(
+        art.clone(),
+        viewer::FolderIndexPolicy {
+            enabled: true,
+            images: true,
+            audio: false,
+            video: true,
+            text: false,
+            excluded_subfolders: vec!["CLASSIC/SteamLibrary".into()],
+        },
+    );
+    policies.insert(
+        downloads.clone(),
+        viewer::FolderIndexPolicy {
+            enabled: false,
+            ..viewer::FolderIndexPolicy::default()
+        },
+    );
+
+    let mut cx = context();
+    let (handle, _) = open_with(
+        &mut cx,
+        Launch::Folders(vec![art, downloads, desktop]),
+        size(px(1000.), px(640.)),
+        Session {
+            search_dir: Some(store.path().to_owned()),
+            indexing_paused: true,
+            folder_index_policies: policies,
+            ..Session::default()
+        },
+    );
+    cx.update_window(handle, |_, window, cx| window.click("index-settings", cx))
+        .expect("open index settings on Folders tab");
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("index-settings-folders-{suffix}"),
+    ));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .within("index-settings-tabs")
+            .click(ElementId::from(1usize), cx);
+    })
+    .expect("open Issues tab");
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("index-settings-issues-{suffix}"),
     ));
 }
 

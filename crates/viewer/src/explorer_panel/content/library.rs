@@ -683,6 +683,9 @@ impl ExplorerPanel {
             task.await;
             let _alive = this.update(cx, |this, cx| {
                 this.retry_folder(&retry_root, cx);
+                if this.content.settings.is_some() {
+                    this.storage_operation(None, cx);
+                }
             });
         })
         .detach();

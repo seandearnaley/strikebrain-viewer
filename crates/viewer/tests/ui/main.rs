@@ -19,6 +19,7 @@ mod folders;
 mod gallery;
 mod header;
 mod history;
+mod index_settings;
 mod keyboard;
 mod launch;
 mod layout;

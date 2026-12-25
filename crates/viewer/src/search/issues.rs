@@ -27,13 +27,6 @@ pub(crate) enum IssueSeverity {
 }
 
 impl IssueSeverity {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by Index Settings Issues tab in STR-142/STR-143"
-        )
-    )]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Error => "Error",
@@ -56,13 +49,6 @@ pub(crate) enum IssueCategory {
 }
 
 impl IssueCategory {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by Index Settings Issues tab in STR-142/STR-143"
-        )
-    )]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::ReadError => "Read error",
@@ -79,13 +65,6 @@ impl IssueCategory {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "constructed by read_issues for STR-143 Issues tab"
-    )
-)]
 pub(crate) struct IndexIssue {
     pub(crate) root: PathBuf,
     pub(crate) rel_path: String,
@@ -251,10 +230,6 @@ pub(crate) fn classify_issue(
 }
 
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by SQLite read_issues for STR-143")
-)]
 pub(crate) fn build_issue(
     root: &Path,
     rel_path: String,
@@ -275,10 +250,6 @@ pub(crate) fn build_issue(
 }
 
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Copy Report in STR-143 Issues tab")
-)]
 pub(crate) fn format_issue_report(issues: &[IndexIssue]) -> String {
     let mut out = String::new();
     for issue in issues {

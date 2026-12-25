@@ -17,7 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, Role, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, Window, div, px,
+    Styled as _, Subscription, TestSupportExt as _, UniformListScrollHandle, Window, div, px,
 };
 
 use super::ExplorerPanel;
@@ -98,6 +98,7 @@ pub(super) struct Storage {
     media_verify: VerifyState,
     media_partial: u64,
     indexes: Vec<search::StoredIndex>,
+    pub(super) issues: Vec<search::issues::IndexIssue>,
     log: Option<PathBuf>,
     thumbnails: Option<u64>,
 }
@@ -121,6 +122,7 @@ impl Storage {
             media_verify: VerifyState::Idle,
             media_partial: search::media_partial_bytes(dir, profile)?,
             indexes: search::catalog(dir, profile)?,
+            issues: search::read_all_issues(dir, profile).unwrap_or_default(),
             thumbnails: thumb_dir.map(disk_cache::disk_usage),
         })
     }
@@ -131,6 +133,7 @@ impl Storage {
 /// settings switches, and indexing progress complete without reopening the overlay.
 struct IndexSettingsView {
     panel: Entity<ExplorerPanel>,
+    issues_scroll: UniformListScrollHandle,
     _observe: Subscription,
 }
 
@@ -139,6 +142,7 @@ impl IndexSettingsView {
         let observe = cx.observe(&panel, |_, _, cx| cx.notify());
         Self {
             panel,
+            issues_scroll: UniformListScrollHandle::new(),
             _observe: observe,
         }
     }
@@ -151,7 +155,7 @@ impl Render for IndexSettingsView {
         let this = panel.read(cx);
         match this.content.settings.as_ref() {
             Some(Settings::Storage(storage)) => {
-                this.storage_controls(&panel, storage, body_height, cx)
+                this.storage_controls(&panel, storage, body_height, &self.issues_scroll, cx)
             }
             Some(Settings::Reading) | None => v_flex()
                 .id("search-storage")
@@ -253,7 +257,47 @@ impl ExplorerPanel {
     ) {
         self.content.settings_tab = Some(SettingsTab::Issues);
         self.content.issues_folder_filter = root;
+        self.content.issues_category_filter = None;
         cx.notify();
+    }
+
+    pub(super) fn set_issues_severity(
+        &mut self,
+        severity: Option<search::issues::IssueSeverity>,
+        cx: &mut Context<Self>,
+    ) {
+        self.content.issues_severity_filter = severity;
+        self.content.issues_category_filter = None;
+        cx.notify();
+    }
+
+    pub(super) fn set_issues_category(
+        &mut self,
+        category: Option<search::issues::IssueCategory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.content.issues_category_filter = category;
+        cx.notify();
+    }
+
+    pub(super) fn clear_issue_filters(&mut self, cx: &mut Context<Self>) {
+        self.content.issues_folder_filter = None;
+        self.content.issues_severity_filter = None;
+        self.content.issues_category_filter = None;
+        cx.notify();
+    }
+
+    pub(super) fn open_issue_in_stage(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_settings(cx);
+        window.close_dialog(cx);
+        self.state.update(cx, |state, cx| {
+            state.open_search_hit(path, None, None, None, false, cx);
+        });
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -262,6 +306,8 @@ impl ExplorerPanel {
         self.content.settings_tab = None;
         self.content.initial_settings_tab = None;
         self.content.issues_folder_filter = None;
+        self.content.issues_severity_filter = None;
+        self.content.issues_category_filter = None;
         cx.notify();
     }
 
@@ -561,6 +607,7 @@ impl ExplorerPanel {
         panel: &Entity<Self>,
         storage: &Storage,
         body_height: Pixels,
+        issues_scroll: &UniformListScrollHandle,
         cx: &App,
     ) -> AnyElement {
         let installed = storage.model == ModelStatus::Installed;
@@ -619,9 +666,7 @@ impl ExplorerPanel {
 
         let body = match active_tab {
             SettingsTab::Folders => self.render_folders_tab(panel, &storage.indexes, installed, cx),
-            SettingsTab::Issues => {
-                self.render_issues_summary_tab(panel, &storage.indexes, installed, cx)
-            }
+            SettingsTab::Issues => self.render_issues_tab(panel, storage, issues_scroll, cx),
             SettingsTab::Model => self.render_model_tab(panel, storage, cx),
         };
 

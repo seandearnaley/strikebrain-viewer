@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as Icons;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
@@ -549,117 +550,13 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
-    pub(in crate::explorer_panel::content) fn render_issues_summary_tab(
-        &self,
-        panel: &Entity<Self>,
-        indexes: &[StoredIndex],
-        installed: bool,
-        cx: &App,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let filter = self.content.issues_folder_filter.as_deref();
-        let mut stored: BTreeMap<&Path, &StoredIndex> = indexes
+    pub(in crate::explorer_panel::content) fn folder_pass_errors(&self) -> Vec<(PathBuf, String)> {
+        self.content
+            .library
+            .sources
             .iter()
-            .map(|entry| (Path::new(&entry.label), entry))
-            .collect();
-
-        let mut cards = Vec::new();
-        if installed {
-            for (i, source) in self.content.library.sources.iter().enumerate() {
-                let stored_entry = stored.remove(source.root.as_path());
-                if filter.is_some_and(|f| f != source.root.as_path()) {
-                    continue;
-                }
-                let summary = source_issue_summary(source, stored_entry);
-                if summary.is_empty() {
-                    continue;
-                }
-                cards.push(render_issue_folder_summary_card(
-                    panel,
-                    i,
-                    &source.root,
-                    summary,
-                    source.error.as_deref(),
-                    source.counts.as_ref().map(|r| r.details.as_slice()),
-                    cx,
-                ));
-            }
-        }
-        for (i, (root, entry)) in stored.into_iter().enumerate() {
-            if filter.is_some_and(|f| f != root) || entry.issue_summary.is_empty() {
-                continue;
-            }
-            cards.push(render_issue_folder_summary_card(
-                panel,
-                1000 + i,
-                root,
-                entry.issue_summary,
-                None,
-                None,
-                cx,
-            ));
-        }
-
-        let mut root_col = v_flex().size_full().min_h_0().gap_2p5();
-        if let Some(filtered) = filter {
-            let folder_name = filtered
-                .file_name()
-                .unwrap_or(filtered.as_os_str())
-                .to_string_lossy()
-                .into_owned();
-            let clear_panel = panel.clone();
-            root_col = root_col.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Filtered to {folder_name}")),
-                    )
-                    .child(
-                        Button::new("issues-clear-filter")
-                            .xsmall()
-                            .ghost()
-                            .label("Show All Folders")
-                            .on_click(move |_, _, cx| {
-                                clear_panel.update(cx, |this, cx| this.open_issues_for(None, cx));
-                            }),
-                    ),
-            );
-        }
-
-        if cards.is_empty() {
-            return root_col
-                .child(
-                    v_flex()
-                        .id("index-issues-empty")
-                        .test_support()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("No indexing issues"),
-                )
-                .into_any_element();
-        }
-
-        root_col
-            .child(
-                v_flex()
-                    .id("index-issues-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .pr_1()
-                    .gap_2()
-                    .children(cards),
-            )
-            .into_any_element()
+            .filter_map(|s| Some((s.root.clone(), s.error.clone()?)))
+            .collect()
     }
 
     fn retry_source_button(panel: &Entity<Self>, index: usize, path: &Path) -> Button {
@@ -755,22 +652,23 @@ fn render_modality_row(
         (MediaKind::Video, "Video", "folder-kind-video"),
         (MediaKind::Text, "Text", "folder-kind-text"),
     ];
-    let buttons = specs.into_iter().map(|(kind, label, id_prefix)| {
+    let checks = specs.into_iter().map(|(kind, label, id_prefix)| {
         let active = policy.includes_kind(kind);
         let toggle_panel = panel.clone();
         let toggle_root = root.to_path_buf();
-        let mut btn = Button::new((id_prefix, folder_index))
+        let mut box_ = Checkbox::new((id_prefix, folder_index))
+            .xsmall()
             .label(label)
-            .selected(active)
-            .on_click(move |_, _, cx| {
+            .checked(active)
+            .on_change(move |checked, _, cx| {
                 toggle_panel.update(cx, |this, cx| {
-                    this.set_folder_kind(&toggle_root, kind, !active, cx);
+                    this.set_folder_kind(&toggle_root, kind, *checked, cx);
                 });
             });
         if kind != MediaKind::Text && !global_media_enabled {
-            btn = btn.tooltip("Media indexing is off in Model & Cache");
+            box_ = box_.tooltip("Media indexing is off in Model & Cache");
         }
-        btn
+        box_
     });
 
     h_flex()
@@ -781,7 +679,7 @@ fn render_modality_row(
         .child(
             h_flex()
                 .items_center()
-                .gap_2()
+                .gap_3()
                 .child(
                     div()
                         .text_xs()
@@ -789,11 +687,11 @@ fn render_modality_row(
                         .child("Include"),
                 )
                 .child(
-                    ButtonGroup::new(("folder-kinds", folder_index))
-                        .xsmall()
-                        .outline()
-                        .multiple(true)
-                        .children(buttons),
+                    h_flex()
+                        .id(("folder-kinds", folder_index))
+                        .items_center()
+                        .gap_3()
+                        .children(checks),
                 ),
         )
         .when(quiet_excluded > 0, |row| {
@@ -884,107 +782,6 @@ fn render_issue_pill(
         })
         .child(text)
         .into_any_element()
-}
-
-fn render_issue_folder_summary_card(
-    panel: &Entity<ExplorerPanel>,
-    index: usize,
-    root: &Path,
-    summary: FolderIssueSummary,
-    folder_error: Option<&str>,
-    live_details: Option<&[String]>,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let name = root
-        .file_name()
-        .unwrap_or(root.as_os_str())
-        .to_string_lossy()
-        .into_owned();
-    let badge_color = if summary.errors > 0 {
-        theme.danger
-    } else {
-        theme.warning
-    };
-    let retry_panel = panel.clone();
-    let retry_root = root.to_path_buf();
-    let mut card = v_flex()
-        .w_full()
-        .p_3()
-        .gap_2()
-        .rounded(theme.radius_lg)
-        .bg(theme.secondary)
-        .border_1()
-        .border_color(theme.border)
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            Icon::new(Icons::Folder)
-                                .small()
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(badge_color.opacity(0.12))
-                                .text_xs()
-                                .font_features(TABULAR_FIGURES.clone())
-                                .text_color(badge_color)
-                                .child(format_issue_badge_text(summary)),
-                        ),
-                )
-                .child(
-                    Button::new(("issues-retry", index))
-                        .xsmall()
-                        .outline()
-                        .icon(Icons::RefreshCw)
-                        .label("Retry")
-                        .on_click(move |_, _, cx| {
-                            retry_panel.update(cx, |this, cx| {
-                                this.retry_folder_issues(&retry_root, cx);
-                            });
-                        }),
-                ),
-        );
-    if let Some(err) = folder_error {
-        card = card.child(
-            div()
-                .text_xs()
-                .text_color(theme.danger)
-                .child(err.to_owned()),
-        );
-    }
-    if let Some(details) = live_details {
-        for detail in details {
-            card = card.child(
-                div()
-                    .truncate()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(detail.clone()),
-            );
-        }
-    }
-    card.into_any_element()
 }
 
 fn format_issue_badge_text(summary: FolderIssueSummary) -> String {
