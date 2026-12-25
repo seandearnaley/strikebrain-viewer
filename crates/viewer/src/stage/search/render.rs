@@ -2313,7 +2313,7 @@ fn build_hit_context_menu(
             crate::context_menu::IndexMenuActions::default(),
             cx,
         ),
-        None => crate::context_menu::build_path_menu(menu, state, path.to_path_buf()),
+        None => crate::context_menu::build_path_menu(menu, state, path.to_path_buf(), cx),
     };
     append_steering_menu_items(menu, search, path)
 }

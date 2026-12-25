@@ -18,7 +18,6 @@ const TOP3_WEIGHT: f32 = 0.45;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CandidateDir {
     pub abs_path: PathBuf,
-    pub root: PathBuf,
     pub name: String,
     pub parent_display: String,
     pub search_text: String,
@@ -28,6 +27,7 @@ pub(crate) struct CandidateDir {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DestinationSuggestion {
     pub dir_index: usize,
+    #[cfg(test)]
     pub score: f32,
     pub display_percent: u8,
     pub indexed_files: usize,
@@ -37,13 +37,16 @@ pub(crate) struct DestinationSuggestion {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FilerOutcome {
     pub suggestions: Vec<DestinationSuggestion>,
+    #[cfg(test)]
     pub analyzed_sources: usize,
     pub missing_sources: Vec<PathBuf>,
 }
 
 pub(crate) fn collect_candidate_dirs(tree: &Tree, sources: &[PathBuf]) -> Vec<CandidateDir> {
     let shared_parent = common_immediate_parent(sources);
+    let source_set: HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
     let mut out = Vec::new();
+    let mut seen_dirs = HashSet::new();
     if tree.is_joined() {
         for &top in tree.children(NodeId::ROOT) {
             if tree.kind(top) != Kind::Dir {
@@ -57,10 +60,10 @@ pub(crate) fn collect_candidate_dirs(tree: &Tree, sources: &[PathBuf]) -> Vec<Ca
                 tree,
                 top,
                 top,
-                &root,
                 tree.name(top),
-                sources,
+                &source_set,
                 shared_parent,
+                &mut seen_dirs,
                 &mut out,
             );
         }
@@ -71,10 +74,10 @@ pub(crate) fn collect_candidate_dirs(tree: &Tree, sources: &[PathBuf]) -> Vec<Ca
                 tree,
                 NodeId::ROOT,
                 NodeId::ROOT,
-                &root,
                 tree.name(NodeId::ROOT),
-                sources,
+                &source_set,
                 shared_parent,
+                &mut seen_dirs,
                 &mut out,
             );
         }
@@ -84,23 +87,23 @@ pub(crate) fn collect_candidate_dirs(tree: &Tree, sources: &[PathBuf]) -> Vec<Ca
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive tree walk tracks root path, root display name, exclusions, and output buffer"
+    reason = "recursive tree walk tracks root display name, exclusions, deduplication set, and output buffer"
 )]
 fn collect_subtree(
     tree: &Tree,
     top: NodeId<'_>,
     node: NodeId<'_>,
-    root: &Path,
     root_name: &str,
-    sources: &[PathBuf],
+    source_set: &HashSet<&Path>,
     shared_parent: Option<&Path>,
+    seen_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<CandidateDir>,
 ) {
     let abs_path = tree.abs_path(node);
-    if is_blocked_destination(&abs_path, sources) {
+    if is_blocked_destination(&abs_path, source_set) {
         return;
     }
-    if shared_parent != Some(abs_path.as_path()) {
+    if shared_parent != Some(abs_path.as_path()) && seen_dirs.insert(abs_path.clone()) {
         let name = tree.name(node).to_owned();
         let (parent_display, search_text) = if node == top {
             let parent = abs_path
@@ -123,7 +126,6 @@ fn collect_subtree(
             .count();
         out.push(CandidateDir {
             abs_path,
-            root: root.to_path_buf(),
             name,
             parent_display,
             search_text,
@@ -136,10 +138,10 @@ fn collect_subtree(
                 tree,
                 top,
                 child,
-                root,
                 root_name,
-                sources,
+                source_set,
                 shared_parent,
+                seen_dirs,
                 out,
             );
         }
@@ -154,10 +156,9 @@ fn common_immediate_parent(sources: &[PathBuf]) -> Option<&Path> {
         .then_some(first)
 }
 
-fn is_blocked_destination(dest: &Path, sources: &[PathBuf]) -> bool {
-    sources
-        .iter()
-        .any(|src| dest == src.as_path() || dest.starts_with(src))
+fn is_blocked_destination(dest: &Path, source_set: &HashSet<&Path>) -> bool {
+    dest.ancestors()
+        .any(|ancestor| source_set.contains(ancestor))
 }
 
 struct DirAccum {
@@ -212,6 +213,7 @@ pub(crate) fn rank_from_slabs(
     if sources.is_empty() || candidates.is_empty() || slabs.is_empty() {
         return FilerOutcome {
             suggestions: Vec::new(),
+            #[cfg(test)]
             analyzed_sources: 0,
             missing_sources: sources.to_vec(),
         };
@@ -219,9 +221,12 @@ pub(crate) fn rank_from_slabs(
 
     let (query_vec, analyzed_sources, missing_sources) =
         build_source_query(sources, slabs, extra_source_vecs);
+    #[cfg(not(test))]
+    let _ = analyzed_sources;
     let Some(query_vec) = query_vec else {
         return FilerOutcome {
             suggestions: Vec::new(),
+            #[cfg(test)]
             analyzed_sources: 0,
             missing_sources,
         };
@@ -238,7 +243,7 @@ pub(crate) fn rank_from_slabs(
     for slab_lock in slabs {
         let slab = slab_lock.read().unwrap_or_else(PoisonError::into_inner);
         slab.visit_centroids(|path, _kind, centroid| {
-            if is_source_path(path, &source_set, sources) {
+            if is_source_path(path, &source_set) {
                 return;
             }
             let Some(parent) = path.parent() else {
@@ -282,6 +287,7 @@ pub(crate) fn rank_from_slabs(
                 rank_key,
                 DestinationSuggestion {
                     dir_index,
+                    #[cfg(test)]
                     score,
                     display_percent: honest_percent(score),
                     indexed_files: acc.count,
@@ -305,6 +311,7 @@ pub(crate) fn rank_from_slabs(
 
     FilerOutcome {
         suggestions: ranked.into_iter().map(|(_, s)| s).collect(),
+        #[cfg(test)]
         analyzed_sources,
         missing_sources,
     }
@@ -346,12 +353,16 @@ fn build_source_query(
 
     let mut missing = Vec::new();
     if !unresolved_indices.is_empty() {
+        let unresolved_map: HashMap<&Path, usize> = unresolved_indices
+            .iter()
+            .map(|&ix| (sources[ix].as_path(), ix))
+            .collect();
         let mut dir_sums: HashMap<usize, ([f32; WIDTH], usize)> = HashMap::new();
         for slab_lock in slabs {
             let slab = slab_lock.read().unwrap_or_else(PoisonError::into_inner);
             slab.visit_centroids(|path, _kind, centroid| {
-                for &ix in &unresolved_indices {
-                    if path.starts_with(&sources[ix]) {
+                for ancestor in path.ancestors() {
+                    if let Some(&ix) = unresolved_map.get(ancestor) {
                         let entry = dir_sums.entry(ix).or_insert(([0.0; WIDTH], 0));
                         add_vec(&mut entry.0, centroid);
                         entry.1 += 1;
@@ -455,8 +466,9 @@ pub(crate) fn fuzzy_filter_dirs(
     matches.into_iter().map(|(_, _, _, ix)| ix).collect()
 }
 
-fn is_source_path(path: &Path, source_set: &HashSet<&Path>, sources: &[PathBuf]) -> bool {
-    source_set.contains(path) || sources.iter().any(|src| path.starts_with(src))
+fn is_source_path(path: &Path, source_set: &HashSet<&Path>) -> bool {
+    path.ancestors()
+        .any(|ancestor| source_set.contains(ancestor))
 }
 
 fn unit_from_packed(raw: &[f32]) -> Option<[f32; WIDTH]> {
@@ -531,7 +543,6 @@ mod tests {
         let name = abs_path.file_name().unwrap().to_string_lossy().into_owned();
         CandidateDir {
             abs_path,
-            root: root.to_path_buf(),
             name: name.clone(),
             parent_display: "root".to_owned(),
             search_text: format!("{name} {rel}").to_lowercase(),

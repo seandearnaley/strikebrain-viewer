@@ -66,8 +66,8 @@ struct MoveDialogInit {
 }
 
 struct MoveDialogView {
-    sources: Vec<PathBuf>,
-    candidates: Vec<CandidateDir>,
+    sources: Arc<[PathBuf]>,
+    candidates: Arc<[CandidateDir]>,
     recent: Vec<PathBuf>,
     suggestions: Vec<DestinationSuggestion>,
     score_by_dir: HashMap<usize, u8>,
@@ -112,8 +112,8 @@ impl MoveDialogView {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let mut view = Self {
-            sources: init.sources,
-            candidates: init.candidates,
+            sources: Arc::from(init.sources),
+            candidates: Arc::from(init.candidates),
             recent: init.recent,
             suggestions: Vec::new(),
             score_by_dir: HashMap::new(),
@@ -160,14 +160,14 @@ impl MoveDialogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sources = self.sources.clone();
-        let candidates = self.candidates.clone();
+        let sources = Arc::clone(&self.sources);
+        let candidates = Arc::clone(&self.candidates);
         let cancel = Arc::clone(&self.cancel);
         cx.spawn_in(window, async move |this, cx| {
             let phase1_store = store.clone();
             let phase1_roots = roots.clone();
-            let phase1_sources = sources.clone();
-            let phase1_cands = candidates.clone();
+            let phase1_sources = Arc::clone(&sources);
+            let phase1_cands = Arc::clone(&candidates);
             let (slabs, outcome) = cx
                 .background_spawn(async move {
                     let slabs: Vec<_> = phase1_roots
@@ -718,10 +718,14 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let state = self.state.read(cx);
+        let sources: Vec<PathBuf> = sources
+            .into_iter()
+            .filter(|path| path.is_absolute() && !state.is_top_level_path(path))
+            .collect();
         if sources.is_empty() {
             return;
         }
-        let state = self.state.read(cx);
         let candidates = state
             .explorer()
             .map_or_default(|ex| collect_candidate_dirs(ex.tree(), &sources));
@@ -741,8 +745,8 @@ impl AppView {
         let view_choose = cx.weak_entity();
         let sources_choose = sources.clone();
         let on_choose: ChooseDestFn = Rc::new(move |dest_dir, window, cx| {
-            let _alive = view_choose.update(cx, |_, cx| {
-                Self::start_transfer(sources_choose.clone(), dest_dir, true, false, window, cx);
+            let _alive = view_choose.update(cx, |this, cx| {
+                this.start_transfer(sources_choose.clone(), dest_dir, true, false, window, cx);
             });
         });
 
@@ -809,8 +813,8 @@ impl AppView {
             let Some(dest_dir) = paths.into_iter().next() else {
                 return;
             };
-            let _alive = this.update_in(cx, |_, window, cx| {
-                Self::start_transfer(sources, dest_dir, true, false, window, cx);
+            let _alive = this.update_in(cx, |this, window, cx| {
+                this.start_transfer(sources, dest_dir, true, false, window, cx);
             });
         })
         .detach();

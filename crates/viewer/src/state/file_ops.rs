@@ -54,8 +54,14 @@ impl AppState {
     }
 
     #[must_use]
-    pub(crate) fn undo_file_op_label(&self) -> Option<String> {
-        self.undo_stack.peek_label()
+    pub(crate) fn has_non_top_level_selected(&self) -> bool {
+        let Some(explorer) = self.explorer.as_ref() else {
+            return false;
+        };
+        let tree = explorer.tree();
+        explorer
+            .gallery()
+            .any(|id| !self.is_top_level_path(&tree.abs_path(id)))
     }
 
     #[must_use]
@@ -157,13 +163,29 @@ impl AppState {
         paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) -> bool {
-        let clip = FileClipboard::new(op, paths);
-        if clip.is_empty() {
+        let provisional = FileClipboard::new(op, paths, None);
+        if provisional.is_empty() {
             return false;
         }
         if op == FileClipboardOp::Copy && self.clipboard_backend == ClipboardBackend::System {
-            let _wrote = write_os_clipboard_files(&clip.paths);
+            let _wrote = write_os_clipboard_files(&provisional.paths);
         }
+        let os_snapshot = cx.read_from_clipboard().and_then(|item| {
+            let ext: Vec<PathBuf> = item
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    gpui_kit::ClipboardEntry::ExternalPaths(ext) => {
+                        Some(ext.paths().iter().cloned())
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .filter(|path| path.is_absolute())
+                .collect();
+            (!ext.is_empty()).then_some(ext)
+        });
+        let clip = FileClipboard::new(op, &provisional.paths, os_snapshot);
         self.file_clipboard = Some(clip);
         cx.notify();
         true

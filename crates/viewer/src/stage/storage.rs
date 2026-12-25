@@ -2497,13 +2497,14 @@ fn render_crumb_item(
             .text_xs()
             .text_color(theme.foreground)
             .child(name)
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, _, cx| {
                 crate::context_menu::build_storage_menu(
                     menu,
                     &menu_state,
                     StorageKind::Dir,
                     menu_abs.clone(),
                     None,
+                    cx,
                 )
             })
             .into_any_element()
@@ -2525,13 +2526,14 @@ fn render_crumb_item(
                 });
             })
             .child(name)
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, _, cx| {
                 crate::context_menu::build_storage_menu(
                     menu,
                     &menu_state,
                     StorageKind::Dir,
                     menu_abs.clone(),
                     None,
+                    cx,
                 )
             })
             .into_any_element()

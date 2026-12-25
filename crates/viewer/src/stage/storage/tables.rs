@@ -750,13 +750,14 @@ fn render_top_file_row(
                     metric == SizeMetric::Allocated,
                     cx,
                 ))
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
                     crate::context_menu::build_storage_menu(
                         menu,
                         &menu_state,
                         StorageKind::File,
                         ctx_abs.clone(),
                         Some(open_handler.clone()),
+                        cx,
                     )
                 }),
         )

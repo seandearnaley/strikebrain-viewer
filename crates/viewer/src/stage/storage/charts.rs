@@ -406,13 +406,14 @@ fn render_treemap_tile(
                         tile_text,
                     ))
                 })
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
                     crate::context_menu::build_storage_menu(
                         menu,
                         &menu_state,
                         kind,
                         menu_abs.clone(),
                         open_handler.clone(),
+                        cx,
                     )
                 }),
         )
@@ -958,13 +959,14 @@ fn render_breakdown_row(
                 })
                 .child(pct_cell(pct, cx))
                 .child(size_cell_right(bytes, cx))
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
                     crate::context_menu::build_storage_menu(
                         menu,
                         &menu_state,
                         kind,
                         menu_abs.clone(),
                         open_handler.clone(),
+                        cx,
                     )
                 }),
         )

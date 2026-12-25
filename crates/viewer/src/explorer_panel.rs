@@ -919,7 +919,8 @@ impl ExplorerPanel {
             .on_drop::<DraggedItems>(cx.listener(Self::handle_tree_drop))
             .child(tree)
             .when(selected > 0, |area| {
-                area.child(Self::render_selection_bar(selected, cx))
+                let can_mutate = self.state.read(cx).has_non_top_level_selected();
+                area.child(Self::render_selection_bar(selected, can_mutate, cx))
             })
             .into_any_element()
     }
@@ -982,9 +983,10 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    fn render_selection_bar(selected: usize, cx: &Context<Self>) -> SelectionBar {
+    fn render_selection_bar(selected: usize, can_mutate: bool, cx: &Context<Self>) -> SelectionBar {
         SelectionBar::new(
             selected,
+            can_mutate,
             cx.listener(|_, _, window, cx| {
                 window.dispatch_action(
                     gpui_kit::Action::boxed_clone(&crate::keys::CompareSelected),

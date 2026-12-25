@@ -232,6 +232,8 @@ pub struct AppView {
     update_settings: UpdateSettings,
     /// Active platform file drag over the window (cleared on exit, drop, or presentation).
     external_drag: Option<ExternalDrag>,
+    file_op_running: bool,
+    pending_file_ops: std::collections::VecDeque<file_ops::QueuedFileOp>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -343,6 +345,8 @@ impl AppView {
             updater,
             update_settings,
             external_drag: None,
+            file_op_running: false,
+            pending_file_ops: std::collections::VecDeque::new(),
             _subscriptions: subscriptions,
         };
         view.window = Some(view.place(window, cx));
