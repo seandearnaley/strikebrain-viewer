@@ -2845,7 +2845,7 @@ mod library_tests {
         let locked = root.join("locked.md");
         let empty = root.join(".localized");
         let bin = root.join("sean.streamdeckprofile");
-        let bundle_dir = root.join("Game.app/Contents/Resources");
+        let bundle_dir = root.join("Game.app").join("Contents").join("Resources");
         fs::create_dir_all(&bundle_dir).unwrap();
         let bundle_icon = bundle_dir.join("shortcut.icns");
         for file in [&ok_file, &bad_png, &locked, &empty, &bin, &bundle_icon] {

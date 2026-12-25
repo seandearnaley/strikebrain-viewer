@@ -1325,9 +1325,9 @@ mod tests {
         let profile = settings.profile;
         pack::create_sparse_installed(&store);
         pack::create_sparse_media_for(&store, profile);
-        let kept_img = root.join("art/hero.png");
-        let excluded_txt = root.join("art/hero_settings.txt");
-        let excluded_dir_img = root.join("SteamLibrary/asset.png");
+        let kept_img = root.join("art").join("hero.png");
+        let excluded_txt = root.join("art").join("hero_settings.txt");
+        let excluded_dir_img = root.join("SteamLibrary").join("asset.png");
         std::fs::create_dir_all(kept_img.parent().unwrap()).unwrap();
         std::fs::create_dir_all(excluded_dir_img.parent().unwrap()).unwrap();
         std::fs::write(&kept_img, b"png").unwrap();
