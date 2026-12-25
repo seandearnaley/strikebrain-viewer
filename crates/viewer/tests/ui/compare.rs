@@ -181,8 +181,19 @@ fn audio_compare_switches_ab_playback_with_number_keys_and_exits_on_escape(
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert!(w.find("stage-compare").visible());
+        assert_eq!(w.find("stage-title").label(), Some("Compare"));
         assert_eq!(w.find(("compare-play", 0usize)).label(), Some("Play A"));
         assert_eq!(w.find(("compare-play", 1usize)).label(), Some("Play B"));
+    })
+    .unwrap();
+    assert!(!read(cx, &view, viewer::AppState::can_present));
+    assert!(!read(cx, &view, viewer::AppState::can_toggle_related));
+
+    click(cx, window, ("compare-play", 0usize));
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("compare-play", 0usize)).label(), Some("Playing A"));
     })
     .unwrap();
 
@@ -199,4 +210,15 @@ fn audio_compare_switches_ab_playback_with_number_keys_and_exits_on_escape(
     })
     .unwrap();
     assert!(read(cx, &view, viewer::AppState::shows_gallery));
+
+    dispatch(cx, window, CompareSelected);
+    cx.run_until_parked();
+    let kick_id = node_at(cx, &view, &kick_a);
+    click(cx, window, row(kick_id));
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("stage-compare").is_none());
+    })
+    .unwrap();
 }

@@ -53,7 +53,10 @@ pub(crate) fn resample_mono_to_16k(mono: &[f32], src_rate: u32) -> Result<Vec<f3
     if mono.is_empty() {
         return Ok(Vec::new());
     }
-    ensure!(src_rate > 0, "Audio sample rate is zero");
+    ensure!(
+        (1..=384_000).contains(&src_rate),
+        "Audio sample rate out of supported range: {src_rate} Hz"
+    );
     if src_rate == TARGET_SAMPLE_RATE {
         return Ok(mono.to_vec());
     }

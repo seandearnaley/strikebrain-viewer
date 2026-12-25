@@ -378,49 +378,54 @@ fn lsh_band_key(code: BinaryCode, band: usize) -> usize {
     usize::try_from(combined & LSH_MASK).unwrap_or(0)
 }
 
-fn find_duplicate_pairs_exact(
+fn union_duplicates_exact(
     items: &[CentroidItem],
     indices: &[usize],
     codes: &[BinaryCode],
     use_funnel: bool,
     threshold: f32,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Vec<(usize, usize)> {
+    uf: &mut UnionFind,
+) {
     let m = indices.len();
     let max_hamming = 72_u32;
     let workers = graph_worker_count(m);
     if workers <= 1 {
-        let mut pairs = Vec::new();
         for a in (0..m).take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed)) {
             let va = &items[indices[a]].centroid;
             for b in (a + 1)..m {
+                if uf.find(a) == uf.find(b) {
+                    continue;
+                }
                 if use_funnel && codes[a].hamming_distance(codes[b]) > max_hamming {
                     continue;
                 }
                 if dot(va, &items[indices[b]].centroid) >= threshold {
-                    pairs.push((a, b));
+                    uf.union(a, b);
                 }
             }
         }
-        return pairs;
+        return;
     }
 
     // Strided round-robin rows keep triangle work evenly balanced across threads.
-    let mut all_pairs = Vec::new();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for w in 0..workers {
             handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
+                let mut local = UnionFind::new(m);
                 let mut a = w;
                 while a < m && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     let va = &items[indices[a]].centroid;
                     for b in (a + 1)..m {
+                        if local.find(a) == local.find(b) {
+                            continue;
+                        }
                         if use_funnel && codes[a].hamming_distance(codes[b]) > max_hamming {
                             continue;
                         }
                         if dot(va, &items[indices[b]].centroid) >= threshold {
-                            local.push((a, b));
+                            local.union(a, b);
                         }
                     }
                     a += workers;
@@ -429,21 +434,26 @@ fn find_duplicate_pairs_exact(
             }));
         }
         for handle in handles {
-            if let Ok(local) = handle.join() {
-                all_pairs.extend(local);
+            if let Ok(mut local) = handle.join() {
+                for i in 0..m {
+                    let root = local.find(i);
+                    if root != i {
+                        uf.union(i, root);
+                    }
+                }
             }
         }
     });
-    all_pairs
 }
 
-fn find_duplicate_pairs_lsh(
+fn union_duplicates_lsh(
     items: &[CentroidItem],
     indices: &[usize],
     codes: &[BinaryCode],
     threshold: f32,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Vec<(usize, usize)> {
+    uf: &mut UnionFind,
+) {
     let m = indices.len();
     let max_hamming = 72_u32;
     let mut tables: Vec<Vec<Vec<u32>>> = (0..LSH_BANDS)
@@ -458,12 +468,11 @@ fn find_duplicate_pairs_lsh(
 
     let workers = graph_worker_count(m);
     let tables_ref = &tables;
-    let mut all_pairs = Vec::new();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for w in 0..workers {
             handles.push(scope.spawn(move || {
-                let mut local_pairs = Vec::new();
+                let mut local = UnionFind::new(m);
                 let mut seen_epoch = vec![0_u32; m];
                 let mut epoch = 0_u32;
                 let mut a = w;
@@ -482,26 +491,33 @@ fn find_duplicate_pairs_lsh(
                                 continue;
                             }
                             seen_epoch[b] = epoch;
+                            if local.find(a) == local.find(b) {
+                                continue;
+                            }
                             if ca.hamming_distance(codes[b]) > max_hamming {
                                 continue;
                             }
                             if dot(va, &items[indices[b]].centroid) >= threshold {
-                                local_pairs.push((a, b));
+                                local.union(a, b);
                             }
                         }
                     }
                     a += workers;
                 }
-                local_pairs
+                local
             }));
         }
         for handle in handles {
-            if let Ok(local) = handle.join() {
-                all_pairs.extend(local);
+            if let Ok(mut local) = handle.join() {
+                for i in 0..m {
+                    let root = local.find(i);
+                    if root != i {
+                        uf.union(i, root);
+                    }
+                }
             }
         }
     });
-    all_pairs
 }
 
 fn collect_kind_duplicates(
@@ -523,13 +539,12 @@ fn collect_kind_duplicates(
         Vec::new()
     };
 
-    let pairs = if m >= DUPLICATE_LSH_MIN {
-        find_duplicate_pairs_lsh(items, indices, &codes, threshold, cancel)
+    if m >= DUPLICATE_LSH_MIN {
+        union_duplicates_lsh(items, indices, &codes, threshold, cancel, &mut uf);
     } else {
-        find_duplicate_pairs_exact(items, indices, &codes, use_funnel, threshold, cancel)
-    };
-    for (a, b) in pairs {
-        uf.union(a, b);
+        union_duplicates_exact(
+            items, indices, &codes, use_funnel, threshold, cancel, &mut uf,
+        );
     }
 
     let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -1207,23 +1222,55 @@ mod tests {
             .collect();
         let go_on = std::sync::atomic::AtomicBool::new(false);
         let stop = std::sync::atomic::AtomicBool::new(true);
+        let grouped = |uf: &mut UnionFind| -> HashSet<(usize, usize)> {
+            let mut pairs = HashSet::new();
+            for a in 0..items.len() {
+                for b in (a + 1)..items.len() {
+                    if uf.find(a) == uf.find(b) {
+                        pairs.insert((a, b));
+                    }
+                }
+            }
+            pairs
+        };
         for sensitivity in [
             DuplicateSensitivity::Strict,
             DuplicateSensitivity::Balanced,
             DuplicateSensitivity::Broad,
         ] {
             let least = sensitivity.threshold();
-            let alike = find_duplicate_pairs_exact(&items, &indices, &codes, false, least, &go_on);
-            let found = find_duplicate_pairs_lsh(&items, &indices, &codes, least, &go_on);
-            let alike: HashSet<_> = alike.into_iter().collect();
-            let found: HashSet<_> = found.into_iter().collect();
+            let mut uf_exact = UnionFind::new(items.len());
+            let mut uf_lsh = UnionFind::new(items.len());
+            union_duplicates_exact(
+                &items,
+                &indices,
+                &codes,
+                false,
+                least,
+                &go_on,
+                &mut uf_exact,
+            );
+            union_duplicates_lsh(&items, &indices, &codes, least, &go_on, &mut uf_lsh);
+            let alike = grouped(&mut uf_exact);
+            let found = grouped(&mut uf_lsh);
             assert!(alike.len() >= 100, "{sensitivity:?} compares too few pairs");
             assert!(found.is_subset(&alike));
             assert!(found.len() * 100 >= alike.len() * 99);
 
-            let alike = find_duplicate_pairs_exact(&items, &indices, &codes, false, least, &stop);
-            let found = find_duplicate_pairs_lsh(&items, &indices, &codes, least, &stop);
-            assert_eq!((alike, found), (vec![], vec![]));
+            let mut uf_exact_stop = UnionFind::new(items.len());
+            let mut uf_lsh_stop = UnionFind::new(items.len());
+            union_duplicates_exact(
+                &items,
+                &indices,
+                &codes,
+                false,
+                least,
+                &stop,
+                &mut uf_exact_stop,
+            );
+            union_duplicates_lsh(&items, &indices, &codes, least, &stop, &mut uf_lsh_stop);
+            assert!(grouped(&mut uf_exact_stop).is_empty());
+            assert!(grouped(&mut uf_lsh_stop).is_empty());
             assert_eq!(detect_near_duplicates(&items, least, &stop), vec![]);
         }
     }

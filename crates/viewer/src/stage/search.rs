@@ -619,6 +619,18 @@ impl StageSearch {
         cx.notify();
     }
 
+    pub(super) fn reset_metadata_filters(&mut self, cx: &mut Context<Self>) {
+        if self.options.filter_count() == 0 {
+            return;
+        }
+        self.options.size = SizeFilter::Any;
+        self.options.modified = ModifiedFilter::Any;
+        self.options.limit = ResultLimit::default();
+        self.scroll_to_top();
+        self.run_search_with(true, true, cx);
+        cx.notify();
+    }
+
     /// Resets scope, modality, match options, and sort order back to defaults.
     pub(super) fn reset_filters(&mut self, cx: &mut Context<Self>) {
         if !self.has_active_filters() {
@@ -1337,9 +1349,12 @@ impl StageSearch {
             self.cancel_active_search();
             self.results = Results::default();
             self.visible.clear();
+            self.groups.forget();
             self.selected = None;
             self.hovered = None;
             self.scrub = None;
+            self.clear_hover_strip(None, cx);
+            self.scroll_to_top();
             self.stop_thumbs();
             cx.notify();
             return;
@@ -1773,7 +1788,15 @@ impl StageSearch {
             && self.results.query.seeds == self.seeds
             && !self.visible.is_empty()
         {
-            let ix = self.selected.unwrap_or(0).min(self.visible.len() - 1);
+            let ix = self
+                .selected_drawn()
+                .or_else(|| {
+                    self.groups
+                        .layout()
+                        .and_then(|layout| layout.slots.first().map(|slot| slot.item))
+                })
+                .unwrap_or(0)
+                .min(self.visible.len() - 1);
             self.open_hit(ix, false, cx);
         } else {
             self.run_search_with(true, false, cx);
@@ -3433,6 +3456,22 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reset_metadata_filters_preserves_mode_and_sensitivity(cx: &mut TestAppContext) {
+        let (_dirs, _handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| {
+            s.set_mode(crate::search::SearchMode::Exact, cx);
+            s.set_sensitivity(crate::search::Sensitivity::Strict, cx);
+            s.set_size_filter(crate::search::SizeFilter::Over50Mb, cx);
+            s.set_result_limit(crate::search::ResultLimit::Top50, cx);
+            s.reset_metadata_filters(cx);
+            assert_eq!(s.options.mode, crate::search::SearchMode::Exact);
+            assert_eq!(s.options.sensitivity, crate::search::Sensitivity::Strict);
+            assert_eq!(s.options.size, crate::search::SizeFilter::Any);
+            assert_eq!(s.options.limit, crate::search::ResultLimit::default());
+        });
     }
 
     #[gpui_kit::test]

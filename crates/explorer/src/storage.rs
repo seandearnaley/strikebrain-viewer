@@ -557,6 +557,9 @@ impl StorageReport {
     /// Returns the absolute path of `file` on disk.
     #[must_use]
     pub fn top_file_path(&self, file: &TopFile) -> PathBuf {
+        if self.node(StorageId::ROOT).kind == StorageKind::File {
+            return self.root.clone();
+        }
         file.native_rel_path.as_deref().map_or_else(
             || {
                 let mut path = self.root.clone();
@@ -856,17 +859,22 @@ impl IgnoreLayer {
         let mut ancestors: Vec<&Path> = root.ancestors().skip(1).collect();
         ancestors.reverse();
         for ancestor in ancestors {
-            let git_meta = fs::metadata(ancestor.join(".git")).ok();
-            let has_git = git_meta.is_some();
+            let git_meta = fs::symlink_metadata(ancestor.join(".git")).ok();
+            let has_git = git_meta
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_dir() || m.file_type().is_file());
             let ignore = load_ignore_file(&ancestor.join(".ignore"));
             let gitignore = load_ignore_file(&ancestor.join(".gitignore"));
             let git_exclude = git_meta.map_or_else(Gitignore::empty, |meta| {
-                if meta.is_dir() {
+                let ft = meta.file_type();
+                if ft.is_dir() {
                     load_git_exclude(ancestor, &ancestor.join(".git"))
-                } else {
+                } else if ft.is_file() {
                     resolve_git_commondir(ancestor).map_or_else(Gitignore::empty, |git_dir| {
                         load_git_exclude(ancestor, &git_dir)
                     })
+                } else {
+                    Gitignore::empty()
                 }
             });
             if has_git || !ignore.is_empty() || !gitignore.is_empty() || !git_exclude.is_empty() {
@@ -889,9 +897,9 @@ impl IgnoreLayer {
         let mut has_gitignore = false;
         let mut git_kind = None;
         for entry in entries {
-            if entry.file_name == ".ignore" {
+            if entry.file_name == ".ignore" && entry.kind == Kind::File {
                 has_ignore = true;
-            } else if entry.file_name == ".gitignore" {
+            } else if entry.file_name == ".gitignore" && entry.kind == Kind::File {
                 has_gitignore = true;
             } else if entry.file_name == ".git" {
                 git_kind = Some(entry.kind);
@@ -910,10 +918,10 @@ impl IgnoreLayer {
         } else {
             Gitignore::empty()
         };
-        let has_git = git_kind.is_some();
+        let has_git = matches!(git_kind, Some(Kind::Dir | Kind::File));
         let git_exclude = match git_kind {
             Some(Kind::Dir) => load_git_exclude(dir, &dir.join(".git")),
-            Some(Kind::File | Kind::Symlink) => resolve_git_commondir(dir)
+            Some(Kind::File) => resolve_git_commondir(dir)
                 .map_or_else(Gitignore::empty, |git_dir| load_git_exclude(dir, &git_dir)),
             _ => Gitignore::empty(),
         };
@@ -967,18 +975,55 @@ impl IgnoreLayer {
     }
 }
 
-fn load_ignore_file(path: &Path) -> Gitignore {
-    Gitignore::new(path).0
+const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_GIT_POINTER_BYTES: u64 = 8 * 1024;
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn load_git_exclude(root: &Path, git_dir: &Path) -> Gitignore {
+fn build_gitignore_from_text(root: &Path, from: &Path, text: &str) -> Gitignore {
     let mut builder = GitignoreBuilder::new(root);
-    let _ = builder.add(git_dir.join("info").join("exclude"));
+    for (ix, line) in text.lines().enumerate() {
+        let line = if ix == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        drop(builder.add_line(Some(from.to_path_buf()), line));
+    }
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
+fn load_ignore_file(path: &Path) -> Gitignore {
+    let Some(root) = path.parent() else {
+        return Gitignore::empty();
+    };
+    read_bounded_regular_file(path, MAX_IGNORE_FILE_BYTES).map_or_else(Gitignore::empty, |text| {
+        build_gitignore_from_text(root, path, &text)
+    })
+}
+
+fn load_git_exclude(root: &Path, git_dir: &Path) -> Gitignore {
+    let path = git_dir.join("info").join("exclude");
+    read_bounded_regular_file(&path, MAX_IGNORE_FILE_BYTES).map_or_else(Gitignore::empty, |text| {
+        build_gitignore_from_text(root, &path, &text)
+    })
+}
+
 fn resolve_git_commondir(dir: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(dir.join(".git")).ok()?;
+    let text = read_bounded_regular_file(&dir.join(".git"), MAX_GIT_POINTER_BYTES)?;
     let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
     if raw.is_empty() {
         return None;
@@ -989,7 +1034,9 @@ fn resolve_git_commondir(dir: &Path) -> Option<PathBuf> {
     } else {
         dir.join(git_dir)
     };
-    if let Ok(common) = fs::read_to_string(git_dir.join("commondir")) {
+    if let Some(common) =
+        read_bounded_regular_file(&git_dir.join("commondir"), MAX_GIT_POINTER_BYTES)
+    {
         let common = common.trim();
         if !common.is_empty() {
             let path = Path::new(common);
@@ -1258,26 +1305,26 @@ impl WorkerStats {
         let kind_ix = kind_slot.map(usize::from);
         let bucket_ix = bucket.index();
         let (alloc, logic) = (size.allocated, size.logical);
-        let want_alloc = should_insert_top(&self.top_alloc, MAX_TOP_FILES, alloc, logic);
-        let want_logic = should_insert_top(&self.top_logic, MAX_TOP_FILES, logic, alloc);
-        let want_kind_alloc = kind_ix.is_some_and(|ix| {
-            should_insert_top(&self.top_alloc_kind[ix], MAX_TOP_FILES, alloc, logic)
-        });
-        let want_kind_logic = kind_ix.is_some_and(|ix| {
-            should_insert_top(&self.top_logic_kind[ix], MAX_TOP_FILES, logic, alloc)
-        });
-        let want_bucket_alloc = should_insert_top(
-            &self.top_alloc_bucket[bucket_ix],
-            MAX_TOP_FILES,
-            alloc,
-            logic,
-        );
-        let want_bucket_logic = should_insert_top(
-            &self.top_logic_bucket[bucket_ix],
-            MAX_TOP_FILES,
-            logic,
-            alloc,
-        );
+        let mut joined_rel: Option<Arc<str>> = None;
+        let mut check = |heap: &BinaryHeap<Reverse<RankedFile>>, score, other| {
+            should_insert_top(
+                heap,
+                MAX_TOP_FILES,
+                score,
+                other,
+                parent_rel,
+                name,
+                &mut joined_rel,
+            )
+        };
+        let want_alloc = check(&self.top_alloc, alloc, logic);
+        let want_logic = check(&self.top_logic, logic, alloc);
+        let want_kind_alloc =
+            kind_ix.is_some_and(|ix| check(&self.top_alloc_kind[ix], alloc, logic));
+        let want_kind_logic =
+            kind_ix.is_some_and(|ix| check(&self.top_logic_kind[ix], logic, alloc));
+        let want_bucket_alloc = check(&self.top_alloc_bucket[bucket_ix], alloc, logic);
+        let want_bucket_logic = check(&self.top_logic_bucket[bucket_ix], logic, alloc);
         if !(want_alloc
             || want_logic
             || want_kind_alloc
@@ -1287,8 +1334,9 @@ impl WorkerStats {
         {
             return;
         }
+        let rel_path = joined_rel.unwrap_or_else(|| join_rel(parent_rel, name));
         let top = TopFile {
-            rel_path: join_rel(parent_rel, name),
+            rel_path,
             name: Arc::from(name),
             ext: owned_ext,
             size,
@@ -1409,15 +1457,24 @@ fn should_insert_top(
     cap: usize,
     score: u64,
     other: u64,
+    parent_rel: &str,
+    name: &str,
+    joined_rel: &mut Option<Arc<str>>,
 ) -> bool {
     if heap.len() < cap {
         return true;
     }
-    if score == 0 {
-        return false;
+    let Some(smallest) = heap.peek() else {
+        return true;
+    };
+    match (score, other).cmp(&(smallest.0.score, smallest.0.other)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            let rel = joined_rel.get_or_insert_with(|| join_rel(parent_rel, name));
+            compare_names(rel, &smallest.0.file.rel_path) == std::cmp::Ordering::Less
+        }
     }
-    heap.peek()
-        .is_some_and(|smallest| (score, other) >= (smallest.0.score, smallest.0.other))
 }
 
 fn insert_top(
@@ -2886,5 +2943,100 @@ mod tests {
                 .flags
                 .is_ignored()
         );
+    }
+
+    #[test]
+    fn single_file_report_top_file_path_does_not_double_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = crate::canonical(dir.path()).unwrap().join("solo.png");
+        fs::write(&file, b"12345678").unwrap();
+        let report = scan_storage(&file, &AtomicBool::new(false), None).unwrap();
+        let tops = report.top_files(SizeMetric::Logical);
+        assert_eq!(tops.len(), 1);
+        assert_eq!(report.top_file_path(&tops[0]), file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn storage_ignore_layer_does_not_follow_symlink_ignore_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::canonical(dir.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_ignore = outside.path().join("secret.ignore");
+        fs::write(&outside_ignore, "kept.txt\n").unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&outside_ignore, root.join(".gitignore")).unwrap();
+        fs::write(root.join("kept.txt"), b"hello").unwrap();
+
+        let report = scan_storage(&root, &AtomicBool::new(false), None).unwrap();
+        let node = report.node_for_abs(&root.join("kept.txt")).unwrap();
+        assert!(!report.node(node).flags.is_ignored());
+    }
+
+    #[test]
+    fn storage_slice_hides_empty_folders_under_exclude_only_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::canonical(dir.path()).unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::create_dir(root.join("only_excluded")).unwrap();
+        fs::write(root.join("only_excluded/drop.txt"), b"123").unwrap();
+        fs::write(root.join("keep.txt"), b"456").unwrap();
+
+        let report = scan_storage(&root, &AtomicBool::new(false), None).unwrap();
+        let filter = StorageFilter {
+            query: Query::parse("-drop"),
+            ..StorageFilter::default()
+        };
+        let slice = report.slice(&filter);
+        assert!(!slice.is_visible(&report, report.find_rel("empty").unwrap()));
+        assert!(!slice.is_visible(&report, report.find_rel("only_excluded").unwrap()));
+        assert!(slice.is_visible(&report, report.find_rel("keep.txt").unwrap()));
+    }
+
+    #[test]
+    fn should_insert_top_accepts_zero_allocated_sparse_files_with_nonzero_logical() {
+        use std::collections::BinaryHeap;
+        use std::sync::Arc;
+        let mut heap = BinaryHeap::new();
+        for ix in 0..super::MAX_TOP_FILES {
+            let name = format!("f{ix:03}.bin");
+            let mut joined = None;
+            assert!(super::should_insert_top(
+                &heap,
+                super::MAX_TOP_FILES,
+                0,
+                10,
+                "",
+                &name,
+                &mut joined
+            ));
+            super::insert_top(
+                &mut heap,
+                super::MAX_TOP_FILES,
+                0,
+                10,
+                super::TopFile {
+                    rel_path: Arc::from(name.as_str()),
+                    name: Arc::from(name.as_str()),
+                    ext: Arc::from("bin"),
+                    size: SizePair {
+                        allocated: 0,
+                        logical: 10,
+                    },
+                    flags: HiddenFlags::NONE,
+                    native_rel_path: None,
+                },
+            );
+        }
+        let mut joined = None;
+        assert!(super::should_insert_top(
+            &heap,
+            super::MAX_TOP_FILES,
+            0,
+            10_000,
+            "",
+            "sparse.bin",
+            &mut joined
+        ));
     }
 }

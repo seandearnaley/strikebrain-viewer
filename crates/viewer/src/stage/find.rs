@@ -376,6 +376,7 @@ impl Stage {
             .absolute()
             .top_3()
             .right_4()
+            .max_w(gpui_kit::relative(0.92))
             .w(px(344.))
             .px_2()
             .py_1p5()

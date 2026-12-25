@@ -27,8 +27,7 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn of(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
+    fn from_meta(meta: &fs::Metadata) -> Self {
         let mtime_ns = meta
             .modified()
             .ok()
@@ -40,10 +39,20 @@ impl FileStamp {
             })
             .and_then(|n| i64::try_from(n).ok())
             .unwrap_or(0);
-        Some(Self {
+        Self {
             len: meta.len(),
             mtime_ns,
-        })
+        }
+    }
+
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self::from_meta(&meta))
+    }
+
+    fn of_regular(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| Self::from_meta(&meta))
     }
 }
 
@@ -396,12 +405,9 @@ pub(crate) fn file_segments(
     else {
         return Ok(None);
     };
-    let Some(disk_stamp) = FileStamp::of(path) else {
+    let Some(disk_stamp) = FileStamp::of_regular(path) else {
         return Ok(None);
     };
-    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return Ok(None);
-    }
     let slab = get_or_load(store, profile, root)?;
     let guard = slab.read().unwrap_or_else(PoisonError::into_inner);
     let Some(seg) = guard.file_segments(path) else {

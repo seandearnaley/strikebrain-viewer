@@ -74,6 +74,8 @@ pub fn read_sizes(tree: &Tree, cancel: &AtomicBool) -> Result<(), ScanError> {
         let mut workers = Vec::new();
         for _ in 0..threads().min(folders.len()) {
             workers.push(scope.spawn(|| -> Result<(), ScanError> {
+                #[cfg(target_os = "macos")]
+                let mut buffer = if bulk { vec![0; 64 * 1024] } else { Vec::new() };
                 while !cancel.load(Ordering::Relaxed) {
                     let start = next.fetch_add(batch_size, Ordering::Relaxed);
                     if start >= folders.len() {
@@ -82,7 +84,7 @@ pub fn read_sizes(tree: &Tree, cancel: &AtomicBool) -> Result<(), ScanError> {
                     for &folder in &folders[start..folders.len().min(start + batch_size)] {
                         #[cfg(target_os = "macos")]
                         if tree.size_cache(folder).is_some() {
-                            measure_smb(tree, folder, &sizes, cancel)?;
+                            measure_smb(tree, folder, &sizes, &mut buffer, cancel)?;
                             continue;
                         }
                         measure(tree, folder, &sizes, cancel);
@@ -140,6 +142,7 @@ fn measure_smb(
     tree: &Tree,
     folder: NodeId,
     sizes: &[AtomicU64],
+    buffer: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<(), ScanError> {
     use rustix::fs::{AtFlags, Mode, OFlags, open, statat};
@@ -152,7 +155,13 @@ fn measure_smb(
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY;
     let fd = match open(&path, flags, Mode::empty()) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+        Err(
+            rustix::io::Errno::NOENT
+            | rustix::io::Errno::NOTDIR
+            | rustix::io::Errno::LOOP
+            | rustix::io::Errno::ACCESS
+            | rustix::io::Errno::PERM,
+        ) => {
             return Ok(());
         }
         Err(err) => {
@@ -169,16 +178,31 @@ fn measure_smb(
         .filter(|&id| tree.is_file(id))
         .map(|id| (tree.native_name(id).as_bytes(), id))
         .collect();
-    let mut buffer = vec![0; 64 * 1024];
     while !cancel.load(Ordering::Relaxed) {
-        let count = dfdu_sys::read_bulk(fd.as_fd(), &mut buffer).map_err(ScanError::Root)?;
+        let count = match dfdu_sys::read_bulk(fd.as_fd(), buffer) {
+            Ok(count) => count,
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc_code)
+                        if libc_code == rustix::io::Errno::NOTSUP.raw_os_error()
+                            || libc_code == rustix::io::Errno::OPNOTSUPP.raw_os_error()
+                            || libc_code == rustix::io::Errno::INVAL.raw_os_error()
+                            || libc_code == rustix::io::Errno::NOSYS.raw_os_error()
+                ) =>
+            {
+                measure(tree, folder, sizes, cancel);
+                return Ok(());
+            }
+            Err(err) => return Err(ScanError::Root(err)),
+        };
         if count == 0 {
             break;
         }
         let mut offset = 0;
         for _ in 0..count {
             let (entry, next) =
-                dfdu_sys::parse_bulk_record(&buffer, offset).map_err(ScanError::Root)?;
+                dfdu_sys::parse_bulk_record(buffer, offset).map_err(ScanError::Root)?;
             offset = next;
             let Some(&id) = wanted.get(entry.name) else {
                 continue;

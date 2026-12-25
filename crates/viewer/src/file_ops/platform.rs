@@ -38,7 +38,10 @@ pub(crate) fn move_path(src: &Path, dst: &Path) -> Result<(), FileOpError> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(err) if is_cross_device(&err) => {
-            copy_recursive_no_follow(src, dst)?;
+            if let Err(copy_err) = copy_recursive_no_follow(src, dst) {
+                let _cleanup = remove_path_no_follow(dst);
+                return Err(copy_err);
+            }
             remove_path_no_follow(src)
         }
         Err(err) => Err(map_io_error(src, &err)),
@@ -168,6 +171,11 @@ fn copy_recursive_no_follow(src: &Path, dst: &Path) -> Result<(), FileOpError> {
             }
         } else if file_type.is_file() {
             fs::copy(&from, &to).map_err(|err| map_io_error(&from, &err))?;
+        } else {
+            return Err(FileOpError::Io {
+                path: from,
+                message: "Unsupported special file type".to_owned(),
+            });
         }
     }
     Ok(())
@@ -182,7 +190,8 @@ fn copy_symlink(src: &Path, dst: &Path) -> Result<(), FileOpError> {
     }
     #[cfg(windows)]
     {
-        let points_to_dir = fs::metadata(src).is_ok_and(|m| m.is_dir());
+        use std::os::windows::fs::FileTypeExt as _;
+        let points_to_dir = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink_dir());
         if points_to_dir {
             std::os::windows::fs::symlink_dir(&target, dst).map_err(|err| map_io_error(dst, &err))
         } else {
@@ -255,6 +264,12 @@ pub(super) fn freedesktop_trash_into(
         .ok_or_else(|| FileOpError::InvalidName("Missing file name".to_owned()))?
         .to_string_lossy()
         .into_owned();
+    #[cfg(unix)]
+    let encoded_path = {
+        use std::os::unix::ffi::OsStrExt as _;
+        percent_encoding::percent_encode(src.as_os_str().as_bytes(), TRASH_ENCODE_SET).to_string()
+    };
+    #[cfg(not(unix))]
     let encoded_path =
         percent_encoding::utf8_percent_encode(&src.to_string_lossy(), TRASH_ENCODE_SET).to_string();
     let deletion_date = jiff::Timestamp::now()
@@ -263,7 +278,8 @@ pub(super) fn freedesktop_trash_into(
         .to_string();
     let info_body = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
 
-    let (chosen_name, info_path, mut info_file) = reserve_trashinfo(&info_dir, &base_name)?;
+    let (chosen_name, info_path, mut info_file) =
+        reserve_trashinfo(&info_dir, &files_dir, &base_name)?;
     if let Err(err) = info_file.write_all(info_body.as_bytes()) {
         let _removed = fs::remove_file(&info_path);
         return Err(map_io_error(&info_path, &err));
@@ -286,6 +302,7 @@ pub(super) fn freedesktop_trash_into(
 #[cfg(any(target_os = "linux", test))]
 fn reserve_trashinfo(
     info_dir: &Path,
+    files_dir: &Path,
     base_name: &str,
 ) -> Result<(String, PathBuf, fs::File), FileOpError> {
     for suffix in 0_u32..10_000 {
@@ -294,13 +311,23 @@ fn reserve_trashinfo(
         } else {
             format!("{base_name}.{suffix}")
         };
+        if super::path_exists_no_follow(&files_dir.join(&name)) {
+            continue;
+        }
         let info_path = info_dir.join(format!("{name}.trashinfo"));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&info_path)
         {
-            Ok(file) => return Ok((name, info_path, file)),
+            Ok(file) => {
+                if super::path_exists_no_follow(&files_dir.join(&name)) {
+                    drop(file);
+                    let _removed = fs::remove_file(&info_path);
+                    continue;
+                }
+                return Ok((name, info_path, file));
+            }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(map_io_error(&info_path, &err)),
         }

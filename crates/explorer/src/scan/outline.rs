@@ -89,10 +89,10 @@ impl DirectoryOutline {
         }
         // A directory may have been replaced with a link since its row was drawn.
         let listing = crate::canonical(dir).and_then(|found| {
-            if found != dir {
+            if !same_canonical_dir(dir, &found) {
                 return Err(std::io::Error::other("directory was replaced by a link"));
             }
-            fs::read_dir(dir)
+            fs::read_dir(&found)
         });
         match listing {
             Err(err) if parent == 0 => return Err(ScanError::Root(err)),
@@ -110,7 +110,7 @@ impl DirectoryOutline {
                     let Some(kind) = entry.file_type().ok().and_then(entry_kind) else {
                         continue;
                     };
-                    let path = entry.path();
+                    let path = dir.join(&name);
                     let relative = path
                         .strip_prefix(&self.root)
                         .map_err(|err| ScanError::Root(std::io::Error::other(err)))?;
@@ -135,5 +135,35 @@ impl DirectoryOutline {
         let mut tree = self.raw.clone().build(self.root.clone())?;
         tree.mark_partial();
         Ok(tree)
+    }
+}
+
+fn same_canonical_dir(dir: &Path, canonical: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        dir == canonical
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut a = dir.components();
+        let mut b = canonical.components();
+        match (a.next(), b.next()) {
+            (Some(Component::Prefix(pa)), Some(Component::Prefix(pb))) => {
+                let same_prefix = match (pa.kind(), pb.kind()) {
+                    (
+                        Prefix::Disk(da) | Prefix::VerbatimDisk(da),
+                        Prefix::Disk(db) | Prefix::VerbatimDisk(db),
+                    ) => da.eq_ignore_ascii_case(&db),
+                    (
+                        Prefix::UNC(sa, sha) | Prefix::VerbatimUNC(sa, sha),
+                        Prefix::UNC(sb, shb) | Prefix::VerbatimUNC(sb, shb),
+                    ) => sa == sb && sha == shb,
+                    (ka, kb) => ka == kb,
+                };
+                same_prefix && a.eq(b)
+            }
+            (first_a, first_b) => first_a == first_b && a.eq(b),
+        }
     }
 }

@@ -426,7 +426,7 @@ impl Explorer {
     /// asked for on it, and supersedes every running filter job. A folder whose every file was checked has
     /// every file checked in the new tree, files added to it included, as
     /// a saved state brings it back.
-    fn install_tree(&mut self, tree: Arc<Tree>, map: &IdMap) {
+    fn install_tree(&mut self, tree: Arc<Tree>, map: &IdMap, extra_expanded: Option<usize>) {
         let n = tree.node_count();
         let (full, _) = saved::compact(&self.tree, &self.selection);
         let mut checked = map.carry(self.selection.as_bitset(), n);
@@ -438,6 +438,9 @@ impl Explorer {
         // Folder bits are dropped here, leaving the files.
         self.selection = Selection::from_bits(&tree, checked);
         self.expanded = map.carry(&self.expanded, n);
+        if let Some(ix) = extra_expanded {
+            self.expanded.insert(ix);
+        }
         self.collapsed = map.carry(&self.collapsed, n);
         self.generation.fetch_add(1, Ordering::Relaxed);
         let (text, kind) = &self.requested;

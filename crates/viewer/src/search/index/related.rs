@@ -78,11 +78,23 @@ impl Related {
             }
             let db = Connection::open_with_flags(&*db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let _timeout = db.busy_timeout(std::time::Duration::from_secs(5));
+            if !db.table_exists(None, "files")? || !super::meta_matches(&db, self.profile)? {
+                *known = None;
+                return Ok(None);
+            }
             self.open = Some((db_path.clone(), db, lock));
         }
         let (_, db, _) = self.open.as_ref().expect("opened the related index");
         match path.strip_prefix(parent)?.to_str() {
-            Some(key) => super::lookup(db, key, size, stamp),
+            Some(key) => {
+                let Some(mut stored) = super::lookup(db, key, size, stamp)? else {
+                    return Ok(None);
+                };
+                if db.table_exists(None, "text_docs")? {
+                    stored.text = super::lookup_text(db, key, size, stamp)?;
+                }
+                Ok(Some(stored))
+            }
             None => Ok(None),
         }
     }

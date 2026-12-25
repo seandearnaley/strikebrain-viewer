@@ -78,6 +78,14 @@ struct FolderDropTarget {
     copy: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragFolderProbe {
+    version: (u64, u64),
+    dragged: Option<HeldNode>,
+    row_ix: usize,
+    copy: bool,
+}
+
 struct InlineRename {
     path: PathBuf,
     original_name: String,
@@ -99,6 +107,7 @@ pub(crate) struct ExplorerPanel {
     /// Active top-level insertion line while dragging a folder or external drop over `#tree`.
     drop_indicator: Option<DropIndicator>,
     drop_folder: Option<FolderDropTarget>,
+    drag_folder_probe: Option<DragFolderProbe>,
     inline_rename: Option<InlineRename>,
     /// Whether the focus ring shows: set by a key press that moves or lands
     /// focus in the tree, cleared by any pointer press in the pane.
@@ -186,8 +195,11 @@ impl ExplorerPanel {
                         if let Some(path) = this
                             .state
                             .update(cx, |state, _| state.take_pending_inline_rename())
+                            && !this.begin_inline_rename(path.clone(), window, cx)
                         {
-                            let _started = this.begin_inline_rename(path, window, cx);
+                            this.state.update(cx, |_, cx| {
+                                AppState::request_file_op(FileOpRequest::Rename(path), cx);
+                            });
                         }
                     }
                     // The gallery's, search's, and the window's own.
@@ -217,6 +229,7 @@ impl ExplorerPanel {
             tree_bounds: Rc::new(Cell::new(Bounds::default())),
             drop_indicator: None,
             drop_folder: None,
+            drag_folder_probe: None,
             inline_rename: None,
             ring: false,
             hovered_row: None,
@@ -341,6 +354,10 @@ impl ExplorerPanel {
 
     /// Esc in the tree: clears the filter, the query and the kind.
     fn clear_filter(&mut self, _: &ClearFilter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.smart_views.confirm_delete_concept.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self
             .state
             .read(cx)
@@ -485,7 +502,7 @@ impl ExplorerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(row) = self
+        let Some((row, is_dir)) = self
             .state
             .update(cx, |state, cx| state.reveal_path_for_rename(&path, cx))
         else {
@@ -493,7 +510,6 @@ impl ExplorerPanel {
         };
         self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         let original_name = crate::file_ops::display_name(&path);
-        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir());
         let stem_end = crate::file_ops::stem_selection_end(&original_name, is_dir);
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).default_value(original_name.clone());
@@ -637,14 +653,13 @@ impl ExplorerPanel {
 
     fn folder_drop_target_at(
         &self,
-        position: Point<Pixels>,
+        row_ix: usize,
         dragged: &DraggedItems,
-        modifiers: gpui_kit::Modifiers,
+        copy: bool,
         cx: &App,
     ) -> Option<FolderDropTarget> {
         let state = self.state.read(cx);
         let explorer = state.explorer()?;
-        let row_ix = row_index_at(position, self.tree_bounds.get(), &self.scroll, explorer)?;
         let tree = explorer.tree();
         let id = *explorer.rows().get(row_ix)?;
         if tree.kind(id) != Kind::Dir {
@@ -654,25 +669,12 @@ impl ExplorerPanel {
         if !dest_dir.is_absolute() {
             return None;
         }
-        let sources = dragged.paths(cx);
-        if sources.is_empty() {
-            return None;
-        }
-        let copy = if cfg!(target_os = "macos") {
-            modifiers.alt
-        } else {
-            modifiers.control
-        };
-        let valid = sources.iter().all(|src| {
-            !state.is_top_level_path(src) && !crate::file_ops::is_same_or_descendant(src, &dest_dir)
-        }) && (copy
-            || sources
-                .iter()
-                .any(|src| src.parent() != Some(dest_dir.as_path())));
-        valid.then(|| FolderDropTarget {
-            node: tree.hold(id),
-            copy,
-        })
+        dragged
+            .can_drop_into_dir(id, &dest_dir, copy, state)
+            .then(|| FolderDropTarget {
+                node: tree.hold(id),
+                copy,
+            })
     }
 
     fn render_drop_indicator(&self, rows: usize, cx: &App) -> Option<AnyElement> {
@@ -810,7 +812,7 @@ impl ExplorerPanel {
                 let _alive = panel.update(cx, |this, cx| this.reindex_folder(&path, cx));
             }) as crate::context_menu::MenuHandler
         });
-        let has_index_model = this.has_index_model();
+        let has_index_model = this.has_installed_model();
         let toggle_exclude = (!state.is_folder_row(node))
             .then(|| this.index_owner(&path, cx))
             .flatten()
@@ -821,21 +823,32 @@ impl ExplorerPanel {
                     .to_string_lossy()
                     .into_owned();
                 let clean = crate::FolderIndexPolicy::normalize_rel(&rel)?;
-                let excluded = this.folder_policy(&root).is_excluded_rel(&clean);
+                let policy = this.folder_policy(&root);
+                let covering = policy.excluding_ancestor(&clean).map(str::to_owned);
+                let excluded = covering.is_some();
                 if !has_index_model && !excluded {
                     return None;
                 }
+                let label = match covering.as_deref() {
+                    Some(ancestor) if ancestor != clean => {
+                        let ancestor_name = ancestor.rsplit('/').next().unwrap_or(ancestor);
+                        format!("Include '{ancestor_name}' in Index")
+                    }
+                    Some(_) => "Include in Index".to_owned(),
+                    None => "Exclude from Index".to_owned(),
+                };
+                let target_rel = covering.unwrap_or(clean);
                 let panel = panel.clone();
                 let handler: crate::context_menu::MenuHandler = Rc::new(move |cx: &mut App| {
                     let _alive = panel.update(cx, |this, cx| {
                         if excluded {
-                            this.include_subfolder_in_index(&root, &clean, cx);
+                            this.include_subfolder_in_index(&root, &target_rel, cx);
                         } else {
-                            this.exclude_subfolder_from_index(&root, &clean, cx);
+                            this.exclude_subfolder_from_index(&root, &target_rel, cx);
                         }
                     });
                 });
-                Some((excluded, handler))
+                Some((label, handler))
             });
         IndexMenuActions {
             reindex,
@@ -919,7 +932,8 @@ impl ExplorerPanel {
             .on_drop::<DraggedItems>(cx.listener(Self::handle_tree_drop))
             .child(tree)
             .when(selected > 0, |area| {
-                area.child(Self::render_selection_bar(selected, cx))
+                let can_mutate = self.state.read(cx).has_non_top_level_selected();
+                area.child(Self::render_selection_bar(selected, can_mutate, cx))
             })
             .into_any_element()
     }
@@ -932,18 +946,48 @@ impl ExplorerPanel {
     ) {
         let dragged = event.drag(cx);
         if let Some(top_id) = dragged.reordered_folder() {
+            self.drag_folder_probe = None;
             let next = self.drop_indicator_at(event.event.position, Some(top_id), cx);
             if next != self.drop_indicator || self.drop_folder.take().is_some() {
                 self.drop_indicator = next;
                 cx.notify();
             }
         } else {
-            let next = self.folder_drop_target_at(
-                event.event.position,
-                dragged,
-                event.event.modifiers,
-                cx,
-            );
+            let copy = if cfg!(target_os = "macos") {
+                event.event.modifiers.alt
+            } else {
+                event.event.modifiers.control
+            };
+            let (row_ix, version) = {
+                let state = self.state.read(cx);
+                let row_ix = state.explorer().and_then(|explorer| {
+                    row_index_at(
+                        event.event.position,
+                        self.tree_bounds.get(),
+                        &self.scroll,
+                        explorer,
+                    )
+                });
+                (row_ix, state.gallery_version())
+            };
+            let Some(row_ix) = row_ix else {
+                self.drag_folder_probe = None;
+                if self.drop_folder.take().is_some() || self.drop_indicator.take().is_some() {
+                    cx.notify();
+                }
+                return;
+            };
+            let probe = DragFolderProbe {
+                version,
+                dragged: dragged.node(),
+                row_ix,
+                copy,
+            };
+            if self.drag_folder_probe == Some(probe) && self.drop_indicator.is_none() {
+                return;
+            }
+            self.drag_folder_probe = Some(probe);
+            let next = self.folder_drop_target_at(row_ix, dragged, copy, cx);
             if next != self.drop_folder || self.drop_indicator.take().is_some() {
                 self.drop_folder = next;
                 cx.notify();
@@ -952,6 +996,7 @@ impl ExplorerPanel {
     }
 
     fn handle_tree_drop(&mut self, dragged: &DraggedItems, _: &mut Window, cx: &mut Context<Self>) {
+        self.drag_folder_probe = None;
         let indicator = self.drop_indicator.take();
         let folder_target = self.drop_folder.take();
         if let (Some(top_id), Some(indicator)) = (dragged.reordered_folder(), indicator) {
@@ -982,9 +1027,10 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    fn render_selection_bar(selected: usize, cx: &Context<Self>) -> SelectionBar {
+    fn render_selection_bar(selected: usize, can_mutate: bool, cx: &Context<Self>) -> SelectionBar {
         SelectionBar::new(
             selected,
+            can_mutate,
             cx.listener(|_, _, window, cx| {
                 window.dispatch_action(
                     gpui_kit::Action::boxed_clone(&crate::keys::CompareSelected),
@@ -1365,6 +1411,7 @@ impl Render for ExplorerPanel {
         if !cx.has_active_drag() {
             self.drop_indicator = None;
             self.drop_folder = None;
+            self.drag_folder_probe = None;
         }
         let panel = v_flex()
             .size_full()

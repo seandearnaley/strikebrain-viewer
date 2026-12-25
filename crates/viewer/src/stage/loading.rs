@@ -42,18 +42,17 @@ impl Stage {
         if asked.presenting || asked.mode != super::StageMode::File || asked.folder.is_some() {
             self.close_find(false, window, cx);
         }
+        if was.is_compare()
+            && !asked.is_compare()
+            && self.compare.read(cx).focus_handle().is_focused(window)
+        {
+            window.focus(&self.focus_handle, cx);
+        }
         if was.is_search() && !asked.is_search() {
             self.search.update(cx, super::StageSearch::on_hidden);
             if self.search.read(cx).contains_focused(window, cx) {
                 window.focus(&self.focus_handle, cx);
             }
-        }
-        if (was.is_gallery() || was.folder.is_some())
-            && !asked.is_gallery()
-            && asked.folder.is_none()
-        {
-            self.gallery
-                .update(cx, |gallery, _| gallery.stop_audition());
         }
         self.sync_hidden_folder_views(was, asked, cx);
         let is_file_view = asked.mode == super::StageMode::File && asked.folder.is_none();
@@ -123,6 +122,14 @@ impl Stage {
     fn sync_hidden_folder_views(&mut self, was: Asked, asked: Asked, cx: &mut Context<Self>) {
         let active_folder =
             asked.mode == super::StageMode::File && !asked.presenting && asked.folder.is_some();
+        let was_gallery_tiles = was.is_gallery()
+            || (was.folder.is_some() && was.folder_layout == crate::FolderLayout::Gallery);
+        let is_gallery_tiles = asked.is_gallery()
+            || (active_folder && asked.folder_layout == crate::FolderLayout::Gallery);
+        if was_gallery_tiles && !is_gallery_tiles {
+            self.gallery
+                .update(cx, |gallery, _| gallery.stop_audition());
+        }
         let was_storage = was.folder.is_some() && was.folder_layout == crate::FolderLayout::Storage;
         let is_storage = active_folder && asked.folder_layout == crate::FolderLayout::Storage;
         if was_storage && !is_storage {

@@ -1048,10 +1048,9 @@ impl Stage {
         let target = if self.asked.is_compare() {
             self.active_compare_path(cx)
         } else if self.asked.mode == StageMode::File && self.asked.folder.is_none() {
-            self.showing
-                .as_ref()
-                .map(|s| s.path.to_path_buf())
-                .or_else(|| self.asked_file(cx).map(|f| f.path.to_path_buf()))
+            self.asked_file(cx)
+                .map(|f| f.path.to_path_buf())
+                .or_else(|| self.showing.as_ref().map(|s| s.path.to_path_buf()))
         } else {
             None
         };
@@ -1087,15 +1086,24 @@ impl Stage {
         {
             self.audio_engine.unload(&playing);
         }
+        let mut cleared_content = false;
         if let Content::Audio(file) = &self.content
             && touches(&file.path)
         {
             self.audio.update(cx, AudioView::clear);
+            cleared_content = true;
         }
         if let Content::Video(file) = &self.content
             && touches(&file.path)
         {
             self.video.update(cx, VideoView::clear);
+            cleared_content = true;
+        }
+        if cleared_content {
+            self.content = Content::Blank;
+            self.showing = None;
+            self.load = None;
+            cx.notify();
         }
     }
 
@@ -1163,6 +1171,9 @@ impl Stage {
     }
 
     fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
+        if self.asked.is_compare() {
+            return;
+        }
         let state = self.state.read(cx);
         if state.stage_view() == crate::StageView::FolderFile
             && let Some((e, id)) = state.current_node()

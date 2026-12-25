@@ -64,6 +64,54 @@ impl DraggedItems {
         self.node.filter(|_| self.top_level_folder)
     }
 
+    pub(crate) const fn node(&self) -> Option<HeldNode> {
+        self.node
+    }
+
+    pub(crate) fn can_drop_into_dir(
+        &self,
+        dest_id: NodeId<'_>,
+        dest_dir: &Path,
+        copy: bool,
+        state: &AppState,
+    ) -> bool {
+        if let Some((explorer, id)) = self.shown(state) {
+            let tree = explorer.tree();
+            if carries_checked(explorer, id) {
+                if state.has_standalone_files()
+                    && explorer
+                        .gallery()
+                        .any(|file| state.is_folder_row(tree.hold(file)))
+                {
+                    return false;
+                }
+                return copy
+                    || explorer
+                        .gallery()
+                        .any(|file| tree.parent(file) != Some(dest_id));
+            }
+            if state.is_folder_row(tree.hold(id)) {
+                return false;
+            }
+            if std::iter::successors(Some(dest_id), |n| tree.parent(*n))
+                .any(|ancestor| ancestor == id)
+            {
+                return false;
+            }
+            return copy || tree.parent(id) != Some(dest_id);
+        }
+        let Some(src) = self.fallback_path.as_deref() else {
+            return false;
+        };
+        if !src.is_absolute()
+            || state.is_top_level_path(src)
+            || crate::file_ops::is_same_or_descendant(src, dest_dir)
+        {
+            return false;
+        }
+        copy || src.parent() != Some(dest_dir)
+    }
+
     pub(crate) fn paths(&self, cx: &App) -> Vec<PathBuf> {
         self.entries(cx).into_iter().map(|(path, _)| path).collect()
     }

@@ -441,7 +441,13 @@ mod tests {
                     folder.slow_task = None;
                 }
                 let generation = folder.generation;
-                state.reconcile_resolved_path(key, generation, path.to_owned(), false, cx);
+                state.reconcile_resolved_path(
+                    key,
+                    generation,
+                    path.to_owned(),
+                    super::super::folders::ResolvedKind::Folder,
+                    cx,
+                );
             }
         });
         cx.executor().advance_clock(super::super::scan::SLOW_SCAN);
@@ -513,7 +519,13 @@ mod tests {
                 let folder = state.folder_mut(key).unwrap();
                 folder.scan_task = None;
                 let generation = folder.generation;
-                state.reconcile_resolved_path(key, generation, path.clone(), false, cx);
+                state.reconcile_resolved_path(
+                    key,
+                    generation,
+                    path.clone(),
+                    super::super::folders::ResolvedKind::Folder,
+                    cx,
+                );
             }
             assert_eq!(state.folders.len(), 1, "it waits for the outer one");
             land(state, 0, cx);
@@ -588,7 +600,13 @@ mod tests {
         cx.run_until_parked();
         state.update(cx, |state, cx| {
             assert!(state.folder_node(&root).is_none(), "nothing to browse yet");
-            let resolved = state.reconcile_resolved_path(0, generation, root.clone(), false, cx);
+            let resolved = state.reconcile_resolved_path(
+                0,
+                generation,
+                root.clone(),
+                super::super::folders::ResolvedKind::Folder,
+                cx,
+            );
             assert_eq!(resolved.as_ref(), Some(&root));
         });
         cx.run_until_parked();

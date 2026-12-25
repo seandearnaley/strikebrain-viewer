@@ -12,7 +12,7 @@ use std::collections::hash_map::RandomState;
 use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher as _, Hasher as _};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -564,23 +564,22 @@ struct ServerSpec {
 
 fn build_server_command(spec: &ServerSpec, port: u16, key_file: &Path) -> Command {
     let mut cmd = Command::new(&spec.server_bin);
-    cmd.args([
-        "-m",
-        &spec.model_path.to_string_lossy(),
-        "--embeddings",
-        "--pooling",
-        "mean",
-        "--embd-normalize",
-        "2",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        &port.to_string(),
-        "--api-key-file",
-        &key_file.to_string_lossy(),
-        "--no-webui",
-        "--no-warmup",
-    ]);
+    cmd.arg("-m")
+        .arg(&spec.model_path)
+        .args([
+            "--embeddings",
+            "--pooling",
+            "mean",
+            "--embd-normalize",
+            "2",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--api-key-file",
+        ])
+        .arg(key_file)
+        .args(["--no-webui", "--no-warmup"]);
 
     if let Some(mmproj) = &spec.mmproj_path {
         cmd.arg("-mm")
@@ -663,21 +662,19 @@ fn spawn_server(
     Ok((managed, base_url, api_key))
 }
 
-fn drain_stderr(stderr: std::process::ChildStderr, tail: &Mutex<String>) {
-    let mut reader = BufReader::new(stderr);
-    let mut line = String::new();
-    while let Ok(read) = reader.read_line(&mut line) {
+fn drain_stderr(mut stderr: std::process::ChildStderr, tail: &Mutex<String>) {
+    let mut buf = [0_u8; 4096];
+    while let Ok(read) = stderr.read(&mut buf) {
         if read == 0 {
             break;
         }
+        let chunk = String::from_utf8_lossy(&buf[..read]);
         let mut guard = tail.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.push_str(&line);
+        guard.push_str(&chunk);
         if guard.len() > STDERR_TAIL_LIMIT {
             let keep_from = guard.ceil_char_boundary(guard.len() - STDERR_TAIL_LIMIT);
             guard.drain(..keep_from);
         }
-        drop(guard);
-        line.clear();
     }
 }
 
@@ -904,6 +901,16 @@ impl LlamaBackend {
         if cancel.load(Ordering::Relaxed) {
             self.process = None;
             return Err(PostError::Other(anyhow!("Paused")));
+        }
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|proc| proc.abort.load(Ordering::Relaxed))
+        {
+            self.process = None;
+            return Err(PostError::Other(anyhow::Error::new(ModelLoadError(
+                "Search runtime unloading".to_owned(),
+            ))));
         }
         self.try_restart().map_err(|error| {
             PostError::Other(anyhow::Error::new(ModelLoadError(format!(
@@ -1318,14 +1325,31 @@ impl SearchBackend for LlamaBackend {
                         out.extend(vecs);
                     }
                 }
-                Err(PostError::BatchRetryable(_)) if wave.len() > 1 => {
+                Err(PostError::BatchRetryable(_)) => {
                     for chunk in wave {
                         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                        out.extend(self.post_embeddings(
-                            &Value::Array(chunk.to_vec()),
-                            chunk.len(),
-                            cancel,
-                        )?);
+                        if wave.len() > 1 {
+                            match self.post_embeddings_checked(
+                                &Value::Array(chunk.to_vec()),
+                                chunk.len(),
+                                cancel,
+                            ) {
+                                Ok(vecs) => {
+                                    out.extend(vecs);
+                                    continue;
+                                }
+                                Err(PostError::BatchRetryable(_)) if chunk.len() > 1 => {}
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        for item in *chunk {
+                            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                            out.extend(self.post_embeddings(
+                                &Value::Array(vec![item.clone()]),
+                                1,
+                                cancel,
+                            )?);
+                        }
                     }
                 }
                 Err(err) => return Err(err.into()),
@@ -1383,14 +1407,31 @@ impl SearchBackend for LlamaBackend {
                         out.extend(vecs);
                     }
                 }
-                Err(PostError::BatchRetryable(_)) if wave.len() > 1 => {
+                Err(PostError::BatchRetryable(_)) => {
                     for chunk in wave {
                         ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                        out.extend(self.post_embeddings(
-                            &Value::Array(chunk.to_vec()),
-                            chunk.len(),
-                            cancel,
-                        )?);
+                        if wave.len() > 1 {
+                            match self.post_embeddings_checked(
+                                &Value::Array(chunk.to_vec()),
+                                chunk.len(),
+                                cancel,
+                            ) {
+                                Ok(vecs) => {
+                                    out.extend(vecs);
+                                    continue;
+                                }
+                                Err(PostError::BatchRetryable(_)) if chunk.len() > 1 => {}
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        for item in *chunk {
+                            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                            out.extend(self.post_embeddings(
+                                &Value::Array(vec![item.clone()]),
+                                1,
+                                cancel,
+                            )?);
+                        }
                     }
                 }
                 Err(err) => return Err(err.into()),
@@ -1629,7 +1670,6 @@ fn encode_base64(input: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::search::pack::VisionDetail;
-    use std::io::Read as _;
 
     #[test]
     fn base64_matches_rfc4648_vectors() {

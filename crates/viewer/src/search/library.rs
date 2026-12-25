@@ -137,6 +137,7 @@ struct BuildCtx<'a> {
     pending_timing: Option<BatchTiming>,
     last_phase: IndexPhase,
     changes: Vec<Entry>,
+    pending_changes: Vec<Entry>,
     slab_batch: Vec<Entry>,
     pending_writes: usize,
     last_commit: Instant,
@@ -217,6 +218,7 @@ impl<'a> BuildCtx<'a> {
     fn flush_slab_batch(&mut self) {
         let batch = std::mem::take(&mut self.slab_batch);
         super::slab_cache::record_commits(self.store, self.settings.profile, self.root, &batch);
+        self.changes.append(&mut self.pending_changes);
     }
 
     fn maybe_commit(&mut self, db: &mut Index) -> Result<()> {
@@ -271,7 +273,7 @@ impl<'a> BuildCtx<'a> {
         self.slab_changed_since_publish = true;
         if self.listening.load(Ordering::Relaxed) {
             self.slab_batch.push(entry.clone());
-            self.changes.push(entry);
+            self.pending_changes.push(entry);
         } else {
             self.slab_batch.push(entry);
         }
@@ -947,6 +949,7 @@ pub(crate) fn build(
             pending_timing: None,
             last_phase: IndexPhase::Checking,
             changes: Vec::new(),
+            pending_changes: Vec::new(),
             slab_batch: Vec::new(),
             pending_writes: 0,
             last_commit: Instant::now(),

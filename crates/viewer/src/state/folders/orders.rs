@@ -306,7 +306,12 @@ impl<'a> Walk<'a> {
         let holder = self.unread_folder_asked_for_before(state, key, &resolved);
         let holder = holder.filter(|folder| asked.starts_with(folder));
         let generation = state.folder(key).unwrap().generation;
-        let scans = state.reconcile_resolved_path(key, generation, resolved, is_file, cx);
+        let kind = if is_file {
+            super::ResolvedKind::File
+        } else {
+            super::ResolvedKind::Folder
+        };
+        let scans = state.reconcile_resolved_path(key, generation, resolved, kind, cx);
         if let (Some(path), Some(folder)) = (scans, holder) {
             self.jumped_the_queue(&path, &folder);
         }

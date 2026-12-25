@@ -259,6 +259,7 @@ impl MemoryFts {
 
     pub(crate) fn clear(&mut self) {
         self.scopes.clear();
+        self.kinds.clear();
     }
 
     /// Promotes committed non-image entries into cached overlays without full scope rebuilds.

@@ -39,6 +39,7 @@ pub(super) struct StoredVectors {
     pub bytes: Vec<u8>,
     pub spans: Option<Vec<u8>>,
     pub encoded_as: EncodedAs,
+    pub text: Option<String>,
 }
 
 /// What a stored file was encoded as, which a pass compares with what it would
@@ -711,7 +712,17 @@ impl Index {
         ensure!(meta.is_file(), "File is no longer a regular file");
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
-        backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+        if kind == MediaKind::Image {
+            if !fts::has_current_text(&self.db, key, size, stamp, kind)? {
+                if let Some(prompt) = crate::metadata::extract_searchable_prompt_text(path) {
+                    fts::upsert_text(&self.db, key, size, stamp, kind, &prompt)?;
+                } else {
+                    fts::delete_text(&self.db, key)?;
+                }
+            }
+        } else {
+            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+        }
         self.db
             .prepare_cached(
                 "INSERT OR IGNORE INTO seen(path, keep_vectors)
@@ -773,7 +784,11 @@ impl Index {
                 stored.encoded_as.soundtrack,
                 stored.encoded_as.vision_tokens,
             )?;
-            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+            if let Some(text) = stored.text.filter(|t| !t.trim().is_empty()) {
+                fts::upsert_text(&self.db, key, size, stamp, kind, &text)?;
+            } else {
+                backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+            }
             self.db
                 .prepare_cached("INSERT OR IGNORE INTO seen(path) VALUES(?)")?
                 .execute([key])?;
@@ -933,6 +948,9 @@ impl Index {
             )?
             .execute(params![key, size, stamp, kind as i64, clipped, version])?;
         self.db
+            .prepare_cached("DELETE FROM text_docs WHERE path=?1 AND (size!=?2 OR mtime!=?3)")?
+            .execute(params![key, size, stamp])?;
+        self.db
             .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
             .execute([key])?;
         Ok(())
@@ -1051,7 +1069,11 @@ impl Index {
                 stored.encoded_as.soundtrack,
                 stored.encoded_as.vision_tokens,
             )?;
-            backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+            if let Some(text) = stored.text.filter(|t| !t.trim().is_empty()) {
+                fts::upsert_text(&self.db, key, size, stamp, kind, &text)?;
+            } else {
+                backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+            }
             (vectors, spans)
         } else {
             self.encode_and_store(path, key, &meta, size, stamp, kind, policy, encode)?
@@ -1349,7 +1371,7 @@ pub(super) fn read_file_segments(
     let Some(db) = open_reader(store, profile, root)? else {
         return Ok(None);
     };
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(None);
     };
     if !meta.is_file() {
@@ -1622,7 +1644,15 @@ fn lookup(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<St
             soundtrack: Soundtrack::from_db(row.get(3)?),
             vision_tokens: row.get(4)?,
         },
+        text: None,
     }))
+}
+
+fn lookup_text(db: &Connection, key: &str, size: i64, stamp: i64) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached("SELECT content FROM text_docs WHERE path=?1 AND size=?2 AND mtime=?3")?
+        .query_row(params![key, size, stamp], |row| row.get(0))
+        .optional()?)
 }
 
 fn backfill_lexical(
@@ -2866,5 +2896,40 @@ mod library_tests {
             read_issues(store.path(), profile, &root).unwrap(),
             Vec::<IndexIssue>::new()
         );
+    }
+
+    #[test]
+    fn record_failure_prunes_stale_text_docs_after_file_becomes_empty() {
+        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(folder.path()).unwrap();
+        let profile = ModelProfile::BalancedQ8;
+        let note = root.join("note.txt");
+        fs::write(&note, "unique searchable token").unwrap();
+
+        let mut db = Index::open(store.path(), profile, &root).unwrap();
+        db.vectors(&note, |_| Ok(vec![0.25; WIDTH])).unwrap();
+        let count_before: i64 = db
+            .db
+            .query_row(
+                "SELECT count(*) FROM text_docs WHERE path='note.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_before, 1);
+
+        fs::write(&note, "").unwrap();
+        db.record_failure(&note, MediaKind::Text, "Empty text file", None)
+            .unwrap();
+        let count_after: i64 = db
+            .db
+            .query_row(
+                "SELECT count(*) FROM text_docs WHERE path='note.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_after, 0);
     }
 }

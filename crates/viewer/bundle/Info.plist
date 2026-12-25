@@ -100,17 +100,18 @@
 				<string>public.mpeg-4-audio</string>
 				<string>public.aac-audio</string>
 			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Ogg and Opus Audio</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
 			<key>CFBundleTypeExtensions</key>
 			<array>
-				<string>wav</string>
-				<string>aif</string>
-				<string>aiff</string>
-				<string>flac</string>
-				<string>mp3</string>
 				<string>ogg</string>
-				<string>m4a</string>
 				<string>opus</string>
-				<string>aac</string>
 			</array>
 		</dict>
 		<dict>
@@ -127,13 +128,18 @@
 				<string>com.apple.quicktime-movie</string>
 				<string>com.apple.m4v-video</string>
 			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Matroska and WebM Video</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
 			<key>CFBundleTypeExtensions</key>
 			<array>
-				<string>mp4</string>
-				<string>mov</string>
 				<string>mkv</string>
 				<string>webm</string>
-				<string>m4v</string>
 			</array>
 		</dict>
 		<dict>

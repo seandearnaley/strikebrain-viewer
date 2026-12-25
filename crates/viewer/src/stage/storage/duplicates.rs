@@ -77,18 +77,8 @@ fn files_bytes_identical(a: &Path, b: &Path, expected_size: u64) -> bool {
 }
 
 /// Formats a cosine similarity score as a percentage without rounding non-exact pairs up to 100%.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped cosine similarity maps to integer percentage without falsely rounding up to 100"
-)]
 pub(super) fn similarity_pct(score: f32) -> u8 {
-    let clamped = score.clamp(0.0, 1.0);
-    if clamped >= 0.9999 {
-        100
-    } else {
-        ((clamped * 100.0).floor() as u8).min(99)
-    }
+    crate::search::slab::similarity_pct(score)
 }
 
 fn disk_allocated_bytes(meta: &std::fs::Metadata) -> u64 {
@@ -414,24 +404,44 @@ impl StorageView {
     }
 
     fn trash_redundant(&self, groups: Vec<DuplicateGroup>, cx: &Context<Self>) {
+        let pairs: Vec<(DuplicateMember, Vec<DuplicateMember>)> = groups
+            .into_iter()
+            .map(|group| {
+                let redundant = group.redundant().cloned().collect();
+                (group.keeper, redundant)
+            })
+            .collect();
+        self.trash_verified_candidates(pairs, cx);
+    }
+
+    fn trash_verified_candidates(
+        &self,
+        pairs: Vec<(DuplicateMember, Vec<DuplicateMember>)>,
+        cx: &Context<Self>,
+    ) {
         let modified = Arc::clone(&self.duplicates.modified_when_compared);
         cx.spawn(async move |this, cx| {
-            let asked: usize = groups.iter().map(|group| group.redundant().count()).sum();
+            let asked: usize = pairs.iter().map(|(_, files)| files.len()).sum();
             let kept = cx
                 .background_spawn(async move {
                     let holds = |member: &DuplicateMember| {
                         let modified = modified.get(&member.path);
                         modified.is_some_and(|at| is_as_indexed(&member.path, member.size, *at))
                     };
-                    let kept = groups.into_iter().filter(|group| holds(&group.keeper));
-                    kept.map(|group| {
-                        let redundant = group.redundant().filter(|member| {
-                            holds(member) && redundant_text_verified(&group.keeper, member)
-                        });
-                        let redundant = redundant.map(|member| member.path.clone());
-                        (group.keeper.path.clone(), redundant.collect())
-                    })
-                    .collect::<Vec<(PathBuf, Vec<PathBuf>)>>()
+                    pairs
+                        .into_iter()
+                        .filter(|(keeper, _)| holds(keeper))
+                        .map(|(keeper, candidates)| {
+                            let verified = candidates
+                                .into_iter()
+                                .filter(|member| {
+                                    holds(member) && redundant_text_verified(&keeper, member)
+                                })
+                                .map(|member| member.path)
+                                .collect();
+                            (keeper.path, verified)
+                        })
+                        .collect::<Vec<(PathBuf, Vec<PathBuf>)>>()
                 })
                 .await;
             let _alive = this.update(cx, |this, cx| {
@@ -936,8 +946,10 @@ impl StorageView {
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let summary_text: SharedString = format!(
-            "{group_count} {} · {redundant_count} redundant · {} reclaimable",
+            "{} {} · {} redundant · {} reclaimable",
+            crate::explorer_panel::grouped(group_count),
             if group_count == 1 { "group" } else { "groups" },
+            crate::explorer_panel::grouped(redundant_count),
             format_size(reclaimable),
         )
         .into();
@@ -1115,7 +1127,8 @@ fn render_loupe_actions(
                 .filter(|group| group.redundant().next().is_some())
                 .cloned(),
             |row, group| {
-                let trash_path = member.path.clone();
+                let trash_keeper = group.keeper.clone();
+                let trash_member = member.clone();
                 row.child(
                     Button::new("loupe-check-redundant")
                         .xsmall()
@@ -1134,14 +1147,10 @@ fn render_loupe_actions(
                             .label("Trash")
                             .tooltip("Move to Trash")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.update(cx, |_, cx| {
-                                    crate::state::AppState::request_file_op(
-                                        crate::state::FileOpRequest::Trash(vec![
-                                            trash_path.clone(),
-                                        ]),
-                                        cx,
-                                    );
-                                });
+                                this.trash_verified_candidates(
+                                    vec![(trash_keeper.clone(), vec![trash_member.clone()])],
+                                    cx,
+                                );
                             })),
                     )
                 })

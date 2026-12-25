@@ -98,8 +98,9 @@ pub(crate) fn window_bar(
 ) -> TitleBar {
     let state = app_state.read(cx);
     let fullscreen = window.is_fullscreen();
+    let linux_fullscreen = fullscreen && cfg!(target_os = "linux");
     // In fullscreen the Kit's inner row starts this far in.
-    let inset = if fullscreen {
+    let inset = if linux_fullscreen {
         rems(0.75).to_pixels(window.rem_size())
     } else {
         px(0.)
@@ -110,7 +111,7 @@ pub(crate) fn window_bar(
         .map(Updater::automatic);
     let stage_width = (window.viewport_size().width - explorer.unwrap_or(px(0.))).max(px(0.));
     TitleBar::new()
-        .bg(if fullscreen && explorer.is_some() {
+        .bg(if linux_fullscreen && explorer.is_some() {
             cx.theme().sidebar
         } else {
             cx.theme().background
@@ -637,7 +638,7 @@ fn breadcrumbs(
     let model = state.read(cx);
     let Some((explorer, id)) = model
         .current_node()
-        .filter(|_| !model.shows_gallery() && !model.shows_search())
+        .filter(|_| !model.shows_gallery() && !model.shows_search() && !model.shows_compare())
     else {
         return title.into_any_element();
     };

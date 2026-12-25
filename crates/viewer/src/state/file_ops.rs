@@ -54,8 +54,14 @@ impl AppState {
     }
 
     #[must_use]
-    pub(crate) fn undo_file_op_label(&self) -> Option<String> {
-        self.undo_stack.peek_label()
+    pub(crate) fn has_non_top_level_selected(&self) -> bool {
+        let Some(explorer) = self.explorer.as_ref() else {
+            return false;
+        };
+        let tree = explorer.tree();
+        explorer
+            .gallery()
+            .any(|id| !self.is_top_level_path(&tree.abs_path(id)))
     }
 
     #[must_use]
@@ -95,19 +101,37 @@ impl AppState {
         self.compare_total
     }
 
+    pub(crate) fn clear_compare_silently(&mut self) {
+        self.compare_items.clear();
+        self.compare_total = 0;
+    }
+
     pub(crate) fn open_compare(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
-        let mut unique = Vec::new();
+        if self.presenting {
+            return false;
+        }
+        let tree = self.explorer.as_ref().map(explorer::Explorer::tree);
+        let mut seen = std::collections::HashSet::new();
+        let mut unique = Vec::with_capacity(crate::stage::compare::MAX_COMPARE_PANES);
+        let mut total = 0usize;
         for path in paths {
-            if path.is_absolute() && !path.is_dir() && !unique.contains(&path) {
-                unique.push(path);
+            if !path.is_absolute() {
+                continue;
+            }
+            let is_file = match tree.and_then(|t| t.find_abs(&path)) {
+                Some(id) => tree.is_some_and(|t| t.is_file(id)),
+                None => !path.is_dir(),
+            };
+            if is_file && seen.insert(path.clone()) {
+                total += 1;
+                if unique.len() < crate::stage::compare::MAX_COMPARE_PANES {
+                    unique.push(path);
+                }
             }
         }
-        let total = unique.len();
         if total < 2 {
             return false;
         }
-        unique.truncate(crate::stage::compare::MAX_COMPARE_PANES);
-        self.presenting = false;
         self.compare_items = unique;
         self.compare_total = total;
         cx.notify();
@@ -116,15 +140,13 @@ impl AppState {
 
     pub(crate) fn close_compare(&mut self, cx: &mut Context<Self>) {
         if !self.compare_items.is_empty() {
-            self.compare_items.clear();
-            self.compare_total = 0;
+            self.clear_compare_silently();
             cx.notify();
         }
     }
 
     pub(crate) fn open_compare_winner(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.compare_items.clear();
-        self.compare_total = 0;
+        self.clear_compare_silently();
         self.open_search_hit(path, None, None, None, false, cx);
     }
 
@@ -157,13 +179,29 @@ impl AppState {
         paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) -> bool {
-        let clip = FileClipboard::new(op, paths);
-        if clip.is_empty() {
+        let provisional = FileClipboard::new(op, paths, None);
+        if provisional.is_empty() {
             return false;
         }
         if op == FileClipboardOp::Copy && self.clipboard_backend == ClipboardBackend::System {
-            let _wrote = write_os_clipboard_files(&clip.paths);
+            let _wrote = write_os_clipboard_files(&provisional.paths);
         }
+        let os_snapshot = cx.read_from_clipboard().and_then(|item| {
+            let ext: Vec<PathBuf> = item
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    gpui_kit::ClipboardEntry::ExternalPaths(ext) => {
+                        Some(ext.paths().iter().cloned())
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .filter(|path| path.is_absolute())
+                .collect();
+            (!ext.is_empty()).then_some(ext)
+        });
+        let clip = FileClipboard::new(op, &provisional.paths, os_snapshot);
         self.file_clipboard = Some(clip);
         cx.notify();
         true
@@ -209,6 +247,11 @@ impl AppState {
     #[must_use]
     pub(crate) fn is_top_level_path(&self, path: &Path) -> bool {
         self.folders.iter().any(|folder| folder.path == path)
+    }
+
+    #[must_use]
+    pub(crate) fn has_standalone_files(&self) -> bool {
+        self.folders.iter().any(|folder| folder.file)
     }
 
     pub(crate) fn refresh_affected_paths(
@@ -260,34 +303,56 @@ impl AppState {
         &mut self,
         path: &Path,
         cx: &mut Context<Self>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let explorer = self.explorer.as_mut()?;
         let tree = std::sync::Arc::clone(explorer.tree());
         let id = tree.find_abs(path)?;
+        let is_dir = tree.kind(id) == explorer::Kind::Dir;
         let row = explorer.reveal(id)?;
         let held = tree.hold(id);
         self.set_focus(held, row);
         cx.notify();
-        Some(row)
+        Some((row, is_dir))
     }
 
-    pub(super) fn settle_pending_focus_path(&mut self, cx: &mut Context<Self>) {
-        if let Some(target) = self.pending_focus_path.clone()
-            && let Some(explorer) = self.explorer.as_mut()
-        {
-            let tree = std::sync::Arc::clone(explorer.tree());
-            if let Some(id) = tree.find_abs(&target)
-                && let Some(row) = explorer.reveal(id)
+    pub(super) fn settle_pending_focus_path(
+        &mut self,
+        scanned_root: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.pending_focus_path.clone() {
+            let mut revealed = false;
+            if let Some(explorer) = self.explorer.as_mut() {
+                let tree = std::sync::Arc::clone(explorer.tree());
+                if let Some(id) = tree.find_abs(&target)
+                    && let Some(row) = explorer.reveal(id)
+                {
+                    let held = tree.hold(id);
+                    self.set_focus(held, row);
+                    revealed = true;
+                }
+            }
+            if revealed
+                || target.starts_with(scanned_root)
+                || !self
+                    .folders
+                    .iter()
+                    .any(|folder| !folder.file && folder.holds(&target))
             {
-                let held = tree.hold(id);
-                self.set_focus(held, row);
                 self.pending_focus_path = None;
             }
         }
-        if let Some(target) = self.pending_inline_rename.as_deref()
-            && self.node_on_disk(target).is_some()
-        {
-            cx.emit(super::StateEvent::InlineRenamePending);
+        if let Some(target) = self.pending_inline_rename.clone() {
+            if self.node_on_disk(&target).is_some() {
+                cx.emit(super::StateEvent::InlineRenamePending);
+            } else if target.starts_with(scanned_root)
+                || !self
+                    .folders
+                    .iter()
+                    .any(|folder| !folder.file && folder.holds(&target))
+            {
+                self.pending_inline_rename = None;
+            }
         }
     }
 }

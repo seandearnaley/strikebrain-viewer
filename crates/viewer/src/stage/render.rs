@@ -339,25 +339,28 @@ pub(super) fn unsupported(name: SharedString, size: Option<u64>, muted: Hsla) ->
 }
 
 impl Stage {
-    fn render_stage_body(&self, content: Option<AnyElement>, show_related: bool) -> AnyElement {
+    fn render_stage_layout(
+        &self,
+        stage: impl IntoElement,
+        find_bar: Option<AnyElement>,
+        presented_check: Option<impl IntoElement>,
+        show_inspector: bool,
+        show_related: bool,
+    ) -> gpui_kit::Div {
         let viewport = div()
             .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .size_full()
-            .children(content);
-        if show_related {
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(viewport)
-                .child(self.related.clone())
-                .into_any_element()
-        } else {
-            viewport.into_any_element()
-        }
+            .child(stage)
+            .children(find_bar)
+            .children(presented_check)
+            .when(show_inspector, |el| el.child(self.inspector.clone()));
+        h_flex()
+            .size_full()
+            .child(viewport)
+            .when(show_related, |row| row.child(self.related.clone()))
     }
 
     fn bind_stage_actions<E: InteractiveElement>(el: E, cx: &Context<Self>) -> E {
@@ -485,8 +488,8 @@ impl Render for Stage {
         let presented_check = self.render_presented_check(window, cx);
         let theme = cx.theme();
 
-        let find_bar =
-            (self.find.is_open() && self.can_find_in_file()).then(|| self.render_find_bar(cx));
+        let find_bar = (self.find.is_open() && self.can_find_in_file())
+            .then(|| self.render_find_bar(cx).into_any_element());
         let show_related = self.asked.related.is_open()
             && !self.asked.presenting
             && !compare
@@ -494,7 +497,6 @@ impl Render for Stage {
             && !atlas
             && !gallery
             && !matches!(self.content, Content::Blank);
-        let stage_body = self.render_stage_body(content, show_related);
         let show_inspector = self.asked.inspector.is_open()
             && !self.asked.presenting
             && (compare
@@ -526,14 +528,21 @@ impl Render for Stage {
             theme.background
         })
         .text_color(theme.foreground)
-        .child(stage_body)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .children(content),
+        )
         .children(bar);
-        div()
-            .relative()
-            .size_full()
-            .child(stage)
-            .children(find_bar)
-            .children(presented_check)
-            .when(show_inspector, |el| el.child(self.inspector.clone()))
+        self.render_stage_layout(
+            stage,
+            find_bar,
+            presented_check,
+            show_inspector,
+            show_related,
+        )
     }
 }
