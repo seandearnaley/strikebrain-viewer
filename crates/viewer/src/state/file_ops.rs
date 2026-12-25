@@ -387,9 +387,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn clipboard_clear_only_clears_matching_generation(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
         let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
-        let first = PathBuf::from("/tmp/first.txt");
-        let second = PathBuf::from("/tmp/second.txt");
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
 
         state.update(cx, |s, cx| {
             assert!(s.set_file_clipboard(FileClipboardOp::Cut, std::slice::from_ref(&first), cx));

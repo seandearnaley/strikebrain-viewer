@@ -572,12 +572,6 @@ pub(crate) fn move_entries(
             direct
         };
         if let Err(error) = move_path(&src, &target) {
-            if !matches!(error, FileOpError::AlreadyExists(_))
-                && path_exists_no_follow(&src)
-                && path_exists_no_follow(&target)
-            {
-                let _cleaned = remove_path_no_follow(&target);
-            }
             return Err(Box::new(TransferError {
                 error,
                 partial: finish_move(moved, replaced),

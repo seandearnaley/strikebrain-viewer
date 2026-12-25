@@ -38,10 +38,7 @@ pub(crate) fn move_path(src: &Path, dst: &Path) -> Result<(), FileOpError> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(err) if is_cross_device(&err) => {
-            if let Err(copy_err) = copy_recursive_no_follow(src, dst) {
-                let _cleanup = remove_path_no_follow(dst);
-                return Err(copy_err);
-            }
+            copy_recursive_no_follow(src, dst)?;
             remove_path_no_follow(src)
         }
         Err(err) => Err(map_io_error(src, &err)),
