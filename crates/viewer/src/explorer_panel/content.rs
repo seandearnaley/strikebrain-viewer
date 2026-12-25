@@ -186,6 +186,9 @@ impl Drop for DownloadJob {
 pub(super) struct Content {
     library: library::Library,
     settings: Option<storage::Settings>,
+    settings_tab: Option<storage::SettingsTab>,
+    initial_settings_tab: Option<storage::SettingsTab>,
+    issues_folder_filter: Option<PathBuf>,
     settings_generation: u64,
     store: Option<PathBuf>,
     thumbnail_cache_dir: Option<PathBuf>,
@@ -221,6 +224,9 @@ impl Content {
                     .map_or_else(|| cx.background_executor().clone(), |factory| factory()),
             ),
             settings: None,
+            settings_tab: None,
+            initial_settings_tab: None,
+            issues_folder_filter: None,
             settings_generation: 0,
             store,
             thumbnail_cache_dir: session.thumbnail_cache_dir.clone(),
@@ -332,6 +338,10 @@ impl ExplorerPanel {
 
     pub(crate) const fn search_settings(&self) -> SearchSettings {
         self.content.search_settings
+    }
+
+    pub(in crate::explorer_panel) const fn has_index_model(&self) -> bool {
+        self.content.store.is_some() && self.content.installed
     }
 
     pub(crate) fn set_search_listening(&mut self, active: bool) {

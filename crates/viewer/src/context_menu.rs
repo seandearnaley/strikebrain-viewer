@@ -16,6 +16,12 @@ use crate::state::{AppState, FileOpRequest};
 /// Folder", or "Open" where the row is not one of the tree's.
 pub(crate) type MenuHandler = Rc<dyn Fn(&mut App)>;
 
+#[derive(Default)]
+pub(crate) struct IndexMenuActions {
+    pub(crate) reindex: Option<MenuHandler>,
+    pub(crate) toggle_exclude: Option<(bool, MenuHandler)>,
+}
+
 /// Builds the context menu for a tree node (file, subfolder, or top-level
 /// sidebar row), respecting active multi-selection when triggered on a checked
 /// item.
@@ -23,7 +29,7 @@ pub(crate) fn build_node_menu(
     mut menu: PopupMenu,
     state: &Entity<AppState>,
     node: HeldNode,
-    on_reindex: Option<MenuHandler>,
+    index_actions: IndexMenuActions,
     cx: &App,
 ) -> PopupMenu {
     let model = state.read(cx);
@@ -94,10 +100,20 @@ pub(crate) fn build_node_menu(
         menu = add_subtree_items(menu, state, node);
     }
 
-    if let Some(reindex) = on_reindex {
-        menu = menu
-            .separator()
-            .item(PopupMenuItem::new("Re-index Folder").on_click(move |_, _, cx| reindex(cx)));
+    if index_actions.reindex.is_some() || index_actions.toggle_exclude.is_some() {
+        menu = menu.separator();
+        if let Some(reindex) = index_actions.reindex {
+            menu = menu
+                .item(PopupMenuItem::new("Re-index Folder").on_click(move |_, _, cx| reindex(cx)));
+        }
+        if let Some((excluded, toggle)) = index_actions.toggle_exclude {
+            let label = if excluded {
+                "Include in Index"
+            } else {
+                "Exclude from Index"
+            };
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| toggle(cx)));
+        }
     }
 
     if is_top_level {

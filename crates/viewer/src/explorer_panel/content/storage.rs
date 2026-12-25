@@ -8,19 +8,48 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogEntrance, DialogFooter};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, Role, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window, div, px,
 };
 
 use super::ExplorerPanel;
+use crate::explorer_panel::grouped;
 use crate::search::{self, ComputeMode, ModelProfile, ModelStatus, SearchSettings, VisionDetail};
 use crate::stage::gallery::disk_cache;
+use crate::theme::TABULAR_FIGURES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::explorer_panel::content) enum SettingsTab {
+    Folders,
+    Issues,
+    Model,
+}
+
+impl SettingsTab {
+    const fn index(self) -> usize {
+        match self {
+            Self::Folders => 0,
+            Self::Issues => 1,
+            Self::Model => 2,
+        }
+    }
+
+    const fn from_index(index: usize) -> Self {
+        match index {
+            0 => Self::Folders,
+            1 => Self::Issues,
+            _ => Self::Model,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) enum Remove {
@@ -116,22 +145,30 @@ impl IndexSettingsView {
 }
 
 impl Render for IndexSettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body_height = (window.viewport_size().height - px(185.)).clamp(px(330.), px(450.));
         let panel = self.panel.clone();
         let this = panel.read(cx);
         match this.content.settings.as_ref() {
-            Some(Settings::Storage(storage)) => this.storage_controls(&panel, storage, cx),
-            Some(Settings::Reading) | None => div()
+            Some(Settings::Storage(storage)) => {
+                this.storage_controls(&panel, storage, body_height, cx)
+            }
+            Some(Settings::Reading) | None => v_flex()
                 .id("search-storage")
                 .test_support()
-                .py_4()
+                .w_full()
+                .h(body_height)
+                .items_center()
+                .justify_center()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child("Reading index settings…")
                 .into_any_element(),
-            Some(Settings::Error(message)) => div()
+            Some(Settings::Error(message)) => v_flex()
                 .id("search-storage")
                 .test_support()
+                .w_full()
+                .h(body_height)
                 .py_2()
                 .text_sm()
                 .text_color(cx.theme().danger)
@@ -143,6 +180,25 @@ impl Render for IndexSettingsView {
 
 impl ExplorerPanel {
     pub(crate) fn manage_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.content.settings_tab = None;
+        self.content.initial_settings_tab = None;
+        self.content.issues_folder_filter = None;
+        self.open_settings_dialog(window, cx);
+    }
+
+    pub(in crate::explorer_panel::content) fn manage_content_on_issues(
+        &mut self,
+        root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.content.settings_tab = Some(SettingsTab::Issues);
+        self.content.initial_settings_tab = Some(SettingsTab::Issues);
+        self.content.issues_folder_filter = root;
+        self.open_settings_dialog(window, cx);
+    }
+
+    fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.storage_operation(None, cx);
         if window.has_active_dialog(cx) {
             return;
@@ -154,15 +210,22 @@ impl ExplorerPanel {
         window.open_dialog(cx, move |dialog, _, _| {
             let on_close = on_close.clone();
             let on_done = on_done.clone();
+            let body = body.clone();
             dialog
                 .title("Index Settings")
-                .width(px(540.))
+                .width(px(660.))
                 .centered()
                 .entrance(DialogEntrance::None)
                 .on_close(move |_, _, cx| {
                     let _alive = on_close.update(cx, ExplorerPanel::close_settings);
                 })
-                .child(body.clone())
+                .content(move |content, _, _| {
+                    content
+                        .min_h_0()
+                        .overflow_hidden()
+                        .gap_0()
+                        .child(body.clone())
+                })
                 .footer(DialogFooter::new().child(
                     Button::new("search-done").small().label("Done").on_click(
                         move |_, window, cx| {
@@ -174,10 +237,64 @@ impl ExplorerPanel {
         });
     }
 
+    pub(in crate::explorer_panel::content) fn select_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.content.settings_tab = Some(tab);
+        cx.notify();
+    }
+
+    pub(in crate::explorer_panel::content) fn open_issues_for(
+        &mut self,
+        root: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.content.settings_tab = Some(SettingsTab::Issues);
+        self.content.issues_folder_filter = root;
+        cx.notify();
+    }
+
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.content.stop_verify();
         self.content.settings = None;
+        self.content.settings_tab = None;
+        self.content.initial_settings_tab = None;
+        self.content.issues_folder_filter = None;
         cx.notify();
+    }
+
+    fn default_tab_for(storage: &Storage) -> SettingsTab {
+        if storage.model == ModelStatus::Installed && storage.model_verify != VerifyState::Corrupted
+        {
+            SettingsTab::Folders
+        } else {
+            SettingsTab::Model
+        }
+    }
+
+    fn resolved_tab(&self, storage: &Storage) -> SettingsTab {
+        if let Some(tab) = self.content.settings_tab {
+            return tab;
+        }
+        if storage.model_verify == VerifyState::Corrupted {
+            return SettingsTab::Model;
+        }
+        self.content
+            .initial_settings_tab
+            .unwrap_or_else(|| Self::default_tab_for(storage))
+    }
+
+    fn apply_loaded_storage(&mut self, storage: Storage, cx: &mut Context<Self>) {
+        self.content.installed = storage.model == ModelStatus::Installed;
+        self.content.media_installed =
+            self.content.installed && storage.media == ModelStatus::Installed;
+        if self.content.initial_settings_tab.is_none() {
+            self.content.initial_settings_tab = Some(Self::default_tab_for(&storage));
+        }
+        self.emit_model_state(cx);
+        self.content.settings = Some(Settings::Storage(storage));
     }
 
     fn verify_installed_asset(&mut self, is_media: bool, cx: &mut Context<Self>) {
@@ -327,16 +444,10 @@ impl ExplorerPanel {
                 {
                     return;
                 }
-                this.content.settings = Some(match storage {
-                    Ok(storage) => {
-                        this.content.installed = storage.model == ModelStatus::Installed;
-                        this.content.media_installed =
-                            this.content.installed && storage.media == ModelStatus::Installed;
-                        this.emit_model_state(cx);
-                        Settings::Storage(storage)
-                    }
-                    Err(e) => Settings::Error(e.to_string()),
-                });
+                match storage {
+                    Ok(storage) => this.apply_loaded_storage(storage, cx),
+                    Err(e) => this.content.settings = Some(Settings::Error(e.to_string())),
+                }
                 cx.notify();
             });
         })
@@ -413,16 +524,10 @@ impl ExplorerPanel {
                 {
                     return;
                 }
-                this.content.settings = Some(match storage {
-                    Ok(storage) => {
-                        this.content.installed = storage.model == ModelStatus::Installed;
-                        this.content.media_installed =
-                            this.content.installed && storage.media == ModelStatus::Installed;
-                        this.emit_model_state(cx);
-                        Settings::Storage(storage)
-                    }
-                    Err(e) => Settings::Error(e.to_string()),
-                });
+                match storage {
+                    Ok(storage) => this.apply_loaded_storage(storage, cx),
+                    Err(e) => this.content.settings = Some(Settings::Error(e.to_string())),
+                }
                 cx.notify();
             });
         })
@@ -451,80 +556,195 @@ impl ExplorerPanel {
             })
     }
 
-    fn storage_controls(&self, panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
+    fn storage_controls(
+        &self,
+        panel: &Entity<Self>,
+        storage: &Storage,
+        body_height: Pixels,
+        cx: &App,
+    ) -> AnyElement {
         let installed = storage.model == ModelStatus::Installed;
-        let settings = storage.settings;
-        let top_row = h_flex()
+        let active_tab = self.resolved_tab(storage);
+        let issues_summary = self.total_issue_counts(&storage.indexes, installed);
+        let theme = cx.theme();
+
+        let tab_panel = panel.clone();
+        let mut issues_tab = Tab::new().label("Issues").aria_label("Issues");
+        if !issues_summary.is_empty() {
+            let badge_color = if issues_summary.errors > 0 {
+                theme.danger
+            } else {
+                theme.warning
+            };
+            issues_tab = issues_tab.suffix(
+                div()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(badge_color.opacity(0.14))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .font_features(TABULAR_FIGURES.clone())
+                    .text_color(badge_color)
+                    .child(grouped(issues_summary.total())),
+            );
+        }
+
+        let tabs = TabBar::new("index-settings-tabs")
+            .segmented()
+            .small()
+            .selected_index(active_tab.index())
+            .child(Tab::new().label("Folders").aria_label("Folders"))
+            .child(issues_tab)
+            .child(
+                Tab::new()
+                    .label("Model & Cache")
+                    .aria_label("Model & Cache"),
+            )
+            .on_click(move |ix, _, cx| {
+                let next = SettingsTab::from_index(*ix);
+                tab_panel.update(cx, |this, cx| this.select_settings_tab(next, cx));
+            });
+
+        let header = h_flex()
+            .w_full()
             .items_center()
             .justify_between()
-            .gap_2()
-            .child(self.automatic_control(panel))
-            .children(storage.log.clone().map(|path| {
-                Button::new("search-diagnostics")
-                    .small()
-                    .ghost()
-                    .label("Show Diagnostic Log")
-                    .on_click(move |_, _, cx| cx.reveal_path(&path))
-            }));
+            .gap_3()
+            .pb_2p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(tabs)
+            .child(self.automatic_control(panel));
 
-        let show_media_row = storage.model == ModelStatus::Installed
-            && (settings.media_enabled
-                || storage.media != ModelStatus::Missing
-                || storage.media_partial > 0);
+        let body = match active_tab {
+            SettingsTab::Folders => self.render_folders_tab(panel, &storage.indexes, installed, cx),
+            SettingsTab::Issues => {
+                self.render_issues_summary_tab(panel, &storage.indexes, installed, cx)
+            }
+            SettingsTab::Model => self.render_model_tab(panel, storage, cx),
+        };
 
         v_flex()
             .id("search-storage")
             .test_support()
-            .gap_3()
+            .w_full()
+            .h(body_height)
+            .min_h_0()
+            .gap_2p5()
             .text_sm()
-            .child(top_row)
-            .children(self.source_states(panel, &storage.indexes, installed, cx))
+            .child(header)
             .child(
                 v_flex()
-                    .gap_2p5()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .pt_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Local model"),
-                    )
-                    .child(Self::setting_row(
-                        "Model",
-                        Self::profile_switcher(panel, settings.profile),
-                        cx,
-                    ))
-                    .child(Self::setting_row(
-                        "Compute",
-                        Self::compute_switcher(panel, settings.compute),
-                        cx,
-                    ))
-                    .child(Self::setting_row(
-                        "Image detail",
-                        Self::vision_switcher(panel, settings.vision_detail),
-                        cx,
-                    ))
-                    .child(Self::media_toggle(panel, settings.media_enabled))
-                    .child(self.model_controls(panel, storage, cx))
-                    .children(show_media_row.then(|| self.media_controls(panel, storage, cx))),
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
             )
-            .children(storage.thumbnails.map(|bytes| {
+            .into_any_element()
+    }
+
+    fn render_model_tab(&self, panel: &Entity<Self>, storage: &Storage, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let settings = storage.settings;
+        let show_media_row = storage.model == ModelStatus::Installed
+            && (settings.media_enabled
+                || storage.media != ModelStatus::Missing
+                || storage.media_partial > 0);
+        let has_cache_card = storage.thumbnails.is_some() || storage.log.is_some();
+
+        let model_card = v_flex()
+            .w_full()
+            .px_3()
+            .py_2p5()
+            .gap_2()
+            .rounded(theme.radius_lg)
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .child("Local model"),
+            )
+            .child(Self::setting_row(
+                "Model",
+                Self::profile_switcher(panel, settings.profile),
+                cx,
+            ))
+            .child(Self::setting_row(
+                "Compute",
+                Self::compute_switcher(panel, settings.compute),
+                cx,
+            ))
+            .child(Self::setting_row(
+                "Image detail",
+                Self::vision_switcher(panel, settings.vision_detail),
+                cx,
+            ))
+            .child(Self::media_toggle(panel, settings.media_enabled))
+            .child(
                 v_flex()
                     .gap_2()
+                    .pt_2()
                     .border_t_1()
-                    .border_color(cx.theme().border)
-                    .pt_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Thumbnail cache"),
-                    )
-                    .child(Self::thumbnail_controls(panel, bytes, cx))
-            }))
-            .into_any_element()
+                    .border_color(theme.border)
+                    .child(self.model_controls(panel, storage, cx))
+                    .children(show_media_row.then(|| self.media_controls(panel, storage, cx))),
+            );
+
+        let mut list = v_flex()
+            .id("index-model-scroll")
+            .size_full()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .pr_1()
+            .gap_2p5()
+            .child(model_card);
+
+        if has_cache_card {
+            let mut card = v_flex()
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .gap_2()
+                .rounded(theme.radius_lg)
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child("Cache & diagnostics"),
+                );
+            if let Some(bytes) = storage.thumbnails {
+                card = card.child(Self::thumbnail_controls(panel, bytes, cx));
+            }
+            if let Some(path) = storage.log.clone() {
+                card = card.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().text_sm().child("Diagnostic log"))
+                        .child(
+                            Button::new("search-diagnostics")
+                                .small()
+                                .ghost()
+                                .label("Show Diagnostic Log")
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        ),
+                );
+            }
+            list = list.child(card);
+        }
+
+        list.into_any_element()
     }
 
     fn setting_row(label: &'static str, control: AnyElement, cx: &App) -> AnyElement {

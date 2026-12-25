@@ -41,6 +41,7 @@ use super::grouping::{
 };
 use crate::audio::Audition;
 use crate::columns::{self, Columns};
+use crate::context_menu::{IndexMenuActions, build_node_menu};
 use crate::search::graph::load_scope_centroids;
 use crate::search::slab::CentroidItem;
 use crate::state::{FolderLayout, StageView, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop, tile_after};
@@ -1251,7 +1252,7 @@ impl Gallery {
                 .then(|| crate::drag::DraggedItems::for_node(self.state.clone(), node, false)),
         )
         .context_menu(move |menu, _, cx| {
-            crate::context_menu::build_node_menu(menu, &menu_state, node, None, cx)
+            build_node_menu(menu, &menu_state, node, IndexMenuActions::default(), cx)
         });
         let tile = if is_audio {
             let aud_path = Arc::clone(&path);

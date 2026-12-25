@@ -36,7 +36,7 @@ use gpui_kit::{
     prelude::*, px, uniform_list,
 };
 
-use crate::context_menu::MenuHandler;
+use crate::context_menu::IndexMenuActions;
 use crate::drag::DraggedItems;
 
 use crate::keys::{
@@ -780,8 +780,8 @@ impl ExplorerPanel {
                         .then(|| DraggedItems::for_node(state_entity.clone(), node, folder)),
                 )
                 .context_menu(move |menu, _, cx| {
-                    let reindex = Self::reindex_handler(&menu_panel, node, cx);
-                    crate::context_menu::build_node_menu(menu, &menu_state, node, reindex, cx)
+                    let actions = Self::index_menu_actions(&menu_panel, node, cx);
+                    crate::context_menu::build_node_menu(menu, &menu_state, node, actions, cx)
                 })
                 .when(folder, |row| {
                     row.tooltip(state.folder_tooltip(node)).removable(shown)
@@ -790,19 +790,57 @@ impl ExplorerPanel {
             .collect()
     }
 
-    fn reindex_handler(panel: &WeakEntity<Self>, node: HeldNode, cx: &App) -> Option<MenuHandler> {
-        let shown = panel.upgrade()?;
+    fn index_menu_actions(panel: &WeakEntity<Self>, node: HeldNode, cx: &App) -> IndexMenuActions {
+        let Some(shown) = panel.upgrade() else {
+            return IndexMenuActions::default();
+        };
         let this = shown.read(cx);
-        let tree = this.state.read(cx).explorer()?.tree();
-        let folder = tree.node(node).filter(|id| tree.kind(*id).is_folder())?;
+        let state = this.state.read(cx);
+        let Some(tree) = state.explorer().map(Explorer::tree) else {
+            return IndexMenuActions::default();
+        };
+        let Some(folder) = tree.node(node).filter(|id| tree.kind(*id).is_folder()) else {
+            return IndexMenuActions::default();
+        };
         let path = tree.abs_path(folder);
-        if !this.can_reindex(&path, cx) {
-            return None;
+        let reindex = this.can_reindex(&path, cx).then(|| {
+            let panel = panel.clone();
+            let path = path.clone();
+            Rc::new(move |cx: &mut App| {
+                let _alive = panel.update(cx, |this, cx| this.reindex_folder(&path, cx));
+            }) as crate::context_menu::MenuHandler
+        });
+        let has_index_model = this.has_index_model();
+        let toggle_exclude = (!state.is_folder_row(node))
+            .then(|| this.index_owner(&path, cx))
+            .flatten()
+            .and_then(|root| {
+                let rel = path
+                    .strip_prefix(&root)
+                    .ok()?
+                    .to_string_lossy()
+                    .into_owned();
+                let clean = crate::FolderIndexPolicy::normalize_rel(&rel)?;
+                let excluded = this.folder_policy(&root).is_excluded_rel(&clean);
+                if !has_index_model && !excluded {
+                    return None;
+                }
+                let panel = panel.clone();
+                let handler: crate::context_menu::MenuHandler = Rc::new(move |cx: &mut App| {
+                    let _alive = panel.update(cx, |this, cx| {
+                        if excluded {
+                            this.include_subfolder_in_index(&root, &clean, cx);
+                        } else {
+                            this.exclude_subfolder_from_index(&root, &clean, cx);
+                        }
+                    });
+                });
+                Some((excluded, handler))
+            });
+        IndexMenuActions {
+            reindex,
+            toggle_exclude,
         }
-        let panel = panel.clone();
-        Some(Rc::new(move |cx| {
-            let _alive = panel.update(cx, |this, cx| this.reindex_folder(&path, cx));
-        }))
     }
 
     /// The tree, with the selection bar floating over its bottom while
