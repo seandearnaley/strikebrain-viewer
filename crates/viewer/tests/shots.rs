@@ -1267,6 +1267,36 @@ fn main() {
             &format!("stage-find-markdown-{suffix}"),
         ));
 
+        let (_orders, orders) = folder(
+            "orders",
+            &[(
+                "orders.csv",
+                "Order,Date,City,Customer,Total\n\
+                 10000,2026-01-01,Oslo,Ada Lovelace,931.18\n\
+                 10001,2026-02-02,São Paulo,Grace Hopper,\"1,999.69\"\n\
+                 10002,2026-03-03,Tromsø,\"Hopper, Grace\",67.88\n",
+            )],
+        );
+        let mut cx = context();
+        let (handle, view) = open(&mut cx, Launch::Folders(vec![orders]));
+        let table = node(&mut cx, &view, "orders.csv");
+        cx.update_window(handle, |_, window, cx| window.click(table, cx))
+            .expect("open the table");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("stage", cx);
+            window.press("secondary-f", cx);
+            window.input("hopper", cx);
+        })
+        .expect("find in the table");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-find-table-{suffix}"),
+        ));
+
         // Deeply nested breadcrumbs collapsed to `root > … > parent > file`
         let (_deep_dir, deep_root) = folder(
             "workspace",

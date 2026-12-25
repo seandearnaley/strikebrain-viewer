@@ -23,6 +23,7 @@ pub(crate) enum Shown {
     Image(String),
     Markdown(String),
     Code(String),
+    Table(String),
     Unsupported(String),
 }
 
@@ -42,6 +43,7 @@ pub(crate) fn shown(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<
             .map(Shown::Unsupported)
             .or_else(|| label("stage-image").map(Shown::Image))
             .or_else(|| label("stage-markdown").map(Shown::Markdown))
+            .or_else(|| label("table").map(Shown::Table))
             .or_else(|| {
                 window.try_find("stage-code")?;
                 let editor = code_view(window);

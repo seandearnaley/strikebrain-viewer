@@ -18,6 +18,7 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
@@ -25,6 +26,7 @@ use explorer::{HEAD_LEN, Viewer, viewer_for};
 use gpui_kit::SharedString;
 
 use super::raw;
+use super::table::{Cells, is_table};
 
 /// Text files larger than this are unsupported: 10 MB. Measured in
 /// milestone 3 (release, M4 Max): a 10 MB file of 360,000 lines reaches
@@ -113,6 +115,7 @@ pub(crate) enum Loaded {
         viewer: Viewer,
         stamp: Stamp,
         text: Option<SharedString>,
+        table: Option<Arc<Cells>>,
     },
     /// Anything else: a binary file, text over the limit, a symlink to
     /// something that is not a file, a file that cannot be read. `len` is
@@ -208,6 +211,7 @@ fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Resul
             viewer,
             stamp,
             text: None,
+            table: None,
         },
         _ => {
             // One byte past the limit tells a file that grew since its
@@ -217,10 +221,15 @@ fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Resul
             if bytes.len() as u64 > TEXT_LIMIT {
                 unsupported
             } else {
+                let text = decode(bytes);
+                let table = is_table(Path::new(name))
+                    .then(|| Cells::parse(&text))
+                    .flatten();
                 Loaded::Text {
                     viewer,
                     stamp,
-                    text: Some(decode(bytes)),
+                    text: Some(text),
+                    table: table.map(Arc::new),
                 }
             }
         }
@@ -499,7 +508,8 @@ mod tests {
             Loaded::Text {
                 viewer: Viewer::Code,
                 stamp,
-                text: None
+                text: None,
+                table: None
             }
         );
         // A different size is a different stamp: read again.

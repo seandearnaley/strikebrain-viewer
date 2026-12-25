@@ -323,6 +323,7 @@ Limits and caches:
 - Text files over 10 MB are `Unsupported`. Milestone 3 measured the editor and kept 10 MB: see Risks.
 - Markdown files over 256 KB open in the code view, as their source: the Markdown view's first frame grows with the square of the document's size (see Risks).
 - Invalid UTF-8 is decoded lossily.
+- A `.csv` or `.tsv` file shows as a read-only table (`stage/table.rs`, the Kit's `DataTable`), its first row the header, which stays in place; only the rows in view are drawn. `stage/table/cells.rs` picks tab, semicolon or comma, whichever the header and the first 200 rows agree on, and keeps the file's text with the offsets of its cells. Columns are as wide as the widest of their header and four longest cells, from 48 to 360 px, and a column that is at least nine tenths numbers aligns right. A line break inside a cell shows as a space, and ⌘C copies the selected cell whole. A file with an unclosed quote, one column, more than 1,000 columns, or rows that mostly disagree on their number of cells shows as text. The bar has the table's size and a Table | Text switch, which holds for every such file until the app quits.
 - Decoded images live in a bounded least-recently-used cache holding 8 images and 512 MB of decoded pixels, every frame of an animation counted. An image's size is counted once it is decoded; making room evicts the images used longest ago, never the one on the stage, which stays whatever its size until it leaves. Evicted images release their GPU texture. The pictures of a Markdown document have a cache of their own, 256 MB, read as they come on screen.
 - Pictures over 64 MB on disk, and GIFs or animated WebP pictures over 16 MB, are `Unsupported`: a picture is decoded whole, and every frame of an animation up front. One whose header gives more than 1 GiB of pixels is refused before they are read, and so is an animation whose frames pass that together; a thumbnail's limit is 512 MiB. An SVG that links to another file, or is compressed, is refused.
 - HEIC and AVIF pictures decode with `heifer`, within the same limits, on the stage, in thumbnails and for search. It turns and mirrors a picture as its container says, so the EXIF orientation is left alone. A sequence shows its main picture, still.
@@ -374,10 +375,11 @@ Bindings are GPUI actions bound per key context: `Explorer`, `Filter`, `Gallery`
 | Space | Toggle checkbox | Present from the focused tile | Play or pause audio or video, otherwise present | Next file |
 | Enter | Open the focused file or folder | Open the focused tile | Play or pause audio or video, otherwise present | |
 | X | | | Select or deselect the file | Select or deselect the file |
+| T | | | Show a CSV or TSV file as a table or as text | The same |
 | Esc | Clear the filter | Focus the explorer; nothing while it is hidden | Back to the gallery with two or more files checked; otherwise focus the explorer, or nothing while it is hidden | Leave |
 | Home, End | Jump | First tile, last tile | Jump within text | Jump within text |
 | Page Up, Page Down | Jump | Move focus by a screen of rows | Jump within text | Jump within text |
-| ⌘F | Focus the filter | Focus the filter, showing the explorer | Find in text or Markdown, otherwise focus the filter | |
+| ⌘F | Focus the filter | Focus the filter, showing the explorer | Find in text, a table or Markdown, otherwise focus the filter | |
 | ⌘K or ⇧⌘F | Search | Search | Search | |
 | ⌘O | Add folders | Add folders | Add folders | |
 | ⌘⌫ | Remove the focused top-level row, a folder or a file | | | |

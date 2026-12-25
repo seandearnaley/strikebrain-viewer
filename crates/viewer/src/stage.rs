@@ -62,6 +62,7 @@ mod related;
 mod render;
 pub(crate) mod search;
 mod storage;
+mod table;
 mod text;
 mod video;
 mod zoom;
@@ -80,7 +81,7 @@ use gpui_kit::{
 use crate::audio::AudioEngine;
 use crate::keys::{
     AtlasDismiss, LeavePresentation, NextFile, Present, PreviousFile, ToggleAudioLoop,
-    ToggleAudioMute,
+    ToggleAudioMute, ToggleTable,
 };
 use crate::state::{AppState, StateEvent};
 
@@ -97,6 +98,7 @@ use load::Stamp;
 use related::RelatedRail;
 use search::StageSearch;
 use storage::StorageView;
+use table::{Cells, TableView};
 use text::{Scroll, TextViews};
 use video::{VideoProbe, VideoView};
 
@@ -269,6 +271,7 @@ enum Content {
     Video(File),
     Markdown(File),
     Code(File),
+    Table(File),
     Unsupported {
         name: SharedString,
         size: Option<u64>,
@@ -306,6 +309,7 @@ impl Showing {
 struct CachedText {
     stamp: Stamp,
     text: SharedString,
+    table: Option<Arc<Cells>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,6 +498,9 @@ pub(crate) struct Stage {
     presents_check: bool,
     texts: Lru<Arc<Path>, CachedText>,
     text_views: TextViews,
+    table: TableView,
+    cells: Option<Arc<Cells>>,
+    tables_as_text: bool,
     find: StageFind,
     gallery: Entity<Gallery>,
     storage: Entity<StorageView>,
@@ -682,6 +689,9 @@ impl Stage {
             presents_check: false,
             texts: Lru::new(TEXT_CACHE_BYTES),
             text_views,
+            table: TableView::new(window, cx),
+            cells: None,
+            tables_as_text: false,
             find,
             link: None,
             heading_task: None,
@@ -837,6 +847,7 @@ impl Stage {
     pub(crate) fn probe(&self, cx: &App) -> StageProbe {
         let scroll = match self.content {
             Content::Code(_) => self.text_views.code_scroll(cx),
+            Content::Table(_) => self.table.scrolled(cx),
             Content::Markdown(_) => self.text_views.markdown_scroll(cx),
             Content::Blank
             | Content::Image(..)
@@ -926,6 +937,36 @@ impl Stage {
     pub(crate) fn toggle_check(&mut self, cx: &mut Context<Self>) {
         self.presents_check = self.asked.presenting;
         self.state.update(cx, AppState::toggle_staged_check);
+    }
+
+    fn shows_table(&self) -> Option<bool> {
+        match &self.content {
+            Content::Table(_) => Some(true),
+            Content::Code(_) => self.cells.is_some().then_some(false),
+            _ => None,
+        }
+    }
+
+    fn has_bar(&self) -> bool {
+        self.asked.has_bar() || (!self.asked.presenting && self.shows_table().is_some())
+    }
+
+    fn toggle_table(&mut self, _: &ToggleTable, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(as_table) = self.shows_table() else {
+            return cx.propagate();
+        };
+        let (Content::Table(file) | Content::Code(file), Some(stamp), Some(cells)) = (
+            self.content.clone(),
+            self.showing.as_ref().and_then(|showing| showing.stamp),
+            self.cells.clone(),
+        ) else {
+            return;
+        };
+        self.tables_as_text = as_table;
+        self.focus_from_view(window, cx);
+        self.content = self.show_text(file, stamp, cells.text(), window, cx);
+        self.apply_find(true, cx);
+        cx.notify();
     }
 
     fn toggle_audio_loop(&mut self, _: &ToggleAudioLoop, _: &mut Window, cx: &mut Context<Self>) {
@@ -1021,7 +1062,7 @@ impl Stage {
                 12.0
             };
         let bottom_offset = if !self.asked.is_compare()
-            && (matches!(self.content, Content::Image(..)) || self.asked.has_bar())
+            && (matches!(self.content, Content::Image(..)) || self.has_bar())
         {
             56.0
         } else {
@@ -1146,6 +1187,7 @@ impl Stage {
         }
         match self.content {
             Content::Code(_) => self.text_views.scroll_code(scroll, cx),
+            Content::Table(_) => self.table.scroll(scroll, cx),
             Content::Markdown(_) => self.text_views.scroll_markdown(scroll, cx),
             Content::Blank
             | Content::Image(..)
