@@ -18,7 +18,7 @@ use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
     CloseWindow, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView, FolderGalleryView,
     FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers, Minimize, MoveHere,
-    MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal, ShowAll, StartPresenting,
+    MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal, ShowAll, StartPresenting,
     ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
@@ -73,6 +73,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::action("New Folder", NewFolder),
             MenuItem::separator(),
             MenuItem::action("Rename…", RenameItem),
+            MenuItem::action("Move to…", MoveTo),
             MenuItem::action("Move to Trash", MoveToTrash),
             MenuItem::separator(),
             MenuItem::action(REVEAL, Reveal),
@@ -255,6 +256,7 @@ mod tests {
                 "New Folder",
                 "-",
                 "Rename…",
+                "Move to…",
                 "Move to Trash",
                 "-",
                 super::REVEAL,

@@ -179,6 +179,7 @@ actions!(
         /// Copies that file's or folder's path.
         CopyPath,
         MoveHere,
+        MoveTo,
         MoveToTrash,
         RenameItem,
         NewFolder,
@@ -365,6 +366,7 @@ fn file_op_bindings() -> Vec<KeyBinding> {
             KeyBinding::new(secondary!("v"), Paste, ctx),
             KeyBinding::new(secondary!("z"), Undo, ctx),
             KeyBinding::new(TRASH_KEY, MoveToTrash, ctx),
+            KeyBinding::new(secondary!("shift-m"), MoveTo, ctx),
             KeyBinding::new("f2", RenameItem, ctx),
             KeyBinding::new(secondary!("shift-n"), NewFolder, ctx),
         ]);
@@ -804,6 +806,8 @@ mod tests {
         assert_bound(secondary!("v"), Some(EXPLORER), &Paste);
         assert_bound(secondary!("z"), Some(EXPLORER), &Undo);
         assert_bound("f2", Some(EXPLORER), &RenameItem);
+        assert_bound(secondary!("shift-m"), Some(EXPLORER), &MoveTo);
+        assert_bound(secondary!("shift-m"), Some(STAGE), &MoveTo);
         assert_bound(secondary!("shift-n"), Some(EXPLORER), &NewFolder);
     }
 

@@ -22,6 +22,7 @@ icon_assets!(
         Volume2,
         VolumeX,
         FolderPlus,
+        FolderInput,
         FolderUp,
         LayoutGrid,
         List,

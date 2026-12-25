@@ -17,7 +17,7 @@ use crate::file_ops::{
     self, ConflictPolicy, FileClipboardOp, FileOpError, TrashBackend, UndoEntry, display_name,
     stem_selection_end, validate_entry_name,
 };
-use crate::keys::{MoveHere, MoveToTrash, NewFolder, RenameItem};
+use crate::keys::{MoveHere, MoveTo, MoveToTrash, NewFolder, RenameItem};
 use crate::stage::Stage;
 use crate::state::{AppState, FileOpRequest, StageView};
 
@@ -115,6 +115,7 @@ impl AppView {
             .on_action(cx.listener(Self::action_file_cut))
             .on_action(cx.listener(Self::action_file_paste))
             .on_action(cx.listener(Self::action_move_here))
+            .on_action(cx.listener(Self::action_move_to))
             .on_action(cx.listener(Self::action_move_to_trash))
             .on_action(cx.listener(Self::action_file_undo))
             .on_action(cx.listener(Self::action_rename_item))
@@ -148,6 +149,7 @@ impl AppView {
                     cx,
                 );
             }
+            FileOpRequest::MoveTo(paths) => Self::open_move_to_dialog(paths.clone(), window, cx),
             FileOpRequest::Trash(paths) => self.start_trash(paths.clone(), window, cx),
             FileOpRequest::Rename(path) => self.start_rename(path, window, cx),
             FileOpRequest::CommitRename { path, new_name } => {
@@ -195,6 +197,40 @@ impl AppView {
         if let Some(dest) = self.paste_destination(window, cx) {
             self.paste_into(dest, true, window, cx);
         }
+    }
+
+    fn action_move_to(&mut self, _: &MoveTo, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        let targets = self.action_targets(false, window, cx);
+        if !targets.is_empty() {
+            Self::open_move_to_dialog(targets, window, cx);
+        }
+    }
+
+    fn open_move_to_dialog(sources: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if sources.is_empty() {
+            return;
+        }
+        let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Move".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let Some(dest_dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _alive = this.update_in(cx, |_, window, cx| {
+                Self::start_transfer(sources, dest_dir, true, false, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn action_move_to_trash(
@@ -673,6 +709,10 @@ impl AppView {
                             .update(cx, |state, cx| state.push_undo_entry(entry, cx));
                     }
                     if count > 0 {
+                        if is_move {
+                            this.state
+                                .update(cx, |s, _| s.record_move_destination(dest_for_msg.clone()));
+                        }
                         this.after_disk_change(&affected, focus, cx);
                         let verb = if is_move { "Moved" } else { "Copied" };
                         let message = format!(
