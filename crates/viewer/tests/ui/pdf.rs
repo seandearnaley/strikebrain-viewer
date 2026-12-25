@@ -2,7 +2,7 @@ use std::path::Path;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, SharedString, TestAppContext};
-use viewer::keys::{GoBack, GoForward, Present, ZoomIn, ZoomOut, ZoomReset};
+use viewer::keys::{GoBack, GoForward, OpenSearch, Present, ZoomIn, ZoomOut, ZoomReset};
 use viewer::{AppView, Launch, draw_pdf_pages_with};
 
 use crate::pdf_support::{locked_pdf, pdf_with, plain_pdf};
@@ -280,6 +280,57 @@ fn a_page_past_the_limits_stops_alone_and_the_others_still_draw(cx: &mut TestApp
     assert_eq!(number(cx, handle).as_deref(), Some("Page 3 of 3"));
     assert_eq!(label(cx, handle, ("pdf-page-unreadable", 2_usize)), None);
     assert!(probe(cx, &view).pdf_tiles() >= 2);
+}
+
+#[gpui_kit::test]
+fn a_page_that_stops_drawing_says_so_over_what_was_drawn_before(cx: &mut TestAppContext) {
+    let dir = folder(&[]);
+    write(dir.path(), "paper.pdf", plain_pdf(1));
+    let (handle, view) = open(cx, dir.path(), "paper.pdf");
+    let notice = ("pdf-page-unreadable", 0_usize);
+    let drawn = probe(cx, &view).pdf_tiles();
+    assert!(drawn > 0);
+
+    dispatch(cx, handle, OpenSearch);
+    press(cx, handle, "escape");
+    settle(cx, handle);
+    assert_eq!(probe(cx, &view).pdf_tiles(), drawn);
+    write(dir.path(), "paper.pdf", plain_pdf(2));
+    dispatch(cx, handle, ZoomIn);
+    settle(cx, handle);
+    assert_eq!(probe(cx, &view).pdf_tiles(), drawn);
+    assert_eq!(
+        label(cx, handle, notice).as_deref(),
+        Some("Couldn't draw this page")
+    );
+
+    dispatch(cx, handle, ZoomReset);
+    settle(cx, handle);
+    assert_eq!(label(cx, handle, notice), None);
+}
+
+#[gpui_kit::test]
+fn links_past_the_memory_kept_for_them_come_back_with_their_page(cx: &mut TestAppContext) {
+    let address = format!("https://example.com/{}", "a".repeat(2_000));
+    let target = format!("/Subtype/Link/A<</S/URI/URI({address})>>");
+    let links = format!("<<{target}/Rect[0 700 612 792]>>").repeat(250);
+    let paper = pdf_with("", 12, |_| (format!("/Annots[{links}]"), String::new()));
+    let dir = folder(&[]);
+    write(dir.path(), "paper.pdf", paper);
+    let (handle, view) = open(cx, dir.path(), "paper.pdf");
+    let kept = |cx: &mut TestAppContext| probe(cx, &view).pdf_link_bytes();
+    assert!(kept(cx) > 0);
+    for _ in 0..12 {
+        press(cx, handle, "pagedown");
+    }
+    settle(cx, handle);
+    assert!(kept(cx) <= 4 * 1024 * 1024, "{}", kept(cx));
+    press(cx, handle, "home");
+    settle(cx, handle);
+    assert_eq!(
+        label(cx, handle, link(0, 0)).map(|label| label.len()),
+        Some(200)
+    );
 }
 
 #[gpui_kit::test]

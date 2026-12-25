@@ -10,7 +10,7 @@ use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, EventEmitter, Half as _, IntoElement, ObjectFit,
+    AnyElement, AppContext as _, Bounds, Context, EventEmitter, Half as _, IntoElement, ObjectFit,
     ParentElement as _, Pixels, Point, Render, RenderImage, Role, SharedString, Size,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
     container_query, div, img, point, prelude::*, px, relative,
@@ -25,6 +25,7 @@ use crate::theme::{page_ink, page_paper};
 use layout::{Frame, Layout, Place, clamped};
 
 const TILE_BYTES: usize = 256 * 1024 * 1024;
+const LINK_BYTES: usize = 4 * 1024 * 1024;
 const LONGEST_TIP: usize = 200;
 const TOP: Place = Place { page: 0, down: -1. };
 
@@ -51,7 +52,7 @@ pub(super) struct PdfView {
     places: HashMap<PathBuf, Place>,
     scroll: VirtualListScrollHandle,
     tiles: Lru<Tile, Arc<RenderImage>>,
-    links: HashMap<u32, Rc<[Link]>>,
+    links: Lru<u32, Rc<[Link]>>,
     failed: HashSet<u32>,
     drawing: Option<Load>,
     told: Option<Status>,
@@ -79,7 +80,7 @@ impl PdfView {
             places: HashMap::new(),
             scroll: VirtualListScrollHandle::new(),
             tiles: Lru::new(TILE_BYTES),
-            links: HashMap::new(),
+            links: Lru::new(LINK_BYTES),
             failed: HashSet::new(),
             drawing: None,
             told: None,
@@ -117,7 +118,7 @@ impl PdfView {
         self.kept = None;
         self.layout = None;
         self.told = None;
-        self.links.clear();
+        self.links = Lru::new(LINK_BYTES);
         self.failed.clear();
         for image in self.tiles.drain() {
             cx.drop_image(image, None);
@@ -166,6 +167,10 @@ impl PdfView {
 
     pub(super) fn tiles(&self) -> usize {
         self.tiles.len()
+    }
+
+    pub(super) fn link_bytes(&self) -> usize {
+        self.links.used()
     }
 
     pub(super) fn status(&self) -> Option<Status> {
@@ -304,9 +309,11 @@ impl PdfView {
         }
         let at = self.offset();
         let (wanted, _) = layout.wanted(at.x, at.y);
+        let is_held =
+            |tile: &Tile| self.tiles.peek(tile).is_some() && self.links.peek(&tile.page).is_some();
         let next = wanted
             .into_iter()
-            .find(|tile| self.tiles.peek(tile).is_none() && !self.failed.contains(&tile.page));
+            .find(|tile| !is_held(tile) && !self.failed.contains(&tile.page));
         let Some(tile) = next else {
             return;
         };
@@ -338,9 +345,12 @@ impl PdfView {
             self.failed.insert(tile.page);
             return;
         };
-        self.links.insert(tile.page, links.into());
         let at = self.offset();
         let (wanted, seen) = layout.wanted(at.x, at.y);
+        let is_near = |page: &u32| wanted.iter().any(|tile| tile.page == *page);
+        let cost = links.iter().map(Link::bytes).sum();
+        self.links
+            .insert_keeping(tile.page, links.into(), cost, is_near);
         let keep = |held: &Tile| wanted.contains(held);
         let bytes = tile.width as usize * tile.height as usize * 4;
         let mut gone = self.tiles.insert_keeping(tile, image, bytes, keep);
@@ -363,6 +373,15 @@ impl PdfView {
         for image in gone {
             cx.drop_image(image, None);
         }
+    }
+
+    fn unfinished(&self, page: u32) -> Option<Bounds<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let at = self.offset();
+        let (wanted, seen) = layout.wanted(at.x, at.y);
+        let is_missing = |tile: &Tile| tile.page == page && self.tiles.peek(tile).is_none();
+        let is_unfinished = self.failed.contains(&page) && wanted[..seen].iter().any(is_missing);
+        is_unfinished.then(|| layout.on_screen(page as usize, at))
     }
 
     fn tell(&mut self, cx: &mut Context<Self>) {
@@ -441,7 +460,7 @@ impl PdfView {
             .filter_map(|tile| Some((tile, Arc::clone(self.tiles.get(&tile)?))))
             .map(|(tile, image)| placed_tile(tile, image, sheet))
             .collect();
-        let failed = self.failed.contains(&number) && tiles.is_empty();
+        let unfinished = self.unfinished(number);
         let links = self.links.get(&number).cloned();
         let label: SharedString = format!("Page {}", page + 1).into();
         div()
@@ -455,7 +474,7 @@ impl PdfView {
             .h(sheet.height)
             .bg(page_paper())
             .children(tiles)
-            .when(failed, |paper| paper.child(unreadable(page)))
+            .children(unfinished.map(|area| unreadable(page, area)))
             .when(!self.presenting, |paper| {
                 paper.child(
                     div()
@@ -508,20 +527,33 @@ fn placed_tile(tile: Tile, image: Arc<RenderImage>, sheet: Size<Pixels>) -> impl
         .object_fit(ObjectFit::Fill)
 }
 
-fn unreadable(page: usize) -> impl IntoElement {
+fn unreadable(page: usize, area: Bounds<Pixels>) -> impl IntoElement {
     let label = "Couldn't draw this page";
     div()
         .id(("pdf-page-unreadable", page))
         .test_support()
         .role(Role::Label)
         .aria_label(label)
-        .size_full()
+        .absolute()
+        .left(area.origin.x)
+        .top(area.origin.y)
+        .w(area.size.width)
+        .h(area.size.height)
         .flex()
         .items_center()
         .justify_center()
         .text_sm()
         .text_color(page_ink())
-        .child(label)
+        .child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(page_ink())
+                .bg(page_paper())
+                .child(label),
+        )
 }
 
 fn render_link(

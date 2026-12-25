@@ -93,6 +93,16 @@ pub(crate) enum Target {
     Page { page: u32, down: f32 },
 }
 
+impl Link {
+    pub(crate) const fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + match &self.target {
+                Target::Address(address) => address.len(),
+                Target::Page { .. } => 0,
+            }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Link {
     pub(crate) left: f32,

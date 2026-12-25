@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::{Half as _, Pixels, Size, px, size};
+use gpui_kit::{Bounds, Half as _, Pixels, Point, Size, point, px, size};
 
 use crate::pdf::{PageSize, Tile};
 
@@ -217,16 +217,30 @@ impl Layout {
             .collect()
     }
 
+    fn corner(&self, page: usize) -> Point<Pixels> {
+        point(
+            (self.content.width - self.sheet(page).width).half(),
+            self.row_top(page) + self.above(page),
+        )
+    }
+
+    pub(super) fn on_screen(&self, page: usize, at: Point<Pixels>) -> Bounds<Pixels> {
+        let corner = self.corner(page);
+        let sheet = Bounds::new(corner, self.sheet(page));
+        let seen = sheet.intersect(&Bounds::new(at, self.frame.viewport));
+        Bounds::new(seen.origin - corner, seen.size)
+    }
+
     pub(super) fn wanted(&self, x: Pixels, y: Pixels) -> (Vec<Tile>, usize) {
         let viewport = self.frame.viewport;
         let across = |page: usize| {
-            let left = (self.content.width - self.sheet(page).width).half();
+            let left = self.corner(page).x;
             x - left..x - left + viewport.width
         };
         let (first, last) = (self.page_at(y), self.page_at(y + viewport.height));
         let mut tiles: Vec<Tile> = (first..=last)
             .flat_map(|page| {
-                let top = self.row_top(page) + self.above(page);
+                let top = self.corner(page).y;
                 self.tiles(page, across(page), y - top..y - top + viewport.height)
             })
             .collect();
@@ -242,7 +256,7 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Pixels, px, size};
+    use gpui_kit::{Bounds, Pixels, point, px, size};
 
     use super::{Frame, GAP, Layout, Place, TILE};
     use crate::pdf::PageSize;
@@ -356,6 +370,25 @@ mod tests {
         let end = layout.farthest().height;
         let (tiles, _) = layout.wanted(px(0.), end);
         assert!(tiles.iter().all(|tile| tile.page < 9));
+    }
+
+    #[test]
+    fn the_part_of_a_page_on_screen_is_measured_from_its_corner() {
+        let layout = Layout::new(&[LETTER; 3], frame(440., 600.));
+        let whole = layout.on_screen(0, point(px(0.), px(0.)));
+        assert_eq!(whole, Bounds::new(point(px(0.), px(0.)), layout.sheet(0)));
+        let cut = layout.on_screen(1, point(px(0.), layout.row_top(1) + GAP + px(100.)));
+        assert_eq!(cut.origin, point(px(0.), px(100.)));
+        assert_eq!(cut.size, size(px(408.), px(428.)));
+
+        let zoomed = Frame {
+            scale: Some(8.),
+            ..frame(1000., 800.)
+        };
+        let layout = Layout::new(&[LETTER], zoomed);
+        let middle = layout.on_screen(0, point(px(2000.), px(3000.)));
+        assert_eq!(middle.origin, point(px(2000.) - GAP, px(3000.) - GAP));
+        assert_eq!(middle.size, zoomed.viewport);
     }
 
     #[test]

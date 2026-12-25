@@ -347,6 +347,7 @@ pub struct StageProbe {
     texts: usize,
     text_bytes: usize,
     pdf_tiles: usize,
+    pdf_link_bytes: usize,
     scroll: f32,
     wraps: bool,
     audio: AudioProbe,
@@ -405,6 +406,11 @@ impl StageProbe {
     #[must_use]
     pub fn pdf_tiles(&self) -> usize {
         self.pdf_tiles
+    }
+
+    #[must_use]
+    pub fn pdf_link_bytes(&self) -> usize {
+        self.pdf_link_bytes
     }
 
     /// Whether the code view shows prose: lines wrapped, none numbered.
@@ -908,6 +914,7 @@ impl Stage {
             texts: self.texts.len(),
             text_bytes: self.texts.used(),
             pdf_tiles: self.pdf.read(cx).tiles(),
+            pdf_link_bytes: self.pdf.read(cx).link_bytes(),
             audio: AudioProbe {
                 playback: if self.audio.read(cx).is_playing() {
                     AudioPlayback::Stage
