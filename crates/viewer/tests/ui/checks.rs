@@ -379,6 +379,22 @@ fn a_file_unselected_in_the_gallery_stays_until_the_next_one_shows(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn the_checkbox_stays_to_select_a_text_file_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt"] {
+        write(dir.path(), name, name);
+    }
+    let (handle, view) = open_checked(cx, dir.path());
+    assert_eq!(shown(cx, handle), Some(Shown::Code("a.txt".into())));
+    click(cx, handle, "stage-check");
+    assert_eq!(checked(cx, &view), ["b.txt"]);
+    assert_eq!(stage_check(cx, handle), Some(false));
+    click(cx, handle, "stage-check");
+    assert_eq!(checked(cx, &view), ["a.txt", "b.txt"]);
+    assert_eq!(position(cx, handle).as_deref(), Some("1 / 2"));
+}
+
+#[gpui_kit::test]
 fn a_presentation_shows_the_checkbox_only_once_the_key_is_pressed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     for name in ["a.png", "b.png"] {

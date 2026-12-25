@@ -187,6 +187,10 @@ impl Asked {
         self.mode == StageMode::Compare
     }
 
+    fn has_bar(self) -> bool {
+        self.position.is_some() || self.back.is_some() || (self.check.is_some() && !self.presenting)
+    }
+
     fn of(state: &AppState) -> Self {
         let presenting = state.is_presenting();
         let mode = if state.shows_search() {
@@ -1017,9 +1021,7 @@ impl Stage {
                 12.0
             };
         let bottom_offset = if !self.asked.is_compare()
-            && (matches!(self.content, Content::Image(..))
-                || self.asked.position.is_some()
-                || self.asked.back.is_some())
+            && (matches!(self.content, Content::Image(..)) || self.asked.has_bar())
         {
             56.0
         } else {

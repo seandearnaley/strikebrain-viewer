@@ -428,10 +428,8 @@ impl Render for Stage {
         } else {
             self.render_content(window, cx)
         };
-        let bar = (!compare
-            && !self.has_image_hud(cx)
-            && (self.asked.position.is_some() || self.asked.back.is_some()))
-        .then(|| self.render_bar(window, cx));
+        let bar = (!compare && !self.has_image_hud(cx) && self.asked.has_bar())
+            .then(|| self.render_bar(window, cx));
         let presented_check = self.render_presented_check(window, cx);
         let theme = cx.theme();
 
