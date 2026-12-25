@@ -87,6 +87,8 @@ The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks
 
 On Windows and Linux, Ctrl stands for ⌘, F11 is fullscreen, Alt+← and Alt+→ go back and forward, and Ctrl+B hides or shows the explorer.
 
+Images are PNG, JPEG, HEIC, AVIF, WebP, GIF, TIFF, BMP, ICO and SVG.
+
 On an open image, scroll to zoom around the pointer and drag to pan. Click the percentage for actual size (100%) or **Fit** to see the whole image. An image you open starts fitted. While one is zoomed in, moving to the previous or next file keeps the zoom and the place.
 
 In a folder, Left and Right browse the visible files in the current sort order. Esc returns to the folder with the last file selected. In a gallery of checked files, clicking a tile opens it and the grid button under the file returns to that gallery. In the filter, Esc clears the text, then returns to the tree.

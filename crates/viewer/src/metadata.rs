@@ -9,6 +9,7 @@ use image::{ColorType, ImageDecoder as _, ImageFormat, ImageReader};
 use serde_json::Value;
 
 use crate::audio::decode::AudioMetadata;
+use crate::stage::heif;
 use crate::stage::load::open_regular;
 use crate::video::decode::VideoMetadata;
 
@@ -218,6 +219,8 @@ fn extract_searchable_from_reader<R: std::io::Read + std::io::Seek>(
         (Vec::new(), scan_jpeg_exif(reader))
     } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
         (Vec::new(), scan_webp_exif(reader))
+    } else if heif::is_heif(head) {
+        (Vec::new(), heifer::read_metadata_reader(reader).ok()?.exif)
     } else {
         return None;
     };
@@ -301,6 +304,9 @@ fn inspect_image(mut file: std::fs::File, head: &[u8], ext: &str) -> ImageMeta {
             ..ImageMeta::default()
         };
     }
+    if heif::is_heif(head) {
+        return inspect_heif(BufReader::new(file));
+    }
 
     let mut png_texts = Vec::new();
     let mut png_exif = None;
@@ -343,6 +349,33 @@ fn inspect_image(mut file: std::fs::File, head: &[u8], ext: &str) -> ImageMeta {
     meta.software = software;
     meta.exif = exif;
     meta
+}
+
+fn inspect_heif(mut file: BufReader<std::fs::File>) -> ImageMeta {
+    let info = heifer::read_info_reader(&mut file).ok();
+    let _rewound = file.seek(SeekFrom::Start(0));
+    let metadata = heifer::read_metadata_reader(&mut file).unwrap_or_default();
+    let exif = metadata.exif.as_deref().and_then(parse_exif);
+    let (generation, description, software) = resolve_image_texts(&[], exif.as_ref());
+    let format = match info.map(|info| info.kind) {
+        Some(heifer::FileKind::Avif) => "AVIF",
+        Some(heifer::FileKind::Heic) => "HEIC",
+        _ => "HEIF",
+    };
+    ImageMeta {
+        width: info.map(|info| info.width),
+        height: info.map(|info| info.height),
+        format: Some(format.to_owned()),
+        color: info.map(|info| {
+            let channels = if info.has_alpha { "RGBA" } else { "RGB" };
+            format!("{}-bit {channels}", info.bit_depth)
+        }),
+        has_icc_profile: metadata.icc_profile.is_some(),
+        exif,
+        generation,
+        description,
+        software,
+    }
 }
 
 fn looks_like_svg(head: &[u8]) -> bool {
@@ -1551,6 +1584,40 @@ mod tests {
             let gen_meta = parse_a1111_parameters(comment).expect("parsed prompt from EXIF");
             assert_eq!(gen_meta.prompt, "cinematic neon street");
         }
+    }
+
+    #[test]
+    fn a_heif_photo_tells_its_size_format_and_camera() {
+        let dir = tempfile::tempdir().unwrap();
+        let inspect = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let meta = inspect_file(&path, &AtomicBool::new(false)).unwrap();
+            let MediaDetail::Image(image) = meta.detail else {
+                panic!("expected image");
+            };
+            image
+        };
+        let photo = inspect("photo.heic", heif::fixtures::TURNED_HEIC);
+        assert_eq!((photo.width, photo.height), (Some(48), Some(64)));
+        assert_eq!(photo.format.as_deref(), Some("HEIC"));
+        assert_eq!(photo.color.as_deref(), Some("8-bit RGB"));
+        let camera = photo.exif.and_then(|exif| exif.camera);
+        assert_eq!(camera.as_deref(), Some("Brainstrike Fixture 1"));
+
+        let picture = inspect("picture.avif", heif::fixtures::CLEAR_AVIF);
+        assert_eq!(picture.format.as_deref(), Some("AVIF"));
+        assert_eq!(picture.color.as_deref(), Some("8-bit RGBA"));
+
+        let cut_short = inspect("cut.heic", &heif::fixtures::TURNED_HEIC[..200]);
+        assert_eq!(cut_short.format.as_deref(), Some("HEIF"));
+        assert_eq!(cut_short.width, None);
+    }
+
+    #[test]
+    fn a_heif_photo_is_found_by_its_camera() {
+        let text = extract_searchable_prompt_bytes(heif::fixtures::TURNED_HEIC).unwrap();
+        assert!(text.contains("Brainstrike Fixture 1"), "{text}");
     }
 
     #[test]

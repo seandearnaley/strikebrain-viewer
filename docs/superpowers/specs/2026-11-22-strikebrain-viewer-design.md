@@ -325,6 +325,7 @@ Limits and caches:
 - Invalid UTF-8 is decoded lossily.
 - Decoded images live in a bounded least-recently-used cache holding 8 images and 512 MB of decoded pixels, every frame of an animation counted. An image's size is counted once it is decoded; making room evicts the images used longest ago, never the one on the stage, which stays whatever its size until it leaves. Evicted images release their GPU texture. The pictures of a Markdown document have a cache of their own, 256 MB, read as they come on screen.
 - Pictures over 64 MB on disk, and GIFs or animated WebP pictures over 16 MB, are `Unsupported`: a picture is decoded whole, and every frame of an animation up front. One whose header gives more than 1 GiB of pixels is refused before they are read, and so is an animation whose frames pass that together; a thumbnail's limit is 512 MiB. An SVG that links to another file, or is compressed, is refused.
+- HEIC and AVIF pictures decode with `heifer`, within the same limits, on the stage, in thumbnails and for search. It turns and mirrors a picture as its container says, so the EXIF orientation is left alone. A sequence shows its main picture, still.
 - The next and previous gallery images are preloaded through the same cache, when they are at most 8 MB on disk.
 - Loaded text is kept in a least-recently-used cache capped at 32 MB.
 - Every load carries the id it was started for. A result for a file that is no longer `current` or a neighbour is dropped.
@@ -654,7 +655,7 @@ From current Mac apps: an animated sidebar, a toolbar the person arranges, a his
 
 From brainstrike: the tokens column and token indexing; the "This thread" column, thread presets and checkout header; attach to thread, export and split into parts; workspace tabs and the editor; the selection settings popover and selection cap; view filter presets, chips, glob lists and regex mode; lazy folder loading and its spinners; the 10,000-entry listing cap; the expand-all confirmation.
 
-From a typical image viewer: HEIC, AVIF and RAW formats, editing of any kind.
+From a typical image viewer: editing of any kind, and developing a camera RAW file.
 
 ## Testing
 

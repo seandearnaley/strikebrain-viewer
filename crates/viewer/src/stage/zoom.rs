@@ -30,7 +30,7 @@ use crate::theme::TABULAR_FIGURES;
 use super::{
     Content, File, Stage,
     load::read_whole_picture,
-    picture::{Picture, STAGE_PIXEL_BYTES, decode_upright},
+    picture::{Picture, STAGE_PIXEL_BYTES, decode_whole},
     render::{path_key, select_file, unsupported},
 };
 
@@ -628,7 +628,7 @@ fn crop_image_file_to_bmp(
     (x, y, w, h): (u32, u32, u32, u32),
 ) -> anyhow::Result<Vec<u8>> {
     let (_, bytes) = read_whole_picture(path)?;
-    let img = decode_upright(&bytes, image::guess_format(&bytes)?, STAGE_PIXEL_BYTES)?;
+    let img = decode_whole(&bytes, STAGE_PIXEL_BYTES)?;
     let cx = x.min(img.width().saturating_sub(1));
     let cy = y.min(img.height().saturating_sub(1));
     let cw = w.max(1).min(img.width().saturating_sub(cx));
@@ -890,6 +890,7 @@ fn image_format_label(name: &str) -> Option<String> {
     let normalized = match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => "JPEG".to_owned(),
         "tif" | "tiff" => "TIFF".to_owned(),
+        "hif" => "HEIF".to_owned(),
         other => other.to_ascii_uppercase(),
     };
     Some(normalized)

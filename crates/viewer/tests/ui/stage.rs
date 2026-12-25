@@ -290,6 +290,25 @@ fn an_image_that_cannot_be_decoded_is_unsupported(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_photo_from_a_phone_shows_upright_with_its_size(cx: &mut TestAppContext) {
+    let pictures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-pictures");
+    let (handle, view) = open_app(cx, Launch::Folders(vec![pictures]));
+    for (name, details) in [
+        ("turned.heic", "48 × 64 · HEIC · 846 B"),
+        ("clear.avif", "64 × 48 · AVIF · 516 B"),
+    ] {
+        let photo = node(cx, &view, name);
+        show(cx, handle, photo);
+        assert_eq!(shown(cx, handle), Some(Shown::Image(name.into())));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("image-meta").label(), Some(details));
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn a_picture_that_would_read_another_file_or_fill_memory_is_unsupported(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "red.png", png(8, 8));

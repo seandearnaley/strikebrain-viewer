@@ -32,6 +32,7 @@ use image::{
     DynamicImage, GrayImage, ImageDecoder as _, ImageFormat, ImageReader, RgbImage, RgbaImage,
 };
 
+use super::super::heif;
 use super::super::load::{IMAGE_LIMIT, Stamp, TEXT_LIMIT, image_limit, open_regular, read_picture};
 use super::super::picture::{
     THUMBNAIL_PIXEL_BYTES, check_svg, decode_within, scales_within_limits,
@@ -308,8 +309,14 @@ fn picture_cached(
     } else {
         fit
     };
-    if let Ok(format) = image::guess_format(bytes) {
-        let thumb = raster(bytes, format, target_box)?;
+    let raster = if heif::is_heif(bytes) {
+        Some(heif_raster(bytes, target_box)?)
+    } else if let Ok(format) = image::guess_format(bytes) {
+        Some(raster(bytes, format, target_box)?)
+    } else {
+        None
+    };
+    if let Some(thumb) = raster {
         if let Some(cache) = cache {
             cache.put(
                 path,
@@ -347,6 +354,13 @@ fn picture_cached(
         }
         Some((image, whole))
     }
+}
+
+fn heif_raster(bytes: &[u8], target_box: (u32, u32)) -> Option<RenderedThumb> {
+    let (width, height) = heif::size(bytes).ok()?;
+    let whole = width <= target_box.0 && height <= target_box.1;
+    let image = heif::decode_fitting(bytes, target_box, THUMBNAIL_PIXEL_BYTES).ok()?;
+    dynamic_to_bgra(image, whole)
 }
 
 /// Decodes a raster picture, scales it down to fit `target_box`, and turns it
@@ -733,6 +747,20 @@ mod tests {
         };
         let top_left = &image.as_bytes(0).unwrap()[..4];
         assert!(top_left[2] > 150 && top_left[0] < 100, "{top_left:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_heif_photo_is_turned_once_and_fitted_to_its_box(cx: &mut TestAppContext) {
+        let svg = svg(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let photo = write(
+            dir.path(),
+            "photo.heic",
+            crate::stage::heif::fixtures::TURNED_HEIC,
+        );
+        let thumb = |fit| picture(&read(&photo, "photo.heic", None, fit, &svg));
+        assert_eq!(thumb((256, 192)), ((48, 64), true));
+        assert_eq!(thumb((32, 32)), ((24, 32), false));
     }
 
     #[gpui_kit::test]

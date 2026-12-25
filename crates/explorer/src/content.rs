@@ -23,8 +23,9 @@ pub enum Viewer {
 
 /// Extensions shown as images and passed by the Images kind. Lowercase,
 /// without the dot.
-const IMAGE_EXTENSIONS: [&str; 12] = [
-    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg",
+const IMAGE_EXTENSIONS: [&str; 16] = [
+    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg", "heic",
+    "heif", "hif", "avif",
 ];
 
 /// Extensions decoded as audio and passed by the Audio kind. Lowercase,
@@ -51,7 +52,6 @@ const BINARY_EXTENSIONS: &[&str] = &[
     "appimage",
     "arw",
     "avi",
-    "avif",
     "bin",
     "br",
     "bz2",
@@ -72,8 +72,6 @@ const BINARY_EXTENSIONS: &[&str] = &[
     "flv",
     "gguf",
     "gz",
-    "heic",
-    "heif",
     "icns",
     "iso",
     "jar",
@@ -246,6 +244,26 @@ fn raster_signature(head: &[u8]) -> bool {
         || head.starts_with(b"MM\0*")
         || head.starts_with(&[0, 0, 1, 0])
         || (head.starts_with(b"BM") && head.get(6..10) == Some(&[0; 4]))
+        || heif_signature(head)
+}
+
+fn heif_signature(head: &[u8]) -> bool {
+    head.get(4..8) == Some(b"ftyp")
+        && head.get(8..12).is_some_and(|brand| {
+            matches!(
+                brand,
+                b"heic"
+                    | b"heix"
+                    | b"heim"
+                    | b"heis"
+                    | b"hevc"
+                    | b"hevx"
+                    | b"mif1"
+                    | b"msf1"
+                    | b"avif"
+                    | b"avis"
+            )
+        })
 }
 
 /// A byte count as the Size column shows it: whole bytes under 1 KB, then
@@ -304,6 +322,20 @@ mod tests {
         assert_eq!(viewer_for("beat.png", b"RIFF\0\0\0\0WAVE"), Viewer::Audio);
         assert_eq!(viewer_for("movie.txt", b"\x1aE\xdf\xa3"), Viewer::Video);
         assert_eq!(viewer_for("song.m4a", b"\0\0\0\x18ftypisom"), Viewer::Audio);
+    }
+
+    #[test]
+    fn a_heif_brand_is_an_image_whatever_the_name() {
+        for brand in ["heic", "heix", "mif1", "msf1", "avif", "avis"] {
+            let head = [b"\0\0\0\x18ftyp", brand.as_bytes()].concat();
+            assert_eq!(viewer_for("untitled", &head), Viewer::Image, "{brand}");
+            assert_eq!(viewer_for("photo.mp4", &head), Viewer::Image, "{brand}");
+            assert_eq!(viewer_for("shot.cr3", &head), Viewer::Unsupported);
+        }
+        assert_eq!(
+            viewer_for("untitled", b"\0\0\0\x18ftypcrx "),
+            Viewer::Unsupported
+        );
     }
 
     #[test]
@@ -413,7 +445,8 @@ mod tests {
     fn extension_lists_match_in_any_case_and_do_not_overlap() {
         assert!(is_image_extension("PNG"));
         assert!(is_image_extension("tif"));
-        assert!(!is_image_extension("heic"));
+        assert!(is_image_extension("HEIC"));
+        assert!(!is_image_extension("dng"));
         assert!(!is_image_extension(""));
         assert!(is_audio_extension("WAV"));
         assert!(is_audio_extension("opus"));

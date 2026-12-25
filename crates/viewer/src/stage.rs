@@ -50,6 +50,7 @@ mod find;
 mod folder;
 pub(crate) mod gallery;
 mod grouping;
+pub(crate) mod heif;
 mod images;
 mod inspector;
 mod links;

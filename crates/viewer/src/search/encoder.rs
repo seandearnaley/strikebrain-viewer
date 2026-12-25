@@ -29,6 +29,7 @@ use super::pack::{ComputeMode, SearchSettings};
 use super::results::{MediaKind, SegmentSpan};
 use crate::audio::decode::AudioMetadata;
 use crate::audio::resample::{AudioWindow, decode_mono_16k_from_file, window_pcm_16k};
+use crate::stage::heif;
 use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT, open_regular};
 use crate::stage::picture::{THUMBNAIL_PIXEL_BYTES, decode_within, scales_within_limits};
 
@@ -271,6 +272,9 @@ pub(super) fn decode_oriented_rgb(file: File, max_soft_tokens: usize) -> Result<
 }
 
 fn decode_oriented_rgb_bytes(bytes: &[u8], max_soft_tokens: usize) -> Result<RgbImage> {
+    if heif::is_heif(bytes) {
+        return decode_heif(bytes, max_soft_tokens);
+    }
     let format = image::guess_format(bytes).context("Identify image format")?;
     let mut decoder = ImageReader::with_format(Cursor::new(bytes), format).into_decoder()?;
     let orientation = decoder.orientation()?;
@@ -295,6 +299,17 @@ fn decode_oriented_rgb_bytes(bytes: &[u8], max_soft_tokens: usize) -> Result<Rgb
     let mut oriented = DynamicImage::ImageRgb8(scaled);
     oriented.apply_orientation(orientation);
     Ok(oriented.into_rgb8())
+}
+
+fn decode_heif(bytes: &[u8], max_soft_tokens: usize) -> Result<RgbImage> {
+    let (width, height) = heif::size(bytes)?;
+    let fit = downscale_size_for_budget(width, height, max_soft_tokens).unwrap_or((width, height));
+    let rgb = heif::decode_fitting(bytes, fit, THUMBNAIL_PIXEL_BYTES)?.into_rgb8();
+    if rgb.dimensions() == fit {
+        return Ok(rgb);
+    }
+    let raw = resize_rgb_pixels(rgb.width(), rgb.height(), rgb.as_raw(), fit.0, fit.1)?;
+    RgbImage::from_raw(fit.0, fit.1, raw).context("Build resized RGB image")
 }
 
 fn decode_jpeg_fast(
@@ -2161,6 +2176,22 @@ mod tests {
         let bottom = rgb.get_pixel(192, 700);
         assert!(top[0] > 150 && top[2] < 100, "top={top:?}");
         assert!(bottom[2] > 150 && bottom[0] < 100, "bottom={bottom:?}");
+    }
+
+    #[test]
+    fn a_heif_photo_reaches_the_encoder_upright() {
+        let rgb = decode_oriented_rgb_bytes(heif::fixtures::TURNED_HEIC, 140).unwrap();
+        let expected = downscale_size_for_budget(48, 64, 140).unwrap_or((48, 64));
+        assert_eq!(rgb.dimensions(), expected);
+        assert!(heif::fixtures::has_quarters(
+            &rgb,
+            [
+                heif::fixtures::BLUE,
+                heif::fixtures::RED,
+                heif::fixtures::WHITE,
+                heif::fixtures::GREEN
+            ]
+        ));
     }
 
     #[test]

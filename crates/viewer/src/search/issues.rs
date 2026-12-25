@@ -197,6 +197,7 @@ pub(crate) fn classify_issue(
             if lower.contains("color type")
                 || lower.contains("does not support")
                 || lower.contains("unsupported")
+                || lower.contains("not implemented")
             {
                 (
                     IssueSeverity::Warning,
