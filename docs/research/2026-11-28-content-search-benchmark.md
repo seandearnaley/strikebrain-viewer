@@ -54,38 +54,19 @@ GPUI dispatches indexing at low priority. The worker saves each completed file a
 
 ## Reproduce
 
-> Since 0.4.0 the models are GGUF packs that run in `llama-server` (see `crates/viewer/src/search/pack.rs`), so the `model.safetensors` files below are gone, as are `time_scoped_index`, `search_bench.rs`, and the `library_index` benchmark (superseded by `just bench-models <store>`).
+The 0.1.7 / 0.1.8 measurements above used the original Lattice `model.safetensors` runtime and ad-hoc ignored benchmarks that were retired when semantic search moved to GGUF packs running in `llama-server` (`crates/viewer/src/search/pack.rs`, 0.4.0+).
 
-Choose a folder with at least five directly listed images and enough files to keep indexing active for a full preview sample. Use a fresh local store per run. These commands fetch the model before the timers start and write the observations to JSON.
-
-```sh
-export EXPLORER_SCAN_ROOT="/path/to/network/folder"
-export STRIKEBRAIN_VIEWER_SEARCH_DIR="$(mktemp -d)"
-export STRIKEBRAIN_BENCH_RESULT="$STRIKEBRAIN_VIEWER_SEARCH_DIR/timings.json"
-cargo test -p viewer --lib install_benchmark_model -- --ignored
-cargo test -p viewer --test ui browsing_during_content_index -- --ignored --nocapture
-```
-
-For automatic indexing, use a fresh store with the model installed and a folder of supported files large enough to index throughout the keyboard sample. Run the native benchmark from the OS main thread. It renders the test window offscreen with GPUI’s platform worker pool and writes its measurements to the same JSON output variable.
+To benchmark the current engine and semantic models:
 
 ```sh
-cargo bench -p viewer --bench library_index --profile dev
+# Engine scan, filter, sort, and storage benchmarks against latency budgets
+EXPLORER_SCAN_ROOT="/path/to/large/folder" just bench
+
+# Paired Balanced (Q8) vs. Full (BF16) retrieval quality and speed on an installed store
+just bench-models "$HOME/Library/Application Support/ai.brainstrike.viewer/content-search"
 ```
 
-To measure worker completion for a particular scope, use the same environment and model, select `all`, `images` or `text`, and run the scoped benchmark. To measure overlap, index the parent, then point `EXPLORER_SCAN_ROOT` at its child using the same store. Set a distinct JSON output path for each measurement.
-
-```sh
-STRIKEBRAIN_BENCH_KIND=images cargo test -p viewer --lib time_scoped_index -- --ignored
-```
-
-The opt-in semantic smoke test originally used a temporary source and model store (later removed when superseded by `crates/viewer/src/search/parity_bench.rs`). The regular test suite uses local fixtures and can run without model access.
-
-```sh
-cargo test -p viewer --test ui fresh_download_finds_semantic_matches_and_previews_them -- --ignored
-cargo test -p viewer --test ui automatic_indexing_follows_folder_lifecycle_after_consent -- --ignored
-```
-
-For repeated background lifecycle runs, set `STRIKEBRAIN_TEST_MODEL_REVISION` to the installed viewer revision directory containing `model.safetensors`, `tokenizer.json` and `config.json`. The test copies those files into an isolated pending installation. Consent still triggers the normal size and digest checks. With the variable unset, the test fetches the files. The separate first-download smoke test always uses the network.
+The regular test suite (`cargo nextest run --workspace`) uses deterministic local fixtures and runs without network or model access.
 
 ## What is indexed
 

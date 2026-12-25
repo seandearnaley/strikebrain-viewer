@@ -107,3 +107,12 @@ Not checked:
 - Windows and Linux were not built here. CI will be the first to compile the parts of the updater that are theirs.
 - No real model ran, nothing was measured on a network share or a library of real size, and nobody used the app by hand.
 - The sound of a real device was heard by no one: the output opened, and played silence.
+
+## Follow-up resolved for 0.8.0
+
+| Ticket | Area | What changed |
+| --- | --- | --- |
+| STR-132 | Trust and data safety | Long text duplicate checks verify full byte equality. Saved concepts persist `example_vectors` across refinements and require inline confirmation before deletion. Search errors replace "No matches" and capped counts show `"{N}+ matches"`. Audio slice search clamps to 30 s. Offline launches do not back off automatic update checks, and multi-launch folder openings merge with saved folders. |
+| STR-133 | Search slabs and engine scale | Semantic ranking borrows shared `VectorSlab` memory directly with an overlay fallback. Storage ignore resolution builds layers from directory listings without redundant disk probes. Video decode failures cache against `APP_VERSION` + `ffmpeg` stamp. Camera RAW (`cr3`, `orf`, `pef`, `raf`, `rw2`) and binary (`gguf`, `safetensors`, `msi`, `pkg`, etc.) extensions no longer count as Text. |
+| STR-134 | Storage, Atlas, gallery, and accessibility | Storage visibility chip reads "Dotfiles", scopes Duplicates/Compare/By Topic, honors `Allocated` vs `Logical` (with Unix hardlinks counted as 0 reclaimable under `Allocated`), keeps non-exact matches below `100%`, and preserves indexed `[N Files]` clusters. Atlas uses plain labels ("Direct", "Neighbors", "Path", "Cross-modal"), local Timeline dates, non-interactive faded nodes, keyboard node picking, and ordered geodesic storyboards. Grouped galleries stay mounted across rescans, stack badges move top-left, video tiles cache 1 poster frame with lazy hover strips, audio surfaces playback/device errors, Windows Markdown links stay on-drive, and keyboard focus covers Related rail rows, card buttons, stack badges, and topic headers. |
+| STR-135 | CI and housekeeping | CI installs `ffmpeg` on macOS, Linux, and Windows and fails rather than skipping when missing in `CI`. The 50k filename ranking test checks deterministic ranking instead of wall time. Opening a `-v4` index prunes obsolete `-v1`/`-v2`/`-v3` namespace directories safely without following symlinks. Retired commands were removed from the content-search benchmark doc. |

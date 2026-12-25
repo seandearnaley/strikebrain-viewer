@@ -228,6 +228,30 @@ fn index_dir(base: &Path, profile: ModelProfile) -> PathBuf {
     base.join("indexes").join(profile.index_namespace(WIDTH))
 }
 
+fn prune_legacy_index_dirs(base: &Path) {
+    let indexes = base.join("indexes");
+    let Ok(entries) = fs::read_dir(&indexes) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("gguf-")
+            && (name.ends_with("-v1") || name.ends_with("-v2") || name.ends_with("-v3"))
+        {
+            let _removed = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub(crate) fn index_path(base: &Path, profile: ModelProfile, root: &Path) -> PathBuf {
     let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
     index_dir(base, profile).join(format!("{}.sqlite", hex::encode(key)))
@@ -247,6 +271,7 @@ fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub(crate) fn catalog(base: &Path, profile: ModelProfile) -> Result<Vec<StoredIndex>> {
+    prune_legacy_index_dirs(base);
     let dir = index_dir(base, profile);
     if !dir.try_exists()? {
         return Ok(Vec::new());
@@ -307,6 +332,7 @@ pub(crate) fn delete_index(path: &Path) -> Result<()> {
 impl Index {
     pub(super) fn open(base: &Path, profile: ModelProfile, root: &Path) -> Result<Self> {
         fs::create_dir_all(index_dir(base, profile))?;
+        prune_legacy_index_dirs(base);
         let path = index_path(base, profile, root);
         let lock = index_lock(&path)?;
         if is_of_another_version(&path)? {
@@ -2627,5 +2653,38 @@ mod library_tests {
             .unwrap(),
             ProbeOutcome::NeedsEncode(_)
         ));
+    }
+
+    #[test]
+    fn opening_v4_index_prunes_stale_v3_index_directories() {
+        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(folder.path()).unwrap();
+        let indexes = store.path().join("indexes");
+        let legacy_v3 = indexes.join("gguf-balanced-q8-deadbeef-256-v3");
+        let custom = indexes.join("user-notes");
+        fs::create_dir_all(&legacy_v3).unwrap();
+        fs::write(legacy_v3.join("old.sqlite"), b"old").unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        #[cfg(unix)]
+        let outside = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let outside_file = outside.path().join("keep.txt");
+        #[cfg(unix)]
+        {
+            fs::write(&outside_file, b"keep").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path(),
+                indexes.join("gguf-symlinked-deadbeef-256-v3"),
+            )
+            .unwrap();
+        }
+
+        let _db = Index::open(store.path(), ModelProfile::BalancedQ8, &root).unwrap();
+        assert!(!legacy_v3.exists());
+        assert!(custom.is_dir());
+        assert!(index_dir(store.path(), ModelProfile::BalancedQ8).is_dir());
+        #[cfg(unix)]
+        assert!(outside_file.is_file());
     }
 }

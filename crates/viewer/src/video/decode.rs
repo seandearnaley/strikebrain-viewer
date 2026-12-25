@@ -1787,9 +1787,11 @@ mod tests {
             .stderr(Stdio::null())
             .status();
         let Ok(status) = generated else {
-            return; // CI runner without external ffmpeg binary skips this smoke check.
+            require_ffmpeg_in_ci("failed to launch ffmpeg");
+            return;
         };
         if !status.success() {
+            require_ffmpeg_in_ci("ffmpeg returned non-zero status");
             return;
         }
         // Directly exercise the pure-Rust symphonia isomp4 + rust_h264 decoder
@@ -1925,14 +1927,26 @@ mod tests {
         assert!(*targets.last().unwrap() >= 58_000);
     }
 
+    /// Fails in CI when ffmpeg is missing or errors; local machines without ffmpeg skip.
+    fn require_ffmpeg_in_ci(context: &str) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "ffmpeg is required in CI: {context}"
+        );
+    }
+
     /// Makes a clip with ffmpeg; `false` where there is none to make it.
     fn generate(path: &Path, args: &[&str]) -> bool {
         let mut command = Command::new("ffmpeg");
         command.args(["-nostdin", "-y"]).args(args).arg(path);
         let cancel = AtomicBool::new(false);
-        external::Request::new(&cancel, 96)
-            .run(&mut command, 0)
-            .is_ok()
+        match external::Request::new(&cancel, 96).run(&mut command, 0) {
+            Ok(_) => true,
+            Err(err) => {
+                require_ffmpeg_in_ci(&err.to_string());
+                false
+            }
+        }
     }
 
     #[test]
@@ -2027,10 +2041,8 @@ mod tests {
             ])
             .arg(&mp4);
         let cancel = AtomicBool::new(false);
-        if external::Request::new(&cancel, 6)
-            .run(&mut generate, 0)
-            .is_err()
-        {
+        if let Err(err) = external::Request::new(&cancel, 6).run(&mut generate, 0) {
+            require_ffmpeg_in_ci(&err.to_string());
             return;
         }
         let mut format = open_container(&mp4, open_video(&mp4).unwrap()).unwrap();
@@ -2096,9 +2108,11 @@ mod tests {
             .stderr(Stdio::null())
             .status();
         let Ok(status) = generated else {
+            require_ffmpeg_in_ci("failed to launch ffmpeg");
             return;
         };
         if !status.success() {
+            require_ffmpeg_in_ci("ffmpeg returned non-zero status");
             return;
         }
         let mut format =
