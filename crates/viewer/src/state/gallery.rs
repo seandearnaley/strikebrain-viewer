@@ -420,6 +420,46 @@ impl AppState {
         cx.notify();
     }
 
+    #[must_use]
+    pub fn shows_inspector(&self) -> bool {
+        self.inspector == super::InspectorPanel::Open
+    }
+
+    #[must_use]
+    pub fn can_toggle_inspector(&self) -> bool {
+        if self.is_empty() || self.is_presenting() {
+            return false;
+        }
+        if self.shows_compare() {
+            return true;
+        }
+        self.stage_title().is_some()
+            && !matches!(
+                self.stage_view(),
+                StageView::Folder | StageView::Gallery | StageView::Search
+            )
+    }
+
+    pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        let open = self.shows_inspector();
+        if !open && !self.can_toggle_inspector() {
+            return;
+        }
+        self.inspector = if open {
+            super::InspectorPanel::Closed
+        } else {
+            super::InspectorPanel::Open
+        };
+        cx.notify();
+    }
+
+    pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.shows_inspector() {
+            self.inspector = super::InspectorPanel::Closed;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn search_seeds(&self) -> &[crate::search::SeedTerm] {
         &self.search_seeds
     }

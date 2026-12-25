@@ -64,6 +64,7 @@ impl Stage {
             self.preload = None;
             self.clear_media_players(cx);
             self.sync_related(false, window, cx);
+            self.sync_inspector(false, cx);
             cx.notify();
             return;
         }
@@ -76,6 +77,7 @@ impl Stage {
             self.preload = None;
             self.clear_media_players(cx);
             self.sync_related(false, window, cx);
+            self.sync_inspector(false, cx);
             self.focus_from_view(window, cx);
             self.content = Content::Blank;
             self.showing = None;
@@ -104,10 +106,12 @@ impl Stage {
                 asked.mode,
                 asked.folder_layout,
                 asked.related,
+                asked.inspector,
                 asked.back,
             )
         };
         self.sync_related(false, window, cx);
+        self.sync_inspector(false, cx);
         if shape(asked) != shape(was) || was.folder.is_some() {
             cx.notify();
         }
@@ -142,7 +146,7 @@ impl Stage {
     }
 
     /// The file the state asks for, if any.
-    fn asked_file(&self, cx: &App) -> Option<File> {
+    pub(super) fn asked_file(&self, cx: &App) -> Option<File> {
         let state = self.state.read(cx);
         let tree = state.explorer()?.tree();
         let id = tree.node(self.asked.staged.1?)?;
@@ -302,6 +306,7 @@ impl Stage {
         self.reveal_seek(cx);
         self.reveal_heatmap(cx);
         self.sync_related(false, window, cx);
+        self.sync_inspector(true, cx);
         self.preload_neighbours(cx);
     }
 

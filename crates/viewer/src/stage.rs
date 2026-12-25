@@ -51,6 +51,7 @@ mod folder;
 pub(crate) mod gallery;
 mod grouping;
 mod images;
+mod inspector;
 mod links;
 pub(crate) mod load;
 mod loading;
@@ -89,6 +90,7 @@ use find::StageFind;
 use gallery::Gallery;
 pub use gallery::GalleryProbe;
 use images::StageImages;
+use inspector::InspectorOverlay;
 use load::Stamp;
 use related::RelatedRail;
 use search::StageSearch;
@@ -136,6 +138,19 @@ enum StageMode {
     Compare,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InspectorVisibility {
+    #[default]
+    Hidden,
+    Open,
+}
+
+impl InspectorVisibility {
+    fn is_open(self) -> bool {
+        self == Self::Open
+    }
+}
+
 /// What the state asks the stage to show. The stage redraws when it
 /// changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -148,6 +163,7 @@ struct Asked {
     mode: StageMode,
     /// Collapsible Related neighbor rail visibility.
     related: RelatedVisibility,
+    inspector: InspectorVisibility,
     folder: Option<folder::Options>,
     folder_layout: crate::FolderLayout,
     /// The file view offers the way back to the gallery: two or more
@@ -193,6 +209,14 @@ impl Asked {
                 RelatedVisibility::Open
             } else {
                 RelatedVisibility::Hidden
+            },
+            inspector: if state.shows_inspector()
+                && !presenting
+                && (file_view || mode == StageMode::Compare)
+            {
+                InspectorVisibility::Open
+            } else {
+                InspectorVisibility::Hidden
             },
             folder,
             folder_layout: state.folder_layout(),
@@ -467,6 +491,7 @@ pub(crate) struct Stage {
     atlas: Entity<AtlasView>,
     search: Entity<StageSearch>,
     compare: Entity<CompareView>,
+    inspector: Entity<InspectorOverlay>,
     related: Entity<RelatedRail>,
     search_store: Option<std::path::PathBuf>,
     search_profile: crate::ModelProfile,
@@ -479,6 +504,7 @@ pub(crate) struct Stage {
     section: Option<(Arc<Path>, String)>,
     _markdown_observer: Subscription,
     _media_observers: [Subscription; 2],
+    _compare_observer: Subscription,
     _state_events: Subscription,
     _observe: Subscription,
 }
@@ -517,6 +543,7 @@ struct StageSubViews {
     atlas: Entity<AtlasView>,
     search: Entity<StageSearch>,
     compare: Entity<CompareView>,
+    inspector: Entity<InspectorOverlay>,
     related: Entity<RelatedRail>,
 }
 
@@ -576,6 +603,10 @@ impl Stage {
             let (state, eng, cache) = (state.clone(), audio_engine.clone(), disk_cache.clone());
             cx.new(|cx| CompareView::new(state, eng, cache, cx))
         };
+        let inspector = {
+            let state = state.clone();
+            cx.new(|_| InspectorOverlay::new(state))
+        };
         let related = {
             let state = state.clone();
             cx.new(|cx| RelatedRail::new(state, disk_cache, cx))
@@ -589,6 +620,7 @@ impl Stage {
                 atlas,
                 search,
                 compare,
+                inspector,
                 related,
             },
             search_profile,
@@ -622,6 +654,9 @@ impl Stage {
                 this.sync_related(false, window, cx);
             });
         let media_observers = Self::wire_media_observers(&views.audio, &views.video, window, cx);
+        let compare_observer = cx.observe(&views.compare, |this, _, cx| {
+            this.sync_inspector(false, cx);
+        });
         let mut this = Self {
             state,
             focus_handle,
@@ -643,12 +678,14 @@ impl Stage {
             section: None,
             _markdown_observer: markdown_observer,
             _media_observers: media_observers,
+            _compare_observer: compare_observer,
             _state_events: state_events,
             gallery: views.gallery,
             storage: views.storage,
             atlas: views.atlas,
             search: views.search,
             compare: views.compare,
+            inspector: views.inspector,
             related: views.related,
             search_store,
             search_profile,
@@ -932,6 +969,42 @@ impl Stage {
             .is_compare()
             .then(|| self.compare.read(cx).active_path())
             .flatten()
+    }
+
+    pub(super) fn sync_inspector(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.asked.inspector.is_open() || self.asked.presenting {
+            self.inspector.update(cx, InspectorOverlay::clear);
+            return;
+        }
+        let target = if self.asked.is_compare() {
+            self.active_compare_path(cx)
+        } else if self.asked.mode == StageMode::File && self.asked.folder.is_none() {
+            self.showing
+                .as_ref()
+                .map(|s| s.path.to_path_buf())
+                .or_else(|| self.asked_file(cx).map(|f| f.path.to_path_buf()))
+        } else {
+            None
+        };
+        let top_offset =
+            if self.asked.is_compare() || (self.find.is_open() && self.can_find_in_file()) {
+                52.0
+            } else {
+                12.0
+            };
+        let bottom_offset = if !self.asked.is_compare()
+            && (matches!(self.content, Content::Image(..))
+                || self.asked.position.is_some()
+                || self.asked.back.is_some())
+        {
+            56.0
+        } else {
+            12.0
+        };
+        self.inspector.update(cx, |inspector, cx| {
+            inspector.set_insets(top_offset, bottom_offset, cx);
+            inspector.sync_target(target, force, cx);
+        });
     }
 
     pub(crate) fn release_handles_for(

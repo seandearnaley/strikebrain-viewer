@@ -241,6 +241,27 @@ pub(super) fn unsupported(name: SharedString, size: Option<u64>, muted: Hsla) ->
 }
 
 impl Stage {
+    fn render_stage_body(&self, content: Option<AnyElement>, show_related: bool) -> AnyElement {
+        let viewport = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .children(content);
+        if show_related {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(viewport)
+                .child(self.related.clone())
+                .into_any_element()
+        } else {
+            viewport.into_any_element()
+        }
+    }
+
     fn bind_stage_actions<E: InteractiveElement>(el: E, cx: &Context<Self>) -> E {
         el.on_action(cx.listener(Self::next_file))
             .on_action(cx.listener(Self::previous_file))
@@ -374,30 +395,11 @@ impl Render for Stage {
             && !atlas
             && !gallery
             && !matches!(self.content, Content::Blank);
-        let stage_body = if show_related {
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .children(content),
-                )
-                .child(self.related.clone())
-                .into_any_element()
-        } else {
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .children(content)
-                .into_any_element()
-        };
+        let stage_body = self.render_stage_body(content, show_related);
+        let show_inspector = self.asked.inspector.is_open()
+            && !self.asked.presenting
+            && (compare
+                || (!storage && !atlas && !gallery && !matches!(self.content, Content::Blank)));
         let stage = Self::bind_stage_actions(
             v_flex()
                 .id("stage")
@@ -427,6 +429,11 @@ impl Render for Stage {
         .text_color(theme.foreground)
         .child(stage_body)
         .children(bar);
-        div().relative().size_full().child(stage).children(find_bar)
+        div()
+            .relative()
+            .size_full()
+            .child(stage)
+            .children(find_bar)
+            .when(show_inspector, |el| el.child(self.inspector.clone()))
     }
 }

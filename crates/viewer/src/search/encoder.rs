@@ -222,6 +222,7 @@ pub(super) struct EncodedFile {
     pub soundtrack: Soundtrack,
 }
 
+#[cfg(test)]
 impl EncodedFile {
     pub(super) const fn vectors_only(vectors: Vec<f32>) -> Self {
         Self {
@@ -937,7 +938,7 @@ fn encode_image_chunk(
 /// batch ready to submit to `llama-server` without touching the filesystem.
 pub(super) struct DecodedImageBatch {
     unique_images: Vec<RgbImage>,
-    file_map: Vec<Result<(Metadata, usize)>>,
+    file_map: Vec<Result<(Metadata, usize, Option<String>)>>,
 }
 
 /// Reads, hashes, decodes, EXIF-orients, and SIMD-downscales an image batch on
@@ -952,6 +953,7 @@ pub(super) fn decode_image_files_batch(
         opened: Metadata,
         digest: [u8; 32],
         rgb: RgbImage,
+        fts_text: Option<String>,
     }
 
     let io_started = Instant::now();
@@ -965,12 +967,14 @@ pub(super) fn decode_image_files_batch(
                 open_regular(&input.prepared.path)?.context("File is no longer readable")?;
             let bytes = read_image_bytes(file).map_err(Undecodable::mark_unless_unread)?;
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            let fts_text = crate::metadata::extract_searchable_prompt_bytes(&bytes);
             let rgb =
                 decode_oriented_rgb_bytes(&bytes, max_soft_tokens).map_err(Undecodable::mark)?;
             Ok(DecodedImg {
                 opened,
                 digest,
                 rgb,
+                fts_text,
             })
         },
     );
@@ -979,7 +983,8 @@ pub(super) fn decode_image_files_batch(
 
     let mut unique_index: HashMap<[u8; 32], usize> = HashMap::new();
     let mut unique_images: Vec<RgbImage> = Vec::new();
-    let mut file_map: Vec<Result<(Metadata, usize)>> = Vec::with_capacity(inputs.len());
+    let mut file_map: Vec<Result<(Metadata, usize, Option<String>)>> =
+        Vec::with_capacity(inputs.len());
 
     for res in decoded_results {
         match res.unwrap_or_else(|| Err(anyhow::anyhow!("Paused"))) {
@@ -992,7 +997,7 @@ pub(super) fn decode_image_files_batch(
                     unique_images.push(item.rgb);
                     idx
                 };
-                file_map.push(Ok((item.opened, idx)));
+                file_map.push(Ok((item.opened, idx, item.fts_text)));
             }
             Err(err) => file_map.push(Err(err)),
         }
@@ -1046,7 +1051,7 @@ pub(super) fn embed_decoded_image_batch(
         .file_map
         .into_iter()
         .map(|entry| {
-            let (opened, idx) = entry?;
+            let (opened, idx, fts_text) = entry?;
             let vec = match unique_vectors.get(idx) {
                 Some(Ok(v)) => v.clone(),
                 Some(Err(err)) => return Err(anyhow::anyhow!("{err:#}")),
@@ -1054,7 +1059,12 @@ pub(super) fn embed_decoded_image_batch(
             };
             Ok(BatchEncoded {
                 opened,
-                encoded: EncodedFile::vectors_only(vec),
+                encoded: EncodedFile {
+                    vectors: vec,
+                    text: fts_text,
+                    spans: Vec::new(),
+                    soundtrack: Soundtrack::Pending,
+                },
             })
         })
         .collect();

@@ -11,6 +11,7 @@ pub(crate) mod file_ops;
 pub mod keys;
 mod launch;
 mod menus;
+pub(crate) mod metadata;
 mod persist;
 mod row;
 mod search;

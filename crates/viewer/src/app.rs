@@ -46,8 +46,8 @@ use crate::keys::{
     FocusFilter, FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView,
     FolderStorageView, GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane,
     OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, StartPresenting,
-    ToggleCheckAutomatically, ToggleFullScreen, ToggleRelated, ToggleShowIgnored, ToggleSidebar,
-    Zoom, ZoomIn, ZoomOut, ZoomReset,
+    ToggleCheckAutomatically, ToggleFullScreen, ToggleInspector, ToggleRelated, ToggleShowIgnored,
+    ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -1132,6 +1132,14 @@ impl AppView {
         self.focus_pane(order[next], window, cx);
     }
 
+    fn toggle_related(&mut self, _: &ToggleRelated, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, AppState::toggle_related);
+    }
+
+    fn toggle_inspector(&mut self, _: &ToggleInspector, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, AppState::toggle_inspector);
+    }
+
     fn folder_actions(&self, cx: &Context<Self>) -> gpui_kit::Div {
         let root = v_flex().size_full();
         if self.state.read(cx).stage_view() != crate::StageView::Folder {
@@ -1314,9 +1322,8 @@ impl Render for AppView {
             .on_action(cx.listener(Self::select_all_files))
             .on_action(cx.listener(Self::deselect_all))
             .on_action(cx.listener(Self::toggle_sidebar))
-            .on_action(cx.listener(|this, _: &ToggleRelated, _, cx| {
-                this.state.update(cx, AppState::toggle_related);
-            }))
+            .on_action(cx.listener(Self::toggle_related))
+            .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .map(|el| Self::bind_file_op_actions(el, cx))
