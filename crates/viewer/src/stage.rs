@@ -835,6 +835,51 @@ impl Stage {
         }
     }
 
+    pub(crate) fn release_handles_for(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let touches = |target: &Path| paths.iter().any(|p| target == p || target.starts_with(p));
+        if let Some(playing) = self.audio_engine.snapshot().path
+            && touches(&playing)
+        {
+            self.audio_engine.unload(&playing);
+        }
+        if let Content::Audio(file) = &self.content
+            && touches(&file.path)
+        {
+            self.audio.update(cx, AudioView::clear);
+        }
+        if let Content::Video(file) = &self.content
+            && touches(&file.path)
+        {
+            self.video.update(cx, VideoView::clear);
+        }
+    }
+
+    pub(crate) fn gallery_pointed(&self, cx: &App) -> Option<HeldNode> {
+        let gallery_active = self.asked.gallery
+            || (self.asked.folder.is_some()
+                && !matches!(
+                    self.asked.folder_layout,
+                    crate::FolderLayout::Storage | crate::FolderLayout::Atlas
+                ));
+        if gallery_active {
+            self.gallery.read(cx).pointed_node(cx)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn storage_current_dir(&self, cx: &App) -> Option<std::path::PathBuf> {
+        if self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Storage {
+            self.storage.read(cx).current_dir()
+        } else {
+            None
+        }
+    }
+
     /// The path pointed to in Storage view (focused row or drilled-in folder),
     /// when Storage layout is showing.
     pub(crate) fn storage_pointed(&self, cx: &App) -> Option<std::path::PathBuf> {

@@ -7,7 +7,6 @@ mod columns;
 mod context_menu;
 mod drag;
 mod explorer_panel;
-#[expect(dead_code, reason = "wired to AppState and UI in STR-138")]
 pub(crate) mod file_ops;
 pub mod keys;
 mod launch;

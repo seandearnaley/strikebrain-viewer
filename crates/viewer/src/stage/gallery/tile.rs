@@ -75,6 +75,12 @@ enum TileStackRole {
     Member,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutState {
+    Normal,
+    Cut,
+}
+
 /// One tile, built fresh each frame.
 #[derive(IntoElement)]
 pub(crate) struct Tile {
@@ -88,6 +94,7 @@ pub(crate) struct Tile {
     crop: TileCrop,
     size: Size<Pixels>,
     current: bool,
+    cut: CutState,
     focus: Focus,
     check: Check,
     checkable: bool,
@@ -123,6 +130,7 @@ impl Tile {
             crop: TileCrop::Fit,
             size,
             current: false,
+            cut: CutState::Normal,
             focus: Focus::Elsewhere,
             check: Check::Off,
             checkable: false,
@@ -249,6 +257,11 @@ impl Tile {
     /// The tile of the file on the stage.
     pub(crate) fn current(mut self, current: bool) -> Self {
         self.current = current;
+        self
+    }
+
+    pub(crate) fn cut(mut self, cut: bool) -> Self {
+        self.cut = if cut { CutState::Cut } else { CutState::Normal };
         self
     }
 
@@ -813,6 +826,7 @@ impl RenderOnce for Tile {
             .flex_shrink_0()
             .w(self.size.width)
             .gap(NAME_GAP)
+            .when(self.cut == CutState::Cut, |tile| tile.opacity(0.45))
             .on_click(move |event, window, cx| on_click(event, window, cx))
             .when_some(drag, |tile, drag| {
                 tile.on_drag(drag, crate::drag::preview)

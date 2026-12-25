@@ -22,6 +22,8 @@
 //! Automatically and the bar's button, and shows a manual check's answer in
 //! the system's alert.
 
+mod file_ops;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -50,7 +52,9 @@ use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
 use crate::stage::search::StageSearchEvent;
 use crate::stage::{GalleryProbe, Stage, StageProbe};
-use crate::state::{AppState, FolderLayout, Launch, StateEvent, StateOptions, TileCrop};
+use crate::state::{
+    AppState, FileOpRequest, FolderLayout, Launch, StateEvent, StateOptions, TileCrop,
+};
 use crate::theme::{self, Appearance};
 use crate::title_bar;
 use crate::update::{UpdateEvent, UpdateOptions, UpdateSettings, Updater};
@@ -114,6 +118,8 @@ pub struct Session {
     pub watch: bool,
     /// Where playback is heard: nowhere, unless told.
     pub audio_output: crate::AudioOutput,
+    pub trash_backend: crate::TrashBackend,
+    pub clipboard_backend: crate::ClipboardBackend,
     /// The bounds the window opened with, as [`SavedWindow`] holds them:
     /// what a fullscreen window is saved with until it has been windowed.
     pub opened_at: Option<Bounds<Pixels>>,
@@ -136,6 +142,8 @@ impl Session {
             scan_cache: self.store.as_ref().map(|store| store.scan_cache.clone()),
             smart_views: std::mem::take(&mut self.smart_views),
             concepts: std::mem::take(&mut self.concepts),
+            trash_backend: self.trash_backend.clone(),
+            clipboard_backend: self.clipboard_backend,
             quiet: self
                 .store
                 .as_ref()
@@ -388,6 +396,13 @@ impl AppView {
                     if *event == StateEvent::FolderAdded {
                         this.show_explorer(window, cx);
                     }
+                },
+            ),
+            cx.subscribe_in(
+                app_state,
+                window,
+                |this, _, request: &FileOpRequest, window, cx| {
+                    this.handle_file_op_request(request, window, cx);
                 },
             ),
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -1284,6 +1299,7 @@ impl Render for AppView {
             }))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
+            .map(|el| Self::bind_file_op_actions(el, cx))
             // The mouse's back and forward buttons, anywhere over the window.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),

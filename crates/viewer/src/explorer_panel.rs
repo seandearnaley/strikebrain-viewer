@@ -315,7 +315,16 @@ impl ExplorerPanel {
 
     /// Esc in the tree: clears the filter, the query and the kind.
     fn clear_filter(&mut self, _: &ClearFilter, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_everything(window, cx);
+        if self
+            .state
+            .read(cx)
+            .explorer()
+            .is_some_and(Explorer::is_filter_active)
+        {
+            self.show_everything(window, cx);
+        } else {
+            let _cleared = self.state.update(cx, AppState::clear_cut_clipboard);
+        }
         let row = self.state.read(cx).focus_index();
         self.after_key(row, cx);
     }
@@ -572,6 +581,7 @@ impl ExplorerPanel {
                 let node = explorer.tree().hold(id);
                 let drawn = DrawnRow { ix, node };
                 let folder = state.is_folder_row(node);
+                let is_cut = state.is_path_cut(&explorer.tree().abs_path(id));
                 let index = id.index();
                 let is_hovered = hovered == Some(index);
                 // Focused as the ring shows it: after a key press.
@@ -584,6 +594,7 @@ impl ExplorerPanel {
                     }),
                 )
                 .current(current == Some(node))
+                .cut(is_cut)
                 .reveal_check(is_hovered || any_selected)
                 .focused(focus == Some(node), ring)
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -713,12 +724,36 @@ impl ExplorerPanel {
             }))
             .child(tree)
             .when(selected > 0, |area| {
-                area.child(SelectionBar::new(
-                    selected,
-                    cx.listener(|this, _, _, cx| this.state.update(cx, AppState::clear_selection)),
-                ))
+                area.child(Self::render_selection_bar(selected, cx))
             })
             .into_any_element()
+    }
+
+    fn render_selection_bar(selected: usize, cx: &Context<Self>) -> SelectionBar {
+        SelectionBar::new(
+            selected,
+            cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |state, cx| {
+                    let paths = state.selected_paths();
+                    if !paths.is_empty() {
+                        AppState::request_file_op(crate::state::FileOpRequest::Copy(paths), cx);
+                    }
+                });
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |state, cx| {
+                    let paths: Vec<_> = state
+                        .selected_paths()
+                        .into_iter()
+                        .filter(|p| !state.is_top_level_path(p))
+                        .collect();
+                    if !paths.is_empty() {
+                        AppState::request_file_op(crate::state::FileOpRequest::Trash(paths), cx);
+                    }
+                });
+            }),
+            cx.listener(|this, _, _, cx| this.state.update(cx, AppState::clear_selection)),
+        )
     }
 
     /// The body when there is no tree. It holds keyboard focus in the tree's

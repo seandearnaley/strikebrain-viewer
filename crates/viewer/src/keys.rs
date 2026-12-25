@@ -26,6 +26,7 @@
 //! elsewhere: ⌘O, ⌘F, the sidebar's key, Back, Forward, Tab and Enter do
 //! nothing until Esc. ⌘Q still quits.
 
+use gpui_kit::component::input::{Copy, Cut, Paste, Undo};
 use gpui_kit::{KeyBinding, NoAction, actions};
 
 /// A key with the platform's command modifier: `secondary!("o")` is
@@ -174,6 +175,10 @@ actions!(
         Reveal,
         /// Copies that file's or folder's path.
         CopyPath,
+        MoveHere,
+        MoveToTrash,
+        RenameItem,
+        NewFolder,
         /// Opens every folder: the bar's More menu.
         ExpandAll,
         /// Closes every folder.
@@ -341,6 +346,32 @@ pub(crate) const FORWARD: &str = if cfg!(target_os = "macos") {
     "alt-right"
 };
 
+const TRASH_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-backspace"
+} else {
+    "delete"
+};
+
+fn file_op_bindings() -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    for context in [EXPLORER, GALLERY, STORAGE, SEARCH_RESULTS, STAGE] {
+        let ctx = Some(context);
+        bindings.extend([
+            KeyBinding::new(secondary!("c"), Copy, ctx),
+            KeyBinding::new(secondary!("x"), Cut, ctx),
+            KeyBinding::new(secondary!("v"), Paste, ctx),
+            KeyBinding::new(secondary!("z"), Undo, ctx),
+            KeyBinding::new(TRASH_KEY, MoveToTrash, ctx),
+            KeyBinding::new("f2", RenameItem, ctx),
+            KeyBinding::new(secondary!("shift-n"), NewFolder, ctx),
+        ]);
+        if cfg!(target_os = "macos") {
+            bindings.push(KeyBinding::new("alt-cmd-v", MoveHere, ctx));
+        }
+    }
+    bindings
+}
+
 /// Keyboard navigation in both thumbnail grids and the folder list.
 fn gallery_bindings() -> [KeyBinding; 14] {
     let gallery = Some(GALLERY);
@@ -487,7 +518,16 @@ fn presentation_bindings() -> Vec<KeyBinding> {
             KeyBinding::new(secondary!("shift-l"), NoAction, presentation),
             KeyBinding::new(BACK, NoAction, presentation),
             KeyBinding::new(FORWARD, NoAction, presentation),
+            KeyBinding::new(TRASH_KEY, NoAction, presentation),
+            KeyBinding::new(secondary!("x"), NoAction, presentation),
+            KeyBinding::new(secondary!("v"), NoAction, presentation),
+            KeyBinding::new(secondary!("z"), NoAction, presentation),
+            KeyBinding::new(secondary!("shift-n"), NoAction, presentation),
+            KeyBinding::new("f2", NoAction, presentation),
         ]);
+        if cfg!(target_os = "macos") {
+            bindings.push(KeyBinding::new("alt-cmd-v", NoAction, presentation));
+        }
     }
     bindings
 }
@@ -518,7 +558,6 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("space", ToggleCheck, explorer),
         KeyBinding::new("enter", ShowFile, explorer),
         KeyBinding::new("escape", ClearFilter, explorer),
-        KeyBinding::new(secondary!("backspace"), RemoveFolder, explorer),
         KeyBinding::new(secondary!("f"), FocusFilter, explorer),
         KeyBinding::new("tab", NextPane, explorer),
         KeyBinding::new("shift-tab", PreviousPane, explorer),
@@ -568,6 +607,14 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
             KeyBinding::new("alt-cmd-h", HideOthers, None),
         ]);
     }
+    if !cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new(
+            secondary!("backspace"),
+            RemoveFolder,
+            explorer,
+        ));
+    }
+    bindings.extend(file_op_bindings());
     bindings.extend(stage_bindings());
     bindings.extend(gallery_bindings());
     bindings.extend(storage_bindings());
@@ -739,8 +786,21 @@ mod tests {
 
     #[test]
     fn command_backspace_removes_a_folder_in_the_explorer() {
-        assert_bound(secondary!("backspace"), Some(EXPLORER), &RemoveFolder);
-        assert!(binding(secondary!("backspace"), Some(STAGE)).is_none());
+        if cfg!(target_os = "macos") {
+            assert_bound("cmd-backspace", Some(EXPLORER), &MoveToTrash);
+            assert_bound("cmd-backspace", Some(STAGE), &MoveToTrash);
+            assert_bound("alt-cmd-v", Some(EXPLORER), &MoveHere);
+        } else {
+            assert_bound("ctrl-backspace", Some(EXPLORER), &RemoveFolder);
+            assert!(binding("ctrl-backspace", Some(STAGE)).is_none());
+            assert_bound("delete", Some(EXPLORER), &MoveToTrash);
+        }
+        assert_bound(secondary!("c"), Some(EXPLORER), &Copy);
+        assert_bound(secondary!("x"), Some(EXPLORER), &Cut);
+        assert_bound(secondary!("v"), Some(EXPLORER), &Paste);
+        assert_bound(secondary!("z"), Some(EXPLORER), &Undo);
+        assert_bound("f2", Some(EXPLORER), &RenameItem);
+        assert_bound(secondary!("shift-n"), Some(EXPLORER), &NewFolder);
     }
 
     #[test]

@@ -65,7 +65,11 @@ fn sidebar_file_subfolder_and_top_level_rows_offer_target_specific_context_menus
             "Find Similar",
             REVEAL,
             "Copy Path",
-            "Select"
+            "Cut",
+            "Copy",
+            "Rename…",
+            "Select",
+            "Move to Trash"
         ]
     );
     choose_popup_item(cx, handle, "Copy Path");
@@ -86,9 +90,14 @@ fn sidebar_file_subfolder_and_top_level_rows_offer_target_specific_context_menus
         [
             REVEAL,
             "Copy Path",
+            "Cut",
+            "Copy",
+            "Rename…",
+            "New Folder",
             "Select",
             "Expand Subtree",
-            "Collapse Subtree"
+            "Collapse Subtree",
+            "Move to Trash"
         ]
     );
     choose_popup_item(cx, handle, "Expand Subtree");
@@ -115,6 +124,8 @@ fn sidebar_file_subfolder_and_top_level_rows_offer_target_specific_context_menus
         [
             REVEAL,
             "Copy Path",
+            "Copy",
+            "New Folder",
             "Select",
             "Expand Subtree",
             "Collapse Subtree",
@@ -155,9 +166,14 @@ fn context_menu_respects_multi_selection_and_dismisses_on_escape(cx: &mut TestAp
         [
             REVEAL,
             "Copy Path",
+            "Cut",
+            "Copy",
+            "Rename…",
+            "New Folder",
             "Select",
             "Expand Subtree",
-            "Collapse Subtree"
+            "Collapse Subtree",
+            "Move to Trash"
         ]
     );
     press(cx, handle, "escape");
@@ -177,7 +193,10 @@ fn context_menu_respects_multi_selection_and_dismisses_on_escape(cx: &mut TestAp
             "Find Similar",
             REVEAL,
             "Copy 3 Paths",
-            "Deselect All"
+            "Cut 3 Items",
+            "Copy 3 Items",
+            "Deselect All",
+            "Move 3 Items to Trash"
         ]
     );
     choose_popup_item(cx, handle, "Copy 3 Paths");
@@ -219,9 +238,14 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
         [
             REVEAL,
             "Copy Path",
+            "Cut",
+            "Copy",
+            "Rename…",
+            "New Folder",
             "Select",
             "Expand Subtree",
-            "Collapse Subtree"
+            "Collapse Subtree",
+            "Move to Trash"
         ]
     );
     choose_popup_item(cx, handle, "Copy Path");
@@ -240,7 +264,11 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
             "Find Similar",
             REVEAL,
             "Copy Path",
-            "Select"
+            "Cut",
+            "Copy",
+            "Rename…",
+            "Select",
+            "Move to Trash"
         ]
     );
     choose_popup_item(cx, handle, "Select");
@@ -262,7 +290,10 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
             "Find Similar",
             REVEAL,
             "Copy 2 Paths",
-            "Deselect All"
+            "Cut 2 Items",
+            "Copy 2 Items",
+            "Deselect All",
+            "Move 2 Items to Trash"
         ]
     );
     choose_popup_item(cx, handle, "Deselect All");

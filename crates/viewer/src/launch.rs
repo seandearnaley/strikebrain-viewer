@@ -81,6 +81,8 @@ pub fn open_main_window(
         store,
         watch,
         audio_output: crate::AudioOutput::System,
+        trash_backend: crate::TrashBackend::System,
+        clipboard_backend: crate::ClipboardBackend::System,
         opened_at: window_bounds.map(|bounds| bounds.get_bounds()),
         // Kept with or without an updater, so a window without one saves
         // them as they were.

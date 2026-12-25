@@ -44,7 +44,8 @@ icon_assets!(
         Scissors,
         Route,
         GitCompareArrows,
-        Clock
+        Clock,
+        Trash
     ]
 );
 

@@ -145,7 +145,7 @@ fn command_backspace_removes_the_focused_folder_with_its_checks(cx: &mut TestApp
 
     // ⌘⌫ on a file row does nothing.
     press(cx, handle, "down");
-    press(cx, handle, "secondary-backspace");
+    crate::dispatch(cx, handle, viewer::keys::RemoveFolder);
     assert_eq!(rows_now(cx, handle).len(), 5);
 
     press(cx, handle, "up");

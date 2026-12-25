@@ -86,6 +86,12 @@ type RowHandler = Rc<dyn Fn(&RowAction, &mut Window, &mut App)>;
 type HoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutState {
+    Normal,
+    Cut,
+}
+
 /// One row, built fresh each frame from the engine's row view.
 #[derive(IntoElement)]
 pub(crate) struct TreeRow {
@@ -102,6 +108,7 @@ pub(crate) struct TreeRow {
     /// Share of parent size (or largest top-level folder), in basis points (`0..=10_000`).
     size_bps: Option<u16>,
     current: bool,
+    cut: CutState,
     /// Whether the checkbox indicator is revealed by hover or an active
     /// multi-selection (checked/mixed/ringed rows always reveal it).
     check_reveal: CheckReveal,
@@ -140,6 +147,7 @@ impl TreeRow {
             size: row.size,
             size_bps: row.size_bps,
             current: false,
+            cut: CutState::Normal,
             check_reveal: CheckReveal::Hidden,
             focus: Focus::Elsewhere,
             tooltip: None,
@@ -202,6 +210,11 @@ impl TreeRow {
     /// The row of the file on the stage: accent background.
     pub(crate) fn current(mut self, current: bool) -> Self {
         self.current = current;
+        self
+    }
+
+    pub(crate) fn cut(mut self, cut: bool) -> Self {
+        self.cut = if cut { CutState::Cut } else { CutState::Normal };
         self
     }
 
@@ -434,6 +447,7 @@ impl TreeRow {
         let mono = theme.mono_font_family.clone();
         let muted_foreground = theme.muted_foreground;
         let current = self.current;
+        let cut = self.cut;
         let ext = self.ext.clone();
         let remove = self.removable.then(|| self.remove_button(cx));
 
@@ -460,18 +474,26 @@ impl TreeRow {
                             .bg(guide_color)
                     }))
                     .child(self.chevron(cx))
-                    .child(self.icon(cx))
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .pl_0p5()
-                            .truncate()
-                            .text_sm()
-                            .line_height(rems(1.))
-                            .when(current, |name| name.font_weight(FontWeight::MEDIUM))
-                            .text_color(theme.foreground)
-                            .child(self.name),
+                            .h_full()
+                            .gap_1()
+                            .when(cut == CutState::Cut, |el| el.opacity(0.45))
+                            .child(self.icon(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pl_0p5()
+                                    .truncate()
+                                    .text_sm()
+                                    .line_height(rems(1.))
+                                    .when(current, |name| name.font_weight(FontWeight::MEDIUM))
+                                    .text_color(theme.foreground)
+                                    .child(self.name),
+                            ),
                     ),
             )
             .when(columns.extension, |line| {
