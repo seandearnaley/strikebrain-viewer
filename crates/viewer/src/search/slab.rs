@@ -643,7 +643,7 @@ impl VectorSlab {
         min_score: f32,
         limit: usize,
     ) -> Vec<Hit> {
-        self.rank_semantic_scored(query_vec, None, filter, min_score, limit)
+        self.rank_semantic_scored(query_vec, None, None, filter, min_score, limit)
             .into_iter()
             .map(|(_, hit)| hit)
             .collect()
@@ -653,6 +653,7 @@ impl VectorSlab {
         &self,
         query_vec: &[f32],
         scope: Option<&Path>,
+        shadowed: Option<&Self>,
         filter: FileFilter,
         min_score: f32,
         limit: usize,
@@ -660,10 +661,11 @@ impl VectorSlab {
         let Ok(query_vec) = query_vec.try_into() else {
             return Vec::new();
         };
+        let excluded = self.build_exclude_set_with(&[], shadowed);
         self.rank_queries_with_threshold(
             &[query_vec],
             scope,
-            &ExcludeSet::None,
+            &excluded,
             filter,
             min_score,
             limit,
@@ -681,17 +683,30 @@ impl VectorSlab {
         min_score: f32,
         limit: usize,
     ) -> Vec<Hit> {
-        self.rank_similar_excluding_scored(seed_vectors, None, exclude, filter, min_score, limit)
-            .into_iter()
-            .map(|(_, hit)| hit)
-            .collect()
+        self.rank_similar_excluding_scored(
+            seed_vectors,
+            None,
+            exclude,
+            None,
+            filter,
+            min_score,
+            limit,
+        )
+        .into_iter()
+        .map(|(_, hit)| hit)
+        .collect()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "similarity ranking threads seeds, scope, explicit exclusions, shadowed overlay slab, filter, threshold, and limit"
+    )]
     pub(crate) fn rank_similar_excluding_scored(
         &self,
         seed_vectors: &[f32],
         scope: Option<&Path>,
         exclude: &[PathBuf],
+        shadowed: Option<&Self>,
         filter: FileFilter,
         min_score: f32,
         limit: usize,
@@ -704,7 +719,7 @@ impl VectorSlab {
             (seed_count > MAX_DIRECT_SEED_VECTORS).then(|| centroid_unit_f32(seed_vectors));
         let queries = centroid.as_deref().unwrap_or(seed_vectors);
         let queries: Vec<&[f32; WIDTH]> = queries.as_chunks().0.iter().collect();
-        let excluded = self.build_exclude_set(exclude);
+        let excluded = self.build_exclude_set_with(exclude, shadowed);
         self.rank_queries_with_threshold(
             &queries,
             scope,
@@ -716,25 +731,39 @@ impl VectorSlab {
         )
     }
 
-    fn build_exclude_set(&self, paths: &[PathBuf]) -> ExcludeSet {
-        match paths {
-            [] => ExcludeSet::None,
-            [single] => self
-                .positions
-                .get(single)
-                .copied()
-                .map_or(ExcludeSet::None, ExcludeSet::One),
-            many => {
-                let ids: HashSet<usize> = many
-                    .iter()
-                    .filter_map(|p| self.positions.get(p).copied())
-                    .collect();
-                if ids.is_empty() {
-                    ExcludeSet::None
-                } else {
-                    ExcludeSet::Many(ids)
+    fn build_exclude_set_with(&self, paths: &[PathBuf], shadowed: Option<&Self>) -> ExcludeSet {
+        let mut first: Option<usize> = None;
+        let mut many: Option<HashSet<usize>> = None;
+        let mut insert = |idx: usize| {
+            if let Some(set) = &mut many {
+                set.insert(idx);
+            } else if let Some(prev) = first {
+                if prev != idx {
+                    let mut set = HashSet::new();
+                    set.insert(prev);
+                    set.insert(idx);
+                    many = Some(set);
+                }
+            } else {
+                first = Some(idx);
+            }
+        };
+        for path in paths {
+            if let Some(&idx) = self.positions.get(path) {
+                insert(idx);
+            }
+        }
+        if let Some(overlay) = shadowed {
+            for path in overlay.paths() {
+                if let Some(&idx) = self.positions.get(path) {
+                    insert(idx);
                 }
             }
+        }
+        match (many, first) {
+            (Some(set), _) => ExcludeSet::Many(set),
+            (None, Some(idx)) => ExcludeSet::One(idx),
+            (None, None) => ExcludeSet::None,
         }
     }
 
@@ -1135,6 +1164,7 @@ impl VectorSlab {
             + self.files.len() * 160
     }
 
+    #[cfg(test)]
     pub(super) fn contains_path(&self, path: &Path) -> bool {
         self.positions.contains_key(path)
     }

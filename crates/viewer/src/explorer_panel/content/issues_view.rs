@@ -68,10 +68,14 @@ impl ExplorerPanel {
                 .collect(),
         );
 
-        let retry_roots: Vec<PathBuf> = folder_filter.map_or_else(
-            || folders_with_issues.clone(),
-            |root| vec![root.to_path_buf()],
-        );
+        let retry_roots: Vec<PathBuf> = folder_filter
+            .map_or_else(
+                || folders_with_issues.clone(),
+                |root| vec![root.to_path_buf()],
+            )
+            .into_iter()
+            .filter(|root| self.content.library.has_source(root))
+            .collect();
 
         let toolbar = render_issues_toolbar(
             panel,

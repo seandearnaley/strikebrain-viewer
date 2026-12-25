@@ -38,6 +38,7 @@ pub(crate) struct FileClipboard {
     pub(crate) paths: Vec<PathBuf>,
     cut_set: HashSet<PathBuf>,
     os_snapshot: Option<Vec<PathBuf>>,
+    generation: u64,
 }
 
 impl FileClipboard {
@@ -46,6 +47,7 @@ impl FileClipboard {
         op: FileClipboardOp,
         paths: &[PathBuf],
         os_snapshot: Option<Vec<PathBuf>>,
+        generation: u64,
     ) -> Self {
         let deduped = dedup_paths_lexical(paths);
         let cut_set = if op == FileClipboardOp::Cut {
@@ -58,7 +60,13 @@ impl FileClipboard {
             paths: deduped,
             cut_set,
             os_snapshot,
+            generation,
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
     }
 
     #[must_use]
@@ -462,6 +470,12 @@ pub(crate) fn copy_entries(
             }
         };
         if let Err(error) = copy_path(&src, &target) {
+            if !matches!(error, FileOpError::AlreadyExists(_))
+                && path_exists_no_follow(&target)
+                && remove_path_no_follow(&target).is_err()
+            {
+                created.push(target);
+            }
             return Err(Box::new(TransferError {
                 error,
                 partial: finish_copy(created, replaced),
@@ -558,6 +572,12 @@ pub(crate) fn move_entries(
             direct
         };
         if let Err(error) = move_path(&src, &target) {
+            if !matches!(error, FileOpError::AlreadyExists(_))
+                && path_exists_no_follow(&src)
+                && path_exists_no_follow(&target)
+            {
+                let _cleaned = remove_path_no_follow(&target);
+            }
             return Err(Box::new(TransferError {
                 error,
                 partial: finish_move(moved, replaced),
@@ -1179,5 +1199,46 @@ mod tests {
         delete_permanently(std::slice::from_ref(&folder)).unwrap();
         assert!(!path_exists_no_follow(&folder));
         assert_eq!(fs::read_to_string(&secret).unwrap(), "keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_replace_copy_allows_undo_to_restore_replaced_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = tempfile::tempdir().unwrap();
+        let backend = TrashBackend::Directory(trash.path().to_owned());
+
+        let src_parent = dir.path().join("src");
+        let src_box = src_parent.join("box");
+        let dest_parent = dir.path().join("dest");
+        let dest_box = dest_parent.join("box");
+        fs::create_dir_all(&src_box).unwrap();
+        fs::create_dir_all(&dest_box).unwrap();
+        fs::write(dest_box.join("keep.txt"), "original").unwrap();
+        fs::write(src_box.join("new.txt"), "replacement").unwrap();
+
+        let fifo = src_box.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let err = copy_entries(
+            std::slice::from_ref(&src_box),
+            &dest_parent,
+            ConflictPolicy::Replace,
+            &backend,
+        )
+        .unwrap_err();
+        let undo = err
+            .partial
+            .undo
+            .expect("replaced destination must remain undoable");
+        undo_entry(undo, &backend).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest_box.join("keep.txt")).unwrap(),
+            "original"
+        );
     }
 }

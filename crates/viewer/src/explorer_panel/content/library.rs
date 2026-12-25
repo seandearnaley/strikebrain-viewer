@@ -2,7 +2,7 @@
 //! scan that populated the explorer, including refresh and watcher-driven scans.
 mod controls;
 mod monitor;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -366,6 +366,7 @@ pub(super) struct Library {
     pub(super) paused: bool,
     removing: bool,
     reloading: usize,
+    clearing: HashMap<PathBuf, usize>,
     preferred: Option<PathBuf>,
     next: usize,
     /// Removals waiting for the worker to stop, in the order asked.
@@ -383,6 +384,7 @@ impl Library {
             policies,
             removing: false,
             reloading: 0,
+            clearing: HashMap::new(),
             preferred: None,
             next: 0,
             deferred: VecDeque::new(),
@@ -403,22 +405,37 @@ impl Library {
         }
     }
     fn next_schedulable_index(&mut self) -> Option<usize> {
-        let preferred_root = self.preferred.take();
-        let runnable = |s: &Source| s.queue == QueueState::Pending && !s.offline;
-        let auto_runnable = |s: &Source| runnable(s) && self.policy(&s.root).enabled;
         let count = self.sources.len();
-        let preferred = preferred_root.and_then(|root| {
-            self.sources
-                .iter()
-                .position(|s| s.root == root && runnable(s))
+        let preferred = self.preferred.as_deref().and_then(|root| {
+            self.sources.iter().position(|s| {
+                s.root == root
+                    && s.queue == QueueState::Pending
+                    && !s.offline
+                    && !self.clearing.contains_key(&s.root)
+            })
         });
+        if preferred.is_some()
+            || self
+                .preferred
+                .as_deref()
+                .is_some_and(|root| !self.clearing.contains_key(root))
+        {
+            self.preferred = None;
+        }
         let index = preferred.or_else(|| {
-            (0..count)
-                .map(|n| (self.next + n) % count)
-                .find(|&i| auto_runnable(&self.sources[i]))
+            (0..count).map(|n| (self.next + n) % count).find(|&i| {
+                let s = &self.sources[i];
+                s.queue == QueueState::Pending
+                    && !s.offline
+                    && !self.clearing.contains_key(&s.root)
+                    && self.policy(&s.root).enabled
+            })
         })?;
         self.next = index + 1;
         Some(index)
+    }
+    pub(super) fn has_source(&self, root: &Path) -> bool {
+        self.sources.iter().any(|s| s.root.as_path() == root)
     }
     pub(super) fn roots(&self) -> impl Iterator<Item = &PathBuf> {
         self.sources.iter().map(|s| &s.root)
@@ -608,6 +625,14 @@ impl ExplorerPanel {
         if enabled {
             self.content.library.preferred = Some(root.to_path_buf());
             self.schedule_library(cx);
+        } else if self
+            .content
+            .library
+            .preferred
+            .as_deref()
+            .is_some_and(|p| p == root)
+        {
+            self.content.library.preferred = None;
         }
         self.state.update(cx, |_, cx| cx.notify());
         cx.notify();
@@ -661,11 +686,20 @@ impl ExplorerPanel {
     }
 
     pub(crate) fn retry_folder_issues(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if !self.content.library.has_source(root) {
+            return;
+        }
         let Some(store) = self.content.store.clone() else {
             return;
         };
         let profile = self.content.search_settings.profile;
         let target = root.to_path_buf();
+        *self
+            .content
+            .library
+            .clearing
+            .entry(target.clone())
+            .or_insert(0) += 1;
         let barrier = WorkerBarrier::default();
         if self
             .content
@@ -683,17 +717,42 @@ impl ExplorerPanel {
         }
         let task = cx.background_spawn(async move {
             barrier.wait_all();
-            let _cleared = crate::search::clear_folder_failures(&store, profile, &target);
+            crate::search::clear_folder_failures(&store, profile, &target)
+                .map_err(|err| format!("{err:#}"))
         });
         let retry_root = root.to_path_buf();
         cx.spawn(async move |this, cx| {
-            task.await;
+            let cleared = task.await;
             let _alive = this.update(cx, |this, cx| {
-                if let Some(source) = this.content.library.source(&retry_root) {
-                    source.counts = None;
-                    source.error = None;
+                let still_clearing = match this.content.library.clearing.get_mut(&retry_root) {
+                    Some(count) if *count > 1 => {
+                        *count -= 1;
+                        true
+                    }
+                    Some(_) => {
+                        this.content.library.clearing.remove(&retry_root);
+                        false
+                    }
+                    None => false,
+                };
+                if still_clearing {
+                    return;
                 }
-                this.retry_folder(&retry_root, cx);
+                match cleared {
+                    Ok(()) => {
+                        if let Some(source) = this.content.library.source(&retry_root) {
+                            source.counts = None;
+                            source.error = None;
+                        }
+                        this.retry_folder(&retry_root, cx);
+                    }
+                    Err(err) => {
+                        if let Some(source) = this.content.library.source(&retry_root) {
+                            source.error = Some(err);
+                        }
+                        this.schedule_library(cx);
+                    }
+                }
                 this.refresh_storage_quiet(cx);
             });
         })
@@ -1408,6 +1467,43 @@ mod tests {
                 Vec::<String>::new()
             );
             panel.retry_folder_issues(root, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn disabling_folder_clears_preferred_and_retry_holds_scheduling_while_clearing(
+        cx: &mut TestAppContext,
+    ) {
+        with_library(cx, |panel, root, cx| {
+            panel.content.installed = true;
+            panel.content.library.paused = true;
+            panel.set_folder_kind(root, MediaKind::Text, false, cx);
+            assert_eq!(panel.content.library.preferred.as_deref(), Some(root));
+
+            panel.set_folder_enabled(root, false, cx);
+            assert!(panel.content.library.preferred.is_none());
+            assert!(panel.content.library.next_schedulable_index().is_none());
+
+            panel.set_folder_enabled(root, true, cx);
+            panel.content.library.paused = false;
+            let active = pass(root);
+            let done = Arc::clone(&active.done);
+            panel.content.library.active = Some(active);
+            panel.retry_folder_issues(root, cx);
+            assert!(panel.content.library.clearing.contains_key(root));
+
+            panel.library_finished(root, None, cx);
+            assert!(
+                panel.content.library.active.is_none(),
+                "replacement pass must wait until failure clearing finishes"
+            );
+
+            let closed = root.join("not-an-open-root");
+            panel.retry_folder_issues(&closed, cx);
+            assert!(!panel.content.library.clearing.contains_key(&closed));
+
+            drop(DoneGuard(done));
         });
         cx.run_until_parked();
     }

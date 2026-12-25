@@ -134,6 +134,13 @@ impl AppState {
         }
         self.compare_items = unique;
         self.compare_total = total;
+        if self.view == super::StageView::Search {
+            self.view = if self.gallery_len() >= 2 {
+                super::StageView::Gallery
+            } else {
+                super::StageView::File
+            };
+        }
         cx.notify();
         true
     }
@@ -179,7 +186,7 @@ impl AppState {
         paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) -> bool {
-        let provisional = FileClipboard::new(op, paths, None);
+        let provisional = FileClipboard::new(op, paths, None, 0);
         if provisional.is_empty() {
             return false;
         }
@@ -201,7 +208,13 @@ impl AppState {
                 .collect();
             (!ext.is_empty()).then_some(ext)
         });
-        let clip = FileClipboard::new(op, &provisional.paths, os_snapshot);
+        self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
+        let clip = FileClipboard::new(
+            op,
+            &provisional.paths,
+            os_snapshot,
+            self.clipboard_generation,
+        );
         self.file_clipboard = Some(clip);
         cx.notify();
         true
@@ -221,8 +234,17 @@ impl AppState {
         }
     }
 
-    pub(crate) fn clear_file_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.file_clipboard.take().is_some() {
+    pub(crate) fn clear_file_clipboard_if_generation(
+        &mut self,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .file_clipboard
+            .as_ref()
+            .is_some_and(|clip| clip.generation() == generation)
+        {
+            self.file_clipboard = None;
             cx.notify();
         }
     }
@@ -354,5 +376,68 @@ impl AppState {
                 self.pending_inline_rename = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Launch;
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    #[gpui_kit::test]
+    fn clipboard_clear_only_clears_matching_generation(cx: &mut TestAppContext) {
+        let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
+        let first = PathBuf::from("/tmp/first.txt");
+        let second = PathBuf::from("/tmp/second.txt");
+
+        state.update(cx, |s, cx| {
+            assert!(s.set_file_clipboard(FileClipboardOp::Cut, std::slice::from_ref(&first), cx));
+            let gen1 = s.file_clipboard().unwrap().generation();
+            assert!(s.set_file_clipboard(FileClipboardOp::Cut, std::slice::from_ref(&second), cx));
+            let gen2 = s.file_clipboard().unwrap().generation();
+            assert_ne!(gen1, gen2);
+
+            s.clear_file_clipboard_if_generation(gen1, cx);
+            assert_eq!(s.file_clipboard().unwrap().paths, vec![second.clone()]);
+
+            s.clear_file_clipboard_if_generation(gen2, cx);
+            assert!(s.file_clipboard().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn storyboard_gallery_order_survives_folder_rescan(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let c = root.join("c.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        std::fs::write(&c, "c").unwrap();
+
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+
+        let desired = vec![c.clone(), a.clone(), b.clone()];
+        state.update(cx, |s, cx| {
+            s.open_storyboard_gallery(&desired, cx);
+        });
+        cx.run_until_parked();
+
+        std::fs::write(root.join("d.txt"), "d").unwrap();
+        state.update(cx, AppState::refresh);
+        cx.run_until_parked();
+
+        let live_paths: Vec<PathBuf> = state.read_with(cx, |s, _| {
+            let tree = s.explorer().unwrap().tree();
+            s.gallery_order_live()
+                .expect("storyboard order survives rescan")
+                .into_iter()
+                .filter_map(|held| tree.node(held).map(|id| tree.abs_path(id)))
+                .collect()
+        });
+        assert_eq!(live_paths, desired);
     }
 }

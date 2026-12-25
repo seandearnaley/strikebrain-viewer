@@ -14,10 +14,11 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _, Subscription,
+    TestSupportExt as _, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 
 use crate::explorer_panel::grouped;
@@ -77,6 +78,7 @@ struct MoveDialogView {
     analyzing: bool,
     confirmed: bool,
     input: Entity<InputState>,
+    list_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     cancel: Arc<AtomicBool>,
     on_choose: ChooseDestFn,
@@ -123,6 +125,7 @@ impl MoveDialogView {
             analyzing: false,
             confirmed: false,
             input,
+            list_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             cancel,
             on_choose: init.on_choose,
@@ -241,6 +244,10 @@ impl MoveDialogView {
     }
 
     fn rebuild_rows(&mut self, query: &str) {
+        let prev_dir = self
+            .user_moved_cursor
+            .then(|| self.rows.get(self.active).map(|row| row.dir_index))
+            .flatten();
         let mut rows = Vec::with_capacity(self.candidates.len());
         let suggestion_map: HashMap<usize, &DestinationSuggestion> =
             self.suggestions.iter().map(|s| (s.dir_index, s)).collect();
@@ -314,6 +321,11 @@ impl MoveDialogView {
         self.rows = rows;
         if self.rows.is_empty() || !self.user_moved_cursor {
             self.active = 0;
+        } else if let Some(dir_index) = prev_dir
+            && let Some(pos) = self.rows.iter().position(|row| row.dir_index == dir_index)
+        {
+            self.active = pos;
+            self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
         } else if self.active >= self.rows.len() {
             self.active = self.rows.len() - 1;
         }
@@ -414,6 +426,11 @@ impl MoveDialogView {
         let count = self.rows.len();
         let scroll = self.scroll.clone();
         div()
+            .id("move-destinations-listbox")
+            .test_support()
+            .role(Role::ListBox)
+            .aria_label("Destination folders")
+            .track_focus(&self.list_focus)
             .relative()
             .size_full()
             .min_h_0()
@@ -452,8 +469,12 @@ impl MoveDialogView {
         h_flex()
             .id(("move-dest", ix))
             .test_support()
-            .role(Role::ListItem)
+            .role(Role::ListBoxOption)
             .aria_label(aria)
+            .aria_selected(selected)
+            .aria_position_in_set(ix + 1)
+            .aria_size_of_set(self.rows.len())
+            .when(selected, StatefulInteractiveElement::aria_active_descendant)
             .w_full()
             .h(px(48.))
             .px_2p5()
@@ -641,6 +662,20 @@ impl Render for MoveDialogView {
         let query = self.input.read(cx).value().to_string();
         let (left_status, right_status) = self.status_summary(&query);
         let can_confirm = !self.rows.is_empty();
+        let input_aria: SharedString = self
+            .rows
+            .get(self.active)
+            .map(|row| &self.candidates[row.dir_index])
+            .map_or_else(
+                || "Filter folders".into(),
+                |cand| {
+                    if cand.parent_display.is_empty() {
+                        format!("Filter folders · {}", cand.name).into()
+                    } else {
+                        format!("Filter folders · {} · {}", cand.name, cand.parent_display).into()
+                    }
+                },
+            );
         let list = self.render_list(cx);
         let footer = self.render_footer(can_confirm, cx);
 
@@ -658,7 +693,7 @@ impl Render for MoveDialogView {
                 this.move_cursor(-1, cx);
                 cx.stop_propagation();
             }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "down" => {
                         this.move_cursor(1, cx);
@@ -668,12 +703,18 @@ impl Render for MoveDialogView {
                         this.move_cursor(-1, cx);
                         cx.stop_propagation();
                     }
+                    "enter" if this.list_focus.is_focused(window) => {
+                        this.confirm_active(window, cx);
+                        cx.stop_propagation();
+                    }
                     _ => {}
                 }
             }))
             .child(
                 Input::new(&self.input)
                     .id("move-filter-input")
+                    .role(Role::ComboBox)
+                    .aria_label(input_aria)
                     .small()
                     .cleanable(true),
             )
@@ -746,7 +787,7 @@ impl AppView {
         let sources_choose = sources.clone();
         let on_choose: ChooseDestFn = Rc::new(move |dest_dir, window, cx| {
             let _alive = view_choose.update(cx, |this, cx| {
-                this.start_transfer(sources_choose.clone(), dest_dir, true, false, window, cx);
+                this.start_transfer(sources_choose.clone(), dest_dir, true, None, window, cx);
             });
         });
 
@@ -814,9 +855,88 @@ impl AppView {
                 return;
             };
             let _alive = this.update_in(cx, |this, window, cx| {
-                this.start_transfer(sources, dest_dir, true, false, window, cx);
+                this.start_transfer(sources, dest_dir, true, None, window, cx);
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn rebuild_rows_preserves_user_selected_destination_when_suggestions_arrive(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let candidates = vec![
+            CandidateDir {
+                abs_path: PathBuf::from("/lib/Alpha"),
+                name: "Alpha".into(),
+                parent_display: "lib".into(),
+                search_text: "alpha lib".into(),
+                direct_files: 2,
+            },
+            CandidateDir {
+                abs_path: PathBuf::from("/lib/Beta"),
+                name: "Beta".into(),
+                parent_display: "lib".into(),
+                search_text: "beta lib".into(),
+                direct_files: 4,
+            },
+            CandidateDir {
+                abs_path: PathBuf::from("/lib/Portraits"),
+                name: "Portraits".into(),
+                parent_display: "lib".into(),
+                search_text: "portraits lib".into(),
+                direct_files: 6,
+            },
+        ];
+        let window = cx.add_window(|window, cx| {
+            MoveDialogView::new(
+                MoveDialogInit {
+                    sources: vec![PathBuf::from("/lib/inbox.png")],
+                    candidates,
+                    recent: Vec::new(),
+                    roots: Vec::new(),
+                    store: None,
+                    settings: SearchSettings::default(),
+                    model_ready: false,
+                    on_choose: Rc::new(|_, _, _| {}),
+                    on_browse: Rc::new(|_, _| {}),
+                },
+                window,
+                cx,
+            )
+        });
+        cx.update_window(window.into(), |view, _, cx| {
+            let dialog = view.downcast::<MoveDialogView>().unwrap();
+            dialog.update(cx, |this, cx| {
+                assert_eq!(this.rows[this.active].dir_index, 0);
+                this.move_cursor(1, cx);
+                assert_eq!(this.rows[this.active].dir_index, 1);
+
+                this.apply_outcome(
+                    FilerOutcome {
+                        suggestions: vec![DestinationSuggestion {
+                            dir_index: 2,
+                            score: 0.95,
+                            display_percent: 95,
+                            indexed_files: 6,
+                            top_exemplar: Some("p1.png".into()),
+                        }],
+                        analyzed_sources: 1,
+                        missing_sources: Vec::new(),
+                    },
+                    cx,
+                );
+                assert_eq!(this.rows[0].dir_index, 2);
+                assert_eq!(this.rows[this.active].dir_index, 1);
+            });
+        })
+        .unwrap();
     }
 }

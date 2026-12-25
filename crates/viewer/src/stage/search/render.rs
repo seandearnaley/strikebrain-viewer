@@ -788,6 +788,11 @@ impl StageSearch {
         if matches!(self.vectors, ResultVectors::NothingIndexed) {
             label.push_str(" · No indexed files");
         }
+        if !self.is_searching() && self.results.unscanned_images > 0 {
+            label.push_str(" · ");
+            label.push_str(&grouped(self.results.unscanned_images));
+            label.push_str(" images not scanned");
+        }
         let text: SharedString = label.into();
         Some(
             div()

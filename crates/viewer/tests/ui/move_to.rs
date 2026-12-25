@@ -2,7 +2,7 @@ use std::path::{MAIN_SEPARATOR_STR, Path};
 
 use gpui_kit::component::input::Undo;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, Role, TestAppContext};
 use sha2::Digest as _;
 use viewer::keys::{ExpandAll, MoveTo};
 use viewer::{Launch, ModelProfile, Session};
@@ -293,4 +293,66 @@ fn move_dialog_maintains_constant_height_when_filtering_and_clearing(cx: &mut Te
 
     assert_eq!(h_initial, h_empty);
     assert_eq!(h_empty, h_single);
+}
+
+#[gpui_kit::test]
+fn move_dialog_exposes_selected_option_and_active_destination_to_a11y(cx: &mut TestAppContext) {
+    let dir = crate::folder(&[
+        ("Inbox/pic.png", "pic"),
+        ("Alpha/a.png", "a"),
+        ("Beta/b.png", "b"),
+    ]);
+    let root = explorer::canonical(dir.path()).unwrap();
+    let (window, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![root.clone()]),
+        Session {
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+
+    dispatch(cx, window, ExpandAll);
+    let pic = node_at(cx, &view, &root.join("Inbox").join("pic.png"));
+    click(cx, window, row(pic));
+    dispatch(cx, window, MoveTo);
+    cx.run_until_parked();
+
+    let first_label = cx
+        .update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("move-destinations-listbox").role(),
+                Some(Role::ListBox)
+            );
+            let row0 = w.find(("move-dest", 0usize));
+            let row1 = w.find(("move-dest", 1usize));
+            assert_eq!(row0.role(), Some(Role::ListBoxOption));
+            assert_eq!(row0.selected(), Some(true));
+            assert_eq!(row1.selected(), Some(false));
+            row0.label().unwrap().to_owned()
+        })
+        .unwrap();
+
+    press(cx, window, "down");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        let row0 = w.find(("move-dest", 0usize));
+        let row1 = w.find(("move-dest", 1usize));
+        assert_eq!(row0.selected(), Some(false));
+        assert_eq!(row1.selected(), Some(true));
+        let second_label = row1.label().unwrap().to_owned();
+        assert_ne!(first_label, second_label);
+        let input = w.find("move-filter-input");
+        assert!(
+            input
+                .label()
+                .is_some_and(|label| label.contains(&second_label)),
+            "expected filter input accessible label to name active destination {second_label:?}, got {:?}",
+            input.label()
+        );
+    })
+    .unwrap();
 }

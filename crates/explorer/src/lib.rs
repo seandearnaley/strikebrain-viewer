@@ -36,7 +36,7 @@ pub use sort::{Direction, Sort, SortKey};
 pub use storage::{
     ExtensionStat, HiddenBucket, HiddenFlags, SizeMetric, SizePair, StorageBuckets, StorageFilter,
     StorageId, StorageKind, StorageNode, StorageProgress, StorageReport, StorageSlice, TopFile,
-    scan_storage, scan_storage_progressive,
+    allocated_bytes, scan_storage, scan_storage_progressive,
 };
 pub use tree::{HeldNode, Kind, Tree, TreeError, compare_names};
 

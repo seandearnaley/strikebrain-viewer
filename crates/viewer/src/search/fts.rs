@@ -3,7 +3,7 @@
 //! Uses an external-content FTS5 virtual table backed by `text_docs` so full
 //! document text is stored once and kept synchronized via explicit triggers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, Metadata};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ use crate::stage::load::{TEXT_LIMIT, open_regular};
 
 /// Maximum characters included in a search result snippet excerpt.
 const SNIPPET_CHARS: usize = 120;
+const LIVE_IMAGE_PROMPT_BUDGET: usize = 1_024;
 
 /// One BM25-ranked FTS5 match from a root's index DB.
 #[derive(Clone, Debug)]
@@ -211,6 +212,7 @@ struct ScopeOverlay {
     has_stale_disk: bool,
     /// In-memory FTS5 database holding only files missing or modified relative to disk `text_docs`.
     delta_db: Option<Connection>,
+    pending_images: VecDeque<(HeldNode, String)>,
 }
 
 /// Reconciled FTS5 overlay cache for a workspace tree generation.
@@ -282,6 +284,9 @@ impl MemoryFts {
                     continue;
                 };
                 overlay.valid_disk.insert(rel_key.to_owned());
+                if !overlay.pending_images.is_empty() {
+                    overlay.pending_images.retain(|(_, key)| key != rel_key);
+                }
                 if let Some(delta_db) = &overlay.delta_db {
                     let _deleted = delete_text(delta_db, rel_key);
                 }
@@ -308,11 +313,27 @@ impl MemoryFts {
                 };
                 overlay.valid_disk.remove(rel_key);
                 overlay.has_stale_disk = true;
+                if !overlay.pending_images.is_empty() {
+                    overlay.pending_images.retain(|(_, key)| key != rel_key);
+                }
                 if let Some(delta_db) = &overlay.delta_db {
                     let _deleted = delete_text(delta_db, rel_key);
                 }
             }
         }
+    }
+
+    pub(crate) fn skipped_images(&self, scopes: &[(PathBuf, PathBuf)]) -> usize {
+        let mut seen: HashSet<(&Path, &Path)> = HashSet::with_capacity(scopes.len());
+        let mut total = 0_usize;
+        for (root, scope) in scopes {
+            if seen.insert((root.as_path(), scope.as_path()))
+                && let Some(overlay) = self.scopes.get(&(root.clone(), scope.clone()))
+            {
+                total = total.saturating_add(overlay.pending_images.len());
+            }
+        }
+        total
     }
 
     pub(crate) fn sync_scope(
@@ -324,9 +345,34 @@ impl MemoryFts {
         scope: &Path,
         cancel: &AtomicBool,
     ) -> Result<()> {
+        self.sync_scope_with_budget(
+            store,
+            profile,
+            tree,
+            root,
+            scope,
+            cancel,
+            LIVE_IMAGE_PROMPT_BUDGET,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scope sync threads store, profile, tree, root, scope, cancellation, and live image scan budget"
+    )]
+    fn sync_scope_with_budget(
+        &mut self,
+        store: Option<&Path>,
+        profile: ModelProfile,
+        tree: &Tree,
+        root: &Path,
+        scope: &Path,
+        cancel: &AtomicBool,
+        image_budget: usize,
+    ) -> Result<()> {
         let key = (root.to_owned(), scope.to_owned());
         if self.scopes.contains_key(&key) {
-            return Ok(());
+            return self.advance_pending_images(&key, tree, cancel, image_budget);
         }
         #[cfg(test)]
         {
@@ -344,14 +390,7 @@ impl MemoryFts {
             .map(|dir| disk_inventory(dir, profile, root, scope))
             .transpose()?
             .unwrap_or_default();
-        let excluded = store.and_then(|dir| explorer::canonical(dir).ok());
-        let skip = excluded.as_deref().and_then(|dir| {
-            if tree.abs_path(top).starts_with(dir) {
-                Some(tree.subtree(top))
-            } else {
-                tree.find_abs(dir).map(|id| tree.subtree(id))
-            }
-        });
+        let skip = excluded_store_range(store, tree, top);
 
         let mut valid_disk = HashSet::new();
         // Stream bodies into one transaction. Keeping all the Strings until
@@ -360,6 +399,7 @@ impl MemoryFts {
         let tx = delta.transaction()?;
         let mut populated = false;
         let mut live_images_scanned = 0usize;
+        let mut pending_images = VecDeque::new();
         let range = tree.subtree(top);
         for id in tree.ids().skip(range.start).take(range.len()) {
             if cancel.load(Ordering::Relaxed) {
@@ -394,9 +434,17 @@ impl MemoryFts {
                 valid_disk.insert(rel_key.to_owned());
                 continue;
             }
-            let media = self.classify(tree.hold(id), &abs);
-            if should_skip_live_media(media, tree.extension(id), &mut live_images_scanned) {
+            let held = tree.hold(id);
+            let media = self.classify(held, &abs);
+            if media == MediaKind::Text && is_binary_extension(tree.extension(id)) {
                 continue;
+            }
+            if media == MediaKind::Image {
+                if live_images_scanned >= image_budget {
+                    pending_images.push_back((held, rel_key.to_owned()));
+                    continue;
+                }
+                live_images_scanned += 1;
             }
             if let Some(text) = read_document(&abs, media, size, stamp, cancel) {
                 if !populated {
@@ -420,8 +468,71 @@ impl MemoryFts {
                 valid_disk,
                 has_stale_disk,
                 delta_db,
+                pending_images,
             },
         );
+        Ok(())
+    }
+
+    fn advance_pending_images(
+        &mut self,
+        key: &(PathBuf, PathBuf),
+        tree: &Tree,
+        cancel: &AtomicBool,
+        image_budget: usize,
+    ) -> Result<()> {
+        let Some(overlay) = self.scopes.get_mut(key) else {
+            return Ok(());
+        };
+        if overlay.pending_images.is_empty() || image_budget == 0 {
+            return Ok(());
+        }
+        let mut delta_holder = overlay.delta_db.take();
+        let mut scanned = 0usize;
+        let mut updates: Vec<(String, i64, i64, String)> = Vec::new();
+        while scanned < image_budget {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some((held, rel_key)) = overlay.pending_images.pop_front() else {
+                break;
+            };
+            if overlay.valid_disk.contains(&rel_key) {
+                continue;
+            }
+            let Some(id) = tree.node(held) else {
+                continue;
+            };
+            let abs = tree.abs_path(id);
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(size) = i64::try_from(meta.len()) else {
+                continue;
+            };
+            let stamp = file_stamp(&meta);
+            scanned += 1;
+            if let Some(text) = read_document(&abs, MediaKind::Image, size, stamp, cancel) {
+                updates.push((rel_key, size, stamp, text));
+            }
+        }
+        if !updates.is_empty() {
+            let mut db = match delta_holder {
+                Some(existing) => existing,
+                None => Connection::open_in_memory()?,
+            };
+            let tx = db.transaction()?;
+            ensure_schema(&tx)?;
+            for (rel_key, size, stamp, text) in updates {
+                upsert_text(&tx, &rel_key, size, stamp, MediaKind::Image, &text)?;
+            }
+            tx.commit()?;
+            delta_holder = Some(db);
+        }
+        overlay.delta_db = delta_holder;
         Ok(())
     }
 
@@ -505,14 +616,16 @@ pub(super) fn interleave_ranked_fts(mut lists: Vec<Vec<FtsHit>>, limit: usize) -
     out
 }
 
-fn should_skip_live_media(media: MediaKind, ext: &str, live_images_scanned: &mut usize) -> bool {
-    match media {
-        MediaKind::Text => is_binary_extension(ext),
-        MediaKind::Image => {
-            *live_images_scanned += 1;
-            *live_images_scanned > 1_024
-        }
-        MediaKind::Audio | MediaKind::Video => false,
+fn excluded_store_range(
+    store: Option<&Path>,
+    tree: &Tree,
+    top: explorer::NodeId<'_>,
+) -> Option<std::ops::Range<usize>> {
+    let dir = store.and_then(|dir| explorer::canonical(dir).ok())?;
+    if tree.abs_path(top).starts_with(&dir) {
+        Some(tree.subtree(top))
+    } else {
+        tree.find_abs(&dir).map(|id| tree.subtree(id))
     }
 }
 
@@ -1211,5 +1324,75 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].hit.path, top_file);
         assert_eq!(memory.sync_count, 2);
+    }
+
+    #[test]
+    fn live_image_prompt_scan_reports_and_progressively_completes_beyond_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap();
+        let write_prompt_png = |name: &str, prompt: &str| {
+            let path = root.join(name);
+            let mut base = Vec::new();
+            image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+                .write_to(
+                    &mut std::io::Cursor::new(&mut base),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            let iend_pos = base.len() - 12;
+            let payload = format!("parameters\0{prompt}\nSteps: 20, Sampler: Euler");
+            let mut out = Vec::new();
+            out.extend_from_slice(&base[..iend_pos]);
+            out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(b"tEXt");
+            out.extend_from_slice(payload.as_bytes());
+            out.extend_from_slice(&0_u32.to_be_bytes());
+            out.extend_from_slice(&base[iend_pos..]);
+            fs::write(&path, &out).unwrap();
+            path
+        };
+
+        let _p1 = write_prompt_png("01.png", "cobalt lantern");
+        let _p2 = write_prompt_png("02.png", "amber meadow");
+        let _p3 = write_prompt_png("03.png", "velvet eclipse");
+        let p4 = write_prompt_png("04.png", "obsidian lighthouse");
+
+        let cancel = AtomicBool::new(false);
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
+        let mut memory = MemoryFts::new();
+        let scopes = vec![(root.clone(), root.clone())];
+
+        memory
+            .sync_scope_with_budget(
+                None,
+                ModelProfile::BalancedQ8,
+                &tree,
+                &root,
+                &root,
+                &cancel,
+                2,
+            )
+            .unwrap();
+        assert_eq!(memory.skipped_images(&scopes), 2);
+
+        memory
+            .sync_scope_with_budget(
+                None,
+                ModelProfile::BalancedQ8,
+                &tree,
+                &root,
+                &root,
+                &cancel,
+                2,
+            )
+            .unwrap();
+        assert_eq!(memory.skipped_images(&scopes), 0);
+
+        let hits = every_word_else_any("obsidian lighthouse", KindFilter::Images.into(), 10, |s| {
+            memory.query_scope(None, ModelProfile::BalancedQ8, &root, &root, s)
+        })
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hit.path, p4);
     }
 }

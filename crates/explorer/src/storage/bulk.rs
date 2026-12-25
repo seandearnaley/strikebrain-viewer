@@ -105,7 +105,8 @@ impl SeenHardlinks {
 }
 
 /// Computes allocated disk bytes from `std::fs::Metadata`.
-pub(super) fn allocated_bytes(meta: &fs::Metadata) -> u64 {
+#[must_use]
+pub fn allocated_bytes(meta: &fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
