@@ -45,6 +45,7 @@ use search_support::{
 mod sidebar;
 mod stage;
 mod storage;
+mod table;
 mod timing;
 mod updates;
 mod video;

@@ -18,9 +18,9 @@ use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
     CloseWindow, CompareSelected, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView,
     FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers,
-    Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal, ShowAll,
-    StartPresenting, ToggleCheckAutomatically, ToggleInspector, ToggleShowIgnored, ToggleSidebar,
-    Zoom, ZoomIn, ZoomOut, ZoomReset,
+    Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal,
+    SelectFile, ShowAll, StartPresenting, ToggleCheckAutomatically, ToggleInspector,
+    ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -47,6 +47,7 @@ pub(crate) struct MenuBar {
     pub(crate) check_updates: bool,
     /// Which appearance option is checked in the Appearance submenu.
     pub(crate) appearance: Appearance,
+    pub(crate) staged_check: Option<bool>,
 }
 
 /// Sets the menu bar as `bar` says: Show Ignored checked while ignored
@@ -93,6 +94,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::action("Move Item Here", MoveHere),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::action("Select File", SelectFile).checked(bar.staged_check == Some(true)),
             MenuItem::separator(),
             MenuItem::action("Find in File…", FindInFile),
             MenuItem::action("Filter Sidebar…", FocusSidebarFilter),
@@ -279,6 +281,7 @@ mod tests {
                 "Paste",
                 "Move Item Here",
                 "Select All",
+                "Select File",
                 "-",
                 "Find in File…",
                 "Filter Sidebar…"

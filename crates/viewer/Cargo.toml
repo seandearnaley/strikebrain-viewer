@@ -53,6 +53,9 @@ gpui-kit = { workspace = true }
 # more of its generic functions (scaling, turning, RGBA). Tests and shots
 # also write PNG, JPEG and GIF files with it.
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+# HEIC and AVIF pictures. Pure Rust with `unsafe_code` forbidden, where the
+# usual decoder, libheif, is C: these files come from anywhere.
+heifer = { version = "1.7.0", default-features = false, features = ["avif", "heic"] }
 # Fast DCT-scaled JPEG decoding and SIMD downscaling for gallery thumbnails.
 jpeg-decoder = { version = "0.3.2", default-features = false }
 fast_image_resize = "6.2.0"

@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use explorer::{Viewer, is_image_extension};
-use gpui_kit::{App, AppContext as _, Context, Window};
+use gpui_kit::{App, AppContext as _, Context, SharedString, Window};
 
 use super::load::{self, Held, Loaded, Stamp};
+use super::raw;
 use super::related::{RelatedQuery, RelatedRail};
 use super::{Asked, AtlasView, CachedText, Content, File, Load, Showing, Stage, StorageView};
 use crate::search::slab_cache::MomentQuery;
@@ -33,6 +34,7 @@ impl Stage {
         }
         self.drop_link_if_its_document_was_left(cx);
         let was = std::mem::replace(&mut self.asked, asked);
+        self.presents_check &= asked.presenting && asked.staged == was.staged;
         let shows = |asked: Asked| (asked.presenting, asked.mode, asked.folder.is_some());
         if shows(was) != shows(asked) || !self.shows_asked_file(cx) {
             self.zoom.clear_crop();
@@ -103,6 +105,7 @@ impl Stage {
                 asked.position,
                 asked.presenting,
                 asked.mode,
+                asked.check,
                 asked.folder_layout,
                 asked.related,
                 asked.inspector,
@@ -248,6 +251,7 @@ impl Stage {
                 | Content::Audio(shown)
                 | Content::Video(shown)
                 | Content::Markdown(shown)
+                | Content::Table(shown)
                 | Content::Code(shown) = &mut self.content
                 {
                     shown.staged = file.staged;
@@ -290,8 +294,10 @@ impl Stage {
                 viewer,
                 stamp,
                 text,
+                table,
             } => {
-                let Some(pair) = self.apply_loaded_text(file, viewer, stamp, text, window, cx)
+                let read = text.map(|text| CachedText { stamp, text, table });
+                let Some(pair) = self.apply_loaded_text(file, viewer, stamp, read, window, cx)
                 else {
                     return self.start_load(window, cx);
                 };
@@ -354,36 +360,52 @@ impl Stage {
         file: File,
         viewer: Viewer,
         stamp: Stamp,
-        text: Option<gpui_kit::SharedString>,
+        read: Option<CachedText>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(Content, Showing)> {
-        let text = if let Some(text) = text {
-            let entry = CachedText {
-                stamp,
-                text: text.clone(),
-            };
-            self.texts.insert(Arc::clone(&file.path), entry, text.len());
-            text
+        let CachedText { text, table, .. } = if let Some(read) = read {
+            let table = read.table.as_ref().map_or(0, |table| table.bytes());
+            let size = read.text.len() + table;
+            self.texts
+                .insert(Arc::clone(&file.path), read.clone(), size);
+            read
         } else {
-            self.texts.get(&file.path)?.text.clone()
+            self.texts.get(&file.path)?.clone()
         };
         let showing = Showing::new(&file, viewer, Some(stamp));
-        if viewer == Viewer::Markdown {
+        self.cells = table;
+        let content = if viewer == Viewer::Markdown {
             self.text_views.show_markdown(&file.path, stamp, &text, cx);
-            Some((Content::Markdown(file), showing))
+            Content::Markdown(file)
         } else {
-            self.text_views.show_code(
-                &file.path,
-                stamp,
-                &text,
-                &file.language,
-                file.prose,
-                window,
-                cx,
-            );
-            Some((Content::Code(file), showing))
+            self.show_text(file, stamp, &text, window, cx)
+        };
+        Some((content, showing))
+    }
+
+    pub(super) fn show_text(
+        &mut self,
+        file: File,
+        stamp: Stamp,
+        text: &SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Content {
+        if let Some(cells) = self.cells.as_ref().filter(|_| !self.tables_as_text) {
+            self.table.show(&file.path, stamp, cells, window, cx);
+            return Content::Table(file);
         }
+        self.text_views.show_code(
+            &file.path,
+            stamp,
+            text,
+            &file.language,
+            file.prose,
+            window,
+            cx,
+        );
+        Content::Code(file)
     }
 
     fn take_seek_for(&self, path: &Path, cx: &mut Context<Self>) -> Option<u64> {
@@ -426,6 +448,7 @@ impl Stage {
             | Content::Audio(f)
             | Content::Video(f)
             | Content::Markdown(f)
+            | Content::Table(f)
             | Content::Code(f) => Some(Arc::clone(&f.path)),
             Content::Blank | Content::Unsupported { .. } => self.asked_file(cx).map(|f| f.path),
         };
@@ -466,9 +489,11 @@ impl Stage {
 
     fn reveal_heatmap(&mut self, cx: &mut Context<Self>) {
         let shown_path: Option<Arc<Path>> = match &self.content {
-            Content::Audio(f) | Content::Video(f) | Content::Code(f) | Content::Markdown(f) => {
-                Some(Arc::clone(&f.path))
-            }
+            Content::Audio(f)
+            | Content::Video(f)
+            | Content::Code(f)
+            | Content::Table(f)
+            | Content::Markdown(f) => Some(Arc::clone(&f.path)),
             Content::Blank | Content::Image(..) | Content::Unsupported { .. } => None,
         };
         let Some(path) = shown_path else {
@@ -570,7 +595,9 @@ impl Stage {
         };
         if !same_view {
             self.clear_heatmap(cx);
-            self.zoom = super::zoom::Zoom::default();
+            self.zoom = self
+                .zoom
+                .arriving_at(showing.as_ref().map(|now| &*now.path));
             self.close_find(false, window, cx);
             self.focus_from_view(window, cx);
         }
@@ -584,7 +611,7 @@ impl Stage {
 
     /// Keyboard focus inside the view on the stage, which is going away,
     /// moves to the stage itself.
-    fn focus_from_view(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_from_view(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus_handle.contains_focused(window, cx) && !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle, cx);
         }
@@ -616,7 +643,9 @@ impl Stage {
                     paths
                         .into_iter()
                         .filter_map(|path| load::stamp(&path).map(|stamp| (path, stamp)))
-                        .filter(|(_, stamp)| stamp.len() <= load::PRELOAD_LIMIT)
+                        .filter(|(path, stamp)| {
+                            stamp.len() <= load::PRELOAD_LIMIT || raw::is_raw(path)
+                        })
                         .collect()
                 })
                 .await;

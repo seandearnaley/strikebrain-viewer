@@ -95,23 +95,49 @@ impl AppState {
     /// several items in place without leaving the folder.
     pub(crate) fn toggle_tile_check(&mut self, node: HeldNode, cx: &mut Context<Self>) {
         if self.view == super::StageView::Folder {
-            let Some(explorer) = self.explorer.as_mut() else {
-                return;
-            };
-            let tree = Arc::clone(explorer.tree());
-            let Some(id) = tree.node(node) else {
-                return;
-            };
-            self.selection_anchor = Some(node);
-            if !explorer.can_check(id) {
-                return;
-            }
-            explorer.toggle_check(id);
-            self.selection_changed();
-            cx.notify();
+            self.toggle_check_in_place(node, cx);
             return;
         }
         self.toggle_check(node, cx);
+    }
+
+    pub(crate) fn staged_check(&self) -> Option<bool> {
+        if !matches!(
+            self.view,
+            super::StageView::File | super::StageView::FolderFile
+        ) {
+            return None;
+        }
+        let (explorer, id) = self.current_node()?;
+        (explorer.tree().is_file(id) && explorer.can_check(id)).then(|| explorer.is_selected(id))
+    }
+
+    pub(crate) fn toggle_staged_check(&mut self, cx: &mut Context<Self>) {
+        let Some((current, selected)) = self.current.zip(self.staged_check()) else {
+            return;
+        };
+        let ordered = |order: &Vec<HeldNode>| order.contains(&current);
+        if !selected && !self.gallery_order.as_ref().is_some_and(ordered) {
+            self.gallery_order = None;
+        }
+        self.toggle_check_in_place(current, cx);
+    }
+
+    fn toggle_check_in_place(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        let Some(explorer) = self.explorer.as_mut() else {
+            return;
+        };
+        let tree = Arc::clone(explorer.tree());
+        let Some(id) = tree.node(node) else {
+            return;
+        };
+        self.selection_anchor = Some(node);
+        if !explorer.can_check(id) {
+            return;
+        }
+        explorer.toggle_check(id);
+        self.selection_changed();
+        cx.notify();
     }
 
     /// Batch-checks all checkable files matching `paths` without leaving the

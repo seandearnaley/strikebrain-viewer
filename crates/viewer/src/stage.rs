@@ -50,16 +50,19 @@ mod find;
 mod folder;
 pub(crate) mod gallery;
 mod grouping;
+pub(crate) mod heif;
 mod images;
 mod inspector;
 mod links;
 pub(crate) mod load;
 mod loading;
 pub(crate) mod picture;
+pub(crate) mod raw;
 mod related;
 mod render;
 pub(crate) mod search;
 mod storage;
+mod table;
 mod text;
 mod video;
 mod zoom;
@@ -78,7 +81,7 @@ use gpui_kit::{
 use crate::audio::AudioEngine;
 use crate::keys::{
     AtlasDismiss, LeavePresentation, NextFile, Present, PreviousFile, ToggleAudioLoop,
-    ToggleAudioMute,
+    ToggleAudioMute, ToggleTable,
 };
 use crate::state::{AppState, StateEvent};
 
@@ -95,6 +98,7 @@ use load::Stamp;
 use related::RelatedRail;
 use search::StageSearch;
 use storage::StorageView;
+use table::{Cells, TableView};
 use text::{Scroll, TextViews};
 use video::{VideoProbe, VideoView};
 
@@ -161,6 +165,7 @@ struct Asked {
     position: Option<(usize, usize)>,
     presenting: bool,
     mode: StageMode,
+    check: Option<bool>,
     /// Collapsible Related neighbor rail visibility.
     related: RelatedVisibility,
     inspector: InspectorVisibility,
@@ -184,6 +189,10 @@ impl Asked {
         self.mode == StageMode::Compare
     }
 
+    fn has_bar(self) -> bool {
+        self.position.is_some() || self.back.is_some() || (self.check.is_some() && !self.presenting)
+    }
+
     fn of(state: &AppState) -> Self {
         let presenting = state.is_presenting();
         let mode = if state.shows_search() {
@@ -205,6 +214,7 @@ impl Asked {
             position: state.position().filter(|_| file_view),
             presenting,
             mode,
+            check: state.staged_check(),
             related: if state.shows_related() && file_view {
                 RelatedVisibility::Open
             } else {
@@ -261,6 +271,7 @@ enum Content {
     Video(File),
     Markdown(File),
     Code(File),
+    Table(File),
     Unsupported {
         name: SharedString,
         size: Option<u64>,
@@ -298,6 +309,7 @@ impl Showing {
 struct CachedText {
     stamp: Stamp,
     text: SharedString,
+    table: Option<Arc<Cells>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,8 +495,12 @@ pub(crate) struct Stage {
     audio: Entity<AudioView>,
     video: Entity<VideoView>,
     zoom: zoom::Zoom,
+    presents_check: bool,
     texts: Lru<Arc<Path>, CachedText>,
     text_views: TextViews,
+    table: TableView,
+    cells: Option<Arc<Cells>>,
+    tables_as_text: bool,
     find: StageFind,
     gallery: Entity<Gallery>,
     storage: Entity<StorageView>,
@@ -670,8 +686,12 @@ impl Stage {
             audio: views.audio,
             video: views.video,
             zoom: zoom::Zoom::default(),
+            presents_check: false,
             texts: Lru::new(TEXT_CACHE_BYTES),
             text_views,
+            table: TableView::new(window, cx),
+            cells: None,
+            tables_as_text: false,
             find,
             link: None,
             heading_task: None,
@@ -827,6 +847,7 @@ impl Stage {
     pub(crate) fn probe(&self, cx: &App) -> StageProbe {
         let scroll = match self.content {
             Content::Code(_) => self.text_views.code_scroll(cx),
+            Content::Table(_) => self.table.scrolled(cx),
             Content::Markdown(_) => self.text_views.markdown_scroll(cx),
             Content::Blank
             | Content::Image(..)
@@ -871,7 +892,7 @@ impl Stage {
             self.compare.update(cx, CompareView::focus_next);
             return;
         }
-        self.state.update(cx, AppState::show_next);
+        self.step(AppState::show_next, cx);
     }
 
     fn previous_file(&mut self, _: &PreviousFile, _: &mut Window, cx: &mut Context<Self>) {
@@ -879,7 +900,20 @@ impl Stage {
             self.compare.update(cx, CompareView::focus_previous);
             return;
         }
-        self.state.update(cx, AppState::show_previous);
+        self.step(AppState::show_previous, cx);
+    }
+
+    fn step(
+        &mut self,
+        step: impl FnOnce(&mut AppState, &mut Context<AppState>),
+        cx: &mut Context<Self>,
+    ) {
+        let from = self.state.read(cx).pointed(true);
+        self.state.update(cx, step);
+        if let Some((from, to)) = from.zip(self.state.read(cx).pointed(true)) {
+            let showing = self.showing.as_ref().map(|showing| &*showing.path);
+            self.zoom.step(showing, &from, to);
+        }
     }
 
     fn present(&mut self, _: &Present, _: &mut Window, cx: &mut Context<Self>) {
@@ -898,6 +932,41 @@ impl Stage {
             }
         }
         self.state.update(cx, AppState::start_presenting);
+    }
+
+    pub(crate) fn toggle_check(&mut self, cx: &mut Context<Self>) {
+        self.presents_check = self.asked.presenting;
+        self.state.update(cx, AppState::toggle_staged_check);
+    }
+
+    fn shows_table(&self) -> Option<bool> {
+        match &self.content {
+            Content::Table(_) => Some(true),
+            Content::Code(_) => self.cells.is_some().then_some(false),
+            _ => None,
+        }
+    }
+
+    fn has_bar(&self) -> bool {
+        self.asked.has_bar() || (!self.asked.presenting && self.shows_table().is_some())
+    }
+
+    fn toggle_table(&mut self, _: &ToggleTable, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(as_table) = self.shows_table() else {
+            return cx.propagate();
+        };
+        let (Content::Table(file) | Content::Code(file), Some(stamp), Some(cells)) = (
+            self.content.clone(),
+            self.showing.as_ref().and_then(|showing| showing.stamp),
+            self.cells.clone(),
+        ) else {
+            return;
+        };
+        self.tables_as_text = as_table;
+        self.focus_from_view(window, cx);
+        self.content = self.show_text(file, stamp, cells.text(), window, cx);
+        self.apply_find(true, cx);
+        cx.notify();
     }
 
     fn toggle_audio_loop(&mut self, _: &ToggleAudioLoop, _: &mut Window, cx: &mut Context<Self>) {
@@ -992,9 +1061,7 @@ impl Stage {
                 12.0
             };
         let bottom_offset = if !self.asked.is_compare()
-            && (matches!(self.content, Content::Image(..))
-                || self.asked.position.is_some()
-                || self.asked.back.is_some())
+            && (matches!(self.content, Content::Image(..)) || self.has_bar())
         {
             56.0
         } else {
@@ -1123,15 +1190,15 @@ impl Stage {
             };
             if let Some(kind) = step_kind {
                 if matches!(scroll, Scroll::Up | Scroll::Down) {
-                    self.state.update(cx, |state, cx| {
-                        state.step_folder_of_kind(kind, matches!(scroll, Scroll::Down), cx);
-                    });
+                    let forward = matches!(scroll, Scroll::Down);
+                    self.step(|state, cx| state.step_folder_of_kind(kind, forward, cx), cx);
                 }
                 return;
             }
         }
         match self.content {
             Content::Code(_) => self.text_views.scroll_code(scroll, cx),
+            Content::Table(_) => self.table.scroll(scroll, cx),
             Content::Markdown(_) => self.text_views.scroll_markdown(scroll, cx),
             Content::Blank
             | Content::Image(..)

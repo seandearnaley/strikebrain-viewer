@@ -1,12 +1,14 @@
 //! Checkboxes, the selection bar and the file on the stage.
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Modifiers, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Modifiers, TestAppContext};
 use viewer::keys::SelectAllFiles;
-use viewer::{AppState, StageView};
+use viewer::{AppState, Launch, StageView};
 
+use crate::stage::{Shown, open_checked, png, position, shown};
 use crate::{
-    PROJECT, click, current, dispatch, double_click, node, open_app, press, row, stage_now, tree,
+    PROJECT, checked, click, current, dispatch, double_click, node, open_app, press, read, row,
+    stage_now, tree, write,
 };
 
 #[gpui_kit::test]
@@ -144,13 +146,13 @@ fn enter_opens_the_focused_folder_and_then_its_child(cx: &mut TestAppContext) {
     let first = node(cx, &view, "docs/a.md");
     press(cx, handle, "enter");
     assert_eq!(current(cx, &view), Some(docs));
-    assert!(crate::read(cx, &view, |s| {
+    assert!(read(cx, &view, |s| {
         let explorer = s.explorer().unwrap();
         explorer.is_open(explorer.tree().node(docs).unwrap())
     }));
     press(cx, handle, "enter");
     assert_eq!(current(cx, &view), Some(first));
-    assert_eq!(crate::read(cx, &view, AppState::selected_count), 0);
+    assert_eq!(read(cx, &view, AppState::selected_count), 0);
 }
 
 #[gpui_kit::test]
@@ -165,12 +167,12 @@ fn a_click_enter_and_a_double_click_open_a_checked_file_the_same_way(cx: &mut Te
             _ => double_click(cx, handle, row(file10)),
         }
         assert_eq!(current(cx, &view), Some(file10), "{how}");
-        let shown = crate::read(cx, &view, AppState::stage_view);
+        let shown = read(cx, &view, AppState::stage_view);
         assert_eq!(shown, StageView::File, "{how}");
-        let place = crate::read(cx, &view, AppState::position);
+        let place = read(cx, &view, AppState::position);
         assert_eq!(place, Some((7, 8)), "{how}");
         crate::state(cx, &view).update(cx, AppState::go_back);
-        assert!(crate::read(cx, &view, AppState::shows_gallery), "{how}");
+        assert!(read(cx, &view, AppState::shows_gallery), "{how}");
     }
 }
 
@@ -266,8 +268,8 @@ fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut Te
         assert_eq!(window.find(row(readme)).checked(), Some(true));
     })
     .unwrap();
-    assert_eq!(crate::read(cx, &view, AppState::selected_count), 2);
-    assert!(crate::read(cx, &view, AppState::shows_gallery));
+    assert_eq!(read(cx, &view, AppState::selected_count), 2);
+    assert!(read(cx, &view, AppState::shows_gallery));
 
     // ⌘/Ctrl-clicking a checked row unchecks it cleanly.
     cx.update_window(handle, |_, window, cx| {
@@ -276,7 +278,7 @@ fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut Te
         assert_eq!(window.find(row(file2)).checked(), Some(true));
     })
     .unwrap();
-    assert_eq!(crate::read(cx, &view, AppState::selected_count), 1);
+    assert_eq!(read(cx, &view, AppState::selected_count), 1);
 
     // Click an anchor row, then Shift-click to check the entire visible range.
     click(cx, handle, "clear-selection");
@@ -288,7 +290,7 @@ fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut Te
         assert_eq!(window.find(row(readme)).checked(), Some(true));
     })
     .unwrap();
-    assert_eq!(crate::read(cx, &view, AppState::selected_count), 3);
+    assert_eq!(read(cx, &view, AppState::selected_count), 3);
 
     // Shift-click across an expanded folder checks only visible children inside the range.
     click(cx, handle, "clear-selection");
@@ -300,5 +302,117 @@ fn command_click_toggles_rows_and_shift_click_selects_visible_ranges(cx: &mut Te
         assert_eq!(window.find(row(b)).checked(), Some(false));
     })
     .unwrap();
-    assert_eq!(crate::read(cx, &view, AppState::selected_count), 1);
+    assert_eq!(read(cx, &view, AppState::selected_count), 1);
+}
+
+fn stage_check(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<bool> {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find("stage-check")
+            .map(|check| check.checked() == Some(true))
+    })
+    .expect("read the stage's checkbox")
+}
+
+#[gpui_kit::test]
+fn a_key_selects_the_file_on_the_stage_and_stays_on_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.png", "b.png", "d.png"] {
+        write(dir.path(), name, png(64, 48));
+    }
+    write(dir.path(), "c.txt", "x marks the spot");
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let root = node(cx, &view, "");
+    let first = node(cx, &view, "a.png");
+    click(cx, handle, row(root));
+    double_click(cx, handle, ("folder-entry", first.index()));
+
+    assert_eq!(stage_check(cx, handle), Some(false));
+    press(cx, handle, "x");
+    assert_eq!(stage_check(cx, handle), Some(true));
+    assert_eq!(shown(cx, handle), Some(Shown::Image("a.png".into())));
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::FolderFile);
+    press(cx, handle, "right");
+    assert_eq!(shown(cx, handle), Some(Shown::Image("b.png".into())));
+    assert_eq!(stage_check(cx, handle), Some(false));
+    press(cx, handle, "right");
+    assert_eq!(shown(cx, handle), Some(Shown::Code("c.txt".into())));
+    click(cx, handle, "stage-code");
+    press(cx, handle, "x");
+    assert_eq!(stage_check(cx, handle), Some(true));
+    press(cx, handle, "right");
+    click(cx, handle, "stage-check");
+    assert_eq!(checked(cx, &view), ["a.png", "c.txt", "d.png"]);
+    press(cx, handle, "left");
+    assert_eq!(shown(cx, handle), Some(Shown::Code("c.txt".into())));
+    press(cx, handle, "x");
+    assert_eq!(stage_check(cx, handle), Some(false));
+    assert_eq!(shown(cx, handle), Some(Shown::Code("c.txt".into())));
+    assert_eq!(checked(cx, &view), ["a.png", "d.png"]);
+
+    press(cx, handle, "secondary-f");
+    press(cx, handle, "x");
+    assert_eq!(checked(cx, &view), ["a.png", "d.png"]);
+}
+
+#[gpui_kit::test]
+fn a_file_unselected_in_the_gallery_stays_until_the_next_one_shows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.png", "b.png", "c.png"] {
+        write(dir.path(), name, png(64, 48));
+    }
+    let (handle, view) = open_checked(cx, dir.path());
+    press(cx, handle, "right");
+    assert_eq!(position(cx, handle).as_deref(), Some("2 / 3"));
+    press(cx, handle, "x");
+    assert_eq!(shown(cx, handle), Some(Shown::Image("b.png".into())));
+    assert_eq!(position(cx, handle), None);
+    assert_eq!(stage_check(cx, handle), Some(false));
+    press(cx, handle, "x");
+    assert_eq!(position(cx, handle).as_deref(), Some("2 / 3"));
+    press(cx, handle, "x");
+    press(cx, handle, "right");
+    assert_eq!(shown(cx, handle), Some(Shown::Image("c.png".into())));
+    assert_eq!(position(cx, handle).as_deref(), Some("2 / 2"));
+    assert_eq!(checked(cx, &view), ["a.png", "c.png"]);
+}
+
+#[gpui_kit::test]
+fn the_checkbox_stays_to_select_a_text_file_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt"] {
+        write(dir.path(), name, name);
+    }
+    let (handle, view) = open_checked(cx, dir.path());
+    assert_eq!(shown(cx, handle), Some(Shown::Code("a.txt".into())));
+    click(cx, handle, "stage-check");
+    assert_eq!(checked(cx, &view), ["b.txt"]);
+    assert_eq!(stage_check(cx, handle), Some(false));
+    click(cx, handle, "stage-check");
+    assert_eq!(checked(cx, &view), ["a.txt", "b.txt"]);
+    assert_eq!(position(cx, handle).as_deref(), Some("1 / 2"));
+}
+
+#[gpui_kit::test]
+fn a_presentation_shows_the_checkbox_only_once_the_key_is_pressed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.png", "b.png"] {
+        write(dir.path(), name, png(64, 48));
+    }
+    let (handle, view) = open_checked(cx, dir.path());
+    press(cx, handle, "space");
+    assert!(read(cx, &view, AppState::is_presenting));
+    assert_eq!(stage_check(cx, handle), None);
+    press(cx, handle, "x");
+    assert_eq!(stage_check(cx, handle), Some(false));
+    press(cx, handle, "x");
+    assert_eq!(stage_check(cx, handle), Some(true));
+    press(cx, handle, "right");
+    assert_eq!(shown(cx, handle), Some(Shown::Image("b.png".into())));
+    assert_eq!(stage_check(cx, handle), None);
+    press(cx, handle, "x");
+    press(cx, handle, "escape");
+    assert_eq!(checked(cx, &view), ["a.png"]);
+    assert_eq!(stage_check(cx, handle), Some(false));
 }

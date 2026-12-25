@@ -18,11 +18,15 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use explorer::{HEAD_LEN, Viewer, viewer_for};
 use gpui_kit::SharedString;
+
+use super::raw;
+use super::table::{Cells, is_table};
 
 /// Text files larger than this are unsupported: 10 MB. Measured in
 /// milestone 3 (release, M4 Max): a 10 MB file of 360,000 lines reaches
@@ -111,6 +115,7 @@ pub(crate) enum Loaded {
         viewer: Viewer,
         stamp: Stamp,
         text: Option<SharedString>,
+        table: Option<Arc<Cells>>,
     },
     /// Anything else: a binary file, text over the limit, a symlink to
     /// something that is not a file, a file that cannot be read. `len` is
@@ -206,6 +211,7 @@ fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Resul
             viewer,
             stamp,
             text: None,
+            table: None,
         },
         _ => {
             // One byte past the limit tells a file that grew since its
@@ -215,10 +221,15 @@ fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Resul
             if bytes.len() as u64 > TEXT_LIMIT {
                 unsupported
             } else {
+                let text = decode(bytes);
+                let table = is_table(Path::new(name))
+                    .then(|| Cells::parse(&text))
+                    .flatten();
                 Loaded::Text {
                     viewer,
                     stamp,
-                    text: Some(decode(bytes)),
+                    text: Some(text),
+                    table: table.map(Arc::new),
                 }
             }
         }
@@ -228,7 +239,9 @@ fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Resul
 /// The largest picture the stage decodes, by its size on disk: lower for an
 /// animation, whose every frame is decoded at once.
 pub(super) fn image_limit(name: &str, head: &[u8]) -> u64 {
-    if is_animated(name, head) {
+    if raw::is_raw(Path::new(name)) {
+        u64::MAX
+    } else if is_animated(name, head) {
         ANIMATED_IMAGE_LIMIT
     } else {
         IMAGE_LIMIT
@@ -243,6 +256,13 @@ pub(super) fn read_whole_picture(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
     let (mut file, metadata) = open_regular(path)?.ok_or_else(not_a_file)?;
     let stamp = Stamp::of(&metadata);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if raw::is_raw(Path::new(&*name)) {
+        if stamp.len > image_limit(&name, &[]) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let bytes = read_picture(file, Vec::new(), stamp.len, &name)?;
+        return Ok((stamp, bytes.ok_or(io::ErrorKind::FileTooLarge)?));
+    }
     let mut head = Vec::with_capacity(21);
     file.by_ref().take(21).read_to_end(&mut head)?;
     let limit = image_limit(&name, &head);
@@ -265,6 +285,9 @@ pub(super) fn read_picture(
     len: u64,
     name: &str,
 ) -> io::Result<Option<Vec<u8>>> {
+    if raw::is_raw(Path::new(name)) {
+        return Ok(raw::preview(file)?.map(|preview| preview.jpeg));
+    }
     let limit = image_limit(name, &bytes);
     let len = usize::try_from(len.min(limit)).unwrap_or(usize::MAX);
     bytes.reserve_exact(len.saturating_sub(bytes.len()).saturating_add(1));
@@ -496,7 +519,8 @@ mod tests {
             Loaded::Text {
                 viewer: Viewer::Code,
                 stamp,
-                text: None
+                text: None,
+                table: None
             }
         );
         // A different size is a different stamp: read again.

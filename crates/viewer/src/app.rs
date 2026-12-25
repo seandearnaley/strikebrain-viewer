@@ -45,7 +45,7 @@ use crate::keys::{
     CollapseAll, CompareSelected, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer,
     FocusFilter, FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView,
     FolderStorageView, GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane,
-    OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, StartPresenting,
+    OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, SelectFile, StartPresenting,
     ToggleCheckAutomatically, ToggleFullScreen, ToggleInspector, ToggleRelated, ToggleShowIgnored,
     ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
@@ -664,6 +664,10 @@ impl AppView {
         }
     }
 
+    fn select_file(&mut self, _: &SelectFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.stage.update(cx, Stage::toggle_check);
+    }
+
     /// Keeps the menu bar's Show Ignored check on the state, its Hide or
     /// Show Sidebar on the explorer, and its Check Automatically check on
     /// the updater.
@@ -677,6 +681,7 @@ impl AppView {
                 .as_ref()
                 .is_some_and(|updater| updater.read(cx).automatic()),
             appearance: self.appearance,
+            staged_check: self.state.read(cx).staged_check(),
         };
         if menu_bar != self.menu_bar {
             self.menu_bar = menu_bar;
@@ -1154,8 +1159,12 @@ impl AppView {
         self.state.update(cx, AppState::toggle_inspector);
     }
 
-    fn folder_actions(&self, cx: &Context<Self>) -> gpui_kit::Div {
-        let root = v_flex().size_full();
+    fn view_actions(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let root = v_flex()
+            .size_full()
+            .when(self.menu_bar.staged_check.is_some(), |root| {
+                root.on_action(cx.listener(Self::select_file))
+            });
         if self.state.read(cx).stage_view() != crate::StageView::Folder {
             return root;
         }
@@ -1258,7 +1267,7 @@ impl Render for AppView {
             self.explorer.update(cx, ExplorerPanel::clear_external_drop);
         }
         let root = self
-            .folder_actions(cx)
+            .view_actions(cx)
             .relative()
             .on_action(cx.listener(Self::next_pane))
             .on_action(cx.listener(Self::previous_pane))

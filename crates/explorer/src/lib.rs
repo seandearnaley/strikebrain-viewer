@@ -18,8 +18,8 @@ mod storage;
 mod tree;
 
 pub use content::{
-    HEAD_LEN, Viewer, format_size, is_audio_extension, is_binary_extension, is_image_extension,
-    is_video_extension, viewer_for,
+    HEAD_LEN, Viewer, format_size, is_audio_extension, is_binary_extension,
+    is_camera_raw_extension, is_image_extension, is_video_extension, viewer_for,
 };
 pub use explorer::{
     Explorer, FilterJob, FilterResult, Gallery, RowView, SavedFolder, SavedSelection, ViewSnapshot,

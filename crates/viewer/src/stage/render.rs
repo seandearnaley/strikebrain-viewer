@@ -5,11 +5,12 @@ use std::path::Path;
 
 use explorer::format_size;
 use gpui_kit::assets::IconName as AssetIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Hsla, IntoElement, ParentElement as _, Render, Role, SharedString,
+    AnyElement, Context, Entity, Hsla, IntoElement, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, prelude::*, px,
 };
 
@@ -18,13 +19,28 @@ use crate::keys::{
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION, STAGE,
     STORAGE, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp,
     ShowGallery, StorageFocusFirst, StorageFocusLast, StorageFocusNext, StorageFocusPageDown,
-    StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused, StorageParentFolder,
+    StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused, StorageParentFolder, ToggleCheck,
+    ToggleTable,
 };
 use crate::state::{Motion, TileMotion};
 use crate::theme::TABULAR_FIGURES;
 
 use super::text::Scroll;
 use super::{Content, Gallery, Stage};
+
+pub(super) fn select_file(
+    stage: &Entity<Stage>,
+    selected: bool,
+    window: &Window,
+) -> impl IntoElement + use<> {
+    Checkbox::new("stage-check")
+        .small()
+        .checked(selected)
+        .tab_stop(false)
+        .tooltip("Select (X)")
+        .accessibility_label("Select File")
+        .on_change(window.listener_for(stage, |this, _, _, cx| this.toggle_check(cx)))
+}
 
 impl Stage {
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -43,6 +59,10 @@ impl Stage {
                 let inner = self.text_views.render_code(file.name.clone(), cx);
                 self.wrap_with_text_heatmap(inner, cx)
             }
+            Content::Table(file) => {
+                let inner = self.table.render(file.name.clone());
+                self.wrap_with_text_heatmap(inner, cx)
+            }
             Content::Unsupported { name, size } => {
                 unsupported(name.clone(), *size, cx.theme().muted_foreground)
             }
@@ -57,7 +77,7 @@ impl Stage {
     /// The bar under the file: its place in the gallery, quiet and
     /// centred, and left of it the grid button back to the gallery while
     /// two or more files are checked.
-    fn render_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let position = self.asked.position.map(|(at, of)| {
             let text: SharedString = format!("{at} / {of}").into();
@@ -96,7 +116,80 @@ impl Stage {
             .gap_2()
             .child(h_flex().flex_1().justify_end().children(back))
             .children(position)
-            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .children(
+                        self.asked
+                            .check
+                            .map(|selected| select_file(&cx.entity(), selected, window)),
+                    )
+                    .children(self.render_table_switch(cx)),
+            )
+    }
+
+    fn render_table_switch(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let as_table = self.shows_table()?;
+        let size = as_table.then(|| {
+            let size = self.table.size_label(cx);
+            div()
+                .id("stage-table-size")
+                .test_support()
+                .role(Role::Label)
+                .aria_label(size.clone())
+                .font_features(TABULAR_FIGURES.clone())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(size)
+        });
+        let button = |id, label: &'static str, selected| {
+            let stage = self.focus_handle.clone();
+            Button::new(id)
+                .label(label)
+                .tooltip(format!("{label} (T)"))
+                .accessibility_label(label)
+                .selected(selected)
+                .when(!selected, |button| {
+                    button.on_click(move |_, window, cx| {
+                        stage.dispatch_action(&ToggleTable, window, cx);
+                    })
+                })
+        };
+        Some(
+            h_flex().ml_auto().pr_2().gap_3().children(size).child(
+                ButtonGroup::new("stage-table-switch")
+                    .xsmall()
+                    .compact()
+                    .child(button("stage-as-table", "Table", as_table))
+                    .child(button("stage-as-text", "Text", !as_table)),
+            ),
+        )
+    }
+
+    fn render_presented_check(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let selected = self.asked.check.filter(|_| self.presents_check)?;
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .absolute()
+                .bottom_4()
+                .left_0()
+                .right_0()
+                .justify_center()
+                .child(
+                    div()
+                        .p_2()
+                        .rounded_full()
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(select_file(&cx.entity(), selected, window)),
+                ),
+        )
     }
 
     /// Hands a key the gallery acts on to it.
@@ -177,6 +270,11 @@ impl Stage {
                     self.text_views.jump_to_code_byte(offset, cx);
                 }
             }
+            Content::Table(_) => {
+                if let Some(offset) = byte_offset {
+                    self.table.jump_to_byte(offset, cx);
+                }
+            }
             Content::Markdown(_) => {
                 self.text_views.scroll_markdown_fraction(start_frac, cx);
             }
@@ -241,33 +339,28 @@ pub(super) fn unsupported(name: SharedString, size: Option<u64>, muted: Hsla) ->
 }
 
 impl Stage {
-    fn render_stage_body(
+    fn render_stage_layout(
         &self,
-        content: Option<AnyElement>,
+        stage: impl IntoElement,
         find_bar: Option<AnyElement>,
+        presented_check: Option<impl IntoElement>,
         show_inspector: bool,
         show_related: bool,
-    ) -> AnyElement {
+    ) -> gpui_kit::Div {
         let viewport = div()
             .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .size_full()
-            .children(content)
+            .child(stage)
             .children(find_bar)
+            .children(presented_check)
             .when(show_inspector, |el| el.child(self.inspector.clone()));
-        if show_related {
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(viewport)
-                .child(self.related.clone())
-                .into_any_element()
-        } else {
-            viewport.into_any_element()
-        }
+        h_flex()
+            .size_full()
+            .child(viewport)
+            .when(show_related, |row| row.child(self.related.clone()))
     }
 
     fn bind_stage_actions<E: InteractiveElement>(el: E, cx: &Context<Self>) -> E {
@@ -275,6 +368,8 @@ impl Stage {
             .on_action(cx.listener(Self::previous_file))
             .on_action(cx.listener(Self::present))
             .on_action(cx.listener(Self::leave_presentation))
+            .on_action(cx.listener(|this, _: &ToggleCheck, _, cx| this.toggle_check(cx)))
+            .on_action(cx.listener(Self::toggle_table))
             .on_action(cx.listener(Self::atlas_dismiss))
             .on_action(cx.listener(Self::toggle_audio_loop))
             .on_action(cx.listener(Self::toggle_audio_mute))
@@ -388,10 +483,9 @@ impl Render for Stage {
         } else {
             self.render_content(window, cx)
         };
-        let bar = (!compare
-            && !self.has_image_hud(cx)
-            && (self.asked.position.is_some() || self.asked.back.is_some()))
-        .then(|| self.render_bar(cx));
+        let bar = (!compare && !self.has_image_hud(cx) && self.has_bar())
+            .then(|| self.render_bar(window, cx));
+        let presented_check = self.render_presented_check(window, cx);
         let theme = cx.theme();
 
         let find_bar = (self.find.is_open() && self.can_find_in_file())
@@ -407,7 +501,6 @@ impl Render for Stage {
             && !self.asked.presenting
             && (compare
                 || (!storage && !atlas && !gallery && !matches!(self.content, Content::Blank)));
-        let stage_body = self.render_stage_body(content, find_bar, show_inspector, show_related);
         let stage = Self::bind_stage_actions(
             v_flex()
                 .id("stage")
@@ -435,8 +528,21 @@ impl Render for Stage {
             theme.background
         })
         .text_color(theme.foreground)
-        .child(stage_body)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .children(content),
+        )
         .children(bar);
-        div().relative().size_full().child(stage)
+        self.render_stage_layout(
+            stage,
+            find_bar,
+            presented_check,
+            show_inspector,
+            show_related,
+        )
     }
 }

@@ -64,7 +64,7 @@ impl Scroll {
     /// The scroll offset after this scroll from `y`, in a viewport `page`
     /// tall. Offsets are zero at the top and negative below it; the views
     /// clamp the result at the end.
-    fn from(self, y: Pixels, page: Pixels) -> Pixels {
+    pub(super) fn from(self, y: Pixels, page: Pixels) -> Pixels {
         // A page keeps one step of the last screen in sight.
         let page = (page - STEP).max(STEP);
         match self {

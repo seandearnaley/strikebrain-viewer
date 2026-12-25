@@ -44,6 +44,8 @@ Every command available in the title bar, More menu, system menu bar, context me
 
 ### 7. Context-aware, consistent keyboard navigation
 - **`Space`** follows focus: toggles a checkbox in the tree, plays or pauses audio/video on the stage, and starts presentation on other files or focused gallery tiles.
+- **`X`** selects or deselects the file on the stage, in the window and in a presentation, and stays on it.
+- **`T`** shows a CSV or TSV file as a table or as its text, in the window and in a presentation. Find carries over from one to the other.
 - **`Esc`** always steps cleanly outward: clears filter text → returns to the tree; leaves presentation → returns to the file or gallery it started from; returns from a file view → checked gallery or folder → explorer.
 - **History vs. stepping:** Deliberate navigation (opening a file, folder, tile, gallery, search result, or Markdown link) pushes onto Back/Forward history (`⌘[` / `⌘]` on macOS; `Alt+←` / `Alt+→` elsewhere). Stepping through siblings or checked files with `←` / `→` replaces the current history step instead of flooding history.
 - **Cross-platform modifier parity:** Primary shortcuts use `⌘` on macOS and `Ctrl` on Windows and Linux via `secondary!` in `crates/viewer/src/keys.rs`.

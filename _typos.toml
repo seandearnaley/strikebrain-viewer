@@ -14,3 +14,5 @@ extend-exclude = [
 ANDed = "ANDed"
 # The plural of PNG, which typos splits as "PN" and "Gs".
 PNGs = "PNGs"
+# The box of a track in an ISO media file, such as a Canon CR3.
+trak = "trak"

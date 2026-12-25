@@ -737,6 +737,7 @@ impl Render for RelatedRail {
             .role(Role::Region)
             .aria_label("Related")
             .track_focus(&self.focus_handle)
+            .key_context(crate::keys::STAGE)
             .tab_index(0)
             .on_action(cx.listener(|this, _: &ScrollDown, _, cx| this.move_focus_down(cx)))
             .on_action(cx.listener(|this, _: &ScrollUp, _, cx| this.move_focus_up(cx)))

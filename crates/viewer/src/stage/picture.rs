@@ -13,7 +13,7 @@ use image::{
 };
 use roxmltree::{Document, ParsingOptions};
 
-use super::load::read_whole_picture;
+use super::{heif, load::read_whole_picture};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -66,6 +66,13 @@ pub(crate) fn read(path: &Path, svg: &SvgRenderer) -> Decoded {
 }
 
 pub(crate) fn decode(bytes: Vec<u8>, svg: &SvgRenderer) -> Decoded {
+    if heif::is_heif(&bytes) {
+        let still = Frame::new(bgra(heif::decode(&bytes, STAGE_PIXEL_BYTES)?));
+        return Ok(Picture {
+            image: Arc::new(RenderImage::new(vec![still])),
+            vector: false,
+        });
+    }
     let Ok(format) = image::guess_format(&bytes) else {
         check_svg(&bytes)?;
         return Ok(Picture {
@@ -101,11 +108,14 @@ fn decoder(bytes: &[u8], format: ImageFormat) -> ImageResult<impl ImageDecoder> 
     ImageReader::with_format(Cursor::new(bytes), format).into_decoder()
 }
 
-pub(crate) fn decode_upright(
-    bytes: &[u8],
-    format: ImageFormat,
-    limit: u64,
-) -> ImageResult<DynamicImage> {
+pub(crate) fn decode_whole(bytes: &[u8], limit: u64) -> anyhow::Result<DynamicImage> {
+    if heif::is_heif(bytes) {
+        return Ok(heif::decode(bytes, limit)?.into());
+    }
+    Ok(decode_upright(bytes, image::guess_format(bytes)?, limit)?)
+}
+
+fn decode_upright(bytes: &[u8], format: ImageFormat, limit: u64) -> ImageResult<DynamicImage> {
     let mut decoder = decoder(bytes, format)?;
     let orientation = decoder.orientation()?;
     let mut image = decode_within(decoder, limit)?;
