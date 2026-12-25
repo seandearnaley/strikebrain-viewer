@@ -205,18 +205,24 @@ fn copy_regular_file(
     root_created: Option<&mut bool>,
 ) -> Result<(), FileOpError> {
     let mut src = fs::File::open(from).map_err(|err| map_io_error(from, &err))?;
-    let mut dst = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)
-        .map_err(|err| map_io_error(to, &err))?;
+    let src_perms = src
+        .metadata()
+        .map_err(|err| map_io_error(from, &err))?
+        .permissions();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut dst = options.open(to).map_err(|err| map_io_error(to, &err))?;
     if let Some(created) = root_created {
         *created = true;
     }
     io::copy(&mut src, &mut dst).map_err(|err| map_io_error(to, &err))?;
-    if let Ok(meta) = src.metadata() {
-        let _perms = dst.set_permissions(meta.permissions());
-    }
+    dst.set_permissions(src_perms)
+        .map_err(|err| map_io_error(to, &err))?;
     Ok(())
 }
 
@@ -516,5 +522,24 @@ mod tests {
         let dst = dir.path().join("dst_dir");
         assert!(copy_recursive_no_follow(&src, &dst).is_err());
         assert!(!path_exists_no_follow(&dst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_regular_file_preserves_private_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("secret.txt");
+        fs::write(&src, "top-secret").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let dst = dir.path().join("secret_copy.txt");
+        copy_recursive_no_follow(&src, &dst).unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "top-secret");
+        assert_eq!(
+            fs::symlink_metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
