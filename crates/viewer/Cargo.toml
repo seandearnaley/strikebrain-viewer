@@ -59,6 +59,13 @@ heifer = { version = "1.7.0", default-features = false, features = ["avif", "hei
 # Fast DCT-scaled JPEG decoding and SIMD downscaling for gallery thumbnails.
 jpeg-decoder = { version = "0.3.2", default-features = false }
 fast_image_resize = "6.2.0"
+# PDF pages, drawn only in the helper process (`src/pdf`). Pure Rust with
+# `unsafe_code` forbidden, where the usual renderer, PDFium, is C++ and ships
+# as a library of its own.
+hayro = "0.10.0"
+# How much memory that process holds, so that it can stop itself. `sysinfo`
+# would list every process on the machine to answer that.
+memory-stats = { version = "1.2.0", features = ["always_use_statm"] }
 # Live refresh. Its window runs on GPUI's timer, which tests drive,
 # so neither debouncer crate is used.
 notify = "9.0.0"

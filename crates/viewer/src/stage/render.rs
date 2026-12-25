@@ -26,6 +26,7 @@ use crate::state::{Motion, TileMotion};
 use crate::theme::TABULAR_FIGURES;
 
 use super::text::Scroll;
+use super::zoom::zoom_buttons;
 use super::{Content, Gallery, Stage};
 
 pub(super) fn select_file(
@@ -63,15 +64,16 @@ impl Stage {
                 let inner = self.table.render(file.name.clone());
                 self.wrap_with_text_heatmap(inner, cx)
             }
-            Content::Unsupported { name, size } => {
-                unsupported(name.clone(), *size, cx.theme().muted_foreground)
+            Content::Pdf(_) => self.pdf.clone().into_any_element(),
+            Content::Unsupported { name, size, why } => {
+                unsupported(name.clone(), *size, *why, cx.theme().muted_foreground)
             }
         })
     }
 
     /// Whether the presentation shows a picture.
     fn presents_image(&self) -> bool {
-        self.asked.presenting && matches!(self.content, Content::Image(..))
+        self.asked.presenting && matches!(self.content, Content::Image(..) | Content::Pdf(_))
     }
 
     /// The bar under the file: its place in the gallery, quiet and
@@ -124,8 +126,48 @@ impl Stage {
                             .check
                             .map(|selected| select_file(&cx.entity(), selected, window)),
                     )
-                    .children(self.render_table_switch(cx)),
+                    .children(self.render_table_switch(cx))
+                    .children(self.render_pdf_controls(window, cx)),
             )
+    }
+
+    fn render_pdf_controls(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let status = self
+            .pdf_status
+            .filter(|_| matches!(self.content, Content::Pdf(_)))?;
+        let page: SharedString = format!("Page {} of {}", status.page, status.pages).into();
+        let set = |stage: &mut Self, scale, cx: &mut Context<Self>| {
+            stage.pdf.update(cx, |pdf, cx| pdf.set_scale(scale, cx));
+        };
+        let zoom = (status.scale, status.fitted);
+        Some(
+            h_flex()
+                .ml_auto()
+                .pr_2()
+                .gap_3()
+                .child(
+                    div()
+                        .id("stage-pdf-page")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(page.clone())
+                        .font_features(TABULAR_FIGURES.clone())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(page),
+                )
+                .child(h_flex().gap_1().children(zoom_buttons(
+                    &cx.entity(),
+                    zoom,
+                    "Fit width",
+                    window,
+                    set,
+                ))),
+        )
     }
 
     fn render_table_switch(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -299,7 +341,12 @@ pub(super) fn path_key(path: &Path) -> usize {
 }
 
 /// A file the stage cannot show: its name and size, centred and muted.
-pub(super) fn unsupported(name: SharedString, size: Option<u64>, muted: Hsla) -> AnyElement {
+pub(super) fn unsupported(
+    name: SharedString,
+    size: Option<u64>,
+    why: Option<&'static str>,
+    muted: Hsla,
+) -> AnyElement {
     let size: Option<SharedString> = size.map(|bytes| format_size(bytes).into());
     v_flex()
         .id("stage-unsupported")
@@ -333,6 +380,17 @@ pub(super) fn unsupported(name: SharedString, size: Option<u64>, muted: Hsla) ->
                     .text_xs()
                     .font_features(TABULAR_FIGURES.clone())
                     .child(size),
+            )
+        })
+        .when_some(why, |view, why| {
+            view.child(
+                div()
+                    .id("stage-why")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(why)
+                    .text_xs()
+                    .child(why),
             )
         })
         .into_any_element()

@@ -17,6 +17,7 @@ pub enum Viewer {
     Markdown,
     /// Shown as text in the read-only editor.
     Code,
+    Pdf,
     /// Not shown: only the file's name and size.
     Unsupported,
 }
@@ -192,7 +193,9 @@ pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     {
         return Viewer::Video;
     }
-    if is_image_extension(ext) {
+    if head.starts_with(b"%PDF-") || ext.eq_ignore_ascii_case("pdf") {
+        Viewer::Pdf
+    } else if is_image_extension(ext) {
         Viewer::Image
     } else if is_audio_extension(ext) {
         Viewer::Audio
@@ -390,7 +393,9 @@ mod tests {
 
     #[test]
     fn a_known_binary_extension_is_unsupported_without_a_nul() {
-        assert_eq!(viewer_for("paper.pdf", b"%PDF-1.7"), Viewer::Unsupported);
+        assert_eq!(viewer_for("paper.pdf", b"%PDF-1.7\0"), Viewer::Pdf);
+        assert_eq!(viewer_for("Paper.PDF", b""), Viewer::Pdf);
+        assert_eq!(viewer_for("logo.ai", b"%PDF-1.5"), Viewer::Pdf);
         assert_eq!(viewer_for("archive.tar.GZ", TEXT), Viewer::Unsupported);
         assert_eq!(viewer_for("legacy.avi", b""), Viewer::Unsupported);
         for ext in [

@@ -190,6 +190,14 @@ pub(crate) const fn presentation_backdrop() -> Hsla {
     gpui_kit::black()
 }
 
+pub(crate) const fn page_paper() -> Hsla {
+    gpui_kit::white()
+}
+
+pub(crate) fn page_ink() -> Hsla {
+    gpui_kit::black().opacity(0.6)
+}
+
 /// The primary button: white text on primary blue at 4.5:1 or more. Dark
 /// mode's primary is too light for white text (3.7:1), so its buttons take
 /// light mode's blue, a step darker on hover and press.

@@ -4,8 +4,8 @@ These principles define the threat model, trust boundaries, privacy rules, and v
 
 ## Threat Model
 
-- **Primary attack surface — untrusted local and network files:** Users open arbitrary folders, downloads, repositories, archives, Markdown documents, images, audio, and video, including on SMB shares. Any file name, symlink, header, media stream, or document link may be malformed or adversarial.
-- **Secondary surfaces:** Network endpoints contacted by the app (GitHub Releases API, release asset downloads, pinned HuggingFace model packs), local subprocesses and sidecars (`llama-server`, optional `ffmpeg` / `ffprobe`, OS update/signing tools), and the dependency/build/release supply chain.
+- **Primary attack surface — untrusted local and network files:** Users open arbitrary folders, downloads, repositories, archives, Markdown documents, PDFs, images, audio, and video, including on SMB shares. Any file name, symlink, header, media stream, or document link may be malformed or adversarial.
+- **Secondary surfaces:** Network endpoints contacted by the app (GitHub Releases API, release asset downloads, pinned HuggingFace model packs), local subprocesses and sidecars (`llama-server`, optional `ffmpeg` / `ffprobe`, OS update/signing tools, and the app's own PDF helper), and the dependency/build/release supply chain.
 - **Out of scope, with defense in depth:** A compromised OS account can already read the user's files, but the app still isolates local services to authenticated loopback, enforces owner-only permissions on ephemeral secrets, and re-verifies downloaded artifacts immediately before executing or swapping them.
 
 ## Invariants
@@ -23,15 +23,17 @@ These principles define the threat model, trust boundaries, privacy rules, and v
   - Release active in-app audio/media handles targeting affected paths before moving, renaming, or deleting.
 - **Zero `unsafe` in our crates:** `#![forbid(unsafe_code)]` holds across the workspace. Never relax it.
 
-### 2. Containment for Markdown and rich links
+### 2. Containment for Markdown, PDFs and rich links
 - **Local links stay local:** Markdown links and embedded images resolve relative to the document on screen. Reject scheme escapes, foreign hosts, UNC network paths, and Windows drive-escaped paths that would trigger unintended disk or SMB reads.
 - **An SVG reads no other file:** Refuse an SVG, on the stage, in a thumbnail or in a document, that links to a file, and check the ones embedded in it the same way.
 - **External links only via validated schemes:** Hand off only safe web/mail schemes to OS handlers; never execute local binaries, scripts, or arbitrary URI schemes from document content.
+- **A PDF is pages and links, nothing more:** Its links go through the same function as Markdown's. Never run its scripts, submit its forms, open its attachments, start what a launch action names, or fetch anything it refers to.
 
 ### 3. Hard resource bounds against exhaustion
 Every untrusted read, decode, cache, and HTTP response carries explicit upper bounds enforced before unbounded allocation:
 
 - **File and buffer caps:** Bound text, Markdown, image, animation, audio (file size and decoded sample buffer), and video inputs, and check a picture's decoded size from its header before its pixels are read, stopping an animation whose frames pass the limit together; drop oversized or unrenderable items gracefully as unsupported or bounded previews rather than allocating without limit.
+- **PDF caps:** Bound the file (512 MB), the number of its pages (20,000), the size of each drawn tile (4,096 px a side), the links on a page (1,000) and the length of each address, and check every number the PDF helper sends before allocating for it.
 - **Bounded concurrency and memory:** Cap concurrent thumbnail/decode slots, in-memory image/text/thumbnail/Atlas caches, and HTTP feed replies.
 - **Safe, atomic cache writes:** Write state files, thumbnails, model packs, and update downloads to temporary paths, verify/sync, and rename atomically. Cache cleanup touches only known cache keys and stale temporary files inside its own directory.
 
@@ -41,7 +43,7 @@ Every untrusted read, decode, cache, and HTTP response carries explicit upper bo
 - **Local-only diagnostics:** Diagnostic logs (`search.jsonl`) stay local, rotate under strict size caps, and document that they contain library file paths so users know before sharing them.
 
 ### 5. External binaries and subprocess isolation
-Minimize external binaries (see [PRODUCT.md](PRODUCT.md)). Every subprocess the app spawns — bundled (`llama-server`), optional (`ffmpeg` / `ffprobe`), or platform-owned (`hdiutil`, `codesign`, `spctl`, `ditto`, `plutil`, Windows PowerShell) — must obey these rules:
+Minimize external binaries (see [PRODUCT.md](PRODUCT.md)). Every subprocess the app spawns — its own program as the PDF helper, bundled (`llama-server`), optional (`ffmpeg` / `ffprobe`), or platform-owned (`hdiutil`, `codesign`, `spctl`, `ditto`, `plutil`, Windows PowerShell) — must obey these rules:
 
 - **No shell interpolation:** Always invoke binaries with `Command::new` and explicit argument arrays. Pass untrusted paths safely (using `--` or environment variables where a tool could misinterpret leading flags or quoting).
 - **Clean, controlled environments:** Strip or isolate hostile inherited environment variables where relevant (for example, clearing `PSModulePath` before invoking Windows PowerShell so PowerShell 7 modules cannot break or shadow Windows PowerShell security cmdlets). Suppress console windows on Windows (`CREATE_NO_WINDOW`).
@@ -50,6 +52,13 @@ Minimize external binaries (see [PRODUCT.md](PRODUCT.md)). Every subprocess the 
   - Bind strictly to `127.0.0.1` on an ephemeral port — never `0.0.0.0` or a LAN interface.
   - Authenticate every request with a per-process ephemeral key written via `create_new(true)` with `0o600` permissions on Unix (never passed as a CLI argument visible to `ps`).
   - Disable HTTP proxies (`proxy(None)`) on loopback clients so environment proxies can never divert local embeddings traffic.
+
+- **PDF pages are drawn in a separate process:** The app starts its own program (`--draw-pdf-pages`) and never decodes a PDF in its own process.
+  - Run the program that is already running, never one found by name or through `PATH`.
+  - Clear its environment, except for the few variables a program needs to start, and give it no path: the document's bytes go in through its standard input and pixels come back through its standard output.
+  - Treat its answers as untrusted input, with the caps above.
+  - It ends itself when a draw takes over 10 s or its memory passes 1 GiB over the document's size. The app stops waiting after 15 s, and kills it when the file leaves the stage, a gallery tile is dropped or the app quits. The gallery runs at most one for each thumbnail read at once.
+  - This contains crashes, stalls and memory use. It is not an operating-system sandbox: the helper still runs with the user's own permissions.
 
 ### 6. Hardened, minimal networking
 - **HTTPS-only remotely, no downgrades:** Every remote request uses `https://` and stays HTTPS across every redirect. Plain `http://` is allowed exclusively for loopback (`localhost`, `127.0.0.1`, `[::1]`) in tests and explicit local update feed overrides.

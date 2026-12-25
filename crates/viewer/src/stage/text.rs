@@ -429,11 +429,10 @@ impl TextViews {
                         if !is_activation(event) {
                             return;
                         }
-                        if is_web_or_mail(url) {
-                            cx.open_url(url);
-                        } else if let (Some(source), Some(stage)) = (&source, stage.upgrade()) {
-                            stage
-                                .update(cx, |stage, cx| stage.follow_link(source, url, window, cx));
+                        if let (Some(source), Some(stage)) = (&source, stage.upgrade()) {
+                            stage.update(cx, |stage, cx| {
+                                stage.follow_address(source, url, window, cx);
+                            });
                         }
                     })
                     .image_source(move |url| {
@@ -508,7 +507,7 @@ fn is_activation(event: &ClickEvent) -> bool {
 
 /// Whether `url` is an `http`, `https` or `mailto` link, the scheme in any
 /// case.
-fn is_web_or_mail(url: &str) -> bool {
+pub(super) fn is_web_or_mail(url: &str) -> bool {
     url.split_once(':').is_some_and(|(scheme, rest)| {
         !rest.is_empty()
             && ["http", "https", "mailto"]

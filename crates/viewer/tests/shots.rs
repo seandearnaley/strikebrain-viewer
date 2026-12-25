@@ -4,6 +4,9 @@
 //!
 //! Not a test suite: `cargo test` and nextest skip it (`test = false`).
 
+#[path = "support/pdf.rs"]
+mod pdf;
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -50,6 +53,7 @@ const FIXTURE: &[(&str, u64)] = &[
 ];
 
 fn context() -> HeadlessAppContext {
+    viewer::draw_pdf_pages_with(env!("CARGO_BIN_EXE_strikebrain-viewer").into());
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(AppAssets),
@@ -385,6 +389,30 @@ fn stage_folder() -> (tempfile::TempDir, PathBuf) {
     write("f-long-lines.txt", long.as_bytes());
     write("g-archive.bin", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     (dir, root)
+}
+
+fn guide_pdf() -> Vec<u8> {
+    pdf::pdf_with("", 12, |ix| {
+        let font = |name: &str| format!("<</Type/Font/Subtype/Type1/BaseFont/{name}>>");
+        let keys = format!(
+            "/Resources<</Font<</F1 {}/F2 {}>>>>/Annots[<</Subtype/Link/Rect[72 96 220 114]\
+             /A<</S/URI/URI(https://example.com/)>>>>]",
+            font("Helvetica-Bold"),
+            font("Times-Roman"),
+        );
+        let lines: String = std::iter::repeat_n(
+            "(The path climbs beside the stream, crosses it twice and ends at the ridge.)Tj T* ",
+            26,
+        )
+        .collect();
+        let content = format!(
+            "0.12 0.29 0.49 rg 72 706 468 3 re f BT /F1 26 Tf 72 720 Td(Stage {})Tj ET \
+             0 g BT /F2 13 Tf 20 TL 72 670 Td {lines}ET \
+             0.1 0.35 0.8 rg BT /F2 13 Tf 72 100 Td(Conditions on the route)Tj ET",
+            ix + 1
+        );
+        (keys, content)
+    })
 }
 
 /// A calm test picture: a dusk gradient with soft bands and a sun.
@@ -1297,6 +1325,26 @@ fn main() {
             &format!("stage-find-table-{suffix}"),
         ));
 
+        for (name, bytes) in [("guide", guide_pdf()), ("locked", pdf::locked_pdf())] {
+            let (_papers, papers) = folder("papers", &[]);
+            std::fs::create_dir_all(&papers).expect("make the folder of PDFs");
+            let file = format!("{name}.pdf");
+            std::fs::write(papers.join(&file), bytes).expect("write the PDF");
+            let mut cx = context();
+            let (handle, view) = open(&mut cx, Launch::Folders(vec![papers]));
+            let row = node(&mut cx, &view, &file);
+            cx.update_window(handle, |_, window, cx| window.click(row, cx))
+                .expect("open the PDF");
+            cx.run_until_parked();
+            written.push(save(
+                &mut cx,
+                handle,
+                mode,
+                &dir,
+                &format!("stage-pdf-{name}-{suffix}"),
+            ));
+        }
+
         // Deeply nested breadcrumbs collapsed to `root > … > parent > file`
         let (_deep_dir, deep_root) = folder(
             "workspace",
@@ -1686,7 +1734,7 @@ fn main() {
                 ("notes/route_plan.md", 20, 0.7),
             ],
         );
-        std::fs::write(trip.join("notes/tickets.pdf"), vec![9_u8; 60_000]).expect("write the pdf");
+        std::fs::write(trip.join("notes/tickets.pdf"), pdf::plain_pdf(1)).expect("write the pdf");
         let (_backup, backup) = indexed_folder(
             index_store.path(),
             "Backup",

@@ -27,6 +27,7 @@ use gpui_kit::SharedString;
 
 use super::raw;
 use super::table::{Cells, is_table};
+use crate::pdf::{DOCUMENT_LIMIT, Document, Refused};
 
 /// Text files larger than this are unsupported: 10 MB. Measured in
 /// milestone 3 (release, M4 Max): a 10 MB file of 360,000 lines reaches
@@ -69,7 +70,7 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    pub(super) fn of(metadata: &Metadata) -> Self {
+    pub(crate) fn of(metadata: &Metadata) -> Self {
         Self {
             len: metadata.len(),
             modified: metadata.modified().ok(),
@@ -117,10 +118,20 @@ pub(crate) enum Loaded {
         text: Option<SharedString>,
         table: Option<Arc<Cells>>,
     },
+    Pdf {
+        stamp: Stamp,
+        document: Arc<Document>,
+    },
+    Unreadable {
+        len: u64,
+        why: &'static str,
+    },
     /// Anything else: a binary file, text over the limit, a symlink to
     /// something that is not a file, a file that cannot be read. `len` is
     /// the file's size when it could be read.
-    Unsupported { len: Option<u64> },
+    Unsupported {
+        len: Option<u64>,
+    },
     /// The file is as it was when the stage showed it: the same stamp.
     /// Nothing was read past its metadata.
     Unchanged,
@@ -204,6 +215,22 @@ fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Resul
                 preview: Box::new(preview),
             },
             Err(_) => unsupported,
+        },
+        Viewer::Pdf if stamp.len > DOCUMENT_LIMIT => unsupported,
+        Viewer::Pdf => match Document::open(path, file, stamp, stop) {
+            Ok(document) => Loaded::Pdf {
+                stamp,
+                document: Arc::new(document),
+            },
+            Err(Refused::PasswordProtected) => Loaded::Unreadable {
+                len: stamp.len,
+                why: "Password-protected",
+            },
+            Err(Refused::Damaged) => Loaded::Unreadable {
+                len: stamp.len,
+                why: "Damaged",
+            },
+            Err(Refused::TooLong | Refused::Failed | Refused::Stopped) => unsupported,
         },
         Viewer::Unsupported => unsupported,
         _ if stamp.len > TEXT_LIMIT => unsupported,

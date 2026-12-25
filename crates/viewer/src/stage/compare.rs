@@ -1124,7 +1124,7 @@ fn load_pane_content(
                 excerpt: excerpt.into(),
             }
         }
-        Viewer::Unsupported => CompareContent::Other,
+        Viewer::Pdf | Viewer::Unsupported => CompareContent::Other,
     }
 }
 

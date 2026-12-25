@@ -8,7 +8,7 @@ These principles govern the interface, interaction model, visual grammar, copy, 
 Chrome exists to frame the user's files and get out of the way.
 
 - Use a single flat 34 px title bar spanning the window, a recessed sidebar on the left, and a brighter stage canvas on the right.
-- Presentation mode removes every piece of chrome and frames images on pure black in both light and dark appearance.
+- Presentation mode removes every piece of chrome and frames images and PDF pages on pure black in both light and dark appearance.
 - Prefer quiet restraint over decoration: no drop-shadow clutter, no glowing gradients, no ornamental badges, and no gratuitous animation. Sidebar toggles and view switches are instant; continuous motion is reserved for direct manipulation (zoom, pan, scrubbing, playback).
 
 ### 2. No taglines, no helper text, no marketing copy
@@ -47,7 +47,7 @@ Every command available in the title bar, More menu, system menu bar, context me
 - **`X`** selects or deselects the file on the stage, in the window and in a presentation, and stays on it.
 - **`T`** shows a CSV or TSV file as a table or as its text, in the window and in a presentation. Find carries over from one to the other.
 - **`Esc`** always steps cleanly outward: clears filter text → returns to the tree; leaves presentation → returns to the file or gallery it started from; returns from a file view → checked gallery or folder → explorer.
-- **History vs. stepping:** Deliberate navigation (opening a file, folder, tile, gallery, search result, or Markdown link) pushes onto Back/Forward history (`⌘[` / `⌘]` on macOS; `Alt+←` / `Alt+→` elsewhere). Stepping through siblings or checked files with `←` / `→` replaces the current history step instead of flooding history.
+- **History vs. stepping:** Deliberate navigation (opening a file, folder, tile, gallery, search result, or a link in Markdown or a PDF) pushes onto Back/Forward history (`⌘[` / `⌘]` on macOS; `Alt+←` / `Alt+→` elsewhere). Stepping through siblings or checked files with `←` / `→` replaces the current history step instead of flooding history.
 - **Cross-platform modifier parity:** Primary shortcuts use `⌘` on macOS and `Ctrl` on Windows and Linux via `secondary!` in `crates/viewer/src/keys.rs`.
 - **Canonical file-operation idioms:** Support both `⌘X`/`⌘V` (with dimmed pending-cut items cleared on `Esc` or Paste) and native macOS Finder `⌘C` + `⌥⌘V` (*Move Item Here*), `Ctrl+X`/`Ctrl+C`/`Ctrl+V` elsewhere, `⌘⌫` (macOS) / `Delete` (Windows & Linux) for Move to Trash (while `⌘⌫` on a top-level sidebar root still removes it from the sidebar), `⌘Z` / `Ctrl+Z` for Undo, `F2` for Inline Rename (pre-selecting filename stem before extension), `⇧⌘N` / `Ctrl+Shift+N` for New Folder, and in-tree drag-onto-folder Move (`⌥` / `Ctrl` to Copy).
 - **Non-shifting Undo feedback and rare confirmations:** Reversible operations (Move to Trash, Move, Copy, Rename, New Folder) execute immediately and surface a compact non-shifting Undo notification toast without interrupting flow. Modal confirmation dialogs appear only when an operation is irreversible (OS Trash unavailable on a network share) or requires resolving a destination name collision.

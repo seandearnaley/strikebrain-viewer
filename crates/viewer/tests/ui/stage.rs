@@ -24,6 +24,7 @@ pub(crate) enum Shown {
     Markdown(String),
     Code(String),
     Table(String),
+    Pdf(String),
     Unsupported(String),
 }
 
@@ -44,6 +45,7 @@ pub(crate) fn shown(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<
             .or_else(|| label("stage-image").map(Shown::Image))
             .or_else(|| label("stage-markdown").map(Shown::Markdown))
             .or_else(|| label("table").map(Shown::Table))
+            .or_else(|| label("stage-pdf").map(Shown::Pdf))
             .or_else(|| {
                 window.try_find("stage-code")?;
                 let editor = code_view(window);
@@ -953,7 +955,7 @@ fn a_relative_markdown_link_opens_in_the_same_stage_and_goes_back(cx: &mut TestA
     assert_eq!(shown(cx, handle), Some(Shown::Markdown("start.md".into())));
 }
 
-fn click_first_link(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+pub(crate) fn click_first_link(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let bounds = window.find("stage-markdown").bounds();
@@ -986,6 +988,22 @@ fn a_markdown_heading_is_revealed_and_back_returns_to_the_document_top(cx: &mut 
     assert_eq!(probe(cx, &view).scroll(), 0.);
     dispatch(cx, handle, viewer::keys::GoForward);
     assert!(probe(cx, &view).scroll() > 100.);
+}
+
+#[gpui_kit::test]
+fn a_heading_is_revealed_in_a_document_opened_from_its_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let filler = "Paragraph.\n\n".repeat(120);
+    let source = format!("[Jump to the end](#the-end)\n\n{filler}# The end\n\n{filler}");
+    write(dir.path(), "guide.md", source);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let guide = node(cx, &view, "guide.md");
+    click(cx, handle, row(guide));
+    assert_eq!(shown(cx, handle), Some(Shown::Markdown("guide.md".into())));
+    click_first_link(cx, handle);
+    assert!(probe(cx, &view).scroll() > 100.);
+    dispatch(cx, handle, viewer::keys::GoBack);
+    assert_eq!(probe(cx, &view).scroll(), 0.);
 }
 
 #[gpui_kit::test]

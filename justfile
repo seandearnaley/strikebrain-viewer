@@ -287,6 +287,7 @@ bundle: fetch-llama
     install_name_tool -add_rpath @loader_path/../Frameworks "$app/Contents/MacOS/llama-server"
     cp -a target/llama/b13591/*.dylib "$app/Contents/Frameworks/"
     cp target/llama/b13591/LICENSE "$app/Contents/Resources/LICENSE-llama.cpp"
+    cp crates/viewer/bundle/LICENSE-pdf-resources "$app/Contents/Resources/"
     sed "s/@VERSION@/$version/g" crates/viewer/bundle/Info.plist > "$app/Contents/Info.plist"
     plutil -lint -s "$app/Contents/Info.plist"
     cp brand/Strikebrain-Production-Pack/platform/apple/{Assets.car,AppIcon.icns} "$app/Contents/Resources/"
@@ -375,7 +376,7 @@ linux-packages: fetch-llama
         install -Dm644 "crates/viewer/bundle/$id.desktop" "$1/share/applications/$id.desktop"
         mkdir -p "$1/share/icons"
         cp -R brand/Strikebrain-Production-Pack/platform/linux/hicolor "$1/share/icons/"
-        install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$1/share/doc/strikebrain-viewer"
+        install -Dm644 LICENSE-MIT LICENSE-APACHE crates/viewer/bundle/LICENSE-pdf-resources -t "$1/share/doc/strikebrain-viewer"
         install -Dm644 target/llama/b13591/LICENSE "$1/share/doc/strikebrain-viewer/LICENSE-llama.cpp"
     }
     name="strikebrain-viewer-$version-linux-$(uname -m)"
@@ -440,7 +441,7 @@ windows-packages: fetch-llama
     $stage = Join-Path $out $name
     Remove-Item -Recurse -Force $stage -ErrorAction Ignore
     New-Item -ItemType Directory -Force $stage | Out-Null
-    Copy-Item target\release\strikebrain-viewer.exe, LICENSE-MIT, LICENSE-APACHE $stage
+    Copy-Item target\release\strikebrain-viewer.exe, LICENSE-MIT, LICENSE-APACHE, crates\viewer\bundle\LICENSE-pdf-resources $stage
     $llama = if ($env:LLAMA_DIR) { $env:LLAMA_DIR } else { 'target\llama\b13591' }
     Copy-Item -Recurse $llama (Join-Path $stage 'llama')
     $sign = @()
