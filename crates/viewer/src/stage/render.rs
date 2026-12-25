@@ -5,10 +5,10 @@ use std::path::Path;
 
 use explorer::format_size;
 use gpui_kit::assets::IconName as AssetIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, Entity, Hsla, IntoElement, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, prelude::*, px,
@@ -20,6 +20,7 @@ use crate::keys::{
     STORAGE, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp,
     ShowGallery, StorageFocusFirst, StorageFocusLast, StorageFocusNext, StorageFocusPageDown,
     StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused, StorageParentFolder, ToggleCheck,
+    ToggleTable,
 };
 use crate::state::{Motion, TileMotion};
 use crate::theme::TABULAR_FIGURES;
@@ -56,6 +57,10 @@ impl Stage {
             }
             Content::Code(file) => {
                 let inner = self.text_views.render_code(file.name.clone(), cx);
+                self.wrap_with_text_heatmap(inner, cx)
+            }
+            Content::Table(file) => {
+                let inner = self.table.render(file.name.clone());
                 self.wrap_with_text_heatmap(inner, cx)
             }
             Content::Unsupported { name, size } => {
@@ -112,12 +117,53 @@ impl Stage {
             .child(h_flex().flex_1().justify_end().children(back))
             .children(position)
             .child(
-                h_flex().flex_1().children(
-                    self.asked
-                        .check
-                        .map(|selected| select_file(&cx.entity(), selected, window)),
-                ),
+                h_flex()
+                    .flex_1()
+                    .children(
+                        self.asked
+                            .check
+                            .map(|selected| select_file(&cx.entity(), selected, window)),
+                    )
+                    .children(self.render_table_switch(cx)),
             )
+    }
+
+    fn render_table_switch(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let as_table = self.shows_table()?;
+        let size = as_table.then(|| {
+            let size = self.table.size_label(cx);
+            div()
+                .id("stage-table-size")
+                .test_support()
+                .role(Role::Label)
+                .aria_label(size.clone())
+                .font_features(TABULAR_FIGURES.clone())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(size)
+        });
+        let button = |id, label: &'static str, selected| {
+            let stage = self.focus_handle.clone();
+            Button::new(id)
+                .label(label)
+                .tooltip(format!("{label} (T)"))
+                .accessibility_label(label)
+                .selected(selected)
+                .when(!selected, |button| {
+                    button.on_click(move |_, window, cx| {
+                        stage.dispatch_action(&ToggleTable, window, cx);
+                    })
+                })
+        };
+        Some(
+            h_flex().ml_auto().pr_2().gap_3().children(size).child(
+                ButtonGroup::new("stage-table-switch")
+                    .xsmall()
+                    .compact()
+                    .child(button("stage-as-table", "Table", as_table))
+                    .child(button("stage-as-text", "Text", !as_table)),
+            ),
+        )
     }
 
     fn render_presented_check(
@@ -224,6 +270,11 @@ impl Stage {
                     self.text_views.jump_to_code_byte(offset, cx);
                 }
             }
+            Content::Table(_) => {
+                if let Some(offset) = byte_offset {
+                    self.table.jump_to_byte(offset, cx);
+                }
+            }
             Content::Markdown(_) => {
                 self.text_views.scroll_markdown_fraction(start_frac, cx);
             }
@@ -315,6 +366,7 @@ impl Stage {
             .on_action(cx.listener(Self::present))
             .on_action(cx.listener(Self::leave_presentation))
             .on_action(cx.listener(|this, _: &ToggleCheck, _, cx| this.toggle_check(cx)))
+            .on_action(cx.listener(Self::toggle_table))
             .on_action(cx.listener(Self::atlas_dismiss))
             .on_action(cx.listener(Self::toggle_audio_loop))
             .on_action(cx.listener(Self::toggle_audio_mute))
@@ -428,7 +480,7 @@ impl Render for Stage {
         } else {
             self.render_content(window, cx)
         };
-        let bar = (!compare && !self.has_image_hud(cx) && self.asked.has_bar())
+        let bar = (!compare && !self.has_image_hud(cx) && self.has_bar())
             .then(|| self.render_bar(window, cx));
         let presented_check = self.render_presented_check(window, cx);
         let theme = cx.theme();

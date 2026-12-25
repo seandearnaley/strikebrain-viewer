@@ -84,7 +84,10 @@ impl Stage {
         !self.asked.presenting
             && self.asked.mode == super::StageMode::File
             && self.asked.folder.is_none()
-            && matches!(self.content, Content::Code(_) | Content::Markdown(_))
+            && matches!(
+                self.content,
+                Content::Code(_) | Content::Table(_) | Content::Markdown(_)
+            )
     }
 
     /// Opens or re-focuses the floating in-file Find bar for the open document.
@@ -118,6 +121,7 @@ impl Stage {
         self.find.markdown_synced = None;
         if was_open || had_jump {
             self.text_views.close_code_search(cx);
+            self.table.close_find(cx);
             self.text_views.clear_markdown_highlights(cx);
             if focus_stage {
                 window.focus(&self.focus_handle, cx);
@@ -142,6 +146,7 @@ impl Stage {
                 self.text_views
                     .set_code_search(&query, case_insensitive, scroll, cx);
             }
+            Content::Table(_) => self.table.find(&query, case_insensitive, scroll, cx),
             Content::Markdown(_) => {
                 self.find.markdown_synced = None;
                 self.apply_markdown_find(&query, case_insensitive, scroll, cx);
@@ -242,6 +247,7 @@ impl Stage {
             Content::Code(_) => {
                 self.text_views.step_code_search(forward, cx);
             }
+            Content::Table(_) => self.table.step_find(forward, cx),
             Content::Markdown(_) => {
                 let len = self.find.markdown_matches.len();
                 if len == 0 {
@@ -273,6 +279,7 @@ impl Stage {
     fn find_counts(&self, cx: &App) -> (usize, usize) {
         match &self.content {
             Content::Code(_) => self.text_views.code_search_counts(cx),
+            Content::Table(_) => self.table.find_counts(cx),
             Content::Markdown(_) => {
                 let total = self.find.markdown_matches.len();
                 let current = if total == 0 {
@@ -314,6 +321,12 @@ impl Stage {
                         }
                     });
                 }
+            }
+            Content::Table(file) if file.path.as_ref() == pending.path.as_path() => {
+                self.state.update(cx, |s, _| {
+                    let _ = s.take_pending_match();
+                });
+                self.table.jump_to_byte(pending.snippet.byte_offset, cx);
             }
             Content::Markdown(file) if file.path.as_ref() == pending.path.as_path() => {
                 let rendered = self.text_views.markdown.read(cx).rendered_text();
