@@ -1071,6 +1071,11 @@ impl StorageView {
     }
 
     /// Path acted on by `Reveal` (`⌘⇧R`) and `Copy Path` (`⌘⌥C`) while Storage holds focus.
+    pub(crate) fn current_dir(&self) -> Option<PathBuf> {
+        let report = self.report()?;
+        Some(report.abs_path(self.selected))
+    }
+
     pub(crate) fn pointed_path(&self) -> Option<PathBuf> {
         let report = self.report()?;
         if self.tab == StorageTab::Duplicates {

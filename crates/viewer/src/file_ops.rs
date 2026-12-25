@@ -8,9 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[expect(unused_imports, reason = "wired to AppState and UI in STR-138")]
 pub(crate) use history::{TrashedEntry, UndoEntry, UndoOutcome, UndoStack};
-#[expect(unused_imports, reason = "wired to AppState and UI in STR-138")]
 pub(crate) use platform::{copy_path, move_path, write_os_clipboard_files};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

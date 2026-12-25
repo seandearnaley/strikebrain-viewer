@@ -1,0 +1,1042 @@
+use std::path::{Path, PathBuf};
+
+use explorer::{Check, Kind};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogEntrance, DialogFooter};
+use gpui_kit::component::input::{Copy, Cut, Input, InputEvent, InputState, Paste, Undo};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, v_flex};
+use gpui_kit::{
+    Anchor, App, AppContext as _, ClipboardEntry, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, TestSupportExt as _,
+    WeakEntity, Window, div, prelude::*, px,
+};
+
+use crate::explorer_panel::grouped;
+use crate::file_ops::{
+    self, ConflictPolicy, FileClipboardOp, FileOpError, TrashBackend, UndoEntry, display_name,
+    stem_selection_end, validate_entry_name,
+};
+use crate::keys::{MoveHere, MoveToTrash, NewFolder, RenameItem};
+use crate::stage::Stage;
+use crate::state::{AppState, FileOpRequest, StageView};
+
+use super::{AppView, Pane};
+
+struct FileOpToast;
+
+type RenameSubmitFn = Box<dyn Fn(String, &mut Window, &mut App)>;
+
+struct RenameDialogView {
+    input: Entity<InputState>,
+    error: Option<SharedString>,
+    on_submit: RenameSubmitFn,
+    _sub: Subscription,
+}
+
+impl RenameDialogView {
+    fn new(
+        initial_name: String,
+        is_dir: bool,
+        on_submit: impl Fn(String, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let stem_end = stem_selection_end(&initial_name, is_dir);
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).default_value(initial_name);
+            state.focus(window, cx);
+            state.set_selections(vec![(0..stem_end, false)], cx);
+            state
+        });
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    InputEvent::Change => {
+                        if this.error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            );
+        Self {
+            input,
+            error: None,
+            on_submit: Box::new(on_submit),
+            _sub: sub,
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value().to_string();
+        match validate_entry_name(&value) {
+            Ok(valid) => {
+                let name = valid.to_owned();
+                window.close_dialog(cx);
+                (self.on_submit)(name, window, cx);
+            }
+            Err(err) => {
+                self.error = Some(err.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for RenameDialogView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = self.error.clone();
+        let danger = cx.theme().danger;
+        v_flex()
+            .id("rename-dialog-body")
+            .test_support()
+            .gap_2()
+            .child(Input::new(&self.input).id("rename-input"))
+            .when_some(error, |col, msg| {
+                col.child(
+                    div()
+                        .id("rename-error")
+                        .test_support()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(msg),
+                )
+            })
+    }
+}
+
+impl AppView {
+    pub(super) fn bind_file_op_actions<E: InteractiveElement>(el: E, cx: &Context<Self>) -> E {
+        el.on_action(cx.listener(Self::action_file_copy))
+            .on_action(cx.listener(Self::action_file_cut))
+            .on_action(cx.listener(Self::action_file_paste))
+            .on_action(cx.listener(Self::action_move_here))
+            .on_action(cx.listener(Self::action_move_to_trash))
+            .on_action(cx.listener(Self::action_file_undo))
+            .on_action(cx.listener(Self::action_rename_item))
+            .on_action(cx.listener(Self::action_new_folder))
+    }
+
+    pub(super) fn handle_file_op_request(
+        &mut self,
+        request: &FileOpRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match request {
+            FileOpRequest::Copy(paths) => self.copy_paths_to_clipboard(paths, cx),
+            FileOpRequest::Cut(paths) => self.cut_paths_to_clipboard(paths, cx),
+            FileOpRequest::Paste {
+                dest_dir,
+                force_move,
+            } => self.paste_into(dest_dir.clone(), *force_move, window, cx),
+            FileOpRequest::Trash(paths) => self.start_trash(paths.clone(), window, cx),
+            FileOpRequest::Rename(path) => Self::open_rename_dialog(path, window, cx),
+            FileOpRequest::NewFolder(parent) => {
+                Self::create_new_folder(parent.clone(), window, cx);
+            }
+        }
+    }
+
+    fn action_file_copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        let targets = self.action_targets(true, window, cx);
+        if !targets.is_empty() {
+            self.copy_paths_to_clipboard(&targets, cx);
+        }
+    }
+
+    fn action_file_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        let targets = self.action_targets(false, window, cx);
+        if !targets.is_empty() {
+            self.cut_paths_to_clipboard(&targets, cx);
+        }
+    }
+
+    fn action_file_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        if let Some(dest) = self.paste_destination(window, cx) {
+            self.paste_into(dest, false, window, cx);
+        }
+    }
+
+    fn action_move_here(&mut self, _: &MoveHere, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        if let Some(dest) = self.paste_destination(window, cx) {
+            self.paste_into(dest, true, window, cx);
+        }
+    }
+
+    fn action_move_to_trash(
+        &mut self,
+        _: &MoveToTrash,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        if self.focused_pane(window, cx) == Some(Pane::Tree) {
+            let remove_root = {
+                let state = self.state.read(cx);
+                state
+                    .focus()
+                    .is_some_and(|focus| state.is_folder_row(focus))
+            };
+            if remove_root {
+                self.state.update(cx, AppState::remove_focus_folder);
+                return;
+            }
+        }
+        let targets = self.action_targets(false, window, cx);
+        if !targets.is_empty() {
+            self.start_trash(targets, window, cx);
+        }
+    }
+
+    fn action_file_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        self.run_file_undo(window, cx);
+    }
+
+    fn action_rename_item(&mut self, _: &RenameItem, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        let Some(path) = self.single_non_root_target(window, cx) else {
+            return;
+        };
+        Self::open_rename_dialog(&path, window, cx);
+    }
+
+    fn action_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::editing_text_or_dialog(window, cx) {
+            return;
+        }
+        let Some(parent) = self.paste_destination(window, cx) else {
+            return;
+        };
+        Self::create_new_folder(parent, window, cx);
+    }
+
+    fn editing_text_or_dialog(window: &mut Window, cx: &mut App) -> bool {
+        window.has_active_dialog(cx)
+            || window
+                .focused_input(cx)
+                .is_some_and(|input| input.as_editor().is_none())
+    }
+
+    fn action_targets(&self, allow_top_level: bool, window: &Window, cx: &App) -> Vec<PathBuf> {
+        let state = self.state.read(cx);
+        let pane = self.focused_pane(window, cx);
+        let raw = match pane {
+            Some(Pane::Tree) => Self::tree_targets(state, allow_top_level),
+            Some(Pane::Stage) => self.stage_targets(state, allow_top_level, cx),
+            Some(Pane::Filter) | None => Vec::new(),
+        };
+        raw.into_iter()
+            .filter(|path| {
+                path.is_absolute() && (allow_top_level || !state.is_top_level_path(path))
+            })
+            .collect()
+    }
+
+    fn tree_targets(state: &AppState, allow_top_level: bool) -> Vec<PathBuf> {
+        let Some(explorer) = state.explorer() else {
+            return Vec::new();
+        };
+        let tree = explorer.tree();
+        let Some(focus) = state.focus() else {
+            return Vec::new();
+        };
+        let Some(id) = tree.node(focus) else {
+            return Vec::new();
+        };
+        if state.selected_count() > 0 && explorer.check(id) == Check::On {
+            let selected = state.selected_paths();
+            if !selected.is_empty() {
+                return selected;
+            }
+        }
+        if !allow_top_level && state.is_folder_row(focus) {
+            return Vec::new();
+        }
+        vec![tree.abs_path(id)]
+    }
+
+    fn stage_targets(&self, state: &AppState, allow_top_level: bool, cx: &App) -> Vec<PathBuf> {
+        let pane_stage = self.stage.read(cx);
+        if state.shows_search() {
+            return pane_stage
+                .search()
+                .read(cx)
+                .selected_path()
+                .into_iter()
+                .collect();
+        }
+        if let Some(path) = pane_stage
+            .storage_pointed(cx)
+            .or_else(|| pane_stage.atlas_pointed(cx))
+        {
+            return vec![path];
+        }
+        if state.stage_view() == StageView::Folder
+            && let Some(node) = pane_stage.gallery_pointed(cx)
+            && let Some(explorer) = state.explorer()
+            && let Some(id) = explorer.tree().node(node)
+        {
+            if state.selected_count() > 0 && explorer.check(id) == Check::On {
+                let selected = state.selected_paths();
+                if !selected.is_empty() {
+                    return selected;
+                }
+            }
+            return vec![explorer.tree().abs_path(id)];
+        }
+        if state.shows_gallery()
+            && let Some(node) = pane_stage.gallery_pointed(cx)
+            && let Some(explorer) = state.explorer()
+            && let Some(id) = explorer.tree().node(node)
+        {
+            return vec![explorer.tree().abs_path(id)];
+        }
+        let Some(path) = state.pointed(true) else {
+            return Vec::new();
+        };
+        if !allow_top_level && state.is_top_level_path(&path) {
+            return Vec::new();
+        }
+        vec![path]
+    }
+
+    fn single_non_root_target(&self, window: &Window, cx: &App) -> Option<PathBuf> {
+        let state = self.state.read(cx);
+        let path = match self.focused_pane(window, cx) {
+            Some(Pane::Stage) => {
+                let pane_stage = self.stage.read(cx);
+                if state.shows_search() {
+                    pane_stage.search().read(cx).selected_path()
+                } else if let Some(path) = pane_stage
+                    .storage_pointed(cx)
+                    .or_else(|| pane_stage.atlas_pointed(cx))
+                {
+                    Some(path)
+                } else if let Some(node) = pane_stage.gallery_pointed(cx) {
+                    let tree = state.explorer()?.tree();
+                    Some(tree.abs_path(tree.node(node)?))
+                } else {
+                    state.pointed(true)
+                }
+            }
+            Some(Pane::Tree) => {
+                let focus = state.focus()?;
+                if state.is_folder_row(focus) {
+                    return None;
+                }
+                let tree = state.explorer()?.tree();
+                Some(tree.abs_path(tree.node(focus)?))
+            }
+            Some(Pane::Filter) | None => None,
+        }?;
+        (path.is_absolute() && !state.is_top_level_path(&path)).then_some(path)
+    }
+
+    fn paste_destination(&self, window: &Window, cx: &App) -> Option<PathBuf> {
+        let state = self.state.read(cx);
+        let candidate = match self.focused_pane(window, cx) {
+            Some(Pane::Stage) => {
+                let pane_stage = self.stage.read(cx);
+                if let Some(dir) = pane_stage.storage_current_dir(cx) {
+                    Some(dir)
+                } else if state.stage_view() == StageView::Folder {
+                    let (explorer, id) = state.current_node()?;
+                    Some(explorer.tree().abs_path(id))
+                } else if state.shows_gallery() {
+                    let node = pane_stage.gallery_pointed(cx)?;
+                    let tree = state.explorer()?.tree();
+                    let path = tree.abs_path(tree.node(node)?);
+                    path.parent().map(Path::to_path_buf)
+                } else {
+                    let path = state.pointed(true)?;
+                    directory_of(&path)
+                }
+            }
+            Some(Pane::Tree) => {
+                let explorer = state.explorer()?;
+                let tree = explorer.tree();
+                let id = tree.node(state.focus()?)?;
+                let path = tree.abs_path(id);
+                if tree.kind(id) == Kind::Dir {
+                    Some(path)
+                } else {
+                    path.parent().map(Path::to_path_buf)
+                }
+            }
+            Some(Pane::Filter) | None => None,
+        }?;
+        (candidate.is_absolute() && candidate.is_dir()).then_some(candidate)
+    }
+
+    fn copy_paths_to_clipboard(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let _set = state.set_file_clipboard(FileClipboardOp::Copy, paths, cx);
+        });
+    }
+
+    fn cut_paths_to_clipboard(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let non_roots: Vec<PathBuf> = {
+            let state = self.state.read(cx);
+            paths
+                .iter()
+                .filter(|path| path.is_absolute() && !state.is_top_level_path(path))
+                .cloned()
+                .collect()
+        };
+        if non_roots.is_empty() {
+            return;
+        }
+        self.state.update(cx, |state, cx| {
+            let _set = state.set_file_clipboard(FileClipboardOp::Cut, &non_roots, cx);
+        });
+    }
+
+    fn resolve_clipboard_sources(&self, cx: &App) -> Option<(Vec<PathBuf>, bool, bool)> {
+        let external = external_clipboard_paths(cx);
+        let in_app = self.state.read(cx).file_clipboard().cloned();
+        if let Some(clip) = &in_app
+            && clip.op == FileClipboardOp::Cut
+        {
+            if let Some(ext) = external
+                && ext != clip.paths
+            {
+                return Some((ext, false, false));
+            }
+            return Some((clip.paths.clone(), true, true));
+        }
+        if let Some(ext) = external {
+            let from_in_app = in_app.as_ref().is_some_and(|clip| clip.paths == ext);
+            return Some((ext, false, from_in_app));
+        }
+        in_app.map(|clip| (clip.paths, clip.op == FileClipboardOp::Cut, true))
+    }
+
+    fn paste_into(
+        &mut self,
+        dest_dir: PathBuf,
+        force_move: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((sources, was_cut, clear_clipboard)) = self.resolve_clipboard_sources(cx) else {
+            return;
+        };
+        if sources.is_empty() {
+            return;
+        }
+        let is_move = force_move || was_cut;
+        let clear_after = is_move && clear_clipboard;
+        Self::start_transfer(sources, dest_dir, is_move, clear_after, window, cx);
+    }
+
+    fn start_transfer(
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        clear_clipboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let check_sources = sources.clone();
+        let check_dest = dest_dir.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let conflicts = cx
+                .background_spawn(async move {
+                    file_ops::detect_conflicts(&check_sources, &check_dest, is_move)
+                })
+                .await;
+            let _alive = this.update_in(cx, |this, window, cx| {
+                if conflicts.is_empty() {
+                    this.execute_transfer(
+                        sources,
+                        dest_dir,
+                        is_move,
+                        ConflictPolicy::Fail,
+                        clear_clipboard,
+                        window,
+                        cx,
+                    );
+                } else {
+                    Self::open_conflict_dialog(
+                        sources,
+                        dest_dir,
+                        &conflicts,
+                        is_move,
+                        clear_clipboard,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_conflict_dialog(
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        conflicts: &[PathBuf],
+        is_move: bool,
+        clear_clipboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dest_name = display_name(&dest_dir);
+        let body: SharedString = if conflicts.len() == 1 {
+            format!(
+                "'{}' already exists in '{dest_name}'.",
+                display_name(&conflicts[0])
+            )
+            .into()
+        } else {
+            format!(
+                "{} items already exist in '{dest_name}'.",
+                grouped(conflicts.len())
+            )
+            .into()
+        };
+        let multi = sources.len() > 1;
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let mut footer = DialogFooter::new().child(
+                Button::new("conflict-cancel")
+                    .small()
+                    .label("Cancel")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            );
+            if multi {
+                footer = footer.child(
+                    conflict_action_button(
+                        "conflict-skip",
+                        "Skip",
+                        ConflictPolicy::Skip,
+                        &view,
+                        &sources,
+                        &dest_dir,
+                        is_move,
+                        clear_clipboard,
+                    )
+                    .outline(),
+                );
+            }
+            footer = footer
+                .child(
+                    conflict_action_button(
+                        "conflict-keep-both",
+                        "Keep Both",
+                        ConflictPolicy::KeepBoth,
+                        &view,
+                        &sources,
+                        &dest_dir,
+                        is_move,
+                        clear_clipboard,
+                    )
+                    .outline(),
+                )
+                .child(
+                    conflict_action_button(
+                        "conflict-replace",
+                        "Replace",
+                        ConflictPolicy::Replace,
+                        &view,
+                        &sources,
+                        &dest_dir,
+                        is_move,
+                        clear_clipboard,
+                    )
+                    .danger(),
+                );
+            dialog
+                .title("Name Conflict")
+                .width(px(420.))
+                .centered()
+                .entrance(DialogEntrance::None)
+                .child(
+                    div()
+                        .id("conflict-description")
+                        .test_support()
+                        .text_sm()
+                        .child(body.clone()),
+                )
+                .footer(footer)
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "transfer execution carries source list, destination, mode, policy, and clipboard cleanup flag"
+    )]
+    fn execute_transfer(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        policy: ConflictPolicy,
+        clear_clipboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_move {
+            self.stage
+                .update(cx, |stage, cx| stage.release_handles_for(&sources, cx));
+        }
+        let dest_for_msg = dest_dir.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    if is_move {
+                        file_ops::move_entries(&sources, &dest_dir, policy).map(|res| {
+                            let mut affected = Vec::with_capacity(res.moved.len() * 2 + 1);
+                            let focus = res.moved.first().map(|(_, to)| to.clone());
+                            for (from, to) in &res.moved {
+                                affected.push(from.clone());
+                                affected.push(to.clone());
+                            }
+                            affected.push(dest_dir);
+                            let count = res.moved.len();
+                            (affected, focus, res.undo, count)
+                        })
+                    } else {
+                        file_ops::copy_entries(&sources, &dest_dir, policy).map(|res| {
+                            let focus = res.created.first().cloned();
+                            let count = res.created.len();
+                            let mut affected = res.created;
+                            affected.push(dest_dir);
+                            (affected, focus, res.undo, count)
+                        })
+                    }
+                })
+                .await;
+            let _alive = this.update_in(cx, |this, window, cx| match outcome {
+                Ok((affected, focus, undo, count)) => {
+                    if clear_clipboard {
+                        this.state.update(cx, AppState::clear_file_clipboard);
+                    }
+                    let undo_tip = undo.as_ref().map(UndoEntry::label);
+                    if let Some(entry) = undo {
+                        this.state
+                            .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+                    }
+                    if count > 0 {
+                        this.after_disk_change(&affected, focus, cx);
+                        let verb = if is_move { "Moved" } else { "Copied" };
+                        let message = format!(
+                            "{verb} {} to '{}'",
+                            item_count_label(count),
+                            display_name(&dest_for_msg)
+                        );
+                        Self::push_undo_toast(message, undo_tip, window, cx);
+                    }
+                }
+                Err(err) => push_error_toast(&err, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn start_trash(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.stage
+            .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
+        let backend: TrashBackend = self.state.read(cx).trash_backend().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { file_ops::trash_entries(&paths, &backend) })
+                .await;
+            let _alive = this.update_in(cx, |this, window, cx| match result {
+                Ok(outcome) => {
+                    let count = outcome.entries.len();
+                    let affected: Vec<PathBuf> =
+                        outcome.entries.iter().map(|e| e.original.clone()).collect();
+                    let single_name =
+                        (count == 1).then(|| display_name(&outcome.entries[0].original));
+                    let undo_tip = outcome.undo.as_ref().map(UndoEntry::label);
+                    if let Some(entry) = outcome.undo {
+                        this.state
+                            .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+                    }
+                    if count > 0 {
+                        this.after_disk_change(&affected, None, cx);
+                        let message = match single_name {
+                            Some(name) => format!("Moved '{name}' to Trash"),
+                            None => format!("Moved {} to Trash", item_count_label(count)),
+                        };
+                        Self::push_undo_toast(message, undo_tip, window, cx);
+                    }
+                }
+                Err(FileOpError::TrashUnavailable { paths, .. }) => {
+                    Self::open_permanent_delete_dialog(paths, window, cx);
+                }
+                Err(err) => push_error_toast(&err, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_permanent_delete_dialog(
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = paths.len();
+        let description: SharedString = if count == 1 {
+            format!(
+                "Trash is unavailable for '{}'. Deleting it permanently cannot be undone.",
+                display_name(&paths[0])
+            )
+            .into()
+        } else {
+            format!(
+                "Trash is unavailable for {}. Deleting them permanently cannot be undone.",
+                item_count_label(count)
+            )
+            .into()
+        };
+        let view = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let paths = paths.clone();
+            alert
+                .confirm()
+                .centered()
+                .entrance(DialogEntrance::None)
+                .title("Delete Permanently?")
+                .description(description.clone())
+                .ok_text("Delete Permanently")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, window, cx| {
+                    let _alive = view.update(cx, |this, cx| {
+                        this.execute_permanent_delete(paths.clone(), window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn execute_permanent_delete(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stage
+            .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { file_ops::delete_permanently(&paths) })
+                .await;
+            let _alive = this.update_in(cx, |this, window, cx| match result {
+                Ok(deleted) => {
+                    if !deleted.is_empty() {
+                        this.after_disk_change(&deleted, None, cx);
+                        let msg = if deleted.len() == 1 {
+                            format!("Deleted '{}'", display_name(&deleted[0]))
+                        } else {
+                            format!("Deleted {}", item_count_label(deleted.len()))
+                        };
+                        Self::push_undo_toast(msg, None, window, cx);
+                    }
+                }
+                Err(err) => push_error_toast(&err, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_rename_dialog(path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let initial_name = display_name(path);
+        let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir());
+        let view = cx.weak_entity();
+        let target = path.to_path_buf();
+        let body = cx.new(|cx| {
+            RenameDialogView::new(
+                initial_name,
+                is_dir,
+                move |new_name, window, cx| {
+                    let _alive = view.update(cx, |this, cx| {
+                        this.execute_rename(target.clone(), new_name, window, cx);
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        let submit_body = body.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let submit_body = submit_body.clone();
+            dialog
+                .title("Rename")
+                .width(px(360.))
+                .centered()
+                .entrance(DialogEntrance::None)
+                .child(body.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("rename-cancel")
+                                .small()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("rename-confirm")
+                                .small()
+                                .primary()
+                                .label("Rename")
+                                .on_click(move |_, window, cx| {
+                                    submit_body.update(cx, |body, cx| body.submit(window, cx));
+                                }),
+                        ),
+                )
+        });
+    }
+
+    pub(super) fn execute_rename(
+        &mut self,
+        path: PathBuf,
+        new_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stage.update(cx, |stage, cx| {
+            stage.release_handles_for(std::slice::from_ref(&path), cx);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { file_ops::rename_entry(&path, &new_name) })
+                .await;
+            let _alive = this.update_in(cx, |this, window, cx| match result {
+                Ok(outcome) => {
+                    if outcome.from != outcome.to {
+                        let renamed_to = display_name(&outcome.to);
+                        let affected = vec![outcome.from, outcome.to.clone()];
+                        let undo_tip = Some(outcome.undo.label());
+                        this.state
+                            .update(cx, |state, cx| state.push_undo_entry(outcome.undo, cx));
+                        this.after_disk_change(&affected, Some(outcome.to), cx);
+                        Self::push_undo_toast(
+                            format!("Renamed to '{renamed_to}'"),
+                            undo_tip,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => push_error_toast(&err, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn create_new_folder(parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let name = file_ops::unique_new_folder_name(&parent, "Untitled Folder");
+                    file_ops::create_folder(&parent, &name)
+                })
+                .await;
+            let _alive = this.update_in(cx, |this, window, cx| match result {
+                Ok((created, undo)) => {
+                    let name = display_name(&created);
+                    let affected = vec![created.clone()];
+                    let undo_tip = Some(undo.label());
+                    this.state
+                        .update(cx, |state, cx| state.push_undo_entry(undo, cx));
+                    this.after_disk_change(&affected, Some(created), cx);
+                    Self::push_undo_toast(format!("Created '{name}'"), undo_tip, window, cx);
+                }
+                Err(err) => push_error_toast(&err, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn run_file_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.state.update(cx, AppState::pop_undo_entry) else {
+            return;
+        };
+        let release = undo_paths_to_release(&entry);
+        if !release.is_empty() {
+            self.stage
+                .update(cx, |stage, cx| stage.release_handles_for(&release, cx));
+        }
+        let backend = self.state.read(cx).trash_backend().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { file_ops::undo_entry(entry, &backend) })
+                .await;
+            let _alive = this.update_in(cx, |this, window, cx| match result {
+                Ok(outcome) => {
+                    this.after_disk_change(&outcome.affected_paths, outcome.focus_path, cx);
+                    let next_tip = this.state.read(cx).undo_file_op_label();
+                    Self::push_undo_toast(outcome.summary, next_tip.filter(|_| false), window, cx);
+                }
+                Err(err) => push_error_toast(&err, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn after_disk_change(
+        &mut self,
+        affected: &[PathBuf],
+        focus_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, |state, cx| {
+            state.refresh_affected_paths(affected, focus_path, cx);
+        });
+        self.stage.update(cx, Stage::refresh_storage);
+    }
+
+    fn push_undo_toast(
+        message: String,
+        undo_tooltip: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut note = Notification::new()
+            .id::<FileOpToast>()
+            .placement(Anchor::BottomRight)
+            .message(message);
+        if let Some(tip) = undo_tooltip {
+            let view: WeakEntity<Self> = cx.weak_entity();
+            note = note
+                .action(move |_, _, cx| {
+                    let view = view.clone();
+                    Button::new("file-op-undo")
+                        .outline()
+                        .label("Undo")
+                        .tooltip(tip.clone())
+                        .on_click(cx.listener(move |toast, _, window, cx| {
+                            toast.dismiss(window, cx);
+                            let _alive = view.update(cx, |this, cx| {
+                                this.run_file_undo(window, cx);
+                            });
+                        }))
+                })
+                .autohide(true);
+        }
+        window.push_notification(note, cx);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "conflict button captures id, label, policy, view handle, and transfer parameters"
+)]
+fn conflict_action_button(
+    id: &'static str,
+    label: &'static str,
+    policy: ConflictPolicy,
+    view: &WeakEntity<AppView>,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    is_move: bool,
+    clear_clipboard: bool,
+) -> Button {
+    let view = view.clone();
+    let sources = sources.to_vec();
+    let dest_dir = dest_dir.to_path_buf();
+    Button::new(id)
+        .small()
+        .label(label)
+        .on_click(move |_, window, cx| {
+            window.close_dialog(cx);
+            let _alive = view.update(cx, |this, cx| {
+                this.execute_transfer(
+                    sources.clone(),
+                    dest_dir.clone(),
+                    is_move,
+                    policy,
+                    clear_clipboard,
+                    window,
+                    cx,
+                );
+            });
+        })
+}
+
+fn push_error_toast(err: &FileOpError, window: &mut Window, cx: &mut App) {
+    window.push_notification(
+        Notification::warning(err.to_string())
+            .id::<FileOpToast>()
+            .placement(Anchor::BottomRight),
+        cx,
+    );
+}
+
+fn external_clipboard_paths(cx: &App) -> Option<Vec<PathBuf>> {
+    let item = cx.read_from_clipboard()?;
+    let paths: Vec<PathBuf> = item
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths(ext) => Some(ext.paths().iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|path| path.is_absolute())
+        .collect();
+    (!paths.is_empty()).then_some(paths)
+}
+
+fn directory_of(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        Some(path.to_path_buf())
+    } else {
+        path.parent().map(Path::to_path_buf)
+    }
+}
+
+fn item_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{} items", grouped(count))
+    }
+}
+
+fn undo_paths_to_release(entry: &UndoEntry) -> Vec<PathBuf> {
+    match entry {
+        UndoEntry::Moved { pairs } => pairs.iter().map(|(_, current)| current.clone()).collect(),
+        UndoEntry::Renamed { to, .. } => vec![to.clone()],
+        UndoEntry::Copied { created } => created.clone(),
+        UndoEntry::CreatedFolder { path } => vec![path.clone()],
+        UndoEntry::Trashed { .. } => Vec::new(),
+    }
+}

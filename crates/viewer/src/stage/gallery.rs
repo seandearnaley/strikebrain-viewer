@@ -895,6 +895,17 @@ impl Gallery {
         }
     }
 
+    pub(crate) fn pointed_node(&self, cx: &App) -> Option<HeldNode> {
+        let state = self.state.read(cx);
+        if let Some(folder) = &self.folder {
+            let explorer = state.explorer()?;
+            let id = folder.entries(explorer).get(folder.focused()?)?;
+            Some(explorer.tree().hold(id))
+        } else {
+            state.tile()
+        }
+    }
+
     pub(super) fn open_focused(&mut self, cx: &mut Context<Self>) {
         // Never a file folded behind its stack: the one the stack shows.
         let shown = self
@@ -1228,6 +1239,7 @@ impl Gallery {
             this.hover(ix, Arc::clone(&hover_path), is_video, *entered, window, cx);
         }))
         .current(state.current() == Some(node) || (folder.is_some() && focus == Some(node)))
+        .cut(state.is_path_cut(&path))
         .focus(match (focus == Some(node), ring) {
             (false, _) => Focus::Elsewhere,
             (true, false) => Focus::Here,

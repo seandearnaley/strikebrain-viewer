@@ -80,6 +80,7 @@ impl UndoStack {
         self.entries.pop_back()
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn can_undo(&self) -> bool {
         !self.entries.is_empty()

@@ -17,9 +17,9 @@ use gpui_kit::{App, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Windo
 use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
     CloseWindow, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView, FolderGalleryView,
-    FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers, Minimize, Quit,
-    Refresh, Reveal, ShowAll, StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored,
-    ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers, Minimize, MoveHere,
+    MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal, ShowAll, StartPresenting,
+    ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -70,6 +70,10 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
         ]),
         Menu::new("File").items([
             MenuItem::action("Add Folder…", AddFolder),
+            MenuItem::action("New Folder", NewFolder),
+            MenuItem::separator(),
+            MenuItem::action("Rename…", RenameItem),
+            MenuItem::action("Move to Trash", MoveToTrash),
             MenuItem::separator(),
             MenuItem::action(REVEAL, Reveal),
             MenuItem::action("Copy Path", CopyPath),
@@ -85,6 +89,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::os_action("Cut", Cut, OsAction::Cut),
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::action("Move Item Here", MoveHere),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
             MenuItem::separator(),
             MenuItem::action("Find in File…", FindInFile),
@@ -247,6 +252,10 @@ mod tests {
             items(1),
             [
                 "Add Folder…",
+                "New Folder",
+                "-",
+                "Rename…",
+                "Move to Trash",
                 "-",
                 super::REVEAL,
                 "Copy Path",
@@ -263,6 +272,7 @@ mod tests {
                 "Cut",
                 "Copy",
                 "Paste",
+                "Move Item Here",
                 "Select All",
                 "-",
                 "Find in File…",

@@ -16,6 +16,7 @@
 
 mod browse;
 mod checks;
+mod file_ops;
 mod filter;
 mod folders;
 mod gallery;
@@ -33,7 +34,9 @@ use explorer::{Explorer, HeldNode, IdMap, KindFilter, NodeId, Sort, Tree};
 use gpui_kit::component::history::History;
 use gpui_kit::{Context, EventEmitter, Result, Task};
 
+use crate::file_ops::{ClipboardBackend, FileClipboard, TrashBackend, UndoStack};
 use crate::persist::{SavedConcept, SavedSmartView, SavedView};
+pub(crate) use file_ops::FileOpRequest;
 use folders::{AskedFiles, Folder, PendingOpens, Places};
 pub use gallery::{
     FolderLayout, StageView, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
@@ -82,6 +85,8 @@ pub struct StateOptions {
     pub smart_views: Vec<SavedSmartView>,
     /// Saved Personal Concepts restored into the sidebar (`STR-106`).
     pub concepts: Vec<SavedConcept>,
+    pub trash_backend: TrashBackend,
+    pub clipboard_backend: ClipboardBackend,
 }
 
 /// Where the folders' scans stand.
@@ -301,6 +306,11 @@ pub struct AppState {
     /// there are: a probe the tree view hands over, so a change of folders
     /// can keep that row at the top, and a save can name it.
     top_row: Option<TopRowProbe>,
+    file_clipboard: Option<FileClipboard>,
+    undo_stack: UndoStack,
+    trash_backend: TrashBackend,
+    clipboard_backend: ClipboardBackend,
+    pending_focus_path: Option<PathBuf>,
 }
 
 /// See [`AppState::probe_top_row`].
@@ -401,6 +411,11 @@ impl AppState {
                 quiet: options.quiet,
             }),
             top_row: None,
+            file_clipboard: None,
+            undo_stack: UndoStack::default(),
+            trash_backend: options.trash_backend,
+            clipboard_backend: options.clipboard_backend,
+            pending_focus_path: None,
         };
         // The filter and the rules apply to the first scans already.
         let waiting = options.view.map(|view| state.take_view(view));

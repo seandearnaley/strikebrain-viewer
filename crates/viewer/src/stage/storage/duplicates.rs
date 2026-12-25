@@ -413,6 +413,52 @@ impl StorageView {
         .detach();
     }
 
+    fn trash_redundant(&self, groups: Vec<DuplicateGroup>, cx: &Context<Self>) {
+        let modified = Arc::clone(&self.duplicates.modified_when_compared);
+        cx.spawn(async move |this, cx| {
+            let asked: usize = groups.iter().map(|group| group.redundant().count()).sum();
+            let kept = cx
+                .background_spawn(async move {
+                    let holds = |member: &DuplicateMember| {
+                        let modified = modified.get(&member.path);
+                        modified.is_some_and(|at| is_as_indexed(&member.path, member.size, *at))
+                    };
+                    let kept = groups.into_iter().filter(|group| holds(&group.keeper));
+                    kept.map(|group| {
+                        let redundant = group.redundant().filter(|member| {
+                            holds(member) && redundant_text_verified(&group.keeper, member)
+                        });
+                        let redundant = redundant.map(|member| member.path.clone());
+                        (group.keeper.path.clone(), redundant.collect())
+                    })
+                    .collect::<Vec<(PathBuf, Vec<PathBuf>)>>()
+                })
+                .await;
+            let _alive = this.update(cx, |this, cx| {
+                if kept.iter().map(|(_, files)| files.len()).sum::<usize>() < asked {
+                    this.disk_rev += 1;
+                    cx.notify();
+                }
+                this.state.update(cx, |state, cx| {
+                    let Some(tree) = state.explorer().map(explorer::Explorer::tree) else {
+                        return;
+                    };
+                    let listed = kept
+                        .into_iter()
+                        .filter(|(keeper, _)| tree.find_abs(keeper).is_some());
+                    let redundant: Vec<PathBuf> = listed.flat_map(|(_, files)| files).collect();
+                    if !redundant.is_empty() {
+                        crate::state::AppState::request_file_op(
+                            crate::state::FileOpRequest::Trash(redundant),
+                            cx,
+                        );
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn set_duplicate_sensitivity(
         &mut self,
         sensitivity: DuplicateSensitivity,
@@ -459,6 +505,16 @@ impl StorageView {
                         .label("Check All Redundant")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.check_redundant(this.duplicates.groups.clone(), cx);
+                        })),
+                )
+                .child(
+                    Button::new("duplicates-trash-all")
+                        .xsmall()
+                        .danger()
+                        .icon(Icons::Trash)
+                        .label("Trash Redundant")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trash_redundant(this.duplicates.groups.clone(), cx);
                         })),
                 )
             })
@@ -1055,6 +1111,7 @@ fn render_loupe_actions(
                 .filter(|group| group.redundant().next().is_some())
                 .cloned(),
             |row, group| {
+                let trash_path = member.path.clone();
                 row.child(
                     Button::new("loupe-check-redundant")
                         .xsmall()
@@ -1064,6 +1121,26 @@ fn render_loupe_actions(
                             this.check_redundant(vec![group.clone()], cx);
                         })),
                 )
+                .when(!member.is_keeper && member.is_redundant, |row| {
+                    row.child(
+                        Button::new("loupe-trash-candidate")
+                            .xsmall()
+                            .danger()
+                            .icon(Icons::Trash)
+                            .label("Trash")
+                            .tooltip("Move to Trash")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |_, cx| {
+                                    crate::state::AppState::request_file_op(
+                                        crate::state::FileOpRequest::Trash(vec![
+                                            trash_path.clone(),
+                                        ]),
+                                        cx,
+                                    );
+                                });
+                            })),
+                    )
+                })
             },
         )
         .child(

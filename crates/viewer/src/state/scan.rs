@@ -369,6 +369,7 @@ impl AppState {
             });
         }
         self.selection_changed();
+        self.settle_pending_focus_path();
         let settling = self.restore.is_some() || self.restore_top.is_some();
         let row = self.folder(key)?;
         let (due, file) = (row.reveal == Reveal::Due, row.file);
