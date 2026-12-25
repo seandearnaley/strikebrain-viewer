@@ -756,7 +756,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let jpeg = raw::fixtures::red_then_blue(160, 80);
         let raw = write(dir.path(), "shot.nef", &raw::fixtures::nikon(&jpeg, &jpeg));
-        let grown = std::fs::File::options().append(true).open(&raw).unwrap();
+        let grown = std::fs::File::options().write(true).open(&raw).unwrap();
         grown.set_len(IMAGE_LIMIT + 1).unwrap();
         let thumb = |fit| picture(&read(&raw, "shot.nef", None, fit, &svg));
         assert_eq!(thumb((256, 192)), ((80, 160), true));
