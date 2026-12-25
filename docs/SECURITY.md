@@ -15,6 +15,12 @@ These principles define the threat model, trust boundaries, privacy rules, and v
 - **Never follow symlinks in walks or cleanup:** Directory scans, Storage walks, and cache eviction must treat symlinks as leaves and skip them during cleanup so a link inside a library or cache can never loop, escape bounds, or cause unrelated files to be deleted.
 - **Classify by content, validate actual bytes:** Recognize supported media by magic-byte signatures rather than trusting filename extensions, and check byte-size limits again on the actual bytes read before handing input to a decoder.
 - **Canonical paths through one helper:** Always normalize paths with `explorer::canonical` (never `std::fs::canonicalize` directly, which Clippy rejects and which leaks `\\?\` prefixes on Windows).
+- **Safe library mutations (symlink-safe, validated, non-escalating):**
+  - Copy, Move, Rename, Move to Trash, and permanent deletion must treat symlinks as leaf entries via `symlink_metadata` — never dereferencing a symlink to copy, overwrite, or delete its target.
+  - Reject moving or copying a directory into itself or any of its descendants.
+  - Validate user-supplied names on Rename and New Folder against path separators (`/` and `\`), `.` / `..`, NUL and control characters, trailing dots/spaces, and Windows reserved device names.
+  - Route deletions through native OS Trash APIs (`NSFileManager` on macOS, FreeDesktop Trash on Linux with atomic `create_new` `.trashinfo`, hardened PowerShell VB `FileSystem` on Windows with `CREATE_NO_WINDOW`, `PSModulePath` stripped, and paths passed via environment variables — never shell interpolation). Never silently fall back to permanent deletion without explicit user confirmation.
+  - Release active in-app audio/media handles targeting affected paths before moving, renaming, or deleting.
 - **Zero `unsafe` in our crates:** `#![forbid(unsafe_code)]` holds across the workspace. Never relax it.
 
 ### 2. Containment for Markdown and rich links

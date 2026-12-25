@@ -23,8 +23,12 @@ Strikebrain Viewer is growing toward deeper understanding of large personal, cre
 
 ## Principles
 
-### 1. Read-only toward the user's library
-Strikebrain Viewer observes, indexes, filters, compares, groups, and presents files. It never edits, renames, moves, deletes, or writes sidecar metadata into user folders. Features like Duplicate detection surface and check redundant files for inspection or OS reveal; any destructive action stays with the user and the operating system.
+### 1. Safe, reversible library triage — never silent mutation
+Strikebrain Viewer never edits file contents or writes sidecar metadata into user folders. Within the workspace, users can organize and triage their library using canonical, reversible filesystem operations: Cut, Copy, Paste, Move Here, Rename, New Folder, Drag-to-Folder Move, and Move to Trash with instant Undo (`⌘Z` / `Ctrl+Z`).
+
+- Destructive removal always routes through the operating system's native Trash / Recycle Bin first so it stays reversible. Only when a volume or network share does not support OS Trash does the app offer permanent deletion — and only after an explicit confirmation dialog.
+- Top-level mounted sidebar folders stay protected from accidental deletion: `⌘⌫` on a top-level sidebar row removes it from the sidebar rather than trashing the root folder on disk.
+- Features like Duplicate detection support both safe non-destructive checking and one-click Move to Trash with Undo.
 
 ### 2. Local-first, private by default, zero telemetry
 Files, indexes, embeddings, concepts, and queries stay on the machine. Offline is a first-class mode: browsing, filtering, full-text search, media viewing, galleries, presentation, and Storage all work with no network and no model downloaded.
@@ -73,7 +77,7 @@ This document governs product judgment and trade-offs. Whenever a rule can be en
 
 ## Non-goals
 
-- **No editing or library mutation:** Not an editor, renamer, tag writer, or file manager.
+- **No file-content editing or sidecar metadata:** Not a text/code/image/audio editor, batch tag writer, or sidecar database polluting user folders. Reversible filesystem organization (Cut, Copy, Paste, Move, Rename, New Folder, Move to Trash) is in scope; mutating file contents is not.
 - **No cloud dependency:** No user accounts, sync services, hosted search, remote inference, or analytics.
 - **No filter-bar sprawl:** The sidebar tree filter remains one compact input (ANDed terms, `-exclude`, and five kind tabs) — no regex mode, glob lists, or chip builders there.
 - **No workspace/IDE bloat:** One calm window with top-level folders, a unified title bar, and a single stage with Back/Forward history — not tabbed documents, floating tool palettes, or a plugin marketplace.

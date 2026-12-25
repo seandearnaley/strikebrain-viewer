@@ -86,10 +86,12 @@ ureq = { version = "3.6.0", default-features = false, features = ["platform-veri
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
-# Resolves macOS Finder aliases via NSURL without UI or volume mounting.
-# GPUI's macOS backend already builds this crate.
+# Resolves macOS Finder aliases, native APFS file operations, Trash, and NSPasteboard
+# file interop without unsafe code. GPUI's macOS backend already builds these crates.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString", "NSURL"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL"] }
