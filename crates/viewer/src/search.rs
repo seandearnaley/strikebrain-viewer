@@ -28,7 +28,8 @@ pub(crate) mod slab_cache;
 
 pub(crate) use hybrid::{HybridRequest, SearchScope};
 pub(crate) use index::{
-    StoredIndex, catalog, clear_folder_failures, delete_index, index_path, score_file_heatmap,
+    StoredIndex, catalog, clear_folder_failures, delete_index, index_path, read_all_issues,
+    score_file_heatmap,
 };
 use inventory::Inventory;
 pub(crate) use library::{BatchTiming, IndexPhase, PriorityFocus};

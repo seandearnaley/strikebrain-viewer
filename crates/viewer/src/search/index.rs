@@ -345,10 +345,6 @@ fn indexed_folder_summary(path: &Path) -> Result<(String, usize, FolderIssueSumm
     Ok((label, indexed_count, summary))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Issues inspector in STR-143")
-)]
 fn read_issues_from_path(path: &Path) -> Result<Vec<IndexIssue>> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
@@ -376,10 +372,7 @@ fn read_issues_from_path(path: &Path) -> Result<Vec<IndexIssue>> {
     Ok(issues)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Issues inspector in STR-143")
-)]
+#[cfg(test)]
 pub(crate) fn read_issues(
     base: &Path,
     profile: ModelProfile,
@@ -392,10 +385,6 @@ pub(crate) fn read_issues(
     read_issues_from_path(&path)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Issues inspector in STR-143")
-)]
 pub(crate) fn read_all_issues(base: &Path, profile: ModelProfile) -> Result<Vec<IndexIssue>> {
     let dir = index_dir(base, profile);
     if !dir.try_exists()? {

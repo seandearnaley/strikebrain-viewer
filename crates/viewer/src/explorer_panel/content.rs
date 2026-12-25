@@ -1,6 +1,7 @@
 //! Background library indexing, model downloads, and Index Settings storage
 //! management. Search results themselves live full-width on the Stage
 //! (`stage/search.rs`), keeping the sidebar purely for the file tree and filter.
+mod issues_view;
 mod library;
 mod storage;
 
@@ -189,6 +190,8 @@ pub(super) struct Content {
     settings_tab: Option<storage::SettingsTab>,
     initial_settings_tab: Option<storage::SettingsTab>,
     issues_folder_filter: Option<PathBuf>,
+    issues_severity_filter: Option<search::issues::IssueSeverity>,
+    issues_category_filter: Option<search::issues::IssueCategory>,
     settings_generation: u64,
     store: Option<PathBuf>,
     thumbnail_cache_dir: Option<PathBuf>,
@@ -227,6 +230,8 @@ impl Content {
             settings_tab: None,
             initial_settings_tab: None,
             issues_folder_filter: None,
+            issues_severity_filter: None,
+            issues_category_filter: None,
             settings_generation: 0,
             store,
             thumbnail_cache_dir: session.thumbnail_cache_dir.clone(),
