@@ -2,18 +2,21 @@
 //! scan that populated the explorer, including refresh and watcher-driven scans.
 mod controls;
 mod monitor;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
-use gpui_kit::Context;
+use gpui_kit::{AppContext as _, Context};
 
 use super::{DoneGuard, ExplorerPanel, IndexEvent, WorkerBarrier, WorkerDone, storage::Remove};
 use crate::explorer_panel::grouped;
-use crate::search::{BatchTiming, IndexPhase, PriorityFocus, Results, library::Progress};
+use crate::search::{
+    BatchTiming, FolderIndexPolicy, IndexPhase, MediaKind, PriorityFocus, Results,
+    library::Progress,
+};
 use crate::state::LibraryChange;
 
 /// Linear progress bar state for sidebar footer background activity.
@@ -141,7 +144,7 @@ impl Source {
                 IndexPhase::Checking | IndexPhase::Reading { .. } | IndexPhase::Embedding { .. },
             ) => {
                 let counts = self.counts.as_ref()?;
-                (counts.total > 0).then(|| percent(counts.indexed + counts.failed, counts.total))
+                (counts.total > 0).then(|| percent(counts.done(), counts.total))
             }
             _ => None,
         }
@@ -259,7 +262,7 @@ impl Source {
     fn eta_at(&self, now: Instant) -> Option<String> {
         let rate = self.files_per_sec_at(now)?;
         let counts = self.counts.as_ref()?;
-        let done = counts.indexed + counts.failed;
+        let done = counts.done();
         let remaining = counts.total.saturating_sub(done);
         if remaining == 0 {
             return None;
@@ -357,6 +360,7 @@ impl Drop for Active {
 pub(super) struct Library {
     executor: gpui_kit::BackgroundExecutor,
     sources: Vec<Source>,
+    policies: BTreeMap<PathBuf, FolderIndexPolicy>,
     active: Option<Active>,
     priority_focus: PriorityFocus,
     pub(super) paused: bool,
@@ -368,10 +372,15 @@ pub(super) struct Library {
     deferred: VecDeque<Remove>,
 }
 impl Library {
-    pub(super) fn new(paused: bool, executor: gpui_kit::BackgroundExecutor) -> Self {
+    pub(super) fn new(
+        paused: bool,
+        policies: BTreeMap<PathBuf, FolderIndexPolicy>,
+        executor: gpui_kit::BackgroundExecutor,
+    ) -> Self {
         Self {
             executor,
             paused,
+            policies,
             removing: false,
             reloading: 0,
             preferred: None,
@@ -381,6 +390,42 @@ impl Library {
             active: None,
             priority_focus: PriorityFocus::default(),
         }
+    }
+    pub(super) fn policy(&self, root: &Path) -> FolderIndexPolicy {
+        self.policies.get(root).cloned().unwrap_or_default()
+    }
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to Index Settings folder controls in STR-142"
+        )
+    )]
+    pub(super) fn set_policy(&mut self, root: &Path, policy: FolderIndexPolicy) {
+        let clean = policy.sanitized();
+        if clean.is_default() {
+            self.policies.remove(root);
+        } else {
+            self.policies.insert(root.to_path_buf(), clean);
+        }
+    }
+    fn next_schedulable_index(&mut self) -> Option<usize> {
+        let preferred_root = self.preferred.take();
+        let runnable = |s: &Source| s.queue == QueueState::Pending && !s.offline;
+        let auto_runnable = |s: &Source| runnable(s) && self.policy(&s.root).enabled;
+        let count = self.sources.len();
+        let preferred = preferred_root.and_then(|root| {
+            self.sources
+                .iter()
+                .position(|s| s.root == root && runnable(s))
+        });
+        let index = preferred.or_else(|| {
+            (0..count)
+                .map(|n| (self.next + n) % count)
+                .find(|&i| auto_runnable(&self.sources[i]))
+        })?;
+        self.next = index + 1;
+        Some(index)
     }
     pub(super) fn roots(&self) -> impl Iterator<Item = &PathBuf> {
         self.sources.iter().map(|s| &s.root)
@@ -435,6 +480,7 @@ impl Library {
         self.sources.iter().any(|s| {
             !s.offline
                 && s.queue != QueueState::Excluded
+                && self.policy(&s.root).enabled
                 && s.counts.as_ref().is_none_or(|c| !c.complete)
         })
     }
@@ -462,7 +508,7 @@ impl Library {
             IndexPhase::Finalizing => Some(format!("Finalizing {name}…")),
             IndexPhase::Checking => {
                 let counts = source.counts.as_ref()?;
-                let done = counts.indexed + counts.failed;
+                let done = counts.done();
                 Some(format!(
                     "Checking {name} · {} / {}",
                     grouped(done),
@@ -471,7 +517,7 @@ impl Library {
             }
             IndexPhase::Reading { kind, .. } => {
                 let counts = source.counts.as_ref()?;
-                let done = counts.indexed + counts.failed;
+                let done = counts.done();
                 Some(format!(
                     "Reading {} · {} / {}",
                     kind.plural(),
@@ -481,7 +527,7 @@ impl Library {
             }
             IndexPhase::Embedding { kind, .. } => {
                 let counts = source.counts.as_ref()?;
-                let done = counts.indexed + counts.failed;
+                let done = counts.done();
                 Some(format!(
                     "Indexing {} · {} / {}",
                     kind.plural(),
@@ -515,7 +561,7 @@ impl Library {
                     Some(ActivityBar::Indeterminate)
                 } else {
                     Some(ActivityBar::Determinate(percent(
-                        counts.indexed + counts.failed,
+                        counts.done(),
                         counts.total,
                     )))
                 }
@@ -527,6 +573,175 @@ impl Library {
 impl ExplorerPanel {
     pub(crate) fn indexing_paused(&self) -> bool {
         self.content.library.paused
+    }
+
+    pub(crate) fn folder_index_policies(&self) -> BTreeMap<PathBuf, FolderIndexPolicy> {
+        self.content.library.policies.clone()
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to Index Settings folder controls in STR-142"
+        )
+    )]
+    pub(crate) fn folder_policy(&self, root: &Path) -> FolderIndexPolicy {
+        self.content.library.policy(root)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to Index Settings folder controls in STR-142"
+        )
+    )]
+    pub(crate) fn set_folder_policy(
+        &mut self,
+        root: &Path,
+        policy: FolderIndexPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = policy.sanitized();
+        if self.content.library.policy(root) == clean {
+            return;
+        }
+        let enabled = clean.enabled;
+        self.content.library.set_policy(root, clean);
+        if self
+            .content
+            .library
+            .active
+            .as_ref()
+            .is_some_and(|a| a.root.as_path() == root)
+        {
+            self.content.library.stop();
+        }
+        if let Some(source) = self.content.library.source(root) {
+            if enabled {
+                source.requeue();
+            } else {
+                source.error = None;
+                source.queue = QueueState::Pending;
+            }
+        }
+        if enabled {
+            self.content.library.preferred = Some(root.to_path_buf());
+            self.schedule_library(cx);
+        }
+        self.state.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to Index Settings folder controls in STR-142"
+        )
+    )]
+    pub(crate) fn set_folder_enabled(
+        &mut self,
+        root: &Path,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut policy = self.folder_policy(root);
+        policy.enabled = enabled;
+        self.set_folder_policy(root, policy, cx);
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to Index Settings folder controls in STR-142"
+        )
+    )]
+    pub(crate) fn set_folder_kind(
+        &mut self,
+        root: &Path,
+        kind: MediaKind,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut policy = self.folder_policy(root);
+        policy.set_kind(kind, enabled);
+        self.set_folder_policy(root, policy, cx);
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to Index Settings folder controls in STR-142"
+        )
+    )]
+    pub(crate) fn exclude_subfolder_from_index(
+        &mut self,
+        root: &Path,
+        rel: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut policy = self.folder_policy(root);
+        if policy.exclude_subfolder(rel) {
+            self.set_folder_policy(root, policy, cx);
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to Index Settings folder controls in STR-142"
+        )
+    )]
+    pub(crate) fn include_subfolder_in_index(
+        &mut self,
+        root: &Path,
+        rel: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut policy = self.folder_policy(root);
+        if policy.include_subfolder(rel) {
+            self.set_folder_policy(root, policy, cx);
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to Index Settings Issues tab in STR-142/STR-143"
+        )
+    )]
+    pub(crate) fn retry_folder_issues(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let Some(store) = self.content.store.clone() else {
+            return;
+        };
+        let profile = self.content.search_settings.profile;
+        let target = root.to_path_buf();
+        if self
+            .content
+            .library
+            .active
+            .as_ref()
+            .is_some_and(|a| a.root.as_path() == root)
+        {
+            self.content.library.stop();
+        }
+        let task = cx.background_spawn(async move {
+            let _cleared = crate::search::clear_folder_failures(&store, profile, &target);
+        });
+        let retry_root = root.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _alive = this.update(cx, |this, cx| {
+                this.retry_folder(&retry_root, cx);
+            });
+        })
+        .detach();
     }
 
     /// Whether `path` belongs to a folder that can be re-indexed right now:
@@ -654,22 +869,10 @@ impl ExplorerPanel {
         let Some(store) = self.content.store.clone() else {
             return;
         };
-        let available = |s: &Source| s.queue == QueueState::Pending && !s.offline;
-        let count = library.sources.len();
-        let preferred = library.preferred.take().and_then(|root| {
-            library
-                .sources
-                .iter()
-                .position(|s| s.root == root && available(s))
-        });
-        let Some(i) = preferred.or_else(|| {
-            (0..count)
-                .map(|n| (library.next + n) % count)
-                .find(|&i| available(&library.sources[i]))
-        }) else {
+        let Some(i) = library.next_schedulable_index() else {
             return;
         };
-        library.next = i + 1;
+        let folder_policy = library.policy(&library.sources[i].root);
         let source = &mut library.sources[i];
         source.queue = QueueState::Current;
         source.phase = None;
@@ -700,6 +903,7 @@ impl ExplorerPanel {
                 let result = crate::search::library::build(
                     &store,
                     settings,
+                    &folder_policy,
                     &tree,
                     &owner,
                     &worker_stop,
@@ -948,8 +1152,8 @@ impl ExplorerPanel {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::super::tests::{Opened, REPAIR, download_nothing};
     use super::*;
@@ -1172,7 +1376,7 @@ mod tests {
             ..Source::new(PathBuf::from("/tmp/lib"))
         };
         src.enter_phase(IndexPhase::Embedding {
-            kind: crate::search::MediaKind::Image,
+            kind: MediaKind::Image,
             gpu: true,
         });
         src.record_completions(t0, 5);
@@ -1180,7 +1384,7 @@ mod tests {
         src.record_timing(
             t0 + Duration::from_secs(2),
             BatchTiming {
-                kind: Some(crate::search::MediaKind::Image),
+                kind: Some(MediaKind::Image),
                 files: 4,
                 io_ms: 200,
                 infer_ms: 840,
@@ -1211,5 +1415,33 @@ mod tests {
             src.telemetry_line(t0 + Duration::from_secs(7)).as_deref(),
             Some("7s elapsed · IMG_0020.png")
         );
+    }
+
+    #[gpui_kit::test]
+    fn per_folder_policy_updates_and_retry_issues_work_through_explorer_panel(
+        cx: &mut TestAppContext,
+    ) {
+        with_library(cx, |panel, root, cx| {
+            panel.content.library.paused = true;
+            assert!(panel.folder_policy(root).is_default());
+            panel.set_folder_kind(root, MediaKind::Text, false, cx);
+            assert!(!panel.folder_policy(root).text);
+            assert!(panel.folder_policy(root).images);
+            panel.exclude_subfolder_from_index(root, "SteamLibrary", cx);
+            assert_eq!(
+                panel.folder_policy(root).excluded_subfolders,
+                ["SteamLibrary"]
+            );
+            panel.set_folder_enabled(root, false, cx);
+            assert!(!panel.folder_policy(root).enabled);
+            assert_eq!(panel.folder_index_policies().len(), 1);
+            panel.include_subfolder_in_index(root, "SteamLibrary", cx);
+            assert_eq!(
+                panel.folder_policy(root).excluded_subfolders,
+                Vec::<String>::new()
+            );
+            panel.retry_folder_issues(root, cx);
+        });
+        cx.run_until_parked();
     }
 }

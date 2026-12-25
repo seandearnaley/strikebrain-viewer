@@ -120,6 +120,17 @@ fn full(root: &Path) -> Saved {
                 vec![0.5_f32; crate::search::backend::WIDTH],
             )]),
         }],
+        folder_index_policies: std::collections::BTreeMap::from([(
+            root.to_owned(),
+            crate::FolderIndexPolicy {
+                enabled: true,
+                images: true,
+                audio: false,
+                video: true,
+                text: false,
+                excluded_subfolders: vec!["SteamLibrary".into()],
+            },
+        )]),
     }
 }
 
@@ -154,6 +165,8 @@ fn a_state_survives_the_trip_through_json() {
     assert!(text.contains("\"compute_mode\": \"cpu\""), "{text}");
     assert!(text.contains("\"media_indexing\": \"disabled\""), "{text}");
     assert!(text.contains("\"vision_detail\": \"detailed\""), "{text}");
+    assert!(text.contains("\"excluded_subfolders\""), "{text}");
+    assert!(text.contains("\"SteamLibrary\""), "{text}");
 }
 
 #[test]
@@ -743,6 +756,7 @@ fn a_snapshot_names_each_folder_in_order() {
         appearance: crate::Appearance::Light,
         smart_views: Vec::new(),
         concepts: Vec::new(),
+        folder_index_policies: std::collections::BTreeMap::new(),
     }
     .saved();
     assert_eq!(
@@ -824,6 +838,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             appearance: crate::Appearance::System,
             smart_views: Vec::new(),
             concepts: Vec::new(),
+            folder_index_policies: std::collections::BTreeMap::new(),
         };
         let ui = started.elapsed();
         let saved = snapshot.saved();

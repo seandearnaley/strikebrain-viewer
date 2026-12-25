@@ -11,7 +11,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use super::{Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView, SavedWindow};
 use crate::search::{
-    ComputeMode, MediaIndexing, ModelProfile, SearchMode, SeedPolarity, Sensitivity, VisionDetail,
+    ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode, SeedPolarity,
+    Sensitivity, VisionDetail,
 };
 use crate::state::StageView;
 use crate::theme::Appearance;
@@ -152,6 +153,8 @@ struct FolderFile {
     root: PathBuf,
     expanded: Vec<String>,
     selected: SelectionFile,
+    #[serde(default, skip_serializing_if = "FolderIndexPolicy::is_default")]
+    index: FolderIndexPolicy,
 }
 
 #[derive(Deserialize)]
@@ -237,13 +240,22 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
             .folders
             .iter()
             .filter(|folder| utf8(&folder.path))
-            .map(|folder| FolderFile {
-                root: folder.path.clone(),
-                expanded: folder.open.clone(),
-                selected: SelectionFile {
-                    folders: folder.selection.folders.clone(),
-                    files: folder.selection.files.clone(),
-                },
+            .map(|folder| {
+                let index = saved
+                    .folder_index_policies
+                    .get(&folder.path)
+                    .cloned()
+                    .unwrap_or_default()
+                    .sanitized();
+                FolderFile {
+                    root: folder.path.clone(),
+                    expanded: folder.open.clone(),
+                    selected: SelectionFile {
+                        folders: folder.selection.folders.clone(),
+                        files: folder.selection.files.clone(),
+                    },
+                    index,
+                }
             })
             .collect(),
         show_ignored: view.show_ignored,
@@ -395,20 +407,27 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
     }
     let file: StateFile = serde_json::from_slice(bytes).ok()?;
     let absolute = |path: Option<PathBuf>| path.filter(|path| path.is_absolute());
+    let mut folder_index_policies = BTreeMap::new();
+    let mut folders = Vec::new();
+    for folder in file.folders {
+        if !folder.root.is_absolute() {
+            continue;
+        }
+        let policy = folder.index.sanitized();
+        if !policy.is_default() {
+            folder_index_policies.insert(folder.root.clone(), policy);
+        }
+        folders.push(SavedFolder {
+            path: folder.root,
+            open: folder.expanded,
+            selection: SavedSelection {
+                folders: folder.selected.folders,
+                files: folder.selected.files,
+            },
+        });
+    }
     let view = SavedView {
-        folders: file
-            .folders
-            .into_iter()
-            .filter(|folder| folder.root.is_absolute())
-            .map(|folder| SavedFolder {
-                path: folder.root,
-                open: folder.expanded,
-                selection: SavedSelection {
-                    folders: folder.selected.folders,
-                    files: folder.selected.files,
-                },
-            })
-            .collect(),
+        folders,
         show_ignored: file.show_ignored,
         current: absolute(file.current),
         query: file.query,
@@ -450,6 +469,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         appearance: file.appearance,
         smart_views: decode_smart_views(file.smart_views),
         concepts: decode_concepts(file.concepts),
+        folder_index_policies,
     })
 }
 

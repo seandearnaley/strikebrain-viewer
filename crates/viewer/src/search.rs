@@ -16,16 +16,20 @@ pub(crate) mod graph;
 pub(crate) mod hybrid;
 mod index;
 mod inventory;
+pub(crate) mod issues;
 pub(crate) mod library;
 mod pack;
 #[cfg(test)]
 mod parity_bench;
+mod policy;
 mod results;
 pub(crate) mod slab;
 pub(crate) mod slab_cache;
 
 pub(crate) use hybrid::{HybridRequest, SearchScope};
-pub(crate) use index::{StoredIndex, catalog, delete_index, index_path, score_file_heatmap};
+pub(crate) use index::{
+    StoredIndex, catalog, clear_folder_failures, delete_index, index_path, score_file_heatmap,
+};
 use inventory::Inventory;
 pub(crate) use library::{BatchTiming, IndexPhase, PriorityFocus};
 pub use pack::{ComputeMode, MediaIndexing, ModelProfile, SearchSettings, VisionDetail};
@@ -37,6 +41,7 @@ pub(crate) use pack::{
     partial_bytes_for as partial_bytes, resolve_profile, status_for as model_status,
     total_for as total, verify_media_for as verify_media, verify_model_for as verify_model,
 };
+pub use policy::FolderIndexPolicy;
 pub(crate) use results::{
     Hit, MediaKind, ModifiedFilter, Order, Query, ResultLimit, SearchOptions, SeedTarget, SeedTerm,
     SegmentSpan, SemanticHeatmap, SizeFilter, Snippet,
@@ -79,8 +84,12 @@ pub(crate) struct Results {
     pub capped: bool,
     pub active_file: Option<String>,
     pub indexed: usize,
+    pub ignored: usize,
+    pub excluded: usize,
     pub total: usize,
     pub failed: usize,
+    pub errors: usize,
+    pub warnings: usize,
     pub details: Vec<String>,
     pub complete: bool,
     pub semantic_pending: bool,
@@ -88,6 +97,12 @@ pub(crate) struct Results {
     /// Active normalized semantic query vector (`WIDTH` dims) that produced these
     /// results, carried forward to paint sub-file relevance sparklines (`STR-64`).
     pub query_vector: Option<std::sync::Arc<[f32]>>,
+}
+
+impl Results {
+    pub(crate) const fn done(&self) -> usize {
+        self.indexed + self.ignored + self.failed
+    }
 }
 
 #[derive(Debug)]

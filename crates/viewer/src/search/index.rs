@@ -16,6 +16,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::encoder::{EncodedFile, Soundtrack, WIDTH};
 use super::fts;
+use super::issues::{
+    FolderIssueSummary, IndexIssue, build_issue, classify_issue, should_ignore_stored_failure,
+};
 use super::pack::{ModelProfile, SearchSettings, VisionDetail};
 use super::results::{MatchProvenance, MediaKind, SegmentSpan, SemanticHeatmap};
 use super::slab_cache::KeepingVectors;
@@ -262,6 +265,22 @@ pub(crate) struct StoredIndex {
     pub path: PathBuf,
     pub label: String,
     pub bytes: u64,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "displayed on Index Settings folder cards in STR-142"
+        )
+    )]
+    pub indexed_count: usize,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "displayed on Index Settings folder cards in STR-142"
+        )
+    )]
+    pub issue_summary: FolderIssueSummary,
 }
 
 fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -284,15 +303,22 @@ pub(crate) fn catalog(base: &Path, profile: ModelProfile) -> Result<Vec<StoredIn
         }
         // One that cannot be read is listed too, by its file name, for it can
         // still be deleted.
-        let label = indexed_folder(&path).unwrap_or_else(|_| {
-            let name = path.file_name().unwrap_or(path.as_os_str());
-            name.to_string_lossy().into_owned()
-        });
+        let (label, indexed_count, issue_summary) =
+            indexed_folder_summary(&path).unwrap_or_else(|_| {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                (
+                    name.to_string_lossy().into_owned(),
+                    0,
+                    FolderIssueSummary::default(),
+                )
+            });
         let wal_bytes = fs::metadata(sqlite_sidecar_path(&path, "-wal")).map_or(0, |m| m.len());
         list.push(StoredIndex {
             bytes: path.metadata()?.len().saturating_add(wal_bytes),
             path,
             label,
+            indexed_count,
+            issue_summary,
         });
     }
     list.sort_by(|a, b| a.label.cmp(&b.label));
@@ -300,10 +326,129 @@ pub(crate) fn catalog(base: &Path, profile: ModelProfile) -> Result<Vec<StoredIn
 }
 
 /// The folder the index at `path` is of.
-fn indexed_folder(path: &Path) -> Result<String> {
+fn indexed_folder_summary(path: &Path) -> Result<(String, usize, FolderIssueSummary)> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-    Ok(db.query_row("SELECT name FROM source LIMIT 1", [], |row| row.get(0))?)
+    let label: String = db.query_row("SELECT name FROM source LIMIT 1", [], |row| row.get(0))?;
+    let indexed_raw: i64 = db
+        .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+        .unwrap_or(0);
+    let indexed_count = usize::try_from(indexed_raw).unwrap_or(0);
+    let mut summary = FolderIssueSummary::default();
+    if let Ok(mut stmt) = db.prepare("SELECT path, media_kind, reason FROM failed_files")
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(rel): rusqlite::Result<String> = row.get(0) else {
+                continue;
+            };
+            let Ok(kind_raw): rusqlite::Result<i64> = row.get(1) else {
+                continue;
+            };
+            let Ok(reason): rusqlite::Result<String> = row.get(2) else {
+                continue;
+            };
+            if should_ignore_stored_failure(&rel, &reason) {
+                continue;
+            }
+            let kind = MediaKind::from_db(kind_raw).unwrap_or(MediaKind::Text);
+            let (severity, _, _) = classify_issue(kind, &reason);
+            summary.record(severity);
+        }
+    }
+    Ok((label, indexed_count, summary))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by Issues inspector in STR-143")
+)]
+fn read_issues_from_path(path: &Path) -> Result<Vec<IndexIssue>> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    let label: String = db.query_row("SELECT name FROM source LIMIT 1", [], |row| row.get(0))?;
+    let root = PathBuf::from(label);
+    let mut stmt = db.prepare("SELECT path, media_kind, reason FROM failed_files")?;
+    let mut rows = stmt.query([])?;
+    let mut issues = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rel: String = row.get(0)?;
+        let kind_raw: i64 = row.get(1)?;
+        let reason: String = row.get(2)?;
+        if should_ignore_stored_failure(&rel, &reason) {
+            continue;
+        }
+        let kind = MediaKind::from_db(kind_raw).unwrap_or(MediaKind::Text);
+        issues.push(build_issue(&root, rel, kind, reason));
+    }
+    issues.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.root.cmp(&b.root))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    Ok(issues)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by Issues inspector in STR-143")
+)]
+pub(crate) fn read_issues(
+    base: &Path,
+    profile: ModelProfile,
+    root: &Path,
+) -> Result<Vec<IndexIssue>> {
+    let path = index_path(base, profile, root);
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    read_issues_from_path(&path)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by Issues inspector in STR-143")
+)]
+pub(crate) fn read_all_issues(base: &Path, profile: ModelProfile) -> Result<Vec<IndexIssue>> {
+    let dir = index_dir(base, profile);
+    if !dir.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut all = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "sqlite") {
+            continue;
+        }
+        if let Ok(issues) = read_issues_from_path(&path) {
+            all.extend(issues);
+        }
+    }
+    all.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.root.cmp(&b.root))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    Ok(all)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by Retry Folder in STR-142/STR-143")
+)]
+pub(crate) fn clear_folder_failures(base: &Path, profile: ModelProfile, root: &Path) -> Result<()> {
+    let path = index_path(base, profile, root);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let lock = index_lock(&path)?;
+    lock.lock_shared()?;
+    let db = Connection::open(&path)?;
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    db.execute("DELETE FROM failed_files", [])?;
+    Ok(())
 }
 
 fn index_lock(path: &Path) -> std::io::Result<File> {
@@ -2686,5 +2831,69 @@ mod library_tests {
         assert!(index_dir(store.path(), ModelProfile::BalancedQ8).is_dir());
         #[cfg(unix)]
         assert!(outside_file.is_file());
+    }
+
+    #[test]
+    fn catalog_and_read_issues_filter_legacy_noise_and_clear_failures() {
+        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(folder.path()).unwrap();
+        let profile = ModelProfile::BalancedQ8;
+        let mut db = Index::open(store.path(), profile, &root).unwrap();
+        let ok_file = root.join("photo.png");
+        let bad_png = root.join("broken.png");
+        let locked = root.join("locked.md");
+        let empty = root.join(".localized");
+        let bin = root.join("sean.streamdeckprofile");
+        let bundle_dir = root.join("Game.app").join("Contents").join("Resources");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        let bundle_icon = bundle_dir.join("shortcut.icns");
+        for file in [&ok_file, &bad_png, &locked, &empty, &bin, &bundle_icon] {
+            fs::write(file, b"data").unwrap();
+        }
+        db.vectors(&ok_file, |_| Ok(vec![0.25; WIDTH])).unwrap();
+        db.record_failure(
+            &bad_png,
+            MediaKind::Image,
+            "Identify image format: unknown",
+            None,
+        )
+        .unwrap();
+        db.record_failure(
+            &locked,
+            MediaKind::Text,
+            "Permission denied (os error 13)",
+            None,
+        )
+        .unwrap();
+        db.record_failure(&empty, MediaKind::Text, "Empty text file", None)
+            .unwrap();
+        db.record_failure(&bin, MediaKind::Text, "Unsupported binary file", None)
+            .unwrap();
+        db.record_failure(&bundle_icon, MediaKind::Image, "bad icon", None)
+            .unwrap();
+        drop(db);
+
+        let entries = catalog(store.path(), profile).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].indexed_count, 1);
+        assert_eq!(entries[0].issue_summary.errors, 1);
+        assert_eq!(entries[0].issue_summary.warnings, 1);
+        assert_eq!(entries[0].issue_summary.total(), 2);
+        assert!(!entries[0].issue_summary.is_empty());
+
+        let issues = read_issues(store.path(), profile, &root).unwrap();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].rel_path, "locked.md");
+        assert_eq!(issues[1].rel_path, "broken.png");
+
+        let all = read_all_issues(store.path(), profile).unwrap();
+        assert_eq!(all, issues);
+
+        clear_folder_failures(store.path(), profile, &root).unwrap();
+        assert_eq!(
+            read_issues(store.path(), profile, &root).unwrap(),
+            Vec::<IndexIssue>::new()
+        );
     }
 }
