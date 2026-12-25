@@ -622,8 +622,9 @@ fn format_quality_tier(path: &Path, kind: MediaKind) -> u8 {
         .map(str::to_lowercase);
     let ext = ext.as_deref().unwrap_or("");
     match kind {
+        MediaKind::Image if explorer::is_camera_raw_extension(ext) => 3,
         MediaKind::Image => match ext {
-            "dng" | "raw" | "cr2" | "nef" | "arw" | "tif" | "tiff" | "exr" => 3,
+            "tif" | "tiff" | "exr" => 3,
             "png" | "svg" | "bmp" => 2,
             "webp" | "heic" | "avif" => 1,
             _ => 0,

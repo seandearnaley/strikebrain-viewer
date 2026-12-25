@@ -10,6 +10,7 @@ use explorer::{Viewer, is_image_extension};
 use gpui_kit::{App, AppContext as _, Context, Window};
 
 use super::load::{self, Held, Loaded, Stamp};
+use super::raw;
 use super::related::{RelatedQuery, RelatedRail};
 use super::{Asked, AtlasView, CachedText, Content, File, Load, Showing, Stage, StorageView};
 use crate::search::slab_cache::MomentQuery;
@@ -613,7 +614,9 @@ impl Stage {
                     paths
                         .into_iter()
                         .filter_map(|path| load::stamp(&path).map(|stamp| (path, stamp)))
-                        .filter(|(_, stamp)| stamp.len() <= load::PRELOAD_LIMIT)
+                        .filter(|(path, stamp)| {
+                            stamp.len() <= load::PRELOAD_LIMIT || raw::is_raw(path)
+                        })
                         .collect()
                 })
                 .await;

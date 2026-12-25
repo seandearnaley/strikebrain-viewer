@@ -57,6 +57,7 @@ mod links;
 pub(crate) mod load;
 mod loading;
 pub(crate) mod picture;
+pub(crate) mod raw;
 mod related;
 mod render;
 pub(crate) mod search;

@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::audio::decode::AudioMetadata;
 use crate::stage::heif;
 use crate::stage::load::open_regular;
+use crate::stage::raw::{self, Camera};
 use crate::video::decode::VideoMetadata;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -197,6 +198,11 @@ pub(crate) fn inspect_file(path: &Path, stop: &AtomicBool) -> Option<FileMetadat
 
 pub(crate) fn extract_searchable_prompt_text(path: &Path) -> Option<String> {
     let (mut file, _) = open_regular(path).ok()??;
+    if raw::is_raw(path) {
+        let exif = raw_exif(&mut file)?;
+        let (generation, description, _) = resolve_image_texts(&[], Some(&exif));
+        return build_searchable_text(generation.as_ref(), Some(&exif), description.as_deref());
+    }
     extract_searchable_from_reader(&mut file)
 }
 
@@ -304,6 +310,9 @@ fn inspect_image(mut file: std::fs::File, head: &[u8], ext: &str) -> ImageMeta {
             ..ImageMeta::default()
         };
     }
+    if explorer::is_camera_raw_extension(ext) {
+        return inspect_raw(&mut file, ext);
+    }
     if heif::is_heif(head) {
         return inspect_heif(BufReader::new(file));
     }
@@ -375,6 +384,25 @@ fn inspect_heif(mut file: BufReader<std::fs::File>) -> ImageMeta {
         generation,
         description,
         software,
+    }
+}
+
+fn inspect_raw(file: &mut std::fs::File, ext: &str) -> ImageMeta {
+    let exif = raw_exif(file);
+    let (generation, description, software) = resolve_image_texts(&[], exif.as_ref());
+    let size = raw::preview(file)
+        .ok()
+        .flatten()
+        .map(|preview| preview.size);
+    ImageMeta {
+        width: size.map(|(width, _)| width),
+        height: size.map(|(_, height)| height),
+        format: Some(size.map_or_else(|| ext.to_owned(), |_| format!("{ext} preview"))),
+        exif,
+        generation,
+        description,
+        software,
+        ..ImageMeta::default()
     }
 }
 
@@ -999,13 +1027,28 @@ fn json_scalar_string(value: Option<&Value>) -> Option<String> {
 }
 
 #[derive(Clone, Copy)]
-enum Endian {
+pub(crate) enum Endian {
     Little,
     Big,
 }
 
 impl Endian {
-    fn u16(self, bytes: &[u8]) -> Option<u16> {
+    pub(crate) fn of(tiff: &[u8]) -> Option<Self> {
+        match tiff.get(..2)? {
+            b"II" => Some(Self::Little),
+            b"MM" => Some(Self::Big),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn u16_bytes(self, value: u16) -> [u8; 2] {
+        match self {
+            Self::Little => value.to_le_bytes(),
+            Self::Big => value.to_be_bytes(),
+        }
+    }
+
+    pub(crate) fn u16(self, bytes: &[u8]) -> Option<u16> {
         let arr: [u8; 2] = bytes.get(..2)?.try_into().ok()?;
         Some(match self {
             Self::Little => u16::from_le_bytes(arr),
@@ -1013,7 +1056,7 @@ impl Endian {
         })
     }
 
-    fn u32(self, bytes: &[u8]) -> Option<u32> {
+    pub(crate) fn u32(self, bytes: &[u8]) -> Option<u32> {
         let arr: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
         Some(match self {
             Self::Little => u32::from_le_bytes(arr),
@@ -1050,27 +1093,7 @@ pub(crate) fn parse_exif(raw: &[u8]) -> Option<ExifMeta> {
     });
 
     if let Some(offset) = exif_ifd_offset.and_then(|o| usize::try_from(o).ok()) {
-        visit_ifd(tiff, endian, offset, |tag, ty, count, val| match tag {
-            0x829A => {
-                meta.exposure =
-                    read_exif_rational(tiff, endian, ty, count, val).and_then(format_exposure);
-            }
-            0x829D => {
-                meta.aperture =
-                    read_exif_rational(tiff, endian, ty, count, val).and_then(format_aperture);
-            }
-            0x8827 => meta.iso = read_exif_u32(endian, ty, count, val),
-            0x9003 => {
-                meta.taken_at = read_exif_ascii(tiff, ty, count, val).map(normalize_exif_date);
-            }
-            0x920A => {
-                meta.focal_length =
-                    read_exif_rational(tiff, endian, ty, count, val).and_then(format_focal_length);
-            }
-            0x9286 => meta.user_comment = read_exif_user_comment(tiff, ty, count, val),
-            0xA434 => meta.lens = read_exif_ascii(tiff, ty, count, val),
-            _ => {}
-        });
+        read_exposure(tiff, endian, offset, &mut meta);
     }
 
     if meta.taken_at.is_none() {
@@ -1085,7 +1108,52 @@ pub(crate) fn parse_exif(raw: &[u8]) -> Option<ExifMeta> {
     any.then_some(meta)
 }
 
-fn visit_ifd<F>(tiff: &[u8], endian: Endian, offset: usize, mut on_entry: F)
+fn read_exposure(tiff: &[u8], endian: Endian, offset: usize, meta: &mut ExifMeta) {
+    visit_ifd(tiff, endian, offset, |tag, ty, count, val| match tag {
+        0x829A => {
+            meta.exposure =
+                read_exif_rational(tiff, endian, ty, count, val).and_then(format_exposure);
+        }
+        0x829D => {
+            meta.aperture =
+                read_exif_rational(tiff, endian, ty, count, val).and_then(format_aperture);
+        }
+        0x8827 => meta.iso = read_exif_u32(endian, ty, count, val),
+        0x9003 => {
+            meta.taken_at = read_exif_ascii(tiff, ty, count, val).map(normalize_exif_date);
+        }
+        0x920A => {
+            meta.focal_length =
+                read_exif_rational(tiff, endian, ty, count, val).and_then(format_focal_length);
+        }
+        0x9286 => meta.user_comment = read_exif_user_comment(tiff, ty, count, val),
+        0xA434 => meta.lens = read_exif_ascii(tiff, ty, count, val),
+        _ => {}
+    });
+}
+
+pub(crate) fn jpeg_exif(jpeg: &[u8]) -> Option<Vec<u8>> {
+    scan_jpeg_exif(&mut Cursor::new(jpeg))
+}
+
+fn raw_exif(file: &mut std::fs::File) -> Option<ExifMeta> {
+    match raw::camera(&mut *file)? {
+        Camera::Tiff(tiff) => parse_exif(&tiff),
+        Camera::Canon { main, exposure } => {
+            let mut meta = parse_exif(&main)?;
+            if let Some(endian) = Endian::of(&exposure)
+                && let Some(first) = exposure.get(4..).and_then(|at| endian.u32(at))
+                && let Ok(first) = usize::try_from(first)
+            {
+                read_exposure(&exposure, endian, first, &mut meta);
+            }
+            Some(meta)
+        }
+        Camera::InPreview => parse_exif(&jpeg_exif(&raw::preview(file).ok()??.jpeg)?),
+    }
+}
+
+pub(crate) fn visit_ifd<F>(tiff: &[u8], endian: Endian, offset: usize, mut on_entry: F)
 where
     F: FnMut(u16, u16, u32, &[u8]),
 {
@@ -1136,11 +1204,7 @@ fn read_exif_ascii(tiff: &[u8], ty: u16, count: u32, inline: &[u8]) -> Option<St
     if ty != 2 {
         return None;
     }
-    let endian = match tiff.get(..2)? {
-        [0x49, 0x49] => Endian::Little,
-        [0x4D, 0x4D] => Endian::Big,
-        _ => return None,
-    };
+    let endian = Endian::of(tiff)?;
     let len = usize::try_from(count).ok()?;
     let raw = exif_value_slice(tiff, endian, len, inline)?;
     let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
@@ -1330,6 +1394,7 @@ fn sanitize_text(raw: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::raw::fixtures as raw_file;
 
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFF_u32;
@@ -1612,6 +1677,41 @@ mod tests {
         let cut_short = inspect("cut.heic", &heif::fixtures::TURNED_HEIC[..200]);
         assert_eq!(cut_short.format.as_deref(), Some("HEIF"));
         assert_eq!(cut_short.width, None);
+    }
+
+    #[test]
+    fn a_camera_raw_file_tells_its_camera_and_its_previews_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (large, small) = (
+            raw_file::red_then_blue(160, 80),
+            raw_file::red_then_blue(32, 16),
+        );
+        for (name, file, camera, iso) in [
+            ("a.NEF", raw_file::nikon(&large, &small), "NIKON D850", 640),
+            (
+                "b.cr3",
+                raw_file::canon(&large, &small),
+                "Canon EOS R6",
+                800,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, file).unwrap();
+            let meta = inspect_file(&path, &AtomicBool::new(false)).unwrap();
+            let MediaDetail::Image(image) = meta.detail else {
+                panic!("expected image");
+            };
+            assert_eq!((image.width, image.height), (Some(80), Some(160)));
+            assert_eq!(image.format, Some(format!("{} preview", meta.extension)));
+            let exif = image.exif.unwrap();
+            assert_eq!(exif.camera.as_deref(), Some(camera));
+            assert_eq!(exif.iso, Some(iso));
+            assert!(
+                extract_searchable_prompt_text(&path)
+                    .unwrap()
+                    .contains(camera)
+            );
+        }
     }
 
     #[test]

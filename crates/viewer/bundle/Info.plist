@@ -80,6 +80,7 @@
 				<string>public.heic</string>
 				<string>public.heif</string>
 				<string>public.avif</string>
+				<string>public.camera-raw-image</string>
 			</array>
 		</dict>
 		<dict>

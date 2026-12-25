@@ -32,6 +32,7 @@ use crate::audio::resample::{AudioWindow, decode_mono_16k_from_file, window_pcm_
 use crate::stage::heif;
 use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT, open_regular};
 use crate::stage::picture::{THUMBNAIL_PIXEL_BYTES, decode_within, scales_within_limits};
+use crate::stage::raw;
 
 /// Maximum raw byte window per text passage for normal English/code prose.
 pub(super) const PASSAGE_TARGET_BYTES: usize = 2048;
@@ -248,7 +249,11 @@ pub(super) struct BatchEncoded {
     pub encoded: EncodedFile,
 }
 
-fn read_image_bytes(file: File) -> Result<Vec<u8>> {
+fn read_image_bytes(file: File, path: &Path) -> Result<Vec<u8>> {
+    if raw::is_raw(path) {
+        let preview = raw::preview(file).context("Read camera RAW file")?;
+        return Ok(preview.context("Unsupported camera RAW: no preview")?.jpeg);
+    }
     let len = file.metadata()?.len();
     ensure!(len <= IMAGE_LIMIT, "Image exceeds the viewer's size limit");
     let capacity = usize::try_from(len).unwrap_or(0).saturating_add(1);
@@ -266,8 +271,12 @@ fn read_image_bytes(file: File) -> Result<Vec<u8>> {
 /// Decodes, downscales to `max_soft_tokens`, and EXIF-orients a bounded local
 /// image file into tightly packed RGB8. JPEGs use DCT-scaled IDCT decoding
 /// (`1/8`, `1/4`, `1/2`, `1`) followed by SIMD downscaling before orientation.
-pub(super) fn decode_oriented_rgb(file: File, max_soft_tokens: usize) -> Result<RgbImage> {
-    let bytes = read_image_bytes(file)?;
+pub(super) fn decode_oriented_rgb(
+    file: File,
+    path: &Path,
+    max_soft_tokens: usize,
+) -> Result<RgbImage> {
+    let bytes = read_image_bytes(file, path)?;
     decode_oriented_rgb_bytes(&bytes, max_soft_tokens)
 }
 
@@ -642,7 +651,7 @@ pub(super) fn encode_seed_vectors(
             );
             let (fresh, _) = open_regular(path)?.context("Seed image is no longer readable")?;
             let tokens = settings.vision_detail.max_tokens();
-            let rgb = decode_oriented_rgb(fresh, tokens)?;
+            let rgb = decode_oriented_rgb(fresh, path, tokens)?;
             actor.encode_image(rgb, tokens, cancel)
         }
         Viewer::Audio => {
@@ -980,9 +989,14 @@ pub(super) fn decode_image_files_batch(
         |input| {
             let (file, opened) =
                 open_regular(&input.prepared.path)?.context("File is no longer readable")?;
-            let bytes = read_image_bytes(file).map_err(Undecodable::mark_unless_unread)?;
+            let path = &input.prepared.path;
+            let bytes = read_image_bytes(file, path).map_err(Undecodable::mark_unless_unread)?;
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            let fts_text = crate::metadata::extract_searchable_prompt_bytes(&bytes);
+            let fts_text = if raw::is_raw(path) {
+                crate::metadata::extract_searchable_prompt_text(path)
+            } else {
+                crate::metadata::extract_searchable_prompt_bytes(&bytes)
+            };
             let rgb =
                 decode_oriented_rgb_bytes(&bytes, max_soft_tokens).map_err(Undecodable::mark)?;
             Ok(DecodedImg {
@@ -2133,7 +2147,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.bmp");
         crate::stage::picture::fixtures::sparse_bitmap(&path, 13_400);
-        let Err(refused) = decode_oriented_rgb(File::open(&path).unwrap(), 140) else {
+        let Err(refused) = decode_oriented_rgb(File::open(&path).unwrap(), &path, 140) else {
             panic!("it was decoded");
         };
         assert!(

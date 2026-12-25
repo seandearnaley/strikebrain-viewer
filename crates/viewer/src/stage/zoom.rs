@@ -887,6 +887,9 @@ fn image_format_label(name: &str) -> Option<String> {
     if ext.is_empty() {
         return None;
     }
+    if explorer::is_camera_raw_extension(ext) {
+        return Some(format!("{} preview", ext.to_ascii_uppercase()));
+    }
     let normalized = match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => "JPEG".to_owned(),
         "tif" | "tiff" => "TIFF".to_owned(),
@@ -918,6 +921,10 @@ mod tests {
         assert_eq!(
             format_image_meta(dims, "photo.jpg", 85 * 1024).as_ref(),
             "3840 × 2160 · JPEG · 85.0 KB"
+        );
+        assert_eq!(
+            format_image_meta(dims, "shot.nef", 24 * 1024 * 1024).as_ref(),
+            "3840 × 2160 · NEF preview · 24.0 MB"
         );
         assert_eq!(
             format_image_meta(dims, "untitled", 512).as_ref(),

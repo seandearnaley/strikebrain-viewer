@@ -309,6 +309,45 @@ fn a_photo_from_a_phone_shows_upright_with_its_size(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_camera_raw_file_shows_its_preview_or_its_name_and_size(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let jpeg = jpeg(40, 30);
+    let mut raw = b"FUJIFILMCCD-RAW 0201".to_vec();
+    raw.resize(84, 0);
+    raw.extend(92_u32.to_be_bytes());
+    raw.extend(u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+    write(dir.path(), "empty.raf", &raw);
+    raw.extend(jpeg);
+    write(dir.path(), "shot.raf", &raw);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+
+    let shot = node(cx, &view, "shot.raf");
+    show(cx, handle, shot);
+    assert_eq!(shown(cx, handle), Some(Shown::Image("shot.raf".into())));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let details = window
+            .find("image-meta")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(details.starts_with("40 × 30 · RAF preview · "), "{details}");
+    })
+    .unwrap();
+
+    let empty = node(cx, &view, "empty.raf");
+    show(cx, handle, empty);
+    assert_eq!(
+        shown(cx, handle),
+        Some(Shown::Unsupported("empty.raf".into()))
+    );
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(window.find("stage-size").label(), Some("92 B"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn a_picture_that_would_read_another_file_or_fill_memory_is_unsupported(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "red.png", png(8, 8));
