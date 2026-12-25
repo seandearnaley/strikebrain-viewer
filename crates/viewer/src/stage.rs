@@ -44,6 +44,7 @@
 mod atlas;
 mod audio;
 mod cache;
+pub(crate) mod color;
 pub(crate) mod compare;
 mod document_images;
 mod find;

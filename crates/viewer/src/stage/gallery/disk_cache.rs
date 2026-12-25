@@ -304,9 +304,10 @@ impl DiskCache {
         hasher.update(stamp.len().to_le_bytes());
         hasher.update(modified_nanos.to_le_bytes());
         hasher.update(bucket_px(fit).to_le_bytes());
-        if matches!(kind, EntryKind::VideoStrip) {
+        match kind {
+            EntryKind::Thumbnail => hasher.update(b"thumb-srgb-v2"),
             // A video named x.png is looked up as a picture first.
-            hasher.update(b"video-strip-v1");
+            EntryKind::VideoStrip => hasher.update(b"video-strip-v1"),
         }
         let digest = hex::encode(hasher.finalize());
         let shard = digest.get(..2)?;
