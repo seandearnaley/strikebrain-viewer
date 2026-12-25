@@ -29,6 +29,7 @@ pub(super) struct SmartViewsUi {
     rename: Option<RenameSession>,
     concepts_collapsed: bool,
     concept_rename: Option<RenameSession>,
+    confirm_delete_concept: Option<String>,
 }
 
 impl ExplorerPanel {
@@ -379,8 +380,11 @@ impl ExplorerPanel {
         }
 
         let theme = cx.theme();
+        let confirming =
+            self.smart_views.confirm_delete_concept.as_deref() == Some(concept.id.as_str());
         let open_id = concept.id.clone();
         let delete_id = concept.id.clone();
+        let confirm_id = concept.id.clone();
         let menu_id = concept.id.clone();
         let menu_name = concept.name.clone();
         let entity = cx.entity();
@@ -405,7 +409,17 @@ impl ExplorerPanel {
             .items_center()
             .cursor_pointer()
             .hover(|s| s.bg(theme.sidebar_accent))
+            .when(confirming, |row| {
+                row.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.smart_views.confirm_delete_concept = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.smart_views.confirm_delete_concept = None;
                 this.state.update(cx, |s, cx| s.open_concept(&open_id, cx));
             }))
             .context_menu(move |menu, _, _| {
@@ -425,11 +439,60 @@ impl ExplorerPanel {
                     .text_color(theme.sidebar_foreground)
                     .child(label),
             )
+            .child(Self::render_concept_row_actions(
+                ix, confirming, counts, delete_id, confirm_id, cx,
+            ))
+            .into_any_element()
+    }
+
+    fn render_concept_row_actions(
+        ix: usize,
+        confirming: bool,
+        counts: SharedString,
+        delete_id: String,
+        confirm_id: String,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if confirming {
+            return h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new(("concept-confirm-delete", ix))
+                        .xsmall()
+                        .danger()
+                        .label("Delete")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.smart_views.confirm_delete_concept = None;
+                            this.state
+                                .update(cx, |s, cx| s.delete_concept(&confirm_id, cx));
+                        })),
+                )
+                .child(
+                    Button::new(("concept-cancel-delete", ix))
+                        .xsmall()
+                        .ghost()
+                        .label("Cancel")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.smart_views.confirm_delete_concept = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .items_center()
+            .gap_1p5()
             .child(
                 div()
                     .font_features(TABULAR_FIGURES.clone())
                     .text_size(px(10.))
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted)
                     .child(counts),
             )
             .child(
@@ -443,8 +506,8 @@ impl ExplorerPanel {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.state
-                            .update(cx, |s, cx| s.delete_concept(&delete_id, cx));
+                        this.smart_views.confirm_delete_concept = Some(delete_id.clone());
+                        cx.notify();
                     })),
             )
             .into_any_element()
@@ -501,7 +564,7 @@ fn concept_context_menu(
     name: &str,
 ) -> gpui_kit::component::menu::PopupMenu {
     let open_state = state.clone();
-    let delete_state = state.clone();
+    let delete_panel = panel.clone();
     let rename_panel = panel.clone();
     let open_id = id.to_owned();
     let rename_id = id.to_owned();
@@ -518,8 +581,11 @@ fn concept_context_menu(
         }),
     )
     .separator()
-    .item(PopupMenuItem::new("Delete").on_click(move |_, _, cx| {
-        delete_state.update(cx, |s, cx| s.delete_concept(&delete_id, cx));
+    .item(PopupMenuItem::new("Delete…").on_click(move |_, _, cx| {
+        delete_panel.update(cx, |this, cx| {
+            this.smart_views.confirm_delete_concept = Some(delete_id.clone());
+            cx.notify();
+        });
     }))
 }
 
@@ -911,12 +977,19 @@ mod tests {
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.try_find("search-concept-chip").is_some());
-            w.click(("concept-delete", 0usize), cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        cx.update_window(handle, |_, w, cx| {
-            w.render_frame(cx);
+            for (btn, visible) in [
+                ("concept-delete", true),
+                ("concept-cancel-delete", false),
+                ("concept-delete", true),
+                ("concept-confirm-delete", false),
+            ] {
+                w.click((btn, 0usize), cx);
+                w.render_frame(cx);
+                assert_eq!(
+                    w.try_find(("concept-confirm-delete", 0usize)).is_some(),
+                    visible
+                );
+            }
             assert!(w.try_find("sidebar-concepts").is_none());
         })
         .unwrap();

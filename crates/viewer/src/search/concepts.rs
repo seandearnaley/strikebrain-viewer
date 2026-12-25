@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -164,15 +164,41 @@ pub(crate) fn train_linear_probe(
     Some((w.to_vec(), b))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TrainedConcept {
+    pub weights: Vec<f32>,
+    pub bias: f32,
+    pub example_vectors: BTreeMap<PathBuf, Vec<f32>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TrainOutcome {
+    Trained(TrainedConcept),
+    MissingExamples,
+    NotIndexed,
+}
+
+fn cached_vector(cached: &BTreeMap<PathBuf, Vec<f32>>, path: &Path) -> Option<[f32; WIDTH]> {
+    let raw = cached.get(path)?;
+    if raw.len() != WIDTH || !raw.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut out = [0.0_f32; WIDTH];
+    out.copy_from_slice(raw);
+    Some(out)
+}
+
 pub(crate) fn train_concept_from_roots(
     store: &Path,
     profile: ModelProfile,
     roots: &[PathBuf],
     positives: &[PathBuf],
     negatives: &[PathBuf],
-) -> Result<Option<(Vec<f32>, f32)>> {
+    cached: &BTreeMap<PathBuf, Vec<f32>>,
+    require_all_examples: bool,
+) -> Result<TrainOutcome> {
     if positives.is_empty() || roots.is_empty() {
-        return Ok(None);
+        return Ok(TrainOutcome::NotIndexed);
     }
 
     let mut slabs = Vec::with_capacity(roots.len());
@@ -182,22 +208,29 @@ pub(crate) fn train_concept_from_roots(
 
     let mut pos_vecs = Vec::with_capacity(positives.len());
     let mut neg_vecs = Vec::with_capacity(negatives.len());
+    let mut example_vectors = BTreeMap::new();
     let mut excluded: HashSet<&Path> = HashSet::with_capacity(positives.len() + negatives.len());
 
     for path in positives {
         excluded.insert(path.as_path());
-        if let Some(vec) = lookup_centroid(&slabs, path) {
+        if let Some(vec) = lookup_centroid(&slabs, path).or_else(|| cached_vector(cached, path)) {
             pos_vecs.push(vec);
+            example_vectors.insert(path.clone(), vec.to_vec());
+        } else if require_all_examples {
+            return Ok(TrainOutcome::MissingExamples);
         }
     }
     for path in negatives {
         excluded.insert(path.as_path());
-        if let Some(vec) = lookup_centroid(&slabs, path) {
+        if let Some(vec) = lookup_centroid(&slabs, path).or_else(|| cached_vector(cached, path)) {
             neg_vecs.push(vec);
+            example_vectors.insert(path.clone(), vec.to_vec());
+        } else if require_all_examples {
+            return Ok(TrainOutcome::MissingExamples);
         }
     }
     if pos_vecs.is_empty() {
-        return Ok(None);
+        return Ok(TrainOutcome::NotIndexed);
     }
 
     let per_root = (MAX_BACKGROUND_SAMPLES / slabs.len().max(1)).max(16);
@@ -213,7 +246,26 @@ pub(crate) fn train_concept_from_roots(
         }
     }
 
-    Ok(train_linear_probe(&pos_vecs, &neg_vecs, &background))
+    Ok(
+        train_linear_probe(&pos_vecs, &neg_vecs, &background).map_or(
+            TrainOutcome::NotIndexed,
+            |(weights, bias)| {
+                TrainOutcome::Trained(TrainedConcept {
+                    weights,
+                    bias,
+                    example_vectors,
+                })
+            },
+        ),
+    )
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConceptSearch {
+    pub hits: Vec<Hit>,
+    pub indexed: usize,
+    pub direction: Option<[f32; WIDTH]>,
+    pub capped: bool,
 }
 
 pub(crate) fn score_concept_roots(
@@ -224,9 +276,14 @@ pub(crate) fn score_concept_roots(
     concept: &SavedConcept,
     kind: KindFilter,
     options: SearchOptions,
-) -> Result<(Vec<Hit>, usize, Option<[f32; WIDTH]>)> {
+) -> Result<ConceptSearch> {
     if roots.is_empty() {
-        return Ok((Vec::new(), 0, None));
+        return Ok(ConceptSearch {
+            hits: Vec::new(),
+            indexed: 0,
+            direction: None,
+            capped: false,
+        });
     }
 
     let (weights, bias) = if concept.weights.len() == WIDTH
@@ -234,20 +291,28 @@ pub(crate) fn score_concept_roots(
         && concept.weights.iter().all(|v| v.is_finite())
     {
         (concept.weights.clone(), concept.bias)
-    } else if let Some(trained) = train_concept_from_roots(
+    } else if let TrainOutcome::Trained(trained) = train_concept_from_roots(
         store,
         profile,
         roots,
         &concept.positives,
         &concept.negatives,
+        &concept.example_vectors,
+        false,
     )? {
-        trained
+        (trained.weights, trained.bias)
     } else {
-        return Ok((Vec::new(), 0, None));
+        return Ok(ConceptSearch {
+            hits: Vec::new(),
+            indexed: 0,
+            direction: None,
+            capped: false,
+        });
     };
 
     let min_prob = min_probability_for(options.sensitivity);
     let limit = options.limit.count();
+    let probe_limit = limit.saturating_add(1);
     let filter = FileFilter::new(kind, options);
     let scope_dir = match scope {
         SearchScope::AllFolders => None,
@@ -271,23 +336,36 @@ pub(crate) fn score_concept_roots(
             || guard.indexed_count(kind),
             |dir| guard.indexed_count_in_scope(kind, dir),
         );
-        combined
-            .extend(guard.rank_linear_probe(root_scope, &weights, bias, filter, min_prob, limit));
+        combined.extend(guard.rank_linear_probe(
+            root_scope,
+            &weights,
+            bias,
+            filter,
+            min_prob,
+            probe_limit,
+        ));
     }
 
     combined.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
-    let mut seen = HashSet::with_capacity(combined.len().min(limit));
+    let mut seen = HashSet::with_capacity(combined.len().min(probe_limit));
     let mut hits = Vec::with_capacity(combined.len().min(limit));
+    let mut capped = false;
     for (_, hit) in combined {
         if seen.insert(hit.path.clone()) {
-            hits.push(hit);
             if hits.len() >= limit {
+                capped = true;
                 break;
             }
+            hits.push(hit);
         }
     }
 
-    Ok((hits, indexed, unit_direction(&weights)))
+    Ok(ConceptSearch {
+        hits,
+        indexed,
+        direction: unit_direction(&weights),
+        capped,
+    })
 }
 
 fn lookup_centroid(
@@ -402,25 +480,29 @@ mod tests {
             fixture.root.join("hero_b.txt"),
         ];
         let negatives = vec![fixture.root.join("noise_a.txt")];
-        let (weights, bias) = train_concept_from_roots(
+        let TrainOutcome::Trained(trained) = train_concept_from_roots(
             fixture.store.path(),
             ModelProfile::BalancedQ8,
             &roots,
             &positives,
             &negatives,
+            &BTreeMap::new(),
+            false,
         )
-        .unwrap()
-        .unwrap();
+        .unwrap() else {
+            panic!("expected trained concept");
+        };
 
         let concept = SavedConcept {
             id: "concept-1".into(),
             name: "Hero".into(),
             positives,
             negatives,
-            weights,
-            bias,
+            weights: trained.weights,
+            bias: trained.bias,
+            example_vectors: trained.example_vectors,
         };
-        let (hits, indexed, dir) = score_concept_roots(
+        let found = score_concept_roots(
             fixture.store.path(),
             ModelProfile::BalancedQ8,
             &roots,
@@ -431,11 +513,81 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(indexed, 5);
-        assert!(dir.is_some());
-        let paths: Vec<&Path> = hits.iter().map(|h| h.path.as_path()).collect();
+        assert_eq!(found.indexed, 5);
+        assert!(found.direction.is_some());
+        assert!(!found.capped);
+        let paths: Vec<&Path> = found.hits.iter().map(|h| h.path.as_path()).collect();
         assert!(paths.contains(&fixture.root.join("candidate.txt").as_path()));
         assert!(!paths.contains(&fixture.root.join("noise_a.txt").as_path()));
+    }
+
+    #[test]
+    fn refining_a_concept_with_a_closed_folder_keeps_cached_example_vectors() {
+        let folder_a = Indexed::new(&[
+            ("pos_a.txt", basis(0, 1.0, 4, 0.1).to_vec()),
+            ("extra_neg.txt", basis(2, 1.0, 5, 0.1).to_vec()),
+        ]);
+        let folder_b = Indexed::new(&[
+            ("pos_b.txt", basis(0, 0.95, 6, 0.2).to_vec()),
+            ("neg_b.txt", basis(1, 1.0, 7, 0.1).to_vec()),
+        ]);
+        let both_roots = vec![folder_a.root.clone(), folder_b.root.clone()];
+        let pos_a = folder_a.root.join("pos_a.txt");
+        let pos_b = folder_b.root.join("pos_b.txt");
+        let neg_b = folder_b.root.join("neg_b.txt");
+        let extra_neg = folder_a.root.join("extra_neg.txt");
+
+        crate::search::seed_vectors_for_test(
+            folder_a.store.path(),
+            &folder_b.root,
+            &[
+                (&pos_b, basis(0, 0.95, 6, 0.2).to_vec(), Vec::new()),
+                (&neg_b, basis(1, 1.0, 7, 0.1).to_vec(), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        let TrainOutcome::Trained(initial) = train_concept_from_roots(
+            folder_a.store.path(),
+            ModelProfile::BalancedQ8,
+            &both_roots,
+            &[pos_a.clone(), pos_b.clone()],
+            std::slice::from_ref(&neg_b),
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap() else {
+            panic!("initial train should succeed");
+        };
+        assert_eq!(initial.example_vectors.len(), 3);
+
+        let TrainOutcome::Trained(refined) = train_concept_from_roots(
+            folder_a.store.path(),
+            ModelProfile::BalancedQ8,
+            std::slice::from_ref(&folder_a.root),
+            &[pos_a.clone(), pos_b.clone()],
+            &[neg_b.clone(), extra_neg.clone()],
+            &initial.example_vectors,
+            true,
+        )
+        .unwrap() else {
+            panic!("refine with cached vectors should succeed");
+        };
+        assert_eq!(refined.example_vectors.len(), 4);
+        assert!(refined.example_vectors.contains_key(&pos_b));
+        assert!(refined.example_vectors.contains_key(&neg_b));
+
+        let legacy = train_concept_from_roots(
+            folder_a.store.path(),
+            ModelProfile::BalancedQ8,
+            std::slice::from_ref(&folder_a.root),
+            &[pos_a, pos_b],
+            &[neg_b, extra_neg],
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(legacy, TrainOutcome::MissingExamples);
     }
 
     #[test]
@@ -452,9 +604,10 @@ mod tests {
             negatives: Vec::new(),
             weights: basis(0, 1.0, 4, 0.1).to_vec(),
             bias: 0.0,
+            example_vectors: BTreeMap::new(),
         };
         let indexed = |scope: SearchScope, kind| {
-            let (hits, indexed, _) = score_concept_roots(
+            let found = score_concept_roots(
                 fixture.store.path(),
                 ModelProfile::BalancedQ8,
                 std::slice::from_ref(&fixture.root),
@@ -464,8 +617,8 @@ mod tests {
                 SearchOptions::default(),
             )
             .unwrap();
-            assert_eq!(hits.len(), indexed);
-            indexed
+            assert_eq!(found.hits.len(), found.indexed);
+            found.indexed
         };
         let sea = SearchScope::Folder(fixture.root.join("sea"));
         assert_eq!(indexed(SearchScope::AllFolders, KindFilter::All), 3);

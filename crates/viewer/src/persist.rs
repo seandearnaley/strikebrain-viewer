@@ -15,6 +15,7 @@
 //! go to a temporary file, synced to disk, that is renamed over the old
 //! one, so a reader never sees half a file.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -142,6 +143,8 @@ pub struct SavedConcept {
     pub weights: Vec<f32>,
     /// Trained linear probe bias term.
     pub bias: f32,
+    /// Cached 256-dim centroids for saved examples.
+    pub example_vectors: BTreeMap<PathBuf, Vec<f32>>,
 }
 
 impl SavedConcept {
@@ -681,6 +684,22 @@ impl StateStore {
         let saved = decode(&bytes)?;
         self.lock().asked = Some(bytes);
         Some(saved)
+    }
+
+    pub(crate) fn scope_baseline_folders(&self, opened: &[PathBuf]) {
+        let mut written = self.lock();
+        let Some(mut base) = written.asked.as_deref().and_then(decode) else {
+            return;
+        };
+        let before = base.view.folders.len();
+        base.view
+            .folders
+            .retain(|folder| opened.iter().any(|path| path == &folder.path));
+        if base.view.folders.len() != before
+            && let Ok(bytes) = encode(&base)
+        {
+            written.asked = Some(bytes);
+        }
     }
 
     /// A ticket for a save about to be taken: saves are written only in

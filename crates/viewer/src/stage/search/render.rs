@@ -734,12 +734,19 @@ impl StageSearch {
             )
     }
 
+    fn search_error(&self, cx: &App) -> Option<SharedString> {
+        let searches = self.has_active_query(cx);
+        let unreadable = searches && matches!(self.vectors, ResultVectors::Unreadable);
+        self.error
+            .clone()
+            .map(SharedString::from)
+            .or_else(|| unreadable.then(|| "Couldn't read search index".into()))
+    }
+
     fn render_status(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme();
         let searches = self.has_active_query(cx);
-        let unreadable = searches && matches!(self.vectors, ResultVectors::Unreadable);
-        let error = self.error.clone().map(SharedString::from);
-        if let Some(text) = error.or(unreadable.then(|| "Couldn't read search index".into())) {
+        if let Some(text) = self.search_error(cx) {
             return Some(
                 div()
                     .id("search-status")
@@ -756,28 +763,27 @@ impl StageSearch {
             return None;
         }
         let count = self.visible.len();
+        let capped = self.results.capped && count >= self.options.limit.count();
+        let matches_label = if count == 1 {
+            "1 match".to_owned()
+        } else if capped {
+            format!("{}+ matches", grouped(count))
+        } else {
+            format!("{} matches", grouped(count))
+        };
         let mut label = if self.is_searching() {
             if count == 0 {
                 "Searching…".to_owned()
-            } else if count == 1 {
-                "1 match · Refining…".to_owned()
             } else {
-                format!("{} matches · Refining…", grouped(count))
+                format!("{matches_label} · Refining…")
             }
         } else if self.results.indexed > 0 {
-            if count == 1 {
-                format!("1 match · {} indexed", grouped(self.results.indexed))
-            } else {
-                format!(
-                    "{} matches · {} indexed",
-                    grouped(count),
-                    grouped(self.results.indexed)
-                )
-            }
-        } else if count == 1 {
-            "1 match".to_owned()
+            format!(
+                "{matches_label} · {} indexed",
+                grouped(self.results.indexed)
+            )
         } else {
-            format!("{} matches", grouped(count))
+            matches_label
         };
         if matches!(self.vectors, ResultVectors::NothingIndexed) {
             label.push_str(" · No indexed files");
@@ -1161,6 +1167,9 @@ impl StageSearch {
             return container.child(self.render_loading_skeleton(cx));
         }
         if !has_hits {
+            if let Some(error) = self.search_error(cx) {
+                return container.child(self.render_search_error(error, cx));
+            }
             return container.child(self.render_no_matches(cx));
         }
 
@@ -1340,6 +1349,61 @@ impl StageSearch {
                     .when_some(recent, |empty, section| {
                         empty.content(EmptyContent::new().child(section))
                     }),
+            )
+            .into_any_element()
+    }
+
+    fn render_search_error(&self, error: SharedString, cx: &Context<Self>) -> AnyElement {
+        let retry_concept = self.active_concept_id.is_some();
+        let actions = h_flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                Button::new("search-retry-error")
+                    .small()
+                    .label("Retry")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.error = None;
+                        if retry_concept {
+                            this.run_concept_search(cx);
+                        } else {
+                            this.run_search_with(true, true, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("search-clear-empty")
+                    .small()
+                    .ghost()
+                    .label("Clear Search")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_search(window, cx);
+                    })),
+            );
+        div()
+            .id("search-error")
+            .test_support()
+            .role(Role::Alert)
+            .aria_label(error.clone())
+            .size_full()
+            .flex()
+            .child(
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(
+                                        Icon::new(Icons::TriangleAlert)
+                                            .size_4()
+                                            .text_color(cx.theme().danger),
+                                    ),
+                            )
+                            .title(EmptyTitle::new().child(error)),
+                    )
+                    .content(EmptyContent::new().child(actions)),
             )
             .into_any_element()
     }

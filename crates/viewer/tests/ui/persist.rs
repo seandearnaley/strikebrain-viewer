@@ -414,14 +414,20 @@ fn another_folder_opens_fresh_in_the_saved_window(cx: &mut TestAppContext) {
     let width = cx.update(|cx| view.read(cx).explorer_width(cx));
     assert_eq!(width, 380.);
     cx.quit();
-    // Exactly the folders asked for opened, and they are what is saved.
-    let paths: Vec<PathBuf> = saved(store.path())
-        .view
-        .folders
-        .into_iter()
-        .map(|folder| folder.path)
+    // Previously saved folders stay preserved alongside the newly opened folder.
+    let saved_folders = saved(store.path()).view.folders;
+    let paths: Vec<PathBuf> = saved_folders
+        .iter()
+        .map(|folder| folder.path.clone())
         .collect();
-    assert_eq!(paths, [explorer::canonical(other.path()).unwrap()]);
+    assert_eq!(
+        paths,
+        [
+            explorer::canonical(saved_folder.path()).unwrap(),
+            explorer::canonical(other.path()).unwrap(),
+        ]
+    );
+    assert_eq!(saved_folders[0].selection.files, ["a.txt"]);
 }
 
 #[gpui_kit::test]
@@ -661,18 +667,18 @@ fn a_folder_argument_that_cannot_be_read_opens_as_its_row(cx: &mut TestAppContex
     assert_eq!(rows_now(&mut cx, handle), ["no such folder"]);
     assert_eq!(read(&mut cx, &view, AppState::selected_count), 0);
     cx.quit();
-    // Exactly the folders asked for: the one saved before is not. One that
-    // is gone is where its parent resolves to.
+    // Preserves previously saved folders alongside the folder opened from the command line.
     let paths: Vec<PathBuf> = saved(store.path())
         .view
         .folders
         .into_iter()
         .map(|folder| folder.path)
         .collect();
+    let original = explorer::canonical(dir.path()).unwrap();
     let resolved = explorer::canonical(state_dir.path())
         .unwrap()
         .join("no such folder");
-    assert_eq!(paths, [resolved]);
+    assert_eq!(paths, [original, resolved]);
 }
 
 #[gpui_kit::test]

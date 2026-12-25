@@ -115,6 +115,10 @@ fn full(root: &Path) -> Saved {
             negatives: vec![root.join("second")],
             weights: vec![0.25_f32; crate::search::backend::WIDTH],
             bias: -0.5,
+            example_vectors: std::collections::BTreeMap::from([(
+                root.join("src/main.rs"),
+                vec![0.5_f32; crate::search::backend::WIDTH],
+            )]),
         }],
     }
 }

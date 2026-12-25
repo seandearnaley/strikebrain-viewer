@@ -32,7 +32,7 @@ use super::history::Record;
 use super::restore::Pending;
 use super::{AppState, ScanStatus, StateEvent};
 use crate::menus::APP_NAME;
-use crate::persist::{Saved, SavedView, plan_launch_resolved};
+use crate::persist::{Saved, SavedView, StateStore, plan_launch_resolved};
 use places::Place;
 pub(super) use places::Places;
 
@@ -313,6 +313,7 @@ impl AppState {
         &mut self,
         paths: Vec<PathBuf>,
         saved: Option<Saved>,
+        store: Option<StateStore>,
         cx: &mut Context<Self>,
     ) {
         let had_cli = !paths.is_empty();
@@ -338,7 +339,20 @@ impl AppState {
             self.pending_opens.launch_view = Some(saved.view.clone());
         }
         self.pending_opens.chosen_before = self.chosen();
-        let plan_task = cx.background_spawn(async move { plan_launch_resolved(paths, saved) });
+        let plan_task = cx.background_spawn(async move {
+            let (plan, resolved) = plan_launch_resolved(paths, saved);
+            if had_cli && let Some(store) = store {
+                let opened: Vec<PathBuf> = resolved
+                    .iter()
+                    .filter(|(_, is_file)| !is_file)
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                if !opened.is_empty() {
+                    store.scope_baseline_folders(&opened);
+                }
+            }
+            (plan, resolved)
+        });
         self.pending_opens.launch_task = Some(cx.spawn(async move |this, cx| {
             let (plan, resolved) = plan_task.await;
             let _alive = this.update(cx, |this, cx| {
@@ -1499,7 +1513,7 @@ mod tests {
                 view,
                 ..crate::Saved::default()
             };
-            state.start_deferred_launch(Vec::new(), Some(saved), cx);
+            state.start_deferred_launch(Vec::new(), Some(saved), None, cx);
             // The volume the saved folder was on is slow to say it is gone.
             state.pending_opens.launch_task = Some(gpui_kit::Task::ready(()));
             state.open_paths(vec![file.clone()], Vec::new(), cx);
@@ -1534,7 +1548,7 @@ mod tests {
         };
         let state = cx.new(|cx| AppState::new(Launch::Empty, cx));
         state.update(cx, |state, cx| {
-            state.start_deferred_launch(named, Some(saved), cx);
+            state.start_deferred_launch(named, Some(saved), None, cx);
             state.pending_opens.launch_task = Some(gpui_kit::Task::ready(()));
         });
         state

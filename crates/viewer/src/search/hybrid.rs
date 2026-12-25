@@ -436,26 +436,36 @@ fn add_rrf_signal(
 
 /// Fuses ranked filename, FTS5 lexical, and semantic lists using standard
 /// Reciprocal Rank Fusion (`score = sum(w_i / (k + rank_i))`, `k = 60`).
+#[cfg(test)]
 pub(crate) fn fuse_rrf(
     filenames: &[FilenameHit],
     fts_hits: &[FtsHit],
     semantic: &[Hit],
     limit: usize,
 ) -> Vec<Hit> {
-    fuse_rrf_with_similar(filenames, fts_hits, semantic, &[], limit)
+    fuse_rrf_with_similar_capped(filenames, fts_hits, semantic, &[], limit).0
+}
+
+fn fuse_rrf_capped(
+    filenames: &[FilenameHit],
+    fts_hits: &[FtsHit],
+    semantic: &[Hit],
+    limit: usize,
+) -> (Vec<Hit>, bool) {
+    fuse_rrf_with_similar_capped(filenames, fts_hits, semantic, &[], limit)
 }
 
 /// Fuses ranked filename, FTS5 lexical, text-semantic, and example-similarity
 /// lists using Reciprocal Rank Fusion (`ENG-18`).
-pub(crate) fn fuse_rrf_with_similar(
+fn fuse_rrf_with_similar_capped(
     filenames: &[FilenameHit],
     fts_hits: &[FtsHit],
     semantic: &[Hit],
     similar: &[Hit],
     limit: usize,
-) -> Vec<Hit> {
+) -> (Vec<Hit>, bool) {
     if limit == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut merged: HashMap<PathBuf, RrfAcc> = HashMap::new();
 
@@ -519,8 +529,9 @@ pub(crate) fn fuse_rrf_with_similar(
             .then_with(|| compare_names(file_name(&a.hit.path), file_name(&b.hit.path)))
             .then_with(|| a.hit.path.cmp(&b.hit.path))
     });
+    let capped = ranked.len() > limit;
     ranked.truncate(limit);
-    ranked.into_iter().map(|acc| acc.hit).collect()
+    (ranked.into_iter().map(|acc| acc.hit).collect(), capped)
 }
 
 /// Runs FTS5 across every `(root, sub_scope)` pair in scope and interleaves the
@@ -593,6 +604,14 @@ pub(crate) fn phase1_lexical(
         &mut memory,
         &cancel,
     )
+    .map(|p| (p.filenames, p.fts_hits, p.hits))
+}
+
+pub(crate) struct Phase1Lexical {
+    pub filenames: Vec<FilenameHit>,
+    pub fts_hits: Vec<FtsHit>,
+    pub hits: Vec<Hit>,
+    pub capped: bool,
 }
 
 /// Executes Phase 1 lexical search using a reusable in-memory FTS5 cache for
@@ -610,12 +629,17 @@ pub(crate) fn phase1_lexical_live(
     query: &Query,
     memory_fts: &mut fts::MemoryFts,
     cancel: &AtomicBool,
-) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
+) -> Result<Phase1Lexical> {
     if !query.options.mode.includes_lexical() {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok(Phase1Lexical {
+            filenames: Vec::new(),
+            fts_hits: Vec::new(),
+            hits: Vec::new(),
+            capped: false,
+        });
     }
     let limit = query.options.limit.count();
-    let signal_depth = limit.max(SIGNAL_LIMIT);
+    let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
     let scopes = resolve_scopes(roots, scope);
     let filenames = tree.map_or_default(|t| {
         rank_filenames(t, scope, query, signal_depth, store, memory_fts, cancel)
@@ -630,8 +654,13 @@ pub(crate) fn phase1_lexical_live(
         Some(memory_fts),
         cancel,
     )?;
-    let fused = fuse_rrf(&filenames, &fts_hits, &[], limit);
-    Ok((filenames, fts_hits, fused))
+    let (hits, capped) = fuse_rrf_capped(&filenames, &fts_hits, &[], limit);
+    Ok(Phase1Lexical {
+        filenames,
+        fts_hits,
+        hits,
+        capped,
+    })
 }
 
 /// Scores a multi-seed Rocchio query against `slab`, preserving multi-segment
@@ -696,12 +725,13 @@ pub(crate) fn find_similar_cached(
     cancel: &AtomicBool,
 ) -> Result<Results> {
     if !query.has_seeds() {
-        let (_, _, hits) = phase1_lexical_live(
+        let phase1 = phase1_lexical_live(
             store, profile, roots, scope, tree, query, memory_fts, cancel,
         )?;
         return Ok(Results {
             query: query.clone(),
-            hits,
+            hits: phase1.hits,
+            capped: phase1.capped,
             complete: true,
             semantic_pending: false,
             ..Results::default()
@@ -709,7 +739,7 @@ pub(crate) fn find_similar_cached(
     }
     let excluded = query.excluded_paths();
     let limit = query.options.limit.count();
-    let signal_depth = limit.max(SIGNAL_LIMIT);
+    let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
     let scopes = resolve_scopes(roots, scope);
     let (filenames, fts_hits) = if query.options.mode.includes_lexical() {
         let mut filenames = tree.map_or_default(|t| {
@@ -770,10 +800,11 @@ pub(crate) fn find_similar_cached(
     } else {
         (Vec::new(), 0, None)
     };
-    let fused = fuse_rrf_with_similar(&filenames, &fts_hits, &[], &similar, limit);
+    let (fused, capped) = fuse_rrf_with_similar_capped(&filenames, &fts_hits, &[], &similar, limit);
     Ok(Results {
         query: query.clone(),
         hits: fused,
+        capped,
         indexed,
         total: indexed,
         complete: true,
@@ -847,7 +878,12 @@ impl MultiRootVectors {
             vector,
             FileFilter::new(query.kind, query.options),
             query.options.sensitivity.semantic_min_score(),
-            query.options.limit.count().max(SIGNAL_LIMIT),
+            query
+                .options
+                .limit
+                .count()
+                .saturating_add(1)
+                .max(SIGNAL_LIMIT),
         )
     }
 }
@@ -1153,8 +1189,12 @@ impl HybridSession {
         let started = Instant::now();
         let excluded = query.excluded_paths();
         let limit = query.options.limit.count();
-        let signal_depth = limit.max(SIGNAL_LIMIT);
-        let (mut filenames, mut fts_hits, _) = phase1_lexical_live(
+        let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
+        let Phase1Lexical {
+            mut filenames,
+            mut fts_hits,
+            ..
+        } = phase1_lexical_live(
             self.store.as_deref(),
             self.settings.profile,
             &self.roots,
@@ -1182,13 +1222,19 @@ impl HybridSession {
         let query_vector = algebra_query_vector(&positives, &negatives, self.text_vector(query));
         let (indexed, similar_hits, text_semantic) =
             self.score_similar_signals(query, &positives, &negatives, &excluded, signal_depth);
-        let fused =
-            fuse_rrf_with_similar(&filenames, &fts_hits, &text_semantic, &similar_hits, limit);
+        let (fused, capped) = fuse_rrf_with_similar_capped(
+            &filenames,
+            &fts_hits,
+            &text_semantic,
+            &similar_hits,
+            limit,
+        );
         self.last_filenames = filenames;
         self.last_fts_hits = fts_hits;
         let out = Results {
             query: query.clone(),
             hits: fused,
+            capped,
             indexed,
             total: indexed,
             complete: true,
@@ -1279,7 +1325,7 @@ impl HybridSession {
     ) -> Result<bool> {
         let phase1_start = Instant::now();
         let limit = query.options.limit.count();
-        let signal_depth = limit.max(SIGNAL_LIMIT);
+        let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
         let indexed_now = self
             .vectors
             .as_ref()
@@ -1308,9 +1354,11 @@ impl HybridSession {
             && query.kind != KindFilter::Images
             && !query.text.trim().is_empty();
         if !filenames.is_empty() && (will_run_fts || will_run_semantic) {
+            let (hits, capped) = fuse_rrf_capped(&filenames, &[], &[], limit);
             publish(Results {
                 query: query.clone(),
-                hits: fuse_rrf(&filenames, &[], &[], limit),
+                hits,
+                capped,
                 indexed: indexed_now,
                 total: indexed_now,
                 complete: false,
@@ -1338,9 +1386,11 @@ impl HybridSession {
             return Ok(false);
         }
 
+        let (hits, capped) = fuse_rrf_capped(&filenames, &fts_hits, &[], limit);
         let phase1_results = Results {
             query: query.clone(),
-            hits: fuse_rrf(&filenames, &fts_hits, &[], limit),
+            hits,
+            capped,
             indexed: indexed_now,
             total: indexed_now,
             complete: !will_run_semantic,
@@ -1387,13 +1437,14 @@ impl HybridSession {
         Ok(None)
     }
 
-    fn fuse_with_lexical(&self, query: &Query, mut semantic: Vec<Hit>) -> Vec<Hit> {
+    fn fuse_with_lexical(&self, query: &Query, mut semantic: Vec<Hit>) -> (Vec<Hit>, bool) {
         let limit = query.options.limit.count();
         if query.options.mode.includes_lexical() {
-            fuse_rrf(&self.last_filenames, &self.last_fts_hits, &semantic, limit)
+            fuse_rrf_capped(&self.last_filenames, &self.last_fts_hits, &semantic, limit)
         } else {
+            let capped = semantic.len() > limit;
             semantic.truncate(limit);
-            semantic
+            (semantic, capped)
         }
     }
 
@@ -1433,13 +1484,14 @@ impl HybridSession {
         let text_vector = self.text_vector(query);
         let semantic_hits = text_vector.map_or_default(|vector| vec_store.rank_text(vector, query));
         let semantic = semantic_hits.len();
-        let fused = self.fuse_with_lexical(query, semantic_hits);
+        let (fused, capped) = self.fuse_with_lexical(query, semantic_hits);
         let indexed = vec_store.indexed_count(query.kind);
         let entries_len = vec_store.slab.len();
         let query_vector = text_vector.map(Arc::from);
         let out = Results {
             query: query.clone(),
             hits: fused,
+            capped,
             indexed,
             total: indexed,
             complete: true,
@@ -1474,9 +1526,9 @@ impl HybridSession {
             return;
         };
         let limit = query.options.limit.count();
-        let signal_depth = limit.max(SIGNAL_LIMIT);
+        let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
         let indexed = vec_store.indexed_count(query.kind);
-        let (fused, query_vector) = if query.has_seeds() {
+        let (fused, capped, query_vector) = if query.has_seeds() {
             let (positives, negatives) = self.resolve_cached_seeds(query);
             if positives.is_empty() && negatives.is_empty() {
                 return;
@@ -1485,20 +1537,20 @@ impl HybridSession {
             let qvec = algebra_query_vector(&positives, &negatives, self.text_vector(query));
             let (_, similar, text_sem) =
                 self.score_similar_signals(query, &positives, &negatives, &excluded, signal_depth);
-            let fused = fuse_rrf_with_similar(
+            let (fused, capped) = fuse_rrf_with_similar_capped(
                 &self.last_filenames,
                 &self.last_fts_hits,
                 &text_sem,
                 &similar,
                 limit,
             );
-            (fused, qvec)
+            (fused, capped, qvec)
         } else {
             let Some(vector) = self.text_vector(query) else {
                 return;
             };
-            let hits = self.fuse_with_lexical(query, vec_store.rank_text(vector, query));
-            (hits, Some(Arc::from(vector)))
+            let (hits, capped) = self.fuse_with_lexical(query, vec_store.rank_text(vector, query));
+            (hits, capped, Some(Arc::from(vector)))
         };
         let signature = (indexed, fused.iter().map(|h| h.path.clone()).collect());
         if signature == self.last_published_signature {
@@ -1507,6 +1559,7 @@ impl HybridSession {
         let out = Results {
             query: query.clone(),
             hits: fused,
+            capped,
             indexed,
             total: indexed,
             complete: true,
@@ -2305,21 +2358,21 @@ mod tests {
                     )
                     .unwrap()
                 };
-                let (names, _, _) = query(name, filter);
+                let names = query(name, filter).filenames;
                 assert!(
                     names
                         .iter()
                         .any(|n| n.hit.path == path && n.hit.kind == kind),
                     "{name}"
                 );
-                assert!(query(name, KindFilter::Text).2.is_empty());
-                let unfiltered = query(name, KindFilter::All).0;
+                assert!(query(name, KindFilter::Text).hits.is_empty());
+                let unfiltered = query(name, KindFilter::All).filenames;
                 let fused = fuse_rrf(&unfiltered, &[], &vectors, LIMIT);
                 let hit = fused.iter().find(|h| h.path == path).unwrap();
                 assert_eq!(hit.kind, kind);
                 assert_eq!(hit.provenance.semantic, indexed);
                 if !token.is_empty() {
-                    let hits = query(token, filter).1;
+                    let hits = query(token, filter).fts_hits;
                     assert!(
                         hits.iter().any(|h| h.hit.path == path
                             && h.hit.kind == kind
@@ -3130,7 +3183,7 @@ mod tests {
         let mut memory = fts::MemoryFts::new();
         let cancel = AtomicBool::new(false);
 
-        let (_, _, all) = phase1_lexical_live(
+        let all = phase1_lexical_live(
             None,
             ModelProfile::default(),
             std::slice::from_ref(&root),
@@ -3143,10 +3196,11 @@ mod tests {
             &mut memory,
             &cancel,
         )
-        .unwrap();
+        .unwrap()
+        .hits;
         assert_eq!(all.len(), 2);
 
-        let (_, _, only_small) = phase1_lexical_live(
+        let only_small = phase1_lexical_live(
             None,
             ModelProfile::default(),
             std::slice::from_ref(&root),
@@ -3164,12 +3218,13 @@ mod tests {
             &mut memory,
             &cancel,
         )
-        .unwrap();
+        .unwrap()
+        .hits;
         assert_eq!(only_small.len(), 1);
         assert_eq!(only_small[0].path, small);
 
         // Pure Semantic mode skips lexical filename/FTS recall cleanly.
-        let (_, _, semantic_only) = phase1_lexical_live(
+        let semantic_only = phase1_lexical_live(
             None,
             ModelProfile::default(),
             std::slice::from_ref(&root),
@@ -3186,7 +3241,8 @@ mod tests {
             &mut memory,
             &cancel,
         )
-        .unwrap();
+        .unwrap()
+        .hits;
         assert!(semantic_only.is_empty());
     }
 }
