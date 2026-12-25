@@ -7,7 +7,7 @@
 //! area strictly conserves 100% of the scope's bytes.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use explorer::{SizeMetric, StorageId, StorageKind, StorageReport, StorageSlice, format_size};
@@ -124,12 +124,8 @@ pub(super) fn build_topic_tiles(
     centroids: &[CentroidItem],
 ) -> Vec<TopicTile> {
     let scope_total = slice.size(report, focus).get(metric);
-    if scope_total == 0 {
-        return Vec::new();
-    }
-
     let report_files = collect_scope_files(report, slice, focus, metric);
-    let filtered_slice = slice.is_filtered();
+    let group_dirs = collect_file_group_dirs(report, slice, focus, metric);
 
     let eligible: Vec<CentroidItem> = centroids
         .iter()
@@ -137,11 +133,19 @@ pub(super) fn build_topic_tiles(
             if let Some(&bytes) = report_files.get(&item.path) {
                 bytes > 0
             } else {
-                !filtered_slice && item.size > 0
+                item.size > 0
+                    && item
+                        .path
+                        .parent()
+                        .is_some_and(|dir| group_dirs.contains_key(dir))
             }
         })
         .cloned()
         .collect();
+
+    if scope_total == 0 && eligible.is_empty() {
+        return Vec::new();
+    }
 
     let clusters = cluster_topics(&eligible, None);
     let mut assigned_paths: HashSet<PathBuf> = HashSet::new();
@@ -155,9 +159,13 @@ pub(super) fn build_topic_tiles(
             if !assigned_paths.insert(tf.path.clone()) {
                 continue;
             }
-            let raw_bytes = report_files.get(&tf.path).copied().unwrap_or(tf.size);
-            let bytes = raw_bytes.min(remaining_budget);
-            remaining_budget = remaining_budget.saturating_sub(bytes);
+            let bytes = assign_topic_bytes(
+                &tf.path,
+                tf.size,
+                &report_files,
+                &group_dirs,
+                &mut remaining_budget,
+            );
             cluster_bytes = cluster_bytes.saturating_add(bytes);
             files.push(TopicFileEntry {
                 name: file_name(&tf.path),
@@ -216,6 +224,32 @@ pub(super) fn build_topic_tiles(
 
 /// Collects every concrete `StorageKind::File` node under `focus` mapped to its
 /// positive byte size under `slice` and `metric`.
+fn assign_topic_bytes(
+    path: &Path,
+    size: u64,
+    report_files: &HashMap<PathBuf, u64>,
+    group_dirs: &HashMap<PathBuf, bool>,
+    remaining_budget: &mut u64,
+) -> u64 {
+    if let Some(&reported) = report_files.get(path) {
+        let capped = reported.min(*remaining_budget);
+        *remaining_budget = remaining_budget.saturating_sub(capped);
+        return capped;
+    }
+    let counted_in_slice = path
+        .parent()
+        .and_then(|dir| group_dirs.get(dir))
+        .copied()
+        .unwrap_or(false);
+    if counted_in_slice {
+        let capped = size.min(*remaining_budget);
+        *remaining_budget = remaining_budget.saturating_sub(capped);
+        capped
+    } else {
+        size
+    }
+}
+
 fn collect_scope_files(
     report: &StorageReport,
     slice: &StorageSlice,
@@ -246,6 +280,36 @@ fn collect_scope_files(
     out
 }
 
+fn collect_file_group_dirs(
+    report: &StorageReport,
+    slice: &StorageSlice,
+    focus: StorageId,
+    metric: SizeMetric,
+) -> HashMap<PathBuf, bool> {
+    let mut dirs = HashMap::new();
+    let mut stack = vec![focus];
+    while let Some(id) = stack.pop() {
+        let node = report.node(id);
+        match node.kind {
+            StorageKind::FileGroup if node.size.get(metric) > 0 => {
+                let in_slice = slice.size(report, id).get(metric) > 0;
+                dirs.entry(report.abs_path(id))
+                    .and_modify(|seen| *seen |= in_slice)
+                    .or_insert(in_slice);
+            }
+            StorageKind::Dir => {
+                for &child in report.children(id) {
+                    if report.node(child).size.get(metric) > 0 {
+                        stack.push(child);
+                    }
+                }
+            }
+            StorageKind::File | StorageKind::FileGroup | StorageKind::Unreadable => {}
+        }
+    }
+    dirs
+}
+
 impl StorageView {
     fn ensure_topics_loaded(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.indexed_files(cx) else {
@@ -262,9 +326,10 @@ impl StorageView {
         } else if self.topics.search.is_some() {
             return;
         }
+        let report = self.report().cloned();
         self.topics.key = Some(key.clone());
         self.topics.search = Some(self.search_index(
-            move |store, _| match key.load(store) {
+            move |store, _| match key.load(store, report.as_deref()) {
                 Err(NoFiles::NoneMatch) => Ok(Arc::default()),
                 read => read.map(Arc::from),
             },
@@ -980,5 +1045,54 @@ mod tests {
             cx.read_entity(&view, |v, cx| v.state().read(cx).stage_view()),
             StageView::FolderFile
         );
+    }
+
+    #[test]
+    fn indexed_files_in_small_file_groups_keep_their_semantic_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let huge = root.join("huge.bin");
+        fs::write(&huge, vec![0_u8; 200_000]).unwrap();
+        let mut centroids = Vec::new();
+        for i in 0..8 {
+            let path = root.join(format!("note_{i}.txt"));
+            fs::write(&path, vec![b'n'; 128]).unwrap();
+            centroids.push(CentroidItem {
+                path,
+                kind: MediaKind::Text,
+                size: 128,
+                modified: 100,
+                centroid: axis_vec(0),
+            });
+        }
+        let report = scan_storage(&root, &AtomicBool::new(false), None).unwrap();
+        let slice = report.slice(&StorageFilter::default());
+        let tiles = build_topic_tiles(
+            &report,
+            &slice,
+            StorageId::ROOT,
+            SizeMetric::Logical,
+            &centroids,
+        );
+        let semantic_bytes: u64 = tiles
+            .iter()
+            .filter(|t| !t.is_unindexed)
+            .map(|t| t.bytes)
+            .sum();
+        assert_eq!(semantic_bytes, 8 * 128);
+        let filtered = report.slice(&StorageFilter {
+            query: explorer::Query::parse("note_0"),
+            ..StorageFilter::default()
+        });
+        let filtered_tiles = build_topic_tiles(
+            &report,
+            &filtered,
+            StorageId::ROOT,
+            SizeMetric::Logical,
+            &centroids[..1],
+        );
+        assert_eq!(filtered_tiles.len(), 1);
+        assert!(!filtered_tiles[0].is_unindexed);
+        assert_eq!(filtered_tiles[0].bytes, 128);
     }
 }

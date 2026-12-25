@@ -706,6 +706,7 @@ impl Stage {
         self.focus_handle.contains_focused(window, cx)
             || self.search.read(cx).contains_focused(window, cx)
             || self.atlas.read(cx).contains_focused(window, cx)
+            || self.related.read(cx).contains_focused(window, cx)
             || self.find.contains_focused(window, cx)
     }
 
@@ -862,6 +863,11 @@ impl Stage {
             && self.asked.folder_layout == crate::FolderLayout::Storage
         {
             self.storage.update(cx, StorageView::key_pressed);
+        } else if self.asked.folder.is_some()
+            && self.asked.folder_layout == crate::FolderLayout::Atlas
+        {
+            self.atlas
+                .update(cx, |atlas, cx| atlas.focus_canvas(window, cx));
         } else if self.asked.gallery || self.asked.folder.is_some() {
             self.gallery.update(cx, Gallery::key_pressed);
         }

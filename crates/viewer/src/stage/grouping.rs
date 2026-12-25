@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::{ActiveTheme as _, Icon, VirtualListScrollHandle, h_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, ParentElement as _, Pixels,
+    AnyElement, App, ElementId, FontWeight, IntoElement, KeyDownEvent, ParentElement as _, Pixels,
     Role, SharedString, Size, Styled as _, TestSupportExt as _, Window, div, point, prelude::*, px,
     size,
 };
@@ -557,17 +557,21 @@ impl Groups {
     }
 }
 
+type ToggleFn = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// A topic's header: a press closes the topic, or opens it.
 pub(crate) fn topic_header(
     id: impl Into<ElementId>,
     topic: &Topic,
     closed: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let muted_hover = theme.muted.opacity(0.5);
     let label: SharedString = topic.label.clone().into();
+    let on_toggle: ToggleFn = Rc::new(on_toggle);
+    let on_key = Rc::clone(&on_toggle);
     let (badge, ink, title) = if topic.is_other {
         (theme.muted, theme.muted_foreground, theme.muted_foreground)
     } else {
@@ -580,6 +584,7 @@ pub(crate) fn topic_header(
         .role(Role::Button)
         .aria_label(label.clone())
         .aria_expanded(!closed)
+        .tab_index(0)
         .w_full()
         .h(HEADER_HEIGHT)
         .px_4()
@@ -589,7 +594,13 @@ pub(crate) fn topic_header(
         .border_color(theme.border.opacity(0.6))
         .cursor_pointer()
         .hover(move |s| s.bg(muted_hover))
-        .on_click(on_click)
+        .on_click(move |_, window, cx| on_toggle(window, cx))
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                on_key(window, cx);
+            }
+        })
         .child(
             Icon::new(if closed {
                 Icons::ChevronRight

@@ -23,11 +23,39 @@ fn destination(source: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
         return None;
     }
     let path = url.to_file_path().ok()?;
+    #[cfg(windows)]
+    if !same_windows_prefix(source, &path) {
+        return None;
+    }
     let fragment = url
         .fragment()
         .filter(|f| !f.is_empty())
         .map(|f| percent_decode_str(f).decode_utf8_lossy().into_owned());
     Some((path, fragment))
+}
+
+/// Keeps local Markdown links on the same Windows drive or UNC share.
+#[cfg(windows)]
+fn same_windows_prefix(source: &Path, target: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    fn prefix(path: &Path) -> Option<Prefix<'_>> {
+        match path.components().next() {
+            Some(Component::Prefix(p)) => Some(p.kind()),
+            _ => None,
+        }
+    }
+    match (prefix(source), prefix(target)) {
+        (
+            Some(Prefix::Disk(a) | Prefix::VerbatimDisk(a)),
+            Some(Prefix::Disk(b) | Prefix::VerbatimDisk(b)),
+        ) => a.eq_ignore_ascii_case(&b),
+        (
+            Some(Prefix::UNC(sa, sha) | Prefix::VerbatimUNC(sa, sha)),
+            Some(Prefix::UNC(sb, shb) | Prefix::VerbatimUNC(sb, shb)),
+        ) => sa.eq_ignore_ascii_case(sb) && sha.eq_ignore_ascii_case(shb),
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 pub(super) struct FollowedLink {
@@ -330,5 +358,13 @@ mod tests {
         }
         let local = destination(Path::new(r"C:\docs\a.md"), "//other/share/b.md");
         assert_eq!(local, None);
+        let cross_drive = destination(Path::new(r"C:\docs\a.md"), "file:///D:/other.md");
+        assert_eq!(cross_drive, None);
+        let same_drive = destination(Path::new(r"C:\docs\a.md"), "file:///c:/docs/b.md");
+        assert!(
+            same_drive.is_some_and(|(p, _)| {
+                p.to_string_lossy().eq_ignore_ascii_case(r"C:\docs\b.md")
+            })
+        );
     }
 }

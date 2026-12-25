@@ -475,9 +475,9 @@ impl AtlasView {
         let tool = self.tool;
         let bridge_count = self.layout.bridges.len();
         let bridges_label: SharedString = if bridge_count > 0 {
-            format!("Bridges ({bridge_count})").into()
+            format!("Cross-modal ({bridge_count})").into()
         } else {
-            "Bridges".into()
+            "Cross-modal".into()
         };
 
         let mode_switch = ButtonGroup::new("atlas-mode-switch")

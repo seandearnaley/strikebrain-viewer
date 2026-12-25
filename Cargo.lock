@@ -8646,6 +8646,7 @@ dependencies = [
  "half",
  "hex",
  "image",
+ "jiff 1.1.1",
  "jpeg-decoder",
  "libc",
  "markdown",

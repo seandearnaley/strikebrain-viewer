@@ -256,6 +256,7 @@ pub struct AppState {
     /// Where `tile` was last seen in the gallery: where its focus goes if
     /// its file goes.
     tile_at: usize,
+    gallery_order: Option<Vec<HeldNode>>,
     /// Counts changes to the gallery other than a new tree: the checks and
     /// the order.
     gallery_changes: u64,
@@ -377,6 +378,7 @@ impl AppState {
             related_open: false,
             tile: None,
             tile_at: 0,
+            gallery_order: None,
             gallery_changes: 0,
             history: History::new(),
             focus: None,
@@ -483,7 +485,12 @@ impl AppState {
         if self.view == StageView::FolderFile {
             return None;
         }
-        let at = explorer.gallery_position(explorer.tree().node(self.current?)?)?;
+        let current = self.current?;
+        if let Some(order) = self.gallery_order_live() {
+            let at = order.iter().position(|&h| h == current)?;
+            return Some((at + 1, order.len()));
+        }
+        let at = explorer.gallery_position(explorer.tree().node(current)?)?;
         Some((at + 1, explorer.gallery_len()))
     }
 

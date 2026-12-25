@@ -20,9 +20,10 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, ObjectFit, ParentElement as _,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    SvgRenderer, Task, TestSupportExt as _, Window, div, img, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    ObjectFit, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, SvgRenderer, Task, TestSupportExt as _, Window, div, img,
+    prelude::*, px,
 };
 
 use super::Load;
@@ -83,6 +84,8 @@ enum NeighborsOf {
 /// Collapsible right-side Related rail entity owned by [`super::Stage`].
 pub(crate) struct RelatedRail {
     state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    focused_index: Option<usize>,
     target: Option<Arc<Path>>,
     active_moment: Option<SharedString>,
     asked_moment: Option<u64>,
@@ -121,6 +124,8 @@ impl RelatedRail {
         .detach();
         Self {
             state,
+            focus_handle: cx.focus_handle(),
+            focused_index: None,
             target: None,
             active_moment: None,
             asked_moment: None,
@@ -136,11 +141,64 @@ impl RelatedRail {
         }
     }
 
+    pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+    }
+
+    fn ordered_hits(&self) -> Vec<Hit> {
+        let mut out = Vec::with_capacity(self.hits.len());
+        for (kind, _) in GROUPS {
+            out.extend(self.hits.iter().filter(|h| h.kind == kind).cloned());
+        }
+        out
+    }
+
+    fn handle_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ordered = self.ordered_hits();
+        if ordered.is_empty() {
+            return;
+        }
+        let last = ordered.len() - 1;
+        match ev.keystroke.key.as_str() {
+            "down" => {
+                self.focused_index = Some(self.focused_index.map_or(0, |ix| (ix + 1).min(last)));
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "up" => {
+                self.focused_index =
+                    Some(self.focused_index.map_or(last, |ix| ix.saturating_sub(1)));
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                self.focused_index = Some(0);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                self.focused_index = Some(last);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" | "space" => {
+                if let Some(hit) = self.focused_index.and_then(|ix| ordered.get(ix)) {
+                    let path = hit.path.clone();
+                    let start_ms = hit.span.map(|s| s.start_ms);
+                    cx.stop_propagation();
+                    self.open_neighbor(&path, start_ms, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Clears active results and cancels any in-flight neighbor or thumbnail loads.
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
         if self.target.is_none() && self.hits.is_empty() && self.error.is_none() && !self.loading {
             return;
         }
+        self.focused_index = None;
         self.target = None;
         self.active_moment = None;
         self.asked_moment = None;
@@ -245,6 +303,9 @@ impl RelatedRail {
                         this.error = None;
                         this.hits = hits;
                     }
+                }
+                if this.focused_index.is_some_and(|ix| ix >= this.hits.len()) {
+                    this.focused_index = None;
                 }
                 this.pump_thumbs(window, cx);
                 cx.notify();
@@ -449,6 +510,7 @@ impl RelatedRail {
         flat_ix: usize,
         hit: &Hit,
         roots: &[PathBuf],
+        rail_focused: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -474,10 +536,12 @@ impl RelatedRail {
             .then(|| self.thumbs.get(&path_arc))
             .flatten();
         let open_path = hit.path.clone();
+        let key_path = hit.path.clone();
         let start_ms = hit.span.map(|s| s.start_ms);
         let menu_state = self.state.clone();
         let menu_target = self.target.clone();
         let menu_path = hit.path.clone();
+        let is_focused = self.focused_index == Some(flat_ix);
         let hover = theme
             .accent
             .opacity(if theme.is_dark() { 0.55 } else { 0.65 });
@@ -487,61 +551,48 @@ impl RelatedRail {
             .test_support()
             .role(Role::ListItem)
             .aria_label(name.clone())
+            .aria_selected(is_focused)
+            .tab_index(0)
             .w_full()
             .px_2()
             .py_1p5()
             .gap_2()
             .items_center()
             .rounded(theme.radius)
+            .border_1()
+            .border_color(if is_focused && rail_focused {
+                theme.ring
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .when(is_focused, |row| row.bg(theme.accent))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.focused_index = Some(flat_ix);
                 this.open_neighbor(&open_path, start_ms, cx);
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.focused_index = Some(flat_ix);
+                    this.open_neighbor(&key_path, start_ms, cx);
+                }
             }))
             .context_menu(move |menu, _, _| {
                 build_related_menu(menu, &menu_state, menu_target.as_deref(), &menu_path)
             })
             .child(render_rail_thumb(look, &ext, cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .text_color(theme.foreground)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .child(parent),
-                    ),
-            )
-            .when_some(score, |row, pct| {
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(theme.muted.opacity(0.75))
-                        .font_family(theme.mono_font_family.clone())
-                        .font_features(TABULAR_FIGURES.clone())
-                        .text_size(px(10.))
-                        .line_height(px(12.))
-                        .text_color(theme.muted_foreground)
-                        .child(pct),
-                )
-            })
+            .child(render_row_meta(name, parent, cx))
+            .when_some(score, |row, pct| row.child(render_row_score(pct, cx)))
             .into_any_element()
     }
-    fn render_groups(&mut self, roots: &[PathBuf], cx: &Context<Self>) -> AnyElement {
+    fn render_groups(
+        &mut self,
+        roots: &[PathBuf],
+        rail_focused: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let mut flat_ix = 0usize;
         let mut sections: Vec<AnyElement> = Vec::new();
@@ -554,7 +605,7 @@ impl RelatedRail {
             let count_text: SharedString = items.len().to_string().into();
             let mut rows = Vec::with_capacity(items.len());
             for hit in items {
-                rows.push(self.render_row(flat_ix, hit, roots, cx));
+                rows.push(self.render_row(flat_ix, hit, roots, rail_focused, cx));
                 flat_ix += 1;
             }
             sections.push(
@@ -608,9 +659,10 @@ impl RelatedRail {
 }
 
 impl Render for RelatedRail {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let roots = self.state.read(cx).root_folders();
+        let rail_focused = self.focus_handle.is_focused(window);
         let body: AnyElement = if self.loading {
             div()
                 .id("related-loading")
@@ -666,7 +718,7 @@ impl Render for RelatedRail {
                 )
                 .into_any_element()
         } else {
-            self.render_groups(&roots, cx)
+            self.render_groups(&roots, rail_focused, cx)
         };
 
         v_flex()
@@ -674,6 +726,11 @@ impl Render for RelatedRail {
             .test_support()
             .role(Role::Region)
             .aria_label("Related")
+            .track_focus(&self.focus_handle)
+            .tab_index(0)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                this.handle_key(ev, cx);
+            }))
             .flex_shrink_0()
             .w(px(RAIL_WIDTH))
             .h_full()
@@ -763,6 +820,45 @@ fn pair_seeds(current: Option<&Path>, neighbor: &Path, polarity: SeedPolarity) -
     }
     seeds.push(SeedTerm::file(neighbor.to_path_buf(), polarity));
     seeds
+}
+
+fn render_row_meta(name: SharedString, parent: SharedString, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_0p5()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .text_color(theme.foreground)
+                .child(name),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .truncate()
+                .text_color(theme.muted_foreground)
+                .child(parent),
+        )
+}
+
+fn render_row_score(pct: SharedString, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(theme.muted.opacity(0.75))
+        .font_family(theme.mono_font_family.clone())
+        .font_features(TABULAR_FIGURES.clone())
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .text_color(theme.muted_foreground)
+        .child(pct)
 }
 
 fn render_rail_thumb(look: Option<Look>, ext: &str, cx: &App) -> impl IntoElement + use<> {

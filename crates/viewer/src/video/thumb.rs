@@ -25,6 +25,18 @@ pub(crate) struct VideoStrip {
     pub(crate) duration_ms: u64,
 }
 
+/// Loads (or generates and caches) only the poster frame of a video while still
+/// populating the full contact strip in `disk_cache` for instant hover scrub.
+pub(crate) fn video_poster_cached(
+    path: &Path,
+    stamp: Stamp,
+    fit: (u32, u32),
+    disk_cache: Option<&DiskCache>,
+    stop: &AtomicBool,
+) -> Option<VideoStrip> {
+    load_video_strip(path, stamp, fit, disk_cache, stop, true)
+}
+
 /// Loads (or generates and caches) a video's poster frame + contact strip in
 /// `disk_cache`, returning `None` if no frames could be decoded.
 pub(crate) fn video_contact_strip_cached(
@@ -34,15 +46,29 @@ pub(crate) fn video_contact_strip_cached(
     disk_cache: Option<&DiskCache>,
     stop: &AtomicBool,
 ) -> Option<VideoStrip> {
+    load_video_strip(path, stamp, fit, disk_cache, stop, false)
+}
+
+fn load_video_strip(
+    path: &Path,
+    stamp: Stamp,
+    fit: (u32, u32),
+    disk_cache: Option<&DiskCache>,
+    stop: &AtomicBool,
+    poster_only: bool,
+) -> Option<VideoStrip> {
     if let Some(strip) = disk_cache.and_then(|cache| {
         cache.read_entry(path, stamp, fit, EntryKind::VideoStrip, |bytes| {
-            decode_strip(bytes, fit)
+            if poster_only {
+                decode_poster(bytes, fit)
+            } else {
+                decode_strip(bytes, fit)
+            }
         })
     }) {
         return Some(strip);
     }
 
-    // Store frames at bucket resolution so a later, larger tile can reuse them.
     let max_dim = bucket_px(fit).max(160);
     let (decoded_meta, sampled) =
         extract_sampled_frames(path, CONTACT_FRAMES, max_dim, stop).ok()?;
@@ -50,15 +76,13 @@ pub(crate) fn video_contact_strip_cached(
         return None;
     }
 
-    let mut frames = Vec::with_capacity(sampled.len());
-    // One file per strip. Its checksum covers duration, actual count and
-    // each length-prefixed SBT1 frame, including the last frame.
+    let mut frames = Vec::with_capacity(if poster_only { 1 } else { sampled.len() });
     let mut encoded = disk_cache.map(|_| {
         let mut bytes = decoded_meta.duration_ms.to_le_bytes().to_vec();
         bytes.push(u8::try_from(sampled.len()).expect("at most six frames"));
         bytes
     });
-    for frame in sampled {
+    for (idx, frame) in sampled.into_iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return None;
         }
@@ -78,8 +102,10 @@ pub(crate) fn video_contact_strip_cached(
             bytes.extend_from_slice(&u32::try_from(payload.len()).ok()?.to_le_bytes());
             bytes.extend_from_slice(&payload);
         }
-        let (image, _) = fit_bgra_to_image(w, h, false, bgra, fit)?;
-        frames.push(image);
+        if !poster_only || idx == 0 {
+            let (image, _) = fit_bgra_to_image(w, h, false, bgra, fit)?;
+            frames.push(image);
+        }
     }
 
     if let (Some(cache), Some(mut bytes)) = (disk_cache, encoded) {
@@ -89,6 +115,34 @@ pub(crate) fn video_contact_strip_cached(
     Some(VideoStrip {
         frames,
         duration_ms: decoded_meta.duration_ms,
+    })
+}
+
+fn decode_poster(bytes: &[u8], fit: (u32, u32)) -> Option<VideoStrip> {
+    let (body, checksum) = bytes.split_last_chunk::<4>()?;
+    if fnv1a_32(body) != u32::from_le_bytes(*checksum) {
+        return None;
+    }
+    let (duration, body) = body.split_first_chunk::<8>()?;
+    let (&count, remaining) = body.split_first()?;
+    let count = usize::from(count);
+    if !(1..=CONTACT_FRAMES).contains(&count) {
+        return None;
+    }
+    let (first_len, rest) = remaining.split_first_chunk::<4>()?;
+    let (first_frame, mut tail) = rest.split_at_checked(u32::from_le_bytes(*first_len) as usize)?;
+    for _ in 1..count {
+        let (len, rest) = tail.split_first_chunk::<4>()?;
+        let (_, next) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        tail = next;
+    }
+    if !tail.is_empty() {
+        return None;
+    }
+    let (poster, _) = decode_fitted(first_frame, fit)?;
+    Some(VideoStrip {
+        frames: vec![poster],
+        duration_ms: u64::from_le_bytes(*duration),
     })
 }
 
@@ -237,5 +291,16 @@ mod tests {
         .unwrap();
         assert_eq!(cached.frames.len(), 4);
         assert_eq!(cached.duration_ms, 2_000);
+
+        let poster = video_poster_cached(
+            &path,
+            stamp,
+            (240, 180),
+            Some(&cache),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(poster.frames.len(), 1);
+        assert_eq!(poster.duration_ms, 2_000);
     }
 }

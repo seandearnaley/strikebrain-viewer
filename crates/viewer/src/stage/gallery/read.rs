@@ -235,7 +235,7 @@ fn read_media(
             )
         }
         Viewer::Video if stamp.len() <= crate::video::VIDEO_FILE_LIMIT => {
-            crate::video::video_contact_strip_cached(path, stamp, fit, cache, stop).map(|strip| {
+            crate::video::video_poster_cached(path, stamp, fit, cache, stop).map(|strip| {
                 Read::Video {
                     stamp,
                     frames: strip.frames,

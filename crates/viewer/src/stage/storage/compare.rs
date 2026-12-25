@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use explorer::format_size;
+use explorer::{SizeMetric, format_size};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -13,6 +14,7 @@ use gpui_kit::{
 };
 
 use super::charts::ClearFilterFn;
+use super::duplicates::similarity_pct;
 use super::{IndexedFiles, NoFiles, StorageView, file_name, render_no_files};
 use crate::explorer_panel::grouped;
 use crate::row::file_icon;
@@ -28,10 +30,15 @@ struct CompareKey {
     b: IndexedFiles,
 }
 
+struct CompareResult {
+    report: FolderDiffReport,
+    allocated: HashMap<PathBuf, u64>,
+}
+
 #[derive(Default)]
 pub(super) struct CompareState {
     pub(super) other_folder: Option<PathBuf>,
-    found: Option<Result<FolderDiffReport, NoFiles>>,
+    found: Option<Result<CompareResult, NoFiles>>,
     key: Option<CompareKey>,
     search: Option<Load>,
 }
@@ -44,7 +51,7 @@ impl CompareState {
     }
 
     fn report(&self) -> Option<&FolderDiffReport> {
-        self.found.as_ref()?.as_ref().ok()
+        Some(&self.found.as_ref()?.as_ref().ok()?.report)
     }
 }
 
@@ -85,19 +92,39 @@ impl StorageView {
         } else if self.compare.search.is_some() {
             return;
         }
+        let report_a = self.report().cloned();
+        let report_b = self.cached_report(&folder_b);
         self.compare.key = Some(key.clone());
         self.compare.search = Some(self.search_index(
             move |store, stop| {
-                let load = |files: IndexedFiles| match files.load(store) {
+                let load = |files: IndexedFiles, rep: Option<&explorer::StorageReport>| match files
+                    .load(store, rep)
+                {
                     Err(NoFiles::NoneMatch) => Ok(Vec::new()),
                     read => read,
                 };
-                let (a, b) = (load(key.a)?, load(key.b)?);
+                let (a, b) = (
+                    load(key.a, report_a.as_deref())?,
+                    load(key.b, report_b.as_deref())?,
+                );
                 if a.is_empty() && b.is_empty() {
                     return Err(NoFiles::NoneMatch);
                 }
-                compare_folder_centroids(folder_a, &a, folder_b, &b, DIFF_LIMIT, stop)
-                    .ok_or(NoFiles::NoneMatch)
+                let report = compare_folder_centroids(folder_a, &a, folder_b, &b, DIFF_LIMIT, stop)
+                    .ok_or(NoFiles::NoneMatch)?;
+                let mut allocated = HashMap::new();
+                for item in report
+                    .gaps_in_b
+                    .least_like
+                    .iter()
+                    .chain(&report.gaps_in_a.least_like)
+                    .chain(&report.outliers_a)
+                {
+                    if let Ok(meta) = std::fs::symlink_metadata(&item.path) {
+                        allocated.insert(item.path.clone(), allocated_size_of(&meta));
+                    }
+                }
+                Ok(CompareResult { report, allocated })
             },
             |this, found, _| {
                 this.compare.search = None;
@@ -168,8 +195,8 @@ impl StorageView {
         on_clear_filter: ClearFilterFn,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let report = match &self.compare.found {
-            Some(Ok(report)) => report,
+        let compared = match &self.compare.found {
+            Some(Ok(compared)) => compared,
             Some(Err(why)) => {
                 let not_indexed = "Index both folders to compare";
                 return render_no_files(*why, not_indexed, on_clear_filter, cx);
@@ -184,12 +211,16 @@ impl StorageView {
                     .into_any_element();
             }
         };
+        let report = &compared.report;
+        let allocated = &compared.allocated;
+        let metric = self.metric;
 
         let name_a = file_name(&report.folder_a);
         let name_b = file_name(&report.folder_b);
         let gaps = |id, title: String, gaps: &Gaps| {
             let title = format!("{title} · {}", grouped(gaps.total));
-            (gaps.total > 0).then(|| render_diff_section(id, title, &gaps.least_like, cx))
+            (gaps.total > 0)
+                .then(|| render_diff_section(id, title, &gaps.least_like, allocated, metric, cx))
         };
         v_flex()
             .id("storage-compare-view")
@@ -213,6 +244,8 @@ impl StorageView {
                     "compare-outliers",
                     format!("Off-theme in {name_a}"),
                     &report.outliers_a,
+                    allocated,
+                    metric,
                     cx,
                 ))
             })
@@ -220,10 +253,29 @@ impl StorageView {
     }
 }
 
+fn allocated_size_of(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(not(unix))]
+    {
+        let len = meta.len();
+        if len == 0 {
+            0
+        } else {
+            len.div_ceil(4096).saturating_mul(4096)
+        }
+    }
+}
+
 fn render_diff_section(
     id: &'static str,
     title: String,
     items: &[DiffItem],
+    allocated: &HashMap<PathBuf, u64>,
+    metric: SizeMetric,
     cx: &Context<StorageView>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
@@ -250,14 +302,12 @@ fn render_diff_section(
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or_default();
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "clamped cosine similarity percentage"
-            )]
-            let pct: SharedString =
-                format!("{}%", (item.score.clamp(0.0, 1.0) * 100.0).round() as u8).into();
-            let size_text: SharedString = format_size(item.size).into();
+            let pct: SharedString = format!("{}%", similarity_pct(item.score)).into();
+            let display_size = match metric {
+                SizeMetric::Logical => item.size,
+                SizeMetric::Allocated => allocated.get(&item.path).copied().unwrap_or(item.size),
+            };
+            let size_text: SharedString = format_size(display_size).into();
             h_flex()
                 .id((id, ix))
                 .test_support()

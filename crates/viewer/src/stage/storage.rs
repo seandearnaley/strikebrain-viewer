@@ -118,6 +118,7 @@ enum StorageTab {
 struct IndexedFiles {
     root: PathBuf,
     scope: PathBuf,
+    bucket: Option<HiddenBucket>,
     kind: KindFilter,
     query: String,
     profile: crate::ModelProfile,
@@ -137,7 +138,11 @@ impl IndexedFiles {
     }
 
     /// Reads their vectors. Slow for a large folder.
-    fn load(&self, store: Option<&Path>) -> Result<Vec<CentroidItem>, NoFiles> {
+    fn load(
+        &self,
+        store: Option<&Path>,
+        report: Option<&StorageReport>,
+    ) -> Result<Vec<CentroidItem>, NoFiles> {
         let store = store.ok_or(NoFiles::NotIndexed)?;
         let roots = std::slice::from_ref(&self.root);
         let mut files = load_scope_centroids(store, self.profile, roots, &self.scope)
@@ -147,12 +152,44 @@ impl IndexedFiles {
         }
         let query = Query::parse(&self.query);
         files.retain(|item| {
-            item.kind.matches_filter(self.kind) && folder::names_pass(&query, roots, &item.path)
+            item.kind.matches_filter(self.kind)
+                && folder::names_pass(&query, roots, &item.path)
+                && self
+                    .bucket
+                    .is_none_or(|wanted| bucket_of_path(report, &item.path) == wanted)
         });
         if files.is_empty() {
             return Err(NoFiles::NoneMatch);
         }
         Ok(files)
+    }
+}
+
+fn bucket_of_path(report: Option<&StorageReport>, path: &Path) -> HiddenBucket {
+    if let Some(report) = report {
+        if let Some(id) = report.node_for_abs(path) {
+            return report.node(id).flags.bucket();
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if let Some(id) = report.node_for_abs(ancestor) {
+                let parent_bucket = report.node(id).flags.bucket();
+                if parent_bucket != HiddenBucket::Visible {
+                    return parent_bucket;
+                }
+                break;
+            }
+        }
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if name == ".git" {
+        HiddenBucket::Git
+    } else if name.starts_with('.') {
+        HiddenBucket::Dotfile
+    } else {
+        HiddenBucket::Visible
     }
 }
 
@@ -545,6 +582,13 @@ impl StorageView {
         self.start_scan(root, target, cx);
     }
 
+    fn cached_report(&self, root: &Path) -> Option<Arc<StorageReport>> {
+        self.cache
+            .iter()
+            .find(|entry| entry.root == root)
+            .map(|entry| Arc::clone(&entry.report))
+    }
+
     fn take_cached(&mut self, root: &Path) -> Option<CachedReport> {
         let pos = self.cache.iter().position(|e| e.root == root)?;
         Some(self.cache.remove(pos))
@@ -867,6 +911,7 @@ impl StorageView {
         IndexedFiles {
             root: root.to_owned(),
             scope,
+            bucket: self.bucket_filter,
             kind: state.kind(),
             query: state.query().to_owned(),
             profile: self.search_profile,
@@ -1284,7 +1329,7 @@ impl StorageView {
                 HiddenBucket::Visible => "Visible".into(),
                 HiddenBucket::Ignored => "Ignored".into(),
                 HiddenBucket::Git => ".git".into(),
-                HiddenBucket::Dotfile => "Hidden".into(),
+                HiddenBucket::Dotfile => "Dotfiles".into(),
             });
         }
         if filter.kind != KindFilter::All {
@@ -1541,7 +1586,7 @@ impl StorageView {
                     ))
                     .child(self.bucket_toggle_chip(
                         "storage-bucket-dotfile",
-                        "Hidden",
+                        "Dotfiles",
                         dotfile,
                         total,
                         HiddenBucket::Dotfile,
@@ -2066,10 +2111,15 @@ impl StorageView {
                 format!("{:.1}%", share_pct(bytes, total)),
             )
         } else {
-            let label = if rows.len() == 1 {
+            let count = if rows.len() == 1 {
                 "1 extension".to_owned()
             } else {
                 format!("{} extensions", grouped(rows.len()))
+            };
+            let label = if self.selected == StorageId::ROOT {
+                count
+            } else {
+                format!("{} · {count}", self.root_label)
             };
             (label, format_size(total), String::new())
         };
@@ -2124,10 +2174,15 @@ impl StorageView {
             let shown_bytes: u64 = rows
                 .iter()
                 .fold(0_u64, |acc, f| acc.saturating_add(f.size.get(self.metric)));
-            let label = if rows.len() == 1 {
+            let count = if rows.len() == 1 {
                 "1 file".to_owned()
             } else {
                 format!("Top {} files", grouped(rows.len()))
+            };
+            let label = if self.selected == StorageId::ROOT {
+                count
+            } else {
+                format!("{} · {count}", self.root_label)
             };
             storage_status_bar(
                 div().min_w_0().truncate().child(label),
@@ -3140,7 +3195,7 @@ mod tests {
             let store = dashboard.files.store.path();
             files
                 .unwrap()
-                .load(Some(store))
+                .load(Some(store), None)
                 .map_or(0, |found| found.len())
         };
         assert_eq!([found(""), found("notes"), found("notes b.txt")], [3, 2, 1]);

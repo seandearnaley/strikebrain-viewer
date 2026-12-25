@@ -22,7 +22,6 @@ use gpui_kit::{RenderImage, SharedString};
 use super::super::cache::Lru;
 use super::super::load::Stamp;
 use super::read::Read;
-use crate::video::thumb::CONTACT_FRAMES;
 
 /// How many bytes the tiles' content may take: 128 MB. A 6K display's
 /// stage covered in tiles holds some 80 MB of thumbnails at its scale, so
@@ -127,15 +126,10 @@ impl Entry {
     }
 }
 
-/// The most a tile's content can take in a box of `fit`: a picture that
-/// fills it, or a video's strip of them.
-fn most_bytes(path: &Path, fit: (u32, u32)) -> usize {
-    let is_video = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(explorer::is_video_extension);
-    let pictures = if is_video { CONTACT_FRAMES } else { 1 };
-    ENTRY_BYTES + fit.0 as usize * fit.1 as usize * 4 * pictures
+/// The most a tile's content can take in a box of `fit`: one picture or
+/// video poster frame that fills it.
+fn most_bytes(fit: (u32, u32)) -> usize {
+    ENTRY_BYTES + fit.0 as usize * fit.1 as usize * 4
 }
 
 /// See the module docs.
@@ -187,7 +181,7 @@ impl Thumbs {
                     Some(entry) if !entry.is_small_for(fit) => self.cache.cost(path),
                     _ => None,
                 };
-                room = room.checked_sub(cost.unwrap_or_else(|| most_bytes(path, fit)))?;
+                room = room.checked_sub(cost.unwrap_or_else(|| most_bytes(fit)))?;
                 Some(())
             })
             .count();
@@ -375,9 +369,10 @@ mod tests {
         let mut thumbs = Thumbs::with_budget(3 * picture);
         let pictures = ["a.png", "b.png", "c.png", "d.png"].map(path);
         assert_eq!(thumbs.affordable(&pictures, FIT), 3);
-        // A video may hold six pictures.
-        assert_eq!(thumbs.affordable(&[path("a.mp4"), path("b.png")], FIT), 0);
-        // One read counts for what it took: a quarter of the most here.
+        assert_eq!(thumbs.affordable(&[path("a.mp4"), path("b.png")], FIT), 2);
+        let mut five_k = Thumbs::with_budget(super::THUMBNAIL_BYTES);
+        let screenful: Vec<Arc<Path>> = (0..88).map(|n| path(&format!("v{n:02}.mp4"))).collect();
+        assert_eq!(five_k.affordable(&screenful, (370, 278)), 88);
         thumbs.insert(path("a.png"), image(5, true), FIT, 1);
         let small = 5 * 5 * 4 + ENTRY_BYTES;
         assert_eq!(thumbs.bytes(), small);

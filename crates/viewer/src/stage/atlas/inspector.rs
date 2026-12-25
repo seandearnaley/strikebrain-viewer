@@ -204,10 +204,17 @@ impl AtlasView {
                 #[expect(
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss,
-                    reason = "cosine score clamped to 0..=1 maps cleanly to percentage"
+                    reason = "clamped cosine score maps cleanly to percentage"
                 )]
-                let pct: SharedString =
-                    format!("{}%", (score.clamp(0.0, 1.0) * 100.0).round() as u8).into();
+                let pct: SharedString = {
+                    let c = score.clamp(0.0, 1.0);
+                    let n = if c >= 0.9999 {
+                        100
+                    } else {
+                        ((c * 100.0).floor() as u8).min(99)
+                    };
+                    format!("{n}%").into()
+                };
                 Some(
                     h_flex()
                         .id(("atlas-neighbor", rank))
@@ -483,9 +490,9 @@ fn render_inspector_actions(
     cx: &Context<AtlasView>,
 ) -> impl IntoElement + use<> {
     let bridge_label = match bridge_anchor {
-        None => "Bridge",
+        None => "Path",
         Some(start) if start == idx => "Start Set",
-        Some(_) => "Bridge Here",
+        Some(_) => "Path Here",
     };
     let bridge_active = bridge_anchor.is_some();
     h_flex()

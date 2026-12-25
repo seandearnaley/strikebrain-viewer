@@ -650,6 +650,32 @@ impl Render for AudioView {
             .accessibility_label(if snap.muted { "Unmute" } else { "Mute" })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
 
+        let playback_error = is_active_track
+            .then(|| snap.error.clone())
+            .flatten()
+            .map(|msg| {
+                let label: SharedString = msg.into();
+                h_flex()
+                    .id("audio-playback-error")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(label.clone())
+                    .px_2p5()
+                    .py_1()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(theme.radius)
+                    .bg(theme.warning.opacity(0.14))
+                    .border_1()
+                    .border_color(theme.warning.opacity(0.45))
+                    .child(
+                        Icon::new(AssetIcon::TriangleAlert)
+                            .size_3p5()
+                            .text_color(theme.warning),
+                    )
+                    .child(div().text_xs().text_color(theme.warning).child(label))
+            });
+
         let transport = h_flex()
             .w_full()
             .items_center()
@@ -862,6 +888,7 @@ impl Render for AudioView {
                                     ),
                             ),
                     )
+                    .children(playback_error)
                     .child(transport),
             )
             .into_any_element()

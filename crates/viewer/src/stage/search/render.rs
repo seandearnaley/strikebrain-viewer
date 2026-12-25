@@ -26,10 +26,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, IntoElement, MouseButton,
-    MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
-    StatefulInteractiveElement, Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas,
-    container_query, div, img, prelude::*, px, uniform_list,
+    Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role,
+    SharedString, StatefulInteractiveElement, Styled as _, StyledImage as _, TestSupportExt as _,
+    Window, canvas, container_query, div, img, prelude::*, px, uniform_list,
 };
 
 use super::{
@@ -1541,15 +1541,17 @@ impl StageSearch {
         rows.filter_map(|row| match layout.rows.get(row)? {
             &GroupRow::Topic(ix) => {
                 let (topic, closed) = self.groups.topic(ix)?;
-                let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.groups.toggle_topic(ix);
-                    cx.notify();
-                });
+                let search = cx.weak_entity();
                 Some(topic_header(
                     ("search-topic-header", ix),
                     topic,
                     closed,
-                    toggle,
+                    move |_, cx| {
+                        let _alive = search.update(cx, |this, cx| {
+                            this.groups.toggle_topic(ix);
+                            cx.notify();
+                        });
+                    },
                     cx,
                 ))
             }
@@ -1618,20 +1620,28 @@ impl StageSearch {
     ) -> Option<AnyElement> {
         let hit = self.visible.get(ix)?.clone();
         let path: Arc<Path> = hit.path.as_path().into();
-        let look = if hit.path.is_absolute() {
+        let mut look = if hit.path.is_absolute() {
             self.thumbs.get(&path)
         } else {
             Some(Look::Icon)
         };
+        let hovered = self.hovered == Some(ix);
+        if hovered
+            && let Some((strip_path, strip_frames)) = &self.hover_strip
+            && *strip_path == path
+            && let Some(Look::Video { frames, .. }) = &mut look
+        {
+            frames.clone_from(strip_frames);
+        }
         let node_info = self.node_check_info(&hit.path, cx);
         let focus = HitFocus::of(self.selected_drawn() == Some(ix), pass.ring);
-        let hovered = self.hovered == Some(ix);
+        let active_actions = hovered || focus == HitFocus::Ringed;
         let reveal_check =
-            hovered || pass.any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
+            active_actions || pass.any_selected || node_info.is_some_and(|(_, c)| c != Check::Off);
         let audition_state = hit.is_audio().then(|| {
             if self.audio_engine.is_playing_path(&path) {
                 CardAudition::Playing
-            } else if hovered {
+            } else if active_actions {
                 CardAudition::Hovered
             } else {
                 CardAudition::Hidden
@@ -1640,7 +1650,8 @@ impl StageSearch {
         let scrub_index = self
             .scrub
             .and_then(|(s_ix, f_ix)| (s_ix == ix).then_some(f_ix));
-        let show_similar = hovered && hit.path.is_absolute() && !self.has_file_seed(&hit.path);
+        let show_similar =
+            active_actions && hit.path.is_absolute() && !self.has_file_seed(&hit.path);
         Some(Self::render_grid_card(
             CardCtx {
                 index: ix,
@@ -1753,8 +1764,8 @@ impl StageSearch {
             .w(ctx.size.width)
             .gap_1p5()
             .cursor_pointer()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                this.set_hover(ix, *hovered, cx);
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.set_hover(ix, *hovered, window, cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_hit(ix, false, cx);
@@ -1836,8 +1847,8 @@ impl StageSearch {
             .when(ctx.focus == HitFocus::Ringed, |row| {
                 row.border_2().border_color(theme.ring)
             })
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                this.set_hover(ix, *hovered, cx);
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.set_hover(ix, *hovered, window, cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_hit(ix, false, cx);
@@ -2048,18 +2059,7 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
                     frame.border_1().border_color(theme.primary.opacity(0.55))
                 })
                 .children(preview)
-                .when_some(check_overlay, |frame, check| {
-                    frame.child(div().absolute().top_2().left_2().child(check))
-                })
-                .when_some(ctx.stack.badge(), |frame, (stack_id, count, expanded)| {
-                    frame.child(
-                        div()
-                            .absolute()
-                            .bottom_2()
-                            .right_2()
-                            .child(render_search_stack_badge(stack_id, count, expanded, cx)),
-                    )
-                })
+                .children(render_card_top_left(check_overlay, ctx.stack.badge(), cx))
                 .when(has_right_actions, |frame| {
                     frame.child(
                         h_flex()
@@ -2087,6 +2087,29 @@ fn render_card_frame(ctx: &CardCtx<'_>, cx: &Context<StageSearch>) -> impl IntoE
                     .border_color(theme.ring),
             )
         })
+}
+
+fn render_card_top_left(
+    check_overlay: Option<impl IntoElement>,
+    badge: Option<(usize, usize, bool)>,
+    cx: &Context<StageSearch>,
+) -> Option<AnyElement> {
+    if check_overlay.is_none() && badge.is_none() {
+        return None;
+    }
+    Some(
+        h_flex()
+            .absolute()
+            .top_2()
+            .left_2()
+            .items_center()
+            .gap_1p5()
+            .children(check_overlay)
+            .when_some(badge, |row, (stack_id, count, expanded)| {
+                row.child(render_search_stack_badge(stack_id, count, expanded, cx))
+            })
+            .into_any_element(),
+    )
 }
 
 fn render_card_caption(
@@ -2359,11 +2382,13 @@ fn render_steer_button(
     cx: &Context<StageSearch>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
+    let key_path = path.clone();
     div()
         .id(id)
         .test_support()
         .role(Role::Button)
         .aria_label(label)
+        .tab_index(0)
         .flex_shrink_0()
         .size_6()
         .rounded_full()
@@ -2384,6 +2409,12 @@ fn render_steer_button(
             cx.stop_propagation();
             this.steer_file_seed(path.clone(), polarity, cx);
         }))
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                this.steer_file_seed(key_path.clone(), polarity, cx);
+            }
+        }))
         .child(Icon::new(icon).size_3().text_color(accent))
 }
 
@@ -2393,11 +2424,13 @@ fn render_similar_button(
     cx: &Context<StageSearch>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
+    let key_path = path.clone();
     div()
         .id(("search-similar", ix))
         .test_support()
         .role(Role::Button)
         .aria_label("Find Similar")
+        .tab_index(0)
         .flex_shrink_0()
         .size_6()
         .rounded_full()
@@ -2417,6 +2450,12 @@ fn render_similar_button(
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.pivot_similar(path.clone(), cx);
+        }))
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                this.pivot_similar(key_path.clone(), cx);
+            }
         }))
         .child(
             Icon::new(Icons::Sparkles)
@@ -2439,11 +2478,13 @@ fn render_audition_button(
     } else {
         "Audition clip"
     };
+    let key_path = Arc::clone(&path);
     div()
         .id(("search-audition", ix))
         .test_support()
         .role(Role::Button)
         .aria_label(label)
+        .tab_index(0)
         .flex_shrink_0()
         .size_6()
         .rounded_full()
@@ -2466,6 +2507,12 @@ fn render_audition_button(
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.toggle_audition(Arc::clone(&path), start_ms, cx);
+        }))
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                this.toggle_audition(Arc::clone(&key_path), start_ms, cx);
+            }
         }))
         .child(Icon::new(icon).size_3().text_color(if playing {
             theme.primary_foreground
@@ -2938,6 +2985,7 @@ fn render_search_stack_badge(
         .role(Role::Button)
         .aria_label(aria)
         .aria_expanded(expanded)
+        .tab_index(0)
         .flex_shrink_0()
         .px_1p5()
         .py_0p5()
@@ -2957,6 +3005,13 @@ fn render_search_stack_badge(
             cx.stop_propagation();
             this.groups.toggle_stack(stack_id);
             cx.notify();
+        }))
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                this.groups.toggle_stack(stack_id);
+                cx.notify();
+            }
         }))
         .child(Icon::new(Icons::Layers).size_3().text_color(if expanded {
             theme.primary_foreground
