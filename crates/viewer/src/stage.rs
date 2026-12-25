@@ -161,6 +161,7 @@ struct Asked {
     position: Option<(usize, usize)>,
     presenting: bool,
     mode: StageMode,
+    check: Option<bool>,
     /// Collapsible Related neighbor rail visibility.
     related: RelatedVisibility,
     inspector: InspectorVisibility,
@@ -205,6 +206,7 @@ impl Asked {
             position: state.position().filter(|_| file_view),
             presenting,
             mode,
+            check: state.staged_check(),
             related: if state.shows_related() && file_view {
                 RelatedVisibility::Open
             } else {
@@ -483,6 +485,7 @@ pub(crate) struct Stage {
     audio: Entity<AudioView>,
     video: Entity<VideoView>,
     zoom: zoom::Zoom,
+    presents_check: bool,
     texts: Lru<Arc<Path>, CachedText>,
     text_views: TextViews,
     find: StageFind,
@@ -670,6 +673,7 @@ impl Stage {
             audio: views.audio,
             video: views.video,
             zoom: zoom::Zoom::default(),
+            presents_check: false,
             texts: Lru::new(TEXT_CACHE_BYTES),
             text_views,
             find,
@@ -911,6 +915,11 @@ impl Stage {
             }
         }
         self.state.update(cx, AppState::start_presenting);
+    }
+
+    pub(crate) fn toggle_check(&mut self, cx: &mut Context<Self>) {
+        self.presents_check = self.asked.presenting;
+        self.state.update(cx, AppState::toggle_staged_check);
     }
 
     fn toggle_audio_loop(&mut self, _: &ToggleAudioLoop, _: &mut Window, cx: &mut Context<Self>) {

@@ -33,6 +33,7 @@ impl Stage {
         }
         self.drop_link_if_its_document_was_left(cx);
         let was = std::mem::replace(&mut self.asked, asked);
+        self.presents_check &= asked.presenting && asked.staged == was.staged;
         let shows = |asked: Asked| (asked.presenting, asked.mode, asked.folder.is_some());
         if shows(was) != shows(asked) || !self.shows_asked_file(cx) {
             self.zoom.clear_crop();
@@ -104,6 +105,7 @@ impl Stage {
                 asked.position,
                 asked.presenting,
                 asked.mode,
+                asked.check,
                 asked.folder_layout,
                 asked.related,
                 asked.inspector,

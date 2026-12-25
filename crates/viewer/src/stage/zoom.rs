@@ -31,7 +31,7 @@ use super::{
     Content, File, Stage,
     load::read_whole_picture,
     picture::{Picture, STAGE_PIXEL_BYTES, decode_upright},
-    render::{path_key, unsupported},
+    render::{path_key, select_file, unsupported},
 };
 
 /// Multiplicative zoom factor for one keyboard or button step.
@@ -175,6 +175,7 @@ struct HudContext {
     path: Arc<Path>,
     position: Option<(usize, usize)>,
     back: Option<crate::StageView>,
+    check: Option<bool>,
     meta: SharedString,
 }
 
@@ -318,6 +319,7 @@ impl Stage {
             path: Arc::clone(&file.path),
             position: self.asked.position,
             back: self.asked.back,
+            check: self.asked.check,
             meta: format_image_meta(known_dimensions, &file.name, len),
         };
         viewport
@@ -729,7 +731,7 @@ fn image_hud(
     cx: &gpui_kit::App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let has_nav = info.back.is_some() || info.position.is_some();
+    let has_nav = info.back.is_some() || info.position.is_some() || info.check.is_some();
     let show_meta = frame.viewport.width >= px(480.);
     let divider = || div().w(px(1.)).h_3p5().mx_1().bg(theme.border);
 
@@ -786,6 +788,10 @@ fn image_hud(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .children(back)
         .children(position)
+        .children(
+            info.check
+                .map(|selected| div().px_1().child(select_file(stage, selected, window))),
+        )
         .when(has_nav, |row| row.child(divider()))
         .children(hud_zoom_buttons(stage, frame, scale, is_fitted, window))
         .when(!search_btns.is_empty(), |row| {

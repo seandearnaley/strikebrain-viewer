@@ -65,6 +65,7 @@ The viewer accepts audio files up to 256 MiB and videos up to 4 GiB. Soundtracks
 | ← | Close folder, then parent | Previous tile | Previous file | Previous file |
 | Space | Check or uncheck | Present from the focused tile | Play or pause audio or video, otherwise present | Next file |
 | Enter | Open the file or folder | Open the focused tile | Play or pause audio or video, otherwise present | |
+| X | | | Select or deselect the file | Select or deselect the file |
 | Esc | Clear the filter | Back to the tree | Return to the folder, checked gallery, or tree | Leave, to the gallery or the file |
 | Home, End | Jump | First or last tile | Jump within text | Jump within text |
 | Page Up, Page Down | Jump | A screen of rows | Jump within text | Jump within text |

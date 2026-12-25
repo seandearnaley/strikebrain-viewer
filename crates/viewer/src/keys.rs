@@ -108,7 +108,7 @@ actions!(
         Expand,
         /// Closes the focused folder; otherwise focuses the parent folder.
         Collapse,
-        /// Toggles the focused row's checkbox.
+        /// Toggles the checkbox of the focused row, or of the file on the stage.
         ToggleCheck,
         /// Shows the focused file or folder on the stage, opening the folder.
         ShowFile,
@@ -155,6 +155,7 @@ actions!(
         /// is Space, and a menu item shows its action's key as a shortcut
         /// that the menu would then take from the filter input.
         StartPresenting,
+        SelectFile,
         /// Shows or hides the files the ignore rules leave out.
         ToggleShowIgnored,
         /// Rescans every folder.
@@ -475,6 +476,7 @@ fn stage_bindings() -> Vec<KeyBinding> {
             KeyBinding::new("end", ScrollToBottom, stage),
             KeyBinding::new("space", Present, stage),
             KeyBinding::new("enter", Present, stage),
+            KeyBinding::new("x", ToggleCheck, stage),
             KeyBinding::new("escape", ShowGallery, stage),
             KeyBinding::new(secondary!("f"), FocusFilter, stage),
             KeyBinding::new("tab", NextPane, stage),
@@ -506,6 +508,7 @@ fn presentation_bindings() -> Vec<KeyBinding> {
             KeyBinding::new("right", NextFile, presentation),
             KeyBinding::new("space", NextFile, presentation),
             KeyBinding::new("left", PreviousFile, presentation),
+            KeyBinding::new("x", ToggleCheck, presentation),
             KeyBinding::new("up", ScrollUp, presentation),
             KeyBinding::new("down", ScrollDown, presentation),
             KeyBinding::new("pageup", ScrollPageUp, presentation),
@@ -707,6 +710,7 @@ mod tests {
             assert_bound("end", Some(context), &ScrollToBottom);
             assert_bound("space", Some(context), &Present);
             assert_bound("enter", Some(context), &Present);
+            assert_bound("x", Some(context), &ToggleCheck);
             assert_bound("escape", Some(context), &ShowGallery);
             assert_bound(secondary!("f"), Some(context), &FocusFilter);
         }
@@ -735,6 +739,7 @@ mod tests {
             assert_bound("right", Some(context), &NextFile);
             assert_bound("space", Some(context), &NextFile);
             assert_bound("left", Some(context), &PreviousFile);
+            assert_bound("x", Some(context), &ToggleCheck);
             assert_bound("up", Some(context), &ScrollUp);
             assert_bound("down", Some(context), &ScrollDown);
             assert_bound("pageup", Some(context), &ScrollPageUp);
@@ -875,9 +880,10 @@ mod tests {
 
     #[test]
     fn the_menu_only_actions_have_no_key() {
-        let actions: [&dyn Action; 14] = [
+        let actions: [&dyn Action; 15] = [
             &About,
             &StartPresenting,
+            &SelectFile,
             &Zoom,
             &ShowAll,
             &ExpandAll,

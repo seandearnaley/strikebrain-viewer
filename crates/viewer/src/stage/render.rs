@@ -6,10 +6,11 @@ use std::path::Path;
 use explorer::format_size;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Hsla, IntoElement, ParentElement as _, Render, Role, SharedString,
+    AnyElement, Context, Entity, Hsla, IntoElement, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, prelude::*, px,
 };
 
@@ -18,13 +19,27 @@ use crate::keys::{
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION, STAGE,
     STORAGE, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp,
     ShowGallery, StorageFocusFirst, StorageFocusLast, StorageFocusNext, StorageFocusPageDown,
-    StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused, StorageParentFolder,
+    StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused, StorageParentFolder, ToggleCheck,
 };
 use crate::state::{Motion, TileMotion};
 use crate::theme::TABULAR_FIGURES;
 
 use super::text::Scroll;
 use super::{Content, Gallery, Stage};
+
+pub(super) fn select_file(
+    stage: &Entity<Stage>,
+    selected: bool,
+    window: &Window,
+) -> impl IntoElement + use<> {
+    Checkbox::new("stage-check")
+        .small()
+        .checked(selected)
+        .tab_stop(false)
+        .tooltip("Select (X)")
+        .accessibility_label("Select File")
+        .on_change(window.listener_for(stage, |this, _, _, cx| this.toggle_check(cx)))
+}
 
 impl Stage {
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -57,7 +72,7 @@ impl Stage {
     /// The bar under the file: its place in the gallery, quiet and
     /// centred, and left of it the grid button back to the gallery while
     /// two or more files are checked.
-    fn render_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let position = self.asked.position.map(|(at, of)| {
             let text: SharedString = format!("{at} / {of}").into();
@@ -96,7 +111,39 @@ impl Stage {
             .gap_2()
             .child(h_flex().flex_1().justify_end().children(back))
             .children(position)
-            .child(div().flex_1())
+            .child(
+                h_flex().flex_1().children(
+                    self.asked
+                        .check
+                        .map(|selected| select_file(&cx.entity(), selected, window)),
+                ),
+            )
+    }
+
+    fn render_presented_check(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let selected = self.asked.check.filter(|_| self.presents_check)?;
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .absolute()
+                .bottom_4()
+                .left_0()
+                .right_0()
+                .justify_center()
+                .child(
+                    div()
+                        .p_2()
+                        .rounded_full()
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(select_file(&cx.entity(), selected, window)),
+                ),
+        )
     }
 
     /// Hands a key the gallery acts on to it.
@@ -267,6 +314,7 @@ impl Stage {
             .on_action(cx.listener(Self::previous_file))
             .on_action(cx.listener(Self::present))
             .on_action(cx.listener(Self::leave_presentation))
+            .on_action(cx.listener(|this, _: &ToggleCheck, _, cx| this.toggle_check(cx)))
             .on_action(cx.listener(Self::atlas_dismiss))
             .on_action(cx.listener(Self::toggle_audio_loop))
             .on_action(cx.listener(Self::toggle_audio_mute))
@@ -383,7 +431,8 @@ impl Render for Stage {
         let bar = (!compare
             && !self.has_image_hud(cx)
             && (self.asked.position.is_some() || self.asked.back.is_some()))
-        .then(|| self.render_bar(cx));
+        .then(|| self.render_bar(window, cx));
+        let presented_check = self.render_presented_check(window, cx);
         let theme = cx.theme();
 
         let find_bar =
@@ -434,6 +483,7 @@ impl Render for Stage {
             .size_full()
             .child(stage)
             .children(find_bar)
+            .children(presented_check)
             .when(show_inspector, |el| el.child(self.inspector.clone()))
     }
 }
