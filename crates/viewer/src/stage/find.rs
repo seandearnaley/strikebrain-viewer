@@ -99,6 +99,7 @@ impl Stage {
             input.select_all(window, cx);
         });
         self.apply_find(true, cx);
+        self.sync_inspector(false, cx);
         cx.notify();
     }
 
@@ -121,6 +122,7 @@ impl Stage {
             if focus_stage {
                 window.focus(&self.focus_handle, cx);
             }
+            self.sync_inspector(false, cx);
             cx.notify();
         }
     }

@@ -32,7 +32,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar,
+    h_flex,
 };
 use gpui_kit::{
     Action, Anchor, App, IntoElement, ParentElement as _, Pixels, Role, SharedString, Styled as _,
@@ -42,7 +43,8 @@ use gpui_kit::{
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
     DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, OpenSearch, Refresh, SelectAllFiles,
-    StartPresenting, ToggleCheckAutomatically, ToggleRelated, ToggleShowIgnored, ToggleSidebar,
+    StartPresenting, ToggleCheckAutomatically, ToggleInspector, ToggleRelated, ToggleShowIgnored,
+    ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
 use crate::theme::Appearance;
@@ -307,9 +309,9 @@ fn stage_part(
     let reserved = if state.is_empty() {
         px(130.)
     } else if updater.and_then(Updater::offer).is_some() {
-        px(392.)
+        px(420.)
     } else {
-        px(262.)
+        px(290.)
     };
     let available_title = (stage_width - reserved).max(px(120.));
     h_flex()
@@ -366,6 +368,20 @@ fn stage_part(
         })
         .when(!state.is_empty(), |part| {
             part.child(search_pill(state.shows_search(), cx))
+        })
+        .when(!state.is_empty(), |part| {
+            let inspector_open = state.shows_inspector();
+            let label = if inspector_open {
+                "Hide Inspector"
+            } else {
+                "Show Inspector"
+            };
+            let disabled = !state.can_toggle_inspector();
+            part.child(
+                command("inspector-toggle", Icons::Info, label, ToggleInspector)
+                    .selected(inspector_open)
+                    .disabled(disabled),
+            )
         })
         .when(!state.is_empty(), |part| {
             let related_open = state.shows_related();

@@ -267,9 +267,6 @@ impl MemoryFts {
             return;
         }
         for entry in committed {
-            if entry.hit.kind == MediaKind::Image {
-                continue;
-            }
             let path = &entry.hit.path;
             for ((root, scope), overlay) in &mut self.scopes {
                 if !path.starts_with(scope) && !path.starts_with(&overlay.canonical_scope) {
@@ -361,6 +358,7 @@ impl MemoryFts {
         let mut delta = Connection::open_in_memory()?;
         let tx = delta.transaction()?;
         let mut populated = false;
+        let mut live_images_scanned = 0usize;
         let range = tree.subtree(top);
         for id in tree.ids().skip(range.start).take(range.len()) {
             if cancel.load(Ordering::Relaxed) {
@@ -396,9 +394,7 @@ impl MemoryFts {
                 continue;
             }
             let media = self.classify(tree.hold(id), &abs);
-            if media == MediaKind::Image
-                || (media == MediaKind::Text && is_binary_extension(tree.extension(id)))
-            {
+            if should_skip_live_media(media, tree.extension(id), &mut live_images_scanned) {
                 continue;
             }
             if let Some(text) = read_document(&abs, media, size, stamp, cancel) {
@@ -508,12 +504,23 @@ pub(super) fn interleave_ranked_fts(mut lists: Vec<Vec<FtsHit>>, limit: usize) -
     out
 }
 
+fn should_skip_live_media(media: MediaKind, ext: &str, live_images_scanned: &mut usize) -> bool {
+    match media {
+        MediaKind::Text => is_binary_extension(ext),
+        MediaKind::Image => {
+            *live_images_scanned += 1;
+            *live_images_scanned > 1_024
+        }
+        MediaKind::Audio | MediaKind::Video => false,
+    }
+}
+
 fn document_limit(media: MediaKind) -> u64 {
     match media {
         MediaKind::Audio => crate::audio::AUDIO_FILE_LIMIT,
         MediaKind::Video => crate::video::VIDEO_FILE_LIMIT,
         MediaKind::Text => TEXT_LIMIT,
-        MediaKind::Image => 0,
+        MediaKind::Image => crate::stage::load::IMAGE_LIMIT,
     }
 }
 
@@ -540,7 +547,7 @@ pub(super) fn read_document(
             }
             text
         }
-        MediaKind::Image => return None,
+        MediaKind::Image => crate::metadata::extract_searchable_prompt_text(path)?,
     };
     (!text.trim().is_empty()).then_some(text)
 }

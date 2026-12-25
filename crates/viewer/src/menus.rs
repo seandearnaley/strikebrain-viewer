@@ -19,8 +19,8 @@ use crate::keys::{
     CloseWindow, CompareSelected, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView,
     FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers,
     Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal, ShowAll,
-    StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn,
-    ZoomOut, ZoomReset,
+    StartPresenting, ToggleCheckAutomatically, ToggleInspector, ToggleShowIgnored, ToggleSidebar,
+    Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -112,6 +112,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::separator(),
             MenuItem::action("Present", StartPresenting),
             MenuItem::action("Compare Selected", CompareSelected),
+            MenuItem::action("Inspector", ToggleInspector),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
@@ -293,6 +294,7 @@ mod tests {
                 "-",
                 "Present",
                 "Compare Selected",
+                "Inspector",
                 "-",
                 "Zoom In",
                 "Zoom Out",

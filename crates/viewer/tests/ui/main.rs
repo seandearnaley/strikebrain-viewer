@@ -21,6 +21,7 @@ mod gallery;
 mod header;
 mod history;
 mod index_settings;
+mod inspector;
 mod keyboard;
 mod launch;
 mod layout;

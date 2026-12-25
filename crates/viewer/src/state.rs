@@ -222,6 +222,13 @@ pub(crate) struct PendingHeatmap {
     pub(crate) query_vector: Arc<[f32]>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InspectorPanel {
+    #[default]
+    Closed,
+    Open,
+}
+
 /// The application state. See the module docs.
 pub struct AppState {
     /// Every folder asked for, in the order added: being scanned, on
@@ -257,6 +264,7 @@ pub struct AppState {
     pending_concept: Option<String>,
     /// Whether the collapsible Related rail is open beside the Stage file view.
     related_open: bool,
+    inspector: InspectorPanel,
     /// The tile with keyboard focus in the gallery, by node.
     tile: Option<HeldNode>,
     /// Where `tile` was last seen in the gallery: where its focus goes if
@@ -391,6 +399,7 @@ impl AppState {
             concepts: options.concepts,
             pending_concept: None,
             related_open: false,
+            inspector: InspectorPanel::Closed,
             tile: None,
             tile_at: 0,
             gallery_order: None,

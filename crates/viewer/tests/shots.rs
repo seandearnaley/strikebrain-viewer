@@ -1739,6 +1739,7 @@ fn main() {
         index_management_shots(&dir, mode, suffix, &mut written);
         move_to_shots(&dir, mode, suffix, &mut written);
         stage_compare_shots(&dir, mode, suffix, &mut written);
+        stage_inspector_shots(&dir, mode, suffix, &mut written);
     }
 
     for path in written {
@@ -2156,6 +2157,96 @@ fn stage_compare_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut 
         mode,
         dir,
         &format!("stage-compare-{suffix}"),
+    ));
+}
+
+fn png_with_metadata_for_shot(base: &[u8], keyword: &str, value: &str) -> Vec<u8> {
+    let crc32 = |bytes: &[u8]| -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    };
+    let iend = base.len() - 12;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(keyword.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(value.as_bytes());
+    let mut chunk = Vec::with_capacity(12 + payload.len());
+    chunk.extend_from_slice(&u32::try_from(payload.len()).expect("len").to_be_bytes());
+    chunk.extend_from_slice(b"tEXt");
+    chunk.extend_from_slice(&payload);
+    let mut crc_in = Vec::with_capacity(4 + payload.len());
+    crc_in.extend_from_slice(b"tEXt");
+    crc_in.extend_from_slice(&payload);
+    chunk.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+
+    let mut out = Vec::with_capacity(base.len() + chunk.len());
+    out.extend_from_slice(&base[..iend]);
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&base[iend..]);
+    out
+}
+
+fn stage_inspector_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut Vec<PathBuf>) {
+    use gpui_kit::Action as _;
+    let (_tmp, root) = folder("studio", &[]);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let root = explorer::canonical(&root).expect("studio exists");
+    let prompt = "bioluminescent obsidian lantern on wet basalt cliff, volumetric coastal fog, anamorphic rim light\nNegative prompt: blurry, watermark, oversaturated\nSteps: 28, Sampler: DPM++ 2M, Schedule type: Karras, CFG scale: 6.5, Seed: 42428819, Size: 1440x960, Model: flux1-dev";
+    let png = png_with_metadata_for_shot(&photo(1440, 960), "parameters", prompt);
+    let target = root.join("lantern_render.png");
+    std::fs::write(&target, png).expect("write lantern");
+
+    let mut cx = context();
+    let (handle, view) = open_with(
+        &mut cx,
+        Launch::Folders(vec![root]),
+        size(px(1200.), px(760.)),
+        Session {
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::ExpandAll.boxed_clone(), cx);
+    })
+    .expect("expand");
+    cx.run_until_parked();
+
+    let ix = cx.update(|cx| {
+        view.read(cx)
+            .state()
+            .read(cx)
+            .explorer()
+            .expect("explorer")
+            .tree()
+            .find_abs(&target)
+            .expect("lantern")
+            .index()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("row", ix), cx);
+    })
+    .expect("open lantern");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::ToggleInspector.boxed_clone(), cx);
+    })
+    .expect("open inspector");
+    cx.run_until_parked();
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("stage-inspector-{suffix}"),
     ));
 }
 
