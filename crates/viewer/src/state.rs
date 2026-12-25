@@ -316,6 +316,7 @@ pub struct AppState {
     /// can keep that row at the top, and a save can name it.
     top_row: Option<TopRowProbe>,
     file_clipboard: Option<FileClipboard>,
+    clipboard_generation: u64,
     undo_stack: UndoStack,
     recent_move_destinations: Vec<PathBuf>,
     compare_items: Vec<PathBuf>,
@@ -426,6 +427,7 @@ impl AppState {
             }),
             top_row: None,
             file_clipboard: None,
+            clipboard_generation: 0,
             undo_stack: UndoStack::default(),
             recent_move_destinations: Vec::new(),
             compare_items: Vec::new(),
@@ -654,6 +656,10 @@ impl AppState {
         self.current = current;
         self.focus = self.focus.and_then(|focus| map.get(focus));
         self.tile = self.tile.and_then(|tile| map.get(tile));
+        self.gallery_order = self.gallery_order.take().and_then(|order| {
+            let mapped: Vec<HeldNode> = order.into_iter().filter_map(|n| map.get(n)).collect();
+            (!mapped.is_empty()).then_some(mapped)
+        });
         self.selection_anchor = None;
     }
 

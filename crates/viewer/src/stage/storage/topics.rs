@@ -162,6 +162,7 @@ pub(super) fn build_topic_tiles(
             let bytes = assign_topic_bytes(
                 &tf.path,
                 tf.size,
+                metric,
                 &report_files,
                 &group_dirs,
                 &mut remaining_budget,
@@ -222,11 +223,21 @@ pub(super) fn build_topic_tiles(
     tiles
 }
 
+fn resolve_grouped_file_bytes(path: &Path, logical_size: u64, metric: SizeMetric) -> u64 {
+    match metric {
+        SizeMetric::Logical => logical_size,
+        SizeMetric::Allocated => std::fs::symlink_metadata(path)
+            .ok()
+            .map_or(logical_size, |meta| explorer::allocated_bytes(&meta)),
+    }
+}
+
 /// Collects every concrete `StorageKind::File` node under `focus` mapped to its
 /// positive byte size under `slice` and `metric`.
 fn assign_topic_bytes(
     path: &Path,
     size: u64,
+    metric: SizeMetric,
     report_files: &HashMap<PathBuf, u64>,
     group_dirs: &HashMap<PathBuf, bool>,
     remaining_budget: &mut u64,
@@ -236,17 +247,18 @@ fn assign_topic_bytes(
         *remaining_budget = remaining_budget.saturating_sub(capped);
         return capped;
     }
+    let resolved = resolve_grouped_file_bytes(path, size, metric);
     let counted_in_slice = path
         .parent()
         .and_then(|dir| group_dirs.get(dir))
         .copied()
         .unwrap_or(false);
     if counted_in_slice {
-        let capped = size.min(*remaining_budget);
+        let capped = resolved.min(*remaining_budget);
         *remaining_budget = remaining_budget.saturating_sub(capped);
         capped
     } else {
-        size
+        resolved
     }
 }
 
@@ -1095,5 +1107,18 @@ mod tests {
         assert_eq!(filtered_tiles.len(), 1);
         assert!(!filtered_tiles[0].is_unindexed);
         assert_eq!(filtered_tiles[0].bytes, 128);
+
+        let filtered_alloc_tiles = build_topic_tiles(
+            &report,
+            &filtered,
+            StorageId::ROOT,
+            SizeMetric::Allocated,
+            &centroids[..1],
+        );
+        let expected_alloc =
+            explorer::allocated_bytes(&fs::symlink_metadata(&centroids[0].path).unwrap());
+        assert_eq!(filtered_alloc_tiles.len(), 1);
+        assert!(!filtered_alloc_tiles[0].is_unindexed);
+        assert_eq!(filtered_alloc_tiles[0].bytes, expected_alloc);
     }
 }

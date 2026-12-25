@@ -1457,6 +1457,7 @@ impl StageSearch {
                             query,
                             hits: phase1.hits,
                             capped: phase1.capped,
+                            unscanned_images: phase1.unscanned_images,
                             complete: true,
                             semantic_pending: false,
                             ..Results::default()

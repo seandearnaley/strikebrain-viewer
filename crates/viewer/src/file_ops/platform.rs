@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(not(target_os = "macos"), test))]
 use super::map_io_error;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 use super::remove_path_no_follow;
 use super::{FileOpError, TrashedEntry};
 
@@ -38,10 +38,7 @@ pub(crate) fn move_path(src: &Path, dst: &Path) -> Result<(), FileOpError> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(err) if is_cross_device(&err) => {
-            if let Err(copy_err) = copy_recursive_no_follow(src, dst) {
-                let _cleanup = remove_path_no_follow(dst);
-                return Err(copy_err);
-            }
+            copy_recursive_no_follow(src, dst)?;
             remove_path_no_follow(src)
         }
         Err(err) => Err(map_io_error(src, &err)),
@@ -155,22 +152,42 @@ fn ns_error(path: &Path, err: &objc2_foundation::NSError) -> FileOpError {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-fn copy_recursive_no_follow(src: &Path, dst: &Path) -> Result<(), FileOpError> {
-    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
-    while let Some((from, to)) = stack.pop() {
+pub(super) fn copy_recursive_no_follow(src: &Path, dst: &Path) -> Result<(), FileOpError> {
+    let mut root_created = false;
+    let res = copy_recursive_inner(src, dst, &mut root_created);
+    if res.is_err() && root_created {
+        let _cleaned = remove_path_no_follow(dst);
+    }
+    res
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn copy_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    root_created: &mut bool,
+) -> Result<(), FileOpError> {
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf(), true)];
+    while let Some((from, to, is_root)) = stack.pop() {
         let meta = fs::symlink_metadata(&from).map_err(|err| map_io_error(&from, &err))?;
         let file_type = meta.file_type();
         if file_type.is_symlink() {
             copy_symlink(&from, &to)?;
+            if is_root {
+                *root_created = true;
+            }
         } else if file_type.is_dir() {
             fs::create_dir(&to).map_err(|err| map_io_error(&to, &err))?;
+            if is_root {
+                *root_created = true;
+            }
             let entries = fs::read_dir(&from).map_err(|err| map_io_error(&from, &err))?;
             for entry in entries {
                 let entry = entry.map_err(|err| map_io_error(&from, &err))?;
-                stack.push((entry.path(), to.join(entry.file_name())));
+                stack.push((entry.path(), to.join(entry.file_name()), false));
             }
         } else if file_type.is_file() {
-            fs::copy(&from, &to).map_err(|err| map_io_error(&from, &err))?;
+            copy_regular_file(&from, &to, is_root.then_some(root_created))?;
         } else {
             return Err(FileOpError::Io {
                 path: from,
@@ -178,6 +195,34 @@ fn copy_recursive_no_follow(src: &Path, dst: &Path) -> Result<(), FileOpError> {
             });
         }
     }
+    Ok(())
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn copy_regular_file(
+    from: &Path,
+    to: &Path,
+    root_created: Option<&mut bool>,
+) -> Result<(), FileOpError> {
+    let mut src = fs::File::open(from).map_err(|err| map_io_error(from, &err))?;
+    let src_perms = src
+        .metadata()
+        .map_err(|err| map_io_error(from, &err))?
+        .permissions();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut dst = options.open(to).map_err(|err| map_io_error(to, &err))?;
+    if let Some(created) = root_created {
+        *created = true;
+    }
+    io::copy(&mut src, &mut dst).map_err(|err| map_io_error(to, &err))?;
+    dst.set_permissions(src_perms)
+        .map_err(|err| map_io_error(to, &err))?;
     Ok(())
 }
 
@@ -340,9 +385,11 @@ fn reserve_trashinfo(
 
 #[cfg(windows)]
 fn windows_recycle_bin(path: &Path) -> Result<TrashedEntry, FileOpError> {
+    use std::os::windows::fs::MetadataExt as _;
     use std::os::windows::process::CommandExt as _;
     use std::process::Command;
 
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const PATH_VAR: &str = "STRIKEBRAIN_VIEWER_TRASH_PATH";
     const SCRIPT: &str = "\
@@ -350,12 +397,22 @@ Add-Type -AssemblyName Microsoft.VisualBasic; \
 $p = $env:STRIKEBRAIN_VIEWER_TRASH_PATH; \
 $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop; \
 if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { \
-  if ($item.PSIsContainer) { [IO.Directory]::Delete($p, $false) } else { [IO.File]::Delete($p) } \
+  [Console]::Error.WriteLine('Recycle Bin cannot safely restore links or junctions'); \
+  exit 1 \
 } elseif ($item.PSIsContainer) { \
   [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin') \
 } else { \
   [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') \
 }";
+
+    let meta = fs::symlink_metadata(path).map_err(|err| map_io_error(path, &err))?;
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(FileOpError::TrashUnavailable {
+            paths: vec![path.to_path_buf()],
+            reason: "Recycle Bin cannot safely restore links or junctions".to_owned(),
+        });
+    }
 
     let program = std::env::var_os("SystemRoot").map_or_else(
         || PathBuf::from("powershell"),
@@ -445,6 +502,44 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dst.join("a/b/leaf.txt")).unwrap(),
             "leaf"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_recursive_cleans_up_partial_destination_on_special_file_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src_dir");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ok.txt"), "ok").unwrap();
+        let fifo = src.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let dst = dir.path().join("dst_dir");
+        assert!(copy_recursive_no_follow(&src, &dst).is_err());
+        assert!(!path_exists_no_follow(&dst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_regular_file_preserves_private_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("secret.txt");
+        fs::write(&src, "top-secret").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let dst = dir.path().join("secret_copy.txt");
+        copy_recursive_no_follow(&src, &dst).unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "top-secret");
+        assert_eq!(
+            fs::symlink_metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }

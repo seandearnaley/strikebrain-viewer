@@ -31,7 +31,7 @@ pub(super) enum QueuedFileOp {
         dest_dir: PathBuf,
         is_move: bool,
         policy: ConflictPolicy,
-        clear_clipboard: bool,
+        clear_clipboard: Option<u64>,
     },
     Trash(Vec<PathBuf>),
     PermanentDelete(Vec<PathBuf>),
@@ -162,7 +162,7 @@ impl AppView {
                     sources.clone(),
                     dest_dir.clone(),
                     *is_move,
-                    false,
+                    None,
                     window,
                     cx,
                 );
@@ -484,19 +484,23 @@ impl AppView {
         });
     }
 
-    fn resolve_clipboard_sources(&self, cx: &App) -> Option<(Vec<PathBuf>, bool, bool)> {
+    fn resolve_clipboard_sources(&self, cx: &App) -> Option<(Vec<PathBuf>, bool, Option<u64>)> {
         let external = external_clipboard_paths(cx);
         let in_app = self.state.read(cx).file_clipboard().cloned();
         if let Some(clip) = &in_app {
             if let Some(ext) = external {
                 let changed_externally = clip.os_snapshot() != Some(ext.as_slice());
                 if changed_externally {
-                    return Some((ext, false, false));
+                    return Some((ext, false, None));
                 }
             }
-            return Some((clip.paths.clone(), clip.op == FileClipboardOp::Cut, true));
+            return Some((
+                clip.paths.clone(),
+                clip.op == FileClipboardOp::Cut,
+                Some(clip.generation()),
+            ));
         }
-        external.map(|ext| (ext, false, false))
+        external.map(|ext| (ext, false, None))
     }
 
     fn paste_into(
@@ -506,7 +510,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((sources, was_cut, clear_clipboard)) = self.resolve_clipboard_sources(cx) else {
+        let Some((sources, was_cut, clipboard_gen)) = self.resolve_clipboard_sources(cx) else {
             return;
         };
         let is_move = force_move || was_cut;
@@ -514,7 +518,7 @@ impl AppView {
         if sources.is_empty() {
             return;
         }
-        let clear_after = is_move && clear_clipboard;
+        let clear_after = if is_move { clipboard_gen } else { None };
         self.start_transfer(sources, dest_dir, is_move, clear_after, window, cx);
     }
 
@@ -538,7 +542,7 @@ impl AppView {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
         is_move: bool,
-        clear_clipboard: bool,
+        clear_clipboard: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -588,7 +592,7 @@ impl AppView {
         dest_dir: PathBuf,
         conflicts: &[PathBuf],
         is_move: bool,
-        clear_clipboard: bool,
+        clear_clipboard: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -748,7 +752,7 @@ impl AppView {
         dest_dir: PathBuf,
         is_move: bool,
         policy: ConflictPolicy,
-        clear_clipboard: bool,
+        clear_clipboard: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -792,8 +796,10 @@ impl AppView {
             let _alive = this.update_in(cx, |this, window, cx| {
                 match outcome {
                     Ok((affected, focus, undo, count)) => {
-                        if clear_clipboard {
-                            this.state.update(cx, AppState::clear_file_clipboard);
+                        if let Some(generation) = clear_clipboard {
+                            this.state.update(cx, |state, cx| {
+                                state.clear_file_clipboard_if_generation(generation, cx);
+                            });
                         }
                         let undo_tip = undo.as_ref().map(UndoEntry::label);
                         if let Some(entry) = undo {
@@ -1210,7 +1216,7 @@ fn conflict_action_button(
     sources: &[PathBuf],
     dest_dir: &Path,
     is_move: bool,
-    clear_clipboard: bool,
+    clear_clipboard: Option<u64>,
 ) -> Button {
     let view = view.clone();
     let sources = sources.to_vec();

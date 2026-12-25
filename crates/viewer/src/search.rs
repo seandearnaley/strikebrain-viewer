@@ -84,6 +84,7 @@ pub(crate) fn unload_all() {
 pub(crate) struct Results {
     pub hits: Vec<Hit>,
     pub capped: bool,
+    pub unscanned_images: usize,
     pub active_file: Option<String>,
     pub indexed: usize,
     pub ignored: usize,

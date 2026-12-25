@@ -555,6 +555,14 @@ pub(crate) fn query_fts_with_memory(
     if query.text.trim().is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
+        for (root, sub_scope) in scopes {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            mem.sync_scope(store, profile, tree, root, sub_scope, cancel)?;
+        }
+    }
     let filter = FileFilter::new(query.kind, query.options);
     fts::every_word_else_any(&query.text, filter, limit, |search| {
         let mut lists: Vec<Vec<FtsHit>> = Vec::with_capacity(scopes.len());
@@ -562,11 +570,9 @@ pub(crate) fn query_fts_with_memory(
             if cancel.load(AtomicOrdering::Relaxed) {
                 break;
             }
-            let hits = if let (Some(tree), Some(mem)) = (tree, memory_fts.as_deref_mut()) {
-                mem.sync_scope(store, profile, tree, root, sub_scope, cancel)?;
-                if cancel.load(AtomicOrdering::Relaxed) {
-                    break;
-                }
+            let hits = if let Some(mem) = memory_fts.as_deref()
+                && tree.is_some()
+            {
                 mem.query_scope(store, profile, root, sub_scope, search)?
             } else if let Some(store) = store {
                 fts::query_disk(store, profile, root, sub_scope, search, None)?
@@ -612,6 +618,7 @@ pub(crate) struct Phase1Lexical {
     pub fts_hits: Vec<FtsHit>,
     pub hits: Vec<Hit>,
     pub capped: bool,
+    pub unscanned_images: usize,
 }
 
 /// Executes Phase 1 lexical search using a reusable in-memory FTS5 cache for
@@ -636,6 +643,7 @@ pub(crate) fn phase1_lexical_live(
             fts_hits: Vec::new(),
             hits: Vec::new(),
             capped: false,
+            unscanned_images: 0,
         });
     }
     let limit = query.options.limit.count();
@@ -654,12 +662,18 @@ pub(crate) fn phase1_lexical_live(
         Some(memory_fts),
         cancel,
     )?;
+    let unscanned_images = if MediaKind::Image.matches_filter(query.kind) {
+        memory_fts.skipped_images(&scopes)
+    } else {
+        0
+    };
     let (hits, capped) = fuse_rrf_capped(&filenames, &fts_hits, &[], limit);
     Ok(Phase1Lexical {
         filenames,
         fts_hits,
         hits,
         capped,
+        unscanned_images,
     })
 }
 
@@ -732,6 +746,7 @@ pub(crate) fn find_similar_cached(
             query: query.clone(),
             hits: phase1.hits,
             capped: phase1.capped,
+            unscanned_images: phase1.unscanned_images,
             complete: true,
             semantic_pending: false,
             ..Results::default()
@@ -762,6 +777,12 @@ pub(crate) fn find_similar_cached(
         (Vec::new(), Vec::new())
     };
 
+    let unscanned_images =
+        if query.options.mode.includes_lexical() && MediaKind::Image.matches_filter(query.kind) {
+            memory_fts.skipped_images(&scopes)
+        } else {
+            0
+        };
     let (similar, indexed, query_vector) = if let Some(store) = store {
         let vec_store = MultiRootVectors::load(store, profile, scopes)?;
         let indexed = vec_store.indexed_count(query.kind);
@@ -805,6 +826,7 @@ pub(crate) fn find_similar_cached(
         query: query.clone(),
         hits: fused,
         capped,
+        unscanned_images,
         indexed,
         total: indexed,
         complete: true,
@@ -968,25 +990,35 @@ impl MultiRootVectors {
             let scoped = &self.slabs[0];
             let guard = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
             return guard
-                .rank_semantic_scored(vector, scoped.scope.as_deref(), filter, min_score, limit)
+                .rank_semantic_scored(
+                    vector,
+                    scoped.scope.as_deref(),
+                    None,
+                    filter,
+                    min_score,
+                    limit,
+                )
                 .into_iter()
                 .map(|(_, hit)| hit)
                 .collect();
         }
+        let shadowed = (!self.overlay.is_empty()).then_some(&self.overlay);
         let mut combined = Vec::new();
         for scoped in &self.slabs {
             let guard = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
-            combined.extend(
-                guard
-                    .rank_semantic_scored(vector, scoped.scope.as_deref(), filter, min_score, limit)
-                    .into_iter()
-                    .filter(|(_, hit)| !self.overlay.contains_path(&hit.path)),
-            );
+            combined.extend(guard.rank_semantic_scored(
+                vector,
+                scoped.scope.as_deref(),
+                shadowed,
+                filter,
+                min_score,
+                limit,
+            ));
         }
         if !self.overlay.is_empty() {
             combined.extend(
                 self.overlay
-                    .rank_semantic_scored(vector, None, filter, min_score, limit),
+                    .rank_semantic_scored(vector, None, None, filter, min_score, limit),
             );
         }
         merge_scored_hits(combined, limit)
@@ -1008,6 +1040,7 @@ impl MultiRootVectors {
                     seed_vectors,
                     scoped.scope.as_deref(),
                     excluded,
+                    None,
                     filter,
                     min_score,
                     limit,
@@ -1016,28 +1049,26 @@ impl MultiRootVectors {
                 .map(|(_, hit)| hit)
                 .collect();
         }
+        let shadowed = (!self.overlay.is_empty()).then_some(&self.overlay);
         let mut combined = Vec::new();
         for scoped in &self.slabs {
             let guard = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
-            combined.extend(
-                guard
-                    .rank_similar_excluding_scored(
-                        seed_vectors,
-                        scoped.scope.as_deref(),
-                        excluded,
-                        filter,
-                        min_score,
-                        limit,
-                    )
-                    .into_iter()
-                    .filter(|(_, hit)| !self.overlay.contains_path(&hit.path)),
-            );
+            combined.extend(guard.rank_similar_excluding_scored(
+                seed_vectors,
+                scoped.scope.as_deref(),
+                excluded,
+                shadowed,
+                filter,
+                min_score,
+                limit,
+            ));
         }
         if !self.overlay.is_empty() {
             combined.extend(self.overlay.rank_similar_excluding_scored(
                 seed_vectors,
                 None,
                 excluded,
+                None,
                 filter,
                 min_score,
                 limit,
@@ -1382,6 +1413,7 @@ impl HybridSession {
         let Phase1Lexical {
             mut filenames,
             mut fts_hits,
+            unscanned_images,
             ..
         } = phase1_lexical_live(
             self.store.as_deref(),
@@ -1439,6 +1471,7 @@ impl HybridSession {
             query: query.clone(),
             hits: fused,
             capped,
+            unscanned_images,
             indexed,
             total: indexed,
             complete: true,
@@ -1588,11 +1621,17 @@ impl HybridSession {
             return Ok(false);
         }
 
+        let unscanned_images = if will_run_fts && MediaKind::Image.matches_filter(query.kind) {
+            self.memory_fts.skipped_images(&self.scopes)
+        } else {
+            0
+        };
         let (hits, capped) = fuse_rrf_capped(&filenames, &fts_hits, &[], limit);
         let phase1_results = Results {
             query: query.clone(),
             hits,
             capped,
+            unscanned_images,
             indexed: indexed_now,
             total: indexed_now,
             complete: !will_run_semantic,
@@ -1690,10 +1729,19 @@ impl HybridSession {
         let indexed = vec_store.indexed_count(query.kind);
         let entries_len = vec_store.len();
         let query_vector = text_vector.map(Arc::from);
+        let unscanned_images = if query.options.mode.includes_lexical()
+            && !query.text.trim().is_empty()
+            && MediaKind::Image.matches_filter(query.kind)
+        {
+            self.memory_fts.skipped_images(&self.scopes)
+        } else {
+            0
+        };
         let out = Results {
             query: query.clone(),
             hits: fused,
             capped,
+            unscanned_images,
             indexed,
             total: indexed,
             complete: true,
@@ -1758,10 +1806,19 @@ impl HybridSession {
         if signature == self.last_published_signature {
             return;
         }
+        let unscanned_images = if query.options.mode.includes_lexical()
+            && !query.text.trim().is_empty()
+            && MediaKind::Image.matches_filter(query.kind)
+        {
+            self.memory_fts.skipped_images(&self.scopes)
+        } else {
+            0
+        };
         let out = Results {
             query: query.clone(),
             hits: fused,
             capped,
+            unscanned_images,
             indexed,
             total: indexed,
             complete: true,
@@ -3620,6 +3677,63 @@ mod tests {
                 .iter()
                 .any(|h| h.path == file)
         );
+    }
+
+    #[test]
+    fn overlay_shadowing_top_slab_candidates_still_returns_next_unshadowed_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = explorer::canonical(tmp.path()).unwrap().join("a");
+        std::fs::create_dir_all(&root).unwrap();
+        let top_a = root.join("a.txt");
+        let top_b = root.join("b.txt");
+        let fallback_c = root.join("c.txt");
+        std::fs::write(&top_a, "a").unwrap();
+        std::fs::write(&top_b, "b").unwrap();
+        std::fs::write(&fallback_c, "c").unwrap();
+        let profile = super::super::resolve_profile(Some(&store), None);
+        let mut idx = Index::open(&store, profile, &root).unwrap();
+        idx.vectors(&top_a, |_| Ok(unit_vec(0))).unwrap();
+        idx.vectors(&top_b, |_| {
+            let mut v = vec![0.0_f32; WIDTH];
+            v[0] = 0.95;
+            v[2] = (1.0_f32 - 0.95 * 0.95).sqrt();
+            Ok(v)
+        })
+        .unwrap();
+        idx.vectors(&fallback_c, |_| {
+            let mut v = vec![0.0_f32; WIDTH];
+            v[0] = 0.85;
+            v[3] = (1.0_f32 - 0.85 * 0.85).sqrt();
+            Ok(v)
+        })
+        .unwrap();
+        drop(idx);
+
+        let mut live = MultiRootVectors::load(&store, profile, vec![(root.clone(), root)]).unwrap();
+        let shadow = |path: &PathBuf| Entry {
+            hit: Hit {
+                path: path.clone(),
+                kind: MediaKind::Text,
+                size: 50,
+                modified: 500,
+                provenance: MatchProvenance::default(),
+                snippet: None,
+                span: None,
+            },
+            vectors: unit_f16(1),
+            spans: Vec::new(),
+        };
+        live.include(vec![shadow(&top_a), shadow(&top_b)]);
+
+        let filter = FileFilter::new(KindFilter::All, SearchOptions::default());
+        let semantic_hits = live.rank_semantic(&unit_vec(0), filter, 0.2, 1);
+        assert_eq!(semantic_hits.len(), 1);
+        assert_eq!(semantic_hits[0].path, fallback_c);
+
+        let similar_hits = live.rank_similar_excluding(&unit_vec(0), &[], filter, 0.2, 1);
+        assert_eq!(similar_hits.len(), 1);
+        assert_eq!(similar_hits[0].path, fallback_c);
     }
 
     #[test]

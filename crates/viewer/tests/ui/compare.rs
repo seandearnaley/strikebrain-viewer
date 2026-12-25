@@ -4,7 +4,7 @@ use gpui_kit::component::input::Undo;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use image::{ImageFormat, Rgb, RgbImage};
-use viewer::keys::{CompareSelected, ExpandAll, MoveToTrash};
+use viewer::keys::{CompareSelected, ExpandAll, MoveToTrash, OpenSearch};
 use viewer::{Launch, Session, TrashBackend};
 
 use crate::{click, dispatch, node_at, open_app_with_session, press, read, row};
@@ -221,4 +221,48 @@ fn audio_compare_switches_ab_playback_with_number_keys_and_exits_on_escape(
         assert!(w.try_find("stage-compare").is_none());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn compare_selected_leaves_search_view_and_displays_compare(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = explorer::canonical(dir.path()).unwrap();
+    let one = root.join("one.png");
+    let two = root.join("two.png");
+    write_png(&one, [200, 40, 40]);
+    write_png(&two, [40, 120, 200]);
+
+    let (window, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![root]),
+        Session {
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+
+    dispatch(cx, window, ExpandAll);
+    for path in [&one, &two] {
+        let id = node_at(cx, &view, path);
+        cx.update_window(window, |_, w, cx| {
+            w.within(row(id)).click("check", cx);
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+
+    dispatch(cx, window, OpenSearch);
+    cx.run_until_parked();
+    assert!(read(cx, &view, viewer::AppState::shows_search));
+
+    dispatch(cx, window, CompareSelected);
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("stage-compare").visible());
+        assert_eq!(w.find("stage-title").label(), Some("Compare"));
+    })
+    .unwrap();
+    assert!(!read(cx, &view, viewer::AppState::shows_search));
 }

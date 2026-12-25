@@ -27,6 +27,7 @@ use crate::{
     is_image_extension, is_video_extension,
 };
 
+pub use bulk::allocated_bytes;
 pub use slice::{StorageFilter, StorageSlice};
 
 /// Maximum number of individual direct files kept under one folder node; any
@@ -722,7 +723,7 @@ fn single_file_report(root: PathBuf, logical: u64) -> Result<StorageReport, Scan
     let meta = fs::symlink_metadata(&root).map_err(ScanError::Root)?;
     let size = SizePair {
         logical,
-        allocated: bulk::allocated_bytes(&meta),
+        allocated: allocated_bytes(&meta),
     };
     let name: Arc<str> = Arc::from(
         root.file_name()
@@ -2355,7 +2356,7 @@ mod tests {
         fs::write(&original, vec![7_u8; 32 * 1024]).unwrap();
         fs::hard_link(&original, &link).unwrap();
 
-        let single_alloc = bulk::allocated_bytes(&fs::symlink_metadata(&original).unwrap());
+        let single_alloc = super::allocated_bytes(&fs::symlink_metadata(&original).unwrap());
         assert!(single_alloc > 0);
 
         let report = scan_storage(dir.path(), &AtomicBool::new(false), None).unwrap();
