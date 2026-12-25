@@ -200,7 +200,7 @@ fn video_opens_stage_preview_player_with_specs_scrubbing_and_transport_controls(
         assert!(window.try_find("video-timeline").is_some());
         let specs_el = window.find("video-specs");
         let specs = specs_el.label().unwrap_or_default();
-        assert!(specs.contains("160×90"), "expected resolution in {specs}");
+        assert!(specs.contains("160 × 90"), "expected resolution in {specs}");
         assert!(specs.contains("MJPEG"), "expected codec in {specs}");
     })
     .unwrap();

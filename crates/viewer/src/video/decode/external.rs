@@ -5,11 +5,15 @@ use std::fmt;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-static LEGACY_VSYNC: AtomicBool = AtomicBool::new(false);
+const VSYNC_UNKNOWN: u8 = 0;
+const VSYNC_MODERN: u8 = 1;
+const VSYNC_LEGACY: u8 = 2;
+
+static VSYNC_MODE: AtomicU8 = AtomicU8::new(VSYNC_UNKNOWN);
 
 #[derive(Debug)]
 pub(crate) struct ToolTimeout;
@@ -227,12 +231,23 @@ impl<'a> Request<'a> {
             1
         };
         self.gather(targets.chunks(batch.max(1)), max_dim, preview, |times| {
-            let legacy = LEGACY_VSYNC.load(Ordering::Relaxed);
+            let mode = VSYNC_MODE.load(Ordering::Relaxed);
+            let legacy = mode == VSYNC_LEGACY;
             match self.run_ffmpeg_batch(path, times, max_dim, legacy) {
-                Ok(bytes) => Ok(bytes),
-                Err(_) if !legacy && !self.cancel.load(Ordering::Relaxed) => {
+                Ok(bytes) => {
+                    if mode == VSYNC_UNKNOWN {
+                        VSYNC_MODE.store(VSYNC_MODERN, Ordering::Relaxed);
+                    }
+                    Ok(bytes)
+                }
+                Err(err)
+                    if mode == VSYNC_UNKNOWN
+                        && !self.cancel.load(Ordering::Relaxed)
+                        && err.downcast_ref::<ToolMissing>().is_none()
+                        && err.downcast_ref::<ToolTimeout>().is_none() =>
+                {
                     let retry = self.run_ffmpeg_batch(path, times, max_dim, true)?;
-                    LEGACY_VSYNC.store(true, Ordering::Relaxed);
+                    VSYNC_MODE.store(VSYNC_LEGACY, Ordering::Relaxed);
                     Ok(retry)
                 }
                 Err(err) => Err(err),

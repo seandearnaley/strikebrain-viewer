@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::io::{BufReader, Cursor, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use explorer::{HEAD_LEN, Viewer, viewer_for};
+use image::metadata::Orientation;
 use image::{ColorType, ImageDecoder as _, ImageFormat, ImageReader};
 use serde_json::Value;
 
 use crate::audio::decode::AudioMetadata;
-use crate::stage::load::open_regular;
+use crate::stage::load::{IMAGE_LIMIT, open_regular};
 use crate::video::decode::VideoMetadata;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -21,6 +22,7 @@ const MAX_IFD_ENTRIES: usize = 256;
 const MAX_TEXT_INSPECT_BYTES: usize = 256 * 1024;
 const MAX_PROMPT_CHARS: usize = 8_000;
 const MAX_JPEG_SEGMENTS: usize = 256;
+const MAX_JPEG_SCAN_BYTES: usize = 64 * 1024;
 const MAX_WEBP_CHUNKS: usize = 128;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -133,6 +135,9 @@ pub(crate) struct GenerationMeta {
 }
 
 pub(crate) fn inspect_file(path: &Path, stop: &AtomicBool) -> Option<FileMetadata> {
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
     let (mut file, fs_meta) = open_regular(path).ok()??;
     let size = fs_meta.len();
     let modified = fs_meta.modified().ok().and_then(format_system_time);
@@ -149,8 +154,15 @@ pub(crate) fn inspect_file(path: &Path, stop: &AtomicBool) -> Option<FileMetadat
     let viewer = viewer_for(&name, &head);
     let (kind_label, detail) = match viewer {
         Viewer::Image => {
-            let _rewound = file.seek(SeekFrom::Start(0));
-            let image_meta = inspect_image(file, &head, &extension);
+            let image_meta = if size <= IMAGE_LIMIT {
+                let _rewound = file.seek(SeekFrom::Start(0));
+                inspect_image(file, &head, &extension)
+            } else {
+                ImageMeta {
+                    format: (!extension.is_empty()).then(|| extension.clone()),
+                    ..ImageMeta::default()
+                }
+            };
             ("Image", MediaDetail::Image(Box::new(image_meta)))
         }
         Viewer::Audio => {
@@ -195,8 +207,12 @@ pub(crate) fn inspect_file(path: &Path, stop: &AtomicBool) -> Option<FileMetadat
 }
 
 pub(crate) fn extract_searchable_prompt_text(path: &Path) -> Option<String> {
-    let (mut file, _) = open_regular(path).ok()??;
-    extract_searchable_from_reader(&mut file)
+    let (file, fs_meta) = open_regular(path).ok()??;
+    if fs_meta.len() > IMAGE_LIMIT {
+        return None;
+    }
+    let mut reader = BufReader::new(file);
+    extract_searchable_from_reader(&mut reader)
 }
 
 pub(crate) fn extract_searchable_prompt_bytes(bytes: &[u8]) -> Option<String> {
@@ -294,7 +310,7 @@ fn inspect_text(
     }
 }
 
-fn inspect_image(mut file: std::fs::File, head: &[u8], ext: &str) -> ImageMeta {
+fn inspect_image(file: std::fs::File, head: &[u8], ext: &str) -> ImageMeta {
     if ext == "SVG" || looks_like_svg(head) {
         return ImageMeta {
             format: Some("SVG".to_owned()),
@@ -302,24 +318,39 @@ fn inspect_image(mut file: std::fs::File, head: &[u8], ext: &str) -> ImageMeta {
         };
     }
 
+    let mut buffered = BufReader::new(file);
     let mut png_texts = Vec::new();
     let mut png_exif = None;
     if head.starts_with(&PNG_SIGNATURE) {
-        let (texts, exif) = scan_png_chunks(&mut file);
+        let (texts, exif) = scan_png_chunks(&mut buffered);
         png_texts = texts;
         png_exif = exif;
-        let _rewound = file.seek(SeekFrom::Start(0));
+        let _rewound = buffered.seek(SeekFrom::Start(0));
     }
 
     let mut meta = ImageMeta::default();
     let mut exif_bytes = png_exif;
 
-    if let Ok(reader) = ImageReader::new(BufReader::new(file)).with_guessed_format() {
+    if let Ok(reader) = ImageReader::new(buffered).with_guessed_format() {
         if let Some(fmt) = reader.format() {
             meta.format = Some(format_image_format(fmt).to_owned());
         }
         if let Ok(mut decoder) = reader.into_decoder() {
-            let (w, h) = decoder.dimensions();
+            let orientation = decoder.orientation().ok();
+            let (raw_w, raw_h) = decoder.dimensions();
+            let (w, h) = if matches!(
+                orientation,
+                Some(
+                    Orientation::Rotate90
+                        | Orientation::Rotate270
+                        | Orientation::Rotate90FlipH
+                        | Orientation::Rotate270FlipH
+                )
+            ) {
+                (raw_h, raw_w)
+            } else {
+                (raw_w, raw_h)
+            };
             if w > 0 && h > 0 {
                 meta.width = Some(w);
                 meta.height = Some(h);
@@ -499,17 +530,26 @@ fn scan_jpeg_exif<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Option<Ve
         return None;
     }
 
+    let mut scanned_bytes = 0_usize;
     for _ in 0..MAX_JPEG_SEGMENTS {
         let mut byte = [0u8; 1];
         loop {
+            if scanned_bytes >= MAX_JPEG_SCAN_BYTES {
+                return None;
+            }
             reader.read_exact(&mut byte).ok()?;
+            scanned_bytes += 1;
             if byte[0] == 0xFF {
                 break;
             }
         }
         let mut marker = [0u8; 1];
         loop {
+            if scanned_bytes >= MAX_JPEG_SCAN_BYTES {
+                return None;
+            }
             reader.read_exact(&mut marker).ok()?;
+            scanned_bytes += 1;
             if marker[0] != 0xFF {
                 break;
             }
@@ -1012,7 +1052,7 @@ pub(crate) fn parse_exif(raw: &[u8]) -> Option<ExifMeta> {
         0x0110 => model = read_exif_ascii(tiff, ty, count, val),
         0x0131 => meta.software = read_exif_ascii(tiff, ty, count, val),
         0x0132 => fallback_date = read_exif_ascii(tiff, ty, count, val).map(normalize_exif_date),
-        0x8769 => exif_ifd_offset = read_exif_u32(endian, ty, count, val),
+        0x8769 => exif_ifd_offset = read_exif_u32(tiff, endian, ty, count, val),
         _ => {}
     });
 
@@ -1026,7 +1066,7 @@ pub(crate) fn parse_exif(raw: &[u8]) -> Option<ExifMeta> {
                 meta.aperture =
                     read_exif_rational(tiff, endian, ty, count, val).and_then(format_aperture);
             }
-            0x8827 => meta.iso = read_exif_u32(endian, ty, count, val),
+            0x8827 => meta.iso = read_exif_u32(tiff, endian, ty, count, val),
             0x9003 => {
                 meta.taken_at = read_exif_ascii(tiff, ty, count, val).map(normalize_exif_date);
             }
@@ -1115,13 +1155,17 @@ fn read_exif_ascii(tiff: &[u8], ty: u16, count: u32, inline: &[u8]) -> Option<St
     (!text.is_empty()).then_some(text)
 }
 
-fn read_exif_u32(endian: Endian, ty: u16, count: u32, inline: &[u8]) -> Option<u32> {
-    if count == 0 {
-        return None;
-    }
+fn read_exif_u32(tiff: &[u8], endian: Endian, ty: u16, count: u32, inline: &[u8]) -> Option<u32> {
+    let elem_size = match ty {
+        3 => 2_usize,
+        4 => 4_usize,
+        _ => return None,
+    };
+    let byte_len = usize::try_from(count).ok()?.checked_mul(elem_size)?;
+    let slice = exif_value_slice(tiff, endian, byte_len, inline)?;
     match ty {
-        3 => endian.u16(inline).map(u32::from),
-        4 => endian.u32(inline),
+        3 => endian.u16(slice).map(u32::from),
+        4 => endian.u32(slice),
         _ => None,
     }
 }
@@ -1137,6 +1181,20 @@ fn read_exif_rational(
         return None;
     }
     let slice = exif_value_slice(tiff, endian, 8, inline)?;
+    if ty == 10 {
+        let num = match endian {
+            Endian::Little => i32::from_le_bytes(slice[0..4].try_into().ok()?),
+            Endian::Big => i32::from_be_bytes(slice[0..4].try_into().ok()?),
+        };
+        let den = match endian {
+            Endian::Little => i32::from_le_bytes(slice[4..8].try_into().ok()?),
+            Endian::Big => i32::from_be_bytes(slice[4..8].try_into().ok()?),
+        };
+        if num <= 0 || den <= 0 {
+            return None;
+        }
+        return Some((num.cast_unsigned(), den.cast_unsigned()));
+    }
     let num = endian.u32(&slice[0..4])?;
     let den = endian.u32(&slice[4..8])?;
     (den > 0).then_some((num, den))
@@ -1562,5 +1620,37 @@ mod tests {
         assert!(
             extract_searchable_prompt_bytes(b"\x89PNG\r\n\x1a\n\xFF\xFF\xFF\xFFtEXt").is_none()
         );
+    }
+
+    #[test]
+    fn exif_out_of_line_u32_and_signed_rational_and_bounded_jpeg_scan() {
+        let mut tiff = b"II\x2A\x00\x08\x00\x00\x00".to_vec();
+        tiff.extend_from_slice(&0_u16.to_le_bytes());
+        let data_offset = u32::try_from(tiff.len()).unwrap();
+        tiff.extend_from_slice(
+            &[
+                800_u16.to_le_bytes(),
+                1600_u16.to_le_bytes(),
+                3200_u16.to_le_bytes(),
+            ]
+            .concat(),
+        );
+        let inline = data_offset.to_le_bytes();
+        assert_eq!(
+            read_exif_u32(&tiff, Endian::Little, 3, 3, &inline),
+            Some(800)
+        );
+
+        let neg_offset = u32::try_from(tiff.len()).unwrap();
+        tiff.extend_from_slice(&(-10_i32).to_le_bytes());
+        tiff.extend_from_slice(&2_i32.to_le_bytes());
+        assert_eq!(
+            read_exif_rational(&tiff, Endian::Little, 10, 1, &neg_offset.to_le_bytes()),
+            None
+        );
+
+        let mut garbage_jpeg = vec![0xFF, 0xD8];
+        garbage_jpeg.resize(MAX_JPEG_SCAN_BYTES + 1024, 0x00);
+        assert!(scan_jpeg_exif(&mut Cursor::new(&garbage_jpeg)).is_none());
     }
 }
