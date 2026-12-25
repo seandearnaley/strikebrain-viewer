@@ -203,6 +203,49 @@ pub(crate) fn every_word_else_any(
     }
 }
 
+#[derive(Default)]
+struct PendingImages {
+    queue: VecDeque<(HeldNode, String)>,
+    keys: HashSet<String>,
+}
+
+impl PendingImages {
+    fn push(&mut self, held: HeldNode, rel_key: String) {
+        if self.keys.insert(rel_key.clone()) {
+            self.queue.push_back((held, rel_key));
+        }
+    }
+
+    fn remove_key(&mut self, rel_key: &str) {
+        if !self.keys.is_empty() {
+            self.keys.remove(rel_key);
+        }
+    }
+
+    fn pop_live(&mut self) -> Option<(HeldNode, String)> {
+        while let Some((held, rel_key)) = self.queue.pop_front() {
+            if self.keys.remove(&rel_key) {
+                return Some((held, rel_key));
+            }
+        }
+        None
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    fn clear_if_empty(&mut self) {
+        if self.keys.is_empty() {
+            self.queue.clear();
+        }
+    }
+}
+
 struct ScopeOverlay {
     canonical_root: PathBuf,
     canonical_scope: PathBuf,
@@ -212,7 +255,7 @@ struct ScopeOverlay {
     has_stale_disk: bool,
     /// In-memory FTS5 database holding only files missing or modified relative to disk `text_docs`.
     delta_db: Option<Connection>,
-    pending_images: VecDeque<(HeldNode, String)>,
+    pending_images: PendingImages,
 }
 
 /// Reconciled FTS5 overlay cache for a workspace tree generation.
@@ -284,8 +327,8 @@ impl MemoryFts {
                     continue;
                 };
                 overlay.valid_disk.insert(rel_key.to_owned());
-                if !overlay.pending_images.is_empty() {
-                    overlay.pending_images.retain(|(_, key)| key != rel_key);
+                if entry.hit.kind == MediaKind::Image {
+                    overlay.pending_images.remove_key(rel_key);
                 }
                 if let Some(delta_db) = &overlay.delta_db {
                     let _deleted = delete_text(delta_db, rel_key);
@@ -313,9 +356,7 @@ impl MemoryFts {
                 };
                 overlay.valid_disk.remove(rel_key);
                 overlay.has_stale_disk = true;
-                if !overlay.pending_images.is_empty() {
-                    overlay.pending_images.retain(|(_, key)| key != rel_key);
-                }
+                overlay.pending_images.remove_key(rel_key);
                 if let Some(delta_db) = &overlay.delta_db {
                     let _deleted = delete_text(delta_db, rel_key);
                 }
@@ -399,7 +440,7 @@ impl MemoryFts {
         let tx = delta.transaction()?;
         let mut populated = false;
         let mut live_images_scanned = 0usize;
-        let mut pending_images = VecDeque::new();
+        let mut pending_images = PendingImages::default();
         let range = tree.subtree(top);
         for id in tree.ids().skip(range.start).take(range.len()) {
             if cancel.load(Ordering::Relaxed) {
@@ -441,7 +482,7 @@ impl MemoryFts {
             }
             if media == MediaKind::Image {
                 if live_images_scanned >= image_budget {
-                    pending_images.push_back((held, rel_key.to_owned()));
+                    pending_images.push(held, rel_key.to_owned());
                     continue;
                 }
                 live_images_scanned += 1;
@@ -484,7 +525,11 @@ impl MemoryFts {
         let Some(overlay) = self.scopes.get_mut(key) else {
             return Ok(());
         };
-        if overlay.pending_images.is_empty() || image_budget == 0 {
+        if overlay.pending_images.is_empty() {
+            overlay.pending_images.clear_if_empty();
+            return Ok(());
+        }
+        if image_budget == 0 {
             return Ok(());
         }
         let mut delta_holder = overlay.delta_db.take();
@@ -494,7 +539,7 @@ impl MemoryFts {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let Some((held, rel_key)) = overlay.pending_images.pop_front() else {
+            let Some((held, rel_key)) = overlay.pending_images.pop_live() else {
                 break;
             };
             if overlay.valid_disk.contains(&rel_key) {
@@ -532,6 +577,7 @@ impl MemoryFts {
             tx.commit()?;
             delta_holder = Some(db);
         }
+        overlay.pending_images.clear_if_empty();
         overlay.delta_db = delta_holder;
         Ok(())
     }

@@ -187,16 +187,35 @@ fn copy_recursive_inner(
                 stack.push((entry.path(), to.join(entry.file_name()), false));
             }
         } else if file_type.is_file() {
-            fs::copy(&from, &to).map_err(|err| map_io_error(&from, &err))?;
-            if is_root {
-                *root_created = true;
-            }
+            copy_regular_file(&from, &to, is_root.then_some(root_created))?;
         } else {
             return Err(FileOpError::Io {
                 path: from,
                 message: "Unsupported special file type".to_owned(),
             });
         }
+    }
+    Ok(())
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn copy_regular_file(
+    from: &Path,
+    to: &Path,
+    root_created: Option<&mut bool>,
+) -> Result<(), FileOpError> {
+    let mut src = fs::File::open(from).map_err(|err| map_io_error(from, &err))?;
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|err| map_io_error(to, &err))?;
+    if let Some(created) = root_created {
+        *created = true;
+    }
+    io::copy(&mut src, &mut dst).map_err(|err| map_io_error(to, &err))?;
+    if let Ok(meta) = src.metadata() {
+        let _perms = dst.set_permissions(meta.permissions());
     }
     Ok(())
 }
