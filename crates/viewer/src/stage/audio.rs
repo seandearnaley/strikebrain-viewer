@@ -35,6 +35,39 @@ const WAVEFORM_PAD_X: f32 = 14.0;
 /// Playhead redraw interval while playing (~30 fps; idle = 0 wakeups).
 const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
 
+const MAX_SLICE_MS: u64 = 30_000;
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "normalized waveform fraction over track duration"
+)]
+fn clamp_slice_range(anchor: f32, target: f32, duration_ms: u64) -> (f32, f32) {
+    let a = anchor.clamp(0.0, 1.0);
+    let mut b = target.clamp(0.0, 1.0);
+    if duration_ms > MAX_SLICE_MS {
+        let max_span = MAX_SLICE_MS as f32 / duration_ms as f32;
+        if (b - a).abs() > max_span {
+            b = if b >= a { a + max_span } else { a - max_span }.clamp(0.0, 1.0);
+        }
+    }
+    (a.min(b), a.max(b))
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped audio slice bounds in milliseconds"
+)]
+fn slice_bounds_ms(start_frac: f32, end_frac: f32, duration_ms: u64) -> (u64, u64) {
+    let start_ms = (start_frac.clamp(0.0, 1.0) * duration_ms as f32).round() as u64;
+    let raw_end = (end_frac.clamp(0.0, 1.0) * duration_ms as f32).round() as u64;
+    let end_ms = raw_end
+        .min(duration_ms)
+        .min(start_ms.saturating_add(MAX_SLICE_MS));
+    (start_ms, end_ms)
+}
+
 /// Stage entity that renders the active audio file's waveform player and
 /// synchronizes with the shared [`AudioEngine`].
 pub(crate) struct AudioView {
@@ -302,16 +335,7 @@ impl AudioView {
         };
         let path = self.path.clone();
         let duration_ms = self.duration_ms(&decoded);
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "audio slice range timestamps in milliseconds"
-        )]
-        let (start_ms, end_ms) = (
-            (s_frac * duration_ms as f32).round() as u64,
-            (e_frac * duration_ms as f32).round() as u64,
-        );
+        let (start_ms, end_ms) = slice_bounds_ms(s_frac, e_frac, duration_ms);
         let label = format!(
             "{} ({}–{})",
             self.name,
@@ -516,7 +540,8 @@ impl Render for AudioView {
                 }
                 if let Some(anchor) = this.selecting_slice {
                     if let Some(frac) = this.fraction_at_x(ev.position.x) {
-                        this.slice_range = Some((anchor.min(frac), anchor.max(frac)));
+                        let duration = this.decoded.as_ref().map_or(0, |d| this.duration_ms(d));
+                        this.slice_range = Some(clamp_slice_range(anchor, frac, duration));
                         cx.notify();
                     }
                     return;
@@ -732,22 +757,12 @@ impl Render for AudioView {
                                     .when_some(
                                         self.slice_range.filter(|&(s, e)| (e - s) >= 0.005),
                                         |row, (s, e)| {
-                                            #[expect(
-                                                clippy::cast_precision_loss,
-                                                clippy::cast_possible_truncation,
-                                                clippy::cast_sign_loss,
-                                                reason = "audio slice pill timestamp display"
-                                            )]
+                                            let (start_ms, end_ms) =
+                                                slice_bounds_ms(s, e, duration_ms);
                                             let slice_label: SharedString = format!(
                                                 "Slice {}–{}",
-                                                format_duration_ms(
-                                                    (s * duration_ms as f32).round() as u64,
-                                                    false
-                                                ),
-                                                format_duration_ms(
-                                                    (e * duration_ms as f32).round() as u64,
-                                                    false
-                                                ),
+                                                format_duration_ms(start_ms, false),
+                                                format_duration_ms(end_ms, false),
                                             )
                                             .into();
                                             row.child(
@@ -1219,6 +1234,23 @@ mod slice_tests {
         assert_eq!(mix_slice_to_mono(&decoded, 0.0, 1.0).len(), 30_000);
         assert_eq!(mix_slice_to_mono(&decoded, 0.5, 0.75).len(), 10_000);
         assert_eq!(mix_slice_to_mono(&decoded, 0.5, 0.5).len(), 0);
+    }
+
+    #[test]
+    fn slice_selection_clamps_to_thirty_seconds_matching_search_window() {
+        let ten_min = 600_000;
+        let (s, e) = clamp_slice_range(0.1, 0.9, ten_min);
+        let (start_ms, end_ms) = slice_bounds_ms(s, e, ten_min);
+        assert_eq!(start_ms, 60_000);
+        assert_eq!(end_ms, 90_000);
+
+        let (bs, be) = clamp_slice_range(0.5, 0.0, ten_min);
+        let (b_start, b_end) = slice_bounds_ms(bs, be, ten_min);
+        assert_eq!(b_start, 270_000);
+        assert_eq!(b_end, 300_000);
+
+        let (short_s, short_e) = clamp_slice_range(0.0, 1.0, 12_000);
+        assert_eq!(slice_bounds_ms(short_s, short_e, 12_000), (0, 12_000));
     }
 
     #[test]

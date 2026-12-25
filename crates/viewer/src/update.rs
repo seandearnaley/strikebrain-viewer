@@ -275,6 +275,11 @@ pub(crate) enum UpdateEvent {
     InstallFailed(String),
 }
 
+struct CheckFailure {
+    reason: String,
+    offline: bool,
+}
+
 /// Checks for a newer release, on its schedule or when asked, one check at
 /// a time; downloads and verifies the file that updates this installation;
 /// and offers the update until it is used or the app quits.
@@ -627,10 +632,14 @@ impl Updater {
     /// What the latest release says: nothing newer, a file to download, or
     /// an update the release page installs: there the owner, as the check
     /// found it, has no file, or the release lacks this installation's.
-    fn found(&mut self, read: Result<(Agent, Release, Owner), String>, cx: &mut Context<Self>) {
+    fn found(
+        &mut self,
+        read: Result<(Agent, Release, Owner), CheckFailure>,
+        cx: &mut Context<Self>,
+    ) {
         let (agent, release, owner) = match read {
             Ok(read) => read,
-            Err(reason) => return self.end(Phase::Failed(reason), cx),
+            Err(err) => return self.end_with(Phase::Failed(err.reason), err.offline, cx),
         };
         if !feed::newer(&release, &self.running) {
             return self.end(Phase::Idle, cx);
@@ -666,7 +675,10 @@ impl Updater {
             download::file(&agent, &wanted, &into, &cancel)
         });
         self.step = Some(cx.spawn(async move |this, cx| {
-            let downloaded = downloading.await.map_err(|error| error.to_string());
+            let downloaded = downloading.await.map_err(|error| CheckFailure {
+                offline: error.is_offline(),
+                reason: error.to_string(),
+            });
             this.update(cx, |this, cx| this.downloaded(downloaded, owner, asset, cx))
                 .unwrap_or_default();
         }));
@@ -677,7 +689,7 @@ impl Updater {
     /// left of it.
     fn downloaded(
         &mut self,
-        downloaded: Result<PathBuf, String>,
+        downloaded: Result<PathBuf, CheckFailure>,
         owner: Owner,
         asset: Asset,
         cx: &mut Context<Self>,
@@ -688,7 +700,7 @@ impl Updater {
         let version = version.clone();
         match downloaded {
             Ok(file) => self.verify(file, version, owner, asset, cx),
-            Err(reason) => self.end(Phase::Failed(reason), cx),
+            Err(err) => self.end_with(Phase::Failed(err.reason), err.offline, cx),
         }
     }
 
@@ -858,6 +870,10 @@ impl Updater {
     /// used, the next launch checks again 5 s in and offers it again. One
     /// that failed leaves it, and the next waits as [`RetryState`] says.
     fn end(&mut self, phase: Phase, cx: &mut Context<Self>) {
+        self.end_with(phase, false, cx);
+    }
+
+    fn end_with(&mut self, phase: Phase, offline: bool, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.asked) {
             match &phase {
                 Phase::Idle => cx.emit(UpdateEvent::UpToDate(self.running.clone())),
@@ -876,7 +892,7 @@ impl Updater {
                 self.retry.clear();
                 save_retry(self.updates_dir.as_deref(), self.retry);
             }
-            Phase::Failed(_) => {
+            Phase::Failed(_) if !offline => {
                 self.retry.record_failure(now(cx));
                 save_retry(self.updates_dir.as_deref(), self.retry);
             }
@@ -920,10 +936,16 @@ fn read(
     feed: &str,
     running: &semver::Version,
     owner: Owner,
-) -> Result<(Agent, Release, Owner), String> {
+) -> Result<(Agent, Release, Owner), CheckFailure> {
     let agent = download::agent();
-    let json = download::fetch_json(&agent, feed).map_err(|error| error.to_string())?;
-    let release = feed::parse(&json).map_err(|error| error.to_string())?;
+    let json = download::fetch_json(&agent, feed).map_err(|error| CheckFailure {
+        offline: error.is_offline(),
+        reason: error.to_string(),
+    })?;
+    let release = feed::parse(&json).map_err(|error| CheckFailure {
+        offline: false,
+        reason: error.to_string(),
+    })?;
     // Only an update needs to know: on macOS asking runs `codesign` and
     // writes beside the app.
     let owner = if feed::newer(&release, running) {
@@ -1229,5 +1251,45 @@ mod tests {
             super::RetryState::default()
         );
         assert!(!tmp.path().join(super::RETRY_FILE).exists());
+    }
+
+    #[gpui_kit::test]
+    fn offline_check_failures_do_not_advance_multi_day_backoff(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let updater = cx.new(|cx| {
+            Updater::new(
+                UpdateOptions {
+                    feed: String::new(),
+                    running: semver::Version::new(0, 0, 1),
+                    owner: Owner::ReleasePage,
+                    updates_dir: Some(tmp.path().to_path_buf()),
+                },
+                UpdateSettings {
+                    automatic: false,
+                    last_check: None,
+                },
+                cx,
+            )
+        });
+        assert!(super::download::Error::Http(ureq::Error::HostNotFound).is_offline());
+        assert!(super::download::Error::Http(ureq::Error::ConnectionFailed).is_offline());
+        assert!(!super::download::Error::Http(ureq::Error::StatusCode(500)).is_offline());
+        assert!(!super::download::Error::Digest.is_offline());
+
+        for _ in 0..4 {
+            updater.update(cx, |u, cx| {
+                u.end_with(Phase::Failed("offline".into()), true, cx);
+            });
+        }
+        assert_eq!(
+            super::load_retry(Some(tmp.path())),
+            super::RetryState::default()
+        );
+        assert!(!tmp.path().join(super::RETRY_FILE).exists());
+
+        updater.update(cx, |u, cx| {
+            u.end_with(Phase::Failed("HTTP 500".into()), false, cx);
+        });
+        assert_eq!(super::load_retry(Some(tmp.path())).consecutive_failures, 1);
     }
 }

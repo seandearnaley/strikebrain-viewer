@@ -277,10 +277,11 @@ impl AppView {
     ) -> Self {
         let appearance = session.appearance;
         theme::apply(appearance, Some(window), cx);
+        let deferred_store = session.store.clone();
         let app_state = cx.new(|cx| {
             let mut state = AppState::with_options(launch, session.take_state_options(), cx);
             if let Some((folders, saved)) = deferred {
-                state.start_deferred_launch(folders, saved, cx);
+                state.start_deferred_launch(folders, saved, deferred_store, cx);
             }
             state
         });

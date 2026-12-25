@@ -62,6 +62,8 @@ const MAX_RECENT_QUERIES: usize = 6;
 const MAX_SEEDS: usize = 8;
 
 const NOT_INDEXED: &str = "Index example files before training a concept";
+const MISSING_EXAMPLES: &str =
+    "Open all folders containing this concept's examples before refining";
 
 /// Actions emitted by [`StageSearch`] up to [`crate::AppView`].
 pub(crate) enum StageSearchEvent {
@@ -818,10 +820,11 @@ impl StageSearch {
         self.phase1_task = Some(cx.spawn(async move |this, cx| {
             let trained = cx
                 .background_spawn(async move {
+                    let cached = std::collections::BTreeMap::new();
                     search::concepts::train_concept_from_roots(
-                        &store, profile, &roots, &positives, &negatives,
+                        &store, profile, &roots, &positives, &negatives, &cached, false,
                     )
-                    .map(|opt| (opt, positives, negatives))
+                    .map(|outcome| (outcome, positives, negatives))
                 })
                 .await;
             drop(this.update(cx, |this, cx| {
@@ -830,14 +833,19 @@ impl StageSearch {
                 }
                 this.phase1_task = None;
                 match trained {
-                    Ok((Some((weights, bias)), positives, negatives)) => {
+                    Ok((
+                        search::concepts::TrainOutcome::Trained(trained),
+                        positives,
+                        negatives,
+                    )) => {
                         let concept = SavedConcept {
                             id: String::new(),
                             name,
                             positives,
                             negatives,
-                            weights,
-                            bias,
+                            weights: trained.weights,
+                            bias: trained.bias,
+                            example_vectors: trained.example_vectors,
                         };
                         let saved_id = this
                             .state
@@ -847,7 +855,11 @@ impl StageSearch {
                             this.run_concept_search(cx);
                         }
                     }
-                    Ok((None, _, _)) => {
+                    Ok((search::concepts::TrainOutcome::MissingExamples, _, _)) => {
+                        this.error = Some(MISSING_EXAMPLES.into());
+                        cx.notify();
+                    }
+                    Ok((search::concepts::TrainOutcome::NotIndexed, _, _)) => {
                         this.error = Some(NOT_INDEXED.into());
                         cx.notify();
                     }
@@ -922,20 +934,18 @@ impl StageSearch {
             let trained = cx
                 .background_spawn(async move {
                     if !has_vector(&store, profile, &roots, &path)? {
-                        return Ok(None);
+                        return Ok((search::concepts::TrainOutcome::NotIndexed, concept));
                     }
-                    let trained = search::concepts::train_concept_from_roots(
+                    let outcome = search::concepts::train_concept_from_roots(
                         &store,
                         profile,
                         &roots,
                         &concept.positives,
                         &concept.negatives,
+                        &concept.example_vectors,
+                        true,
                     )?;
-                    anyhow::Ok(trained.map(|(weights, bias)| SavedConcept {
-                        weights,
-                        bias,
-                        ..concept
-                    }))
+                    anyhow::Ok((outcome, concept))
                 })
                 .await;
             drop(this.update(cx, |this, cx| {
@@ -944,13 +954,23 @@ impl StageSearch {
                 }
                 this.phase1_task = None;
                 match trained {
-                    Ok(Some(updated)) => {
+                    Ok((search::concepts::TrainOutcome::Trained(trained), concept)) => {
+                        let updated = SavedConcept {
+                            weights: trained.weights,
+                            bias: trained.bias,
+                            example_vectors: trained.example_vectors,
+                            ..concept
+                        };
                         this.seeds = examples_as_seeds(&updated);
                         this.state
                             .update(cx, |state, cx| state.save_concept(updated, cx));
                         this.run_concept_search(cx);
                     }
-                    Ok(None) => {
+                    Ok((search::concepts::TrainOutcome::MissingExamples, _)) => {
+                        this.error = Some(MISSING_EXAMPLES.into());
+                        cx.notify();
+                    }
+                    Ok((search::concepts::TrainOutcome::NotIndexed, _)) => {
                         this.error = Some(NOT_INDEXED.into());
                         cx.notify();
                     }
@@ -988,15 +1008,16 @@ impl StageSearch {
         self.phase1_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    let (hits, indexed, dir) = search::concepts::score_concept_roots(
+                    let found = search::concepts::score_concept_roots(
                         &store, profile, &roots, &scope, &concept, kind, options,
                     )?;
                     anyhow::Ok(Results {
-                        hits,
-                        indexed,
+                        hits: found.hits,
+                        capped: found.capped,
+                        indexed: found.indexed,
                         complete: true,
                         query,
-                        query_vector: dir.map(|v| Arc::from(v.as_slice())),
+                        query_vector: found.direction.map(|v| Arc::from(v.as_slice())),
                         ..Results::default()
                     })
                 })
@@ -1405,9 +1426,10 @@ impl StageSearch {
                             &mut guard,
                             &cancel,
                         )
-                        .map(|(_, _, hits)| Results {
+                        .map(|phase1| Results {
                             query,
-                            hits,
+                            hits: phase1.hits,
+                            capped: phase1.capped,
                             complete: true,
                             semantic_pending: false,
                             ..Results::default()
@@ -3265,6 +3287,58 @@ mod tests {
                 assert!(s.paste_clipboard_seed(w, cx));
                 assert_eq!(s.seeds.len(), super::MAX_SEEDS);
             });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn failed_search_shows_error_not_no_matches_and_capped_status_shows_plus(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dirs, handle, search) = beach_search(cx);
+        let template = cx.read_entity(&search, |s, _| s.visible[0].clone());
+        search.update(cx, |s, cx| {
+            s.visible.clear();
+            s.results.hits.clear();
+            s.error = Some("Model backend unavailable".into());
+            cx.notify();
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("search-empty").is_none());
+            assert_eq!(
+                w.find("search-error").label(),
+                Some("Model backend unavailable")
+            );
+        })
+        .unwrap();
+
+        search.update(cx, |s, cx| {
+            s.error = None;
+            s.set_result_limit(crate::search::ResultLimit::Top50, cx);
+            s.stop_job();
+            let hits: Vec<super::Hit> = (0..50)
+                .map(|i| super::Hit {
+                    path: std::path::PathBuf::from(format!("/found/file_{i:03}.txt")),
+                    ..template.clone()
+                })
+                .collect();
+            let reply = super::Results {
+                query: s.results.query.clone(),
+                hits,
+                capped: true,
+                indexed: 120,
+                complete: true,
+                ..super::Results::default()
+            };
+            s.apply_outcome(Ok(reply), cx);
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("search-status").label(),
+                Some("50+ matches · 120 indexed")
+            );
         })
         .unwrap();
     }

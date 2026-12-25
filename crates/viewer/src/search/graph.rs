@@ -95,6 +95,7 @@ pub(crate) struct NeighborGraph {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DuplicateMember {
     pub path: PathBuf,
+    pub kind: MediaKind,
     pub size: u64,
     pub similarity_to_keeper: f32,
     pub is_keeper: bool,
@@ -557,6 +558,7 @@ fn collect_kind_duplicates(
                 };
                 DuplicateMember {
                     path: item.path.clone(),
+                    kind: item.kind,
                     size: item.size,
                     similarity_to_keeper: sim,
                     is_keeper,

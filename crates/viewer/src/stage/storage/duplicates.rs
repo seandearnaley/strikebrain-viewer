@@ -7,6 +7,7 @@
 //! `Reveal in Finder`).
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,7 @@ use super::charts::ClearFilterFn;
 use super::{IndexedFiles, NoFiles, StorageTab, StorageView, file_name, render_no_files};
 use crate::menus::REVEAL;
 use crate::row::file_icon;
+use crate::search::MediaKind;
 use crate::search::diff::is_as_indexed;
 use crate::search::graph::{
     DuplicateGroup, DuplicateMember, DuplicateSensitivity, detect_near_duplicates,
@@ -37,10 +39,49 @@ use crate::stage::Load;
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
 use crate::stage::gallery::thumbs::{Look, Reading, Thumbs};
+use crate::stage::load::open_regular;
 use crate::theme::TABULAR_FIGURES;
 
 const LOUPE_THUMB_BYTES: usize = 16 * 1024 * 1024;
 const DUP_ROW_HEIGHT: f32 = 54.0;
+const COMPARE_CHUNK_BYTES: usize = 64 * 1024;
+
+fn files_bytes_identical(a: &Path, b: &Path, expected_size: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let Ok(Some((mut file_a, meta_a))) = open_regular(a) else {
+        return false;
+    };
+    let Ok(Some((mut file_b, meta_b))) = open_regular(b) else {
+        return false;
+    };
+    if meta_a.len() != expected_size || meta_b.len() != expected_size {
+        return false;
+    }
+    let mut buf_a = vec![0_u8; COMPARE_CHUNK_BYTES];
+    let mut buf_b = vec![0_u8; COMPARE_CHUNK_BYTES];
+    let mut remaining = expected_size;
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(COMPARE_CHUNK_BYTES as u64)).unwrap_or(0);
+        if file_a.read_exact(&mut buf_a[..want]).is_err()
+            || file_b.read_exact(&mut buf_b[..want]).is_err()
+            || buf_a[..want] != buf_b[..want]
+        {
+            return false;
+        }
+        remaining -= want as u64;
+    }
+    let mut extra = [0_u8; 1];
+    matches!(file_a.read(&mut extra), Ok(0)) && matches!(file_b.read(&mut extra), Ok(0))
+}
+
+fn redundant_text_verified(keeper: &DuplicateMember, member: &DuplicateMember) -> bool {
+    if keeper.kind != MediaKind::Text && member.kind != MediaKind::Text {
+        return true;
+    }
+    member.size == keeper.size && files_bytes_identical(&keeper.path, &member.path, member.size)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DuplicatesKey {
@@ -73,6 +114,24 @@ impl GroupsOnDisk {
             .collect();
         if on_disk.len() < members.len() {
             groups = detect_near_duplicates(&on_disk, threshold, stop);
+        }
+        for group in &mut groups {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if group.keeper.kind == MediaKind::Text {
+                let keeper = group.keeper.clone();
+                let mut reclaimable = 0_u64;
+                for member in &mut group.members {
+                    if member.is_redundant {
+                        member.is_redundant = redundant_text_verified(&keeper, member);
+                        if member.is_redundant {
+                            reclaimable = reclaimable.saturating_add(member.size);
+                        }
+                    }
+                }
+                group.reclaimable_bytes = reclaimable;
+            }
         }
         let modified = on_disk.into_iter().map(|item| (item.path, item.modified));
         Self {
@@ -231,7 +290,9 @@ impl StorageView {
                     };
                     let kept = groups.into_iter().filter(|group| holds(&group.keeper));
                     kept.map(|group| {
-                        let redundant = group.redundant().filter(|member| holds(member));
+                        let redundant = group.redundant().filter(|member| {
+                            holds(member) && redundant_text_verified(&group.keeper, member)
+                        });
                         let redundant = redundant.map(|member| member.path.clone());
                         (group.keeper.path.clone(), redundant.collect())
                     })
@@ -271,7 +332,7 @@ impl StorageView {
 
     pub(super) fn render_duplicates_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let current = self.duplicates.sensitivity;
-        let has_groups = !self.duplicates.groups.is_empty();
+        let has_redundant = self.duplicates.summary().1 > 0;
         h_flex()
             .gap_2()
             .items_center()
@@ -295,7 +356,7 @@ impl StorageView {
                         }),
                     ),
             )
-            .when(has_groups, |row| {
+            .when(has_redundant, |row| {
                 row.child(
                     Button::new("duplicates-check-all")
                         .xsmall()
@@ -877,17 +938,22 @@ fn render_loupe_actions(
                     this.open_file(&open_path, cx);
                 })),
         )
-        .when_some(candidate_of.cloned(), |row, group| {
-            row.child(
-                Button::new("loupe-check-redundant")
-                    .xsmall()
-                    .primary()
-                    .label("Check Redundant")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.check_redundant(vec![group.clone()], cx);
-                    })),
-            )
-        })
+        .when_some(
+            candidate_of
+                .filter(|group| group.redundant().next().is_some())
+                .cloned(),
+            |row, group| {
+                row.child(
+                    Button::new("loupe-check-redundant")
+                        .xsmall()
+                        .primary()
+                        .label("Check Redundant")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.check_redundant(vec![group.clone()], cx);
+                        })),
+                )
+            },
+        )
         .child(
             Button::new(reveal_id)
                 .xsmall()
@@ -1175,5 +1241,74 @@ mod tests {
             cx.read_entity(&view, |v, cx| v.state().read(cx).stage_view()),
             StageView::Folder
         );
+    }
+
+    #[gpui_kit::test]
+    fn long_text_files_with_different_endings_are_not_marked_redundant(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let prefix = "A".repeat(70 * 1024);
+        let doc_a = root.join("report_a.txt");
+        let doc_b = root.join("report_b.txt");
+        let same_a = root.join("notes_a.txt");
+        let same_b = root.join("notes_b.txt");
+        std::fs::write(&doc_a, format!("{prefix}\nending alpha extra")).unwrap();
+        std::fs::write(&doc_b, format!("{prefix}\nending beta!")).unwrap();
+        std::fs::write(&same_a, format!("{prefix}\nsame ending")).unwrap();
+        std::fs::write(&same_b, format!("{prefix}\nsame ending")).unwrap();
+
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&doc_a, along(0, 1, 1.0), Vec::new()),
+                (&doc_b, along(0, 1, 1.0), Vec::new()),
+                (&same_a, along(2, 3, 1.0), Vec::new()),
+                (&same_b, along(2, 3, 1.0), Vec::new()),
+            ],
+        )
+        .unwrap();
+
+        let session = Session {
+            search_dir: Some(store.path().to_owned()),
+            folder_layout: FolderLayout::Storage,
+            ..Session::default()
+        };
+        let (handle, view) = crate::testing::open_app(cx, root.clone(), session);
+        let root_row = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0].index()
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("row", root_row), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.within("storage-tabs-wrap")
+                .click(ElementId::from(3_usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("duplicates-check-all", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let mut is_ticked = |name: &str| {
+            let node = node_at(cx, &view, &root.join(name));
+            cx.read_entity(&view, |v, cx| {
+                let explorer = v.state().read(cx).explorer().unwrap();
+                explorer.is_selected(explorer.tree().node(node).unwrap())
+            })
+        };
+        assert!(!is_ticked("report_a.txt"));
+        assert!(!is_ticked("report_b.txt"));
+        assert!(is_ticked("notes_a.txt") ^ is_ticked("notes_b.txt"));
     }
 }

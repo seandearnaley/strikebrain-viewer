@@ -1,6 +1,7 @@
 //! The state file's format: private serde types, so the rest of the app
 //! sees only `Saved`.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -107,6 +108,8 @@ struct ConceptFile {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     weights: Vec<f32>,
     bias: f32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    example_vectors: BTreeMap<PathBuf, Vec<f32>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -316,27 +319,44 @@ fn encode_concepts(concepts: &[SavedConcept]) -> Vec<ConceptFile> {
     concepts
         .iter()
         .filter(|c| c.has_examples())
-        .map(|c| ConceptFile {
-            id: c.id.clone(),
-            name: c.name.clone(),
-            positives: c
+        .map(|c| {
+            let positives: Vec<PathBuf> = c
                 .positives
                 .iter()
                 .filter(|p| p.is_absolute() && utf8(p))
                 .cloned()
-                .collect(),
-            negatives: c
+                .collect();
+            let negatives: Vec<PathBuf> = c
                 .negatives
                 .iter()
                 .filter(|p| p.is_absolute() && utf8(p))
                 .cloned()
-                .collect(),
-            weights: if c.weights.iter().all(|v| v.is_finite()) {
-                c.weights.clone()
-            } else {
-                Vec::new()
-            },
-            bias: if c.bias.is_finite() { c.bias } else { 0.0 },
+                .collect();
+            let example_vectors = c
+                .example_vectors
+                .iter()
+                .filter(|(p, v)| {
+                    p.is_absolute()
+                        && utf8(p)
+                        && (positives.contains(p) || negatives.contains(p))
+                        && v.len() == crate::search::backend::WIDTH
+                        && v.iter().all(|x| x.is_finite())
+                })
+                .map(|(p, v)| (p.clone(), v.clone()))
+                .collect();
+            ConceptFile {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                positives,
+                negatives,
+                weights: if c.weights.iter().all(|v| v.is_finite()) {
+                    c.weights.clone()
+                } else {
+                    Vec::new()
+                },
+                bias: if c.bias.is_finite() { c.bias } else { 0.0 },
+                example_vectors,
+            }
         })
         .filter(|c| !c.positives.is_empty())
         .collect()
@@ -464,6 +484,16 @@ fn decode_concepts(concepts: Vec<ConceptFile>) -> Vec<SavedConcept> {
             let valid_weights = c.weights.len() == crate::search::backend::WIDTH
                 && c.weights.iter().all(|v| v.is_finite())
                 && c.bias.is_finite();
+            let example_vectors = c
+                .example_vectors
+                .into_iter()
+                .filter(|(p, v)| {
+                    p.is_absolute()
+                        && (positives.contains(p) || negatives.contains(p))
+                        && v.len() == crate::search::backend::WIDTH
+                        && v.iter().all(|x| x.is_finite())
+                })
+                .collect();
             Some(SavedConcept {
                 id,
                 name,
@@ -471,6 +501,7 @@ fn decode_concepts(concepts: Vec<ConceptFile>) -> Vec<SavedConcept> {
                 negatives,
                 weights: if valid_weights { c.weights } else { Vec::new() },
                 bias: if valid_weights { c.bias } else { 0.0 },
+                example_vectors,
             })
         })
         .collect()

@@ -370,3 +370,28 @@ fn what_one_copy_did_and_the_other_did_not_touch_is_in_the_file_in_any_order() {
     }
     assert_eq!(walked, (5 * 7) * (5 * 7) * 6);
 }
+
+#[test]
+fn a_copy_started_on_another_folder_keeps_existing_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let mut first = RunningCopy::launch(&path);
+    first.saved.view.folders.push(saved_folder(at("/first")));
+    first.save();
+
+    let mut second = RunningCopy::launch(&path);
+    let opened = [at("/second")];
+    second.store.scope_baseline_folders(&opened);
+    second.saved.view.folders = vec![saved_folder(at("/second"))];
+    second.save();
+
+    let after_first_save = RunningCopy::launch(&path).saved.view.folders;
+    let paths: Vec<_> = after_first_save.iter().map(|f| f.path.clone()).collect();
+    assert_eq!(paths, [at("/first"), at("/second")]);
+
+    second.saved.view.query = "notes".into();
+    second.save();
+    let after_second_save = RunningCopy::launch(&path).saved.view.folders;
+    let paths: Vec<_> = after_second_save.iter().map(|f| f.path.clone()).collect();
+    assert_eq!(paths, [at("/first"), at("/second")]);
+}

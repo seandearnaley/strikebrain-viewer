@@ -76,6 +76,7 @@ pub(crate) fn unload_all() {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Results {
     pub hits: Vec<Hit>,
+    pub capped: bool,
     pub active_file: Option<String>,
     pub indexed: usize,
     pub total: usize,

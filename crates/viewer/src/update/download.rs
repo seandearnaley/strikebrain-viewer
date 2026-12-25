@@ -98,6 +98,20 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    pub(crate) const fn is_offline(&self) -> bool {
+        matches!(
+            self,
+            Self::Http(
+                ureq::Error::HostNotFound
+                    | ureq::Error::ConnectionFailed
+                    | ureq::Error::Timeout(_)
+                    | ureq::Error::Io(_)
+            )
+        )
+    }
+}
+
 /// The agent for the feed and the downloads: certificates checked by the
 /// platform's verifier against the system's store, the app's user agent,
 /// and a 30 s limit on each step. A 4xx or 5xx reply is an error
