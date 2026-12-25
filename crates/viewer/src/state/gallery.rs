@@ -833,7 +833,8 @@ impl AppState {
     pub(super) fn settle_view(&mut self) {
         self.gallery_changes += 1;
         let len = self.gallery_len();
-        if (self.view == StageView::Gallery && len < 2)
+        if (self.view == StageView::Search && self.is_empty())
+            || (self.view == StageView::Gallery && len < 2)
             || (self.view == StageView::Folder
                 && !self.current.is_some_and(|current| {
                     self.explorer.as_ref().is_some_and(|e| {

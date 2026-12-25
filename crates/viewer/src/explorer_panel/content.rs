@@ -353,10 +353,6 @@ impl ExplorerPanel {
         self.content.store.is_some() && self.content.installed
     }
 
-    pub(in crate::explorer_panel) const fn has_index_model(&self) -> bool {
-        self.content.store.is_some() && self.content.installed
-    }
-
     pub(crate) fn set_search_listening(&mut self, active: bool) {
         self.content.search_listening = active;
         self.content.library.set_listening(active);

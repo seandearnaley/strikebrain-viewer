@@ -20,7 +20,7 @@ use explorer::{
 use gpui_kit::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
 
 use super::AppState;
-use super::folders::{AskedInside, Reveal, ScanActivity, ScanPhase};
+use super::folders::{AskedInside, ResolvedKind, Reveal, ScanActivity, ScanPhase};
 use super::history::Record;
 
 /// A scan that takes longer than this shows the progress bar.
@@ -369,7 +369,7 @@ impl AppState {
             });
         }
         self.selection_changed();
-        self.settle_pending_focus_path(cx);
+        self.settle_pending_focus_path(&path, cx);
         let settling = self.restore.is_some() || self.restore_top.is_some();
         let row = self.folder(key)?;
         let (due, file) = (row.reveal == Reveal::Due, row.file);
@@ -642,15 +642,16 @@ async fn resolve_scan_root(
                 }
             })
             .await;
-        let (resolved, is_file) = match resolved_open {
-            Ok((resolved, is_file)) => (resolved, is_file),
+        let (resolved, kind) = match resolved_open {
+            Ok((resolved, true)) => (resolved, ResolvedKind::File),
+            Ok((resolved, false)) => (resolved, ResolvedKind::Folder),
             Err((path, error)) => {
                 alias_error = Some(error);
-                (path, false)
+                (path, ResolvedKind::BrokenAlias)
             }
         };
         let proceed = this.update(cx, |this, cx| {
-            this.reconcile_resolved_path(key, generation, resolved, is_file, cx)
+            this.reconcile_resolved_path(key, generation, resolved, kind, cx)
         })?;
         let Some(resolved) = proceed else {
             return Ok(None);

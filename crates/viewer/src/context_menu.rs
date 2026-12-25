@@ -19,7 +19,7 @@ pub(crate) type MenuHandler = Rc<dyn Fn(&mut App)>;
 #[derive(Default)]
 pub(crate) struct IndexMenuActions {
     pub(crate) reindex: Option<MenuHandler>,
-    pub(crate) toggle_exclude: Option<(bool, MenuHandler)>,
+    pub(crate) toggle_exclude: Option<(String, MenuHandler)>,
 }
 
 /// Builds the context menu for a tree node (file, subfolder, or top-level
@@ -106,12 +106,7 @@ pub(crate) fn build_node_menu(
             menu = menu
                 .item(PopupMenuItem::new("Re-index Folder").on_click(move |_, _, cx| reindex(cx)));
         }
-        if let Some((excluded, toggle)) = index_actions.toggle_exclude {
-            let label = if excluded {
-                "Include in Index"
-            } else {
-                "Exclude from Index"
-            };
+        if let Some((label, toggle)) = index_actions.toggle_exclude {
             menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| toggle(cx)));
         }
     }
@@ -204,6 +199,7 @@ fn add_file_op_items(
         }));
     }
     if target.has_clipboard
+        && (!target.is_top_level || target.kind == Kind::Dir)
         && let Some(dest) = paste_target_dir(target.path, target.kind == Kind::Dir)
     {
         let paste_state = state.clone();
@@ -221,17 +217,19 @@ fn add_file_op_items(
         }));
         if cfg!(target_os = "macos") {
             let move_state = state.clone();
-            menu = menu.item(PopupMenuItem::new("Move Here").on_click(move |_, _, cx| {
-                move_state.update(cx, |_, cx| {
-                    AppState::request_file_op(
-                        FileOpRequest::Paste {
-                            dest_dir: dest.clone(),
-                            force_move: true,
-                        },
-                        cx,
-                    );
-                });
-            }));
+            menu = menu.item(
+                PopupMenuItem::new("Move Item Here").on_click(move |_, _, cx| {
+                    move_state.update(cx, |_, cx| {
+                        AppState::request_file_op(
+                            FileOpRequest::Paste {
+                                dest_dir: dest.clone(),
+                                force_move: true,
+                            },
+                            cx,
+                        );
+                    });
+                }),
+            );
         }
     }
     if !target.is_top_level {

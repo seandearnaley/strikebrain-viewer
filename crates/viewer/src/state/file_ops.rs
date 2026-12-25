@@ -249,6 +249,11 @@ impl AppState {
         self.folders.iter().any(|folder| folder.path == path)
     }
 
+    #[must_use]
+    pub(crate) fn has_standalone_files(&self) -> bool {
+        self.folders.iter().any(|folder| folder.file)
+    }
+
     pub(crate) fn refresh_affected_paths(
         &mut self,
         paths: &[PathBuf],
@@ -298,34 +303,56 @@ impl AppState {
         &mut self,
         path: &Path,
         cx: &mut Context<Self>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let explorer = self.explorer.as_mut()?;
         let tree = std::sync::Arc::clone(explorer.tree());
         let id = tree.find_abs(path)?;
+        let is_dir = tree.kind(id) == explorer::Kind::Dir;
         let row = explorer.reveal(id)?;
         let held = tree.hold(id);
         self.set_focus(held, row);
         cx.notify();
-        Some(row)
+        Some((row, is_dir))
     }
 
-    pub(super) fn settle_pending_focus_path(&mut self, cx: &mut Context<Self>) {
-        if let Some(target) = self.pending_focus_path.clone()
-            && let Some(explorer) = self.explorer.as_mut()
-        {
-            let tree = std::sync::Arc::clone(explorer.tree());
-            if let Some(id) = tree.find_abs(&target)
-                && let Some(row) = explorer.reveal(id)
+    pub(super) fn settle_pending_focus_path(
+        &mut self,
+        scanned_root: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.pending_focus_path.clone() {
+            let mut revealed = false;
+            if let Some(explorer) = self.explorer.as_mut() {
+                let tree = std::sync::Arc::clone(explorer.tree());
+                if let Some(id) = tree.find_abs(&target)
+                    && let Some(row) = explorer.reveal(id)
+                {
+                    let held = tree.hold(id);
+                    self.set_focus(held, row);
+                    revealed = true;
+                }
+            }
+            if revealed
+                || target.starts_with(scanned_root)
+                || !self
+                    .folders
+                    .iter()
+                    .any(|folder| !folder.file && folder.holds(&target))
             {
-                let held = tree.hold(id);
-                self.set_focus(held, row);
                 self.pending_focus_path = None;
             }
         }
-        if let Some(target) = self.pending_inline_rename.as_deref()
-            && self.node_on_disk(target).is_some()
-        {
-            cx.emit(super::StateEvent::InlineRenamePending);
+        if let Some(target) = self.pending_inline_rename.clone() {
+            if self.node_on_disk(&target).is_some() {
+                cx.emit(super::StateEvent::InlineRenamePending);
+            } else if target.starts_with(scanned_root)
+                || !self
+                    .folders
+                    .iter()
+                    .any(|folder| !folder.file && folder.holds(&target))
+            {
+                self.pending_inline_rename = None;
+            }
         }
     }
 }

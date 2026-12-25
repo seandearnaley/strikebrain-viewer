@@ -173,12 +173,14 @@ impl ExplorerPanel {
             .map(|entry| (Path::new(&entry.label), entry))
             .collect();
         let mut total = FolderIssueSummary::default();
-        if installed {
-            for source in &self.content.library.sources {
+        for source in &self.content.library.sources {
+            if installed {
                 let stored_entry = stored.remove(source.root.as_path());
                 let summary = source_issue_summary(source, stored_entry);
                 total.errors += summary.errors;
                 total.warnings += summary.warnings;
+            } else if source.error.is_some() {
+                total.errors += 1;
             }
         }
         for (_, entry) in stored {

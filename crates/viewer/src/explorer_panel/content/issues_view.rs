@@ -19,7 +19,6 @@ use super::ExplorerPanel;
 use super::storage::Storage;
 use crate::explorer_panel::grouped;
 use crate::menus::REVEAL;
-use crate::search::MediaKind;
 use crate::search::issues::{IndexIssue, IssueCategory, IssueSeverity, format_issue_report};
 use crate::theme::TABULAR_FIGURES;
 
@@ -31,8 +30,8 @@ impl ExplorerPanel {
         scroll: &UniformListScrollHandle,
         cx: &App,
     ) -> AnyElement {
-        let all_issues = self.combined_issues(storage);
-        if all_issues.is_empty() {
+        let pass_errors = self.folder_pass_issue_rows();
+        if pass_errors.is_empty() && storage.issues.is_empty() {
             return empty_issues_state(panel, false, cx);
         }
 
@@ -40,9 +39,11 @@ impl ExplorerPanel {
         let severity_filter = self.content.issues_severity_filter;
         let category_filter = self.content.issues_category_filter;
 
-        let folders_with_issues = collect_issue_folders(&all_issues);
-        let folder_scoped: Vec<&IndexIssue> = all_issues
+        let folders_with_issues =
+            collect_issue_folders(pass_errors.iter().chain(storage.issues.iter()));
+        let folder_scoped: Vec<&IndexIssue> = pass_errors
             .iter()
+            .chain(storage.issues.iter())
             .filter(|issue| folder_filter.is_none_or(|root| issue.root.as_path() == root))
             .collect();
 
@@ -59,11 +60,13 @@ impl ExplorerPanel {
             .collect();
 
         let category_counts = collect_category_counts(&severity_scoped);
-        let filtered: Vec<IndexIssue> = severity_scoped
-            .into_iter()
-            .filter(|issue| category_filter.is_none_or(|cat| issue.category == cat))
-            .cloned()
-            .collect();
+        let filtered: Rc<Vec<IndexIssue>> = Rc::new(
+            severity_scoped
+                .into_iter()
+                .filter(|issue| category_filter.is_none_or(|cat| issue.category == cat))
+                .cloned()
+                .collect(),
+        );
 
         let retry_roots: Vec<PathBuf> = folder_filter.map_or_else(
             || folders_with_issues.clone(),
@@ -79,7 +82,7 @@ impl ExplorerPanel {
             error_count,
             warning_count,
             retry_roots,
-            &filtered,
+            Rc::clone(&filtered),
             cx,
         );
 
@@ -90,7 +93,7 @@ impl ExplorerPanel {
         let body = if filtered.is_empty() {
             empty_issues_state(panel, has_active_filter, cx)
         } else {
-            render_virtualized_issues(panel, Rc::new(filtered), show_folder_name, scroll)
+            render_virtualized_issues(panel, filtered, show_folder_name, scroll)
         };
 
         v_flex()
@@ -112,26 +115,23 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
-    fn combined_issues(&self, storage: &Storage) -> Vec<IndexIssue> {
-        let mut combined = Vec::with_capacity(storage.issues.len() + 4);
-        for (root, err) in self.folder_pass_errors() {
-            combined.push(IndexIssue {
+    fn folder_pass_issue_rows(&self) -> Vec<IndexIssue> {
+        self.folder_pass_errors()
+            .into_iter()
+            .map(|(root, err)| IndexIssue {
                 root: root.clone(),
                 rel_path: String::new(),
                 abs_path: root,
-                media_kind: MediaKind::Text,
                 severity: IssueSeverity::Error,
                 category: IssueCategory::ReadError,
                 summary: "Folder indexing failed".into(),
                 detail: err,
-            });
-        }
-        combined.extend(storage.issues.iter().cloned());
-        combined
+            })
+            .collect()
     }
 }
 
-fn collect_issue_folders(issues: &[IndexIssue]) -> Vec<PathBuf> {
+fn collect_issue_folders<'a>(issues: impl Iterator<Item = &'a IndexIssue>) -> Vec<PathBuf> {
     let mut seen = Vec::new();
     for issue in issues {
         if !seen.contains(&issue.root) {
@@ -164,7 +164,7 @@ fn render_issues_toolbar(
     error_count: usize,
     warning_count: usize,
     retry_roots: Vec<PathBuf>,
-    filtered: &[IndexIssue],
+    filtered: Rc<Vec<IndexIssue>>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -176,7 +176,6 @@ fn render_issues_toolbar(
         warning_count,
     );
 
-    let report_text = format_issue_report(filtered);
     let copy_disabled = filtered.is_empty();
     let retry_panel = panel.clone();
     let retry_disabled = retry_roots.is_empty();
@@ -210,7 +209,8 @@ fn render_issues_toolbar(
                 .disabled(copy_disabled)
                 .tooltip("Copy filtered issues as tab-separated text")
                 .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(report_text.clone()));
+                    let report_text = format_issue_report(&filtered);
+                    cx.write_to_clipboard(ClipboardItem::new_string(report_text));
                 }),
         );
 
@@ -511,7 +511,7 @@ fn render_issue_row_actions(
                     .xsmall()
                     .ghost()
                     .label("Open")
-                    .tooltip("Open in Stage")
+                    .tooltip("Open in Viewer")
                     .on_click(move |_, window, cx| {
                         open_panel.update(cx, |this, cx| {
                             this.open_issue_in_stage(&open_path, window, cx);
@@ -523,7 +523,11 @@ fn render_issue_row_actions(
             Button::new(("issue-reveal", index))
                 .xsmall()
                 .ghost()
-                .label("Reveal")
+                .label(if cfg!(target_os = "macos") {
+                    "Reveal"
+                } else {
+                    "Show"
+                })
                 .tooltip(REVEAL)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
         )

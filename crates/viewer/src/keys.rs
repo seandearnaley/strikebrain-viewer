@@ -360,7 +360,7 @@ const TRASH_KEY: &str = if cfg!(target_os = "macos") {
 
 fn file_op_bindings() -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
-    for context in [EXPLORER, GALLERY, STORAGE, SEARCH_RESULTS, STAGE] {
+    for context in [EXPLORER, GALLERY, STORAGE, ATLAS, SEARCH_RESULTS, STAGE] {
         let ctx = Some(context);
         bindings.extend([
             KeyBinding::new(secondary!("c"), Copy, ctx),
@@ -550,6 +550,36 @@ const SHOW_IGNORED_TYPED: Option<&str> = if cfg!(target_os = "macos") {
     Some("ctrl->")
 };
 
+fn inline_rename_bindings() -> Vec<KeyBinding> {
+    let ctx = Some(INLINE_RENAME);
+    let mut bindings = vec![
+        KeyBinding::new("escape", CancelRename, ctx),
+        KeyBinding::new("space", NoAction, ctx),
+        KeyBinding::new("left", NoAction, ctx),
+        KeyBinding::new("right", NoAction, ctx),
+        KeyBinding::new("up", NoAction, ctx),
+        KeyBinding::new("down", NoAction, ctx),
+        KeyBinding::new("home", NoAction, ctx),
+        KeyBinding::new("end", NoAction, ctx),
+        KeyBinding::new("pageup", NoAction, ctx),
+        KeyBinding::new("pagedown", NoAction, ctx),
+        KeyBinding::new("enter", NoAction, ctx),
+        KeyBinding::new("tab", NoAction, ctx),
+        KeyBinding::new("shift-tab", NoAction, ctx),
+        KeyBinding::new(secondary!("f"), NoAction, ctx),
+        KeyBinding::new(TRASH_KEY, NoAction, ctx),
+        KeyBinding::new(secondary!("shift-m"), NoAction, ctx),
+        KeyBinding::new("f2", NoAction, ctx),
+        KeyBinding::new(secondary!("shift-n"), NoAction, ctx),
+    ];
+    if cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new("alt-cmd-v", NoAction, ctx));
+    } else {
+        bindings.push(KeyBinding::new(secondary!("backspace"), NoAction, ctx));
+    }
+    bindings
+}
+
 /// Every key binding of the application.
 #[must_use]
 pub(crate) fn bindings() -> Vec<KeyBinding> {
@@ -567,7 +597,6 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("space", ToggleCheck, explorer),
         KeyBinding::new("enter", ShowFile, explorer),
         KeyBinding::new("escape", ClearFilter, explorer),
-        KeyBinding::new("escape", CancelRename, Some(INLINE_RENAME)),
         KeyBinding::new(secondary!("f"), FocusFilter, explorer),
         KeyBinding::new("tab", NextPane, explorer),
         KeyBinding::new("shift-tab", PreviousPane, explorer),
@@ -627,6 +656,7 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         ));
     }
     bindings.extend(file_op_bindings());
+    bindings.extend(inline_rename_bindings());
     bindings.extend(stage_bindings());
     bindings.extend(gallery_bindings());
     bindings.extend(storage_bindings());
@@ -901,6 +931,25 @@ mod tests {
                 action.name()
             );
         }
+    }
+
+    #[test]
+    fn inline_rename_suppresses_explorer_keys_and_atlas_receives_file_ops() {
+        assert_bound("escape", Some(INLINE_RENAME), &CancelRename);
+        for key in [
+            "space",
+            "left",
+            "right",
+            "up",
+            "down",
+            "enter",
+            secondary!("f"),
+        ] {
+            assert_bound(key, Some(INLINE_RENAME), &NoAction);
+        }
+        assert_bound(secondary!("c"), Some(ATLAS), &Copy);
+        assert_bound(TRASH_KEY, Some(ATLAS), &MoveToTrash);
+        assert_bound("f2", Some(ATLAS), &RenameItem);
     }
 
     #[test]

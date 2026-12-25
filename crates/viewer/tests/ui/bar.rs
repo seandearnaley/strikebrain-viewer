@@ -102,6 +102,14 @@ fn the_sidebar_button_starts_after_the_lights_room(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert_eq!(left(cx), px(12.));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("bar-explorer").bounds().right(),
+            window.find("explorer-pane").bounds().right()
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

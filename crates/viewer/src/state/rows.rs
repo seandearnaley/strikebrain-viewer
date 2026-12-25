@@ -27,6 +27,7 @@ impl AppState {
             return false;
         }
         let previous_focus = self.focus;
+        self.pending_focus_path = None;
         self.use_browsed_row(node);
         self.set_focus(node, ix);
         match action {
@@ -75,6 +76,7 @@ impl AppState {
             Motion::Last => last,
         };
         let node = explorer.tree().hold(explorer.rows()[to]);
+        self.pending_focus_path = None;
         self.use_browsed_row(node);
         self.set_focus(node, to);
         self.show_browser_entry(node, super::history::Record::Replace, cx);

@@ -447,8 +447,8 @@ impl Library {
             barrier.register(Arc::clone(&active.done));
         }
     }
-    pub(super) const fn is_removing(&self) -> bool {
-        self.removing
+    pub(super) fn is_removing(&self) -> bool {
+        self.removing || !self.deferred.is_empty()
     }
     pub(super) const fn begin_reload(&mut self) {
         self.reloading += 1;
@@ -666,6 +666,7 @@ impl ExplorerPanel {
         };
         let profile = self.content.search_settings.profile;
         let target = root.to_path_buf();
+        let barrier = WorkerBarrier::default();
         if self
             .content
             .library
@@ -673,19 +674,27 @@ impl ExplorerPanel {
             .as_ref()
             .is_some_and(|a| a.root.as_path() == root)
         {
-            self.content.library.stop();
+            self.content.library.stop_before(&barrier);
+        }
+        barrier.seal();
+        if let Some(source) = self.content.library.source(root) {
+            source.counts = None;
+            source.error = None;
         }
         let task = cx.background_spawn(async move {
+            barrier.wait_all();
             let _cleared = crate::search::clear_folder_failures(&store, profile, &target);
         });
         let retry_root = root.to_path_buf();
         cx.spawn(async move |this, cx| {
             task.await;
             let _alive = this.update(cx, |this, cx| {
-                this.retry_folder(&retry_root, cx);
-                if this.content.settings.is_some() {
-                    this.storage_operation(None, cx);
+                if let Some(source) = this.content.library.source(&retry_root) {
+                    source.counts = None;
+                    source.error = None;
                 }
+                this.retry_folder(&retry_root, cx);
+                this.refresh_storage_quiet(cx);
             });
         })
         .detach();
@@ -808,8 +817,16 @@ impl ExplorerPanel {
 
     pub(super) fn schedule_library(&mut self, cx: &mut Context<Self>) {
         let repairing = self.content.is_repairing();
+        let Some(tree) = self
+            .state
+            .read(cx)
+            .explorer()
+            .map(|explorer| Arc::clone(explorer.tree()))
+        else {
+            return;
+        };
         let library = &mut self.content.library;
-        let held = library.paused || library.removing || library.reloading > 0 || repairing;
+        let held = library.paused || library.is_removing() || library.reloading > 0 || repairing;
         if held || !self.content.installed || library.active.is_some() {
             return;
         }
@@ -828,10 +845,6 @@ impl ExplorerPanel {
         source.recent_timings.clear();
         source.counts = None;
         source.error = None;
-        let Some(explorer) = self.state.read(cx).explorer() else {
-            return;
-        };
-        let tree = Arc::clone(explorer.tree());
         let root = source.root.clone();
         let owner = root.clone();
         let listening = Arc::new(AtomicBool::new(self.content.search_listening));
@@ -996,12 +1009,14 @@ impl ExplorerPanel {
             }
         }
         self.next_removal_or_index(cx);
+        self.refresh_storage_quiet(cx);
         cx.notify();
     }
 
     /// Runs the next removal that waited for the worker, or indexes on.
     pub(super) fn next_removal_or_index(&mut self, cx: &mut Context<Self>) {
         if let Some(remove) = self.content.library.deferred.pop_front() {
+            self.content.library.removing = false;
             self.storage_operation(Some(remove), cx);
         } else {
             self.schedule_library(cx);
@@ -1010,12 +1025,12 @@ impl ExplorerPanel {
 
     pub(super) fn suspend_for_removal(&mut self, remove: &Remove) -> bool {
         let library = &mut self.content.library;
-        library.removing = true;
-        if library.active.is_some() {
+        if library.active.is_some() || library.removing {
             library.deferred.push_back(remove.clone());
             library.stop();
             return true;
         }
+        library.removing = true;
         false
     }
 
@@ -1292,6 +1307,11 @@ mod tests {
             assert_eq!(panel.content.library.deferred.len(), 1, "one runs");
             panel.next_removal_or_index(cx);
             assert!(panel.content.library.deferred.is_empty(), "then the other");
+            assert!(
+                panel.suspend_for_removal(&Remove::Index(indexes.path().join("three.sqlite"))),
+                "a removal while one is already running is deferred"
+            );
+            assert_eq!(panel.content.library.deferred.len(), 1);
         });
     }
 

@@ -309,8 +309,8 @@ pub(crate) fn plan_launch_resolved(
                 }
             }
             ResolvedOpen::BrokenAlias { path: alias, .. } => {
-                resolved_folders.push((alias, false));
-                folders.push(path);
+                resolved_files.push((alias, true));
+                files.push(path);
             }
         }
     }
