@@ -10,6 +10,7 @@ use diagnostics::Journal;
 pub(crate) use diagnostics::path as diagnostics_path;
 use serde_json::json;
 mod encoder;
+pub(crate) mod filer;
 pub(crate) mod fts;
 pub(crate) mod geodesic;
 pub(crate) mod graph;

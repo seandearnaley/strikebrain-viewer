@@ -23,6 +23,7 @@ pub(crate) enum FileOpRequest {
         dest_dir: PathBuf,
         is_move: bool,
     },
+    MoveTo(Vec<PathBuf>),
     Trash(Vec<PathBuf>),
     Rename(PathBuf),
     CommitRename {
@@ -55,6 +56,20 @@ impl AppState {
     #[must_use]
     pub(crate) fn undo_file_op_label(&self) -> Option<String> {
         self.undo_stack.peek_label()
+    }
+
+    #[expect(dead_code, reason = "read by the Move to… dialog in STR-146")]
+    #[must_use]
+    pub(crate) fn recent_move_destinations(&self) -> &[PathBuf] {
+        &self.recent_move_destinations
+    }
+
+    pub(crate) fn record_move_destination(&mut self, dest: PathBuf) {
+        const MAX_RECENT_MOVE_DESTINATIONS: usize = 8;
+        self.recent_move_destinations.retain(|p| p != &dest);
+        self.recent_move_destinations.insert(0, dest);
+        self.recent_move_destinations
+            .truncate(MAX_RECENT_MOVE_DESTINATIONS);
     }
 
     pub(crate) fn set_file_clipboard(

@@ -981,6 +981,15 @@ impl VectorSlab {
         Some(out)
     }
 
+    pub(crate) fn visit_centroids(&self, mut visit: impl FnMut(&Path, MediaKind, &[f32; WIDTH])) {
+        let mut scratch = [0.0_f32; WIDTH];
+        for (idx, record) in self.files.iter().enumerate() {
+            let start = idx * WIDTH;
+            self.centroids[start..start + WIDTH].convert_to_f32_slice(&mut scratch);
+            visit(&record.hit.path, record.hit.kind, &scratch);
+        }
+    }
+
     pub(crate) fn sample_background_centroids(
         &self,
         exclude: &HashSet<&Path>,

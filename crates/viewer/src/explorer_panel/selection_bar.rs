@@ -19,6 +19,7 @@ type ActionHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub(super) struct SelectionBar {
     count: usize,
     on_copy: ActionHandler,
+    on_move: ActionHandler,
     on_trash: ActionHandler,
     on_clear: ActionHandler,
 }
@@ -27,12 +28,14 @@ impl SelectionBar {
     pub(super) fn new(
         count: usize,
         on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_move: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_trash: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             count,
             on_copy: Rc::new(on_copy),
+            on_move: Rc::new(on_move),
             on_trash: Rc::new(on_trash),
             on_clear: Rc::new(on_clear),
         }
@@ -50,6 +53,7 @@ impl RenderOnce for SelectionBar {
         let theme = cx.theme();
         let text: SharedString = format!("{} selected", grouped(self.count)).into();
         let on_copy = self.on_copy;
+        let on_move = self.on_move;
         let on_trash = self.on_trash;
         let on_clear = self.on_clear;
 
@@ -86,6 +90,15 @@ impl RenderOnce for SelectionBar {
                             .tooltip("Copy")
                             .accessibility_label("Copy")
                             .on_click(move |event, window, cx| on_copy(event, window, cx)),
+                    )
+                    .child(
+                        Button::new("selection-move")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(Icons::FolderInput).text_color(theme.muted_foreground))
+                            .tooltip("Move to…")
+                            .accessibility_label("Move to…")
+                            .on_click(move |event, window, cx| on_move(event, window, cx)),
                     )
                     .child(
                         Button::new("selection-trash")

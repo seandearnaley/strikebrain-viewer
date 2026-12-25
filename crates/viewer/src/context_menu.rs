@@ -234,6 +234,9 @@ fn add_file_op_items(
             }));
         }
     }
+    if !target.is_top_level {
+        menu = add_move_to_item(menu, state, target.path, multi_count);
+    }
     if multi_count.is_none() && !target.is_top_level {
         let rename_state = state.clone();
         let rename_path = target.path.to_path_buf();
@@ -253,6 +256,32 @@ fn add_file_op_items(
         }));
     }
     menu
+}
+
+fn add_move_to_item(
+    menu: PopupMenu,
+    state: &Entity<AppState>,
+    path: &Path,
+    multi_count: Option<usize>,
+) -> PopupMenu {
+    let move_to_state = state.clone();
+    let move_to_path = path.to_path_buf();
+    let label = multi_count.map_or_else(
+        || "Move to…".to_owned(),
+        |count| format!("Move {} Items to…", grouped(count)),
+    );
+    menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+        let paths = target_paths(&move_to_state, &move_to_path, multi_count, cx);
+        move_to_state.update(cx, |s, cx| {
+            let safe: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| !s.is_top_level_path(p))
+                .collect();
+            if !safe.is_empty() {
+                AppState::request_file_op(FileOpRequest::MoveTo(safe), cx);
+            }
+        });
+    }))
 }
 
 fn paste_target_dir(path: &Path, is_dir: bool) -> Option<PathBuf> {
@@ -410,6 +439,8 @@ pub(crate) fn build_path_menu(
         let cut_path = path.clone();
         let copy_state = state.clone();
         let cp_path = path.clone();
+        let move_state = state.clone();
+        let mv_path = path.clone();
         let rename_state = state.clone();
         let rn_path = path.clone();
         menu = menu
@@ -422,6 +453,11 @@ pub(crate) fn build_path_menu(
             .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
                 copy_state.update(cx, |_, cx| {
                     AppState::request_file_op(FileOpRequest::Copy(vec![cp_path.clone()]), cx);
+                });
+            }))
+            .item(PopupMenuItem::new("Move to…").on_click(move |_, _, cx| {
+                move_state.update(cx, |_, cx| {
+                    AppState::request_file_op(FileOpRequest::MoveTo(vec![mv_path.clone()]), cx);
                 });
             }))
             .item(PopupMenuItem::new("Rename…").on_click(move |_, _, cx| {
@@ -500,6 +536,8 @@ pub(crate) fn build_storage_menu(
             }));
         let cut_state = state.clone();
         let cut_path = path.clone();
+        let move_state = state.clone();
+        let mv_path = path.clone();
         let rename_state = state.clone();
         let rn_path = path.clone();
         menu = menu
@@ -507,6 +545,13 @@ pub(crate) fn build_storage_menu(
                 cut_state.update(cx, |s, cx| {
                     if !s.is_top_level_path(&cut_path) {
                         AppState::request_file_op(FileOpRequest::Cut(vec![cut_path.clone()]), cx);
+                    }
+                });
+            }))
+            .item(PopupMenuItem::new("Move to…").on_click(move |_, _, cx| {
+                move_state.update(cx, |s, cx| {
+                    if !s.is_top_level_path(&mv_path) {
+                        AppState::request_file_op(FileOpRequest::MoveTo(vec![mv_path.clone()]), cx);
                     }
                 });
             }))

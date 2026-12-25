@@ -67,6 +67,7 @@ fn sidebar_file_subfolder_and_top_level_rows_offer_target_specific_context_menus
             "Copy Path",
             "Cut",
             "Copy",
+            "Move to…",
             "Rename…",
             "Select",
             "Move to Trash"
@@ -92,6 +93,7 @@ fn sidebar_file_subfolder_and_top_level_rows_offer_target_specific_context_menus
             "Copy Path",
             "Cut",
             "Copy",
+            "Move to…",
             "Rename…",
             "New Folder",
             "Select",
@@ -168,6 +170,7 @@ fn context_menu_respects_multi_selection_and_dismisses_on_escape(cx: &mut TestAp
             "Copy Path",
             "Cut",
             "Copy",
+            "Move to…",
             "Rename…",
             "New Folder",
             "Select",
@@ -195,6 +198,7 @@ fn context_menu_respects_multi_selection_and_dismisses_on_escape(cx: &mut TestAp
             "Copy 3 Paths",
             "Cut 3 Items",
             "Copy 3 Items",
+            "Move 3 Items to…",
             "Deselect All",
             "Move 3 Items to Trash"
         ]
@@ -240,6 +244,7 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
             "Copy Path",
             "Cut",
             "Copy",
+            "Move to…",
             "Rename…",
             "New Folder",
             "Select",
@@ -266,6 +271,7 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
             "Copy Path",
             "Cut",
             "Copy",
+            "Move to…",
             "Rename…",
             "Select",
             "Move to Trash"
@@ -292,6 +298,7 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
             "Copy 2 Paths",
             "Cut 2 Items",
             "Copy 2 Items",
+            "Move 2 Items to…",
             "Deselect All",
             "Move 2 Items to Trash"
         ]

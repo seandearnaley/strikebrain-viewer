@@ -1001,6 +1001,18 @@ impl ExplorerPanel {
                         .filter(|p| !state.is_top_level_path(p))
                         .collect();
                     if !paths.is_empty() {
+                        AppState::request_file_op(FileOpRequest::MoveTo(paths), cx);
+                    }
+                });
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |state, cx| {
+                    let paths: Vec<_> = state
+                        .selected_paths()
+                        .into_iter()
+                        .filter(|p| !state.is_top_level_path(p))
+                        .collect();
+                    if !paths.is_empty() {
                         AppState::request_file_op(FileOpRequest::Trash(paths), cx);
                     }
                 });
