@@ -7,6 +7,8 @@ mod columns;
 mod context_menu;
 mod drag;
 mod explorer_panel;
+#[expect(dead_code, reason = "wired to AppState and UI in STR-138")]
+pub(crate) mod file_ops;
 pub mod keys;
 mod launch;
 mod menus;
@@ -26,6 +28,7 @@ pub use app::{AppView, EXPLORER_MIN_WIDTH, EXPLORER_WIDTH, SAVE_DELAY, STAGE_MIN
 pub use assets::AppAssets;
 pub use audio::AudioOutput;
 pub use drag::ExternalDragProbe;
+pub use file_ops::{ClipboardBackend, TrashBackend};
 pub use launch::{open_main_window, path_from_url};
 pub use persist::{
     APP_ID, Plan, STATE_FILE_VAR, Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView,
