@@ -41,11 +41,11 @@ comments:
 cov:
     cargo llvm-cov nextest -p explorer --fail-under-lines 90 --show-missing-lines
 
-# Line coverage report for viewer's non-UI logic (audio, persist, search, update, video);
+# Line coverage report for viewer's non-UI logic (audio, file_ops, metadata, persist, search, update, video);
 # informational, not part of `check`.
 [env("CARGO_BUILD_WARNINGS", "deny")]
 cov-viewer:
-    cargo llvm-cov nextest -p viewer --lib --ignore-filename-regex 'crates[\\/]viewer[\\/]src[\\/]((app|assets|columns|context_menu|explorer_panel|keys|launch|lib|main|menus|row|stage|state|theme|title_bar)(\.rs|[\\/])|search[\\/]parity_bench\.rs|update[\\/]test_server\.rs|.*[\\/]tests\.rs)'
+    cargo llvm-cov nextest -p viewer --lib --ignore-filename-regex 'crates[\\/]viewer[\\/]src[\\/]((app|assets|columns|context_menu|drag|explorer_panel|keys|launch|lib|main|menus|row|stage|state|testing|theme|title_bar)(\.rs|[\\/])|search[\\/]parity_bench\.rs|update[\\/]test_server\.rs|.*[\\/]tests(\.rs|[\\/].*))'
 
 # Mutation testing over pure engine and non-UI viewer logic (`.cargo/mutants.toml`);
 # not part of `check`. Pass flags such as `-p explorer` or `--in-diff <file>`.
@@ -286,6 +286,7 @@ bundle: fetch-llama
     install -m755 target/llama/b13591/llama-server "$app/Contents/MacOS/llama-server"
     install_name_tool -add_rpath @loader_path/../Frameworks "$app/Contents/MacOS/llama-server"
     cp -a target/llama/b13591/*.dylib "$app/Contents/Frameworks/"
+    cp LICENSE-MIT LICENSE-APACHE "$app/Contents/Resources/"
     cp target/llama/b13591/LICENSE "$app/Contents/Resources/LICENSE-llama.cpp"
     sed "s/@VERSION@/$version/g" crates/viewer/bundle/Info.plist > "$app/Contents/Info.plist"
     plutil -lint -s "$app/Contents/Info.plist"

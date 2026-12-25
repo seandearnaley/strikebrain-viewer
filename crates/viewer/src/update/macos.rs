@@ -422,12 +422,12 @@ pub(crate) fn check_staged(
     version: &semver::Version,
     lease: &mut Option<OfferLease>,
 ) -> Result<(), Error> {
-    if let Err(error) = satisfies(staged, signer) {
+    if let Err(error) = satisfies(staged, signer).and_then(|()| check_version(staged, version)) {
         drop(lease.take());
         remove_offer_if_unheld(installed, staged);
         return Err(error);
     }
-    check_version(staged, version)
+    Ok(())
 }
 
 fn copy_bundle(app: &Path, staged: &Path) -> Result<(), Error> {
