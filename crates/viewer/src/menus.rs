@@ -16,10 +16,11 @@ use gpui_kit::{App, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Windo
 
 use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
-    CloseWindow, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView, FolderGalleryView,
-    FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers, Minimize, MoveHere,
-    MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal, ShowAll, StartPresenting,
-    ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    CloseWindow, CompareSelected, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView,
+    FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers,
+    Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal, ShowAll,
+    StartPresenting, ToggleCheckAutomatically, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -110,6 +111,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::action("Index Settings…", crate::keys::ManageContentSearch),
             MenuItem::separator(),
             MenuItem::action("Present", StartPresenting),
+            MenuItem::action("Compare Selected", CompareSelected),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
@@ -290,6 +292,7 @@ mod tests {
                 "Index Settings…",
                 "-",
                 "Present",
+                "Compare Selected",
                 "-",
                 "Zoom In",
                 "Zoom Out",
@@ -308,7 +311,15 @@ mod tests {
         );
         assert_eq!(items(4), ["Back", "Forward"]);
         assert_eq!(items(5), ["Minimize", "Zoom"]);
-        assert!(!bar[3].1[11].1);
+        let view_checked = |menus: &[(String, Vec<(String, bool)>)], label: &str| {
+            menus[3]
+                .1
+                .iter()
+                .find(|(name, _)| name == label)
+                .unwrap_or_else(|| panic!("missing View menu item {label}"))
+                .1
+        };
+        assert!(!view_checked(&bar, "Show Ignored"));
         assert!(!bar[0].1[2].1);
     }
 
@@ -323,7 +334,12 @@ mod tests {
             ..MenuBar::default()
         };
         assert!(
-            checked(cx, shows_ignored)[3].1[11].1,
+            checked(cx, shows_ignored)[3]
+                .1
+                .iter()
+                .find(|(name, _)| name == "Show Ignored")
+                .expect("Show Ignored item")
+                .1,
             "Show Ignored is checked"
         );
         let hidden = MenuBar {

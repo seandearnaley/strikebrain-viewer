@@ -235,6 +235,17 @@ fn add_file_op_items(
         }
     }
     if !target.is_top_level {
+        if let Some(count) = multi_count
+            && count >= 2
+        {
+            let label = format!("Compare {} Items", grouped(count));
+            menu = menu.item(PopupMenuItem::new(label).on_click(|_, window, cx| {
+                window.dispatch_action(
+                    gpui_kit::Action::boxed_clone(&crate::keys::CompareSelected),
+                    cx,
+                );
+            }));
+        }
         menu = add_move_to_item(menu, state, target.path, multi_count);
     }
     if multi_count.is_none() && !target.is_top_level {

@@ -142,8 +142,7 @@ struct HudContext {
 impl Stage {
     fn can_zoom_image(&self) -> bool {
         matches!(self.content, Content::Image(..))
-            && !self.asked.gallery
-            && !self.asked.search
+            && self.asked.mode == super::StageMode::File
             && self.asked.folder.is_none()
     }
 
@@ -151,10 +150,14 @@ impl Stage {
         self.asked.folder.is_some()
             && self.asked.folder_layout == crate::FolderLayout::Atlas
             && !self.asked.presenting
-            && !self.asked.search
+            && self.asked.mode == super::StageMode::File
     }
 
     pub(crate) fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        if self.asked.is_compare() {
+            self.compare.update(cx, super::CompareView::zoom_in);
+            return;
+        }
         if self.is_atlas_active() {
             self.atlas.update(cx, super::AtlasView::zoom_in);
             return;
@@ -172,6 +175,10 @@ impl Stage {
     }
 
     pub(crate) fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        if self.asked.is_compare() {
+            self.compare.update(cx, super::CompareView::zoom_out);
+            return;
+        }
         if self.is_atlas_active() {
             self.atlas.update(cx, super::AtlasView::zoom_out);
             return;
@@ -189,6 +196,10 @@ impl Stage {
     }
 
     pub(crate) fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        if self.asked.is_compare() {
+            self.compare.update(cx, super::CompareView::zoom_reset);
+            return;
+        }
         if self.is_atlas_active() {
             self.atlas.update(cx, super::AtlasView::zoom_reset);
             return;
@@ -202,8 +213,7 @@ impl Stage {
 
     pub(super) fn has_image_hud(&self, cx: &Context<Self>) -> bool {
         if self.asked.presenting
-            || self.asked.gallery
-            || self.asked.search
+            || self.asked.mode != super::StageMode::File
             || self.asked.folder.is_some()
         {
             return false;

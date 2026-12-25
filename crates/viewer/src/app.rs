@@ -42,12 +42,12 @@ use gpui_kit::{
 use crate::explorer_panel::{ExplorerFocus, ExplorerPanel, IndexEvent};
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CloseWindow,
-    CollapseAll, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
-    FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView, FolderStorageView,
-    GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane, OpenSearch,
-    PreviousPane, Refresh, Reveal, SelectAllFiles, StartPresenting, ToggleCheckAutomatically,
-    ToggleFullScreen, ToggleRelated, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut,
-    ZoomReset,
+    CollapseAll, CompareSelected, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer,
+    FocusFilter, FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView,
+    FolderStorageView, GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane,
+    OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, StartPresenting,
+    ToggleCheckAutomatically, ToggleFullScreen, ToggleRelated, ToggleShowIgnored, ToggleSidebar,
+    Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -881,6 +881,22 @@ impl AppView {
         self.state.update(cx, AppState::start_presenting);
     }
 
+    fn compare_selected(
+        &mut self,
+        _: &CompareSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.state.read(cx).selected_paths();
+        let opened = self
+            .state
+            .update(cx, |state, cx| state.open_compare(paths, cx));
+        if opened {
+            let handle = self.stage.read(cx).compare_focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+    }
+
     fn toggle_show_ignored(
         &mut self,
         _: &ToggleShowIgnored,
@@ -1235,6 +1251,7 @@ impl Render for AppView {
             }))
             .on_action(cx.listener(Self::focus_explorer))
             .on_action(cx.listener(Self::start_presenting))
+            .on_action(cx.listener(Self::compare_selected))
             .on_action(cx.listener(Self::toggle_show_ignored))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::reveal))

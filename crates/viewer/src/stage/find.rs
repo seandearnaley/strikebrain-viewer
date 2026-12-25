@@ -82,8 +82,7 @@ impl Stage {
     /// Whether the Stage currently shows a searchable text, code, or Markdown document.
     pub(crate) fn can_find_in_file(&self) -> bool {
         !self.asked.presenting
-            && !self.asked.gallery
-            && !self.asked.search
+            && self.asked.mode == super::StageMode::File
             && self.asked.folder.is_none()
             && matches!(self.content, Content::Code(_) | Content::Markdown(_))
     }

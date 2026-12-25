@@ -985,6 +985,12 @@ impl ExplorerPanel {
     fn render_selection_bar(selected: usize, cx: &Context<Self>) -> SelectionBar {
         SelectionBar::new(
             selected,
+            cx.listener(|_, _, window, cx| {
+                window.dispatch_action(
+                    gpui_kit::Action::boxed_clone(&crate::keys::CompareSelected),
+                    cx,
+                );
+            }),
             cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |state, cx| {
                     let paths = state.selected_paths();

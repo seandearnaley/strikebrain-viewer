@@ -1738,6 +1738,7 @@ fn main() {
         file_ops_shots(&dir, mode, suffix, &mut written);
         index_management_shots(&dir, mode, suffix, &mut written);
         move_to_shots(&dir, mode, suffix, &mut written);
+        stage_compare_shots(&dir, mode, suffix, &mut written);
     }
 
     for path in written {
@@ -2098,6 +2099,63 @@ fn move_to_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut Vec<Pa
         mode,
         dir,
         &format!("move-to-{suffix}"),
+    ));
+}
+
+fn stage_compare_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut Vec<PathBuf>) {
+    use gpui_kit::Action as _;
+    let (_tmp, root) = folder("renders", &[]);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let root = explorer::canonical(&root).expect("renders exists");
+    std::fs::write(root.join("render_v1.png"), photo(1200, 800)).expect("write v1");
+    std::fs::write(root.join("render_v2.png"), photo_jpeg(1600, 1000)).expect("write v2");
+
+    let mut cx = context();
+    let (handle, view) = open_with(
+        &mut cx,
+        Launch::Folders(vec![root.clone()]),
+        size(px(1100.), px(680.)),
+        Session {
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::ExpandAll.boxed_clone(), cx);
+    })
+    .expect("expand");
+    cx.run_until_parked();
+
+    for name in ["render_v1.png", "render_v2.png"] {
+        let p = root.join(name);
+        let ix = cx.update(|cx| {
+            let state = view.read(cx).state().read(cx);
+            state
+                .explorer()
+                .expect("explorer")
+                .tree()
+                .find_abs(&p)
+                .expect("file")
+                .index()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within(("row", ix)).click("check", cx);
+        })
+        .expect("check file");
+    }
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::CompareSelected.boxed_clone(), cx);
+    })
+    .expect("open compare");
+    cx.run_until_parked();
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("stage-compare-{suffix}"),
     ));
 }
 

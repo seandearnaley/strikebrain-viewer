@@ -321,6 +321,9 @@ impl AppView {
 
     fn stage_targets(&self, state: &AppState, allow_top_level: bool, cx: &App) -> Vec<PathBuf> {
         let pane_stage = self.stage.read(cx);
+        if state.shows_compare() {
+            return pane_stage.active_compare_path(cx).into_iter().collect();
+        }
         if state.shows_search() {
             return pane_stage
                 .search()

@@ -46,6 +46,9 @@ icon_assets!(
         Route,
         GitCompareArrows,
         Clock,
+        Columns2,
+        Link2,
+        Maximize2,
         Trash
     ]
 );

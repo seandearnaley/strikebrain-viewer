@@ -44,6 +44,7 @@
 mod atlas;
 mod audio;
 mod cache;
+pub(crate) mod compare;
 mod document_images;
 mod find;
 mod folder;
@@ -83,6 +84,7 @@ use crate::state::{AppState, StateEvent};
 use atlas::AtlasView;
 use audio::AudioView;
 use cache::Lru;
+use compare::CompareView;
 use find::StageFind;
 use gallery::Gallery;
 pub use gallery::GalleryProbe;
@@ -123,6 +125,17 @@ impl RelatedVisibility {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StageMode {
+    #[default]
+    File,
+    /// The gallery shows, not the file view.
+    Gallery,
+    /// Full-width hybrid search shows on the stage.
+    Search,
+    Compare,
+}
+
 /// What the state asks the stage to show. The stage redraws when it
 /// changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,10 +145,7 @@ struct Asked {
     /// Shown in the file view only.
     position: Option<(usize, usize)>,
     presenting: bool,
-    /// The gallery shows, not the file view.
-    gallery: bool,
-    /// Full-width hybrid search shows on the stage.
-    search: bool,
+    mode: StageMode,
     /// Collapsible Related neighbor rail visibility.
     related: RelatedVisibility,
     folder: Option<folder::Options>,
@@ -146,21 +156,39 @@ struct Asked {
 }
 
 impl Asked {
+    fn is_gallery(self) -> bool {
+        self.mode == StageMode::Gallery
+    }
+
+    fn is_search(self) -> bool {
+        self.mode == StageMode::Search
+    }
+
+    fn is_compare(self) -> bool {
+        self.mode == StageMode::Compare
+    }
+
     fn of(state: &AppState) -> Self {
         let presenting = state.is_presenting();
-        let gallery = state.shows_gallery();
-        let search = state.shows_search();
+        let mode = if state.shows_search() {
+            StageMode::Search
+        } else if state.shows_compare() {
+            StageMode::Compare
+        } else if state.shows_gallery() {
+            StageMode::Gallery
+        } else {
+            StageMode::File
+        };
         let folder = state
             .current_node()
-            .filter(|_| state.stage_view() == crate::StageView::Folder)
+            .filter(|_| mode == StageMode::File && state.stage_view() == crate::StageView::Folder)
             .map(|(e, id)| folder::Options::new(e, id));
-        let file_view = !presenting && !gallery && !search && folder.is_none();
+        let file_view = !presenting && mode == StageMode::File && folder.is_none();
         Self {
             staged: state.staged(),
             position: state.position().filter(|_| file_view),
             presenting,
-            gallery,
-            search,
+            mode,
             related: if state.shows_related() && file_view {
                 RelatedVisibility::Open
             } else {
@@ -438,6 +466,7 @@ pub(crate) struct Stage {
     storage: Entity<StorageView>,
     atlas: Entity<AtlasView>,
     search: Entity<StageSearch>,
+    compare: Entity<CompareView>,
     related: Entity<RelatedRail>,
     search_store: Option<std::path::PathBuf>,
     search_profile: crate::ModelProfile,
@@ -480,24 +509,34 @@ fn volume_slider(engine: &AudioEngine, cx: &mut App) -> Entity<SliderState> {
     })
 }
 
+struct StageSubViews {
+    audio: Entity<AudioView>,
+    video: Entity<VideoView>,
+    gallery: Entity<Gallery>,
+    storage: Entity<StorageView>,
+    atlas: Entity<AtlasView>,
+    search: Entity<StageSearch>,
+    compare: Entity<CompareView>,
+    related: Entity<RelatedRail>,
+}
+
 impl Stage {
-    pub(crate) fn new(
-        state: Entity<AppState>,
+    fn build_sub_views(
+        state: &Entity<AppState>,
+        focus_handle: &FocusHandle,
         session: &crate::Session,
+        audio_engine: &AudioEngine,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
-        // The state changes on every key in the tree; the stage acts only
-        // when what it is asked to show does.
-        let observe = cx.observe_in(&state, window, |this, _, window, cx| this.sync(window, cx));
-        let state_events = Self::wire_state_events(&state, window, cx);
-        let focus_handle = cx.focus_handle();
+    ) -> (StageSubViews, crate::ModelProfile) {
         let disk_cache = session
             .thumbnail_cache_dir
             .clone()
             .map(|dir| Arc::new(gallery::disk_cache::DiskCache::new(dir)));
-        let audio_engine = AudioEngine::new(session.audio_output, cx.background_executor().clone());
-        let volume = volume_slider(&audio_engine, cx);
+        let search_store = session.search_dir.clone();
+        let search_profile =
+            crate::search::resolve_profile(search_store.as_deref(), session.model_profile);
+        let volume = volume_slider(audio_engine, cx);
         let audio = {
             let (state, eng, volume) = (state.clone(), audio_engine.clone(), volume.clone());
             cx.new(|cx| AudioView::new(state, eng, volume, cx))
@@ -506,24 +545,21 @@ impl Stage {
             let (state, eng) = (state.clone(), audio_engine.clone());
             cx.new(|cx| VideoView::new(state, eng, volume, cx))
         };
-        let search_store = session.search_dir.clone();
-        let search_profile =
-            crate::search::resolve_profile(search_store.as_deref(), session.model_profile);
         let gallery = {
-            let (state, focus, store, disk_cache, eng) = (
+            let (state, focus, store, cache, eng) = (
                 state.clone(),
                 focus_handle.clone(),
                 search_store.clone(),
                 disk_cache.clone(),
                 audio_engine.clone(),
             );
-            cx.new(|cx| Gallery::new(state, focus, store, search_profile, disk_cache, eng, cx))
+            cx.new(|cx| Gallery::new(state, focus, store, search_profile, cache, eng, cx))
         };
         let storage = {
             let (state, focus, store, cache) = (
                 state.clone(),
                 focus_handle.clone(),
-                search_store.clone(),
+                search_store,
                 disk_cache.clone(),
             );
             cx.new(|cx| StorageView::new(state, focus, store, search_profile, cache, cx))
@@ -536,10 +572,44 @@ impl Stage {
             let (state, eng, cache) = (state.clone(), audio_engine.clone(), disk_cache.clone());
             cx.new(|cx| StageSearch::new(state, session, cache, eng, window, cx))
         };
-        let related = {
-            let (state, cache) = (state.clone(), disk_cache);
-            cx.new(|cx| RelatedRail::new(state, cache, cx))
+        let compare = {
+            let (state, eng, cache) = (state.clone(), audio_engine.clone(), disk_cache.clone());
+            cx.new(|cx| CompareView::new(state, eng, cache, cx))
         };
+        let related = {
+            let state = state.clone();
+            cx.new(|cx| RelatedRail::new(state, disk_cache, cx))
+        };
+        (
+            StageSubViews {
+                audio,
+                video,
+                gallery,
+                storage,
+                atlas,
+                search,
+                compare,
+                related,
+            },
+            search_profile,
+        )
+    }
+
+    pub(crate) fn new(
+        state: Entity<AppState>,
+        session: &crate::Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The state changes on every key in the tree; the stage acts only
+        // when what it is asked to show does.
+        let observe = cx.observe_in(&state, window, |this, _, window, cx| this.sync(window, cx));
+        let state_events = Self::wire_state_events(&state, window, cx);
+        let focus_handle = cx.focus_handle();
+        let audio_engine = AudioEngine::new(session.audio_output, cx.background_executor().clone());
+        let search_store = session.search_dir.clone();
+        let (views, search_profile) =
+            Self::build_sub_views(&state, &focus_handle, session, &audio_engine, window, cx);
         let text_views = TextViews::new(window, cx);
         let images = cx.new(StageImages::new);
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
@@ -551,7 +621,7 @@ impl Stage {
                 this.sync_markdown_find(cx);
                 this.sync_related(false, window, cx);
             });
-        let media_observers = Self::wire_media_observers(&audio, &video, window, cx);
+        let media_observers = Self::wire_media_observers(&views.audio, &views.video, window, cx);
         let mut this = Self {
             state,
             focus_handle,
@@ -562,8 +632,8 @@ impl Stage {
             preload: None,
             images,
             audio_engine,
-            audio,
-            video,
+            audio: views.audio,
+            video: views.video,
             zoom: zoom::Zoom::default(),
             texts: Lru::new(TEXT_CACHE_BYTES),
             text_views,
@@ -574,11 +644,12 @@ impl Stage {
             _markdown_observer: markdown_observer,
             _media_observers: media_observers,
             _state_events: state_events,
-            gallery,
-            storage,
-            atlas,
-            search,
-            related,
+            gallery: views.gallery,
+            storage: views.storage,
+            atlas: views.atlas,
+            search: views.search,
+            compare: views.compare,
+            related: views.related,
             search_store,
             search_profile,
             heatmap: None,
@@ -759,15 +830,27 @@ impl Stage {
     // Keys
 
     fn next_file(&mut self, _: &NextFile, _: &mut Window, cx: &mut Context<Self>) {
+        if self.asked.is_compare() {
+            self.compare.update(cx, CompareView::focus_next);
+            return;
+        }
         self.state.update(cx, AppState::show_next);
     }
 
     fn previous_file(&mut self, _: &PreviousFile, _: &mut Window, cx: &mut Context<Self>) {
+        if self.asked.is_compare() {
+            self.compare.update(cx, CompareView::focus_previous);
+            return;
+        }
         self.state.update(cx, AppState::show_previous);
     }
 
     fn present(&mut self, _: &Present, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.asked.presenting && !self.asked.gallery && self.asked.folder.is_none() {
+        if self.asked.is_compare() {
+            self.compare.update(cx, CompareView::toggle_active_audio);
+            return;
+        }
+        if !self.asked.presenting && !self.asked.is_gallery() && self.asked.folder.is_none() {
             if matches!(self.content, Content::Audio(_)) {
                 self.audio.update(cx, AudioView::toggle_play);
                 return;
@@ -798,6 +881,11 @@ impl Stage {
     /// keyboard focus on the stage, its ring showing after a key; with
     /// fewer than two files checked, Esc goes to the explorer.
     fn show_gallery(&mut self, key: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asked.is_compare() {
+            self.state.update(cx, AppState::close_compare);
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
         if self.state.update(cx, AppState::show_gallery) {
             window.focus(&self.focus_handle, cx);
             if key {
@@ -835,11 +923,24 @@ impl Stage {
         }
     }
 
+    pub(crate) fn compare_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.compare.read(cx).focus_handle()
+    }
+
+    pub(crate) fn active_compare_path(&self, cx: &App) -> Option<std::path::PathBuf> {
+        self.asked
+            .is_compare()
+            .then(|| self.compare.read(cx).active_path())
+            .flatten()
+    }
+
     pub(crate) fn release_handles_for(
         &mut self,
         paths: &[std::path::PathBuf],
         cx: &mut Context<Self>,
     ) {
+        self.compare
+            .update(cx, |compare, _| compare.release_handles_for(paths));
         let touches = |target: &Path| paths.iter().any(|p| target == p || target.starts_with(p));
         if let Some(playing) = self.audio_engine.snapshot().path
             && touches(&playing)
@@ -859,7 +960,7 @@ impl Stage {
     }
 
     pub(crate) fn gallery_pointed(&self, cx: &App) -> Option<HeldNode> {
-        let gallery_active = self.asked.gallery
+        let gallery_active = self.asked.is_gallery()
             || (self.asked.folder.is_some()
                 && !matches!(
                     self.asked.folder_layout,
@@ -901,9 +1002,12 @@ impl Stage {
     /// Tab or shift-Tab brought keyboard focus to the stage: the gallery's
     /// focus ring shows, Storage focuses its list, or Stage Search focuses its query input.
     pub(crate) fn focused_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.asked.search {
+        if self.asked.is_search() {
             self.search
                 .update(cx, |search, cx| search.focus_input(window, cx));
+        } else if self.asked.is_compare() {
+            let handle = self.compare.read(cx).focus_handle();
+            window.focus(&handle, cx);
         } else if self.asked.folder.is_some()
             && self.asked.folder_layout == crate::FolderLayout::Storage
         {
@@ -913,7 +1017,7 @@ impl Stage {
         {
             self.atlas
                 .update(cx, |atlas, cx| atlas.focus_canvas(window, cx));
-        } else if self.asked.gallery || self.asked.folder.is_some() {
+        } else if self.asked.is_gallery() || self.asked.folder.is_some() {
             self.gallery.update(cx, Gallery::key_pressed);
         }
     }
