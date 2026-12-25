@@ -28,6 +28,7 @@ cpal = "0.18.2"
 anyhow = "1.0.105"
 half = "2.7.1"
 hex = "0.4.3"
+jiff = "1.1.1"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 fs4 = "1.1.1"
 # Decodes the image in a Markdown `data:` URL, as the Kit does until the

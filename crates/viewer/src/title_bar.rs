@@ -248,7 +248,7 @@ fn more(
         .tooltip("More")
         .accessibility_label("More")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-            menu.menu("Search…", Box::new(OpenSearch))
+            menu.menu_with_disabled("Search…", Box::new(OpenSearch), !open)
                 .menu(
                     "Index Settings…",
                     Box::new(crate::keys::ManageContentSearch),
@@ -374,11 +374,7 @@ fn stage_part(
             } else {
                 (Icons::PanelRightOpen, "Show Related")
             };
-            let disabled = state.stage_title().is_none()
-                || matches!(
-                    state.stage_view(),
-                    crate::StageView::Folder | crate::StageView::Gallery | crate::StageView::Search
-                );
+            let disabled = !state.can_toggle_related();
             part.child(command("related-toggle", icon, label, ToggleRelated).disabled(disabled))
         })
         .child(

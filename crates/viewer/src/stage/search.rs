@@ -249,6 +249,8 @@ pub(crate) struct StageSearch {
     hovered: Option<usize>,
     /// Active hover-scrubbing `(card_index, frame_index)` for video search cards.
     scrub: Option<(usize, usize)>,
+    hover_strip: Option<(Arc<Path>, Vec<Arc<gpui_kit::RenderImage>>)>,
+    hover_strip_load: Option<(Arc<Path>, Load)>,
     error: Option<String>,
     job: Option<SearchJob>,
     stopping_workers: Vec<Arc<WorkerDone>>,
@@ -322,6 +324,12 @@ impl StageSearch {
                 }),
             ];
         cx.on_release(|this, cx| {
+            this.hover_strip_load = None;
+            if let Some((_, frames)) = this.hover_strip.take() {
+                for image in frames {
+                    cx.drop_image(image, None);
+                }
+            }
             for image in this.thumbs.drain() {
                 cx.drop_image(image, None);
             }
@@ -367,6 +375,8 @@ impl StageSearch {
             ring: false,
             hovered: None,
             scrub: None,
+            hover_strip: None,
+            hover_strip_load: None,
             error: None,
             job: None,
             stopping_workers: Vec::new(),
@@ -591,6 +601,7 @@ impl StageSearch {
         self.chosen_by_person = None;
         self.hovered = None;
         self.scrub = None;
+        self.clear_hover_strip(Some(window), cx);
         self.scroll_to_top();
         self.stop_thumbs();
         self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -1057,8 +1068,9 @@ impl StageSearch {
 
     /// Stops background thumbnail reads and any inline hover audition when
     /// leaving Stage Search while keeping the query, results, and scroll warm.
-    pub(crate) fn on_hidden(&mut self) {
+    pub(crate) fn on_hidden(&mut self, cx: &mut Context<Self>) {
         self.stop_thumbs();
+        self.clear_hover_strip(None, cx);
         self.audition.stop();
     }
 
@@ -1953,7 +1965,77 @@ impl StageSearch {
         self.move_selection(TileMotion::PageDown(1), cx);
     }
 
-    fn set_hover(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
+    fn clear_hover_strip(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        self.hover_strip_load = None;
+        if let Some((_, frames)) = self.hover_strip.take() {
+            for image in frames {
+                cx.drop_image(image, window.as_deref_mut());
+            }
+        }
+    }
+
+    fn load_hover_strip(&mut self, path: Arc<Path>, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .hover_strip
+            .as_ref()
+            .is_some_and(|(held, _)| *held == path)
+            || self
+                .hover_strip_load
+                .as_ref()
+                .is_some_and(|(held, _)| *held == path)
+        {
+            return;
+        }
+        self.clear_hover_strip(Some(window), cx);
+        let fit = self.grid.map_or((320, 240), |g| g.thumbnail_box());
+        let disk_cache = self.disk_cache.clone();
+        let read_path = Arc::clone(&path);
+        let key = Arc::clone(&path);
+        let stop = Arc::new(AtomicBool::new(false));
+        let read_stop = Arc::clone(&stop);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let strip = cx
+                .background_spawn(async move {
+                    let stamp = super::load::stamp(&read_path)?;
+                    crate::video::video_contact_strip_cached(
+                        &read_path,
+                        stamp,
+                        fit,
+                        disk_cache.as_deref(),
+                        &read_stop,
+                    )
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let matches = this
+                    .hover_strip_load
+                    .as_ref()
+                    .is_some_and(|(held, _)| *held == path);
+                if matches {
+                    this.hover_strip_load = None;
+                    if let Some(strip) = strip
+                        && strip.frames.len() > 1
+                    {
+                        this.hover_strip = Some((path, strip.frames));
+                        cx.notify();
+                    }
+                } else if let Some(strip) = strip {
+                    for image in strip.frames {
+                        cx.drop_image(image, Some(window));
+                    }
+                }
+            })
+        });
+        self.hover_strip_load = Some((key, Load { _task: task, stop }));
+    }
+
+    fn set_hover(
+        &mut self,
+        index: usize,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let next = match (hovered, self.hovered) {
             (true, _) => Some(index),
             (false, Some(was)) if was == index => None,
@@ -1965,6 +2047,16 @@ impl StageSearch {
         } else {
             false
         };
+        if hovered
+            && let Some(hit) = self.visible.get(index)
+            && hit.is_video()
+            && hit.path.is_absolute()
+        {
+            let path: Arc<Path> = hit.path.as_path().into();
+            self.load_hover_strip(path, window, cx);
+        } else if next != self.hovered {
+            self.clear_hover_strip(Some(window), cx);
+        }
         if next != self.hovered || scrub_cleared {
             self.hovered = next;
             cx.notify();

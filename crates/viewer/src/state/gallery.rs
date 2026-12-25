@@ -328,6 +328,7 @@ impl AppState {
             existing.negatives = concept.negatives;
             existing.weights = concept.weights;
             existing.bias = concept.bias;
+            existing.example_vectors = concept.example_vectors;
             let id = existing.id.clone();
             cx.notify();
             return Some(id);
@@ -398,8 +399,21 @@ impl AppState {
         self.related_open
     }
 
+    #[must_use]
+    pub fn can_toggle_related(&self) -> bool {
+        !self.is_empty()
+            && self.stage_title().is_some()
+            && !matches!(
+                self.stage_view(),
+                StageView::Folder | StageView::Gallery | StageView::Search
+            )
+    }
+
     /// Toggles the collapsible Related neighbor rail beside the Stage file view.
     pub fn toggle_related(&mut self, cx: &mut Context<Self>) {
+        if !self.related_open && !self.can_toggle_related() {
+            return;
+        }
         self.related_open = !self.related_open;
         cx.notify();
     }
@@ -627,6 +641,18 @@ impl AppState {
 
     /// Moves tile focus by `motion` in a grid `columns` tiles wide; returns
     /// the focused tile's place in the gallery.
+    pub(crate) fn gallery_order_live(&self) -> Option<Vec<HeldNode>> {
+        let order = self.gallery_order.as_ref()?;
+        let explorer = self.explorer.as_ref()?;
+        let tree = explorer.tree();
+        let live: Vec<HeldNode> = order
+            .iter()
+            .copied()
+            .filter(|&held| tree.node(held).is_some_and(|id| explorer.is_selected(id)))
+            .collect();
+        (!live.is_empty()).then_some(live)
+    }
+
     pub(crate) fn move_tile(
         &mut self,
         motion: TileMotion,
@@ -635,6 +661,17 @@ impl AppState {
     ) -> Option<usize> {
         if !self.shows_gallery() {
             return None;
+        }
+        if let Some(order) = self.gallery_order_live() {
+            let from = self
+                .tile
+                .and_then(|tile| order.iter().position(|&h| h == tile))
+                .unwrap_or(0);
+            let to = tile_after(motion, from, order.len(), columns);
+            self.tile = order.get(to).copied();
+            self.tile_at = to;
+            cx.notify();
+            return self.tile.map(|_| to);
         }
         let explorer = self.explorer.as_ref()?;
         let tree = explorer.tree();
@@ -688,6 +725,12 @@ impl AppState {
     /// gallery.
     pub(super) fn set_tile(&mut self, tile: Option<HeldNode>) {
         self.tile = tile;
+        if let Some(order) = self.gallery_order_live() {
+            self.tile_at = tile
+                .and_then(|t| order.iter().position(|&h| h == t))
+                .unwrap_or_default();
+            return;
+        }
         let at = self
             .explorer
             .as_ref()
@@ -755,6 +798,19 @@ impl AppState {
             self.tile = None;
             return;
         };
+        if let Some(order) = self.gallery_order_live() {
+            if let Some(at) = self
+                .tile
+                .and_then(|tile| order.iter().position(|&h| h == tile))
+            {
+                self.tile_at = at;
+            } else {
+                let at = self.tile_at.min(order.len().saturating_sub(1));
+                self.tile = order.get(at).copied();
+                self.tile_at = at;
+            }
+            return;
+        }
         let tree = explorer.tree();
         if let Some(at) = self
             .tile
@@ -827,10 +883,31 @@ mod tests {
                 assert!(ids.insert(state.smart_views()[0].id.clone()));
                 let concept = SavedConcept {
                     positives: vec!["/art/a.png".into()],
+                    example_vectors: std::collections::BTreeMap::from([(
+                        "/art/a.png".into(),
+                        vec![1.0, 0.0],
+                    )]),
                     ..SavedConcept::default()
                 };
                 let id = state.save_concept(concept, cx).unwrap();
                 assert_eq!(state.concepts()[0].id, id);
+                let updated = SavedConcept {
+                    id: id.clone(),
+                    positives: vec!["/art/a.png".into(), "/art/b.png".into()],
+                    example_vectors: std::collections::BTreeMap::from([
+                        ("/art/a.png".into(), vec![1.0, 0.0]),
+                        ("/art/b.png".into(), vec![0.0, 1.0]),
+                    ]),
+                    ..SavedConcept::default()
+                };
+                assert_eq!(
+                    state.save_concept(updated, cx).as_deref(),
+                    Some(id.as_str())
+                );
+                assert_eq!(state.concepts()[0].example_vectors.len(), 2);
+                assert!(!state.can_toggle_related());
+                state.toggle_related(cx);
+                assert!(!state.shows_related());
                 assert!(ids.insert(id));
             });
         }

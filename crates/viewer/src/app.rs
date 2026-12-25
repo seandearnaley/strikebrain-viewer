@@ -991,11 +991,8 @@ impl AppView {
         self.cycle_pane(false, window, cx);
     }
 
-    /// ⌘K / ⌘⇧F: open full-width hybrid search on the Stage (or Index Settings
-    /// when no folders are open yet).
-    fn open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_search(&mut self, _: &OpenSearch, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.read(cx).is_empty() {
-            window.dispatch_action(Box::new(ManageContentSearch), cx);
             return;
         }
         self.state.update(cx, AppState::open_search);

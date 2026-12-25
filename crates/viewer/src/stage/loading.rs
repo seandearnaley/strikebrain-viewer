@@ -44,7 +44,7 @@ impl Stage {
             self.close_find(false, window, cx);
         }
         if was.search && !asked.search {
-            self.search.update(cx, |search, _| search.on_hidden());
+            self.search.update(cx, super::StageSearch::on_hidden);
             if self.search.read(cx).contains_focused(window, cx) {
                 window.focus(&self.focus_handle, cx);
             }

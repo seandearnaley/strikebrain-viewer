@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{self, Arc, Mutex, PoisonError, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
@@ -57,6 +57,7 @@ pub(crate) struct PlaybackSnapshot {
     pub(crate) audition: AuditionMode,
     pub(crate) position_ms: u64,
     pub(crate) duration_ms: u64,
+    pub(crate) error: Option<String>,
 }
 
 impl PlaybackSnapshot {
@@ -210,30 +211,51 @@ enum Device {
     Missing,
 }
 
+const OUTPUT_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
-struct OutputDevice(Mutex<Device>);
+struct OutputDevice(Mutex<(Device, Option<Instant>)>);
 
 impl OutputDevice {
     fn get(&self) -> Device {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0
     }
 
     fn set(&self, device: Device) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = device;
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.0 = device;
+        guard.1 = None;
     }
 
-    fn must_open(&self) -> bool {
-        let mut device = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let idle = matches!(*device, Device::Closed | Device::Missing);
+    fn must_open(&self, now: Instant) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let idle = matches!(guard.0, Device::Closed | Device::Missing);
         if idle {
-            *device = Device::Opening;
+            guard.0 = Device::Opening;
+            guard.1 = Some(now);
         }
         idle
+    }
+
+    fn expire_opening(&self, now: Instant) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.0 == Device::Opening
+            && guard.1.is_some_and(|started| {
+                now.saturating_duration_since(started) >= OUTPUT_OPEN_TIMEOUT
+            })
+        {
+            guard.0 = Device::Missing;
+            guard.1 = None;
+            true
+        } else {
+            false
+        }
     }
 }
 
 struct SharedState {
     device: OutputDevice,
+    output_error: Mutex<Option<String>>,
     slot: Mutex<Option<TrackSlot>>,
     playing: AtomicBool,
     looping: AtomicBool,
@@ -253,6 +275,7 @@ impl SharedState {
     fn new() -> Self {
         Self {
             device: OutputDevice::default(),
+            output_error: Mutex::new(None),
             slot: Mutex::new(None),
             playing: AtomicBool::new(false),
             looping: AtomicBool::new(false),
@@ -268,6 +291,20 @@ impl SharedState {
 
     fn volume(&self) -> f32 {
         f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    fn set_output_error(&self, message: Option<&str>) {
+        *self
+            .output_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = message.map(ToOwned::to_owned);
+    }
+
+    fn output_error(&self) -> Option<String> {
+        self.output_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn effective_gain(&self) -> f32 {
@@ -583,12 +620,25 @@ impl AudioEngine {
     #[must_use]
     pub(crate) fn snapshot(&self) -> PlaybackSnapshot {
         self.sync_null_clock();
-        let path = self
+        let (path, stream_failed) = self
             .state
             .slot
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|s| Arc::clone(&s.path)));
+            .and_then(|g| {
+                g.as_ref().map(|s| {
+                    let failed =
+                        matches!(&s.source, TrackSource::Streamed(st) if st.feed.lock().failed());
+                    (Arc::clone(&s.path), failed)
+                })
+            })
+            .map_or((None, false), |(p, f)| (Some(p), f));
+        let error = if self.output == AudioOutput::System {
+            self.state.output_error()
+        } else {
+            None
+        }
+        .or_else(|| stream_failed.then(|| "Couldn't read audio".to_owned()));
         PlaybackSnapshot {
             path,
             playing: self.state.playing.load(Ordering::Acquire),
@@ -602,6 +652,7 @@ impl AudioEngine {
             },
             position_ms: self.state.position_ms.load(Ordering::Relaxed),
             duration_ms: self.state.duration_ms.load(Ordering::Relaxed),
+            error,
         }
     }
 
@@ -617,6 +668,9 @@ impl AudioEngine {
     }
 
     fn sync_null_clock(&self) {
+        if self.output == AudioOutput::System && self.state.device.expire_opening(self.now()) {
+            self.state.set_output_error(Some("No audio output device"));
+        }
         if !self.state.playing.load(Ordering::Acquire) || !self.is_silent() {
             return;
         }
@@ -655,7 +709,7 @@ impl AudioEngine {
     /// one is open, so `AudioEngine` stays `Send + Sync` on every OS and never
     /// blocks startup when no audio is played.
     fn open_output(&self) {
-        if self.output == AudioOutput::Silent || !self.state.device.must_open() {
+        if self.output == AudioOutput::Silent || !self.state.device.must_open(self.now()) {
             return;
         }
         let state = Arc::clone(&self.state);
@@ -664,6 +718,7 @@ impl AudioEngine {
             .spawn(move || run_output(&state));
         if spawned.is_err() {
             self.state.device.set(Device::Missing);
+            self.state.set_output_error(Some("No audio output device"));
         }
     }
 }
@@ -673,12 +728,15 @@ fn run_output(state: &Arc<SharedState>) {
     let stream = open_cpal_stream(state, lost_tx).filter(|stream| stream.play().is_ok());
     if stream.is_none() {
         state.device.set(Device::Missing);
+        state.set_output_error(Some("No audio output device"));
         return;
     }
     state.device.set(Device::Open);
+    state.set_output_error(None);
     let _lost = lost_rx.recv();
     state.playing.store(false, Ordering::Release);
     state.device.set(Device::Closed);
+    state.set_output_error(Some("Audio output lost"));
 }
 
 fn loses_the_device(error: ErrorKind) -> bool {
@@ -1405,12 +1463,17 @@ mod tests {
             engine.load(Arc::from(wav.as_path()), &decoded, 600, true);
             assert!(loudest(&hear(&engine, 100)) < 0.01);
             assert!(!engine.is_playing());
+            assert_eq!(
+                engine.snapshot().error.as_deref(),
+                Some("Couldn't read audio")
+            );
             assert_eq!(engine.snapshot().position_ms, 600, "its place is kept");
             std::fs::rename(&away, &wav).unwrap();
             retry(&engine);
             for _ in 0..10 {
                 assert_loud(&hear(&engine, 4_000));
             }
+            assert_eq!(engine.snapshot().error, None);
         }
     }
 
@@ -1476,12 +1539,13 @@ mod tests {
     #[test]
     fn a_lost_device_is_opened_again_and_an_open_one_is_not() {
         let device = OutputDevice::default();
+        let now = Instant::now();
         for lost in [Device::Closed, Device::Missing] {
             device.set(lost);
-            assert!(device.must_open());
-            assert!(!device.must_open(), "it is being opened");
+            assert!(device.must_open(now));
+            assert!(!device.must_open(now), "it is being opened");
             device.set(Device::Open);
-            assert!(!device.must_open());
+            assert!(!device.must_open(now));
         }
         assert!(loses_the_device(ErrorKind::DeviceNotAvailable));
         assert!(loses_the_device(ErrorKind::StreamInvalidated));
@@ -1504,6 +1568,15 @@ mod tests {
         engine.state.device.set(Device::Missing);
         assert_eq!(engine.snapshot().position_ms, 0);
         assert_eq!(position_in_100_ms(cx), 100);
+
+        let hung = AudioEngine::new(AudioOutput::System, cx.executor());
+        assert!(hung.state.device.must_open(hung.now()));
+        hung.load(Path::new("/b.wav").into(), &sample_decoded(1000), 0, true);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        let snap = hung.snapshot();
+        assert_eq!(snap.error.as_deref(), Some("No audio output device"));
+        cx.executor().advance_clock(Duration::from_millis(100));
+        assert_eq!(hung.snapshot().position_ms, 100);
     }
 
     #[test]

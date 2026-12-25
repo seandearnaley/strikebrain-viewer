@@ -501,8 +501,10 @@ fn index_settings_open_from_search_and_with_nothing_open(cx: &mut TestAppContext
     assert!(shown(cx, window));
 
     let (window, _) = crate::open_app_with_session(cx, viewer::Launch::Empty, session());
+    dispatch(cx, window, viewer::keys::OpenSearch);
+    assert!(!shown(cx, window));
     crate::click(cx, window, "more");
-    crate::choose_popup_item(cx, window, "Search…");
+    crate::choose_popup_item(cx, window, "Index Settings…");
     assert!(shown(cx, window));
 }
 

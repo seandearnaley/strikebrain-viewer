@@ -17,10 +17,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, BorderStyle, Bounds, Context, Corners, CursorStyle, Edges, FontWeight, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, PathBuilder, Pixels, Point, RenderImage, Role, ScrollEvent, SharedString,
-    Size, Styled as _, TestSupportExt as _, Window, canvas, container_query, div, point,
-    prelude::*, px, quad, size,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement as _, PathBuilder, Pixels, Point, RenderImage, Role, ScrollEvent,
+    SharedString, Size, Styled as _, TestSupportExt as _, Window, canvas, container_query, div,
+    point, prelude::*, px, quad, size,
 };
 
 use super::compass::AtlasMode;
@@ -158,6 +158,7 @@ impl AtlasView {
                     this.set_hovered(None, cx);
                 }
             }))
+            .on_key_down(window.listener_for(&entity, Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 window.listener_for(&entity, Self::handle_mouse_down),
@@ -213,7 +214,7 @@ impl AtlasView {
             return;
         }
         if event.click_count == 2
-            && let Some(hit) = self.hit_test(event.position)
+            && let Some(hit) = self.hit_test(event.position, cx)
         {
             self.drag = None;
             self.selected = Some(hit);
@@ -266,7 +267,7 @@ impl AtlasView {
             return;
         }
         self.drag = None;
-        let hit = self.hit_test(event.position);
+        let hit = self.hit_test(event.position, cx);
         self.set_hovered(hit, cx);
     }
 
@@ -285,7 +286,7 @@ impl AtlasView {
             return;
         };
         if !drag.moved {
-            let hit = self.hit_test(event.position);
+            let hit = self.hit_test(event.position, cx);
             self.select_node(hit, false, cx);
         }
     }
@@ -316,7 +317,33 @@ impl AtlasView {
         cx.notify();
     }
 
-    fn hit_test(&self, screen_pt: Point<Pixels>) -> Option<usize> {
+    fn handle_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "right" | "down" => {
+                self.step_keyboard_selection(true, cx);
+                cx.stop_propagation();
+            }
+            "left" | "up" => {
+                self.step_keyboard_selection(false, cx);
+                cx.stop_propagation();
+            }
+            "enter" if self.open_selected_by_key(cx) => {
+                cx.stop_propagation();
+            }
+            "space" if self.audition_selected_by_key(cx) => {
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn hit_test(&mut self, screen_pt: Point<Pixels>, cx: &App) -> Option<usize> {
         let bounds = self.last_bounds.get();
         if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
             return None;
@@ -328,9 +355,13 @@ impl AtlasView {
             node_radius(self.camera.zoom) + 7.0
         };
         let radius_world = hit_px / self.camera.scale_px(bounds).max(1e-3);
+        let shown = Rc::clone(&self.shown(cx).nodes);
+        let drift_cutoff = self.drift_state(cx).map(|(cut, _, _, _)| cut);
         self.layout
             .quadtree
-            .nearest(world, radius_world)
+            .nearest_where(world, radius_world, |idx| {
+                self.is_node_interactive(idx, &shown, drift_cutoff)
+            })
             .map(|(idx, _)| idx)
     }
 
@@ -734,6 +765,12 @@ impl AtlasView {
 }
 
 fn format_date_ns(ns: i64) -> String {
+    if let Ok(ts) = jiff::Timestamp::from_nanosecond(i128::from(ns)) {
+        return ts
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .date()
+            .to_string();
+    }
     let secs = ns.div_euclid(1_000_000_000);
     let days = secs.div_euclid(86_400);
     let z = days + 719_468;

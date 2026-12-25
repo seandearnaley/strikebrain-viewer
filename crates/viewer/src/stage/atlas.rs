@@ -259,8 +259,9 @@ impl DriftState {
                 .step(0.005)
                 .default_value(1.0)
         });
-        let moved = cx.subscribe(&slider, |_, _, event: &SliderEvent, cx| {
+        let moved = cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
             if matches!(event, SliderEvent::Change(_)) {
+                this.prune_faded_hover(cx);
                 cx.notify();
             }
         });
@@ -438,6 +439,73 @@ impl AtlasView {
         self.canvas_focus.contains_focused(window, cx) || self.compass.contains_focused(window, cx)
     }
 
+    /// Moves keyboard focus onto the Atlas canvas for arrow-key node picking.
+    pub(crate) fn focus_canvas(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.canvas_focus, cx);
+    }
+
+    pub(super) fn is_node_interactive(
+        &self,
+        idx: usize,
+        shown: &[bool],
+        drift_cutoff_ns: Option<i64>,
+    ) -> bool {
+        let Some(node) = self.layout.nodes.get(idx) else {
+            return false;
+        };
+        shown.get(idx).copied().unwrap_or(true)
+            && drift_cutoff_ns.is_none_or(|cut| node.modified <= cut)
+    }
+
+    pub(super) fn step_keyboard_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let shown = Rc::clone(&self.shown(cx).nodes);
+        let drift_cutoff = self.drift_state(cx).map(|(cut, _, _, _)| cut);
+        let mut active: Vec<usize> = (0..self.layout.nodes.len())
+            .filter(|&idx| self.is_node_interactive(idx, &shown, drift_cutoff))
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        active.sort_by(|&a, &b| {
+            let pa = self.layout.nodes[a].pos;
+            let pb = self.layout.nodes[b].pos;
+            pa.x.total_cmp(&pb.x).then_with(|| pb.y.total_cmp(&pa.y))
+        });
+        let next = match self
+            .selected
+            .and_then(|sel| active.iter().position(|&idx| idx == sel))
+        {
+            Some(pos) if forward => active[(pos + 1) % active.len()],
+            Some(pos) => active[(pos + active.len() - 1) % active.len()],
+            None if forward => active[0],
+            None => *active.last().expect("non-empty active list"),
+        };
+        self.select_node(Some(next), true, cx);
+    }
+
+    pub(super) fn open_selected_by_key(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(idx) = self.selected else {
+            return false;
+        };
+        self.open_node(idx, cx);
+        true
+    }
+
+    pub(super) fn audition_selected_by_key(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(idx) = self.selected else {
+            return false;
+        };
+        let Some(node) = self.layout.nodes.get(idx) else {
+            return false;
+        };
+        if node.kind != MediaKind::Audio {
+            return false;
+        }
+        let path: Arc<Path> = node.path.as_path().into();
+        self.toggle_audition_path(path, cx);
+        true
+    }
+
     /// Synchronizes scope and triggers progressive Atlas layout when active.
     pub(crate) fn sync(&mut self, cx: &mut Context<Self>) {
         let (is_atlas, scope, roots) = {
@@ -480,6 +548,7 @@ impl AtlasView {
             self.stop_audition();
         }
         self.roots = roots;
+        self.prune_faded_hover(cx);
         self.ensure_loaded(cx);
         cx.notify();
     }
@@ -701,12 +770,24 @@ impl AtlasView {
         }
         self.stop_audition();
         self.state
-            .update(cx, |s, cx| s.open_lasso_gallery(&paths, cx));
+            .update(cx, |s, cx| s.open_storyboard_gallery(&paths, cx));
     }
 
     pub(super) fn toggle_drift(&mut self, cx: &mut Context<Self>) {
         self.drift.enabled = !self.drift.enabled;
+        self.prune_faded_hover(cx);
         cx.notify();
+    }
+
+    fn prune_faded_hover(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.hovered else {
+            return;
+        };
+        let shown = Rc::clone(&self.shown(cx).nodes);
+        let drift_cutoff = self.drift_state(cx).map(|(cut, _, _, _)| cut);
+        if !self.is_node_interactive(idx, &shown, drift_cutoff) {
+            self.set_hovered(None, cx);
+        }
     }
 
     pub(super) fn drift_bounds_ns(&self) -> Option<(i64, i64)> {
@@ -2497,7 +2578,13 @@ mod tests {
                 ("b/synth_pad.txt", axis_vec(1, 20, 0.05)),
             ],
         );
-        let date = |days: i64| days * 86_400 * 1_000_000_000;
+        let date = |days: i8| {
+            let local = jiff::civil::date(1970, 1, 1 + days)
+                .at(12, 0, 0, 0)
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
+                .unwrap();
+            i64::try_from(local.timestamp().as_nanosecond()).unwrap()
+        };
         let date_nodes = |cx: &mut TestAppContext| {
             map.update(cx, |atlas, _, cx| {
                 for (day, node) in (1..).zip(&mut Arc::make_mut(&mut atlas.layout).nodes) {
@@ -2545,6 +2632,85 @@ mod tests {
         date_nodes(cx);
         map.update(cx, |atlas, _, cx| atlas.toggle_drift(cx));
         assert_eq!(bar(cx), ["1970-01-03", "2/2"]);
+    }
+
+    #[gpui_kit::test]
+    fn faded_nodes_ignore_pointer_and_keyboard_picks_visible_nodes(cx: &mut TestAppContext) {
+        let map = Map::open(
+            cx,
+            &[
+                ("a/ocean_dawn.txt", axis_vec(0, 10, 0.05)),
+                ("a/ocean_tide.txt", axis_vec(0, 11, 0.06)),
+                ("b/synth_pad.txt", axis_vec(1, 20, 0.05)),
+            ],
+        );
+        cx.update_window(map.handle, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        let state = cx.read_entity(&map.view, |v, _| v.state().clone());
+        state.update(cx, |s, cx| s.set_query("ocean", cx));
+        cx.run_until_parked();
+        map.update(cx, |atlas, _, cx| {
+            let synth = atlas
+                .layout
+                .nodes
+                .iter()
+                .position(|n| n.path.file_name().and_then(|s| s.to_str()) == Some("synth_pad.txt"))
+                .unwrap();
+            let pos = atlas.layout.nodes[synth].pos;
+            let bounds = atlas.last_bounds.get();
+            let screen = atlas.camera.world_to_screen(pos, bounds);
+            assert_ne!(atlas.hit_test(screen, cx), Some(synth));
+            atlas.step_keyboard_selection(true, cx);
+            let picked = atlas.selected.expect("selects an active node");
+            assert_ne!(picked, synth);
+            assert!(atlas.open_selected_by_key(cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&state, |s, _| s.stage_view()),
+            StageView::FolderFile
+        );
+    }
+
+    #[gpui_kit::test]
+    fn storyboard_gallery_preserves_geodesic_order(cx: &mut TestAppContext) {
+        let map = Map::open(
+            cx,
+            &[
+                ("z_last.txt", axis_vec(0, 10, 0.05)),
+                ("m_mid.txt", axis_vec(0, 11, 0.4)),
+                ("a_first.txt", axis_vec(1, 20, 0.05)),
+            ],
+        );
+        let state = cx.read_entity(&map.view, |v, _| v.state().clone());
+        let expected = map.update(cx, |atlas, _, cx| {
+            let idx = |name: &str| {
+                atlas
+                    .layout
+                    .nodes
+                    .iter()
+                    .position(|n| n.path.file_name().and_then(|s| s.to_str()) == Some(name))
+                    .unwrap()
+            };
+            let order = vec![idx("z_last.txt"), idx("m_mid.txt"), idx("a_first.txt")];
+            let paths: Vec<std::path::PathBuf> = order
+                .iter()
+                .map(|&i| atlas.layout.nodes[i].path.clone())
+                .collect();
+            atlas.geodesic_path = order;
+            atlas.open_geodesic_storyboard(cx);
+            paths
+        });
+        cx.run_until_parked();
+        let actual: Vec<std::path::PathBuf> = cx.read_entity(&state, |s, _| {
+            let tree = s.explorer().unwrap().tree();
+            s.gallery_order_live()
+                .unwrap()
+                .into_iter()
+                .map(|h| tree.abs_path(tree.node(h).unwrap()))
+                .collect()
+        });
+        assert_eq!(actual, expected);
     }
 
     #[gpui_kit::test]

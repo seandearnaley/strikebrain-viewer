@@ -254,11 +254,20 @@ impl QuadNode {
         }
     }
 
-    fn nearest(&self, target: Point2D, best_idx: &mut Option<usize>, best_dist_sq: &mut f32) {
+    fn nearest_where(
+        &self,
+        target: Point2D,
+        best_idx: &mut Option<usize>,
+        best_dist_sq: &mut f32,
+        accept: &mut impl FnMut(usize) -> bool,
+    ) {
         if self.bounds.min_dist_sq_to_point(target) > *best_dist_sq {
             return;
         }
         for &(idx, pos) in &self.items {
+            if !accept(idx) {
+                continue;
+            }
             let d2 = pos.dist_sq(target);
             if d2 <= *best_dist_sq {
                 let is_better = d2 < *best_dist_sq || best_idx.is_none_or(|prev| idx < prev);
@@ -277,7 +286,7 @@ impl QuadNode {
                     .total_cmp(&children[b].bounds.min_dist_sq_to_point(target))
             });
             for slot in order {
-                children[slot].nearest(target, best_idx, best_dist_sq);
+                children[slot].nearest_where(target, best_idx, best_dist_sq, accept);
             }
         }
     }
@@ -374,15 +383,27 @@ impl QuadTree {
         hits
     }
 
-    /// Finds the nearest point to `target` within `max_radius`, returning `(index, distance)`.
-    pub(crate) fn nearest(&self, target: Point2D, max_radius: f32) -> Option<(usize, f32)> {
+    /// Finds the nearest point to `target` within `max_radius` matching `accept`.
+    pub(crate) fn nearest_where(
+        &self,
+        target: Point2D,
+        max_radius: f32,
+        mut accept: impl FnMut(usize) -> bool,
+    ) -> Option<(usize, f32)> {
         if max_radius < 0.0 || !target.is_finite() {
             return None;
         }
         let mut best_idx = None;
         let mut best_dist_sq = max_radius * max_radius;
-        self.root.nearest(target, &mut best_idx, &mut best_dist_sq);
+        self.root
+            .nearest_where(target, &mut best_idx, &mut best_dist_sq, &mut accept);
         best_idx.map(|idx| (idx, best_dist_sq.sqrt()))
+    }
+
+    /// Finds the nearest point to `target` within `max_radius`, returning `(index, distance)`.
+    #[cfg(test)]
+    pub(crate) fn nearest(&self, target: Point2D, max_radius: f32) -> Option<(usize, f32)> {
+        self.nearest_where(target, max_radius, |_| true)
     }
 }
 

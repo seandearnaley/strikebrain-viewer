@@ -176,6 +176,31 @@ impl AppState {
         self.checks_changed(before, cx);
     }
 
+    /// Checks the storyboard's files and preserves their geodesic order in the gallery.
+    pub(crate) fn open_storyboard_gallery(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        self.open_lasso_gallery(paths, cx);
+        let ordered: Vec<HeldNode> = self.explorer.as_ref().map_or_default(|explorer| {
+            let tree = explorer.tree();
+            paths
+                .iter()
+                .filter_map(|path| tree.find_abs(path))
+                .filter(|&id| tree.is_file(id) && explorer.is_selected(id))
+                .map(|id| tree.hold(id))
+                .collect()
+        });
+        if ordered.len() >= 2 {
+            self.tile = ordered.first().copied();
+            self.tile_at = 0;
+            self.gallery_order = Some(ordered);
+            self.gallery_changes += 1;
+            cx.notify();
+        }
+    }
+
     /// Checks the file `node`, if it is not checked, and puts it on the
     /// stage as a check by hand does: a file opened with others. Records no
     /// step: the files opened together are one (see `settle_asked_files`).
@@ -220,6 +245,7 @@ impl AppState {
     /// After the person changed the checks, the file on the stage having
     /// been `before`: the stage shows what they hold, a new step.
     fn checks_changed(&mut self, before: Option<HeldNode>, cx: &mut Context<Self>) {
+        self.gallery_order = None;
         self.fragment = None;
         self.pending_link = None;
         self.settle_checks(before, cx);
@@ -365,7 +391,18 @@ impl AppState {
 
     pub(crate) fn neighbour(&self, forward: bool) -> Option<HeldNode> {
         let e = self.explorer.as_ref()?;
-        let current = e.tree().node(self.current?)?;
+        let current_held = self.current?;
+        if self.view != super::StageView::FolderFile
+            && let Some(order) = self.gallery_order_live()
+            && let Some(pos) = order.iter().position(|&h| h == current_held)
+        {
+            return if forward {
+                order.get(pos + 1).copied()
+            } else {
+                pos.checked_sub(1).and_then(|ix| order.get(ix).copied())
+            };
+        }
+        let current = e.tree().node(current_held)?;
         let to = if self.view == super::StageView::FolderFile {
             e.sibling_file(current, forward)
         } else if forward {

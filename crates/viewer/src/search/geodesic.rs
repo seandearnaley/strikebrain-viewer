@@ -14,8 +14,8 @@ pub(crate) enum GeodesicMode {
 impl GeodesicMode {
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Slerp => "Slerp",
-            Self::ShortestPath => "Manifold",
+            Self::Slerp => "Direct",
+            Self::ShortestPath => "Neighbors",
         }
     }
 }

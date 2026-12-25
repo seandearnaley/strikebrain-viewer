@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use explorer::format_size;
+use explorer::{SizeMetric, format_size};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
@@ -76,6 +76,44 @@ fn files_bytes_identical(a: &Path, b: &Path, expected_size: u64) -> bool {
     matches!(file_a.read(&mut extra), Ok(0)) && matches!(file_b.read(&mut extra), Ok(0))
 }
 
+/// Formats a cosine similarity score as a percentage without rounding non-exact pairs up to 100%.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped cosine similarity maps to integer percentage without falsely rounding up to 100"
+)]
+pub(super) fn similarity_pct(score: f32) -> u8 {
+    let clamped = score.clamp(0.0, 1.0);
+    if clamped >= 0.9999 {
+        100
+    } else {
+        ((clamped * 100.0).floor() as u8).min(99)
+    }
+}
+
+fn disk_allocated_bytes(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(not(unix))]
+    {
+        let len = meta.len();
+        if len == 0 {
+            0
+        } else {
+            len.div_ceil(4096).saturating_mul(4096)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn inode_key(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    (meta.nlink() > 1).then_some((meta.dev(), meta.ino()))
+}
+
 fn redundant_text_verified(keeper: &DuplicateMember, member: &DuplicateMember) -> bool {
     if keeper.kind != MediaKind::Text && member.kind != MediaKind::Text {
         return true;
@@ -93,6 +131,8 @@ struct DuplicatesKey {
 struct GroupsOnDisk {
     groups: Vec<DuplicateGroup>,
     modified_when_compared: HashMap<PathBuf, i64>,
+    allocated_bytes: HashMap<PathBuf, u64>,
+    hardlink_redundant: HashSet<PathBuf>,
 }
 
 impl GroupsOnDisk {
@@ -115,6 +155,8 @@ impl GroupsOnDisk {
         if on_disk.len() < members.len() {
             groups = detect_near_duplicates(&on_disk, threshold, stop);
         }
+        let mut allocated_bytes = HashMap::new();
+        let mut hardlink_redundant = HashSet::new();
         for group in &mut groups {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -132,11 +174,27 @@ impl GroupsOnDisk {
                 }
                 group.reclaimable_bytes = reclaimable;
             }
+            #[cfg(unix)]
+            let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+            for member in &group.members {
+                if let Ok(meta) = std::fs::symlink_metadata(&member.path) {
+                    allocated_bytes.insert(member.path.clone(), disk_allocated_bytes(&meta));
+                    #[cfg(unix)]
+                    if let Some(inode) = inode_key(&meta)
+                        && !seen_inodes.insert(inode)
+                        && member.is_redundant
+                    {
+                        hardlink_redundant.insert(member.path.clone());
+                    }
+                }
+            }
         }
         let modified = on_disk.into_iter().map(|item| (item.path, item.modified));
         Self {
             groups,
             modified_when_compared: modified.collect(),
+            allocated_bytes,
+            hardlink_redundant,
         }
     }
 }
@@ -146,6 +204,8 @@ pub(super) struct DuplicatesState {
     pub(super) sensitivity: DuplicateSensitivity,
     pub(super) groups: Vec<DuplicateGroup>,
     modified_when_compared: Arc<HashMap<PathBuf, i64>>,
+    allocated_bytes: HashMap<PathBuf, u64>,
+    hardlink_redundant: HashSet<PathBuf>,
     no_files: Option<NoFiles>,
     pub(super) selected_group: usize,
     pub(super) selected_candidate: usize,
@@ -164,6 +224,8 @@ impl DuplicatesState {
             sensitivity: DuplicateSensitivity::default(),
             groups: Vec::new(),
             modified_when_compared: Arc::default(),
+            allocated_bytes: HashMap::new(),
+            hardlink_redundant: HashSet::new(),
             no_files: None,
             selected_group: 0,
             selected_candidate: 1,
@@ -177,6 +239,35 @@ impl DuplicatesState {
         }
     }
 
+    fn member_size(&self, member: &DuplicateMember, metric: SizeMetric) -> u64 {
+        match metric {
+            SizeMetric::Logical => member.size,
+            SizeMetric::Allocated => self
+                .allocated_bytes
+                .get(&member.path)
+                .copied()
+                .unwrap_or(member.size),
+        }
+    }
+
+    fn group_reclaimable(&self, group: &DuplicateGroup, metric: SizeMetric) -> u64 {
+        group
+            .redundant()
+            .filter(|m| metric == SizeMetric::Logical || !self.hardlink_redundant.contains(&m.path))
+            .fold(0_u64, |acc, m| {
+                acc.saturating_add(self.member_size(m, metric))
+            })
+    }
+
+    pub(super) fn summary(&self, metric: SizeMetric) -> (usize, usize, u64) {
+        let mut redundant = 0usize;
+        let mut reclaimable = 0u64;
+        for group in &self.groups {
+            redundant = redundant.saturating_add(group.redundant().count());
+            reclaimable = reclaimable.saturating_add(self.group_reclaimable(group, metric));
+        }
+        (self.groups.len(), redundant, reclaimable)
+    }
     pub(super) fn stop_search(&mut self) {
         if self.search.take().is_some() {
             self.key = None;
@@ -198,16 +289,6 @@ impl DuplicatesState {
             load.stop.store(true, Ordering::Relaxed);
         }
         self.thumb_loads.clear();
-    }
-
-    pub(super) fn summary(&self) -> (usize, usize, u64) {
-        let mut redundant = 0usize;
-        let mut reclaimable = 0u64;
-        for group in &self.groups {
-            redundant = redundant.saturating_add(group.redundant().count());
-            reclaimable = reclaimable.saturating_add(group.reclaimable_bytes);
-        }
-        (self.groups.len(), redundant, reclaimable)
     }
 }
 
@@ -236,10 +317,11 @@ impl StorageView {
         } else if self.duplicates.search.is_some() {
             return;
         }
+        let report = self.report().cloned();
         self.duplicates.key = Some(key.clone());
         self.duplicates.search = Some(self.search_index(
             move |store, stop| {
-                let items = key.files.load(store)?;
+                let items = key.files.load(store, report.as_deref())?;
                 Ok(GroupsOnDisk::find(&items, sensitivity.threshold(), stop))
             },
             |this, found, _| {
@@ -255,9 +337,16 @@ impl StorageView {
     fn install_duplicates(&mut self, found: Result<GroupsOnDisk, NoFiles>) {
         let duplicates = &mut self.duplicates;
         duplicates.no_files = found.as_ref().err().copied();
-        let (groups, modified) = found.map_or_else(
-            |_| (Vec::new(), HashMap::new()),
-            |found| (found.groups, found.modified_when_compared),
+        let (groups, modified, allocated, hardlinks) = found.map_or_else(
+            |_| (Vec::new(), HashMap::new(), HashMap::new(), HashSet::new()),
+            |found| {
+                (
+                    found.groups,
+                    found.modified_when_compared,
+                    found.allocated_bytes,
+                    found.hardlink_redundant,
+                )
+            },
         );
         let was = duplicates.groups.get(duplicates.selected_group);
         let found = was.and_then(|was| {
@@ -266,6 +355,8 @@ impl StorageView {
         });
         duplicates.groups = groups;
         duplicates.modified_when_compared = Arc::new(modified);
+        duplicates.allocated_bytes = allocated;
+        duplicates.hardlink_redundant = hardlinks;
         if found.is_none() {
             duplicates.selected_candidate = 1;
         }
@@ -332,7 +423,7 @@ impl StorageView {
 
     pub(super) fn render_duplicates_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let current = self.duplicates.sensitivity;
-        let has_redundant = self.duplicates.summary().1 > 0;
+        let has_redundant = self.duplicates.summary(self.metric).1 > 0;
         h_flex()
             .gap_2()
             .items_center()
@@ -386,7 +477,7 @@ impl StorageView {
             return render_duplicates_empty(cx);
         }
 
-        let (group_count, redundant_count, reclaimable) = self.duplicates.summary();
+        let (group_count, redundant_count, reclaimable) = self.duplicates.summary(self.metric);
         let selected_ix = self
             .duplicates
             .selected_group
@@ -476,18 +567,11 @@ impl StorageView {
                 let ext = file_ext(&group.keeper.path);
                 let selected = ix == selected_ix;
                 let row_entity = entity.clone();
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped cosine average maps cleanly to 0..=100"
-                )]
-                let pct = (group.avg_similarity.clamp(0.0, 1.0) * 100.0).round() as u8;
+                let pct = similarity_pct(group.avg_similarity);
                 let count_badge: SharedString = format!("×{}", group.members.len()).into();
-                let meta: SharedString = format!(
-                    "{pct}% match · {} reclaimable",
-                    format_size(group.reclaimable_bytes)
-                )
-                .into();
+                let reclaimable = self.duplicates.group_reclaimable(group, self.metric);
+                let meta: SharedString =
+                    format!("{pct}% match · {} reclaimable", format_size(reclaimable)).into();
                 let hover = theme
                     .accent
                     .opacity(if theme.is_dark() { 0.45 } else { 0.55 });
@@ -600,14 +684,30 @@ impl StorageView {
                 }))
         });
 
-        let keeper_card =
-            Self::render_loupe_card("loupe-keeper", &group.keeper, keeper_look, root, None, cx);
+        let keeper_size = self.duplicates.member_size(&group.keeper, self.metric);
+        let cand_size = self.duplicates.member_size(candidate, self.metric);
+        let cand_hardlink = self.metric == SizeMetric::Allocated
+            && self.duplicates.hardlink_redundant.contains(&candidate.path);
+        let keeper_card = Self::render_loupe_card(
+            "loupe-keeper",
+            &group.keeper,
+            keeper_size,
+            false,
+            keeper_look,
+            root,
+            None,
+            None,
+            cx,
+        );
         let candidate_card = Self::render_loupe_card(
             "loupe-candidate",
             candidate,
+            cand_size,
+            cand_hardlink,
             cand_look,
             root,
             Some(group),
+            Some(keeper_size),
             cx,
         );
 
@@ -628,12 +728,19 @@ impl StorageView {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "renders one side of the duplicate compare loupe with resolved metric size"
+    )]
     fn render_loupe_card(
         id: &'static str,
         member: &DuplicateMember,
+        display_size: u64,
+        is_hardlink: bool,
         look: Option<Look>,
         root: Option<&Path>,
         candidate_of: Option<&DuplicateGroup>,
+        keeper_size: Option<u64>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -651,7 +758,7 @@ impl StorageView {
         } else {
             theme.warning
         };
-        let size_line = loupe_size_line(member, &ext, candidate_of.map(|group| group.keeper.size));
+        let size_line = loupe_size_line(display_size, is_hardlink, &ext, keeper_size);
         let actions = render_loupe_actions(member, candidate_of, cx);
 
         v_flex()
@@ -877,35 +984,37 @@ fn loupe_badge_text(member: &DuplicateMember) -> SharedString {
     if member.is_keeper {
         "Keeper".into()
     } else {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped cosine similarity maps to integer percentage"
-        )]
-        let pct = (member.similarity_to_keeper.clamp(0.0, 1.0) * 100.0).round() as u8;
-        format!("{pct}% match").into()
+        format!("{}% match", similarity_pct(member.similarity_to_keeper)).into()
     }
 }
 
-fn loupe_size_line(member: &DuplicateMember, ext: &str, keeper_size: Option<u64>) -> SharedString {
+fn loupe_size_line(
+    display_size: u64,
+    is_hardlink: bool,
+    ext: &str,
+    keeper_size: Option<u64>,
+) -> SharedString {
     let ext_upper = if ext.is_empty() {
         "FILE".to_owned()
     } else {
         ext.to_uppercase()
     };
+    if is_hardlink {
+        return format!("{ext_upper} · {} (Hard link)", format_size(display_size)).into();
+    }
     if let Some(keeper_size) = keeper_size {
-        let delta = match member.size.cmp(&keeper_size) {
+        let delta = match display_size.cmp(&keeper_size) {
             std::cmp::Ordering::Less => {
-                format!("−{}", format_size(keeper_size - member.size))
+                format!("−{}", format_size(keeper_size - display_size))
             }
             std::cmp::Ordering::Greater => {
-                format!("+{}", format_size(member.size - keeper_size))
+                format!("+{}", format_size(display_size - keeper_size))
             }
             std::cmp::Ordering::Equal => "Same size".to_owned(),
         };
-        format!("{ext_upper} · {} ({delta})", format_size(member.size)).into()
+        format!("{ext_upper} · {} ({delta})", format_size(display_size)).into()
     } else {
-        format!("{ext_upper} · {}", format_size(member.size)).into()
+        format!("{ext_upper} · {}", format_size(display_size)).into()
     }
 }
 
@@ -1310,5 +1419,55 @@ mod tests {
         assert!(!is_ticked("report_a.txt"));
         assert!(!is_ticked("report_b.txt"));
         assert!(is_ticked("notes_a.txt") ^ is_ticked("notes_b.txt"));
+    }
+
+    #[test]
+    fn similarity_pct_never_rounds_non_exact_matches_up_to_100() {
+        assert_eq!(super::similarity_pct(0.995), 99);
+        assert_eq!(super::similarity_pct(0.9998), 99);
+        assert_eq!(super::similarity_pct(0.9999), 100);
+        assert_eq!(super::similarity_pct(1.0), 100);
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn hardlinked_duplicates_have_zero_allocated_reclaimable_bytes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let first = root.join("copy_a.png");
+        let second = root.join("copy_b.png");
+        std::fs::write(&first, vec![42_u8; 8192]).unwrap();
+        std::fs::hard_link(&first, &second).unwrap();
+        let modified = i64::try_from(
+            std::fs::metadata(&first)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let items: Vec<_> = [&first, &second]
+            .into_iter()
+            .map(|path| crate::search::slab::CentroidItem {
+                path: path.clone(),
+                kind: crate::search::MediaKind::Image,
+                size: 8192,
+                modified,
+                centroid: along(0, 1, 1.0).try_into().unwrap(),
+            })
+            .collect();
+        let found =
+            super::GroupsOnDisk::find(&items, 0.9, &std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(found.groups.len(), 1);
+        assert_eq!(found.hardlink_redundant.len(), 1);
+        let svg = cx.update(|cx| cx.svg_renderer());
+        let mut state = super::DuplicatesState::new(None, svg);
+        state.groups = found.groups;
+        state.allocated_bytes = found.allocated_bytes;
+        state.hardlink_redundant = found.hardlink_redundant;
+        assert_eq!(state.summary(explorer::SizeMetric::Allocated).2, 0);
+        assert_eq!(state.summary(explorer::SizeMetric::Logical).2, 8192);
     }
 }
