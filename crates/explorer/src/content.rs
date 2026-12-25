@@ -23,8 +23,9 @@ pub enum Viewer {
 
 /// Extensions shown as images and passed by the Images kind. Lowercase,
 /// without the dot.
-const IMAGE_EXTENSIONS: [&str; 12] = [
-    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg",
+const IMAGE_EXTENSIONS: [&str; 25] = [
+    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg", "heic",
+    "heif", "hif", "avif", "arw", "cr2", "cr3", "dng", "nef", "orf", "pef", "raf", "rw2",
 ];
 
 /// Extensions decoded as audio and passed by the Audio kind. Lowercase,
@@ -49,21 +50,16 @@ const BINARY_EXTENSIONS: &[&str] = &[
     "7z",
     "a",
     "appimage",
-    "arw",
     "avi",
-    "avif",
     "bin",
     "br",
     "bz2",
     "car",
     "class",
-    "cr2",
-    "cr3",
     "db",
     "deb",
     "dll",
     "dmg",
-    "dng",
     "doc",
     "docx",
     "dylib",
@@ -72,36 +68,29 @@ const BINARY_EXTENSIONS: &[&str] = &[
     "flv",
     "gguf",
     "gz",
-    "heic",
-    "heif",
     "icns",
     "iso",
     "jar",
     "lz4",
     "lzma",
     "msi",
-    "nef",
     "nib",
     "o",
     "odp",
     "ods",
     "odt",
     "onnx",
-    "orf",
     "otf",
     "parquet",
     "pdf",
-    "pef",
     "pkg",
     "ppt",
     "pptx",
     "psd",
     "pyc",
-    "raf",
     "rar",
     "raw",
     "rpm",
-    "rw2",
     "safetensors",
     "scpt",
     "so",
@@ -163,7 +152,8 @@ const CAMERA_RAW_EXTENSIONS: [&str; 10] = [
     "arw", "cr2", "cr3", "dng", "nef", "orf", "pef", "raf", "raw", "rw2",
 ];
 
-fn is_camera_raw_extension(ext: &str) -> bool {
+#[must_use]
+pub fn is_camera_raw_extension(ext: &str) -> bool {
     CAMERA_RAW_EXTENSIONS
         .iter()
         .any(|e| e.eq_ignore_ascii_case(ext))
@@ -171,7 +161,7 @@ fn is_camera_raw_extension(ext: &str) -> bool {
 
 /// How the stage shows the file called `name` whose first bytes are `head`
 /// (up to [`HEAD_LEN`]; fewer for a shorter file). A camera RAW extension is
-/// [`Viewer::Unsupported`]. Otherwise recognized media signatures come first,
+/// an image if `head` is a RAW file's. Otherwise media signatures come first,
 /// then a media extension selects a decoder. A NUL byte in `head` or a known
 /// binary extension then means [`Viewer::Unsupported`], `md` and `markdown`
 /// are [`Viewer::Markdown`], and any other text is [`Viewer::Code`].
@@ -183,7 +173,12 @@ fn is_camera_raw_extension(ext: &str) -> bool {
 pub fn viewer_for(name: &str, head: &[u8]) -> Viewer {
     let ext = extension_of(name);
     if is_camera_raw_extension(ext) {
-        return Viewer::Unsupported;
+        let raw = camera_raw_signature(head) || (head.is_empty() && is_image_extension(ext));
+        return if raw {
+            Viewer::Image
+        } else {
+            Viewer::Unsupported
+        };
     }
     if raster_signature(head) {
         return Viewer::Image;
@@ -246,6 +241,33 @@ fn raster_signature(head: &[u8]) -> bool {
         || head.starts_with(b"MM\0*")
         || head.starts_with(&[0, 0, 1, 0])
         || (head.starts_with(b"BM") && head.get(6..10) == Some(&[0; 4]))
+        || heif_signature(head)
+}
+
+fn camera_raw_signature(head: &[u8]) -> bool {
+    let tiff = [b"II*\0", b"MM\0*", b"IIRO", b"IIRS", b"MMOR", b"IIU\0"];
+    tiff.iter().any(|magic| head.starts_with(*magic))
+        || head.starts_with(b"FUJIFILMCCD")
+        || head.get(4..12) == Some(b"ftypcrx ")
+}
+
+fn heif_signature(head: &[u8]) -> bool {
+    head.get(4..8) == Some(b"ftyp")
+        && head.get(8..12).is_some_and(|brand| {
+            matches!(
+                brand,
+                b"heic"
+                    | b"heix"
+                    | b"heim"
+                    | b"heis"
+                    | b"hevc"
+                    | b"hevx"
+                    | b"mif1"
+                    | b"msf1"
+                    | b"avif"
+                    | b"avis"
+            )
+        })
 }
 
 /// A byte count as the Size column shows it: whole bytes under 1 KB, then
@@ -279,9 +301,9 @@ pub fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUDIO_EXTENSIONS, BINARY_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, Viewer,
-        format_size, is_audio_extension, is_binary_extension, is_image_extension,
-        is_video_extension, viewer_for,
+        AUDIO_EXTENSIONS, BINARY_EXTENSIONS, CAMERA_RAW_EXTENSIONS, IMAGE_EXTENSIONS,
+        VIDEO_EXTENSIONS, Viewer, format_size, is_audio_extension, is_binary_extension,
+        is_image_extension, is_video_extension, viewer_for,
     };
     use crate::KindFilter;
 
@@ -304,6 +326,19 @@ mod tests {
         assert_eq!(viewer_for("beat.png", b"RIFF\0\0\0\0WAVE"), Viewer::Audio);
         assert_eq!(viewer_for("movie.txt", b"\x1aE\xdf\xa3"), Viewer::Video);
         assert_eq!(viewer_for("song.m4a", b"\0\0\0\x18ftypisom"), Viewer::Audio);
+    }
+
+    #[test]
+    fn a_heif_brand_is_an_image_whatever_the_name() {
+        for brand in ["heic", "heix", "mif1", "msf1", "avif", "avis"] {
+            let head = [b"\0\0\0\x18ftyp", brand.as_bytes()].concat();
+            assert_eq!(viewer_for("untitled", &head), Viewer::Image, "{brand}");
+            assert_eq!(viewer_for("photo.mp4", &head), Viewer::Image, "{brand}");
+        }
+        assert_eq!(
+            viewer_for("untitled", b"\0\0\0\x18ftypcrx "),
+            Viewer::Unsupported
+        );
     }
 
     #[test]
@@ -360,18 +395,13 @@ mod tests {
         assert_eq!(viewer_for("legacy.avi", b""), Viewer::Unsupported);
         for ext in [
             "appimage",
-            "cr3",
             "deb",
             "gguf",
             "msi",
             "onnx",
-            "orf",
             "parquet",
-            "pef",
             "pkg",
-            "raf",
             "rpm",
-            "rw2",
             "safetensors",
         ] {
             assert!(is_binary_extension(ext), "{ext}");
@@ -413,7 +443,9 @@ mod tests {
     fn extension_lists_match_in_any_case_and_do_not_overlap() {
         assert!(is_image_extension("PNG"));
         assert!(is_image_extension("tif"));
-        assert!(!is_image_extension("heic"));
+        assert!(is_image_extension("HEIC"));
+        assert!(is_image_extension("NEF"));
+        assert!(!is_image_extension("raw"));
         assert!(!is_image_extension(""));
         assert!(is_audio_extension("WAV"));
         assert!(is_audio_extension("opus"));
@@ -467,21 +499,26 @@ mod tests {
     }
 
     #[test]
-    fn camera_raw_extensions_win_over_tiff_header() {
-        for ext in [
-            "dng", "DNG", "cr2", "cr3", "nef", "arw", "orf", "pef", "raf", "raw", "rw2",
-        ] {
-            assert_eq!(
-                viewer_for(&format!("shot.{ext}"), b"II*\0\x08\0\0\0"),
-                Viewer::Unsupported,
-                "{ext}"
-            );
-            assert_eq!(
-                viewer_for(&format!("shot.{ext}"), b"MM\0*\0\0\0\x08"),
-                Viewer::Unsupported,
-                "{ext}"
-            );
+    fn a_camera_raw_file_is_an_image_by_its_name_and_signature() {
+        let signatures: [&[u8]; 8] = [
+            b"II*\0\x08\0\0\0",
+            b"MM\0*\0\0\0\x08",
+            b"IIRO\x08\0\0\0",
+            b"IIRS\x08\0\0\0",
+            b"MMOR\0\0\0\x08",
+            b"IIU\0\x18\0\0\0",
+            b"FUJIFILMCCD-RAW 0201",
+            b"\0\0\0\x18ftypcrx ",
+        ];
+        for ext in CAMERA_RAW_EXTENSIONS {
+            let name = format!("shot.{ext}");
+            for head in signatures {
+                assert_eq!(viewer_for(&name, head), Viewer::Image, "{ext}");
+            }
+            assert_eq!(viewer_for(&name, b"RIFF\0\0\0\0WAVE"), Viewer::Unsupported);
+            assert_eq!(viewer_for(&name, b"plain text"), Viewer::Unsupported);
         }
         assert_eq!(viewer_for("scan.tif", b"II*\0\x08\0\0\0"), Viewer::Image);
+        assert_eq!(viewer_for("scan", b"IIRO\x08\0\0\0"), Viewer::Unsupported);
     }
 }

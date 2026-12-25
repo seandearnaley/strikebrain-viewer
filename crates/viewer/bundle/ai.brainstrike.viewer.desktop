@@ -7,5 +7,5 @@ Exec=strikebrain-viewer %F
 Icon=ai.brainstrike.viewer
 Terminal=false
 Categories=Utility;Viewer;
-MimeType=inode/directory;text/plain;text/markdown;image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;image/svg+xml;audio/wav;audio/x-wav;audio/aiff;audio/x-aiff;audio/flac;audio/mpeg;audio/ogg;audio/mp4;audio/aac;audio/opus;video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-m4v;
+MimeType=inode/directory;text/plain;text/markdown;image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;image/svg+xml;image/heic;image/heif;image/avif;image/x-adobe-dng;image/x-canon-cr2;image/x-canon-cr3;image/x-fuji-raf;image/x-nikon-nef;image/x-olympus-orf;image/x-panasonic-rw2;image/x-pentax-pef;image/x-sony-arw;audio/wav;audio/x-wav;audio/aiff;audio/x-aiff;audio/flac;audio/mpeg;audio/ogg;audio/mp4;audio/aac;audio/opus;video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-m4v;
 StartupWMClass=ai.brainstrike.viewer

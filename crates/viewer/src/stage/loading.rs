@@ -10,6 +10,7 @@ use explorer::{Viewer, is_image_extension};
 use gpui_kit::{App, AppContext as _, Context, Window};
 
 use super::load::{self, Held, Loaded, Stamp};
+use super::raw;
 use super::related::{RelatedQuery, RelatedRail};
 use super::{Asked, AtlasView, CachedText, Content, File, Load, Showing, Stage, StorageView};
 use crate::search::slab_cache::MomentQuery;
@@ -33,6 +34,7 @@ impl Stage {
         }
         self.drop_link_if_its_document_was_left(cx);
         let was = std::mem::replace(&mut self.asked, asked);
+        self.presents_check &= asked.presenting && asked.staged == was.staged;
         let shows = |asked: Asked| (asked.presenting, asked.mode, asked.folder.is_some());
         if shows(was) != shows(asked) || !self.shows_asked_file(cx) {
             self.zoom.clear_crop();
@@ -104,6 +106,7 @@ impl Stage {
                 asked.position,
                 asked.presenting,
                 asked.mode,
+                asked.check,
                 asked.folder_layout,
                 asked.related,
                 asked.inspector,
@@ -563,7 +566,9 @@ impl Stage {
         };
         if !same_view {
             self.clear_heatmap(cx);
-            self.zoom = super::zoom::Zoom::default();
+            self.zoom = self
+                .zoom
+                .arriving_at(showing.as_ref().map(|now| &*now.path));
             self.close_find(false, window, cx);
             self.focus_from_view(window, cx);
         }
@@ -609,7 +614,9 @@ impl Stage {
                     paths
                         .into_iter()
                         .filter_map(|path| load::stamp(&path).map(|stamp| (path, stamp)))
-                        .filter(|(_, stamp)| stamp.len() <= load::PRELOAD_LIMIT)
+                        .filter(|(path, stamp)| {
+                            stamp.len() <= load::PRELOAD_LIMIT || raw::is_raw(path)
+                        })
                         .collect()
                 })
                 .await;

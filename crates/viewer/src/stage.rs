@@ -50,12 +50,14 @@ mod find;
 mod folder;
 pub(crate) mod gallery;
 mod grouping;
+pub(crate) mod heif;
 mod images;
 mod inspector;
 mod links;
 pub(crate) mod load;
 mod loading;
 pub(crate) mod picture;
+pub(crate) mod raw;
 mod related;
 mod render;
 pub(crate) mod search;
@@ -161,6 +163,7 @@ struct Asked {
     position: Option<(usize, usize)>,
     presenting: bool,
     mode: StageMode,
+    check: Option<bool>,
     /// Collapsible Related neighbor rail visibility.
     related: RelatedVisibility,
     inspector: InspectorVisibility,
@@ -184,6 +187,10 @@ impl Asked {
         self.mode == StageMode::Compare
     }
 
+    fn has_bar(self) -> bool {
+        self.position.is_some() || self.back.is_some() || (self.check.is_some() && !self.presenting)
+    }
+
     fn of(state: &AppState) -> Self {
         let presenting = state.is_presenting();
         let mode = if state.shows_search() {
@@ -205,6 +212,7 @@ impl Asked {
             position: state.position().filter(|_| file_view),
             presenting,
             mode,
+            check: state.staged_check(),
             related: if state.shows_related() && file_view {
                 RelatedVisibility::Open
             } else {
@@ -483,6 +491,7 @@ pub(crate) struct Stage {
     audio: Entity<AudioView>,
     video: Entity<VideoView>,
     zoom: zoom::Zoom,
+    presents_check: bool,
     texts: Lru<Arc<Path>, CachedText>,
     text_views: TextViews,
     find: StageFind,
@@ -670,6 +679,7 @@ impl Stage {
             audio: views.audio,
             video: views.video,
             zoom: zoom::Zoom::default(),
+            presents_check: false,
             texts: Lru::new(TEXT_CACHE_BYTES),
             text_views,
             find,
@@ -871,7 +881,7 @@ impl Stage {
             self.compare.update(cx, CompareView::focus_next);
             return;
         }
-        self.state.update(cx, AppState::show_next);
+        self.step(AppState::show_next, cx);
     }
 
     fn previous_file(&mut self, _: &PreviousFile, _: &mut Window, cx: &mut Context<Self>) {
@@ -879,7 +889,20 @@ impl Stage {
             self.compare.update(cx, CompareView::focus_previous);
             return;
         }
-        self.state.update(cx, AppState::show_previous);
+        self.step(AppState::show_previous, cx);
+    }
+
+    fn step(
+        &mut self,
+        step: impl FnOnce(&mut AppState, &mut Context<AppState>),
+        cx: &mut Context<Self>,
+    ) {
+        let from = self.state.read(cx).pointed(true);
+        self.state.update(cx, step);
+        if let Some((from, to)) = from.zip(self.state.read(cx).pointed(true)) {
+            let showing = self.showing.as_ref().map(|showing| &*showing.path);
+            self.zoom.step(showing, &from, to);
+        }
     }
 
     fn present(&mut self, _: &Present, _: &mut Window, cx: &mut Context<Self>) {
@@ -898,6 +921,11 @@ impl Stage {
             }
         }
         self.state.update(cx, AppState::start_presenting);
+    }
+
+    pub(crate) fn toggle_check(&mut self, cx: &mut Context<Self>) {
+        self.presents_check = self.asked.presenting;
+        self.state.update(cx, AppState::toggle_staged_check);
     }
 
     fn toggle_audio_loop(&mut self, _: &ToggleAudioLoop, _: &mut Window, cx: &mut Context<Self>) {
@@ -993,9 +1021,7 @@ impl Stage {
                 12.0
             };
         let bottom_offset = if !self.asked.is_compare()
-            && (matches!(self.content, Content::Image(..))
-                || self.asked.position.is_some()
-                || self.asked.back.is_some())
+            && (matches!(self.content, Content::Image(..)) || self.asked.has_bar())
         {
             56.0
         } else {
@@ -1112,9 +1138,8 @@ impl Stage {
             };
             if let Some(kind) = step_kind {
                 if matches!(scroll, Scroll::Up | Scroll::Down) {
-                    self.state.update(cx, |state, cx| {
-                        state.step_folder_of_kind(kind, matches!(scroll, Scroll::Down), cx);
-                    });
+                    let forward = matches!(scroll, Scroll::Down);
+                    self.step(|state, cx| state.step_folder_of_kind(kind, forward, cx), cx);
                 }
                 return;
             }

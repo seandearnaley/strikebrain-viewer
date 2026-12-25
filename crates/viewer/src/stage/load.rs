@@ -24,6 +24,8 @@ use std::time::SystemTime;
 use explorer::{HEAD_LEN, Viewer, viewer_for};
 use gpui_kit::SharedString;
 
+use super::raw;
+
 /// Text files larger than this are unsupported: 10 MB. Measured in
 /// milestone 3 (release, M4 Max): a 10 MB file of 360,000 lines reaches
 /// the screen in about 0.1 s and scrolls at 2.6 ms a frame; its colours
@@ -228,7 +230,9 @@ fn try_load(path: &Path, name: &str, held: Held, stop: &AtomicBool) -> io::Resul
 /// The largest picture the stage decodes, by its size on disk: lower for an
 /// animation, whose every frame is decoded at once.
 pub(super) fn image_limit(name: &str, head: &[u8]) -> u64 {
-    if is_animated(name, head) {
+    if raw::is_raw(Path::new(name)) {
+        u64::MAX
+    } else if is_animated(name, head) {
         ANIMATED_IMAGE_LIMIT
     } else {
         IMAGE_LIMIT
@@ -242,10 +246,10 @@ pub(super) fn read_whole_picture(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
     }
     let (file, metadata) = open_regular(path)?.ok_or_else(not_a_file)?;
     let stamp = Stamp::of(&metadata);
-    if stamp.len > IMAGE_LIMIT {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if stamp.len > image_limit(&name, &[]) {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
     let bytes = read_picture(file, Vec::new(), stamp.len, &name)?;
     Ok((stamp, bytes.ok_or(io::ErrorKind::FileTooLarge)?))
 }
@@ -262,6 +266,9 @@ pub(super) fn read_picture(
     len: u64,
     name: &str,
 ) -> io::Result<Option<Vec<u8>>> {
+    if raw::is_raw(Path::new(name)) {
+        return Ok(raw::preview(file)?.map(|preview| preview.jpeg));
+    }
     let len = usize::try_from(len.min(IMAGE_LIMIT)).unwrap_or(usize::MAX);
     bytes.reserve_exact(len.saturating_sub(bytes.len()).saturating_add(1));
     // One byte past the largest limit tells a file that grew since.

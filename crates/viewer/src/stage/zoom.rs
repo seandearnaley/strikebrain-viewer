@@ -6,7 +6,7 @@
 //! and image metadata) live here.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -30,17 +30,21 @@ use crate::theme::TABULAR_FIGURES;
 use super::{
     Content, File, Stage,
     load::read_whole_picture,
-    picture::{Picture, STAGE_PIXEL_BYTES, decode_upright},
-    render::{path_key, unsupported},
+    picture::{Picture, STAGE_PIXEL_BYTES, decode_whole},
+    render::{path_key, select_file, unsupported},
 };
 
 /// Multiplicative zoom factor for one keyboard or button step.
 const ZOOM_STEP: f32 = 1.25;
 
+const FITTED_WITHIN: f32 = 0.005;
+
 #[derive(Default)]
 pub(super) struct Zoom {
     scale: Option<f32>,
-    offset: Point<Pixels>,
+    pan: Point<f32>,
+    zoomed_in: bool,
+    stepped_to: Option<PathBuf>,
     drag: Option<Point<Pixels>>,
     crop_mode: bool,
     crop_drag: Option<(Point<Pixels>, Point<Pixels>)>,
@@ -52,6 +56,7 @@ impl std::fmt::Debug for Zoom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Zoom")
             .field("scale", &self.scale)
+            .field("stepped_to", &self.stepped_to)
             .field("crop_mode", &self.crop_mode)
             .finish_non_exhaustive()
     }
@@ -72,6 +77,17 @@ struct Frame {
 }
 
 impl Frame {
+    fn offset(self, pan: Point<f32>, scale: f32) -> Point<Pixels> {
+        let drawn = self.native.map(|axis| axis * scale);
+        self.constrain(point(drawn.width * pan.x, drawn.height * pan.y), scale)
+    }
+
+    fn pan(self, offset: Point<Pixels>, scale: f32) -> Point<f32> {
+        let offset = self.constrain(offset, scale);
+        let drawn = self.native.map(|axis| axis * scale);
+        point(offset.x / drawn.width, offset.y / drawn.height)
+    }
+
     fn constrain(self, offset: Point<Pixels>, scale: f32) -> Point<Pixels> {
         let excess = self.native.map(|axis| axis * scale).center() - self.viewport.center();
         let bound = |delta: Pixels, limit: Pixels| {
@@ -86,14 +102,36 @@ impl Zoom {
     fn set_scale(&mut self, frame: Frame, scale: f32, anchor: Point<Pixels>) {
         let old = self.scale.unwrap_or(frame.fit);
         let new = scale.clamp(frame.fit.min(0.01), frame.fit.max(32.));
-        let offset = frame.constrain(self.offset, old);
-        self.offset = frame.constrain(anchor - (anchor - offset) * (new / old), new);
+        let offset = frame.offset(self.pan, old);
+        self.pan = frame.pan(anchor - (anchor - offset) * (new / old), new);
         self.scale = Some(new);
+        self.zoomed_in = new > frame.fit + FITTED_WITHIN;
+    }
+
+    pub(super) fn step(&mut self, showing: Option<&Path>, from: &Path, to: PathBuf) {
+        if from != to {
+            let unbroken = showing == Some(from) || self.stepped_to.as_deref() == Some(from);
+            self.stepped_to = unbroken.then_some(to);
+        }
+    }
+
+    pub(super) fn arriving_at(&self, path: Option<&Path>) -> Self {
+        if self.zoomed_in && path.is_some() && self.stepped_to.as_deref() == path {
+            Self {
+                scale: self.scale,
+                pan: self.pan,
+                zoomed_in: true,
+                ..Self::default()
+            }
+        } else {
+            Self::default()
+        }
     }
 
     fn reset(&mut self) {
         self.scale = None;
-        self.offset = Point::default();
+        self.pan = Point::default();
+        self.zoomed_in = false;
         self.drag = None;
         self.crop_drag = None;
     }
@@ -113,7 +151,8 @@ impl Zoom {
     }
 
     fn is_fitted(&self, frame: Frame) -> bool {
-        self.scale.is_none_or(|s| (s - frame.fit).abs() < 0.005)
+        self.scale
+            .is_none_or(|s| (s - frame.fit).abs() < FITTED_WITHIN)
     }
 
     fn toggle_fit_actual(&mut self, frame: Frame, anchor: Point<Pixels>) {
@@ -136,6 +175,7 @@ struct HudContext {
     path: Arc<Path>,
     position: Option<(usize, usize)>,
     back: Option<crate::StageView>,
+    check: Option<bool>,
     meta: SharedString,
 }
 
@@ -268,7 +308,7 @@ impl Stage {
         let native = dimensions.to_pixels(density);
         let entity = cx.entity();
         let zoom_scale = self.zoom.scale;
-        let zoom_offset = self.zoom.offset;
+        let zoom_pan = self.zoom.pan;
         let crop_drag = self.zoom.crop_drag;
         let frame_slot = Rc::clone(&self.zoom.frame);
         let controls = !self.asked.presenting;
@@ -279,6 +319,7 @@ impl Stage {
             path: Arc::clone(&file.path),
             position: self.asked.position,
             back: self.asked.back,
+            check: self.asked.check,
             meta: format_image_meta(known_dimensions, &file.name, len),
         };
         viewport
@@ -293,9 +334,9 @@ impl Stage {
                 };
                 frame_slot.set(Some(frame));
                 let scale = zoom_scale.unwrap_or(fit);
-                let is_fitted = zoom_scale.is_none_or(|s| (s - fit).abs() < 0.005);
+                let is_fitted = zoom_scale.is_none_or(|s| (s - fit).abs() < FITTED_WITHIN);
                 let drawn = native.map(|axis| axis * scale);
-                let origin = size.center() - drawn.center() + frame.constrain(zoom_offset, scale);
+                let origin = size.center() - drawn.center() + frame.offset(zoom_pan, scale);
                 let surface = Self::image_surface(
                     &SurfaceGeometry {
                         frame,
@@ -414,10 +455,9 @@ impl Stage {
                         return;
                     }
                     if let Some(last) = stage.zoom.drag {
-                        stage.zoom.offset = frame.constrain(
-                            stage.zoom.offset + (event.position - last),
-                            stage.zoom.scale.unwrap_or(fit),
-                        );
+                        let scale = stage.zoom.scale.unwrap_or(fit);
+                        let offset = frame.offset(stage.zoom.pan, scale);
+                        stage.zoom.pan = frame.pan(offset + (event.position - last), scale);
                         stage.zoom.drag = Some(event.position);
                         cx.notify();
                     }
@@ -588,7 +628,7 @@ fn crop_image_file_to_bmp(
     (x, y, w, h): (u32, u32, u32, u32),
 ) -> anyhow::Result<Vec<u8>> {
     let (_, bytes) = read_whole_picture(path)?;
-    let img = decode_upright(&bytes, image::guess_format(&bytes)?, STAGE_PIXEL_BYTES)?;
+    let img = decode_whole(&bytes, STAGE_PIXEL_BYTES)?;
     let cx = x.min(img.width().saturating_sub(1));
     let cy = y.min(img.height().saturating_sub(1));
     let cw = w.max(1).min(img.width().saturating_sub(cx));
@@ -691,7 +731,7 @@ fn image_hud(
     cx: &gpui_kit::App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let has_nav = info.back.is_some() || info.position.is_some();
+    let has_nav = info.back.is_some() || info.position.is_some() || info.check.is_some();
     let show_meta = frame.viewport.width >= px(480.);
     let divider = || div().w(px(1.)).h_3p5().mx_1().bg(theme.border);
 
@@ -748,6 +788,10 @@ fn image_hud(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .children(back)
         .children(position)
+        .children(
+            info.check
+                .map(|selected| div().px_1().child(select_file(stage, selected, window))),
+        )
         .when(has_nav, |row| row.child(divider()))
         .children(hud_zoom_buttons(stage, frame, scale, is_fitted, window))
         .when(!search_btns.is_empty(), |row| {
@@ -843,9 +887,13 @@ fn image_format_label(name: &str) -> Option<String> {
     if ext.is_empty() {
         return None;
     }
+    if explorer::is_camera_raw_extension(ext) {
+        return Some(format!("{} preview", ext.to_ascii_uppercase()));
+    }
     let normalized = match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => "JPEG".to_owned(),
         "tif" | "tiff" => "TIFF".to_owned(),
+        "hif" => "HEIF".to_owned(),
         other => other.to_ascii_uppercase(),
     };
     Some(normalized)
@@ -857,7 +905,8 @@ mod tests {
 
     use super::{Frame, Zoom, format_image_meta};
     use crate::stage::picture::fixtures;
-    use gpui_kit::{Point, px, size};
+    use gpui_kit::{Point, point, px, size};
+    use std::path::Path;
 
     #[test]
     fn image_metadata_formats_dimensions_format_and_size() {
@@ -872,6 +921,10 @@ mod tests {
         assert_eq!(
             format_image_meta(dims, "photo.jpg", 85 * 1024).as_ref(),
             "3840 × 2160 · JPEG · 85.0 KB"
+        );
+        assert_eq!(
+            format_image_meta(dims, "shot.nef", 24 * 1024 * 1024).as_ref(),
+            "3840 × 2160 · NEF preview · 24.0 MB"
         );
         assert_eq!(
             format_image_meta(dims, "untitled", 512).as_ref(),
@@ -901,12 +954,64 @@ mod tests {
     }
 
     #[test]
+    fn a_step_keeps_the_place_in_pictures_of_any_size_inside_their_edges() {
+        let frame = |width: f32, height: f32| Frame {
+            viewport: size(px(800.), px(600.)),
+            native: size(px(width), px(height)),
+            fit: (800. / width).min(600. / height),
+        };
+        let (large, tall) = (frame(4000., 3000.), frame(1000., 3000.));
+        let (from, to) = (Path::new("a"), Path::new("b"));
+        let mut zoom = Zoom::default();
+        zoom.set_scale(large, 1., Point::default());
+        zoom.pan = large.pan(point(px(1600.), px(-300.)), 1.);
+        zoom.step(Some(from), from, to.to_owned());
+        let zoom = zoom.arriving_at(Some(to));
+        assert_eq!(zoom.scale, Some(1.));
+        assert_eq!(large.offset(zoom.pan, 1.), point(px(1600.), px(-300.)));
+        assert_eq!(tall.offset(zoom.pan, 1.), point(px(100.), px(-300.)));
+    }
+
+    #[test]
+    fn only_an_unbroken_run_of_steps_keeps_the_zoom() {
+        let frame = Frame {
+            viewport: size(px(800.), px(600.)),
+            native: size(px(1600.), px(1200.)),
+            fit: 0.5,
+        };
+        let [a, b, c] = ["a", "b", "c"].map(Path::new);
+        let zoomed = |scale: f32| {
+            let mut zoom = Zoom::default();
+            zoom.set_scale(frame, scale, Point::default());
+            zoom
+        };
+        let mut quick = zoomed(2.);
+        quick.step(Some(a), a, b.to_owned());
+        quick.step(Some(a), b, c.to_owned());
+        assert_eq!(quick.arriving_at(Some(c)).scale, Some(2.));
+
+        let mut opened_between = zoomed(2.);
+        opened_between.step(Some(a), b, c.to_owned());
+        assert_eq!(opened_between.arriving_at(Some(c)).scale, None);
+
+        let mut opened_after = zoomed(2.);
+        opened_after.step(Some(a), a, b.to_owned());
+        assert_eq!(opened_after.arriving_at(Some(c)).scale, None);
+        assert_eq!(opened_after.arriving_at(None).scale, None);
+
+        for out in [0.5, 0.25] {
+            let mut zoom = zoomed(out);
+            zoom.step(Some(a), a, b.to_owned());
+            assert_eq!(zoom.arriving_at(Some(b)).scale, None);
+        }
+    }
+
+    #[test]
     fn crop_marquee_maps_and_crops_source_image_to_bmp() {
-        let img_bounds =
-            gpui_kit::Bounds::new(gpui_kit::point(px(100.), px(50.)), size(px(400.), px(200.)));
+        let img_bounds = gpui_kit::Bounds::new(point(px(100.), px(50.)), size(px(400.), px(200.)));
         let rect = super::map_crop_rect_to_image_pixels(
-            gpui_kit::point(px(200.), px(100.)),
-            gpui_kit::point(px(300.), px(150.)),
+            point(px(200.), px(100.)),
+            point(px(300.), px(150.)),
             img_bounds,
             (800, 400),
         )

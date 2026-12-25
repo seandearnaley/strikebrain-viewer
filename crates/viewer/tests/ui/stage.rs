@@ -9,8 +9,8 @@ use explorer::HeldNode;
 use gpui_kit::test::ElementSnapshot;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, InputEvent as _, Role, ScrollDelta, ScrollEvent,
-    TestAppContext, Window, point, px,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, InputEvent as _, Pixels, Role,
+    ScrollDelta, ScrollEvent, TestAppContext, Window, point, px,
 };
 use viewer::keys::{Refresh, SelectAllFiles};
 use viewer::{AppState, AppView, Launch, StageProbe, StageView};
@@ -287,6 +287,64 @@ fn an_image_that_cannot_be_decoded_is_unsupported(cx: &mut TestAppContext) {
     let fine = node(cx, &view, "fine.png");
     show(cx, handle, fine);
     assert_eq!(shown(cx, handle), Some(Shown::Image("fine.png".into())));
+}
+
+#[gpui_kit::test]
+fn a_photo_from_a_phone_shows_upright_with_its_size(cx: &mut TestAppContext) {
+    let pictures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-pictures");
+    let (handle, view) = open_app(cx, Launch::Folders(vec![pictures]));
+    for (name, details) in [
+        ("turned.heic", "48 × 64 · HEIC · 846 B"),
+        ("clear.avif", "64 × 48 · AVIF · 516 B"),
+    ] {
+        let photo = node(cx, &view, name);
+        show(cx, handle, photo);
+        assert_eq!(shown(cx, handle), Some(Shown::Image(name.into())));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("image-meta").label(), Some(details));
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn a_camera_raw_file_shows_its_preview_or_its_name_and_size(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let jpeg = jpeg(40, 30);
+    let mut raw = b"FUJIFILMCCD-RAW 0201".to_vec();
+    raw.resize(84, 0);
+    raw.extend(92_u32.to_be_bytes());
+    raw.extend(u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+    write(dir.path(), "empty.raf", &raw);
+    raw.extend(jpeg);
+    write(dir.path(), "shot.raf", &raw);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+
+    let shot = node(cx, &view, "shot.raf");
+    show(cx, handle, shot);
+    assert_eq!(shown(cx, handle), Some(Shown::Image("shot.raf".into())));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let details = window
+            .find("image-meta")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(details.starts_with("40 × 30 · RAF preview · "), "{details}");
+    })
+    .unwrap();
+
+    let empty = node(cx, &view, "empty.raf");
+    show(cx, handle, empty);
+    assert_eq!(
+        shown(cx, handle),
+        Some(Shown::Unsupported("empty.raf".into()))
+    );
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(window.find("stage-size").label(), Some("92 B"));
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -997,6 +1055,107 @@ fn wheel_zooms_an_open_image_and_fit_resets_it(cx: &mut TestAppContext) {
         assert_eq!(window.find("zoom-picture").bounds(), fitted);
     })
     .unwrap();
+}
+
+fn picture(cx: &mut TestAppContext, handle: AnyWindowHandle, name: &str) -> Bounds<Pixels> {
+    assert_eq!(shown(cx, handle), Some(Shown::Image(name.to_owned())));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.find("zoom-picture").bounds()
+    })
+    .expect("read the picture")
+}
+
+fn zoom_in_and_pan(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    for _ in 0..8 {
+        press(cx, handle, "secondary-=");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let middle = window.find("stage-image").bounds().center();
+        window.drag(middle, middle + point(px(-60.), px(45.)), cx);
+    })
+    .expect("drag the picture");
+}
+
+#[gpui_kit::test]
+fn stepping_between_pictures_keeps_the_zoom_and_the_place(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.png", png(640, 480));
+    write(dir.path(), "b.png", png(640, 480));
+    write(dir.path(), "c.txt", "between");
+    write(dir.path(), "d.png", png(800, 600));
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let first = node(cx, &view, "a.png");
+    show(cx, handle, first);
+    let fitted = picture(cx, handle, "a.png");
+    click(cx, handle, "stage-image");
+    press(cx, handle, "right");
+    assert_eq!(picture(cx, handle, "b.png"), fitted);
+    press(cx, handle, "left");
+    assert_eq!(picture(cx, handle, "a.png"), fitted);
+
+    zoom_in_and_pan(cx, handle);
+    let near = picture(cx, handle, "a.png");
+    assert!(near.size.width > fitted.size.width * 4.);
+    assert_ne!(near.center(), fitted.center());
+    press(cx, handle, "right");
+    assert_eq!(picture(cx, handle, "b.png"), near);
+    press(cx, handle, "up");
+    assert_eq!(picture(cx, handle, "a.png"), near);
+    press(cx, handle, "down");
+    press(cx, handle, "right");
+    assert_eq!(shown(cx, handle), Some(Shown::Code("c.txt".into())));
+    press(cx, handle, "right");
+    let larger = picture(cx, handle, "d.png");
+    let close = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.);
+    assert!(close(larger.size.width, near.size.width * 1.25));
+    let (panned, before) = (
+        larger.center() - fitted.center(),
+        near.center() - fitted.center(),
+    );
+    assert!(close(panned.x, before.x * 1.25) && close(panned.y, before.y * 1.25));
+
+    press(cx, handle, "space");
+    let presented = picture(cx, handle, "d.png");
+    assert!(close(presented.size.width, larger.size.width));
+    press(cx, handle, "left");
+    press(cx, handle, "left");
+    let presented = picture(cx, handle, "b.png");
+    assert!(close(presented.size.width, near.size.width));
+}
+
+#[gpui_kit::test]
+fn a_picture_opened_any_other_way_starts_fitted(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.png", "b.png", "c.png"] {
+        write(dir.path(), name, png(640, 480));
+    }
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let [a, b, c] = ["a.png", "b.png", "c.png"].map(|name| node(cx, &view, name));
+    show(cx, handle, a);
+    let fitted = picture(cx, handle, "a.png");
+
+    zoom_in_and_pan(cx, handle);
+    show(cx, handle, b);
+    assert_eq!(picture(cx, handle, "b.png"), fitted);
+
+    zoom_in_and_pan(cx, handle);
+    press(cx, handle, "right");
+    assert!(picture(cx, handle, "c.png").size.width > fitted.size.width);
+    show(cx, handle, b);
+    assert_eq!(picture(cx, handle, "b.png"), fitted);
+
+    zoom_in_and_pan(cx, handle);
+    click(cx, handle, "gallery-button");
+    crate::double_click(cx, handle, ("folder-entry", b.index()));
+    assert_eq!(picture(cx, handle, "b.png"), fitted);
+
+    zoom_in_and_pan(cx, handle);
+    press(cx, handle, "secondary-0");
+    press(cx, handle, "right");
+    assert_eq!(picture(cx, handle, "c.png"), fitted);
+    show(cx, handle, c);
 }
 
 #[gpui_kit::test]

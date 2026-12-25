@@ -387,7 +387,7 @@ impl MemoryFts {
             let stamp = file_stamp(&meta);
             if let Some(&(old_size, old_stamp, kind)) = disk_rows.get(rel_key)
                 && (size, stamp) == (old_size, old_stamp)
-                && meta.len() <= document_limit(kind)
+                && meta.len() <= document_limit(kind, &abs)
             {
                 self.kinds.insert(tree.hold(id), kind);
                 valid_disk.insert(rel_key.to_owned());
@@ -515,11 +515,12 @@ fn should_skip_live_media(media: MediaKind, ext: &str, live_images_scanned: &mut
     }
 }
 
-fn document_limit(media: MediaKind) -> u64 {
+fn document_limit(media: MediaKind, path: &Path) -> u64 {
     match media {
         MediaKind::Audio => crate::audio::AUDIO_FILE_LIMIT,
         MediaKind::Video => crate::video::VIDEO_FILE_LIMIT,
         MediaKind::Text => TEXT_LIMIT,
+        MediaKind::Image if crate::stage::raw::is_raw(path) => u64::MAX,
         MediaKind::Image => crate::stage::load::IMAGE_LIMIT,
     }
 }
@@ -532,7 +533,7 @@ pub(super) fn read_document(
     stamp: i64,
     cancel: &AtomicBool,
 ) -> Option<String> {
-    if u64::try_from(size).ok()? > document_limit(kind) {
+    if u64::try_from(size).ok()? > document_limit(kind, path) {
         return None;
     }
     let text = match kind {

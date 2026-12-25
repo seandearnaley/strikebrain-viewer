@@ -38,15 +38,19 @@ fn enabled(cx: &mut TestAppContext, handle: AnyWindowHandle, name: &str) -> bool
 
 /// Whether the View menu's Show Ignored is checked.
 fn show_ignored_checked(cx: &mut TestAppContext) -> bool {
+    item_checked(cx, "Show Ignored")
+}
+
+fn item_checked(cx: &mut TestAppContext, named: &str) -> bool {
     let menus = cx.update(|cx| cx.get_menus().unwrap_or_default());
     menus
         .iter()
         .flat_map(|menu| &menu.items)
         .find_map(|item| match item {
-            OwnedMenuItem::Action { name, checked, .. } if name == "Show Ignored" => Some(*checked),
+            OwnedMenuItem::Action { name, checked, .. } if name == named => Some(*checked),
             _ => None,
         })
-        .expect("the View menu has Show Ignored")
+        .expect("the menus have the item")
 }
 
 #[gpui_kit::test]
@@ -307,4 +311,23 @@ fn appearance_switches_between_system_light_and_dark_and_persists(cx: &mut TestA
         cx.update(|cx| view2.read(cx).appearance()),
         Appearance::System
     );
+}
+
+#[gpui_kit::test]
+fn the_edit_menu_selects_the_file_on_the_stage(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a"), ("b.txt", "b")]);
+    let (handle, view) = crate::open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let root = node(cx, &view, "");
+    let first = node(cx, &view, "a.txt");
+    click(cx, handle, row(root));
+    assert!(!enabled(cx, handle, "viewer::SelectFile"));
+    click(cx, handle, row(first));
+    assert!(enabled(cx, handle, "viewer::SelectFile"));
+    assert!(!item_checked(cx, "Select File"));
+    choose(cx, handle, "viewer::SelectFile");
+    assert_eq!(crate::checked(cx, &view), ["a.txt"]);
+    assert!(item_checked(cx, "Select File"));
+    choose(cx, handle, "viewer::SelectFile");
+    assert_eq!(crate::checked(cx, &view), Vec::<String>::new());
+    assert!(!item_checked(cx, "Select File"));
 }
