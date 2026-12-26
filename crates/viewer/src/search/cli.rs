@@ -597,15 +597,9 @@ fn check_disk_file_against_index(
     if ext.eq_ignore_ascii_case("svg") || is_binary_extension(ext) {
         return;
     }
-    let mut media = if ext.is_empty() {
-        None
-    } else {
-        let kind = MediaKind::from_ext(ext);
-        if !ctx.policy.includes_kind(kind) {
-            return;
-        }
-        Some(kind)
-    };
+    if !ext.is_empty() && !ctx.policy.includes_kind(MediaKind::from_ext(ext)) {
+        return;
+    }
     let Some(key) = relative_key(ctx.root, &child_path) else {
         return;
     };
@@ -615,9 +609,9 @@ fn check_disk_file_against_index(
     if !meta.file_type().is_file() {
         return;
     }
-    let all_kinds_enabled =
-        ctx.policy.images && ctx.policy.audio && ctx.policy.video && ctx.policy.text;
-    if media.is_none() && !all_kinds_enabled {
+    if ext.is_empty()
+        && !(ctx.policy.images && ctx.policy.audio && ctx.policy.video && ctx.policy.text)
+    {
         let sniffed = if child_path.is_absolute() {
             super::inventory::sniff(&child_path).unwrap_or(MediaKind::Text)
         } else {
@@ -626,7 +620,6 @@ fn check_disk_file_against_index(
         if !ctx.policy.includes_kind(sniffed) {
             return;
         }
-        media = Some(sniffed);
     }
     let Ok(size) = i64::try_from(meta.len()) else {
         return;
@@ -648,17 +641,14 @@ fn check_disk_file_against_index(
         if (size, mtime) != (fail_size, fail_mtime) {
             drift.modified_files += 1;
         }
-    } else {
-        let resolved_media = media.unwrap_or_else(|| {
-            if !ctx.media_vectors_enabled && child_path.is_absolute() {
-                super::inventory::sniff(&child_path).unwrap_or(MediaKind::Text)
-            } else {
-                MediaKind::Text
-            }
-        });
-        if resolved_media == MediaKind::Text || ctx.media_vectors_enabled {
-            drift.new_files += 1;
+    } else if !ctx.media_vectors_enabled
+        && let Some(&(checked_size, checked_mtime)) = ctx.inventory.metadata_checked.get(&key)
+    {
+        if (size, mtime) != (checked_size, checked_mtime) {
+            drift.modified_files += 1;
         }
+    } else {
+        drift.new_files += 1;
     }
 }
 
@@ -1998,7 +1988,7 @@ mod tests {
         drop(idx);
 
         let args = CliSearchArgs {
-            folders: vec![root],
+            folders: vec![root.clone()],
             kind: KindFilter::All,
             mode: SearchMode::Exact,
             sensitivity: Sensitivity::Balanced,
@@ -2012,6 +2002,31 @@ mod tests {
         assert!(no_pack.up_to_date);
         assert_eq!(no_pack.folders[0].status, FolderStatus::Indexed);
         assert_eq!(no_pack.folders[0].new_files, 0);
+
+        let unprocessed = root.join("unprocessed_prompt.png");
+        fs::write(&unprocessed, b"\x89PNG\r\n\x1a\nnew").unwrap();
+        let (new_media, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!new_media.up_to_date);
+        assert_eq!(new_media.folders[0].status, FolderStatus::Stale);
+        assert_eq!(new_media.folders[0].new_files, 1);
+        fs::remove_file(&unprocessed).unwrap();
+
+        fs::write(&photo, b"\xff\xd8\xff\xe0modified-jpeg-now-larger").unwrap();
+        let (modified_media, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!modified_media.up_to_date);
+        assert_eq!(modified_media.folders[0].status, FolderStatus::Stale);
+        assert_eq!(modified_media.folders[0].modified_files, 1);
+
+        let mut idx = crate::search::index::Index::open(&store, profile, &root).unwrap();
+        idx.index_media_metadata_only(&photo, crate::search::MediaKind::Image)
+            .unwrap();
+        drop(idx);
 
         crate::search::pack::create_sparse_installed_for(&store, profile);
         crate::search::pack::create_sparse_media_for(&store, profile);

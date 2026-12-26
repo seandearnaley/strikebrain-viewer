@@ -503,6 +503,11 @@ impl Index {
                  reason TEXT NOT NULL,
                  app_version TEXT NOT NULL
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS media_metadata_checked(
+                 path TEXT PRIMARY KEY,
+                 size INTEGER NOT NULL,
+                 mtime INTEGER NOT NULL
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
              CREATE TEMP TABLE seen(
                  path TEXT PRIMARY KEY,
@@ -628,7 +633,10 @@ impl Index {
         };
         tx.execute_batch(
             "DELETE FROM partial_text;
-             DELETE FROM failed_files WHERE path NOT IN (SELECT path FROM seen);",
+             DELETE FROM failed_files WHERE path NOT IN (SELECT path FROM seen);
+             DELETE FROM media_metadata_checked
+             WHERE path NOT IN (SELECT path FROM seen)
+                OR path IN (SELECT path FROM files);",
         )?;
         fts::reconcile_text(&tx)?;
         for key in &removed_keys {
@@ -714,16 +722,30 @@ impl Index {
         ensure!(meta.is_file(), "File is no longer a regular file");
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
+        let mut has_text = false;
         if kind == MediaKind::Image {
-            if !fts::has_current_text(&self.db, key, size, stamp, kind)? {
-                if let Some(prompt) = crate::metadata::extract_searchable_prompt_text(path) {
-                    fts::upsert_text(&self.db, key, size, stamp, kind, &prompt)?;
-                } else {
-                    fts::delete_text(&self.db, key)?;
-                }
+            if fts::has_current_text(&self.db, key, size, stamp, kind)? {
+                has_text = true;
+            } else if let Some(prompt) = crate::metadata::extract_searchable_prompt_text(path) {
+                fts::upsert_text(&self.db, key, size, stamp, kind, &prompt)?;
+                has_text = true;
+            } else {
+                fts::delete_text(&self.db, key)?;
             }
         } else {
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+            has_text = fts::has_current_text(&self.db, key, size, stamp, kind)?;
+        }
+        if has_text {
+            self.db
+                .prepare_cached("DELETE FROM media_metadata_checked WHERE path = ?1")?
+                .execute([key])?;
+        } else {
+            self.db
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO media_metadata_checked(path, size, mtime) VALUES(?1, ?2, ?3)",
+                )?
+                .execute(params![key, size, stamp])?;
         }
         self.db
             .prepare_cached(
@@ -952,6 +974,9 @@ impl Index {
         self.db
             .prepare_cached("DELETE FROM text_docs WHERE path=?1 AND (size!=?2 OR mtime!=?3)")?
             .execute(params![key, size, stamp])?;
+        self.db
+            .prepare_cached("DELETE FROM media_metadata_checked WHERE path = ?1")?
+            .execute([key])?;
         self.db
             .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
             .execute([key])?;
@@ -1197,6 +1222,9 @@ impl Index {
         // Its place in every Atlas scope was for what the file held before.
         self.db
             .prepare_cached("DELETE FROM failed_files WHERE path = ?")?
+            .execute([key])?;
+        self.db
+            .prepare_cached("DELETE FROM media_metadata_checked WHERE path = ?")?
             .execute([key])?;
         self.db
             .prepare_cached("DELETE FROM atlas_coords WHERE path = ?")?
@@ -1500,6 +1528,7 @@ pub(super) struct ScopeIndexInventory {
     pub files: HashMap<String, (i64, i64, MediaKind)>,
     pub text_docs: HashMap<String, (i64, i64, MediaKind)>,
     pub failed_files: HashMap<String, (i64, i64)>,
+    pub metadata_checked: HashMap<String, (i64, i64)>,
 }
 
 pub(super) fn open_cli_reader(
@@ -1575,6 +1604,7 @@ pub(super) fn index_scope_inventory(
     let mut files = HashMap::new();
     let mut text_docs = HashMap::new();
     let mut failed_files = HashMap::new();
+    let mut metadata_checked = HashMap::new();
     let query_media =
         |table: &str, out: &mut HashMap<String, (i64, i64, MediaKind)>| -> Result<()> {
             if !db.table_exists(None, table)? {
@@ -1601,27 +1631,34 @@ pub(super) fn index_scope_inventory(
             }
             Ok(())
         };
-    query_media("files", &mut files)?;
-    query_media("text_docs", &mut text_docs)?;
-    if db.table_exists(None, "failed_files")? {
+    let query_stamps = |table: &str, out: &mut HashMap<String, (i64, i64)>| -> Result<()> {
+        if !db.table_exists(None, table)? {
+            return Ok(());
+        }
         let mut stmt;
         let mut rows = if let Some((lo, hi)) = &bounds {
-            stmt = db.prepare(
-                "SELECT path, size, mtime FROM failed_files WHERE path >= ?1 AND path < ?2",
-            )?;
+            stmt = db.prepare(&format!(
+                "SELECT path, size, mtime FROM {table} WHERE path >= ?1 AND path < ?2"
+            ))?;
             stmt.query(params![lo, hi])?
         } else {
-            stmt = db.prepare("SELECT path, size, mtime FROM failed_files")?;
+            stmt = db.prepare(&format!("SELECT path, size, mtime FROM {table}"))?;
             stmt.query([])?
         };
         while let Some(row) = rows.next()? {
-            failed_files.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+            out.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
         }
-    }
+        Ok(())
+    };
+    query_media("files", &mut files)?;
+    query_media("text_docs", &mut text_docs)?;
+    query_stamps("failed_files", &mut failed_files)?;
+    query_stamps("media_metadata_checked", &mut metadata_checked)?;
     Ok(ScopeIndexInventory {
         files,
         text_docs,
         failed_files,
+        metadata_checked,
     })
 }
 
