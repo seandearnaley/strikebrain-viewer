@@ -1457,7 +1457,6 @@ pub(crate) fn open_inspector(
         let body = body.clone();
         let copy_button = copy_button.clone();
         let done = Button::new("mermaid-inspector-done")
-            .primary()
             .small()
             .label("Done")
             .on_click(|_, window, cx| window.close_dialog(cx));

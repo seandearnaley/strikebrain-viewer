@@ -787,6 +787,7 @@ pub(super) fn zoom_buttons(
         let set = set.clone();
         Button::new(id)
             .label(label)
+            .font_features(TABULAR_FIGURES.clone())
             .small()
             .compact()
             .ghost()

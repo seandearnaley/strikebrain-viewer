@@ -9,10 +9,12 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex,
 };
 use gpui_kit::{
-    App, ClickEvent, InteractiveElement as _, IntoElement, ParentElement as _, Rems, RenderOnce,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    div,
+    App, ClickEvent, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Rems,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, div,
 };
+
+use crate::theme::TABULAR_FIGURES;
 
 type ActionHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -82,20 +84,31 @@ impl RenderOnce for SelectionBar {
                     .aria_label(text.clone())
                     .occlude()
                     .h_8()
-                    .pl_3()
+                    .max_w(gpui_kit::relative(0.96))
+                    .pl_2()
                     .pr_1()
-                    .gap_1()
+                    .gap_0p5()
+                    .items_center()
                     .rounded(theme.radius_lg)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.popover)
                     .text_color(theme.popover_foreground)
                     .shadow_md()
-                    .child(div().pr_1().text_sm().child(text))
+                    .child(
+                        div()
+                            .pr_0p5()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_features(TABULAR_FIGURES.clone())
+                            .whitespace_nowrap()
+                            .child(text),
+                    )
                     .children(can_compare.then(|| {
                         Button::new("selection-compare")
                             .ghost()
                             .xsmall()
+                            .compact()
                             .icon(Icon::new(Icons::Columns2).text_color(theme.muted_foreground))
                             .tooltip("Compare")
                             .accessibility_label("Compare")
@@ -105,6 +118,7 @@ impl RenderOnce for SelectionBar {
                         Button::new("selection-copy")
                             .ghost()
                             .xsmall()
+                            .compact()
                             .icon(Icon::new(Icons::Copy).text_color(theme.muted_foreground))
                             .tooltip("Copy")
                             .accessibility_label("Copy")
@@ -114,6 +128,7 @@ impl RenderOnce for SelectionBar {
                         Button::new("selection-move")
                             .ghost()
                             .xsmall()
+                            .compact()
                             .disabled(!self.can_mutate)
                             .icon(Icon::new(Icons::FolderInput).text_color(theme.muted_foreground))
                             .tooltip("Move to…")
@@ -124,6 +139,7 @@ impl RenderOnce for SelectionBar {
                         Button::new("selection-trash")
                             .ghost()
                             .xsmall()
+                            .compact()
                             .disabled(!self.can_mutate)
                             .icon(Icon::new(Icons::Trash).text_color(theme.danger))
                             .tooltip("Move to Trash")
@@ -134,6 +150,7 @@ impl RenderOnce for SelectionBar {
                         Button::new("clear-selection")
                             .ghost()
                             .xsmall()
+                            .compact()
                             .icon(IconName::Close)
                             .tooltip("Clear")
                             .accessibility_label("Clear")

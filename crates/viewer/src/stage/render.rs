@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::audio::format_duration_ms;
+use crate::explorer_panel::grouped;
 use crate::keys::{
     ATLAS, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION,
@@ -155,7 +156,7 @@ impl Stage {
                 self.wrap_with_text_heatmap(inner, cx)
             }
             Content::Table(file) => {
-                let inner = self.table.render(file.name.clone());
+                let inner = self.table.render(file.name.clone(), self.find.is_open());
                 self.wrap_with_text_heatmap(inner, cx)
             }
             Content::Mermaid(_) => self.mermaid_file.clone().into_any_element(),
@@ -183,6 +184,8 @@ impl Stage {
                 .test_support()
                 .role(Role::Label)
                 .aria_label(text.clone())
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .font_family(theme.mono_font_family.clone())
                 .font_features(TABULAR_FIGURES.clone())
                 .text_xs()
@@ -211,11 +214,13 @@ impl Stage {
             .h_8()
             .w_full()
             .gap_2()
-            .child(h_flex().flex_1().justify_end().children(back))
+            .child(h_flex().flex_1().min_w_0().justify_end().children(back))
             .children(position)
             .child(
                 h_flex()
                     .flex_1()
+                    .min_w_0()
+                    .items_center()
                     .gap_1()
                     .children(
                         self.asked
@@ -239,7 +244,8 @@ impl Stage {
         let status = self
             .pdf_status
             .filter(|_| matches!(self.content, Content::Pdf(_)))?;
-        let page: SharedString = format!("Page {} of {}", status.page, status.pages).into();
+        let page: SharedString =
+            format!("Page {} of {}", grouped(status.page), grouped(status.pages)).into();
         let set = |stage: &mut Self, scale, cx: &mut Context<Self>| {
             stage.pdf.update(cx, |pdf, cx| pdf.set_scale(scale, cx));
         };
@@ -247,14 +253,17 @@ impl Stage {
         Some(
             h_flex()
                 .ml_auto()
+                .flex_shrink_0()
                 .pr_2()
                 .gap_3()
+                .items_center()
                 .child(
                     div()
                         .id("stage-pdf-page")
                         .test_support()
                         .role(Role::Label)
                         .aria_label(page.clone())
+                        .whitespace_nowrap()
                         .font_features(TABULAR_FIGURES.clone())
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
@@ -279,6 +288,7 @@ impl Stage {
                 .test_support()
                 .role(Role::Label)
                 .aria_label(size.clone())
+                .whitespace_nowrap()
                 .font_features(TABULAR_FIGURES.clone())
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
@@ -298,13 +308,20 @@ impl Stage {
                 })
         };
         Some(
-            h_flex().ml_auto().pr_2().gap_3().children(size).child(
-                ButtonGroup::new("stage-table-switch")
-                    .xsmall()
-                    .compact()
-                    .child(button("stage-as-table", "Table", as_table))
-                    .child(button("stage-as-text", "Text", !as_table)),
-            ),
+            h_flex()
+                .ml_auto()
+                .flex_shrink_0()
+                .pr_2()
+                .gap_3()
+                .items_center()
+                .children(size)
+                .child(
+                    ButtonGroup::new("stage-table-switch")
+                        .xsmall()
+                        .compact()
+                        .child(button("stage-as-table", "Table", as_table))
+                        .child(button("stage-as-text", "Text", !as_table)),
+                ),
         )
     }
 
@@ -381,6 +398,7 @@ impl Stage {
                     .test_support()
                     .role(Role::Label)
                     .aria_label(label.clone())
+                    .whitespace_nowrap()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(label)
@@ -404,6 +422,7 @@ impl Stage {
         Some(
             h_flex()
                 .ml_auto()
+                .flex_shrink_0()
                 .pr_2()
                 .gap_3()
                 .items_center()
