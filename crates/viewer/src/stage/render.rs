@@ -81,6 +81,7 @@ impl Stage {
                 let inner = self.table.render(file.name.clone());
                 self.wrap_with_text_heatmap(inner, cx)
             }
+            Content::Mermaid(_) => self.mermaid_file.clone().into_any_element(),
             Content::Pdf(_) => self.pdf.clone().into_any_element(),
             Content::Unsupported { name, size, why } => {
                 unsupported(name.clone(), *size, *why, cx.theme().muted_foreground)
@@ -148,6 +149,7 @@ impl Stage {
                         row.child(following_button(cx))
                     })
                     .children(self.render_table_switch(cx))
+                    .children(self.render_mermaid_switch(cx))
                     .children(self.render_pdf_controls(window, cx)),
             )
     }
@@ -225,6 +227,45 @@ impl Stage {
                     .compact()
                     .child(button("stage-as-table", "Table", as_table))
                     .child(button("stage-as-text", "Text", !as_table)),
+            ),
+        )
+    }
+
+    fn render_mermaid_switch(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let as_diagram = self.shows_mermaid()?;
+        let family = as_diagram
+            .then(|| self.mermaid_file.read(cx).family_label())
+            .flatten()
+            .map(|label| {
+                div()
+                    .id("stage-mermaid-family")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(label.clone())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label)
+            });
+        let button = |id, label: &'static str, selected| {
+            let stage = self.focus_handle.clone();
+            Button::new(id)
+                .label(label)
+                .tooltip(format!("{label} (T)"))
+                .accessibility_label(label)
+                .selected(selected)
+                .when(!selected, |button| {
+                    button.on_click(move |_, window, cx| {
+                        stage.dispatch_action(&ToggleTable, window, cx);
+                    })
+                })
+        };
+        Some(
+            h_flex().ml_auto().pr_2().gap_3().children(family).child(
+                ButtonGroup::new("stage-mermaid-switch")
+                    .xsmall()
+                    .compact()
+                    .child(button("stage-as-mermaid", "Diagram", as_diagram))
+                    .child(button("stage-as-mermaid-source", "Source", !as_diagram)),
             ),
         )
     }

@@ -141,6 +141,8 @@ Audio files can be up to 256 MiB and videos (including their soundtracks) up to 
 
 **Tables** (CSV, TSV) open as a read-only table with the header row in place. **T** switches between the table and the plain text, and ⌘C copies the selected cell. A file that does not parse as a table opens as text.
 
+**Mermaid diagrams** render natively in Rust without a browser runtime, both inline inside Markdown ```` ```mermaid ```` fences and as standalone `.mmd` or `.mermaid` files. Inline cards offer **Source** / **Diagram**, **Copy**, and **Expand** (scroll to zoom, drag to pan). Standalone files open as a zoomable diagram with Gallery thumbnails and QuickView support; **T** switches between the diagram and its source, and invalid syntax falls back to the source with the error.
+
 **PDFs** show their pages in one column, with the page's number under them, and their first page as the thumbnail. In a presentation, ↑ and ↓ turn the pages. Links to pages, to the web and to local files work. The app does not search or select a PDF's text, fill in forms, or open a PDF that needs a password.
 
 PDFs, tables, HEIC, AVIF and camera RAW are newer than version 0.11.0.
@@ -164,7 +166,7 @@ On Windows and Linux, read Ctrl for ⌘ and Alt for ⌥, except where a row says
 | ⌘[ ⌘] | Back, Forward | Alt+← Alt+→ |
 | ⌃⌘S | Hide or show the sidebar | Ctrl+B |
 | ⌃⌘F | Fullscreen, or back | F11 |
-| ⌘= ⌘- ⌘0 | Zoom an image, a PDF or the Atlas in, out, or to fit | |
+| ⌘= ⌘- ⌘0 | Zoom an image, a Mermaid diagram, a PDF or the Atlas in, out, or to fit | |
 | ⌘R | Refresh | |
 | ⇧⌘. | Show or hide ignored files | |
 | ⇧⌘R | Reveal in Finder, or the system's file manager | |
@@ -193,7 +195,7 @@ On Windows and Linux, read Ctrl for ⌘ and Alt for ⌥, except where a row says
 | Space | Check or uncheck | Present from this tile | Play or pause, otherwise present | Next file |
 | Enter | Open | Open | Play or pause, otherwise present | |
 | X | | | Select or deselect the file | The same |
-| T | | | Show a CSV or TSV file as a table or as text | The same |
+| T | | | Show a CSV/TSV file as a table or text, or a Mermaid file as a diagram or source | The same |
 | Esc | Clear the filter | Back to the sidebar | Back to the folder or gallery | Leave |
 | Home, End | First or last row | First or last tile | Top or bottom of the text or PDF | The same |
 | Page Up, Page Down | A screen of rows | A screen of rows | A screen of text or a PDF | The same, or turn a PDF's pages |

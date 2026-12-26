@@ -86,7 +86,7 @@ impl Stage {
             && self.asked.folder.is_none()
             && matches!(
                 self.content,
-                Content::Code(_) | Content::Table(_) | Content::Markdown(_)
+                Content::Code(_) | Content::Table(_) | Content::Mermaid(_) | Content::Markdown(_)
             )
     }
 
@@ -94,6 +94,9 @@ impl Stage {
     pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_find_in_file() {
             return;
+        }
+        if matches!(self.content, Content::Mermaid(_)) {
+            let _ = self.switch_mermaid_to_source(window, cx);
         }
         self.find.open = true;
         self.find.jump_highlight = false;
@@ -155,6 +158,7 @@ impl Stage {
             | Content::Image(..)
             | Content::Audio(_)
             | Content::Video(_)
+            | Content::Mermaid(_)
             | Content::Pdf(_)
             | Content::Unsupported { .. } => {}
         }
@@ -267,6 +271,7 @@ impl Stage {
             | Content::Image(..)
             | Content::Audio(_)
             | Content::Video(_)
+            | Content::Mermaid(_)
             | Content::Pdf(_)
             | Content::Unsupported { .. } => {}
         }
@@ -295,6 +300,7 @@ impl Stage {
             | Content::Image(..)
             | Content::Audio(_)
             | Content::Video(_)
+            | Content::Mermaid(_)
             | Content::Pdf(_)
             | Content::Unsupported { .. } => (0, 0),
         }
@@ -323,6 +329,11 @@ impl Stage {
                             this.text_views.select_code_range(range, cx);
                         }
                     });
+                }
+            }
+            Content::Mermaid(file) if file.path.as_ref() == pending.path.as_path() => {
+                if self.switch_mermaid_to_source(window, cx) {
+                    self.reveal_match(window, cx);
                 }
             }
             Content::Table(file) if file.path.as_ref() == pending.path.as_path() => {
