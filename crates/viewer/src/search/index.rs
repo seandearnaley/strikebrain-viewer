@@ -2,7 +2,9 @@
 //! vectors and identifying metadata commit together, including on pause.
 mod related;
 use std::collections::HashMap;
-use std::fs::{self, File, Metadata};
+use std::collections::hash_map::RandomState;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1355,22 +1357,50 @@ fn sqlite_immutable_uri(path: &Path) -> Result<String> {
     Ok(uri.into())
 }
 
-fn open_temp_wal_snapshot(path: &Path, wal_path: &Path) -> Result<ReadOnlyDb> {
-    let seq = READONLY_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_dir = std::env::temp_dir().join(format!(
-        "strikebrain-viewer-ro-{}-{seq}",
-        std::process::id()
-    ));
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+pub(super) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = READONLY_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u64(seq);
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u32(pid);
+        let candidate = base.join(format!(
+            "{prefix}-{pid}-{:016x}{:016x}",
+            h1.finish(),
+            h2.finish()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    anyhow::bail!("Could not allocate exclusive temporary directory")
+}
+
+fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
+    let (mut reader, _) = open_regular(src)?.context("Expected regular SQLite index file")?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&temp_dir)?;
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut writer = opts.open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    Ok(())
+}
+
+fn open_temp_wal_snapshot(path: &Path, wal_path: &Path) -> Result<ReadOnlyDb> {
+    let temp_dir = create_private_temp_dir("strikebrain-viewer-ro")?;
     let copy_db = temp_dir.join("index.sqlite");
     let copy_wal = sqlite_sidecar_path(&copy_db, "-wal");
     let opened = (|| -> Result<Connection> {
-        fs::copy(path, &copy_db)?;
-        fs::copy(wal_path, &copy_wal)?;
+        copy_private_file(path, &copy_db)?;
+        copy_private_file(wal_path, &copy_wal)?;
         let db = Connection::open_with_flags(&copy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
         Ok(db)

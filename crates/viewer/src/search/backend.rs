@@ -120,18 +120,7 @@ pub(super) fn encode_query_read_only(
     settings: SearchSettings,
     query: &str,
 ) -> Result<Vec<f32>> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let key_dir = std::env::temp_dir().join(format!(
-        "strikebrain-viewer-cli-{}-{nonce:x}",
-        std::process::id()
-    ));
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&key_dir)?;
+    let key_dir = super::index::create_private_temp_dir("strikebrain-viewer-cli")?;
     let result = (|| {
         let mut backend = llama::LlamaBackend::load_read_only(store, settings, key_dir.clone())?;
         backend.encode_query(query)
