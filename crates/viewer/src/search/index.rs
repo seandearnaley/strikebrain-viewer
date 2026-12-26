@@ -81,7 +81,7 @@ impl CheckPolicy {
         i64::try_from(tokens).ok()
     }
 
-    fn accepts(self, kind: MediaKind, stored: EncodedAs) -> bool {
+    pub(super) fn accepts(self, kind: MediaKind, stored: EncodedAs) -> bool {
         let wants_soundtrack = kind == MediaKind::Video && self.media_vectors_enabled;
         stored.media_kind == kind as i64
             && stored.vision_tokens == self.vision_tokens_for(kind)
@@ -1533,8 +1533,15 @@ fn open_temp_snapshot_inner(path: &Path, mut before_wal_copy: impl FnMut()) -> R
     })
 }
 
+pub(super) struct ScopeFileRecord {
+    pub size: i64,
+    pub mtime: i64,
+    pub kind: MediaKind,
+    pub encoded_as: EncodedAs,
+}
+
 pub(super) struct ScopeIndexInventory {
-    pub files: HashMap<String, (i64, i64, MediaKind)>,
+    pub files: HashMap<String, ScopeFileRecord>,
     pub text_docs: HashMap<String, (i64, i64, MediaKind)>,
     pub failed_files: HashMap<String, (i64, i64)>,
     pub metadata_checked: HashMap<String, (i64, i64)>,
@@ -1604,53 +1611,76 @@ fn scope_bounds(root: &Path, scope: &Path) -> Result<Option<(String, String)>> {
     )))
 }
 
-pub(super) fn index_scope_inventory(
+fn query_scope_files(
     db: &Connection,
-    root: &Path,
-    scope: &Path,
-) -> Result<ScopeIndexInventory> {
-    index_scope_inventory_with_ffmpeg(db, root, scope, crate::video::ffmpeg_stamp())
+    bounds: Option<&(String, String)>,
+) -> Result<HashMap<String, ScopeFileRecord>> {
+    let mut files = HashMap::new();
+    if !db.table_exists(None, "files")? {
+        return Ok(files);
+    }
+    let mut stmt;
+    let mut rows = if let Some((lo, hi)) = bounds {
+        stmt = db.prepare(
+            "SELECT path, size, mtime, media_kind, audio_vec, vision_tokens FROM files WHERE path >= ?1 AND path < ?2",
+        )?;
+        stmt.query(params![lo, hi])?
+    } else {
+        stmt = db
+            .prepare("SELECT path, size, mtime, media_kind, audio_vec, vision_tokens FROM files")?;
+        stmt.query([])?
+    };
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let media_kind: i64 = row.get(3)?;
+        let kind = MediaKind::from_db(media_kind)?;
+        files.insert(
+            path,
+            ScopeFileRecord {
+                size: row.get(1)?,
+                mtime: row.get(2)?,
+                kind,
+                encoded_as: EncodedAs {
+                    media_kind,
+                    soundtrack: Soundtrack::from_db(row.get(4)?),
+                    vision_tokens: row.get(5)?,
+                },
+            },
+        );
+    }
+    Ok(files)
 }
 
-fn index_scope_inventory_with_ffmpeg(
+pub(super) fn index_scope_inventory(
     db: &Connection,
     root: &Path,
     scope: &Path,
     ffmpeg_stamp: Option<(u64, i64)>,
 ) -> Result<ScopeIndexInventory> {
     let bounds = scope_bounds(root, scope)?;
-    let mut files = HashMap::new();
+    let files = query_scope_files(db, bounds.as_ref())?;
     let mut text_docs = HashMap::new();
     let mut failed_files = HashMap::new();
     let mut metadata_checked = HashMap::new();
-    let query_media =
-        |table: &str, out: &mut HashMap<String, (i64, i64, MediaKind)>| -> Result<()> {
-            if !db.table_exists(None, table)? {
-                return Ok(());
-            }
-            let mut stmt;
-            let mut rows = if let Some((lo, hi)) = &bounds {
-                stmt = db.prepare(&format!(
-                "SELECT path, size, mtime, media_kind FROM {table} WHERE path >= ?1 AND path < ?2"
-            ))?;
-                stmt.query(params![lo, hi])?
-            } else {
-                stmt = db.prepare(&format!(
-                    "SELECT path, size, mtime, media_kind FROM {table}"
-                ))?;
-                stmt.query([])?
-            };
-            while let Some(row) = rows.next()? {
-                let path: String = row.get(0)?;
-                let size: i64 = row.get(1)?;
-                let mtime: i64 = row.get(2)?;
-                let kind = MediaKind::from_db(row.get(3)?)?;
-                out.insert(path, (size, mtime, kind));
-            }
-            Ok(())
+    if db.table_exists(None, "text_docs")? {
+        let mut stmt;
+        let mut rows = if let Some((lo, hi)) = &bounds {
+            stmt = db.prepare(
+                "SELECT path, size, mtime, media_kind FROM text_docs WHERE path >= ?1 AND path < ?2",
+            )?;
+            stmt.query(params![lo, hi])?
+        } else {
+            stmt = db.prepare("SELECT path, size, mtime, media_kind FROM text_docs")?;
+            stmt.query([])?
         };
-    query_media("files", &mut files)?;
-    query_media("text_docs", &mut text_docs)?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            let mtime: i64 = row.get(2)?;
+            let kind = MediaKind::from_db(row.get(3)?)?;
+            text_docs.insert(path, (size, mtime, kind));
+        }
+    }
     if db.table_exists(None, "failed_files")? {
         let video_ver = failure_version(MediaKind::Video, ffmpeg_stamp);
         let mut stmt;
@@ -3350,7 +3380,7 @@ mod library_tests {
         .unwrap();
         assert_eq!(hook_runs, 1);
         assert!(!wal_path.exists());
-        let inventory = index_scope_inventory(&snapshot, &root, &root).unwrap();
+        let inventory = index_scope_inventory(&snapshot, &root, &root, None).unwrap();
         assert!(inventory.text_docs.contains_key("note.txt"));
     }
 
@@ -3381,14 +3411,13 @@ mod library_tests {
             )
             .unwrap();
 
-        let without_ffmpeg = index_scope_inventory_with_ffmpeg(&db.db, &root, &root, None).unwrap();
+        let without_ffmpeg = index_scope_inventory(&db.db, &root, &root, None).unwrap();
         assert!(without_ffmpeg.failed_files.contains_key("corrupt.png"));
         assert!(!without_ffmpeg.failed_files.contains_key("legacy.png"));
         assert!(without_ffmpeg.failed_files.contains_key("clip.mp4"));
 
         let with_ffmpeg =
-            index_scope_inventory_with_ffmpeg(&db.db, &root, &root, Some((1024, 1_700_000_000)))
-                .unwrap();
+            index_scope_inventory(&db.db, &root, &root, Some((1024, 1_700_000_000))).unwrap();
         assert!(with_ffmpeg.failed_files.contains_key("corrupt.png"));
         assert!(!with_ffmpeg.failed_files.contains_key("legacy.png"));
         assert!(!with_ffmpeg.failed_files.contains_key("clip.mp4"));

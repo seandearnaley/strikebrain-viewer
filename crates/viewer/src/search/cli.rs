@@ -146,7 +146,7 @@ struct SearchRuntime<'a> {
     compute: ComputeMode,
     vision_detail: VisionDetail,
     show_ignored: bool,
-    media_vectors_enabled: bool,
+    check_policy: index::CheckPolicy,
     policies: &'a BTreeMap<PathBuf, FolderIndexPolicy>,
 }
 
@@ -344,16 +344,27 @@ where
 {
     let profile = super::resolve_profile(store, saved.and_then(|s| s.model_profile));
     let empty_policies = BTreeMap::new();
+    let compute = saved.map_or(ComputeMode::Auto, |s| s.compute_mode);
+    let vision_detail = saved.map_or(VisionDetail::default(), |s| s.vision_detail);
     let media_enabled = saved.is_none_or(|s| s.media_indexing.is_enabled());
     let media_vectors_enabled =
         media_enabled && store.is_some_and(|s| super::pack::media_installed_for(s, profile));
+    let check_policy = index::CheckPolicy::from_settings(
+        SearchSettings {
+            profile,
+            compute,
+            media_enabled,
+            vision_detail,
+        },
+        media_vectors_enabled,
+    );
     let runtime = SearchRuntime {
         store,
         profile,
-        compute: saved.map_or(ComputeMode::Auto, |s| s.compute_mode),
-        vision_detail: saved.map_or(VisionDetail::default(), |s| s.vision_detail),
+        compute,
+        vision_detail,
         show_ignored: saved.is_some_and(|s| s.view.show_ignored),
-        media_vectors_enabled,
+        check_policy,
         policies: saved.map_or(&empty_policies, |s| &s.folder_index_policies),
     };
     let (targets, mut preopened) = resolve_target_folders(args, store, profile, saved);
@@ -548,7 +559,8 @@ fn inspect_target_folder(
             FolderStatus::NotIndexed,
         )));
     };
-    let inventory = index::index_scope_inventory(&db, &root, scope)?;
+    let inventory =
+        index::index_scope_inventory(&db, &root, scope, runtime.check_policy.ffmpeg_stamp)?;
     let policy = runtime.policies.get(&root).cloned().unwrap_or_default();
     let scope_inspection =
         compare_index_with_disk(scope, &root, db, store, runtime, &policy, inventory)?;
@@ -584,7 +596,7 @@ struct DiskDrift {
 struct DiskCheckContext<'a> {
     root: &'a Path,
     policy: &'a FolderIndexPolicy,
-    media_vectors_enabled: bool,
+    check_policy: index::CheckPolicy,
     inventory: &'a ScopeIndexInventory,
 }
 
@@ -600,10 +612,17 @@ fn check_indexed_rows(
     let file_row = ctx.inventory.files.get(key);
     let text_row = ctx.inventory.text_docs.get(key);
     let failed_row = ctx.inventory.failed_files.get(key);
-    let stale_file = file_row.is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
+    let stale_file = file_row.is_some_and(|row| {
+        (size, mtime) != (row.size, row.mtime)
+            || (require_media_vectors
+                && ctx.check_policy.media_vectors_enabled
+                && row.kind != MediaKind::Text
+                && !ctx.check_policy.accepts(row.kind, row.encoded_as)
+                && failed_row.is_none_or(|&(fs, fm)| (size, mtime) != (fs, fm)))
+    });
     let stale_text = text_row.is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
     let missing_media_vectors = require_media_vectors
-        && ctx.media_vectors_enabled
+        && ctx.check_policy.media_vectors_enabled
         && file_row.is_none()
         && text_row.is_some_and(|&(_, _, kind)| kind != MediaKind::Text)
         && failed_row.is_none_or(|&(fs, fm)| (size, mtime) != (fs, fm));
@@ -661,7 +680,7 @@ fn check_disk_file_against_index(
         if (size, mtime) != (fail_size, fail_mtime) {
             drift.modified_files += 1;
         }
-    } else if !ctx.media_vectors_enabled
+    } else if !ctx.check_policy.media_vectors_enabled
         && let Some(&(checked_size, checked_mtime)) = ctx.inventory.metadata_checked.get(&key)
     {
         if (size, mtime) != (checked_size, checked_mtime) {
@@ -720,9 +739,11 @@ fn check_unvisited_indexed_key(
     };
     let policy_wants_kind = ctx
         .inventory
-        .text_docs
+        .files
         .get(key)
-        .is_some_and(|&(_, _, kind)| ctx.policy.includes_kind(kind));
+        .map(|row| row.kind)
+        .or_else(|| ctx.inventory.text_docs.get(key).map(|&(_, _, kind)| kind))
+        .is_some_and(|kind| ctx.policy.includes_kind(kind));
     let require_media_vectors =
         policy_wants_kind && !is_scope_excluded(ctx.root, &abs_path, ctx.policy);
     check_indexed_rows(
@@ -800,7 +821,7 @@ fn compare_index_with_disk(
     let check_ctx = DiskCheckContext {
         root,
         policy,
-        media_vectors_enabled: runtime.media_vectors_enabled,
+        check_policy: runtime.check_policy,
         inventory: &inventory,
     };
 
@@ -1056,11 +1077,18 @@ fn rank_indexed_filenames(
     let mut seen = HashSet::new();
     let mut hits = Vec::new();
     for scope in inspected {
-        for (rel, &(size, mtime, media_kind)) in scope
+        for (rel, (size, mtime, media_kind)) in scope
             .inventory
             .files
             .iter()
-            .chain(scope.inventory.text_docs.iter())
+            .map(|(rel, row)| (rel, (row.size, row.mtime, row.kind)))
+            .chain(
+                scope
+                    .inventory
+                    .text_docs
+                    .iter()
+                    .map(|(rel, &entry)| (rel, entry)),
+            )
         {
             let full_path = scope.root.join(rel);
             if missing_paths.contains(&full_path) || !seen.insert(full_path.clone()) {
@@ -2199,5 +2227,53 @@ mod tests {
         assert_eq!(failed_recorded.folders[0].status, FolderStatus::Indexed);
         assert_eq!(failed_recorded.folders[0].new_files, 0);
         assert_eq!(failed_recorded.folders[0].failed_files, 1);
+    }
+
+    #[test]
+    fn vision_detail_change_marks_existing_image_vectors_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("studio");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+
+        let profile = crate::search::resolve_profile(Some(&store), None);
+        crate::search::pack::create_sparse_installed_for(&store, profile);
+        crate::search::pack::create_sparse_media_for(&store, profile);
+
+        let photo = root.join("sneakers.jpg");
+        fs::write(&photo, b"\xff\xd8\xff\xe0photo").unwrap();
+        seed_vectors_for_test(&store, &root, &[(&photo, unit_vec(0), Vec::new())]).unwrap();
+
+        let args = CliSearchArgs {
+            folders: vec![root],
+            kind: KindFilter::Images,
+            mode: SearchMode::Hybrid,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "sneakers".to_owned(),
+        };
+        let (balanced, code) =
+            execute_cli_search(&args, Some(&store), None, |_, _, _| Ok(unit_vec(0)));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(balanced.up_to_date);
+        assert_eq!(balanced.folders[0].status, FolderStatus::Indexed);
+        assert_eq!(balanced.results.len(), 1);
+        assert!(!balanced.results[0].stale);
+
+        let detailed_saved = crate::persist::Saved {
+            vision_detail: crate::search::pack::VisionDetail::Detailed,
+            ..crate::persist::Saved::default()
+        };
+        let (detailed, code) =
+            execute_cli_search(&args, Some(&store), Some(&detailed_saved), |_, _, _| {
+                Ok(unit_vec(0))
+            });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!detailed.up_to_date);
+        assert_eq!(detailed.folders[0].status, FolderStatus::Stale);
+        assert_eq!(detailed.folders[0].modified_files, 1);
+        assert_eq!(detailed.results.len(), 1);
+        assert!(detailed.results[0].stale);
     }
 }
