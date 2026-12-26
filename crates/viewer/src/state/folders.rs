@@ -289,6 +289,33 @@ pub(super) enum ResolvedKind {
 }
 
 impl AppState {
+    pub(crate) fn for_quick_file(tree: &explorer::Tree, cx: &mut Context<Self>) -> Self {
+        let path = tree.root_path().to_path_buf();
+        let mut state =
+            Self::with_options(super::Launch::Empty, super::StateOptions::default(), cx);
+        let place = state.places.add_last();
+        let key = state.next_key;
+        state.next_key += 1;
+        let mut folder = Folder::new(key, path, None, place);
+        folder.file = true;
+        folder.shown = true;
+        state.folders.push(folder);
+        let mut explorer = Explorer::empty();
+        let _added = explorer
+            .add_folder(tree, 0, None)
+            .expect("a single-file tree fits in an empty explorer");
+        let top = explorer
+            .tree()
+            .folders()
+            .next()
+            .map(|id| explorer.tree().hold(id));
+        state.explorer = Some(explorer);
+        state.focus = top;
+        state.current = top;
+        state.view = super::StageView::File;
+        state
+    }
+
     /// Shows the system folder picker and adds the folders chosen.
     pub fn prompt_for_folders(cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {

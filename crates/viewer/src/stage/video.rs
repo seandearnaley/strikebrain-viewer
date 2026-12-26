@@ -48,6 +48,7 @@ pub(super) struct VideoProbe {
 pub(crate) struct VideoView {
     state: Entity<AppState>,
     engine: AudioEngine,
+    quick_view: bool,
     path: Option<Arc<Path>>,
     name: SharedString,
     file_size: u64,
@@ -72,6 +73,7 @@ impl VideoView {
         state: Entity<AppState>,
         engine: AudioEngine,
         volume: Entity<SliderState>,
+        quick_view: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let volume_sub = cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
@@ -91,6 +93,7 @@ impl VideoView {
         Self {
             state,
             engine,
+            quick_view,
             path: None,
             name: SharedString::default(),
             file_size: 0,
@@ -621,14 +624,16 @@ impl Render for VideoView {
         } else {
             AssetIcon::Play
         };
+        let play_tip = match (playing, self.quick_view) {
+            (true, true) => "Pause",
+            (false, true) => "Play",
+            (true, false) => "Pause (Space)",
+            (false, false) => "Play (Space)",
+        };
         let play_btn = Button::new("video-play-toggle")
             .icon(Icon::new(play_icon))
             .primary()
-            .tooltip(if playing {
-                "Pause (Space)"
-            } else {
-                "Play (Space)"
-            })
+            .tooltip(play_tip)
             .accessibility_label(if playing { "Pause" } else { "Play" })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)));
 
@@ -767,7 +772,10 @@ impl Render for VideoView {
                                             .child(self.name.clone()),
                                     )
                                     .when_some(
-                                        self.path.as_ref().filter(|p| p.is_absolute()).cloned(),
+                                        (!self.quick_view)
+                                            .then(|| self.path.as_ref().filter(|p| p.is_absolute()))
+                                            .flatten()
+                                            .cloned(),
                                         |row, path| {
                                             row.child(
                                                 Button::new("stage-find-similar")

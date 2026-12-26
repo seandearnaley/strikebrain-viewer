@@ -14,6 +14,7 @@ mod menus;
 pub(crate) mod metadata;
 mod pdf;
 mod persist;
+mod quick;
 mod row;
 mod search;
 mod stage;
@@ -30,12 +31,13 @@ pub use assets::AppAssets;
 pub use audio::AudioOutput;
 pub use drag::ExternalDragProbe;
 pub use file_ops::{ClipboardBackend, TrashBackend};
-pub use launch::{open_main_window, path_from_url};
+pub use launch::{open_main_window, open_quick_window, path_from_url, single_file_target};
 pub use pdf::{DRAW_PDF_PAGES, draw_pdf_pages, draw_pdf_pages_with};
 pub use persist::{
     APP_ID, Plan, STATE_FILE_VAR, Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView,
     SavedWindow, StateStore, fit, plan_launch,
 };
+pub use quick::{OpenFullCallback, QuickView, quick_window_size};
 pub use search::{
     CLI_SEARCH_SUBCOMMAND, ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode,
     SearchSettings, SeedPolarity, Sensitivity, VisionDetail, run_cli_search,

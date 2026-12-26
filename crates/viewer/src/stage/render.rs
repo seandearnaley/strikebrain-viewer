@@ -17,11 +17,11 @@ use gpui_kit::{
 
 use crate::keys::{
     ATLAS, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
-    FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION, STAGE,
-    STORAGE, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp,
-    ShowGallery, StorageFocusFirst, StorageFocusLast, StorageFocusNext, StorageFocusPageDown,
-    StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused, StorageParentFolder, ToggleCheck,
-    ToggleTable,
+    FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION,
+    QUICK_STAGE, STAGE, STORAGE, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom,
+    ScrollToTop, ScrollUp, ShowGallery, StorageFocusFirst, StorageFocusLast, StorageFocusNext,
+    StorageFocusPageDown, StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused,
+    StorageParentFolder, ToggleCheck, ToggleTable,
 };
 use crate::state::{Motion, TileMotion};
 use crate::theme::TABULAR_FIGURES;
@@ -585,7 +585,9 @@ impl Render for Stage {
                 .id("stage")
                 .test_support()
                 .track_focus(&self.focus_handle)
-                .key_context(if self.asked.presenting {
+                .key_context(if self.quick_view {
+                    QUICK_STAGE
+                } else if self.asked.presenting {
                     PRESENTATION
                 } else if storage {
                     STORAGE

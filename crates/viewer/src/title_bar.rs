@@ -42,9 +42,9 @@ use gpui_kit::{
 
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
-    DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, OpenSearch, Refresh, SelectAllFiles,
-    StartPresenting, ToggleCheckAutomatically, ToggleInspector, ToggleRelated, ToggleShowIgnored,
-    ToggleSidebar,
+    DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, OpenInFullWindow, OpenSearch,
+    Refresh, SelectAllFiles, StartPresenting, ToggleCheckAutomatically, ToggleInspector,
+    ToggleRelated, ToggleShowIgnored, ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
 use crate::theme::Appearance;
@@ -82,6 +82,46 @@ fn command(
         .tooltip(label)
         .accessibility_label(label)
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
+pub(crate) fn quick_bar(title: &SharedString, window: &Window, cx: &App) -> TitleBar {
+    let fullscreen = window.is_fullscreen();
+    TitleBar::new()
+        .bg(cx.theme().background)
+        .border_color(cx.theme().border)
+        .pl_0()
+        .child(
+            h_flex()
+                .id("quick-bar")
+                .test_support()
+                .flex_1()
+                .w_0()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .gap_2()
+                .pl(lead(fullscreen))
+                .pr_2()
+                .child(
+                    div()
+                        .id("quick-title")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(title.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(cx.theme().foreground)
+                        .child(title.clone()),
+                )
+                .child(div().flex_1())
+                .child(command(
+                    "quick-open-full",
+                    Icons::Maximize2,
+                    "Open in Full Window",
+                    OpenInFullWindow,
+                )),
+        )
 }
 
 /// The bar for `state`. Its part over the explorer is `explorer` wide, or

@@ -173,6 +173,7 @@ impl Zoom {
 #[derive(Clone)]
 struct HudContext {
     path: Arc<Path>,
+    quick_view: bool,
     position: Option<(usize, usize)>,
     back: Option<crate::StageView>,
     check: Option<bool>,
@@ -271,6 +272,23 @@ impl Stage {
         cx.notify();
     }
 
+    fn image_hud_context(
+        &self,
+        file: &File,
+        known_dimensions: Option<Size<DevicePixels>>,
+        len: u64,
+    ) -> HudContext {
+        HudContext {
+            path: Arc::clone(&file.path),
+            quick_view: self.quick_view,
+            position: self.asked.position,
+            back: self.asked.back,
+            check: self.asked.check,
+            following: self.asked.following && !self.asked.presenting,
+            meta: format_image_meta(known_dimensions, &file.name, len),
+        }
+    }
+
     pub(super) fn has_image_hud(&self, cx: &Context<Self>) -> bool {
         if self.asked.presenting
             || self.asked.mode != super::StageMode::File
@@ -319,7 +337,11 @@ impl Stage {
         };
         let dimensions = picture.size();
         let known_dimensions = picture.is_drawn_at_its_own_scale().then_some(dimensions);
-        let crop = self.zoom.crop_of(&picture);
+        let crop = if self.quick_view {
+            Crop::Unavailable
+        } else {
+            self.zoom.crop_of(&picture)
+        };
         let picture = img(picture.image)
             .id(("image", path_key(&file.path)))
             .size_full()
@@ -327,22 +349,13 @@ impl Stage {
         let density = window.scale_factor();
         let native = dimensions.to_pixels(density);
         let entity = cx.entity();
-        let zoom_scale = self.zoom.scale;
-        let zoom_pan = self.zoom.pan;
-        let crop_drag = self.zoom.crop_drag;
+        let (zoom_scale, zoom_pan, crop_drag) =
+            (self.zoom.scale, self.zoom.pan, self.zoom.crop_drag);
         let frame_slot = Rc::clone(&self.zoom.frame);
         let controls = !self.asked.presenting;
         let label = file.name.clone();
-        let crop_path = Arc::clone(&file.path);
-        let crop_name = file.name.clone();
-        let hud_context = HudContext {
-            path: Arc::clone(&file.path),
-            position: self.asked.position,
-            back: self.asked.back,
-            check: self.asked.check,
-            following: self.asked.following && !self.asked.presenting,
-            meta: format_image_meta(known_dimensions, &file.name, len),
-        };
+        let (crop_path, crop_name) = (Arc::clone(&file.path), file.name.clone());
+        let hud_context = self.image_hud_context(file, known_dimensions, len);
         viewport
             .child(container_query(move |size, window, cx| {
                 let fit = (size.width / native.width)
@@ -819,7 +832,11 @@ fn image_hud(
             .child(text)
     });
 
-    let search_btns = hud_search_buttons(stage, &info.path, crop, window, cx);
+    let search_btns = if info.quick_view {
+        Vec::new()
+    } else {
+        hud_search_buttons(stage, &info.path, crop, window, cx)
+    };
 
     let pill = h_flex()
         .id("image-hud")

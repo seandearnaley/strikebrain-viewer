@@ -24,7 +24,7 @@ impl Stage {
     /// gallery taking the file view's place takes keyboard focus from it,
     /// as Esc does: Back, from the code view, reaches here alone.
     pub(super) fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let asked = Asked::of(self.state.read(cx));
+        let asked = Asked::of(self.state.read(cx), self.quick_view);
         if asked == self.asked {
             self.reveal_fragment(window, cx);
             self.reveal_match(window, cx);

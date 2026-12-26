@@ -93,6 +93,12 @@ pub(crate) const STAGE_TABLE: &str = "Stage > DataTable";
 
 pub(crate) const PRESENTATION_TABLE: &str = "Presentation > DataTable";
 
+pub(crate) const QUICK_STAGE: &str = "QuickStage";
+
+pub(crate) const QUICK_STAGE_EDITOR: &str = "QuickStage > Input";
+
+pub(crate) const QUICK_STAGE_TABLE: &str = "QuickStage > DataTable";
+
 actions!(
     explorer,
     [
@@ -171,6 +177,8 @@ actions!(
         Zoom,
         /// Closes the window, which quits.
         CloseWindow,
+        CloseQuickView,
+        OpenInFullWindow,
         /// Makes the window fullscreen, or windowed again.
         ToggleFullScreen,
         /// Hides the application. macOS.
@@ -677,7 +685,36 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
     bindings.extend(storage_bindings());
     bindings.extend(atlas_bindings());
     bindings.extend(search_results_bindings());
+    bindings.extend(quick_stage_bindings());
     bindings.extend(presentation_bindings());
+    bindings
+}
+
+fn quick_stage_bindings() -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    for quick in [
+        Some(QUICK_STAGE),
+        Some(QUICK_STAGE_EDITOR),
+        Some(QUICK_STAGE_TABLE),
+    ] {
+        bindings.extend([
+            KeyBinding::new("space", CloseQuickView, quick),
+            KeyBinding::new("escape", CloseQuickView, quick),
+            KeyBinding::new("enter", OpenInFullWindow, quick),
+            KeyBinding::new("up", ScrollUp, quick),
+            KeyBinding::new("down", ScrollDown, quick),
+            KeyBinding::new("pageup", ScrollPageUp, quick),
+            KeyBinding::new("pagedown", ScrollPageDown, quick),
+            KeyBinding::new("home", ScrollToTop, quick),
+            KeyBinding::new("end", ScrollToBottom, quick),
+            KeyBinding::new("t", ToggleTable, quick),
+            KeyBinding::new(secondary!("f"), FindInFile, quick),
+        ]);
+    }
+    bindings.extend([
+        KeyBinding::new("l", ToggleAudioLoop, Some(QUICK_STAGE)),
+        KeyBinding::new("m", ToggleAudioMute, Some(QUICK_STAGE)),
+    ]);
     bindings
 }
 
@@ -775,6 +812,21 @@ mod tests {
         assert_bound("space", gallery, &Present);
         assert_bound("escape", gallery, &FocusExplorer);
         assert_bound(secondary!("f"), gallery, &FocusFilter);
+    }
+
+    #[test]
+    fn the_quick_window_closes_on_space_or_escape_and_opens_full_on_enter() {
+        for context in [QUICK_STAGE, QUICK_STAGE_EDITOR, QUICK_STAGE_TABLE] {
+            assert_bound("space", Some(context), &CloseQuickView);
+            assert_bound("escape", Some(context), &CloseQuickView);
+            assert_bound("enter", Some(context), &OpenInFullWindow);
+            assert_bound("up", Some(context), &ScrollUp);
+            assert_bound("down", Some(context), &ScrollDown);
+            assert_bound("t", Some(context), &ToggleTable);
+            assert_bound(secondary!("f"), Some(context), &FindInFile);
+        }
+        assert_bound("l", Some(QUICK_STAGE), &ToggleAudioLoop);
+        assert_bound("m", Some(QUICK_STAGE), &ToggleAudioMute);
     }
 
     #[test]
