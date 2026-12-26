@@ -498,10 +498,15 @@ impl StageProbe {
         self.video.duration_ms
     }
 
-    /// Number of decoded frames currently loaded in the Stage video preview player.
+    /// Number of decoded frames currently buffered in the Stage video player.
     #[must_use]
     pub fn video_frames(&self) -> usize {
         self.video.frames
+    }
+
+    #[must_use]
+    pub fn video_looping(&self) -> bool {
+        self.video.looping
     }
 }
 
@@ -1066,6 +1071,8 @@ impl Stage {
     fn toggle_audio_loop(&mut self, _: &ToggleAudioLoop, _: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.content, Content::Audio(_)) {
             self.audio.update(cx, AudioView::toggle_loop);
+        } else if matches!(self.content, Content::Video(_)) {
+            self.video.update(cx, VideoView::toggle_loop);
         }
     }
 
@@ -1211,7 +1218,7 @@ impl Stage {
         if let Content::Video(file) = &self.content
             && touches(&file.path)
         {
-            self.video.update(cx, VideoView::clear);
+            self.video.update(cx, VideoView::release_handles);
             cleared_content = true;
         }
         if cleared_content {

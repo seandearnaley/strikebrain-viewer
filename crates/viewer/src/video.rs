@@ -4,10 +4,11 @@
 //! (`ENG-17`).
 
 pub(crate) mod decode;
+pub(crate) mod stream;
 pub(crate) mod thumb;
 
 pub(crate) use decode::{
-    ToolTimeout, VIDEO_FILE_LIMIT, VideoPreview, decode_video_preview, extract_index_frames,
-    ffmpeg_stamp, probe_video_metadata,
+    ToolTimeout, VIDEO_FILE_LIMIT, extract_index_frames, ffmpeg_stamp, probe_video_metadata,
 };
+pub(crate) use stream::{FrameLookup, VideoPlayback, open_video_playback};
 pub(crate) use thumb::{video_contact_strip_cached, video_poster_cached};

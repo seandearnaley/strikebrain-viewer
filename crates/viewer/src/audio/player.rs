@@ -80,7 +80,13 @@ struct StreamHandle {
 }
 
 impl StreamHandle {
-    fn spawn(path: Arc<Path>, start_frame: u64, sample_rate: u32, channels: usize) -> Self {
+    fn spawn(
+        path: Arc<Path>,
+        start_frame: u64,
+        sample_rate: u32,
+        channels: usize,
+        file_limit: u64,
+    ) -> Self {
         let max_frames = (sample_rate as usize)
             .saturating_mul(2)
             .clamp(16_384, 192_000);
@@ -88,7 +94,7 @@ impl StreamHandle {
         let shared = Arc::clone(&feed);
         let _spawned = std::thread::Builder::new()
             .name("audio-stream".to_owned())
-            .spawn(move || feed_from_file(&path, &shared));
+            .spawn(move || feed_from_file(&path, file_limit, &shared));
         Self { feed }
     }
 
@@ -103,13 +109,14 @@ impl Drop for StreamHandle {
     }
 }
 
-fn feed_from_file(path: &Path, feed: &Feed) {
+fn feed_from_file(path: &Path, file_limit: u64, feed: &Feed) {
     let mut stream = None;
     while let Some(work) = feed.next_work() {
-        let chunk = read_chunk(path, &mut stream, &work, feed.stopped()).or_else(|_| {
-            stream = None;
-            read_chunk(path, &mut stream, &work, feed.stopped())
-        });
+        let chunk =
+            read_chunk(path, file_limit, &mut stream, &work, feed.stopped()).or_else(|_| {
+                stream = None;
+                read_chunk(path, file_limit, &mut stream, &work, feed.stopped())
+            });
         if chunk.is_err() {
             stream = None;
         }
@@ -119,6 +126,7 @@ fn feed_from_file(path: &Path, feed: &Feed) {
 
 fn read_chunk(
     path: &Path,
+    file_limit: u64,
     stream: &mut Option<AudioStream>,
     work: &Work,
     stop: &AtomicBool,
@@ -126,7 +134,7 @@ fn read_chunk(
     let must_seek = work.seek || stream.is_none();
     let stream = match stream {
         Some(stream) => stream,
-        None => stream.insert(AudioStream::open(path)?),
+        None => stream.insert(AudioStream::open_limited(path, file_limit)?),
     };
     if must_seek {
         stream.seek_frame(work.frame)?;
@@ -431,12 +439,18 @@ impl AudioEngine {
             .unwrap_or(0)
             .min(playable_frames);
 
+        let file_limit = if allow_loop {
+            super::AUDIO_FILE_LIMIT
+        } else {
+            crate::video::VIDEO_FILE_LIMIT
+        };
         let source = if decoded.streamed {
             TrackSource::Streamed(StreamHandle::spawn(
                 Arc::clone(&path),
                 start_frame,
                 sample_rate,
                 ch,
+                file_limit,
             ))
         } else {
             TrackSource::Buffered(Arc::clone(&decoded.samples))

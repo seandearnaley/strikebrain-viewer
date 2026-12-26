@@ -3,21 +3,19 @@
 //! external `ffmpeg` CLI fallback for codecs not natively decoded in pure Rust
 //! (HEVC, VP8, VP9, AV1, `ProRes`).
 
-mod external;
+pub(super) mod external;
 
 pub(crate) use external::{ToolTimeout, ffmpeg_stamp};
 
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use gpui_kit::RenderImage;
-use image::{Frame, ImageFormat, RgbImage, RgbaImage};
+use image::{ImageFormat, RgbImage};
 use rust_h264::decoder::{ChromaFormat, Decoder as H264Decoder, Frame as H264Frame};
 use rust_h264::nal::{NalUnitType, parse_annex_b, parse_avcc, parse_avcc_config};
 use symphonia::core::codecs::CodecParameters;
@@ -29,7 +27,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, StandardTag};
 use symphonia::core::units::{Time, TimeBase};
 
-use crate::audio::{DecodedAudio, decode_without_waveform};
+use crate::audio::{DecodedAudio, decode_video_soundtrack};
 
 /// Maximum video file size inspected by the viewer: 4 GB.
 pub(crate) const VIDEO_FILE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
@@ -70,7 +68,7 @@ pub(crate) struct VideoMetadata {
 }
 
 impl VideoMetadata {
-    fn turn(&mut self, degrees: u16) {
+    pub(super) fn turn(&mut self, degrees: u16) {
         if matches!(degrees, 90 | 270) {
             std::mem::swap(&mut self.width, &mut self.height);
         }
@@ -130,38 +128,6 @@ pub(crate) struct DecodedVideoFrame {
     pub(crate) image: RgbImage,
 }
 
-/// One GPU-ready BGRA8 frame for the Stage Video Preview Player.
-#[derive(Clone)]
-pub(crate) struct StageVideoFrame {
-    pub(crate) timestamp_ms: u64,
-    pub(crate) image: Arc<RenderImage>,
-}
-
-impl PartialEq for StageVideoFrame {
-    fn eq(&self, other: &Self) -> bool {
-        self.timestamp_ms == other.timestamp_ms && Arc::ptr_eq(&self.image, &other.image)
-    }
-}
-
-/// Complete Stage Video Preview Player payload: metadata, ready-to-render
-/// playback/scrubbing frames, and optional synchronized audio track.
-#[derive(Clone, PartialEq)]
-pub(crate) struct VideoPreview {
-    pub(crate) metadata: VideoMetadata,
-    pub(crate) frames: Vec<StageVideoFrame>,
-    pub(crate) audio: Option<DecodedAudio>,
-}
-
-impl std::fmt::Debug for VideoPreview {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VideoPreview")
-            .field("metadata", &self.metadata)
-            .field("frames", &self.frames.len())
-            .field("has_audio_decoded", &self.audio.is_some())
-            .finish()
-    }
-}
-
 fn codec_label(id: VideoCodecId) -> &'static str {
     if id == well_known::CODEC_ID_H264 {
         "H.264"
@@ -184,12 +150,12 @@ fn codec_label(id: VideoCodecId) -> &'static str {
     }
 }
 
-fn time_to_ms(t: Time) -> u64 {
+pub(super) fn time_to_ms(t: Time) -> u64 {
     u64::try_from(t.as_millis()).unwrap_or(0)
 }
 
 // A format probe may fall back to external tools. File eligibility never does.
-fn open_video(path: &Path) -> Result<File> {
+pub(super) fn open_video(path: &Path) -> Result<File> {
     let (file, meta) = crate::stage::load::open_regular(path)?
         .with_context(|| format!("Not a regular video file: {}", path.display()))?;
     ensure!(
@@ -199,7 +165,7 @@ fn open_video(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn open_container(path: &Path, file: File) -> Result<Box<dyn FormatReader>> {
+pub(super) fn open_container(path: &Path, file: File) -> Result<Box<dyn FormatReader>> {
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
@@ -215,7 +181,7 @@ fn open_container(path: &Path, file: File) -> Result<Box<dyn FormatReader>> {
         .map_err(|e| anyhow!("probe video container: {e}"))
 }
 
-fn read_container_info(
+pub(super) fn read_container_info(
     format: &mut dyn FormatReader,
 ) -> Result<(VideoMetadata, u32, VideoCodecParameters, Option<TimeBase>)> {
     let track = format
@@ -298,7 +264,7 @@ fn frame_rate(frames: usize, over_ms: u64) -> Option<f32> {
     (1.0..=240.0).contains(&rate).then_some(rate)
 }
 
-fn mp4_rotation_degrees(path: &Path) -> u16 {
+pub(super) fn mp4_rotation_degrees(path: &Path) -> u16 {
     let Ok(mut file) = open_video(path) else {
         return 0;
     };
@@ -434,7 +400,7 @@ const fn rotation_from_matrix(a: i32, b: i32, c: i32, d: i32) -> u16 {
     }
 }
 
-fn apply_rotation(img: RgbImage, degrees: u16) -> RgbImage {
+pub(super) fn apply_rotation(img: RgbImage, degrees: u16) -> RgbImage {
     match degrees {
         90 => image::imageops::rotate90(&img),
         180 => image::imageops::rotate180(&img),
@@ -589,31 +555,15 @@ pub(crate) fn extract_index_frames(
     Ok((meta, kept))
 }
 
-/// Decodes a complete Stage Video Preview Player bundle (display-sized BGRA8
-/// frames + container metadata + optional synchronized audio track).
-pub(crate) fn decode_video_preview(path: &Path, cancel: &AtomicBool) -> Result<VideoPreview> {
-    let (meta, rgb_frames) = extract_sampled_frames(path, MAX_STAGE_FRAMES, MAX_STAGE_DIM, cancel)?;
-    let frames: Vec<StageVideoFrame> = rgb_frames
-        .into_iter()
-        .map(|f| StageVideoFrame {
-            timestamp_ms: f.timestamp_ms,
-            image: rgb_to_render_image(&f.image),
-        })
-        .collect();
-    let audio = soundtrack(path, &meta, cancel);
-    ensure!(!cancel.load(Ordering::Relaxed), "Media request cancelled");
-    Ok(VideoPreview {
-        metadata: meta,
-        frames,
-        audio,
-    })
-}
-
-fn soundtrack(path: &Path, meta: &VideoMetadata, cancel: &AtomicBool) -> Option<DecodedAudio> {
+pub(super) fn soundtrack(
+    path: &Path,
+    meta: &VideoMetadata,
+    cancel: &AtomicBool,
+) -> Option<DecodedAudio> {
     if !meta.has_audio {
         return None;
     }
-    decode_without_waveform(path, cancel)
+    decode_video_soundtrack(path, cancel)
         .ok()
         .filter(|track| track.playable_ms() > 0)
 }
@@ -1005,7 +955,7 @@ fn h264_by_seeking(
     collector.finish()
 }
 
-fn make_h264_decoder(avcc_bytes: Option<&[u8]>) -> (H264Decoder, Option<usize>) {
+pub(super) fn make_h264_decoder(avcc_bytes: Option<&[u8]>) -> (H264Decoder, Option<usize>) {
     let mut decoder = H264Decoder::new();
     let mut length_size = None;
     if let Some(raw) = avcc_bytes
@@ -1402,17 +1352,6 @@ pub(crate) fn resize_rgb_max(rgb: RgbImage, max_dim: u32) -> RgbImage {
     RgbImage::from_raw(dst_w, dst_h, dst.into_vec()).unwrap_or_else(|| RgbImage::new(dst_w, dst_h))
 }
 
-/// Converts an `RgbImage` into a GPUI `RenderImage` (BGRA8 premultiplied opaque).
-pub(crate) fn rgb_to_render_image(rgb: &RgbImage) -> Arc<RenderImage> {
-    let (w, h) = rgb.dimensions();
-    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for p in rgb.pixels() {
-        bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
-    }
-    let rgba = RgbaImage::from_raw(w, h, bgra).expect("BGRA buffer matches dimensions");
-    Arc::new(RenderImage::new(vec![Frame::new(rgba)]))
-}
-
 fn mean_luma_diff(a: &RgbImage, b: &RgbImage) -> f32 {
     if a.dimensions() != b.dimensions() {
         return 255.0;
@@ -1757,10 +1696,10 @@ mod tests {
 
         assert!(soundtrack(&path, &meta, &AtomicBool::new(true)).is_none());
         // Full Stage preview also decodes the embedded audio track cleanly.
-        let preview = decode_video_preview(&path, &AtomicBool::new(false)).unwrap();
-        assert_eq!(preview.frames.len(), 4);
-        assert!(preview.audio.is_some());
-        assert_eq!(preview.audio.unwrap().metadata.sample_rate, 16_000);
+        let playback = super::super::open_video_playback(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(playback.stream.buffered_count(), 4);
+        assert!(playback.audio.is_some());
+        assert_eq!(playback.audio.unwrap().metadata.sample_rate, 16_000);
     }
 
     #[test]

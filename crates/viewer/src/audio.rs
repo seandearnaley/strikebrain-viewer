@@ -12,7 +12,7 @@ pub(crate) use audition::Audition;
 pub(crate) use decode::decode_audio;
 pub(crate) use decode::{
     AUDIO_FILE_LIMIT, DecodedAudio, WaveformPeaks, decode_audio_cancellable,
-    decode_without_waveform, format_duration_ms, probe_audio_metadata,
+    decode_video_soundtrack, decode_without_waveform, format_duration_ms, probe_audio_metadata,
 };
 pub(crate) use player::AudioEngine;
 pub use player::AudioOutput;

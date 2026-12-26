@@ -46,7 +46,7 @@ Never stall the UI or leave the user staring at a blank screen waiting for a mil
 ### 4. Honesty over silent approximation
 Partial, degraded, or failed states are acceptable while work is in flight or when hard limits apply. Disguising them as complete, empty, or healthy is not.
 
-- A partial Storage scan, a capped result pool, a CPU fallback when GPU was requested, an unreadable folder, an unavailable or oversized video soundtrack, or a failed index read must show its real state clearly rather than looking like "zero matches", "100% scanned", or "GPU active".
+- A partial Storage scan, a capped result pool, a CPU fallback when GPU was requested, an unreadable folder, an unavailable video soundtrack, or a failed index read must show its real state clearly rather than looking like "zero matches", "100% scanned", or "GPU active".
 - Silent fallback is a bug whenever it changes what the user thinks they are seeing.
 
 ### 5. Design for million-file scale and slow disks from day one
