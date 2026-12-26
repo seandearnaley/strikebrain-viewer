@@ -13,6 +13,9 @@
 # is signed or published, and the files are kept as the run's artifacts.
 #
 # Signing runs in the `release` environment, which only main may use.
+# Its optional distribution secret:
+#   HOMEBREW_TAP_TOKEN          fine-grained PAT for seandearnaley/homebrew-tap
+#                               (Contents: Read & Write) to update the cask
 # Its secrets, for macOS:
 #   MACOS_APPLICATION_P12       the Developer ID Application certificate
 #                               and its key, a .p12 file, base64
@@ -44,6 +47,7 @@ on:
       - crates/viewer/bundle/**
       - crates/viewer/build.rs
       - brand/**
+      - packaging/**
 
 permissions:
   contents: read
@@ -177,6 +181,14 @@ jobs:
             spctl --assess --type execute --verbose=2 "$app"
             spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
           fi
+      - name: Check Homebrew cask renderer
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          dmg=$(ls target/release/bundle/*.dmg)
+          sha=$(shasum -a 256 "$dmg" | awk '{ print $1 }')
+          python3 packaging/homebrew/render_cask.py --version "$VERSION" --sha256 "$sha" | ruby -c
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos
@@ -326,6 +338,10 @@ jobs:
           if (@($paths | Where-Object { $_ -ne $installed }).Count) { throw "the silent install relaunched an app that is not $installed" }
           $exe = Get-Item $installed
           Get-ChildItem $app | ForEach-Object Name
+          $arp = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ai.brainstrike.viewer_is1'
+          if ($arp.DisplayName -cne 'Strikebrain Viewer') { throw "unexpected ARP DisplayName: $($arp.DisplayName)" }
+          if ($arp.DisplayVersion -cne $env:VERSION) { throw "unexpected ARP DisplayVersion: $($arp.DisplayVersion)" }
+          if ($arp.Publisher -cne 'Sean Dearnaley') { throw "unexpected ARP Publisher: $($arp.Publisher)" }
           # A windowed program's output reaches a pipe, not the console.
           $version = & $exe --version | Out-String
           $version
@@ -368,12 +384,34 @@ jobs:
           }
           Invoke-Quietly $uninstaller
           if (Test-Path $exe) { throw 'the uninstaller left the binary' }
+      - name: Generate and validate WinGet manifests
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $setup = Get-Item 'target\release\bundle\*-setup.exe'
+          $sha = (Get-FileHash $setup -Algorithm SHA256).Hash
+          $date = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
+          python packaging/winget/generate.py --version $env:VERSION --sha256 $sha --date $date --out target/release/winget
+          $manifestDir = "target/release/winget/manifests/s/SeanDearnaley/StrikebrainViewer/$($env:VERSION)"
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest $manifestDir
+          } else {
+            Write-Host 'winget CLI not available on runner; manifests generated without winget validate'
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows
           path: |
             target/release/bundle/*.zip
             target/release/bundle/*-setup.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: winget-manifests
+          path: target/release/winget/manifests/**
           if-no-files-found: error
 
   publish:
@@ -386,6 +424,8 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    outputs:
+      macos_sha256: ${{ steps.checksums.outputs.macos_sha256 }}
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -393,9 +433,27 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: macos
           path: dist
-          merge-multiple: true
-      - run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows
+          path: dist
+      - id: checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          macos_sha=$(awk -v f="Strikebrain-Viewer-${VERSION}-macos-arm64.dmg" '$2 == f { print $1 }' SHA256SUMS)
+          if [ -z "$macos_sha" ]; then
+            echo "missing macOS dmg checksum" >&2
+            exit 1
+          fi
+          echo "macos_sha256=$macos_sha" >> "$GITHUB_OUTPUT"
       # A signed record that these files were built by this workflow from
       # this commit: `gh attestation verify <file> -R <this repository>`.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -424,3 +482,38 @@ jobs:
           sha256sum -c SHA256SUMS
           for file in *; do gh attestation verify "$file" -R "$GITHUB_REPOSITORY" > /dev/null; done
           echo "published: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: [prepare, publish]
+    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Update cask in seandearnaley/homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MACOS_SHA256: ${{ needs.publish.outputs.macos_sha256 }}
+          TAP_REPO: seandearnaley/homebrew-tap
+          CASK_PATH: Casks/strikebrain-viewer.rb
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set in the release environment; skipping Homebrew tap update."
+            exit 0
+          fi
+          current_sha=$(gh api "repos/$TAP_REPO/contents/$CASK_PATH" --jq '.sha')
+          content=$(python3 packaging/homebrew/render_cask.py \
+            --version "$VERSION" \
+            --sha256 "$MACOS_SHA256" | base64 -w0)
+          gh api -X PUT "repos/$TAP_REPO/contents/$CASK_PATH" \
+            -f message="Update strikebrain-viewer to $VERSION" \
+            -f content="$content" \
+            -f sha="$current_sha" > /dev/null
+          echo "updated $TAP_REPO/$CASK_PATH to $VERSION"

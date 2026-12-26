@@ -1,0 +1,8 @@
+# Created by packaging/winget/generate.py
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json
+
+PackageIdentifier: SeanDearnaley.StrikebrainViewer
+PackageVersion: 0.15.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0

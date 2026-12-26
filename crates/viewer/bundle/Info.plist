@@ -197,7 +197,9 @@
 				<string>lock</string>
 				<string>lua</string>
 				<string>mdx</string>
+				<string>mermaid</string>
 				<string>ml</string>
+				<string>mmd</string>
 				<string>nix</string>
 				<string>org</string>
 				<string>plist</string>

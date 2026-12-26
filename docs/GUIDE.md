@@ -18,8 +18,8 @@ How Strikebrain Viewer works, in detail. The [README](../README.md) says what it
 
 Every file is on the [latest release](https://github.com/seandearnaley/strikebrain-viewer/releases/latest).
 
-- **macOS, Apple silicon:** `Strikebrain-Viewer-<version>-macos-arm64.dmg`. Open it and drag the app to Applications.
-- **Windows, x64:** `Strikebrain-Viewer-<version>-windows-x64-setup.exe` installs it for you alone, with a Start menu entry and no administrator prompt. `strikebrain-viewer-<version>-windows-x64.zip` holds the same program to unpack and run anywhere.
+- **macOS, Apple silicon:** install with Homebrew (`brew install --cask seandearnaley/tap/strikebrain-viewer`), or open `Strikebrain-Viewer-<version>-macos-arm64.dmg` and drag the app to Applications. The cask sets `auto_updates true` so Homebrew and the app's own updater do not fight.
+- **Windows, x64:** `Strikebrain-Viewer-<version>-windows-x64-setup.exe` installs it for you alone, with a Start menu entry and no administrator prompt (and registers `ai.brainstrike.viewer_is1` so `winget upgrade` and the in-app updater stay in sync). `strikebrain-viewer-<version>-windows-x64.zip` holds the same program to unpack and run anywhere.
 - **Debian and Ubuntu, x86-64:** `strikebrain-viewer_<version>_amd64.deb`. Install it with `sudo apt install ./strikebrain-viewer_<version>_amd64.deb`.
 - **Other Linux, x86-64:** `strikebrain-viewer-<version>-linux-x86_64.tar.gz`, laid out as `bin/`, `lib/` and `share/`. Unpack it into `~/.local` with `tar -xzf <file> -C ~/.local --strip-components=1`. It needs the xcb, xkbcommon, ALSA and Wayland client libraries and a Vulkan driver.
 
