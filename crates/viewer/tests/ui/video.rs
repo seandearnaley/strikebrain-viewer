@@ -9,7 +9,7 @@ use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, InputEvent as _, TestAppContext};
 use image::{Rgb, RgbImage};
-use viewer::keys::ToggleAudioMute;
+use viewer::keys::{ToggleAudioLoop, ToggleAudioMute};
 use viewer::{AppState, Launch, Session};
 
 use crate::{click, dispatch, node, open_app_with_session, press, read, refresh, row, walk_files};
@@ -654,5 +654,64 @@ fn file_drag_across_timeline_does_not_seek_while_press_and_drag_scrubs(cx: &mut 
     assert!(
         (2_600..=3_400).contains(&scrubbed),
         "press and drag on timeline should scrub near 3000 ms, got {scrubbed} ms"
+    );
+}
+
+#[gpui_kit::test]
+fn video_loop_button_and_shortcut_wrap_playback_independently_of_audio_loop(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("loop_clip.mkv");
+    write_sample_mkv(&clip, &[(0, [220, 60, 60]), (500, [60, 200, 80])], false);
+
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_path_buf()]),
+        Session::default(),
+    );
+    let clip_id = node(cx, &view, "loop_clip.mkv");
+    click(cx, handle, row(clip_id));
+
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .video_looping()
+    );
+    click(cx, handle, "video-loop-toggle");
+    let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+    assert!(probe.video_looping());
+    assert!(!probe.audio_looping());
+
+    click(cx, handle, "video-play-toggle");
+    for _ in 0..12 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let looping = cx.read_entity(&view, viewer::AppView::stage_probe);
+    assert!(
+        looping.video_playing(),
+        "video loop should restart playback past the end"
+    );
+    assert!(
+        looping.video_position_ms() < looping.video_duration_ms(),
+        "wrapped playhead should be inside duration, got {} / {}",
+        looping.video_position_ms(),
+        looping.video_duration_ms()
+    );
+
+    click(cx, handle, "stage");
+    dispatch(cx, handle, ToggleAudioLoop);
+    assert!(
+        !cx.read_entity(&view, viewer::AppView::stage_probe)
+            .video_looping()
+    );
+    for _ in 0..15 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let stopped = cx.read_entity(&view, viewer::AppView::stage_probe);
+    assert!(
+        !stopped.video_playing(),
+        "video should stop at duration once Loop is toggled off"
     );
 }

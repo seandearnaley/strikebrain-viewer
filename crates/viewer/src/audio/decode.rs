@@ -24,14 +24,15 @@ use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 use symphonia_opus::OpusDecoder;
 
-fn open_audio(path: &Path) -> Result<File> {
+fn open_audio_limited(path: &Path, limit: u64) -> Result<File> {
     let (file, meta) = crate::stage::load::open_regular(path)?
         .with_context(|| format!("Not a regular audio file: {}", path.display()))?;
-    anyhow::ensure!(
-        meta.len() <= AUDIO_FILE_LIMIT,
-        "audio file exceeds size limit"
-    );
+    anyhow::ensure!(meta.len() <= limit, "audio file exceeds size limit");
     Ok(file)
+}
+
+fn open_audio(path: &Path) -> Result<File> {
+    open_audio_limited(path, AUDIO_FILE_LIMIT)
 }
 
 /// Maximum audio file size opened by the Stage waveform player: 256 MB.
@@ -238,7 +239,11 @@ fn codec_label(id: AudioCodecId) -> &'static str {
 /// Fast header-only probe that reads container specs & tags without decoding
 /// audio packets.
 pub(crate) fn probe_audio_metadata(path: &Path) -> Result<AudioMetadata> {
-    let mut file = open_audio(path)?;
+    probe_audio_metadata_limited(path, AUDIO_FILE_LIMIT)
+}
+
+fn probe_audio_metadata_limited(path: &Path, limit: u64) -> Result<AudioMetadata> {
+    let mut file = open_audio_limited(path, limit)?;
     let riff_meta = inspect_riff(&mut file)?;
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -310,6 +315,34 @@ pub(crate) fn decode_audio_cancellable(
     decode_for_playback(path, bins, MAX_PLAYBACK_SAMPLES, cancel)
 }
 
+pub(crate) fn decode_video_soundtrack(path: &Path, cancel: &AtomicBool) -> Result<DecodedAudio> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Audio decode cancelled");
+    let limit = crate::video::VIDEO_FILE_LIMIT;
+    let file_len = open_audio_limited(path, limit)?.metadata()?.len();
+    if file_len <= AUDIO_FILE_LIMIT {
+        return decode_for_playback(path, 0, MAX_PLAYBACK_SAMPLES, cancel);
+    }
+    let mut metadata = probe_audio_metadata_limited(path, limit)?;
+    let mut stream = AudioStream::open_limited(path, limit)?;
+    if metadata.sample_rate == 0 || metadata.channels == 0 {
+        let mut probe_buf = std::collections::VecDeque::new();
+        let _read = stream.read_frames(&mut probe_buf, 1, cancel)?;
+        metadata.sample_rate = stream.sample_rate();
+        metadata.channels = u16::try_from(stream.channels()).unwrap_or(u16::MAX);
+    }
+    ensure!(
+        metadata.sample_rate > 0 && metadata.channels > 0,
+        "video soundtrack missing sample format"
+    );
+    Ok(DecodedAudio {
+        total_frames: frames_in(&metadata),
+        metadata,
+        peaks: WaveformPeaks::default(),
+        samples: Arc::from([]),
+        streamed: true,
+    })
+}
+
 pub(crate) fn decode_without_waveform(path: &Path, cancel: &AtomicBool) -> Result<DecodedAudio> {
     decode_for_playback(path, 0, MAX_PLAYBACK_SAMPLES, cancel)
 }
@@ -351,6 +384,7 @@ fn frames_in(metadata: &AudioMetadata) -> u64 {
 
 pub(crate) struct AudioStream {
     path: std::path::PathBuf,
+    file_limit: u64,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -369,7 +403,11 @@ pub(crate) struct AudioStream {
 
 impl AudioStream {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let file = open_audio(path)?;
+        Self::open_limited(path, AUDIO_FILE_LIMIT)
+    }
+
+    pub(crate) fn open_limited(path: &Path, limit: u64) -> Result<Self> {
+        let file = open_audio_limited(path, limit)?;
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
@@ -404,6 +442,7 @@ impl AudioStream {
         let decoder = decoder_for(track, &params)?;
         Ok(Self {
             path: path.to_path_buf(),
+            file_limit: limit,
             format,
             decoder,
             track_id,
@@ -438,10 +477,10 @@ impl AudioStream {
 
     pub(crate) fn seek_frame(&mut self, target: u64) -> Result<()> {
         if self.used {
-            *self = Self::open(&self.path)?;
+            *self = Self::open_limited(&self.path, self.file_limit)?;
         }
         if target > 0 && !self.move_reader_before(target) {
-            *self = Self::open(&self.path)?;
+            *self = Self::open_limited(&self.path, self.file_limit)?;
         }
         self.wanted_frame = target;
         Ok(())

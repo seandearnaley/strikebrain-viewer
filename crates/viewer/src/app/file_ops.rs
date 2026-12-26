@@ -774,15 +774,20 @@ impl AppView {
                 }
             }
         }
-        if !to_release.is_empty() {
+        let released_video = if to_release.is_empty() {
+            None
+        } else {
             self.stage
-                .update(cx, |stage, cx| stage.release_handles_for(&to_release, cx));
-        }
+                .update(cx, |stage, cx| stage.release_handles_for(&to_release, cx))
+        };
         let backend: TrashBackend = self.state.read(cx).trash_backend().clone();
         let dest_for_msg = dest_dir.clone();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
+                    if let Some(stream) = released_video {
+                        stream.close_and_join();
+                    }
                     if is_move {
                         match file_ops::move_entries(&sources, &dest_dir, policy, &backend) {
                             Ok(res) => Ok(unpack_move_outcome(res, &dest_dir)),
@@ -864,12 +869,18 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stage
+        let released_video = self
+            .stage
             .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
         let backend: TrashBackend = self.state.read(cx).trash_backend().clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { file_ops::trash_entries(&paths, &backend) })
+                .background_spawn(async move {
+                    if let Some(stream) = released_video {
+                        stream.close_and_join();
+                    }
+                    file_ops::trash_entries(&paths, &backend)
+                })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
                 match result {
@@ -993,11 +1004,17 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stage
+        let released_video = self
+            .stage
             .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { file_ops::delete_permanently(&paths) })
+                .background_spawn(async move {
+                    if let Some(stream) = released_video {
+                        stream.close_and_join();
+                    }
+                    file_ops::delete_permanently(&paths)
+                })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
                 match result {
@@ -1105,12 +1122,17 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stage.update(cx, |stage, cx| {
-            stage.release_handles_for(std::slice::from_ref(&path), cx);
+        let released_video = self.stage.update(cx, |stage, cx| {
+            stage.release_handles_for(std::slice::from_ref(&path), cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { file_ops::rename_entry(&path, &new_name) })
+                .background_spawn(async move {
+                    if let Some(stream) = released_video {
+                        stream.close_and_join();
+                    }
+                    file_ops::rename_entry(&path, &new_name)
+                })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
                 match result {
@@ -1182,14 +1204,21 @@ impl AppView {
             return false;
         };
         let release = undo_paths_to_release(&entry);
-        if !release.is_empty() {
+        let released_video = if release.is_empty() {
+            None
+        } else {
             self.stage
-                .update(cx, |stage, cx| stage.release_handles_for(&release, cx));
-        }
+                .update(cx, |stage, cx| stage.release_handles_for(&release, cx))
+        };
         let backend = self.state.read(cx).trash_backend().clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { file_ops::undo_entry(entry, &backend) })
+                .background_spawn(async move {
+                    if let Some(stream) = released_video {
+                        stream.close_and_join();
+                    }
+                    file_ops::undo_entry(entry, &backend)
+                })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
                 match result {

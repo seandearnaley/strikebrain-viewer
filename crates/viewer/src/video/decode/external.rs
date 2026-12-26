@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const VSYNC_UNKNOWN: u8 = 0;
-const VSYNC_MODERN: u8 = 1;
-const VSYNC_LEGACY: u8 = 2;
+pub(in crate::video) const VSYNC_UNKNOWN: u8 = 0;
+pub(in crate::video) const VSYNC_MODERN: u8 = 1;
+pub(in crate::video) const VSYNC_LEGACY: u8 = 2;
 
-static VSYNC_MODE: AtomicU8 = AtomicU8::new(VSYNC_UNKNOWN);
+pub(in crate::video) static VSYNC_MODE: AtomicU8 = AtomicU8::new(VSYNC_UNKNOWN);
 
 #[derive(Debug)]
 pub(crate) struct ToolTimeout;
@@ -73,7 +73,7 @@ pub(crate) fn ffmpeg_stamp() -> Option<(u64, i64)> {
     Some((meta.len(), secs))
 }
 
-fn resolve_media_tool(name: &'static str) -> PathBuf {
+pub(in crate::video) fn resolve_media_tool(name: &'static str) -> PathBuf {
     find_media_tool(name).unwrap_or_else(|| PathBuf::from(name))
 }
 
@@ -90,7 +90,7 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_BATCH_MS: u64 = 15_000;
 const FRAME_HEADER_BYTES: usize = 32;
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(in crate::video) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(super) struct Request<'a> {
     cancel: &'a AtomicBool,
@@ -328,7 +328,7 @@ impl<'a> Request<'a> {
     }
 }
 
-fn local_input(cmd: &mut Command, path: &Path) -> io::Result<()> {
+pub(in crate::video) fn local_input(cmd: &mut Command, path: &Path) -> io::Result<()> {
     cmd.args(["-protocol_whitelist", "file", "-i"])
         .arg(std::path::absolute(path)?);
     Ok(())

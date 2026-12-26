@@ -133,9 +133,9 @@ The app never edits what is inside your files, and never writes its own files in
 
 **Audio** (WAV, AIFF, FLAC, MP3, Ogg Vorbis and Opus, M4A with AAC or ALAC) shows as waveforms you can audition by pointing at them, and opens in a player with scrubbing, looping, and any tempo, key and loop markers the file carries.
 
-**Video** (MP4, MOV, MKV, WebM, M4V) shows a strip of frames you can scrub by pointing. The stage plays a sampled preview, with its soundtrack when there is one. H.264 and MJPEG decoding are built in. For other codecs, such as HEVC, VP9 and AV1, the app can use `ffmpeg` and `ffprobe` from its `PATH` and, on a Mac, from Homebrew's folders.
+**Video** (MP4, MOV, MKV, WebM, M4V) shows a strip of frames you can scrub by pointing, and plays the full video at its native frame rate and resolution (up to 4K) with synchronized audio and looping (`L`). H.264 and MJPEG decoding are built in. For other codecs, such as HEVC, VP9 and AV1, the app can use `ffmpeg` and `ffprobe` from its `PATH` and, on a Mac, from Homebrew's folders.
 
-Audio files can be up to 256 MiB and videos up to 4 GiB. A soundtrack has the same 256 MiB limit as an audio file, so larger videos preview silently. Short tracks are held in memory; past about 6 minutes of stereo at 48 kHz, a track is read from disk as it plays.
+Audio files can be up to 256 MiB and videos (including their soundtracks) up to 4 GiB. Short audio tracks are held in memory; longer tracks and large video soundtracks stream directly from disk as they play.
 
 **Images** can be PNG, JPEG, HEIC, AVIF, WebP, GIF, TIFF, BMP, ICO or SVG. A camera RAW file (ARW, CR2, CR3, DNG, NEF, ORF, PEF, RAF, RW2) shows the largest JPEG preview the camera stored in it, at that preview's size.
 

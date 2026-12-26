@@ -283,14 +283,14 @@ impl Stage {
                 let showing = Showing::new(&file, Viewer::Audio, Some(stamp));
                 (Content::Audio(file), showing)
             }
-            Loaded::Video { stamp, preview } => {
+            Loaded::Video { stamp, playback } => {
                 let seek = self.take_seek_for(&file.path, cx);
                 self.video.update(cx, |video, cx| {
                     video.show(
                         Arc::clone(&file.path),
                         file.name.clone(),
                         stamp.len(),
-                        *preview,
+                        *playback,
                         seek,
                         cx,
                     );

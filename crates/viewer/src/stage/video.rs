@@ -17,7 +17,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, PaintQuad, ParentElement as _, Pixels, Render, Role, SharedString,
+    ObjectFit, PaintQuad, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
     TestSupportExt as _, Window, canvas, div, img, point, prelude::*, px, size,
 };
@@ -26,25 +26,34 @@ use crate::audio::{AudioEngine, DecodedAudio, format_duration_ms};
 use crate::search::SemanticHeatmap;
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
-use crate::video::VideoPreview;
+use crate::video::{FrameLookup, VideoPlayback, VideoStream};
 
 /// Horizontal padding inside the timeline canvas so clicks map pixel-for-pixel
 /// to the painted track and playhead.
 const TIMELINE_PAD_X: f32 = 10.0;
 
-/// Playhead redraw interval while playing (~30 fps; idle = 0 wakeups).
-const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
+/// Playhead redraw interval while playing (~60 fps; idle = 0 wakeups).
+const PLAYHEAD_TICK: Duration = Duration::from_millis(16);
 
-/// Video preview playback telemetry exposed through [`super::StageProbe`].
+const SEEK_POLL_TICK: Duration = Duration::from_millis(16);
+
+/// Video playback telemetry exposed through [`super::StageProbe`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct VideoProbe {
     pub(super) playing: bool,
+    pub(super) looping: bool,
     pub(super) position_ms: u64,
     pub(super) duration_ms: u64,
     pub(super) frames: usize,
 }
 
-/// Stage entity that renders the active video preview player.
+struct DisplayedFrame {
+    timestamp_ms: u64,
+    generation: u64,
+    image: Arc<RenderImage>,
+}
+
+/// Stage entity that renders the active streaming video player.
 pub(crate) struct VideoView {
     state: Entity<AppState>,
     engine: AudioEngine,
@@ -52,20 +61,23 @@ pub(crate) struct VideoView {
     path: Option<Arc<Path>>,
     name: SharedString,
     file_size: u64,
-    preview: Option<VideoPreview>,
+    playback: Option<VideoPlayback>,
+    current_frame: Option<DisplayedFrame>,
     heatmap: Option<SemanticHeatmap>,
     /// Current playhead position in milliseconds (for silent videos, or
     /// mirrored from `AudioEngine` when an audio track is loaded).
     position_ms: u64,
-    /// Active playback flag for silent videos (when `preview.audio` is `None`).
-    silent_playing: bool,
-    /// Anchor `(wall_time, start_position_ms)` while playing a silent video.
+    /// Anchor `(wall_time, start_position_ms)` while playing a silent video
+    /// (active whenever `playback.audio` is `None` or finished early).
     silent_anchor: Option<(Instant, u64)>,
+    stream_error: Option<SharedString>,
+    looping: bool,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     scrubbing: bool,
     volume: Entity<SliderState>,
     _volume_sub: Subscription,
     playhead_task: Option<Task<()>>,
+    seek_task: Option<Task<()>>,
 }
 
 impl VideoView {
@@ -83,11 +95,10 @@ impl VideoView {
             }
         });
         cx.on_release(|this, cx| {
-            if let Some(preview) = this.preview.take() {
-                for frame in preview.frames {
-                    cx.drop_image(frame.image, None);
-                }
+            if let Some(frame) = this.current_frame.take() {
+                cx.drop_image(frame.image, None);
             }
+            this.playback = None;
         })
         .detach();
         Self {
@@ -97,27 +108,30 @@ impl VideoView {
             path: None,
             name: SharedString::default(),
             file_size: 0,
-            preview: None,
+            playback: None,
+            current_frame: None,
             heatmap: None,
             position_ms: 0,
-            silent_playing: false,
             silent_anchor: None,
+            stream_error: None,
+            looping: false,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             scrubbing: false,
             volume,
             _volume_sub: volume_sub,
             playhead_task: None,
+            seek_task: None,
         }
     }
 
-    /// Loads a decoded [`VideoPreview`] into the Stage player, positioning the
+    /// Loads a streaming [`VideoPlayback`] into the Stage player, positioning the
     /// playhead directly at `start_ms` (e.g. from a timestamped search hit).
     pub(crate) fn show(
         &mut self,
         path: Arc<Path>,
         name: SharedString,
         file_size: u64,
-        preview: VideoPreview,
+        playback: VideoPlayback,
         seek: Option<u64>,
         cx: &mut Context<Self>,
     ) {
@@ -132,13 +146,20 @@ impl VideoView {
             self.engine.unload(prev);
         }
         self.release_frames(cx);
-        let duration_ms = effective_duration_ms(&preview);
-        let clamped_ms = start_ms.min(duration_ms);
-        if let Some(audio) = &preview.audio
+        let duration_ms = effective_duration_ms(&playback);
+        let clamped_ms = if has_known_duration(&playback) {
+            start_ms.min(duration_ms)
+        } else {
+            start_ms
+        };
+        if let Some(audio) = &playback.audio
             && clamped_ms < audio.playable_ms()
         {
             self.engine
                 .load_one_shot(Arc::clone(&path), audio, clamped_ms, false);
+        }
+        if clamped_ms > 0 {
+            let _sought = playback.stream.seek(clamped_ms, None);
         }
         if self.path.as_deref() != Some(path.as_ref()) {
             self.heatmap = None;
@@ -146,14 +167,18 @@ impl VideoView {
         self.path = Some(path);
         self.name = name;
         self.file_size = file_size;
-        self.preview = Some(preview);
+        self.playback = Some(playback);
         self.position_ms = clamped_ms;
-        self.silent_playing = false;
         self.silent_anchor = None;
+        self.stream_error = None;
         self.scrubbing = false;
         self.playhead_task = None;
-        if resumes {
+        self.seek_task = None;
+        let pending = self.sync_frame(clamped_ms, None, cx);
+        if resumes && self.stream_error.is_none() {
             self.toggle_play(cx);
+        } else {
+            self.wait_if_seeking(pending, clamped_ms, cx);
         }
         cx.notify();
     }
@@ -168,11 +193,21 @@ impl VideoView {
         self.path = None;
         self.heatmap = None;
         self.position_ms = 0;
-        self.silent_playing = false;
         self.silent_anchor = None;
+        self.stream_error = None;
         self.scrubbing = false;
         self.playhead_task = None;
+        self.seek_task = None;
         cx.notify();
+    }
+
+    pub(crate) fn release_handles(&mut self, cx: &mut Context<Self>) -> Option<Arc<VideoStream>> {
+        let stream = self.playback.take().map(|playback| {
+            playback.stream.close();
+            playback.stream
+        });
+        self.clear(cx);
+        stream
     }
 
     pub(crate) fn set_heatmap(&mut self, heatmap: Option<SemanticHeatmap>, cx: &mut Context<Self>) {
@@ -188,47 +223,142 @@ impl VideoView {
     }
 
     fn release_frames(&mut self, cx: &mut Context<Self>) {
-        if let Some(old) = self.preview.take() {
-            for frame in old.frames {
-                cx.drop_image(frame.image, None);
-            }
+        if let Some(old) = self.current_frame.take() {
+            cx.drop_image(old.image, None);
         }
+        self.playback = None;
+    }
+
+    fn fail_stream(&mut self, msg: String) {
+        self.position_ms = self.current_position_ms();
+        if let Some(path) = &self.path
+            && self.engine.is_playing_path(path)
+        {
+            self.engine.pause();
+        }
+        self.silent_anchor = None;
+        self.playhead_task = None;
+        self.seek_task = None;
+        self.stream_error = Some(msg.into());
+    }
+
+    fn sync_frame(
+        &mut self,
+        position_ms: u64,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(playback) = self.playback.as_ref() else {
+            return false;
+        };
+        let (cur_ts, cur_gen) = self
+            .current_frame
+            .as_ref()
+            .map_or((None, u64::MAX), |f| (Some(f.timestamp_ms), f.generation));
+        match playback.stream.frame_for(position_ms, cur_ts, cur_gen) {
+            FrameLookup::Ready { frame, generation } => {
+                let next = DisplayedFrame {
+                    timestamp_ms: frame.timestamp_ms,
+                    generation,
+                    image: frame.into_render_image(),
+                };
+                if let Some(old) = self.current_frame.replace(next) {
+                    cx.drop_image(old.image, window);
+                }
+                false
+            }
+            FrameLookup::Pending => true,
+            FrameLookup::Failed(msg) => {
+                self.fail_stream(msg);
+                false
+            }
+            FrameLookup::Unchanged => false,
+        }
+    }
+
+    fn wait_if_seeking(&mut self, pending: bool, position_ms: u64, cx: &mut Context<Self>) {
+        if pending
+            || self
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.stream.awaiting_frame(position_ms))
+        {
+            self.start_seek_waiter(cx);
+        } else {
+            self.seek_task = None;
+        }
+    }
+
+    fn start_seek_waiter(&mut self, cx: &mut Context<Self>) {
+        self.seek_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SEEK_POLL_TICK).await;
+                let keep_waiting = this.update(cx, |view, cx| {
+                    let pos = view.current_position_ms();
+                    let pending = view.sync_frame(pos, None, cx);
+                    let still_waiting = pending
+                        || view
+                            .playback
+                            .as_ref()
+                            .is_some_and(|p| p.stream.awaiting_frame(pos));
+                    if !still_waiting {
+                        view.seek_task = None;
+                    }
+                    cx.notify();
+                    still_waiting && !view.is_playing()
+                });
+                if !matches!(keep_waiting, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Toggles playback (Space shortcut and Play button).
     pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        let Some(preview) = self.preview.as_ref() else {
+        let Some(playback) = self.playback.as_ref() else {
             return;
         };
-        let duration_ms = effective_duration_ms(preview);
+        let duration_ms = effective_duration_ms(playback);
         if self.is_playing() {
-            self.position_ms = self.current_position_ms();
+            let pos = self.current_position_ms();
+            self.position_ms = pos;
             if let Some(path) = &self.path
                 && self.engine.is_playing_path(path)
             {
                 self.engine.pause();
             }
-            self.silent_playing = false;
             self.silent_anchor = None;
             self.playhead_task = None;
+            let pending = self.sync_frame(pos, None, cx);
+            self.wait_if_seeking(pending, pos, cx);
             cx.notify();
             return;
         }
-        let start = if duration_ms > 0 && self.position_ms >= duration_ms {
-            0
-        } else {
-            self.position_ms
-        };
+        let had_error = self.stream_error.take().is_some();
+        let restarted =
+            has_known_duration(playback) && duration_ms > 0 && self.position_ms >= duration_ms;
+        let start = if restarted { 0 } else { self.position_ms };
         self.position_ms = start;
-        if let Some(audio) = &preview.audio
-            && start < self.soundtrack_ms(audio)
+        if restarted || had_error {
+            let cur_ts = self.current_frame.as_ref().map(|f| f.timestamp_ms);
+            let _sought = playback.stream.seek(start, cur_ts);
+        }
+        let audio = playback.audio.clone();
+        self.seek_task = None;
+        let _pending = self.sync_frame(start, None, cx);
+        if self.stream_error.is_some() {
+            cx.notify();
+            return;
+        }
+        if let Some(audio) = audio
+            && start < self.soundtrack_ms(&audio)
             && let Some(path) = self.path.as_ref()
         {
             self.engine
-                .load_one_shot(Arc::clone(path), audio, start, true);
+                .load_one_shot(Arc::clone(path), &audio, start, true);
             self.start_audio_ticker(cx);
         } else {
-            self.silent_playing = true;
             self.silent_anchor = Some((self.engine.now(), start));
             self.start_silent_ticker(cx);
         }
@@ -242,34 +372,49 @@ impl VideoView {
             self.engine.stop();
         }
         self.position_ms = 0;
-        self.silent_playing = false;
         self.silent_anchor = None;
+        self.stream_error = None;
         self.playhead_task = None;
+        self.seek_task = None;
+        if let Some(playback) = self.playback.as_ref() {
+            let cur_ts = self.current_frame.as_ref().map(|f| f.timestamp_ms);
+            let _sought = playback.stream.seek(0, cur_ts);
+        }
+        let pending = self.sync_frame(0, None, cx);
+        self.wait_if_seeking(pending, 0, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        self.looping = !self.looping;
         cx.notify();
     }
 
     pub(crate) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        if self.preview.as_ref().is_some_and(|p| p.audio.is_some()) {
+        if self.playback.as_ref().is_some_and(|p| p.audio.is_some()) {
             let _ = self.engine.toggle_mute();
             cx.notify();
         }
     }
 
-    /// Seeks the video preview player directly to `ms` (updating both the active
-    /// frame and any synchronized audio track).
+    /// Seeks the video player directly to `ms` (updating both the streaming
+    /// frame decoder and any synchronized audio track).
     pub(crate) fn seek_ms(&mut self, ms: u64, cx: &mut Context<Self>) {
-        let Some(preview) = self.preview.as_ref() else {
+        let Some(playback) = self.playback.as_ref() else {
             return;
         };
-        let duration_ms = effective_duration_ms(preview);
+        let duration_ms = effective_duration_ms(playback);
         let clamped = ms.min(duration_ms);
         let was_playing = self.is_playing();
+        self.stream_error = None;
+        let cur_ts = self.current_frame.as_ref().map(|f| f.timestamp_ms);
+        let _sought = playback.stream.seek(clamped, cur_ts);
+        let audio = playback.audio.clone();
         self.position_ms = clamped;
-        if let Some(audio) = &preview.audio
+        if let Some(audio) = audio
             && let Some(path) = self.path.as_ref()
         {
-            if clamped < self.soundtrack_ms(audio) {
-                self.silent_playing = false;
+            if clamped < self.soundtrack_ms(&audio) {
                 self.silent_anchor = None;
                 if self.engine.snapshot().path.as_deref() == Some(path.as_ref()) {
                     self.engine.seek_ms(clamped);
@@ -278,7 +423,7 @@ impl VideoView {
                     }
                 } else {
                     self.engine
-                        .load_one_shot(Arc::clone(path), audio, clamped, was_playing);
+                        .load_one_shot(Arc::clone(path), &audio, clamped, was_playing);
                 }
                 if was_playing {
                     self.start_audio_ticker(cx);
@@ -288,31 +433,37 @@ impl VideoView {
                     self.engine.pause();
                 }
                 if was_playing {
-                    self.silent_playing = true;
                     self.silent_anchor = Some((self.engine.now(), clamped));
                     self.start_silent_ticker(cx);
                 }
             }
-        } else if self.silent_playing {
+        } else if self.silent_anchor.is_some() {
             self.silent_anchor = Some((self.engine.now(), clamped));
+        }
+        let pending = self.sync_frame(clamped, None, cx);
+        if was_playing {
+            self.seek_task = None;
+        } else {
+            self.wait_if_seeking(pending, clamped, cx);
         }
         cx.notify();
     }
 
     pub(super) fn probe(&self) -> VideoProbe {
-        let Some(preview) = self.preview.as_ref() else {
+        let Some(playback) = self.playback.as_ref() else {
             return VideoProbe::default();
         };
         VideoProbe {
             playing: self.is_playing(),
+            looping: self.looping,
             position_ms: self.current_position_ms(),
-            duration_ms: effective_duration_ms(preview),
-            frames: preview.frames.len(),
+            duration_ms: effective_duration_ms(playback),
+            frames: playback.stream.available_frames(),
         }
     }
 
     fn is_playing(&self) -> bool {
-        self.silent_playing
+        self.silent_anchor.is_some()
             || self
                 .path
                 .as_deref()
@@ -329,11 +480,11 @@ impl VideoView {
     }
 
     fn current_position_ms(&self) -> u64 {
-        let Some(preview) = self.preview.as_ref() else {
+        let Some(playback) = self.playback.as_ref() else {
             return 0;
         };
-        let duration_ms = effective_duration_ms(preview);
-        if preview.audio.is_some()
+        let duration_ms = effective_duration_ms(playback);
+        if playback.audio.is_some()
             && let Some(path) = self.path.as_deref()
         {
             let snap = self.engine.snapshot();
@@ -341,14 +492,20 @@ impl VideoView {
                 return snap.position_ms.min(duration_ms.max(snap.duration_ms));
             }
         }
-        if self.silent_playing
-            && let Some((started, base)) = self.silent_anchor
-        {
+        if let Some((started, base)) = self.silent_anchor {
             let elapsed = self.engine.now().saturating_duration_since(started);
             let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            return base.saturating_add(elapsed).min(duration_ms);
+            let next = base.saturating_add(elapsed);
+            if has_known_duration(playback) {
+                return next.min(duration_ms);
+            }
+            return next.min(playback.stream.max_seen_ms());
         }
-        self.position_ms.min(duration_ms)
+        if has_known_duration(playback) {
+            self.position_ms.min(duration_ms)
+        } else {
+            self.position_ms
+        }
     }
 
     fn start_audio_ticker(&mut self, cx: &mut Context<Self>) {
@@ -361,29 +518,42 @@ impl VideoView {
                 let pos = snap.position_ms;
                 let audio_dur = snap.duration_ms;
                 let snap_path = snap.path;
-                let updated = this.update(cx, |view, cx| {
+                let keep_going = this.update(cx, |view, cx| {
                     let same_track = snap_path.as_deref() == view.path.as_deref();
                     if same_track {
                         view.position_ms = view.position_ms.max(pos);
                     }
+                    let duration_ms = view.playback.as_ref().map_or(0, effective_duration_ms);
+                    let pending = view.sync_frame(view.position_ms, None, cx);
+                    if view.stream_error.is_some() {
+                        cx.notify();
+                        return false;
+                    }
                     if !playing {
-                        let continue_silently = same_track
-                            && pos >= audio_dur
-                            && view
-                                .preview
-                                .as_ref()
-                                .is_some_and(|p| view.position_ms < effective_duration_ms(p));
+                        let continue_silently =
+                            same_track && pos >= audio_dur && view.position_ms < duration_ms;
                         if continue_silently {
-                            view.silent_playing = true;
                             view.silent_anchor = Some((engine.now(), view.position_ms));
                             view.start_silent_ticker(cx);
+                        } else if view.looping
+                            && same_track
+                            && duration_ms > 0
+                            && pos >= audio_dur
+                            && view.position_ms >= duration_ms
+                        {
+                            view.playhead_task = None;
+                            view.position_ms = duration_ms;
+                            view.toggle_play(cx);
                         } else {
                             view.playhead_task = None;
+                            let pos = view.position_ms;
+                            view.wait_if_seeking(pending, pos, cx);
                         }
                     }
                     cx.notify();
+                    playing
                 });
-                if !playing || updated.is_err() {
+                if !matches!(keep_going, Ok(true)) {
                     break;
                 }
             }
@@ -395,19 +565,37 @@ impl VideoView {
             loop {
                 cx.background_executor().timer(PLAYHEAD_TICK).await;
                 let keep_going = this.update(cx, |view, cx| {
-                    let Some(preview) = view.preview.as_ref() else {
-                        view.silent_playing = false;
+                    let Some(playback) = view.playback.as_ref() else {
+                        view.silent_anchor = None;
                         view.playhead_task = None;
                         return false;
                     };
-                    let duration_ms = effective_duration_ms(preview);
+                    let known_duration = has_known_duration(playback);
+                    let duration_ms = effective_duration_ms(playback);
+                    let seen_ms = playback.stream.max_seen_ms();
                     let pos = view.current_position_ms();
                     view.position_ms = pos;
+                    let pending = view.sync_frame(pos, None, cx);
+                    if view.stream_error.is_some() {
+                        cx.notify();
+                        return false;
+                    }
+                    if !known_duration {
+                        if pos >= seen_ms {
+                            view.silent_anchor = Some((view.engine.now(), seen_ms));
+                        }
+                        cx.notify();
+                        return true;
+                    }
                     if duration_ms == 0 || pos >= duration_ms {
-                        view.silent_playing = false;
                         view.silent_anchor = None;
                         view.playhead_task = None;
-                        cx.notify();
+                        if view.looping && duration_ms > 0 {
+                            view.toggle_play(cx);
+                        } else {
+                            view.wait_if_seeking(pending, pos, cx);
+                            cx.notify();
+                        }
                         return false;
                     }
                     cx.notify();
@@ -421,10 +609,10 @@ impl VideoView {
     }
 
     fn seek_at_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let Some(preview) = self.preview.as_ref() else {
+        let Some(playback) = self.playback.as_ref() else {
             return;
         };
-        let duration_ms = effective_duration_ms(preview);
+        let duration_ms = effective_duration_ms(playback);
         let bounds = self.timeline_bounds.get();
         let width: f32 = bounds.size.width.into();
         let draw_w = (width - TIMELINE_PAD_X * 2.0).max(1.0);
@@ -445,33 +633,36 @@ impl VideoView {
     }
 }
 
-/// A soundtrack may exist in the container but be absent in the preview.
+/// A soundtrack may exist in the container but use an unsupported codec.
 /// Only decoded soundtracks have working volume controls.
-fn soundtrack_spec(preview: &VideoPreview, file_size: u64) -> Option<String> {
-    match &preview.audio {
+fn soundtrack_spec(playback: &VideoPlayback) -> Option<String> {
+    match &playback.audio {
         Some(_) => None,
-        None if !preview.metadata.has_audio => Some("Silent".into()),
-        None if file_size > crate::audio::AUDIO_FILE_LIMIT => Some("Audio over size limit".into()),
+        None if !playback.metadata.has_audio => Some("Silent".into()),
         None => Some("Audio unavailable".into()),
     }
 }
 
-fn effective_duration_ms(preview: &VideoPreview) -> u64 {
-    preview
-        .metadata
-        .duration_ms
-        .max(preview.audio.as_ref().map_or(0, |a| a.metadata.duration_ms))
-        .max(preview.frames.last().map_or(0, |f| f.timestamp_ms))
+fn has_known_duration(playback: &VideoPlayback) -> bool {
+    playback.metadata.duration_ms > 0
+        || playback
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.metadata.duration_ms > 0)
+        || playback.stream.has_ended()
 }
 
-fn frame_index_for_time(preview: &VideoPreview, position_ms: u64) -> usize {
-    if preview.frames.len() <= 1 {
-        return 0;
-    }
-    let idx = preview
-        .frames
-        .partition_point(|frame| frame.timestamp_ms <= position_ms);
-    idx.saturating_sub(1).min(preview.frames.len() - 1)
+fn effective_duration_ms(playback: &VideoPlayback) -> u64 {
+    playback
+        .metadata
+        .duration_ms
+        .max(
+            playback
+                .audio
+                .as_ref()
+                .map_or(0, |a| a.metadata.duration_ms),
+        )
+        .max(playback.stream.max_seen_ms())
 }
 
 impl Render for VideoView {
@@ -479,14 +670,15 @@ impl Render for VideoView {
         clippy::too_many_lines,
         reason = "structured single-screen cinema video player layout: header, frame surface, timeline, transport"
     )]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let position_ms = self.current_position_ms();
+        let _pending = self.sync_frame(position_ms, Some(window), cx);
         let theme = cx.theme();
-        let Some(preview) = self.preview.as_ref() else {
+        let Some(playback) = self.playback.as_ref() else {
             return div().size_full().into_any_element();
         };
-        let meta = &preview.metadata;
-        let duration_ms = effective_duration_ms(preview);
-        let position_ms = self.current_position_ms();
+        let meta = &playback.metadata;
+        let duration_ms = effective_duration_ms(playback);
         let playing = self.is_playing();
         #[expect(clippy::cast_precision_loss, reason = "normalized timeline progress")]
         let progress = if duration_ms > 0 {
@@ -494,10 +686,7 @@ impl Render for VideoView {
         } else {
             0.0
         };
-        let active_frame = preview
-            .frames
-            .get(frame_index_for_time(preview, position_ms))
-            .map(|f| Arc::clone(&f.image));
+        let active_frame = self.current_frame.as_ref().map(|f| Arc::clone(&f.image));
 
         let precise = duration_ms < 60_000;
         let elapsed_label: SharedString = format_duration_ms(position_ms, precise).into();
@@ -518,7 +707,7 @@ impl Render for VideoView {
         if duration_ms > 0 {
             specs.push(format_duration_ms(duration_ms, precise).into());
         }
-        let audio_status = soundtrack_spec(preview, self.file_size);
+        let audio_status = soundtrack_spec(playback);
         let full_audio = audio_status.is_none();
         if let Some(spec) = audio_status {
             specs.push(spec.into());
@@ -526,18 +715,6 @@ impl Render for VideoView {
         if self.file_size > 0 {
             specs.push(format_size(self.file_size).into());
         }
-
-        // Normalized tick positions for decoded preview frames on the scrub bar.
-        let tick_positions: Vec<f32> = if duration_ms > 0 && preview.frames.len() > 1 {
-            #[expect(clippy::cast_precision_loss, reason = "normalized keyframe markers")]
-            preview
-                .frames
-                .iter()
-                .map(|f| (f.timestamp_ms as f32 / duration_ms as f32).clamp(0.0, 1.0))
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         let bounds_cell = Rc::clone(&self.timeline_bounds);
         let primary = theme.primary;
@@ -556,7 +733,6 @@ impl Render for VideoView {
                     window,
                     bounds,
                     progress,
-                    &tick_positions,
                     heatmap_for_paint.as_ref(),
                     primary,
                     warning,
@@ -645,7 +821,21 @@ impl Render for VideoView {
             .accessibility_label("Stop")
             .on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
 
-        let has_audio = preview.audio.is_some();
+        let loop_btn = {
+            let btn = Button::new("video-loop-toggle")
+                .icon(Icon::new(AssetIcon::Repeat))
+                .compact()
+                .tooltip("Loop (L)")
+                .accessibility_label("Loop")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_loop(cx)));
+            if self.looping {
+                btn.primary()
+            } else {
+                btn.ghost()
+            }
+        };
+
+        let has_audio = playback.audio.is_some();
         let snap = self.engine.snapshot();
         let audio_controls = has_audio.then(|| {
             let mute_icon = if snap.muted || snap.volume <= 0.001 {
@@ -708,6 +898,28 @@ impl Render for VideoView {
                         .child("Audio"),
                 )
             });
+
+        let playback_error = self.stream_error.clone().map(|label| {
+            h_flex()
+                .id("video-playback-error")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(label.clone())
+                .px_2p5()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .rounded(theme.radius)
+                .bg(theme.warning.opacity(0.14))
+                .border_1()
+                .border_color(theme.warning.opacity(0.45))
+                .child(
+                    Icon::new(AssetIcon::TriangleAlert)
+                        .size_3p5()
+                        .text_color(theme.warning),
+                )
+                .child(div().text_xs().text_color(theme.warning).child(label))
+        });
 
         let cinema_frame = div()
             .id("video-frame")
@@ -834,6 +1046,7 @@ impl Render for VideoView {
                                     ),
                             ),
                     )
+                    .children(playback_error)
                     .child(
                         h_flex()
                             .flex_shrink_0()
@@ -846,7 +1059,8 @@ impl Render for VideoView {
                                     .items_center()
                                     .gap_1p5()
                                     .child(play_btn)
-                                    .child(stop_btn),
+                                    .child(stop_btn)
+                                    .child(loop_btn),
                             )
                             .children(audio_controls),
                     ),
@@ -928,7 +1142,6 @@ fn paint_timeline(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     progress: f32,
-    ticks: &[f32],
     heatmap: Option<&SemanticHeatmap>,
     primary: gpui_kit::Hsla,
     warning: gpui_kit::Hsla,
@@ -987,15 +1200,6 @@ fn paint_timeline(
         border_style: gpui_kit::BorderStyle::default(),
     });
 
-    // Subtle keyframe ticks along the rail.
-    for &t in ticks {
-        let tx = track_x + t * draw_w;
-        window.paint_quad(gpui_kit::fill(
-            Bounds::new(point(px(tx), px(track_y + 1.0)), size(px(1.0), px(2.0))),
-            muted.opacity(0.42),
-        ));
-    }
-
     // Active progress fill.
     let fill_w = (progress.clamp(0.0, 1.0) * draw_w).max(0.0);
     if fill_w > 0.5 {
@@ -1040,23 +1244,299 @@ mod tests {
             (2000, image::RgbImage::new(16, 16)),
         ];
         crate::video::decode::write_test_mkv(&path, &frames, Some(&[0; 1600])).unwrap();
-        let mut preview = crate::video::decode_video_preview(&path, &false.into()).unwrap();
-        assert_eq!(soundtrack_spec(&preview, 100), None);
-        let track = preview.audio.as_mut().unwrap();
+        let mut playback = crate::video::open_video_playback(&path, &false.into()).unwrap();
+        assert_eq!(soundtrack_spec(&playback), None);
+        let track = playback.audio.as_mut().unwrap();
         track.metadata.duration_ms = 4000;
-        assert_eq!(effective_duration_ms(&preview), 4000);
-        assert_eq!(frame_index_for_time(&preview, 3500), 1);
-        preview.audio = None;
+        assert_eq!(effective_duration_ms(&playback), 4000);
+        playback.audio = None;
         assert_eq!(
-            soundtrack_spec(&preview, 100).as_deref(),
+            soundtrack_spec(&playback).as_deref(),
             Some("Audio unavailable")
         );
-        assert_eq!(
-            soundtrack_spec(&preview, crate::audio::AUDIO_FILE_LIMIT + 1).as_deref(),
-            Some("Audio over size limit")
-        );
-        preview.metadata.has_audio = false;
-        assert_eq!(soundtrack_spec(&preview, 100).as_deref(), Some("Silent"));
-        assert_eq!(effective_duration_ms(&preview), 4000);
+        playback.metadata.has_audio = false;
+        assert_eq!(soundtrack_spec(&playback).as_deref(), Some("Silent"));
+        assert_eq!(effective_duration_ms(&playback), 4000);
+        playback.stream.close_and_join();
+    }
+
+    #[gpui_kit::test]
+    fn pausing_mid_seek_keeps_seek_waiter_alive_until_frame_lands(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long_seek.mkv");
+        let frames: Vec<(u64, image::RgbImage)> = (0..64u64)
+            .map(|i| {
+                let c = u8::try_from((i * 4) % 256).unwrap();
+                (
+                    i * 40,
+                    image::RgbImage::from_pixel(160, 120, image::Rgb([c, 255 - c, 64])),
+                )
+            })
+            .collect();
+        crate::video::decode::write_test_mkv(&path, &frames, None).unwrap();
+        let playback = crate::video::open_video_playback(&path, &false.into()).unwrap();
+
+        let video = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::Launch::Tree(Arc::new(explorer::Tree::from_paths(&[]).unwrap())),
+                    cx,
+                )
+            });
+            let engine = AudioEngine::new(
+                crate::audio::AudioOutput::Silent,
+                cx.background_executor().clone(),
+            );
+            let volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).default_value(1.0));
+            cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+        });
+
+        let target_ms = 63 * 40;
+        video.update(cx, |view, cx| {
+            view.show(
+                Arc::from(path.as_path()),
+                "long_seek.mkv".into(),
+                0,
+                playback,
+                None,
+                cx,
+            );
+            view.toggle_play(cx);
+            assert!(view.is_playing());
+            view.seek_ms(target_ms, cx);
+            assert!(view.seek_task.is_none());
+            view.toggle_play(cx);
+            assert!(!view.is_playing());
+            assert!(
+                view.seek_task.is_some(),
+                "pausing while seek is pending must start seek_task"
+            );
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.executor().advance_clock(SEEK_POLL_TICK);
+            cx.run_until_parked();
+            let settled = cx.read_entity(&video, |view, _| view.seek_task.is_none());
+            if settled {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "seek_task should settle after frame arrives"
+            );
+            std::thread::yield_now();
+        }
+        cx.read_entity(&video, |view, _| {
+            let shown_ts = view.current_frame.as_ref().map(|f| f.timestamp_ms);
+            assert!(
+                shown_ts.is_some_and(|ts| ts >= target_ms - 40),
+                "expected post-seek frame near {target_ms} ms, got {shown_ts:?}"
+            );
+            assert!(view.seek_task.is_none());
+        });
+        video.update(cx, VideoView::clear);
+    }
+
+    #[gpui_kit::test]
+    fn mid_stream_decoder_failure_stops_playback_and_surfaces_error(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let frames = [
+            (0, image::RgbImage::new(32, 32)),
+            (1_000, image::RgbImage::new(32, 32)),
+        ];
+        let audio_samples = vec![0i16; 16_000];
+        crate::video::decode::write_test_mkv(&path, &frames, Some(&audio_samples)).unwrap();
+        let playback = crate::video::open_video_playback(&path, &false.into()).unwrap();
+        let stream = Arc::clone(&playback.stream);
+
+        let video = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::Launch::Tree(Arc::new(explorer::Tree::from_paths(&[]).unwrap())),
+                    cx,
+                )
+            });
+            let engine = AudioEngine::new(
+                crate::audio::AudioOutput::Silent,
+                cx.background_executor().clone(),
+            );
+            let volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).default_value(1.0));
+            cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+        });
+
+        video.update(cx, |view, cx| {
+            view.show(
+                Arc::from(path.as_path()),
+                "clip.mkv".into(),
+                0,
+                playback,
+                None,
+                cx,
+            );
+            view.toggle_play(cx);
+            assert!(view.is_playing());
+        });
+
+        stream.inject_error_for_test("Video decoding timed out");
+        cx.executor().advance_clock(PLAYHEAD_TICK);
+        cx.run_until_parked();
+
+        cx.read_entity(&video, |view, _| {
+            assert!(
+                !view.is_playing(),
+                "playback must stop on mid-stream failure"
+            );
+            assert!(view.playhead_task.is_none());
+            assert_eq!(
+                view.stream_error.as_deref(),
+                Some("Video decoding timed out")
+            );
+        });
+        video.update(cx, VideoView::clear);
+    }
+
+    #[gpui_kit::test]
+    fn unknown_duration_stream_buffers_until_eof_instead_of_stopping_early(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let stream = Arc::new(VideoStream::from_test_frames(&[0, 200], false));
+        let playback = VideoPlayback {
+            metadata: crate::video::decode::VideoMetadata {
+                width: 4,
+                height: 4,
+                duration_ms: 0,
+                fps: Some(25.0),
+                codec: "H.264".to_owned(),
+                has_audio: false,
+                title: None,
+            },
+            stream: Arc::clone(&stream),
+            audio: None,
+        };
+        let video = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::Launch::Tree(Arc::new(explorer::Tree::from_paths(&[]).unwrap())),
+                    cx,
+                )
+            });
+            let engine = AudioEngine::new(
+                crate::audio::AudioOutput::Silent,
+                cx.background_executor().clone(),
+            );
+            let volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).default_value(1.0));
+            cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+        });
+
+        let fake_path: Arc<Path> = Arc::from(Path::new("stream.mkv"));
+        video.update(cx, |view, cx| {
+            view.show(fake_path, "stream.mkv".into(), 0, playback, None, cx);
+            view.toggle_play(cx);
+            assert!(view.is_playing());
+        });
+
+        for _ in 0..8 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        cx.read_entity(&video, |view, _| {
+            assert!(
+                view.is_playing(),
+                "unknown-duration video must keep playing while decoder has not reached EOF"
+            );
+            assert_eq!(view.position_ms, 200);
+        });
+
+        stream.push_test_frame(600, true);
+        for _ in 0..6 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        cx.read_entity(&video, |view, _| {
+            assert!(
+                !view.is_playing(),
+                "playback must stop once EOF is confirmed and reached"
+            );
+            assert_eq!(view.position_ms, 600);
+        });
+        video.update(cx, VideoView::clear);
+    }
+
+    #[gpui_kit::test]
+    fn slow_decoder_trailing_end_of_known_duration_converges_to_final_frame(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let stream = Arc::new(VideoStream::from_test_frames(&[0, 400], false));
+        let playback = VideoPlayback {
+            metadata: crate::video::decode::VideoMetadata {
+                width: 4,
+                height: 4,
+                duration_ms: 1_000,
+                fps: Some(25.0),
+                codec: "H.264".to_owned(),
+                has_audio: false,
+                title: None,
+            },
+            stream: Arc::clone(&stream),
+            audio: None,
+        };
+        let video = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::Launch::Tree(Arc::new(explorer::Tree::from_paths(&[]).unwrap())),
+                    cx,
+                )
+            });
+            let engine = AudioEngine::new(
+                crate::audio::AudioOutput::Silent,
+                cx.background_executor().clone(),
+            );
+            let volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).default_value(1.0));
+            cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+        });
+
+        let fake_path: Arc<Path> = Arc::from(Path::new("slow.mkv"));
+        video.update(cx, |view, cx| {
+            view.show(fake_path, "slow.mkv".into(), 0, playback, None, cx);
+            view.toggle_play(cx);
+        });
+
+        for _ in 0..12 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        cx.read_entity(&video, |view, _| {
+            assert!(!view.is_playing());
+            assert_eq!(view.position_ms, 1_000);
+            assert!(
+                view.seek_task.is_some(),
+                "waiter must remain active until decoder catches up to final frame"
+            );
+            assert_eq!(
+                view.current_frame.as_ref().map(|f| f.timestamp_ms),
+                Some(400)
+            );
+        });
+
+        stream.push_test_frame(960, true);
+        cx.executor().advance_clock(SEEK_POLL_TICK);
+        cx.run_until_parked();
+        cx.read_entity(&video, |view, _| {
+            assert_eq!(
+                view.current_frame.as_ref().map(|f| f.timestamp_ms),
+                Some(960)
+            );
+            assert!(
+                view.seek_task.is_none(),
+                "waiter must stop once EOF and final frame arrive"
+            );
+        });
+        video.update(cx, VideoView::clear);
     }
 }

@@ -498,10 +498,15 @@ impl StageProbe {
         self.video.duration_ms
     }
 
-    /// Number of decoded frames currently loaded in the Stage video preview player.
+    /// Number of decoded frames currently buffered in the Stage video player.
     #[must_use]
     pub fn video_frames(&self) -> usize {
         self.video.frames
+    }
+
+    #[must_use]
+    pub fn video_looping(&self) -> bool {
+        self.video.looping
     }
 }
 
@@ -1066,6 +1071,8 @@ impl Stage {
     fn toggle_audio_loop(&mut self, _: &ToggleAudioLoop, _: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.content, Content::Audio(_)) {
             self.audio.update(cx, AudioView::toggle_loop);
+        } else if matches!(self.content, Content::Video(_)) {
+            self.video.update(cx, VideoView::toggle_loop);
         }
     }
 
@@ -1192,7 +1199,7 @@ impl Stage {
         &mut self,
         paths: &[std::path::PathBuf],
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Arc<crate::video::VideoStream>> {
         self.compare
             .update(cx, |compare, _| compare.release_handles_for(paths));
         let touches = |target: &Path| paths.iter().any(|p| target == p || target.starts_with(p));
@@ -1202,6 +1209,7 @@ impl Stage {
             self.audio_engine.unload(&playing);
         }
         let mut cleared_content = false;
+        let mut released_video = None;
         if let Content::Audio(file) = &self.content
             && touches(&file.path)
         {
@@ -1211,7 +1219,7 @@ impl Stage {
         if let Content::Video(file) = &self.content
             && touches(&file.path)
         {
-            self.video.update(cx, VideoView::clear);
+            released_video = self.video.update(cx, VideoView::release_handles);
             cleared_content = true;
         }
         if cleared_content {
@@ -1220,6 +1228,7 @@ impl Stage {
             self.load = None;
             cx.notify();
         }
+        released_video
     }
 
     pub(crate) fn gallery_pointed(&self, cx: &App) -> Option<HeldNode> {
