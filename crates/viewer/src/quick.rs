@@ -20,7 +20,7 @@ use crate::keys::{
     FindInFile, Minimize, OpenInFullWindow, Refresh, Reveal, ToggleFullScreen, Zoom, ZoomIn,
     ZoomOut, ZoomReset,
 };
-use crate::stage::{Stage, StageProbe};
+use crate::stage::{PromotePath, Stage, StageProbe};
 use crate::state::AppState;
 use crate::theme::{self, Appearance};
 use crate::title_bar;
@@ -104,6 +104,16 @@ impl QuickView {
         let stage = cx.new(|cx| Stage::new_quick(app_state.clone(), &session, window, cx));
         window.focus(&stage.focus_handle(cx), cx);
         let subscriptions = vec![
+            cx.observe_in(&app_state, window, |this, _, window, cx| {
+                this.sync_current(window, cx);
+            }),
+            cx.subscribe_in(
+                &stage,
+                window,
+                |this, _, event: &PromotePath, window, cx| {
+                    this.promote_path(event.0.clone(), window, cx);
+                },
+            ),
             cx.observe_window_appearance(window, |this, window, cx| {
                 if this.appearance == Appearance::System {
                     theme::follow_system(window, cx);
@@ -158,9 +168,30 @@ impl QuickView {
         }
     }
 
+    fn sync_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((explorer, id)) = self.state.read(cx).current_node() else {
+            return;
+        };
+        let tree = explorer.tree();
+        if !tree.is_file(id) {
+            return;
+        }
+        let path = tree.abs_path(id);
+        if path == self.path {
+            return;
+        }
+        self.name = tree.name(id).to_owned().into();
+        self.path = path;
+        window.set_window_title(&self.name);
+        cx.notify();
+    }
+
     fn open_in_full_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.promote_path(self.path.clone(), window, cx);
+    }
+
+    fn promote_path(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(callback) = self.on_open_full.clone() {
-            let path = self.path.clone();
             let handle = window.window_handle();
             cx.defer(move |cx| callback.call(path, handle, cx));
         }

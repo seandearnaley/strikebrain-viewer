@@ -76,8 +76,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use explorer::{HeldNode, Viewer};
 use gpui_kit::component::slider::SliderState;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, Result, SharedString,
-    Subscription, Task, Window, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Result,
+    SharedString, Subscription, Task, Window, px,
 };
 
 use crate::audio::AudioEngine;
@@ -563,6 +563,11 @@ impl std::fmt::Debug for Stage {
             .finish_non_exhaustive()
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PromotePath(pub(crate) std::path::PathBuf);
+
+impl EventEmitter<PromotePath> for Stage {}
 
 impl Focusable for Stage {
     fn focus_handle(&self, _: &App) -> FocusHandle {

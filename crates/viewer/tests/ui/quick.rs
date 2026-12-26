@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, point, px};
 use viewer::{
     AppState, AppView, AudioOutput, OpenFullCallback, QuickView, StateStore, open_main_window,
     open_quick_window,
 };
 
-use crate::{Locked, finish_open, folder, node_at, press, read, write};
+use crate::{Locked, clipboard, dispatch, finish_open, folder, node_at, press, read, write};
 
 fn open_quick(
     cx: &mut TestAppContext,
@@ -250,4 +250,67 @@ fn csv_quick_window_toggles_table_and_closes_without_affecting_open_workspace(
         vec![main_handle],
         "closing a quick window leaves the open workspace window intact"
     );
+}
+
+fn click_markdown_link(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window.find("stage-markdown").bounds();
+        crate::click_without_frame(
+            window,
+            point(bounds.left() + px(120.), bounds.top() + px(36.)),
+            cx,
+        );
+    })
+    .expect("click Markdown link");
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn following_local_markdown_links_updates_quick_window_identity_and_promotes_folders(
+    cx: &mut TestAppContext,
+) {
+    let dir = folder(&[
+        ("first.md", "[second document link](second.md)\n"),
+        ("second.md", "# Second\n\nBody.\n"),
+        ("to_folder.md", "[open docs folder link](docs)\n"),
+        ("docs/readme.txt", "hello"),
+    ]);
+    let first = dir.path().join("first.md");
+    let second = explorer::canonical(&dir.path().join("second.md")).unwrap();
+    let docs = explorer::canonical(&dir.path().join("docs")).unwrap();
+
+    let promoted: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&promoted);
+    let callback = OpenFullCallback::new(move |path, quick_handle, cx| {
+        seen.borrow_mut().push(path);
+        let _closed = quick_handle.update(cx, |_, window, _| window.remove_window());
+    });
+
+    let (handle, quick) = open_quick(cx, first, None, Some(callback.clone()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("quick-title").label(), Some("first.md"));
+    })
+    .unwrap();
+    click_markdown_link(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("quick-title").label(), Some("second.md"));
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| quick.read(cx).path().to_path_buf()), second);
+
+    dispatch(cx, handle, viewer::keys::CopyPath);
+    assert_eq!(clipboard(cx), Some(second.to_string_lossy().into_owned()));
+
+    press(cx, handle, "enter");
+    assert_eq!(*promoted.borrow(), vec![second]);
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+
+    let (handle, _) = open_quick(cx, dir.path().join("to_folder.md"), None, Some(callback));
+    click_markdown_link(cx, handle);
+    assert_eq!(promoted.borrow().last(), Some(&docs));
+    assert!(cx.update(|cx| cx.windows().is_empty()));
 }
