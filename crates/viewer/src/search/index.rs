@@ -1317,6 +1317,121 @@ impl<'db> SourceFile<'db> {
     }
 }
 
+pub(super) struct ScopeIndexInventory {
+    pub files: HashMap<String, (i64, i64, MediaKind)>,
+    pub text_docs: HashMap<String, (i64, i64, MediaKind)>,
+    pub failed_files: HashMap<String, (i64, i64)>,
+}
+
+pub(super) fn indexed_roots_read_only(base: &Path, profile: ModelProfile) -> Result<Vec<PathBuf>> {
+    let dir = index_dir(base, profile);
+    if !dir.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut roots = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "sqlite") {
+            continue;
+        }
+        let Ok(db) = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            continue;
+        };
+        let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+        if !db.table_exists(None, "files").unwrap_or(false)
+            || !meta_matches(&db, profile).unwrap_or(false)
+        {
+            continue;
+        }
+        if let Ok(name) = db.query_row("SELECT name FROM source LIMIT 1", [], |row| {
+            row.get::<_, String>(0)
+        }) && !name.is_empty()
+        {
+            roots.push(PathBuf::from(name));
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+
+fn scope_bounds(root: &Path, scope: &Path) -> Result<Option<(String, String)>> {
+    let relative = scope
+        .strip_prefix(root)
+        .context("Search scope outside index root")?
+        .to_str()
+        .context("Invalid search scope")?;
+    if relative.is_empty() {
+        return Ok(None);
+    }
+    let separator = std::path::MAIN_SEPARATOR;
+    let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
+    Ok(Some((
+        format!("{relative}{separator}"),
+        format!("{relative}{after}"),
+    )))
+}
+
+pub(super) fn index_scope_inventory(
+    db: &Connection,
+    root: &Path,
+    scope: &Path,
+) -> Result<ScopeIndexInventory> {
+    let bounds = scope_bounds(root, scope)?;
+    let mut files = HashMap::new();
+    let mut text_docs = HashMap::new();
+    let mut failed_files = HashMap::new();
+    let query_media =
+        |table: &str, out: &mut HashMap<String, (i64, i64, MediaKind)>| -> Result<()> {
+            if !db.table_exists(None, table)? {
+                return Ok(());
+            }
+            let mut stmt;
+            let mut rows = if let Some((lo, hi)) = &bounds {
+                stmt = db.prepare(&format!(
+                "SELECT path, size, mtime, media_kind FROM {table} WHERE path >= ?1 AND path < ?2"
+            ))?;
+                stmt.query(params![lo, hi])?
+            } else {
+                stmt = db.prepare(&format!(
+                    "SELECT path, size, mtime, media_kind FROM {table}"
+                ))?;
+                stmt.query([])?
+            };
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                let size: i64 = row.get(1)?;
+                let mtime: i64 = row.get(2)?;
+                let kind = MediaKind::from_db(row.get(3)?)?;
+                out.insert(path, (size, mtime, kind));
+            }
+            Ok(())
+        };
+    query_media("files", &mut files)?;
+    query_media("text_docs", &mut text_docs)?;
+    if db.table_exists(None, "failed_files")? {
+        let mut stmt;
+        let mut rows = if let Some((lo, hi)) = &bounds {
+            stmt = db.prepare(
+                "SELECT path, size, mtime FROM failed_files WHERE path >= ?1 AND path < ?2",
+            )?;
+            stmt.query(params![lo, hi])?
+        } else {
+            stmt = db.prepare("SELECT path, size, mtime FROM failed_files")?;
+            stmt.query([])?
+        };
+        while let Some(row) = rows.next()? {
+            failed_files.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        }
+    }
+    Ok(ScopeIndexInventory {
+        files,
+        text_docs,
+        failed_files,
+    })
+}
+
 /// Opens `root`'s index to read it, unless there is none, or none of this
 /// profile and version.
 pub(super) fn open_reader(

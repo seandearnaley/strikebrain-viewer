@@ -37,8 +37,8 @@ pub use persist::{
     SavedWindow, StateStore, fit, plan_launch,
 };
 pub use search::{
-    ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode, SearchSettings,
-    SeedPolarity, Sensitivity, VisionDetail,
+    CLI_SEARCH_SUBCOMMAND, ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode,
+    SearchSettings, SeedPolarity, Sensitivity, VisionDetail, run_cli_search,
 };
 pub use stage::{GalleryProbe, StageProbe};
 pub use state::{

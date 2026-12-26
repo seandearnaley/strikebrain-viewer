@@ -7,16 +7,19 @@ use std::process::ExitCode;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use viewer::{
-    AppAssets, DRAW_PDF_PAGES, StateStore, draw_pdf_pages, open_main_window, path_from_url,
+    AppAssets, CLI_SEARCH_SUBCOMMAND, DRAW_PDF_PAGES, StateStore, draw_pdf_pages, open_main_window,
+    path_from_url, run_cli_search,
 };
 
 /// What `--help` prints.
 const USAGE: &str = "\
 Usage: strikebrain-viewer [FOLDER or FILE]...
+       strikebrain-viewer search [OPTIONS] <QUERY>...
 
 Opens the folders, or with none the folders open last time, and shows each
 file: in an open folder that holds it, or on its own.
 
+  search         Search already-indexed folders and emit JSON (read-only)
   -h, --help     Print this and exit
   -V, --version  Print the version and exit";
 
@@ -27,6 +30,13 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == DRAW_PDF_PAGES)
     {
         return draw_pdf_pages();
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == CLI_SEARCH_SUBCOMMAND)
+    {
+        let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        return run_cli_search(&rest);
     }
     let flag = |short: &str, long: &str| {
         std::env::args_os()
