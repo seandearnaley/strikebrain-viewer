@@ -1600,6 +1600,15 @@ pub(super) fn index_scope_inventory(
     root: &Path,
     scope: &Path,
 ) -> Result<ScopeIndexInventory> {
+    index_scope_inventory_with_ffmpeg(db, root, scope, crate::video::ffmpeg_stamp())
+}
+
+fn index_scope_inventory_with_ffmpeg(
+    db: &Connection,
+    root: &Path,
+    scope: &Path,
+    ffmpeg_stamp: Option<(u64, i64)>,
+) -> Result<ScopeIndexInventory> {
     let bounds = scope_bounds(root, scope)?;
     let mut files = HashMap::new();
     let mut text_docs = HashMap::new();
@@ -1631,29 +1640,52 @@ pub(super) fn index_scope_inventory(
             }
             Ok(())
         };
-    let query_stamps = |table: &str, out: &mut HashMap<String, (i64, i64)>| -> Result<()> {
-        if !db.table_exists(None, table)? {
-            return Ok(());
-        }
+    query_media("files", &mut files)?;
+    query_media("text_docs", &mut text_docs)?;
+    if db.table_exists(None, "failed_files")? {
+        let video_ver = failure_version(MediaKind::Video, ffmpeg_stamp);
         let mut stmt;
         let mut rows = if let Some((lo, hi)) = &bounds {
-            stmt = db.prepare(&format!(
-                "SELECT path, size, mtime FROM {table} WHERE path >= ?1 AND path < ?2"
-            ))?;
+            stmt = db.prepare(
+                "SELECT path, size, mtime FROM failed_files
+                 WHERE path >= ?1 AND path < ?2
+                   AND ((media_kind != ?3 AND app_version = ?4)
+                        OR (media_kind = ?3 AND app_version = ?5))",
+            )?;
+            stmt.query(params![
+                lo,
+                hi,
+                MediaKind::Video as i64,
+                APP_VERSION,
+                video_ver
+            ])?
+        } else {
+            stmt = db.prepare(
+                "SELECT path, size, mtime FROM failed_files
+                 WHERE (media_kind != ?1 AND app_version = ?2)
+                    OR (media_kind = ?1 AND app_version = ?3)",
+            )?;
+            stmt.query(params![MediaKind::Video as i64, APP_VERSION, video_ver])?
+        };
+        while let Some(row) = rows.next()? {
+            failed_files.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        }
+    }
+    if db.table_exists(None, "media_metadata_checked")? {
+        let mut stmt;
+        let mut rows = if let Some((lo, hi)) = &bounds {
+            stmt = db.prepare(
+                "SELECT path, size, mtime FROM media_metadata_checked WHERE path >= ?1 AND path < ?2",
+            )?;
             stmt.query(params![lo, hi])?
         } else {
-            stmt = db.prepare(&format!("SELECT path, size, mtime FROM {table}"))?;
+            stmt = db.prepare("SELECT path, size, mtime FROM media_metadata_checked")?;
             stmt.query([])?
         };
         while let Some(row) = rows.next()? {
-            out.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+            metadata_checked.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
         }
-        Ok(())
-    };
-    query_media("files", &mut files)?;
-    query_media("text_docs", &mut text_docs)?;
-    query_stamps("failed_files", &mut failed_files)?;
-    query_stamps("media_metadata_checked", &mut metadata_checked)?;
+    }
     Ok(ScopeIndexInventory {
         files,
         text_docs,
@@ -3311,5 +3343,45 @@ mod library_tests {
         assert!(!wal_path.exists());
         let inventory = index_scope_inventory(&snapshot, &root, &root).unwrap();
         assert!(inventory.text_docs.contains_key("note.txt"));
+    }
+
+    #[test]
+    fn scope_inventory_excludes_expired_app_and_ffmpeg_failures() {
+        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(folder.path()).unwrap();
+        let profile = ModelProfile::BalancedQ8;
+        let bad_img = root.join("corrupt.png");
+        let old_img = root.join("legacy.png");
+        let bad_vid = root.join("clip.mp4");
+        fs::write(&bad_img, b"not-a-png").unwrap();
+        fs::write(&old_img, b"not-a-png").unwrap();
+        fs::write(&bad_vid, b"not-an-mp4").unwrap();
+
+        let db = Index::open(store.path(), profile, &root).unwrap();
+        db.record_failure(&bad_img, MediaKind::Image, "Corrupt image", None)
+            .unwrap();
+        db.record_failure(&old_img, MediaKind::Image, "Old failure", None)
+            .unwrap();
+        db.record_failure(&bad_vid, MediaKind::Video, "Needs ffmpeg", None)
+            .unwrap();
+        db.db
+            .execute(
+                "UPDATE failed_files SET app_version = '0.0.1' WHERE path = 'legacy.png'",
+                [],
+            )
+            .unwrap();
+
+        let without_ffmpeg = index_scope_inventory_with_ffmpeg(&db.db, &root, &root, None).unwrap();
+        assert!(without_ffmpeg.failed_files.contains_key("corrupt.png"));
+        assert!(!without_ffmpeg.failed_files.contains_key("legacy.png"));
+        assert!(without_ffmpeg.failed_files.contains_key("clip.mp4"));
+
+        let with_ffmpeg =
+            index_scope_inventory_with_ffmpeg(&db.db, &root, &root, Some((1024, 1_700_000_000)))
+                .unwrap();
+        assert!(with_ffmpeg.failed_files.contains_key("corrupt.png"));
+        assert!(!with_ffmpeg.failed_files.contains_key("legacy.png"));
+        assert!(!with_ffmpeg.failed_files.contains_key("clip.mp4"));
     }
 }
