@@ -24,7 +24,7 @@ use super::{
     AtlasView, HOVER_MOTION_MS, INSPECTOR_WIDTH_PX, OVERLAY_INSET_PX, file_name, presence_opacity,
     scaled_popover_shadow,
 };
-use crate::menus::REVEAL;
+use crate::menus::{REVEAL, REVEAL_SHORT};
 use crate::row::file_icon;
 use crate::search::MediaKind;
 use crate::stage::gallery::thumbs::Look;
@@ -547,7 +547,7 @@ fn render_inspector_actions(
             Button::new("atlas-inspector-reveal")
                 .xsmall()
                 .ghost()
-                .label("Reveal")
+                .label(REVEAL_SHORT)
                 .tooltip(REVEAL)
                 .accessibility_label(REVEAL)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),

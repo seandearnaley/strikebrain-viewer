@@ -826,7 +826,7 @@ impl ExplorerPanel {
                             Button::new("search-diagnostics")
                                 .small()
                                 .ghost()
-                                .label("Show Diagnostic Log")
+                                .label(crate::menus::REVEAL_DIAGNOSTIC_LOG)
                                 .on_click(move |_, _, cx| cx.reveal_path(&path)),
                         ),
                 );

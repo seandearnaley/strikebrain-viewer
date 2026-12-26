@@ -578,6 +578,7 @@ pub(super) fn unsupported(
     muted: Hsla,
 ) -> AnyElement {
     let size: Option<SharedString> = size.map(|bytes| format_size(bytes).into());
+    let locked = why == Some("Password-protected");
     v_flex()
         .id("stage-unsupported")
         .test_support()
@@ -589,6 +590,9 @@ pub(super) fn unsupported(
         .gap_1()
         .px_8()
         .text_color(muted)
+        .when(locked, |view| {
+            view.child(Icon::new(AssetIcon::Lock).size_6().mb_1().text_color(muted))
+        })
         .child(
             div()
                 .id("stage-file")

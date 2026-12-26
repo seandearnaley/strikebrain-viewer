@@ -48,6 +48,7 @@ icon_assets!(
         Clock,
         Columns2,
         Link2,
+        Lock,
         Maximize2,
         Radio,
         Trash

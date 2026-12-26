@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -67,34 +68,37 @@ impl ExplorerPanel {
         // A segment takes no keyboard focus on a click: focus stays in the
         // tree or the filter, as with the title bar's buttons.
         let state = self.state.clone();
-        let kinds =
-            div()
-                .id("kind")
-                .test_support()
-                .w_full()
-                .h(px(24.))
-                .capture_any_mouse_down(|_, window, _| window.prevent_default())
-                .child(container_query(move |size, _, _| {
-                    let compact = size.width < px(COMPACT_KIND_WIDTH);
-                    let state = state.clone();
-                    let bar = TabBar::new("kinds")
-                        .segmented()
-                        .w_full()
-                        .selected_index(selected)
-                        .on_click(move |ix: &usize, _, cx| {
-                            if let Some((kind, _, _)) = KINDS.get(*ix) {
-                                state.update(cx, |state, cx| state.set_kind(*kind, cx));
-                            }
-                        });
-                    if compact {
-                        bar.small().children(KINDS.map(|(_, label, icon)| {
-                            Tab::new().flex_1().icon(icon).aria_label(label)
-                        }))
-                    } else {
-                        bar.xsmall()
-                            .children(KINDS.map(|(_, label, _)| Tab::new().flex_1().label(label)))
-                    }
-                }));
+        let kinds = div()
+            .id("kind")
+            .test_support()
+            .w_full()
+            .h(px(24.))
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .child(container_query(move |size, _, _| {
+                let compact = size.width < px(COMPACT_KIND_WIDTH);
+                let state = state.clone();
+                let bar = TabBar::new("kinds")
+                    .segmented()
+                    .w_full()
+                    .selected_index(selected)
+                    .on_click(move |ix: &usize, _, cx| {
+                        if let Some((kind, _, _)) = KINDS.get(*ix) {
+                            state.update(cx, |state, cx| state.set_kind(*kind, cx));
+                        }
+                    });
+                if compact {
+                    bar.small().children(KINDS.map(|(_, label, icon)| {
+                        Tab::new()
+                            .flex_1()
+                            .icon(icon)
+                            .aria_label(label)
+                            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    }))
+                } else {
+                    bar.xsmall()
+                        .children(KINDS.map(|(_, label, _)| Tab::new().flex_1().label(label)))
+                }
+            }));
 
         v_flex()
             .flex_shrink_0()

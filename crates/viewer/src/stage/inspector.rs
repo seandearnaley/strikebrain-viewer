@@ -17,7 +17,7 @@ use gpui_kit::{
 use crate::audio::decode::AudioMetadata;
 use crate::audio::format_duration_ms;
 use crate::explorer_panel::{grouped, grouped_u64};
-use crate::menus::REVEAL;
+use crate::menus::{REVEAL, REVEAL_SHORT};
 use crate::metadata::{
     ExifMeta, FileMetadata, GenerationMeta, ImageMeta, MediaDetail, TextMeta, inspect_file,
 };
@@ -386,7 +386,7 @@ impl InspectorOverlay {
                             .xsmall()
                             .ghost()
                             .icon(Icons::FolderOpen)
-                            .label("Reveal")
+                            .label(REVEAL_SHORT)
                             .tooltip(REVEAL)
                             .accessibility_label(REVEAL)
                             .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
