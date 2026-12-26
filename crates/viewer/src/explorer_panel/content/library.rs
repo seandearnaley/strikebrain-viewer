@@ -14,8 +14,8 @@ use gpui_kit::{AppContext as _, Context};
 use super::{DoneGuard, ExplorerPanel, IndexEvent, WorkerBarrier, WorkerDone, storage::Remove};
 use crate::explorer_panel::grouped;
 use crate::search::{
-    BatchTiming, FolderIndexPolicy, IndexPhase, MediaKind, PriorityFocus, Results,
-    library::Progress,
+    BatchTiming, FolderIndexPolicy, IndexPhase, KindCounts, MediaKind, PriorityFocus, Results,
+    cached_counts_by_kind, estimate_source_counts, library::Progress,
 };
 use crate::state::LibraryChange;
 
@@ -50,6 +50,232 @@ struct TimingSample {
     infer_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct SourceEstimate {
+    pub(super) total: KindCounts,
+    pub(super) cached: KindCounts,
+}
+
+impl SourceEstimate {
+    pub(super) fn pending(self) -> KindCounts {
+        self.total.saturating_sub(self.cached)
+    }
+
+    pub(super) fn queued_label(self) -> String {
+        let pending = self.pending();
+        if !pending.is_empty() {
+            if self.cached.is_empty() {
+                format!("Queued · {}", kind_count_label(pending))
+            } else {
+                format!(
+                    "Queued · ~{} new ({} total)",
+                    grouped(pending.total()),
+                    grouped(self.total.total())
+                )
+            }
+        } else if !self.total.is_empty() {
+            format!("Queued · checking {}", kind_count_label(self.total))
+        } else {
+            "Queued".into()
+        }
+    }
+}
+
+fn kind_count_label(counts: KindCounts) -> String {
+    let n = counts.total();
+    match counts.single_kind() {
+        Some(MediaKind::Image) => {
+            format!("{} {}", grouped(n), if n == 1 { "image" } else { "images" })
+        }
+        Some(MediaKind::Audio) => format!("{} audio", grouped(n)),
+        Some(MediaKind::Video) => {
+            format!("{} {}", grouped(n), if n == 1 { "video" } else { "videos" })
+        }
+        Some(MediaKind::Text) | None => {
+            format!("{} {}", grouped(n), if n == 1 { "file" } else { "files" })
+        }
+    }
+}
+
+const fn modality_weight(kind: MediaKind, media_vectors: bool) -> f64 {
+    if !media_vectors && !matches!(kind, MediaKind::Text) {
+        return 0.08;
+    }
+    match kind {
+        MediaKind::Text => 0.15,
+        MediaKind::Audio => 0.50,
+        MediaKind::Image => 1.00,
+        MediaKind::Video => 4.00,
+    }
+}
+
+fn work_units(counts: KindCounts, media_vectors: bool) -> f64 {
+    KindCounts::ALL
+        .into_iter()
+        .map(|kind| {
+            let n = f64::from(u32::try_from(counts.get(kind)).unwrap_or(u32::MAX));
+            n * modality_weight(kind, media_vectors)
+        })
+        .sum()
+}
+
+#[derive(Default)]
+struct KindRate {
+    recent: VecDeque<(Instant, usize)>,
+    measured_rate: Option<f64>,
+}
+
+impl KindRate {
+    fn record(&mut self, now: Instant, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.recent.push_back((now, delta));
+        while self
+            .recent
+            .front()
+            .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > RATE_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if let Some(live) = self.live_rate_at(now) {
+            self.measured_rate = Some(live);
+        }
+    }
+
+    fn live_rate_at(&self, now: Instant) -> Option<f64> {
+        let &(last_ts, _) = self.recent.back()?;
+        if now.saturating_duration_since(last_ts) > RATE_STALE_AFTER {
+            return None;
+        }
+        let mut window_files = 0usize;
+        let mut oldest = last_ts;
+        for &(ts, delta) in &self.recent {
+            if now.saturating_duration_since(ts) <= RATE_WINDOW {
+                if window_files == 0 {
+                    oldest = ts;
+                }
+                window_files += delta;
+            }
+        }
+        if window_files < 3 {
+            return None;
+        }
+        let span = now
+            .saturating_duration_since(oldest)
+            .max(Duration::from_millis(1000));
+        let encoded = f64::from(u32::try_from(window_files).unwrap_or(u32::MAX));
+        let rate = encoded / span.as_secs_f64();
+        (rate >= 0.1).then_some(rate)
+    }
+
+    fn rate_at(&self, now: Instant) -> Option<f64> {
+        self.live_rate_at(now).or(self.measured_rate)
+    }
+}
+
+struct IndexSession {
+    started: Instant,
+    completed_folders: usize,
+    completed_files: usize,
+    completed_work: f64,
+    kind_rates: [KindRate; 4],
+}
+
+impl IndexSession {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            completed_folders: 0,
+            completed_files: 0,
+            completed_work: 0.0,
+            kind_rates: std::array::from_fn(|_| KindRate::default()),
+        }
+    }
+
+    fn record_completions(&mut self, now: Instant, kind: MediaKind, delta: usize) {
+        self.kind_rates[kind.as_index()].record(now, delta);
+    }
+
+    fn elapsed_at(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+
+    fn eta_seconds(
+        &self,
+        remaining: KindCounts,
+        now: Instant,
+        media_vectors: bool,
+        fallback: Option<(MediaKind, f64)>,
+    ) -> Option<f64> {
+        if remaining.is_empty() {
+            return None;
+        }
+        let mut direct_rates = [None; 4];
+        let mut base_sum = 0.0_f64;
+        let mut base_count = 0usize;
+        for kind in KindCounts::ALL {
+            if let Some(rate) = self.kind_rates[kind.as_index()].rate_at(now) {
+                direct_rates[kind.as_index()] = Some(rate);
+                let weight = modality_weight(kind, media_vectors);
+                if weight > 0.0 {
+                    base_sum += (1.0 / rate) / weight;
+                    base_count += 1;
+                }
+            }
+        }
+        let base_secs = if base_count > 0 {
+            Some(base_sum / f64::from(u32::try_from(base_count).unwrap_or(u32::MAX)))
+        } else {
+            fallback.and_then(|(kind, rate)| {
+                let weight = modality_weight(kind, media_vectors);
+                (rate >= 0.1 && weight > 0.0).then_some((1.0 / rate) / weight)
+            })
+        };
+        let mut total_secs = 0.0_f64;
+        for kind in KindCounts::ALL {
+            let count = remaining.get(kind);
+            if count == 0 {
+                continue;
+            }
+            let secs_per_file = if let Some(rate) = direct_rates[kind.as_index()] {
+                1.0 / rate
+            } else if let Some((fb_kind, fb_rate)) = fallback
+                && fb_kind == kind
+                && fb_rate >= 0.1
+            {
+                1.0 / fb_rate
+            } else {
+                base_secs? * modality_weight(kind, media_vectors)
+            };
+            let n = f64::from(u32::try_from(count).unwrap_or(u32::MAX));
+            total_secs += n * secs_per_file;
+        }
+        (total_secs > 0.0).then_some(total_secs)
+    }
+}
+
+pub(super) struct QueueOverview {
+    pub(super) active_folder_index: usize,
+    pub(super) total_folders: usize,
+    pub(super) queued_folders: usize,
+    pub(super) overall_done: usize,
+    pub(super) overall_total: usize,
+    pub(super) overall_percent: Option<f32>,
+    pub(super) session_elapsed: Option<Duration>,
+    pub(super) folder_elapsed: Option<Duration>,
+    pub(super) overall_eta: Option<String>,
+    pub(super) folder_eta: Option<String>,
+    pub(super) live_rate: Option<f64>,
+    pub(super) active_kind: Option<MediaKind>,
+}
+
+impl QueueOverview {
+    pub(super) const fn is_multi_folder(&self) -> bool {
+        self.total_folders > 1
+    }
+}
+
 struct Source {
     root: PathBuf,
     offline: bool,
@@ -63,6 +289,9 @@ struct Source {
     recent_completions: VecDeque<(Instant, usize)>,
     recent_timings: VecDeque<TimingSample>,
     counts: Option<Results>,
+    estimate: Option<SourceEstimate>,
+    estimate_generation: u64,
+    estimate_probed_gen: u64,
     error: Option<String>,
 }
 
@@ -79,8 +308,16 @@ impl Source {
             recent_completions: VecDeque::new(),
             recent_timings: VecDeque::new(),
             counts: None,
+            estimate: None,
+            estimate_generation: 1,
+            estimate_probed_gen: 0,
             error: None,
         }
+    }
+
+    fn invalidate_estimate(&mut self) {
+        self.estimate = None;
+        self.estimate_generation = self.estimate_generation.wrapping_add(1).max(1);
     }
 
     /// Waits for its turn again, with nothing said about the last one.
@@ -88,6 +325,7 @@ impl Source {
         self.queue = QueueState::Pending;
         self.error = None;
         self.dismissed = false;
+        self.invalidate_estimate();
     }
 
     fn enter_phase(&mut self, phase: IndexPhase) {
@@ -173,10 +411,46 @@ impl Source {
         }
     }
 
+    fn remaining_by_kind(&self) -> KindCounts {
+        if let Some(counts) = self.counts.as_ref() {
+            if !counts.remaining_by_kind.is_empty() || counts.done() >= counts.total {
+                return counts.remaining_by_kind;
+            }
+            let remaining = counts.total.saturating_sub(counts.done());
+            let mut fallback = KindCounts::default();
+            let kind = self
+                .phase
+                .as_ref()
+                .and_then(IndexPhase::kind)
+                .unwrap_or(MediaKind::Image);
+            fallback.add(kind, remaining);
+            return fallback;
+        }
+        self.estimate
+            .map_or_else(KindCounts::default, SourceEstimate::pending)
+    }
+
+    fn work_progress(&self, media_vectors: bool) -> (f64, f64) {
+        if let Some(counts) = self.counts.as_ref() {
+            if !counts.total_by_kind.is_empty() {
+                let total = work_units(counts.total_by_kind, media_vectors);
+                let rem = work_units(counts.remaining_by_kind, media_vectors);
+                return ((total - rem).max(0.0), total);
+            }
+            let done = f64::from(u32::try_from(counts.done()).unwrap_or(u32::MAX));
+            let total = f64::from(u32::try_from(counts.total).unwrap_or(u32::MAX));
+            return (done, total);
+        }
+        let pending = self
+            .estimate
+            .map_or_else(KindCounts::default, SourceEstimate::pending);
+        (0.0, work_units(pending, media_vectors))
+    }
+
     /// Compact live telemetry line shown on row 2 of the sidebar activity footer.
-    fn telemetry_line(&self, now: Instant) -> Option<String> {
-        let elapsed = self
-            .elapsed_at(now)
+    fn telemetry_line_with(&self, overview: &QueueOverview) -> Option<String> {
+        let elapsed = overview
+            .session_elapsed
             .map(|d| d.as_secs_f64())
             .filter(|&s| s >= 1.0)
             .map(format_duration);
@@ -187,19 +461,23 @@ impl Source {
             .filter(|f| f.ends_with('%'));
 
         if let Some(active) = intra_file {
-            return Some(match elapsed {
-                Some(el) => format!("{active} · {el} elapsed"),
-                None => active.to_owned(),
-            });
+            let mut parts = vec![active.to_owned()];
+            if let Some(el) = elapsed {
+                parts.push(format!("{el} elapsed"));
+            }
+            if let Some(eta) = overview.overall_eta.as_deref() {
+                parts.push(format!("~{eta} left"));
+            }
+            return Some(parts.join(" · "));
         }
 
         let mut parts: Vec<String> = Vec::with_capacity(3);
-        if let Some(rate) = self.files_per_sec_at(now) {
+        if let Some(rate) = overview.live_rate {
             parts.push(format_rate(rate));
             if let Some(el) = elapsed {
                 parts.push(format!("{el} elapsed"));
             }
-            if let Some(eta) = self.eta_at(now) {
+            if let Some(eta) = overview.overall_eta.as_deref() {
                 parts.push(format!("~{eta} left"));
             }
         } else {
@@ -211,6 +489,25 @@ impl Source {
             }
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    #[cfg(test)]
+    fn telemetry_line(&self, now: Instant) -> Option<String> {
+        let overview = QueueOverview {
+            active_folder_index: 1,
+            total_folders: 1,
+            queued_folders: 0,
+            overall_done: self.counts.as_ref().map_or(0, Results::done),
+            overall_total: self.counts.as_ref().map_or(0, |c| c.total),
+            overall_percent: self.percent_done(),
+            session_elapsed: self.elapsed_at(now),
+            folder_elapsed: self.elapsed_at(now),
+            overall_eta: self.eta_at(now),
+            folder_eta: self.eta_at(now),
+            live_rate: self.files_per_sec_at(now),
+            active_kind: self.phase.as_ref().and_then(IndexPhase::kind),
+        };
+        self.telemetry_line_with(&overview)
     }
 
     /// Average I/O and inference milliseconds per encoded file over the rolling window.
@@ -259,7 +556,7 @@ impl Source {
         self.files_per_sec_at(Instant::now())
     }
 
-    fn eta_at(&self, now: Instant) -> Option<String> {
+    fn eta_seconds_at(&self, now: Instant) -> Option<f64> {
         let rate = self.files_per_sec_at(now)?;
         let counts = self.counts.as_ref()?;
         let done = counts.done();
@@ -267,9 +564,24 @@ impl Source {
         if remaining == 0 {
             return None;
         }
-        let secs = f64::from(u32::try_from(remaining).unwrap_or(u32::MAX)) / rate;
-        Some(format_duration(secs))
+        Some(f64::from(u32::try_from(remaining).unwrap_or(u32::MAX)) / rate)
     }
+
+    #[cfg(test)]
+    fn eta_at(&self, now: Instant) -> Option<String> {
+        self.eta_seconds_at(now).map(format_duration)
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "percentage is explicitly clamped to 0.0..=100.0"
+)]
+fn work_percent(done: f64, total: f64, cap: f64) -> Option<f32> {
+    if total <= 0.0 {
+        return None;
+    }
+    Some(((done / total) * 100.0).clamp(0.0, cap) as f32)
 }
 
 #[expect(
@@ -362,6 +674,7 @@ pub(super) struct Library {
     sources: Vec<Source>,
     policies: BTreeMap<PathBuf, FolderIndexPolicy>,
     active: Option<Active>,
+    session: Option<IndexSession>,
     priority_focus: PriorityFocus,
     pub(super) paused: bool,
     removing: bool,
@@ -390,6 +703,7 @@ impl Library {
             deferred: VecDeque::new(),
             sources: Vec::new(),
             active: None,
+            session: None,
             priority_focus: PriorityFocus::default(),
         }
     }
@@ -495,64 +809,212 @@ impl Library {
         })
     }
 
-    /// Concise primary status line shown on row 1 of the sidebar activity footer
-    /// (paired with row 2's live rate/elapsed/ETA telemetry strip).
-    fn primary_status(&self) -> Option<String> {
+    fn is_queued_pending(&self, source: &Source, active_root: &Path) -> bool {
+        source.root.as_path() != active_root
+            && source.queue == QueueState::Pending
+            && !source.offline
+            && !self.clearing.contains_key(&source.root)
+            && {
+                let policy = self.policy(&source.root);
+                policy.enabled && policy.any_kind_enabled()
+            }
+    }
+
+    /// Aggregated multi-folder session progress, elapsed time, and modality-weighted ETA.
+    pub(super) fn overview(&self, now: Instant, media_vectors: bool) -> Option<QueueOverview> {
+        let (active, source) = self.active_source()?;
+        let mut queued_folders = 0usize;
+        let mut queued_remaining = KindCounts::default();
+        let mut queued_estimates_pending = false;
+        for other in &self.sources {
+            if self.is_queued_pending(other, &active.root) {
+                queued_folders += 1;
+                match other.estimate {
+                    Some(est) => {
+                        queued_remaining = queued_remaining.saturating_add(est.pending());
+                    }
+                    None => queued_estimates_pending = true,
+                }
+            }
+        }
+        let completed_folders = self.session.as_ref().map_or(0, |s| s.completed_folders);
+        let completed_files = self.session.as_ref().map_or(0, |s| s.completed_files);
+        let completed_work = self.session.as_ref().map_or(0.0, |s| s.completed_work);
+        let active_folder_index = completed_folders + 1;
+        let total_folders = active_folder_index + queued_folders;
+
+        let active_done = source.counts.as_ref().map_or(0, Results::done);
+        let active_total = source.counts.as_ref().map_or_else(
+            || source.estimate.map_or(0, |e| e.pending().total()),
+            |c| c.total,
+        );
+        let overall_done = completed_files.saturating_add(active_done);
+        let overall_total = completed_files
+            .saturating_add(active_total)
+            .saturating_add(queued_remaining.total());
+
+        let active_remaining = source.remaining_by_kind();
+        let overall_remaining = active_remaining.saturating_add(queued_remaining);
+        let active_kind = source.phase.as_ref().and_then(IndexPhase::kind);
+        let live_rate = source.files_per_sec_at(now);
+        let fallback_rate = live_rate.map(|r| (active_kind.unwrap_or(MediaKind::Image), r));
+
+        let folder_eta = self
+            .session
+            .as_ref()
+            .and_then(|s| s.eta_seconds(active_remaining, now, media_vectors, fallback_rate))
+            .or_else(|| source.eta_seconds_at(now))
+            .map(format_duration);
+        let overall_eta = if queued_folders == 0 {
+            folder_eta.clone()
+        } else if queued_estimates_pending {
+            None
+        } else {
+            self.session
+                .as_ref()
+                .and_then(|s| s.eta_seconds(overall_remaining, now, media_vectors, fallback_rate))
+                .or_else(|| {
+                    IndexSession::new(now).eta_seconds(
+                        overall_remaining,
+                        now,
+                        media_vectors,
+                        fallback_rate,
+                    )
+                })
+                .map(format_duration)
+        };
+
+        let (active_done_work, active_total_work) = source.work_progress(media_vectors);
+        let overall_percent = if total_folders == 1 {
+            if source
+                .counts
+                .as_ref()
+                .is_some_and(|c| !c.total_by_kind.is_empty())
+            {
+                work_percent(active_done_work, active_total_work, 100.0)
+            } else {
+                source.percent_done()
+            }
+        } else if queued_estimates_pending {
+            None
+        } else {
+            let queued_work = work_units(queued_remaining, media_vectors);
+            let done_work = completed_work + active_done_work;
+            let total_work = completed_work + active_total_work + queued_work;
+            let cap = if queued_folders > 0 { 99.0 } else { 100.0 };
+            work_percent(done_work, total_work, cap)
+        };
+
+        let folder_elapsed = source.elapsed_at(now);
+        let session_elapsed = self
+            .session
+            .as_ref()
+            .map(|s| s.elapsed_at(now))
+            .or(folder_elapsed);
+
+        Some(QueueOverview {
+            active_folder_index,
+            total_folders,
+            queued_folders,
+            overall_done,
+            overall_total,
+            overall_percent,
+            session_elapsed,
+            folder_elapsed,
+            overall_eta,
+            folder_eta,
+            live_rate,
+            active_kind,
+        })
+    }
+
+    /// Concise primary status line shown on row 1 of the sidebar activity footer.
+    pub(super) fn primary_status(&self, overview: &QueueOverview) -> Option<String> {
         let (active, source) = self.active_source()?;
         let name = active
             .root
             .file_name()
             .unwrap_or(active.root.as_os_str())
             .to_string_lossy();
+        let multi = overview.is_multi_folder();
+        let folder_tag = if multi {
+            format!(
+                " ({}/{})",
+                overview.active_folder_index, overview.total_folders
+            )
+        } else {
+            String::new()
+        };
         let Some(phase) = source.phase.as_ref() else {
-            return Some(format!("Preparing {name}…"));
+            return Some(format!("Preparing {name}{folder_tag}…"));
         };
         match phase {
             IndexPhase::Scanning { scanned, total } if *total > 0 && *scanned > 0 => Some(format!(
-                "Scanning {name} · {} / {}",
+                "Scanning {name}{folder_tag} · {} / {}",
                 grouped(*scanned),
                 grouped(*total)
             )),
-            IndexPhase::Scanning { .. } => Some(format!("Scanning {name}…")),
-            IndexPhase::LoadingModel { .. } => Some(source.phase_summary()),
-            IndexPhase::Finalizing => Some(format!("Finalizing {name}…")),
+            IndexPhase::Scanning { .. } => Some(format!("Scanning {name}{folder_tag}…")),
+            IndexPhase::LoadingModel { .. } => {
+                Some(format!("{}{folder_tag}", source.phase_summary()))
+            }
+            IndexPhase::Finalizing => Some(format!("Finalizing {name}{folder_tag}…")),
             IndexPhase::Checking => {
-                let counts = source.counts.as_ref()?;
-                let done = counts.done();
+                let (done, total) = if multi && overview.overall_total > 0 {
+                    (overview.overall_done, overview.overall_total)
+                } else {
+                    let counts = source.counts.as_ref()?;
+                    (counts.done(), counts.total)
+                };
                 Some(format!(
-                    "Checking {name} · {} / {}",
+                    "Checking {name}{folder_tag} · {} / {}",
                     grouped(done),
-                    grouped(counts.total)
+                    grouped(total)
                 ))
             }
             IndexPhase::Reading { kind, .. } => {
-                let counts = source.counts.as_ref()?;
-                let done = counts.done();
+                let (done, total) = if multi && overview.overall_total > 0 {
+                    (overview.overall_done, overview.overall_total)
+                } else {
+                    let counts = source.counts.as_ref()?;
+                    (counts.done(), counts.total)
+                };
                 Some(format!(
-                    "Reading {} · {} / {}",
+                    "Reading {}{folder_tag} · {} / {}",
                     kind.plural(),
                     grouped(done),
-                    grouped(counts.total)
+                    grouped(total)
                 ))
             }
             IndexPhase::Embedding { kind, .. } => {
-                let counts = source.counts.as_ref()?;
-                let done = counts.done();
+                let (done, total) = if multi && overview.overall_total > 0 {
+                    (overview.overall_done, overview.overall_total)
+                } else {
+                    let counts = source.counts.as_ref()?;
+                    (counts.done(), counts.total)
+                };
                 Some(format!(
-                    "Indexing {} · {} / {}",
+                    "Indexing {}{folder_tag} · {} / {}",
                     kind.plural(),
                     grouped(done),
-                    grouped(counts.total)
+                    grouped(total)
                 ))
             }
         }
     }
 
-    pub(super) fn progress_bar(&self) -> Option<ActivityBar> {
+    pub(super) fn progress_bar(&self, media_vectors: bool) -> Option<ActivityBar> {
         if self.paused {
             return None;
         }
         let (_, source) = self.active_source()?;
+        let overview = self.overview(Instant::now(), media_vectors)?;
+        if overview.is_multi_folder() {
+            return Some(match overview.overall_percent {
+                Some(pct) => ActivityBar::Determinate(pct),
+                None => ActivityBar::Indeterminate,
+            });
+        }
         match source.phase.as_ref() {
             None
             | Some(
@@ -565,17 +1027,10 @@ impl Library {
             }
             Some(
                 IndexPhase::Checking | IndexPhase::Reading { .. } | IndexPhase::Embedding { .. },
-            ) => {
-                let counts = source.counts.as_ref()?;
-                if counts.total == 0 {
-                    Some(ActivityBar::Indeterminate)
-                } else {
-                    Some(ActivityBar::Determinate(percent(
-                        counts.done(),
-                        counts.total,
-                    )))
-                }
-            }
+            ) => Some(match overview.overall_percent {
+                Some(pct) => ActivityBar::Determinate(pct),
+                None => ActivityBar::Indeterminate,
+            }),
         }
     }
 }
@@ -620,6 +1075,7 @@ impl ExplorerPanel {
             } else {
                 source.error = None;
                 source.queue = QueueState::Pending;
+                source.invalidate_estimate();
             }
         }
         if enabled {
@@ -634,8 +1090,80 @@ impl ExplorerPanel {
         {
             self.content.library.preferred = None;
         }
+        self.refresh_pending_estimates(cx);
         self.state.update(cx, |_, cx| cx.notify());
         cx.notify();
+    }
+
+    pub(super) fn media_vectors_enabled(&self) -> bool {
+        self.content.search_settings.media_enabled && self.content.media_installed
+    }
+
+    fn refresh_pending_estimates(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.content.store.clone() else {
+            return;
+        };
+        let Some(tree) = self
+            .state
+            .read(cx)
+            .explorer()
+            .map(|explorer| Arc::clone(explorer.tree()))
+        else {
+            return;
+        };
+        let settings = self.content.search_settings;
+        let media_vectors = self.media_vectors_enabled();
+        let mut jobs = Vec::new();
+        let library = &mut self.content.library;
+        for source in &mut library.sources {
+            if source.queue != QueueState::Pending
+                || source.offline
+                || source.estimate.is_some()
+                || source.estimate_probed_gen == source.estimate_generation
+            {
+                continue;
+            }
+            let policy = library
+                .policies
+                .get(&source.root)
+                .cloned()
+                .unwrap_or_default();
+            if !policy.enabled || !policy.any_kind_enabled() {
+                continue;
+            }
+            source.estimate_probed_gen = source.estimate_generation;
+            jobs.push((source.root.clone(), source.estimate_generation, policy));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let task = cx.background_spawn(async move {
+            jobs.into_iter()
+                .map(|(root, generation, policy)| {
+                    let total = estimate_source_counts(&tree, &root, &store, &policy);
+                    let cached = cached_counts_by_kind(&store, settings, media_vectors, &root);
+                    (root, generation, SourceEstimate { total, cached })
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _alive = this.update(cx, |this, cx| {
+                let mut changed = false;
+                for (root, generation, estimate) in results {
+                    if let Some(source) = this.content.library.source(&root)
+                        && source.estimate_generation == generation
+                    {
+                        source.estimate = Some(estimate);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_folder_enabled(
@@ -850,6 +1378,7 @@ impl ExplorerPanel {
                     if source.queue != QueueState::Excluded {
                         source.queue = QueueState::Pending;
                     }
+                    source.invalidate_estimate();
                 } else {
                     library.sources.push(Source::new(root.clone()));
                 }
@@ -870,11 +1399,13 @@ impl ExplorerPanel {
             }
         }
         crate::search::slab_cache::keep_slabs_of_open_folders(library.roots());
+        self.refresh_pending_estimates(cx);
         self.schedule_library(cx);
         cx.notify();
     }
 
     pub(super) fn schedule_library(&mut self, cx: &mut Context<Self>) {
+        self.refresh_pending_estimates(cx);
         let repairing = self.content.is_repairing();
         let Some(tree) = self
             .state
@@ -895,11 +1426,15 @@ impl ExplorerPanel {
         let Some(i) = library.next_schedulable_index() else {
             return;
         };
+        let now = Instant::now();
+        if library.session.is_none() {
+            library.session = Some(IndexSession::new(now));
+        }
         let folder_policy = library.policy(&library.sources[i].root);
         let source = &mut library.sources[i];
         source.queue = QueueState::Current;
         source.phase = None;
-        source.run_started = Some(Instant::now());
+        source.run_started = Some(now);
         source.recent_completions.clear();
         source.recent_timings.clear();
         source.counts = None;
@@ -1032,6 +1567,16 @@ impl ExplorerPanel {
         if emit_index_moved {
             cx.emit(IndexEvent::IndexMoved);
         }
+        let completed_kind = update
+            .timing
+            .and_then(|t| t.kind)
+            .or_else(|| update.phase.kind());
+        if update.encoded_delta > 0
+            && let Some(kind) = completed_kind
+            && let Some(session) = self.content.library.session.as_mut()
+        {
+            session.record_completions(now, kind, update.encoded_delta);
+        }
         if let Some(source) = self.content.library.source(root) {
             source.enter_phase(update.phase);
             if update.encoded_delta > 0 {
@@ -1046,13 +1591,31 @@ impl ExplorerPanel {
     }
 
     fn library_finished(&mut self, root: &Path, error: Option<String>, cx: &mut Context<Self>) {
+        let media_vectors = self.media_vectors_enabled();
         let cancelled = self
             .content
             .library
             .active
             .take()
             .is_some_and(|a| a.stop.load(Ordering::Relaxed));
+        let mut finished_files = 0usize;
+        let mut finished_work = 0.0_f64;
         if let Some(source) = self.content.library.source(root) {
+            if !cancelled && let Some(counts) = source.counts.as_ref() {
+                finished_files = counts.done();
+                finished_work = if counts.total_by_kind.is_empty() {
+                    f64::from(u32::try_from(counts.done()).unwrap_or(u32::MAX))
+                } else {
+                    work_units(counts.total_by_kind, media_vectors)
+                };
+                if error.is_none() && counts.complete {
+                    source.estimate = Some(SourceEstimate {
+                        total: counts.total_by_kind,
+                        cached: counts.total_by_kind,
+                    });
+                    source.estimate_probed_gen = source.estimate_generation;
+                }
+            }
             source.phase = None;
             source.run_started = None;
             source.recent_completions.clear();
@@ -1061,13 +1624,22 @@ impl ExplorerPanel {
                 if source.queue != QueueState::Excluded {
                     source.queue = QueueState::Pending;
                 }
+                source.invalidate_estimate();
             } else {
                 // A notice dismissed was about an earlier pass.
                 source.dismissed &= error.is_none();
                 source.error = error;
             }
         }
+        if !cancelled && let Some(session) = self.content.library.session.as_mut() {
+            session.completed_folders += 1;
+            session.completed_files = session.completed_files.saturating_add(finished_files);
+            session.completed_work += finished_work;
+        }
         self.next_removal_or_index(cx);
+        if self.content.library.active.is_none() && !self.content.library.is_removing() {
+            self.content.library.session = None;
+        }
         self.refresh_storage_quiet(cx);
         cx.notify();
     }
@@ -1100,10 +1672,12 @@ impl ExplorerPanel {
     pub(super) fn requeue_library_for_settings(&mut self) {
         let library = &mut self.content.library;
         library.stop();
+        library.session = None;
         for source in &mut library.sources {
             if source.queue != QueueState::Excluded {
                 source.queue = QueueState::Pending;
                 source.error = None;
+                source.invalidate_estimate();
             }
         }
     }
@@ -1111,6 +1685,7 @@ impl ExplorerPanel {
     pub(super) fn reset_library_for_profile_switch(&mut self) {
         let library = &mut self.content.library;
         library.stop();
+        library.session = None;
         for source in &mut library.sources {
             if source.queue != QueueState::Excluded {
                 source.queue = QueueState::Pending;
@@ -1120,6 +1695,7 @@ impl ExplorerPanel {
             source.recent_completions.clear();
             source.recent_timings.clear();
             source.counts = None;
+            source.invalidate_estimate();
             source.error = None;
         }
     }
@@ -1141,19 +1717,25 @@ impl ExplorerPanel {
                 {
                     source.queue = QueueState::Excluded;
                     source.counts = None;
+                    source.invalidate_estimate();
                     source.error = None;
                 }
             }
             Remove::Model => {
                 self.content.installed = false;
+                library.session = None;
                 for source in &mut library.sources {
                     if source.queue != QueueState::Excluded {
                         source.queue = QueueState::Pending;
+                        source.invalidate_estimate();
                     }
                 }
             }
             Remove::Media => {
                 self.content.media_installed = false;
+                for source in &mut library.sources {
+                    source.invalidate_estimate();
+                }
             }
             Remove::MediaPartial | Remove::Partial | Remove::Thumbnails => {}
         }
@@ -1506,5 +2088,204 @@ mod tests {
             drop(DoneGuard(done));
         });
         cx.run_until_parked();
+    }
+
+    fn queued_source(root: &str, kind: MediaKind, total: usize, cached: usize) -> Source {
+        let mut t = KindCounts::default();
+        t.add(kind, total);
+        let mut c = KindCounts::default();
+        c.add(kind, cached);
+        let mut src = Source::new(PathBuf::from(root));
+        src.estimate = Some(SourceEstimate {
+            total: t,
+            cached: c,
+        });
+        src
+    }
+
+    fn active_audio_source(root: &Path, t0: Instant, indexed: usize, total: usize) -> Source {
+        let mut src = Source::new(root.to_owned());
+        src.queue = QueueState::Current;
+        src.run_started = Some(t0);
+        src.enter_phase(IndexPhase::Embedding {
+            kind: MediaKind::Audio,
+            gpu: true,
+        });
+        let mut s_total = KindCounts::default();
+        s_total.add(MediaKind::Audio, total);
+        let mut s_rem = KindCounts::default();
+        s_rem.add(MediaKind::Audio, total.saturating_sub(indexed));
+        src.counts = Some(Results {
+            indexed,
+            total,
+            total_by_kind: s_total,
+            remaining_by_kind: s_rem,
+            ..Results::default()
+        });
+        src
+    }
+
+    #[gpui_kit::test]
+    fn multi_folder_overview_aggregates_progress_elapsed_and_modality_eta(cx: &mut TestAppContext) {
+        let mut library = Library::new(false, BTreeMap::new(), cx.background_executor.clone());
+        let t0 = Instant::now();
+        let samples_root = PathBuf::from("/tmp/Samples");
+        let photos_root = PathBuf::from("/tmp/Photos");
+
+        let mut samples = active_audio_source(&samples_root, t0, 18, 20);
+        samples.record_completions(t0, 6);
+        samples.record_completions(t0 + Duration::from_secs(3), 12);
+        let photos = queued_source("/tmp/Photos", MediaKind::Image, 600, 0);
+        let docs = queued_source("/tmp/Docs", MediaKind::Text, 400, 0);
+        let photos_total = photos.estimate.unwrap().total;
+        let samples_total = samples.counts.as_ref().unwrap().total_by_kind;
+
+        library.sources = vec![samples, photos, docs];
+        library.active = Some(pass(&samples_root));
+        let mut session = IndexSession::new(t0);
+        session.record_completions(t0, MediaKind::Audio, 6);
+        session.record_completions(t0 + Duration::from_secs(3), MediaKind::Audio, 12);
+        library.session = Some(session);
+
+        let t1 = t0 + Duration::from_secs(3);
+        let overview = library.overview(t1, true).expect("active overview");
+        assert_eq!(overview.active_folder_index, 1);
+        assert_eq!(overview.total_folders, 3);
+        assert_eq!(overview.queued_folders, 2);
+        assert_eq!(overview.overall_done, 18);
+        assert_eq!(overview.overall_total, 1020);
+        assert!(overview.overall_percent.unwrap() < 5.0);
+        assert_eq!(overview.folder_eta.as_deref(), Some("1s"));
+        assert_eq!(overview.overall_eta.as_deref(), Some("3m 40s"));
+        assert_eq!(
+            library.primary_status(&overview).as_deref(),
+            Some("Indexing audio (1/3) · 18 / 1,020")
+        );
+        assert_eq!(
+            library.sources[0].telemetry_line_with(&overview).as_deref(),
+            Some("6.0/s · 3s elapsed · ~3m 40s left")
+        );
+        assert_eq!(library.sources[1].status(false), "Queued · 600 images");
+        assert_eq!(library.sources[2].status(false), "Queued · 400 files");
+
+        library.sources[0].counts.as_mut().unwrap().indexed = 20;
+        library.sources[0]
+            .counts
+            .as_mut()
+            .unwrap()
+            .remaining_by_kind = KindCounts::default();
+        library.sources[0].counts.as_mut().unwrap().complete = true;
+        library.sources[0].phase = None;
+        let session = library.session.as_mut().unwrap();
+        session.completed_folders = 1;
+        session.completed_files = 20;
+        session.completed_work = work_units(samples_total, true);
+
+        let t2 = t0 + Duration::from_secs(10);
+        library.active = Some(pass(&photos_root));
+        library.sources[1].queue = QueueState::Current;
+        library.sources[1].run_started = Some(t2);
+        library.sources[1].enter_phase(IndexPhase::Embedding {
+            kind: MediaKind::Image,
+            gpu: true,
+        });
+        library.sources[1].counts = Some(Results {
+            indexed: 0,
+            total: 600,
+            total_by_kind: photos_total,
+            remaining_by_kind: photos_total,
+            ..Results::default()
+        });
+        let after_switch = library.overview(t2 + Duration::from_secs(2), true).unwrap();
+        assert_eq!(after_switch.active_folder_index, 2);
+        assert_eq!(after_switch.total_folders, 3);
+        assert_eq!(after_switch.queued_folders, 1);
+        assert_eq!(after_switch.session_elapsed, Some(Duration::from_secs(12)));
+        assert_eq!(after_switch.folder_elapsed, Some(Duration::from_secs(2)));
+        assert!(after_switch.overall_eta.is_some());
+    }
+
+    #[gpui_kit::test]
+    fn already_indexed_and_unprobed_queued_folders_behave_honestly(cx: &mut TestAppContext) {
+        let mut library = Library::new(false, BTreeMap::new(), cx.background_executor.clone());
+        let t0 = Instant::now();
+        let active_root = PathBuf::from("/tmp/Samples");
+        let mut active = active_audio_source(&active_root, t0, 10, 20);
+        active.record_completions(t0, 5);
+        active.record_completions(t0 + Duration::from_secs(2), 5);
+        let archive = queued_source("/tmp/Archive", MediaKind::Image, 50_000, 50_000);
+
+        library.sources = vec![active, archive];
+        library.active = Some(pass(&active_root));
+        let mut session = IndexSession::new(t0);
+        session.record_completions(t0, MediaKind::Audio, 5);
+        session.record_completions(t0 + Duration::from_secs(2), MediaKind::Audio, 5);
+        library.session = Some(session);
+
+        let overview = library.overview(t0 + Duration::from_secs(2), true).unwrap();
+        assert_eq!(overview.total_folders, 2);
+        assert_eq!(overview.overall_total, 20);
+        assert_eq!(overview.overall_eta.as_deref(), Some("2s"));
+        assert!(overview.overall_percent.unwrap() <= 99.0);
+        assert_eq!(
+            library.sources[1].status(false),
+            "Queued · checking 50,000 images"
+        );
+
+        library
+            .sources
+            .push(Source::new(PathBuf::from("/tmp/Pending")));
+        let pending_overview = library.overview(t0 + Duration::from_secs(2), true).unwrap();
+        assert_eq!(pending_overview.total_folders, 3);
+        assert_eq!(pending_overview.overall_eta, None);
+        assert_eq!(pending_overview.overall_percent, None);
+        assert_eq!(
+            library.primary_status(&pending_overview).as_deref(),
+            Some("Indexing audio (1/3) · 10 / 20")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn multi_folder_indexing_monitor_displays_overall_and_folder_progress(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        let second_dir = tempfile::tempdir().unwrap();
+        let second_root = explorer::canonical(second_dir.path()).unwrap();
+        app.panel.update(cx, |panel, _| {
+            let library = &mut panel.content.library;
+            let now = Instant::now();
+            let t0 = now.checked_sub(Duration::from_secs(3)).unwrap();
+            let first_root = library.sources[0].root.clone();
+            let mut first = active_audio_source(&first_root, t0, 18, 20);
+            first.record_completions(t0, 6);
+            first.record_completions(now, 12);
+            library.sources[0] = first;
+
+            let mut second =
+                queued_source(&second_root.to_string_lossy(), MediaKind::Image, 600, 0);
+            second.root = second_root;
+            library.sources.push(second);
+            library.active = Some(pass(&first_root));
+            let mut session = IndexSession::new(t0);
+            session.record_completions(t0, MediaKind::Audio, 6);
+            session.record_completions(now, MediaKind::Audio, 12);
+            library.session = Some(session);
+        });
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            let activity = window.find("library-activity");
+            let label = activity.label().unwrap_or_default();
+            assert!(label.contains("(1/2)"), "got {label}");
+            assert!(label.contains("18 / 620"), "got {label}");
+            window.click("indexing-monitor-trigger", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("indexing-monitor-content").visible());
+            assert!(window.find("monitor-progress").visible());
+            assert!(window.find("monitor-folder-progress").visible());
+        })
+        .unwrap();
     }
 }

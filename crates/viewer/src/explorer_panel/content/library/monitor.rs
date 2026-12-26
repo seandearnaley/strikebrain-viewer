@@ -16,8 +16,8 @@ use gpui_kit::{
 };
 
 use super::{
-    ActivityBar, ExplorerPanel, QueueState, Source, device, format_duration, format_percent,
-    format_rate, percent,
+    ActivityBar, ExplorerPanel, QueueOverview, QueueState, Source, device, format_duration,
+    format_percent, format_rate, percent,
 };
 use crate::explorer_panel::grouped;
 use crate::keys::ManageContentSearch;
@@ -134,9 +134,10 @@ impl ExplorerPanel {
         let library = &self.content.library;
         let (_, source) = library.active_source().filter(|_| !library.paused)?;
         let now = Instant::now();
-        let primary = library.primary_status()?;
-        let percent_label = source.percent_done().map(format_percent);
-        let telemetry = source.telemetry_line(now);
+        let overview = library.overview(now, self.media_vectors_enabled())?;
+        let primary = library.primary_status(&overview)?;
+        let percent_label = overview.overall_percent.map(format_percent);
+        let telemetry = source.telemetry_line_with(&overview);
 
         let trigger = ActivityTrigger {
             primary: primary.into(),
@@ -226,11 +227,22 @@ fn render_monitor_body(panel: &Entity<ExplorerPanel>, cx: &Context<PopoverState>
         .w_full()
         .gap_3();
 
-    if let Some((_, source)) = this.content.library.active_source() {
+    if let Some((_, source)) = this.content.library.active_source()
+        && let Some(overview) = this
+            .content
+            .library
+            .overview(now, this.media_vectors_enabled())
+    {
         root = root
-            .child(render_active_header(panel, source, cx))
-            .child(render_progress_block(&this.content.library, source, cx))
-            .child(render_metrics_grid(source, now, cx));
+            .child(render_active_header(panel, source, &overview, cx))
+            .child(render_progress_block(
+                &this.content.library,
+                source,
+                &overview,
+                this.media_vectors_enabled(),
+                cx,
+            ))
+            .child(render_metrics_grid(source, &overview, now, cx));
         if let Some(current) = source.active_file_label() {
             root = root.child(
                 h_flex()
@@ -293,7 +305,12 @@ fn render_monitor_body(panel: &Entity<ExplorerPanel>, cx: &Context<PopoverState>
     root.into_any_element()
 }
 
-fn render_active_header(panel: &Entity<ExplorerPanel>, source: &Source, cx: &App) -> AnyElement {
+fn render_active_header(
+    panel: &Entity<ExplorerPanel>,
+    source: &Source,
+    overview: &QueueOverview,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let folder_name = source
         .root
@@ -302,6 +319,12 @@ fn render_active_header(panel: &Entity<ExplorerPanel>, source: &Source, cx: &App
         .to_string_lossy()
         .into_owned();
     let phase_label = source.phase_summary();
+    let folder_position = overview.is_multi_folder().then(|| {
+        format!(
+            "{} of {}",
+            overview.active_folder_index, overview.total_folders
+        )
+    });
     let toggle_panel = panel.clone();
     h_flex()
         .w_full()
@@ -332,7 +355,17 @@ fn render_active_header(panel: &Entity<ExplorerPanel>, source: &Source, cx: &App
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .child(folder_name),
-                        ),
+                        )
+                        .when_some(folder_position, |row, pos| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_features(TABULAR_FIGURES.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(pos),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -355,15 +388,68 @@ fn render_active_header(panel: &Entity<ExplorerPanel>, source: &Source, cx: &App
         .into_any_element()
 }
 
-fn render_progress_block(library: &super::Library, source: &Source, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let bar = match library.progress_bar() {
+fn render_progress_block(
+    library: &super::Library,
+    source: &Source,
+    overview: &QueueOverview,
+    media_vectors: bool,
+    cx: &App,
+) -> AnyElement {
+    let bar = match library.progress_bar(media_vectors) {
         Some(ActivityBar::Determinate(pct)) => {
             Progress::new("monitor-progress").value(pct).h(px(4.))
         }
         _ => Progress::new("monitor-progress").loading(true).h(px(4.)),
     };
-    let (left_text, right_text) = match source.counts.as_ref() {
+    let (folder_left, folder_right) = folder_progress_labels(source);
+    if !overview.is_multi_folder() {
+        return v_flex()
+            .w_full()
+            .gap_1()
+            .child(bar)
+            .child(progress_caption_row(folder_left, folder_right, false, cx))
+            .into_any_element();
+    }
+
+    let overall_left = overall_progress_label(overview);
+    let overall_right = overview.overall_percent.map_or_default(format_percent);
+    let folder_bar = match source.percent_done() {
+        Some(pct) => Progress::new("monitor-folder-progress")
+            .value(pct)
+            .h(px(2.)),
+        None => Progress::new("monitor-folder-progress")
+            .loading(true)
+            .h(px(2.)),
+    };
+    let folder_name = source
+        .root
+        .file_name()
+        .unwrap_or(source.root.as_os_str())
+        .to_string_lossy();
+    let current_left = format!("{folder_name} · {folder_left}");
+
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(bar)
+                .child(progress_caption_row(overall_left, overall_right, false, cx)),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(folder_bar)
+                .child(progress_caption_row(current_left, folder_right, true, cx)),
+        )
+        .into_any_element()
+}
+
+fn folder_progress_labels(source: &Source) -> (String, String) {
+    match source.counts.as_ref() {
         Some(counts) if counts.total > 0 => {
             let done = counts.done();
             let left = if counts.failed > 0 {
@@ -385,45 +471,105 @@ fn render_progress_block(library: &super::Library, source: &Source, cx: &App) ->
             ),
             _ => ("Preparing…".into(), String::new()),
         },
-    };
-    v_flex()
-        .w_full()
-        .gap_1()
-        .child(bar)
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_features(TABULAR_FIGURES.clone())
-                        .text_color(theme.muted_foreground)
-                        .child(left_text),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .font_features(TABULAR_FIGURES.clone())
-                        .text_color(theme.foreground)
-                        .child(right_text),
-                ),
+    }
+}
+
+fn overall_progress_label(overview: &QueueOverview) -> String {
+    if overview.overall_total > 0 {
+        if overview.queued_folders > 0 {
+            format!(
+                "Overall · {} / {} files · {} queued",
+                grouped(overview.overall_done),
+                grouped(overview.overall_total),
+                overview.queued_folders
+            )
+        } else {
+            format!(
+                "Overall · {} / {} files",
+                grouped(overview.overall_done),
+                grouped(overview.overall_total)
+            )
+        }
+    } else if overview.queued_folders > 0 {
+        format!("Overall · {} queued", overview.queued_folders)
+    } else {
+        "Overall · Preparing…".into()
+    }
+}
+
+fn progress_caption_row(left: String, right: String, compact: bool, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let left_el = div()
+        .min_w_0()
+        .truncate()
+        .font_features(TABULAR_FIGURES.clone())
+        .text_color(theme.muted_foreground)
+        .child(left);
+    let right_el = div()
+        .flex_shrink_0()
+        .font_features(TABULAR_FIGURES.clone())
+        .child(right);
+    let (left_el, right_el) = if compact {
+        (
+            left_el.text_size(px(10.5)).line_height(px(14.)),
+            right_el
+                .text_size(px(10.5))
+                .line_height(px(14.))
+                .text_color(theme.muted_foreground),
         )
+    } else {
+        (
+            left_el.text_xs(),
+            right_el
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground),
+        )
+    };
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap_2()
+        .child(left_el)
+        .child(right_el)
         .into_any_element()
 }
 
-fn render_metrics_grid(source: &Source, now: Instant, cx: &App) -> AnyElement {
-    let elapsed = source
-        .elapsed_at(now)
+fn render_metrics_grid(
+    source: &Source,
+    overview: &QueueOverview,
+    now: Instant,
+    cx: &App,
+) -> AnyElement {
+    let elapsed = overview
+        .session_elapsed
         .map_or_else(|| "—".into(), |d| format_duration(d.as_secs_f64().max(1.0)));
-    let eta = source
-        .eta_at(now)
+    let elapsed_sub = overview
+        .is_multi_folder()
+        .then(|| {
+            let folder = overview
+                .folder_elapsed
+                .map(|d| format_duration(d.as_secs_f64().max(1.0)))?;
+            (folder != elapsed).then(|| format!("{folder} this folder"))
+        })
+        .flatten();
+    let eta = overview
+        .overall_eta
+        .as_deref()
         .map_or_else(|| "—".into(), |s| format!("~{s}"));
-    let speed = source
-        .files_per_sec_at(now)
-        .map_or_else(|| "—".into(), format_rate);
+    let eta_sub = overview
+        .is_multi_folder()
+        .then(|| {
+            let folder = overview.folder_eta.as_deref()?;
+            (overview.overall_eta.as_deref() != Some(folder))
+                .then(|| format!("~{folder} this folder"))
+        })
+        .flatten();
+    let speed = overview.live_rate.map_or_else(|| "—".into(), format_rate);
+    let speed_sub = overview
+        .live_rate
+        .and_then(|_| overview.active_kind.map(|k| k.plural().to_owned()));
     let pipeline = format_pipeline_split(source, now);
 
     v_flex()
@@ -433,14 +579,14 @@ fn render_metrics_grid(source: &Source, now: Instant, cx: &App) -> AnyElement {
             h_flex()
                 .w_full()
                 .gap_1p5()
-                .child(metric_tile("Elapsed", elapsed, None, cx))
-                .child(metric_tile("Est. remaining", eta, None, cx)),
+                .child(metric_tile("Elapsed", elapsed, elapsed_sub, cx))
+                .child(metric_tile("Est. remaining", eta, eta_sub, cx)),
         )
         .child(
             h_flex()
                 .w_full()
                 .gap_1p5()
-                .child(metric_tile("Throughput", speed, None, cx))
+                .child(metric_tile("Throughput", speed, speed_sub, cx))
                 .child(metric_tile("Pipeline", pipeline.0, pipeline.1, cx)),
         )
         .into_any_element()

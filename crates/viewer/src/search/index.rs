@@ -22,7 +22,7 @@ use super::issues::{
     FolderIssueSummary, IndexIssue, build_issue, classify_issue, should_ignore_stored_failure,
 };
 use super::pack::{ModelProfile, SearchSettings, VisionDetail};
-use super::results::{MatchProvenance, MediaKind, SegmentSpan, SemanticHeatmap};
+use super::results::{KindCounts, MatchProvenance, MediaKind, SegmentSpan, SemanticHeatmap};
 use super::slab_cache::KeepingVectors;
 use super::{Entry, Hit};
 use crate::stage::load::open_regular;
@@ -346,6 +346,74 @@ fn indexed_folder_summary(path: &Path) -> Result<(String, usize, FolderIssueSumm
         }
     }
     Ok((label, indexed_count, summary))
+}
+
+pub(crate) fn cached_counts_by_kind(
+    base: &Path,
+    settings: SearchSettings,
+    media_vectors_enabled: bool,
+    root: &Path,
+) -> KindCounts {
+    let path = index_path(base, settings.profile, root);
+    if !path.is_file() {
+        return KindCounts::default();
+    }
+    let Ok(db) = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return KindCounts::default();
+    };
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    let policy = CheckPolicy::from_settings(settings, media_vectors_enabled);
+    let mut counts = KindCounts::default();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT media_kind, vision_tokens, audio_vec, COUNT(*)
+         FROM files
+         GROUP BY media_kind, vision_tokens, audio_vec",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(kind_raw): rusqlite::Result<i64> = row.get(0) else {
+                continue;
+            };
+            let Ok(kind) = MediaKind::from_db(kind_raw) else {
+                continue;
+            };
+            let vision_tokens: Option<i64> = row.get(1).ok().flatten();
+            let audio_vec: i64 = row.get(2).unwrap_or(0);
+            let n_raw: i64 = row.get(3).unwrap_or(0);
+            let stored = EncodedAs {
+                media_kind: kind_raw,
+                soundtrack: Soundtrack::from_db(audio_vec),
+                vision_tokens,
+            };
+            if policy.accepts(kind, stored) {
+                counts.add(kind, usize::try_from(n_raw).unwrap_or(0));
+            }
+        }
+    }
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT media_kind, app_version, COUNT(*)
+         FROM failed_files
+         GROUP BY media_kind, app_version",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(kind_raw): rusqlite::Result<i64> = row.get(0) else {
+                continue;
+            };
+            let Ok(kind) = MediaKind::from_db(kind_raw) else {
+                continue;
+            };
+            let Ok(version): rusqlite::Result<String> = row.get(1) else {
+                continue;
+            };
+            let n_raw: i64 = row.get(2).unwrap_or(0);
+            if version == failure_version(kind, policy.ffmpeg_stamp) {
+                counts.add(kind, usize::try_from(n_raw).unwrap_or(0));
+            }
+        }
+    }
+    counts
 }
 
 fn read_issues_from_path(path: &Path) -> Result<Vec<IndexIssue>> {
@@ -3485,5 +3553,54 @@ mod library_tests {
         assert!(with_ffmpeg.failed_files.contains_key("corrupt.png"));
         assert!(!with_ffmpeg.failed_files.contains_key("legacy.png"));
         assert!(!with_ffmpeg.failed_files.contains_key("clip.mp4"));
+    }
+
+    #[test]
+    fn cached_counts_by_kind_tracks_indexed_files_and_vision_detail_changes() {
+        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(folder.path()).unwrap();
+        let settings = SearchSettings::default();
+        assert!(cached_counts_by_kind(store.path(), settings, true, &root).is_empty());
+
+        let note = root.join("note.txt");
+        let photo = root.join("photo.png");
+        let bad = root.join("bad.wav");
+        fs::write(&note, "hello").unwrap();
+        fs::write(&photo, b"img").unwrap();
+        fs::write(&bad, b"bad").unwrap();
+        let db = Index::open(store.path(), settings.profile, &root).unwrap();
+        let img_tokens = i64::try_from(settings.vision_detail.max_tokens()).unwrap();
+        db.db
+            .execute(
+                "INSERT INTO files(path, size, mtime, media_kind, audio_vec, vision_tokens, vectors)
+                 VALUES('note.txt', 5, 1, 0, 0, NULL, X'0000')",
+                [],
+            )
+            .unwrap();
+        db.db
+            .execute(
+                "INSERT INTO files(path, size, mtime, media_kind, audio_vec, vision_tokens, vectors)
+                 VALUES('photo.png', 3, 1, 1, 0, ?1, X'0000')",
+                [img_tokens],
+            )
+            .unwrap();
+        db.record_failure(&bad, MediaKind::Audio, "Corrupt audio", None)
+            .unwrap();
+        drop(db);
+
+        let matched = cached_counts_by_kind(store.path(), settings, true, &root);
+        assert_eq!(matched.get(MediaKind::Text), 1);
+        assert_eq!(matched.get(MediaKind::Image), 1);
+        assert_eq!(matched.get(MediaKind::Audio), 1);
+
+        let detailed = SearchSettings {
+            vision_detail: VisionDetail::Detailed,
+            ..settings
+        };
+        let after_switch = cached_counts_by_kind(store.path(), detailed, true, &root);
+        assert_eq!(after_switch.get(MediaKind::Text), 1);
+        assert_eq!(after_switch.get(MediaKind::Image), 0);
+        assert_eq!(after_switch.get(MediaKind::Audio), 1);
     }
 }
