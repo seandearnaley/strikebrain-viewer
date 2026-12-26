@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use explorer::{SizeMetric, format_size};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
@@ -215,6 +216,31 @@ impl StorageView {
         let allocated = &compared.allocated;
         let metric = self.metric;
 
+        if report.gaps_in_b.total == 0
+            && report.gaps_in_a.total == 0
+            && report.outliers_a.is_empty()
+        {
+            let theme = cx.theme();
+            let header = EmptyHeader::new()
+                .media(
+                    EmptyMedia::new()
+                        .with_variant(EmptyMediaVariant::Icon)
+                        .child(
+                            Icon::new(Icons::Check)
+                                .text_color(theme.muted_foreground)
+                                .size_4(),
+                        ),
+                )
+                .title(EmptyTitle::new().child("No differences found"));
+            return div()
+                .id("storage-compare-view")
+                .test_support()
+                .size_full()
+                .flex()
+                .child(Empty::new().header(header))
+                .into_any_element();
+        }
+
         let name_a = file_name(&report.folder_a);
         let name_b = file_name(&report.folder_b);
         let gaps = |id, title: String, gaps: &Gaps| {
@@ -242,7 +268,10 @@ impl StorageView {
             .when(!report.outliers_a.is_empty(), |col| {
                 col.child(render_diff_section(
                     "compare-outliers",
-                    format!("Off-theme in {name_a}"),
+                    format!(
+                        "Off-theme in {name_a} · {}",
+                        grouped(report.outliers_a.len())
+                    ),
                     &report.outliers_a,
                     allocated,
                     metric,
@@ -500,5 +529,32 @@ mod tests {
         dashboard.click_tab(cx, 4);
         let pointed = dashboard.update(cx, |storage, _| storage.pointed_path());
         assert_eq!(pointed, Some(dashboard.files.root.clone()));
+    }
+
+    #[gpui_kit::test]
+    fn compare_shows_empty_state_when_folders_match_with_no_outliers(cx: &mut TestAppContext) {
+        let same = [("a.txt", along(0, 1, 1.0)), ("b.txt", along(0, 1, 1.0))];
+        let dashboard = Dashboard::open(cx, &same);
+        let other = Indexed::new(&same);
+        let entries: Vec<_> = same
+            .iter()
+            .map(|(name, vector)| (other.root.join(name), vector.clone()))
+            .collect();
+        let refs: Vec<_> = entries
+            .iter()
+            .map(|(path, vector)| (path.as_path(), vector.clone(), Vec::new()))
+            .collect();
+        crate::search::seed_vectors_for_test(dashboard.files.store.path(), &other.root, &refs)
+            .unwrap();
+        dashboard.open_beside(cx, &other.root);
+        dashboard.click_tab(cx, 4);
+        cx.update_window(dashboard.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("compare-gaps-b").is_none());
+            assert!(window.try_find("compare-gaps-a").is_none());
+            assert!(window.try_find("compare-outliers").is_none());
+            assert!(window.find("storage-compare-view").visible());
+        })
+        .unwrap();
     }
 }

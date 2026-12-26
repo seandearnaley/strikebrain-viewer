@@ -1179,12 +1179,15 @@ fn render_loupe_actions(
     } else {
         "loupe-candidate-reveal"
     };
+    let is_candidate = !member.is_keeper && candidate_of.is_some();
     h_flex()
         .flex_wrap()
-        .gap_1p5()
+        .items_center()
+        .gap_1()
         .child(
             Button::new(open_id)
                 .xsmall()
+                .compact()
                 .outline()
                 .label("Open")
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1201,8 +1204,11 @@ fn render_loupe_actions(
                 row.child(
                     Button::new("loupe-check-redundant")
                         .xsmall()
+                        .compact()
                         .primary()
-                        .label("Check Redundant")
+                        .label("Check")
+                        .tooltip("Check Redundant")
+                        .accessibility_label("Check Redundant")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.check_redundant(vec![group.clone()], cx);
                         })),
@@ -1211,6 +1217,7 @@ fn render_loupe_actions(
                     row.child(
                         Button::new("loupe-trash-candidate")
                             .xsmall()
+                            .compact()
                             .danger()
                             .icon(Icons::Trash)
                             .label("Trash")
@@ -1228,9 +1235,12 @@ fn render_loupe_actions(
         .child(
             Button::new(reveal_id)
                 .xsmall()
+                .compact()
                 .ghost()
-                .label("Reveal")
+                .icon(Icons::FolderOpen)
+                .when(!is_candidate, |btn| btn.label("Reveal"))
                 .tooltip(REVEAL)
+                .accessibility_label(REVEAL)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
         )
 }

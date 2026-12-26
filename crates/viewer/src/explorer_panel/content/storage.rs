@@ -871,7 +871,7 @@ impl ExplorerPanel {
         });
         ButtonGroup::new("model-profile")
             .small()
-            .outline()
+            .compact()
             .children(buttons)
             .into_any_element()
     }
@@ -894,7 +894,7 @@ impl ExplorerPanel {
         });
         ButtonGroup::new("compute-mode")
             .small()
-            .outline()
+            .compact()
             .children(buttons)
             .into_any_element()
     }
@@ -918,7 +918,7 @@ impl ExplorerPanel {
         });
         ButtonGroup::new("vision-detail")
             .small()
-            .outline()
+            .compact()
             .children(buttons)
             .into_any_element()
     }
@@ -996,11 +996,7 @@ impl ExplorerPanel {
         let download_err = self.content.download_error_for_core(profile);
         let media_active =
             storage.settings.media_enabled && storage.media == ModelStatus::Installed;
-        let installed_bytes = if storage.media == ModelStatus::Installed {
-            core_bytes + search::media_total(profile)
-        } else {
-            core_bytes
-        };
+        let installed_bytes = core_bytes;
         let download_bytes = search::total(
             profile,
             storage.settings.media_enabled && storage.media != ModelStatus::Installed,
@@ -1453,6 +1449,27 @@ mod tests {
         app.install_model();
         let after = "Installed · 295.5 MB · Text only";
         assert_eq!(status(&app, cx).as_deref(), Some(after));
+    }
+
+    #[gpui_kit::test]
+    fn installed_model_size_does_not_double_count_media_encoder(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.install_model();
+        app.install_media_encoder();
+        open_settings(&app, cx);
+        cx.update_window(app.handle, |_, window, cx| {
+            window.within("index-settings-tabs").click(2usize, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("model-status").label(),
+                Some("Installed · 295.5 MB · Text, Images, Audio, Video")
+            );
+            assert_eq!(
+                window.find("media-status").label(),
+                Some("Installed · 529.1 MB")
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

@@ -49,7 +49,7 @@ use crate::state::{AppState, DrawnRow, FileOpRequest, Motion, RowAction, StateEv
 
 pub(crate) use content::{DoneGuard, IndexEvent, ModelDownloadState, WorkerDone};
 use selection_bar::SelectionBar;
-pub(crate) use selection_bar::grouped;
+pub(crate) use selection_bar::{grouped, grouped_u64};
 
 /// Rows a page key moves when the tree has not been laid out yet.
 const FALLBACK_PAGE: usize = 10;

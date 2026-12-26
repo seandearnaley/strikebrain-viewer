@@ -2876,6 +2876,20 @@ fn stat_chip(
         )
 }
 
+fn volume_free_colors(
+    free_pct: f32,
+    palette: &StoragePalette,
+    theme: &gpui_kit::component::Theme,
+) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+    if free_pct < 5.0 {
+        (theme.danger, theme.danger.opacity(0.75))
+    } else if free_pct < 15.0 {
+        (theme.warning, theme.warning.opacity(0.70))
+    } else {
+        (palette.free_text, palette.free.opacity(0.55))
+    }
+}
+
 fn render_volume_strip(
     vol: VolumeInfo,
     root_allocated: u64,
@@ -2886,6 +2900,8 @@ fn render_volume_strip(
     let folder_on_vol = root_allocated.min(vol.used());
     let other_used = vol.other_used(folder_on_vol);
     let free = vol.available;
+    let free_pct = vol.free_percent();
+    let (free_text_color, free_bar_color) = volume_free_colors(free_pct, palette, theme);
     v_flex()
         .id("storage-volume")
         .test_support()
@@ -2918,13 +2934,9 @@ fn render_volume_strip(
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_color(palette.free_text)
+                        .text_color(free_text_color)
                         .font_features(TABULAR_FIGURES.clone())
-                        .child(format!(
-                            "{} free ({:.0}%)",
-                            format_size(free),
-                            vol.free_percent()
-                        )),
+                        .child(format!("{} free ({free_pct:.0}%)", format_size(free))),
                 ),
         )
         .child(
@@ -2937,7 +2949,7 @@ fn render_volume_strip(
                 .children([
                     segment(folder_on_vol, vol.total, palette.visible),
                     segment(other_used, vol.total, palette.other_volume),
-                    segment(free, vol.total, palette.free.opacity(0.55)),
+                    segment(free, vol.total, free_bar_color),
                 ]),
         )
 }
@@ -3901,6 +3913,22 @@ mod tests {
             );
             assert_eq!(s.report().unwrap().node(StorageId::ROOT).files, 2);
             assert_eq!(s.report().unwrap().node_for_abs(&target), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn volume_free_colors_reflect_disk_pressure_thresholds(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let theme = cx.theme();
+            let palette = StoragePalette::of(cx);
+            assert_eq!(volume_free_colors(2.0, &palette, theme).0, theme.danger);
+            assert_eq!(volume_free_colors(10.0, &palette, theme).0, theme.warning);
+            assert_eq!(
+                volume_free_colors(35.0, &palette, theme).0,
+                palette.free_text
+            );
         });
     }
 }
