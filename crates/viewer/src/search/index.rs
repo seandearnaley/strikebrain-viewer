@@ -1345,16 +1345,26 @@ impl Drop for ReadOnlyDb {
     }
 }
 
-fn sqlite_immutable_uri(path: &Path) -> Result<String> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::path::absolute(path)?
-    };
-    let mut uri = url::Url::from_file_path(&abs)
-        .map_err(|()| anyhow::anyhow!("Invalid SQLite file path: {}", abs.display()))?;
-    uri.set_query(Some("immutable=1"));
-    Ok(uri.into())
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    exists: bool,
+    len: u64,
+    mtime: Option<i64>,
+}
+
+fn file_meta_stamp(path: &Path) -> FileMetaStamp {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => FileMetaStamp {
+            exists: true,
+            len: meta.len(),
+            mtime: stamp(&meta).ok(),
+        },
+        _ => FileMetaStamp {
+            exists: false,
+            len: 0,
+            mtime: None,
+        },
+    }
 }
 
 pub(super) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
@@ -1394,65 +1404,63 @@ fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_temp_wal_snapshot(path: &Path, wal_path: &Path) -> Result<ReadOnlyDb> {
-    let temp_dir = create_private_temp_dir("strikebrain-viewer-ro")?;
-    let copy_db = temp_dir.join("index.sqlite");
-    let copy_wal = sqlite_sidecar_path(&copy_db, "-wal");
-    let opened = (|| -> Result<Connection> {
-        copy_private_file(path, &copy_db)?;
-        copy_private_file(wal_path, &copy_wal)?;
-        let db = Connection::open_with_flags(&copy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-        Ok(db)
-    })();
-    match opened {
-        Ok(conn) => Ok(ReadOnlyDb {
-            conn: Some(conn),
-            temp_dir: Some(temp_dir),
-        }),
-        Err(err) => {
-            let _removed = fs::remove_dir_all(&temp_dir);
-            Err(err)
-        }
-    }
-}
-
-fn open_readonly_sqlite(path: &Path) -> Result<ReadOnlyDb> {
+fn open_temp_snapshot(path: &Path) -> Result<ReadOnlyDb> {
     let wal_path = sqlite_sidecar_path(path, "-wal");
-    let shm_path = sqlite_sidecar_path(path, "-shm");
-    let wal_has_frames = fs::metadata(&wal_path).is_ok_and(|meta| meta.len() > 0);
-    let shm_exists = shm_path.try_exists().unwrap_or(false);
-
-    if !wal_has_frames
-        && !shm_exists
-        && let Ok(uri) = sqlite_immutable_uri(path)
-    {
-        let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-        if let Ok(db) = Connection::open_with_flags(uri, flags) {
-            let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-            return Ok(ReadOnlyDb {
-                conn: Some(db),
-                temp_dir: None,
-            });
+    for _ in 0..5 {
+        let db_before = file_meta_stamp(path);
+        let wal_before = file_meta_stamp(&wal_path);
+        let temp_dir = create_private_temp_dir("strikebrain-viewer-ro")?;
+        let copy_db = temp_dir.join("index.sqlite");
+        let copy_wal = sqlite_sidecar_path(&copy_db, "-wal");
+        let copied = (|| -> Result<()> {
+            copy_private_file(path, &copy_db)?;
+            if wal_before.exists && wal_before.len > 0 {
+                copy_private_file(&wal_path, &copy_wal)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = copied {
+            let _removed = fs::remove_dir_all(&temp_dir);
+            return Err(err);
         }
-    }
-
-    if wal_has_frames && !shm_exists {
-        return open_temp_wal_snapshot(path, &wal_path);
-    }
-
-    match Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(db) => {
-            let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
-            Ok(ReadOnlyDb {
-                conn: Some(db),
-                temp_dir: None,
-            })
+        let db_after = file_meta_stamp(path);
+        let wal_after = file_meta_stamp(&wal_path);
+        if db_before != db_after || wal_before != wal_after {
+            let _removed = fs::remove_dir_all(&temp_dir);
+            continue;
         }
-        Err(_) if wal_has_frames => open_temp_wal_snapshot(path, &wal_path),
-        Err(err) => Err(err.into()),
+        let opened = (|| -> Result<Connection> {
+            let db =
+                Connection::open_with_flags(&copy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+            db.execute_batch("PRAGMA query_only = ON;")?;
+            Ok(db)
+        })();
+        return match opened {
+            Ok(conn) => Ok(ReadOnlyDb {
+                conn: Some(conn),
+                temp_dir: Some(temp_dir),
+            }),
+            Err(err) => {
+                let _removed = fs::remove_dir_all(&temp_dir);
+                Err(err)
+            }
+        };
     }
+    let shm_exists = sqlite_sidecar_path(path, "-shm")
+        .try_exists()
+        .unwrap_or(false);
+    ensure!(
+        shm_exists,
+        "Index database changed while snapshotting: {}",
+        path.display()
+    );
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    Ok(ReadOnlyDb {
+        conn: Some(db),
+        temp_dir: None,
+    })
 }
 
 pub(super) struct ScopeIndexInventory {
@@ -1461,7 +1469,24 @@ pub(super) struct ScopeIndexInventory {
     pub failed_files: HashMap<String, (i64, i64)>,
 }
 
-pub(super) fn indexed_roots_read_only(base: &Path, profile: ModelProfile) -> Result<Vec<PathBuf>> {
+pub(super) fn open_cli_reader(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+) -> Result<Option<ReadOnlyDb>> {
+    let path = index_path(store, profile, root);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = open_temp_snapshot(&path)?;
+    let readable = db.table_exists(None, "files")? && meta_matches(&db, profile)?;
+    Ok(readable.then_some(db))
+}
+
+pub(super) fn open_indexed_roots_read_only(
+    base: &Path,
+    profile: ModelProfile,
+) -> Result<Vec<(PathBuf, ReadOnlyDb)>> {
     let dir = index_dir(base, profile);
     if !dir.try_exists()? {
         return Ok(Vec::new());
@@ -1472,7 +1497,7 @@ pub(super) fn indexed_roots_read_only(base: &Path, profile: ModelProfile) -> Res
         if path.extension().is_none_or(|ext| ext != "sqlite") {
             continue;
         }
-        let Ok(db) = open_readonly_sqlite(&path) else {
+        let Ok(db) = open_temp_snapshot(&path) else {
             continue;
         };
         if !db.table_exists(None, "files").unwrap_or(false)
@@ -1484,11 +1509,10 @@ pub(super) fn indexed_roots_read_only(base: &Path, profile: ModelProfile) -> Res
             row.get::<_, String>(0)
         }) && !name.is_empty()
         {
-            roots.push(PathBuf::from(name));
+            roots.push((PathBuf::from(name), db));
         }
     }
-    roots.sort();
-    roots.dedup();
+    roots.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(roots)
 }
 
@@ -1574,12 +1598,13 @@ pub(super) fn open_reader(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
-) -> Result<Option<ReadOnlyDb>> {
+) -> Result<Option<Connection>> {
     let path = index_path(store, profile, root);
     if !path.try_exists()? {
         return Ok(None);
     }
-    let db = open_readonly_sqlite(&path)?;
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
     // The first reader may arrive between SQLite creating the file and committing its schema.
     let readable = db.table_exists(None, "files")? && meta_matches(&db, profile)?;
     Ok(readable.then_some(db))
@@ -1823,7 +1848,7 @@ fn meta_matches(db: &Connection, profile: ModelProfile) -> Result<bool> {
     Ok(true)
 }
 
-fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
+pub(super) fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
     let relative = scope
         .strip_prefix(root)?
         .to_str()

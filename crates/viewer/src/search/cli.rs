@@ -119,6 +119,7 @@ pub(crate) struct CliSearchOutput {
 struct InspectedScope {
     root: PathBuf,
     scope: PathBuf,
+    db: index::ReadOnlyDb,
     inventory: ScopeIndexInventory,
     stale_paths: HashSet<PathBuf>,
     missing_paths: HashSet<PathBuf>,
@@ -348,9 +349,10 @@ where
         show_ignored: saved.is_some_and(|s| s.view.show_ignored),
         policies: saved.map_or(&empty_policies, |s| &s.folder_index_policies),
     };
-    let targets = resolve_target_folders(args, store, profile, saved);
+    let (targets, mut preopened) = resolve_target_folders(args, store, profile, saved);
     let mut warnings = Vec::new();
-    let (folder_reports, inspected) = collect_inspected_scopes(targets, &runtime, &mut warnings);
+    let (folder_reports, inspected) =
+        collect_inspected_scopes(targets, &mut preopened, &runtime, &mut warnings);
 
     let any_indexed = !inspected.is_empty();
     let signal_limit = args.limit.saturating_mul(3).max(40);
@@ -373,7 +375,6 @@ where
             &missing_paths,
         );
         let fts_hits = run_fts_signal(
-            &runtime,
             &inspected,
             &args.query,
             args.kind,
@@ -426,6 +427,7 @@ where
 
 fn collect_inspected_scopes(
     targets: Vec<PathBuf>,
+    preopened: &mut HashMap<PathBuf, index::ReadOnlyDb>,
     runtime: &SearchRuntime<'_>,
     warnings: &mut Vec<String>,
 ) -> (Vec<CliFolderReport>, Vec<InspectedScope>) {
@@ -438,7 +440,7 @@ fn collect_inspected_scopes(
         );
     }
     for folder in targets {
-        match inspect_target_folder(&folder, runtime) {
+        match inspect_target_folder(&folder, preopened, runtime) {
             Ok(TargetOutcome::Indexed(scope)) => {
                 push_folder_warning(&scope.report, warnings);
                 folder_reports.push(scope.report.clone());
@@ -475,7 +477,8 @@ fn resolve_target_folders(
     store: Option<&Path>,
     profile: ModelProfile,
     saved: Option<&Saved>,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, HashMap<PathBuf, index::ReadOnlyDb>) {
+    let mut preopened = HashMap::new();
     let raw: Vec<PathBuf> = if !args.folders.is_empty() {
         args.folders.clone()
     } else if let Some(saved) = saved
@@ -483,7 +486,13 @@ fn resolve_target_folders(
     {
         saved.view.folders.iter().map(|f| f.path.clone()).collect()
     } else if let Some(store) = store {
-        index::indexed_roots_read_only(store, profile).unwrap_or_default()
+        let mut paths = Vec::new();
+        for (root, db) in index::open_indexed_roots_read_only(store, profile).unwrap_or_default() {
+            let resolved = resolve(&root);
+            preopened.entry(resolved.clone()).or_insert(db);
+            paths.push(resolved);
+        }
+        paths
     } else {
         Vec::new()
     };
@@ -495,7 +504,7 @@ fn resolve_target_folders(
             deduped.push(resolved);
         }
     }
-    deduped
+    (deduped, preopened)
 }
 
 enum TargetOutcome {
@@ -503,7 +512,11 @@ enum TargetOutcome {
     Unindexed(CliFolderReport),
 }
 
-fn inspect_target_folder(scope: &Path, runtime: &SearchRuntime<'_>) -> Result<TargetOutcome> {
+fn inspect_target_folder(
+    scope: &Path,
+    preopened: &mut HashMap<PathBuf, index::ReadOnlyDb>,
+    runtime: &SearchRuntime<'_>,
+) -> Result<TargetOutcome> {
     let Ok(meta) = fs::metadata(scope) else {
         return Ok(TargetOutcome::Unindexed(empty_report(
             scope.to_path_buf(),
@@ -522,7 +535,7 @@ fn inspect_target_folder(scope: &Path, runtime: &SearchRuntime<'_>) -> Result<Ta
             FolderStatus::NotIndexed,
         )));
     };
-    let Some((root, db)) = find_owning_index(store, runtime.profile, scope)? else {
+    let Some((root, db)) = find_owning_index(store, runtime.profile, scope, preopened)? else {
         return Ok(TargetOutcome::Unindexed(empty_report(
             scope.to_path_buf(),
             FolderStatus::NotIndexed,
@@ -533,6 +546,7 @@ fn inspect_target_folder(scope: &Path, runtime: &SearchRuntime<'_>) -> Result<Ta
     let scope_inspection = compare_index_with_disk(
         scope,
         &root,
+        db,
         store,
         runtime.show_ignored,
         &policy,
@@ -545,9 +559,13 @@ fn find_owning_index(
     store: &Path,
     profile: ModelProfile,
     scope: &Path,
+    preopened: &mut HashMap<PathBuf, index::ReadOnlyDb>,
 ) -> Result<Option<(PathBuf, index::ReadOnlyDb)>> {
     for ancestor in scope.ancestors() {
-        if let Some(db) = index::open_reader(store, profile, ancestor)? {
+        if let Some(db) = preopened.remove(ancestor) {
+            return Ok(Some((ancestor.to_path_buf(), db)));
+        }
+        if let Some(db) = index::open_cli_reader(store, profile, ancestor)? {
             return Ok(Some((ancestor.to_path_buf(), db)));
         }
     }
@@ -654,6 +672,7 @@ fn check_unvisited_indexed_key(
 fn compare_index_with_disk(
     scope: &Path,
     root: &Path,
+    db: index::ReadOnlyDb,
     store: &Path,
     show_ignored: bool,
     policy: &FolderIndexPolicy,
@@ -733,6 +752,7 @@ fn compare_index_with_disk(
     Ok(InspectedScope {
         root: root.to_path_buf(),
         scope: scope.to_path_buf(),
+        db,
         inventory,
         stale_paths: drift.stale_paths,
         missing_paths,
@@ -826,7 +846,7 @@ where
         if scope.inventory.files.is_empty() {
             continue;
         }
-        match index::library_entries(store, runtime.profile, &scope.root, &scope.scope) {
+        match index::read_entries(&scope.db, &scope.root, &scope.scope) {
             Ok(loaded) => {
                 for entry in loaded {
                     if !scope.missing_paths.contains(&entry.hit.path)
@@ -858,7 +878,6 @@ where
 }
 
 fn run_fts_signal(
-    runtime: &SearchRuntime<'_>,
     inspected: &[InspectedScope],
     query: &str,
     kind: KindFilter,
@@ -866,9 +885,6 @@ fn run_fts_signal(
     missing_paths: &HashSet<PathBuf>,
     warnings: &mut Vec<String>,
 ) -> Vec<FtsHit> {
-    let Some(store) = runtime.store else {
-        return Vec::new();
-    };
     let mut lists = Vec::new();
     for scope in inspected {
         if scope.inventory.text_docs.is_empty() {
@@ -884,9 +900,8 @@ fn run_fts_signal(
                 .collect()
         });
         match fts::every_word_else_any(query, kind.into(), limit, |search| {
-            fts::query_disk(
-                store,
-                runtime.profile,
+            fts::query_connection(
+                &scope.db,
                 &scope.root,
                 &scope.scope,
                 search,
@@ -1714,5 +1729,47 @@ mod tests {
         assert_eq!(out.results[0].path, pic);
         assert!(!wal_path.exists(), "must not create -wal sidecar");
         assert!(!shm_path.exists(), "must not create -shm sidecar");
+    }
+
+    #[test]
+    fn active_wal_writer_changes_are_visible_consistently_in_cli_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("live");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+        let doc = root.join("live_note.txt");
+        let body = "uncheckpointed wal red sneakers";
+        fs::write(&doc, body).unwrap();
+
+        let profile = crate::search::resolve_profile(Some(&store), None);
+        let mut live_writer = crate::search::index::Index::open(&store, profile, &root).unwrap();
+        let meta = fs::symlink_metadata(&doc).unwrap();
+        let stamp = crate::search::index::stamp(&meta).unwrap();
+        live_writer
+            .upsert_text_for_test(
+                "live_note.txt",
+                i64::try_from(body.len()).unwrap(),
+                stamp,
+                body,
+            )
+            .unwrap();
+
+        let args = CliSearchArgs {
+            folders: vec![root],
+            kind: KindFilter::Text,
+            mode: SearchMode::Exact,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "red sneakers".to_owned(),
+        };
+        let (out, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.up_to_date);
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].path, doc);
+        drop(live_writer);
     }
 }
