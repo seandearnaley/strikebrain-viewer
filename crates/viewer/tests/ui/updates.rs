@@ -260,9 +260,32 @@ fn update_button(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<(St
     .expect("read the bar")
 }
 
-/// The button an update of 9.9.9 shows where another program installs it.
+fn release_with_notes(
+    name: &str,
+    version: &str,
+    file: &[u8],
+    url: &str,
+    published_at: Option<&str>,
+    body: Option<&str>,
+) -> String {
+    serde_json::json!({
+        "tag_name": format!("v{version}"),
+        "html_url": PAGE,
+        "published_at": published_at,
+        "body": body,
+        "assets": [{
+            "name": name,
+            "size": file.len(),
+            "digest": format!("sha256:{}", sha256(file)),
+            "browser_download_url": url,
+        }],
+    })
+    .to_string()
+}
+
+/// The button an update of 9.9.9 shows in the bar.
 fn install_9_9_9() -> (String, String) {
-    ("Install Update".to_owned(), "Version 9.9.9".to_owned())
+    ("Update Available".to_owned(), "Version 9.9.9".to_owned())
 }
 
 /// The names of the files in `dir`; none if it does not exist.
@@ -319,8 +342,15 @@ fn a_newer_release_is_downloaded_and_offered_five_seconds_after_launch(cx: &mut 
     assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
     let staged = updates.path().join("9.9.9").join(deb("9.9.9"));
     assert_eq!(std::fs::read(staged).unwrap(), file);
-    // An automatic check says nothing.
+    // An automatic check says nothing and opens no dialog.
     assert!(!cx.has_pending_prompt());
+    let has_dialog = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("update-notes").is_some()
+        })
+        .unwrap();
+    assert!(!has_dialog);
 
     // Automatic checks stay on, and the check is not saved as the last
     // one: the app is not up to date.
@@ -471,9 +501,9 @@ fn install_update_opens_the_release_page_and_the_button_goes(cx: &mut TestAppCon
 
     dispatch(cx, handle, CheckForUpdates);
     assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
-    // An update found by a manual check shows only its button.
+    // An update found by a manual check opens the release notes dialog.
     assert!(!cx.has_pending_prompt());
-    click(cx, handle, "update");
+    click(cx, handle, "update-install");
     assert_eq!(cx.opened_url().as_deref(), Some(PAGE));
     assert_eq!(update_button(cx, handle), None);
 }
@@ -495,7 +525,7 @@ fn a_deb_that_changed_since_its_download_is_removed_and_the_release_page_opens(
     // The size the release gives, other bytes.
     let package = updates.path().join("9.9.9").join(deb("9.9.9"));
     std::fs::write(&package, b"the other release").unwrap();
-    click(cx, handle, "update");
+    click(cx, handle, "update-install");
     assert!(!package.exists());
     assert_eq!(update_button(cx, handle), None);
     assert_eq!(
@@ -531,7 +561,7 @@ fn an_install_that_fails_says_why_and_a_page_that_is_not_https_never_opens(
 
     dispatch(cx, handle, CheckForUpdates);
     assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
-    click(cx, handle, "update");
+    click(cx, handle, "update-install");
     assert_eq!(
         cx.pending_prompt(),
         Some((
@@ -594,7 +624,7 @@ fn a_bundle_the_release_did_not_sign_is_offered_the_release_page(cx: &mut TestAp
     assert_eq!(server.requests(), ["/latest"]);
     assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
     assert_eq!(files_in(updates.path()), Vec::<String>::new());
-    click(cx, handle, "update");
+    click(cx, handle, "update-install");
     assert_eq!(cx.opened_url().as_deref(), Some(PAGE));
 }
 
@@ -627,7 +657,7 @@ fn an_install_whose_app_the_release_did_not_sign_is_offered_the_release_page(
     assert_eq!(server.requests(), ["/latest"]);
     assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
     assert_eq!(files_in(updates.path()), Vec::<String>::new());
-    click(cx, handle, "update");
+    click(cx, handle, "update-install");
     assert_eq!(cx.opened_url().as_deref(), Some(PAGE));
 }
 
@@ -750,6 +780,7 @@ fn the_update_button_is_not_shown_while_presenting(cx: &mut TestAppContext) {
     click(cx, handle, row(readme));
     dispatch(cx, handle, CheckForUpdates);
     assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
+    click(cx, handle, "update-later");
 
     dispatch(cx, handle, StartPresenting);
     assert!(read(cx, &view, AppState::is_presenting));
@@ -1075,4 +1106,181 @@ fn a_window_without_an_updater_keeps_the_saved_update_settings(cx: &mut TestAppC
     let saved = StateStore::at(&state_file).load().unwrap();
     assert!(!saved.check_updates);
     assert_eq!(saved.last_update_check, Some(7));
+}
+
+#[gpui_kit::test]
+fn clicking_update_available_shows_release_notes_and_later_keeps_the_offer(
+    cx: &mut TestAppContext,
+) {
+    let server = Server::start();
+    let file = b"the newer release";
+    let notes = "## What's Changed\n\
+        * Added release notes in https://github.com/seandearnaley/strikebrain-viewer/pull/141\n\n\
+        **Full Changelog**: https://github.com/seandearnaley/strikebrain-viewer/compare/v0.13.0...v9.9.9";
+    server.serve(
+        "/latest",
+        release_with_notes(
+            &deb("9.9.9"),
+            "9.9.9",
+            file,
+            &server.url("/deb"),
+            Some("2026-12-26T06:07:29Z"),
+            Some(notes),
+        ),
+    );
+    server.serve("/deb", file.to_vec());
+    let updates = tempfile::tempdir().unwrap();
+    let handle = open(
+        cx,
+        UpdateOptions {
+            owner: Owner::ReleasePage,
+            ..options(&server, updates.path())
+        },
+        None,
+    );
+
+    wait(cx, Duration::from_secs(5));
+    assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
+    let open_before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("update-notes").is_some()
+        })
+        .unwrap();
+    assert!(!open_before);
+
+    click(cx, handle, "update");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let doc = window.find("update-notes");
+        assert!(doc.visible());
+        assert_eq!(doc.label(), Some("Release notes for version 9.9.9"));
+        assert!(window.try_find("update-notes-empty").is_none());
+        assert!(window.try_find("update-release-page").is_none());
+        assert_eq!(
+            window.find("update-install").label(),
+            Some("Install Update")
+        );
+    })
+    .unwrap();
+
+    click(cx, handle, "update-later");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("update-notes").is_none());
+    })
+    .unwrap();
+    assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
+
+    dispatch(cx, handle, CheckForUpdates);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("update-notes").visible());
+    })
+    .unwrap();
+    assert_eq!(server.requests(), ["/latest"]);
+
+    click(cx, handle, "update-install");
+    assert_eq!(cx.opened_url().as_deref(), Some(PAGE));
+    assert_eq!(update_button(cx, handle), None);
+}
+
+#[gpui_kit::test]
+fn release_notes_dialog_handles_empty_notes_and_blocks_remote_images(cx: &mut TestAppContext) {
+    let server = Server::start();
+    let file = b"the newer release";
+    let body = format!(
+        "![tracker]({})\n\n<img src=\"{}\" alt=\"pixel\" />",
+        server.url("/tracker.png"),
+        server.url("/html-pixel.png")
+    );
+    server.serve(
+        "/latest",
+        release_with_notes(
+            &deb("9.9.9"),
+            "9.9.9",
+            file,
+            &server.url("/deb"),
+            None,
+            Some(&body),
+        ),
+    );
+    server.serve("/deb", file.to_vec());
+    server.serve("/tracker.png", b"fake-png".to_vec());
+    server.serve("/html-pixel.png", b"fake-png".to_vec());
+    let updates = tempfile::tempdir().unwrap();
+    let handle = open(
+        cx,
+        UpdateOptions {
+            owner: Owner::ReleasePage,
+            ..options(&server, updates.path())
+        },
+        None,
+    );
+
+    dispatch(cx, handle, CheckForUpdates);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("update-notes").visible());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(server.requests(), ["/latest"]);
+    click(cx, handle, "update-later");
+
+    let empty_server = Server::start();
+    empty_server.serve(
+        "/latest",
+        release_with_notes(
+            &deb("9.9.9"),
+            "9.9.9",
+            file,
+            &empty_server.url("/deb"),
+            None,
+            None,
+        ),
+    );
+    let empty_handle = open(
+        cx,
+        UpdateOptions {
+            owner: Owner::ReleasePage,
+            ..options(&empty_server, updates.path())
+        },
+        None,
+    );
+    dispatch(cx, empty_handle, CheckForUpdates);
+    cx.update_window(empty_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("update-notes-empty").visible());
+    })
+    .unwrap();
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[gpui_kit::test]
+fn local_package_offer_exposes_release_page_button_without_consuming_offer(
+    cx: &mut TestAppContext,
+) {
+    let server = Server::start();
+    let file = b"the newer release";
+    server.serve(
+        "/latest",
+        release_with_notes(
+            &deb("9.9.9"),
+            "9.9.9",
+            file,
+            &server.url("/deb"),
+            Some("2026-12-26T06:07:29Z"),
+            Some("* Linux package update"),
+        ),
+    );
+    server.serve("/deb", file.to_vec());
+    let updates = tempfile::tempdir().unwrap();
+    let handle = open(cx, options(&server, updates.path()), None);
+
+    dispatch(cx, handle, CheckForUpdates);
+    click(cx, handle, "update-release-page");
+    assert_eq!(cx.opened_url().as_deref(), Some(PAGE));
+    assert_eq!(update_button(cx, handle), Some(install_9_9_9()));
 }

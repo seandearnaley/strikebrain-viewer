@@ -59,6 +59,8 @@ const FEED_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a file one read takes.
 const CHUNK: usize = 64 * 1024;
 
+const MAX_FEED_BYTES: u64 = 1024 * 1024;
+
 /// Why a request or a download failed.
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -200,8 +202,7 @@ pub(crate) fn get(agent: &Agent, url: &str) -> Result<RequestBuilder<WithoutBody
 }
 
 /// The feed's reply, as bytes for `feed::parse`, with GitHub's JSON media
-/// type and API version, within [`FEED_TIMEOUT`]. ureq caps the reply at
-/// 10 MB.
+/// type and API version, within [`FEED_TIMEOUT`], capped at 1 MiB.
 pub(crate) fn fetch_json(agent: &Agent, url: &str) -> Result<Vec<u8>, Error> {
     let mut response = get(agent, url)?
         .config()
@@ -211,7 +212,12 @@ pub(crate) fn fetch_json(agent: &Agent, url: &str) -> Result<Vec<u8>, Error> {
         .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .call()
         .map_err(Error::Http)?;
-    response.body_mut().read_to_vec().map_err(Error::Http)
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_FEED_BYTES)
+        .read_to_vec()
+        .map_err(Error::Http)
 }
 
 /// Downloads `asset` into `into` as `<name>.<process>.part`, hashing as it streams
