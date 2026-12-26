@@ -19,6 +19,7 @@ use image::{Frame, ImageFormat, RgbaImage};
 use rust_h264::decoder::{ChromaFormat, Decoder as H264Decoder, Frame as H264Frame};
 use rust_h264::nal::{NalUnitType, parse_annex_b, parse_avcc};
 use symphonia::core::codecs::video::well_known::{self, extra_data};
+use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatReader, SeekMode, SeekTo};
 use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
@@ -291,6 +292,44 @@ impl VideoFeed {
         if let Some(mut child) = child {
             let _killed = child.kill();
             let _waited = child.wait();
+        }
+    }
+
+    fn wait_active_child_status(
+        &self,
+        expected_gen: u64,
+        timeout: Duration,
+    ) -> Result<Option<std::process::ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.is_stopped() || self.child_gen.load(Ordering::Acquire) != expected_gen {
+                return Ok(None);
+            }
+            {
+                let mut slot = self
+                    .active_child
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Some(child) = slot.as_mut() else {
+                    return Ok(None);
+                };
+                if let Some(status) = child.try_wait()? {
+                    let _ = slot.take();
+                    if self.is_stopped() || self.child_gen.load(Ordering::Acquire) != expected_gen {
+                        return Ok(None);
+                    }
+                    return Ok(Some(status));
+                }
+            }
+            if Instant::now() >= deadline {
+                self.reap_active_child();
+                return Err(anyhow::Error::new(super::ToolTimeout));
+            }
+            std::thread::park_timeout(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(WAIT_SLICE),
+            );
         }
     }
 }
@@ -640,8 +679,8 @@ impl DecodeBackend {
 
     fn next_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
         match self {
-            Self::Mjpeg(src) => Ok(src.next_frame(&feed.stop)),
-            Self::H264(src) => Ok(src.next_frame(&feed.stop)),
+            Self::Mjpeg(src) => src.next_frame(&feed.stop),
+            Self::H264(src) => src.next_frame(&feed.stop),
             Self::Ffmpeg(src) => src.next_frame(feed, work_gen),
         }
     }
@@ -778,6 +817,16 @@ fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<Vide
     feed.reap_active_child();
 }
 
+fn next_container_packet(format: &mut dyn FormatReader) -> Result<Option<Packet>> {
+    match format.next_packet() {
+        Ok(packet) => Ok(packet),
+        Err(SymphoniaError::IoError(err)) if err.kind() != std::io::ErrorKind::UnexpectedEof => {
+            Err(err.into())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 struct MjpegSource {
     format: Box<dyn FormatReader>,
     track_id: u32,
@@ -841,14 +890,14 @@ impl MjpegSource {
         Some(rgb_into_buffered_frame(timestamp_ms, &rgb))
     }
 
-    fn next_frame(&mut self, stop: &AtomicBool) -> Option<BufferedFrame> {
+    fn next_frame(&mut self, stop: &AtomicBool) -> Result<Option<BufferedFrame>> {
         if let Some((ts, data)) = self.pending_after.take()
             && let Some(frame) = self.decode_jpeg(ts, &data)
         {
-            return Some(frame);
+            return Ok(Some(frame));
         }
         while !self.eof && !stop.load(Ordering::Relaxed) {
-            let Ok(Some(packet)) = self.format.next_packet() else {
+            let Some(packet) = next_container_packet(self.format.as_mut())? else {
                 self.eof = true;
                 break;
             };
@@ -872,27 +921,27 @@ impl MjpegSource {
                 {
                     self.pending_after = Some((ts_ms, packet.data));
                     if let Some(frame) = self.decode_jpeg(prev_ts, &prev_data) {
-                        return Some(frame);
+                        return Ok(Some(frame));
                     }
                     if let Some((next_ts, next_data)) = self.pending_after.take()
                         && let Some(frame) = self.decode_jpeg(next_ts, &next_data)
                     {
-                        return Some(frame);
+                        return Ok(Some(frame));
                     }
                     continue;
                 }
                 self.last_before = None;
             }
             if let Some(frame) = self.decode_jpeg(ts_ms, &packet.data) {
-                return Some(frame);
+                return Ok(Some(frame));
             }
         }
         if self.skip_until_ms.take().is_some()
             && let Some((prev_ts, prev_data)) = self.last_before.take()
         {
-            return self.decode_jpeg(prev_ts, &prev_data);
+            return Ok(self.decode_jpeg(prev_ts, &prev_data));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -1168,18 +1217,18 @@ impl H264Source {
         }
     }
 
-    fn next_frame(&mut self, stop: &AtomicBool) -> Option<BufferedFrame> {
+    fn next_frame(&mut self, stop: &AtomicBool) -> Result<Option<BufferedFrame>> {
         loop {
             if let Some(frame) = self.ready.pop_front() {
-                return Some(frame);
+                return Ok(Some(frame));
             }
             if self.eof || stop.load(Ordering::Relaxed) {
-                return None;
+                return Ok(None);
             }
             let packet = if let Some(pkt) = self.peeked.take() {
                 pkt
             } else {
-                let Ok(Some(pkt)) = self.format.next_packet() else {
+                let Some(pkt) = next_container_packet(self.format.as_mut())? else {
                     self.eof = true;
                     if let Some(frame) = self.decoder.flush() {
                         self.push_decoded(frame, self.last_emitted_ts);
@@ -1528,6 +1577,13 @@ impl FfmpegSource {
         result
     }
 
+    fn check_eof_status(&self, feed: &VideoFeed, work_gen: u64) -> Result<()> {
+        if let Some(status) = feed.wait_active_child_status(work_gen, self.watchdog.timeout)? {
+            ensure!(status.success(), "ffmpeg exited with {status}");
+        }
+        Ok(())
+    }
+
     fn next_raw_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
         if feed.is_stopped() {
             return Ok(None);
@@ -1566,6 +1622,9 @@ impl FfmpegSource {
             Ok(None) => None,
             Err(err) => return Err(err),
         };
+        if dims.is_none() {
+            self.check_eof_status(feed, work_gen)?;
+        }
         if dims.is_none()
             && self.frame_index == 0
             && self.start_ms > 0
@@ -1590,6 +1649,7 @@ impl FfmpegSource {
                     dims = retried;
                     break;
                 }
+                self.check_eof_status(feed, work_gen)?;
                 backoff = backoff.saturating_mul(2);
             }
         }
@@ -2147,6 +2207,82 @@ mod tests {
         assert!(
             err.downcast_ref::<crate::video::ToolTimeout>().is_some(),
             "expected ToolTimeout, got {err:#}"
+        );
+        drop(src);
+        feed.reap_active_child();
+    }
+
+    #[test]
+    fn ffmpeg_nonzero_exit_after_frames_reports_stream_error() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("partial.ppm");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"P6\n4 4\n255\n");
+        payload.extend_from_slice(&[255, 0, 0].repeat(16));
+        payload.extend_from_slice(b"P6\n4 4\n255\nCORRUPT");
+        std::fs::write(&corrupt, payload).unwrap();
+
+        let feed = Arc::new(VideoFeed::new(0, 4, 1024 * 1024, Duration::from_secs(5)));
+        let mut cmd = Command::new(resolve_media_tool("ffmpeg"));
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-xerror",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "ppm",
+            "-i",
+        ])
+        .arg(&corrupt)
+        .args([
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "ppm",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut cmd,
+            crate::video::decode::external::CREATE_NO_WINDOW,
+        );
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        assert!(feed.set_active_child(child, 0));
+        let watchdog = FfmpegWatchdog::new(Arc::clone(&feed), Duration::from_secs(5)).unwrap();
+        let mut src = FfmpegSource {
+            path: PathBuf::new(),
+            fps: 10.0,
+            start_ms: 0,
+            frame_index: 0,
+            legacy_vsync: false,
+            reader: BufReader::new(stdout),
+            rgb_scratch: Vec::new(),
+            watchdog,
+            skip_until_ms: None,
+            last_skipped: None,
+            pending: None,
+            eof: false,
+        };
+        let first = src.next_frame(&feed, 0).unwrap();
+        assert!(first.is_some(), "valid leading frame decodes cleanly");
+        let after = src.next_frame(&feed, 0);
+        assert!(
+            after.is_err(),
+            "non-zero ffmpeg exit after pipe EOF must surface as stream error"
         );
         drop(src);
         feed.reap_active_child();
