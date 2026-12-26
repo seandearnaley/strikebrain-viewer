@@ -1410,6 +1410,10 @@ fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn open_temp_snapshot(path: &Path) -> Result<ReadOnlyDb> {
+    open_temp_snapshot_inner(path, || {})
+}
+
+fn open_temp_snapshot_inner(path: &Path, mut before_wal_copy: impl FnMut()) -> Result<ReadOnlyDb> {
     let wal_path = sqlite_sidecar_path(path, "-wal");
     for _ in 0..5 {
         let db_before = file_meta_stamp(path);
@@ -1417,16 +1421,37 @@ fn open_temp_snapshot(path: &Path) -> Result<ReadOnlyDb> {
         let temp_dir = create_private_temp_dir("strikebrain-viewer-ro")?;
         let copy_db = temp_dir.join("index.sqlite");
         let copy_wal = sqlite_sidecar_path(&copy_db, "-wal");
-        let copied = (|| -> Result<()> {
+        let copied = (|| -> Result<bool> {
             copy_private_file(path, &copy_db)?;
             if wal_before.exists && wal_before.len > 0 {
-                copy_private_file(&wal_path, &copy_wal)?;
+                before_wal_copy();
+                match copy_private_file(&wal_path, &copy_wal) {
+                    Ok(()) => {}
+                    Err(err)
+                        if err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-            Ok(())
+            Ok(true)
         })();
-        if let Err(err) = copied {
-            let _removed = fs::remove_dir_all(&temp_dir);
-            return Err(err);
+        match copied {
+            Ok(false) => {
+                let _removed = fs::remove_dir_all(&temp_dir);
+                continue;
+            }
+            Err(err) => {
+                let _removed = fs::remove_dir_all(&temp_dir);
+                if file_meta_stamp(path) != db_before || file_meta_stamp(&wal_path) != wal_before {
+                    continue;
+                }
+                return Err(err);
+            }
+            Ok(true) => {}
         }
         let db_after = file_meta_stamp(path);
         let wal_after = file_meta_stamp(&wal_path);
@@ -3214,5 +3239,40 @@ mod library_tests {
             )
             .unwrap();
         assert_eq!(count_after, 0);
+    }
+
+    #[test]
+    fn temp_snapshot_retries_when_wal_disappears_mid_copy() {
+        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(folder.path()).unwrap();
+        let profile = ModelProfile::BalancedQ8;
+        let note = root.join("note.txt");
+        let body = "checkpointed when last connection closes";
+        fs::write(&note, body).unwrap();
+
+        let mut writer = Some(Index::open(store.path(), profile, &root).unwrap());
+        let meta = fs::symlink_metadata(&note).unwrap();
+        let mtime = stamp(&meta).unwrap();
+        writer
+            .as_mut()
+            .unwrap()
+            .upsert_text_for_test("note.txt", i64::try_from(body.len()).unwrap(), mtime, body)
+            .unwrap();
+
+        let db_path = index_path(store.path(), profile, &root);
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        assert!(wal_path.exists());
+
+        let mut hook_runs = 0usize;
+        let snapshot = open_temp_snapshot_inner(&db_path, || {
+            hook_runs += 1;
+            drop(writer.take());
+        })
+        .unwrap();
+        assert_eq!(hook_runs, 1);
+        assert!(!wal_path.exists());
+        let inventory = index_scope_inventory(&snapshot, &root, &root).unwrap();
+        assert!(inventory.text_docs.contains_key("note.txt"));
     }
 }
