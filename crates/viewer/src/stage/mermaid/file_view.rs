@@ -52,7 +52,8 @@ pub(crate) struct MermaidFileView {
     metrics: Arc<GpuiTextMetrics>,
     light_renderer: Option<Arc<MermaidRenderer>>,
     dark_renderer: Option<Arc<MermaidRenderer>>,
-    in_flight: Option<(CancelToken, Task<()>)>,
+    render_generation: u64,
+    in_flight: Option<(bool, CancelToken, Task<()>)>,
 }
 
 impl std::fmt::Debug for MermaidFileView {
@@ -96,6 +97,7 @@ impl MermaidFileView {
             metrics,
             light_renderer: None,
             dark_renderer: None,
+            render_generation: 0,
             in_flight: None,
         }
     }
@@ -185,7 +187,8 @@ impl MermaidFileView {
     }
 
     fn cancel_in_flight(&mut self) {
-        if let Some((token, _)) = self.in_flight.take() {
+        self.render_generation = self.render_generation.wrapping_add(1);
+        if let Some((_, token, _)) = self.in_flight.take() {
             token.cancel();
         }
     }
@@ -214,8 +217,15 @@ impl MermaidFileView {
         if self.path.is_none() || self.rendered_dark == Some(is_dark) {
             return;
         }
-        self.rendered_dark = Some(is_dark);
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|(dark, token, _)| *dark == is_dark && !token.is_cancelled())
+        {
+            return;
+        }
         self.cancel_in_flight();
+        let generation = self.render_generation;
         let source = self.source.clone();
         let renderer = self.renderer(is_dark);
         let svg = self.svg.clone();
@@ -235,27 +245,29 @@ impl MermaidFileView {
                 })
                 .await;
             let _alive = this.update(cx, |this, cx| {
-                let active = this
-                    .in_flight
-                    .as_ref()
-                    .is_some_and(|(token, _)| !token.is_cancelled());
-                this.in_flight = None;
-                if !active || check_cancel.is_cancelled() {
+                if this.render_generation != generation || check_cancel.is_cancelled() {
                     if let Ok(card) = result {
                         cx.drop_image(card.image, None);
                     }
                     return;
                 }
-                this.apply_render(result, cx);
+                this.in_flight = None;
+                this.apply_render(is_dark, result, cx);
             });
         });
-        self.in_flight = Some((cancel, task));
+        self.in_flight = Some((is_dark, cancel, task));
     }
 
-    fn apply_render(&mut self, result: Result<RenderedCard, SharedString>, cx: &mut Context<Self>) {
+    fn apply_render(
+        &mut self,
+        is_dark: bool,
+        result: Result<RenderedCard, SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         self.raster_task = None;
         self.pending_scale = None;
         self.release_images(cx);
+        self.rendered_dark = Some(is_dark);
         self.raster_scale = 1.0;
         match result {
             Ok(card) => {
@@ -706,4 +718,37 @@ fn render_file_surface<E: IntoElement + 'static>(
                     .child(hud),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui_kit::test]
+    fn rest_while_render_pending_restarts_on_return(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path: Arc<Path> = dir.path().join("flow.mmd").into();
+        std::fs::write(&path, "flowchart LR\nA[Start] --> B[End]\n").unwrap();
+        let stamp = Stamp::of(&std::fs::metadata(&path).unwrap());
+        let source = SharedString::from("flowchart LR\nA[Start] --> B[End]\n");
+
+        let view = cx.new(MermaidFileView::new);
+        view.update(cx, |v, cx| {
+            v.show(&path, stamp, SharedString::from("flow.mmd"), &source, cx);
+            v.ensure_rendered(false, cx);
+            assert!(v.in_flight.is_some());
+            assert_eq!(v.rendered_dark, None);
+            v.rest(cx);
+            assert!(v.in_flight.is_none());
+            assert_eq!(v.rendered_dark, None);
+            v.show(&path, stamp, SharedString::from("flow.mmd"), &source, cx);
+            v.ensure_rendered(false, cx);
+            assert!(v.in_flight.is_some());
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.rendered_dark, Some(false));
+            assert_eq!(v.family_label().as_deref(), Some("Flowchart"));
+        });
+    }
 }
