@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogEntrance;
+use gpui_kit::component::dialog::{DialogEntrance, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -519,18 +519,37 @@ impl MoveDialogView {
             .children(badge)
             .into_any_element()
     }
+}
 
-    fn render_footer(&self, can_confirm: bool, cx: &mut Context<Self>) -> AnyElement {
-        let border_color = cx.theme().border;
-        let on_browse = Rc::clone(&self.on_browse);
-        let cancel_on_browse = Arc::clone(&self.cancel);
-        let cancel_on_close = Arc::clone(&self.cancel);
+struct MoveDialogFooter {
+    body: Entity<MoveDialogView>,
+    _observe: Subscription,
+}
 
+impl MoveDialogFooter {
+    fn new(body: Entity<MoveDialogView>, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&body, |_, _, cx| cx.notify());
+        Self {
+            body,
+            _observe: observe,
+        }
+    }
+}
+
+impl Render for MoveDialogFooter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (can_confirm, on_browse, cancel_on_browse, cancel_on_close) = {
+            let body = self.body.read(cx);
+            (
+                !body.rows.is_empty(),
+                Rc::clone(&body.on_browse),
+                Arc::clone(&body.cancel),
+                Arc::clone(&body.cancel),
+            )
+        };
+        let confirm_body = self.body.clone();
         h_flex()
             .w_full()
-            .pt_2p5()
-            .border_t_1()
-            .border_color(border_color)
             .items_center()
             .justify_between()
             .gap_2()
@@ -566,12 +585,11 @@ impl MoveDialogView {
                             .primary()
                             .label("Move")
                             .disabled(!can_confirm)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_active(window, cx);
-                            })),
+                            .on_click(move |_, window, cx| {
+                                confirm_body.update(cx, |this, cx| this.confirm_active(window, cx));
+                            }),
                     ),
             )
-            .into_any_element()
     }
 }
 
@@ -657,11 +675,10 @@ fn row_presentation(
 
 impl Render for MoveDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body_height = (window.viewport_size().height - px(160.)).clamp(px(330.), px(430.));
+        let body_height = (window.viewport_size().height - px(200.)).clamp(px(290.), px(385.));
         let muted_fg = cx.theme().muted_foreground;
         let query = self.input.read(cx).value().to_string();
         let (left_status, right_status) = self.status_summary(&query);
-        let can_confirm = !self.rows.is_empty();
         let input_aria: SharedString = self
             .rows
             .get(self.active)
@@ -677,7 +694,6 @@ impl Render for MoveDialogView {
                 },
             );
         let list = self.render_list(cx);
-        let footer = self.render_footer(can_confirm, cx);
 
         v_flex()
             .id("move-to-dialog")
@@ -748,7 +764,6 @@ impl Render for MoveDialogView {
                     }),
             )
             .child(div().flex_1().min_h_0().w_full().child(list))
-            .child(footer)
     }
 }
 
@@ -818,9 +833,11 @@ impl AppView {
         });
 
         let body_focus = body.clone();
+        let footer = cx.new(|cx| MoveDialogFooter::new(body.clone(), cx));
         window.open_dialog(cx, move |dialog, _, _| {
             let body = body.clone();
             let confirm_body = body.clone();
+            let footer = footer.clone();
             dialog
                 .title(title.clone())
                 .width(px(540.))
@@ -836,6 +853,7 @@ impl AppView {
                         .gap_0()
                         .child(body.clone())
                 })
+                .footer(DialogFooter::new().w_full().child(footer))
         });
         body_focus.update(cx, |this, cx| this.focus_input(window, cx));
     }

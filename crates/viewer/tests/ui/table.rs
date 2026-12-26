@@ -128,6 +128,12 @@ fn find_steps_through_the_cells_and_carries_over_to_the_text(cx: &mut TestAppCon
     press(cx, handle, "secondary-f");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        let find_bar = window.find("stage-find-bar").bounds();
+        let header = window.find(("col-header", 0_usize)).bounds();
+        assert!(
+            header.top() >= find_bar.bottom(),
+            "Table header ({header:?}) should sit below Find bar ({find_bar:?})"
+        );
         window.input("BEACON", cx);
     })
     .unwrap();

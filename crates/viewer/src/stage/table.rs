@@ -246,8 +246,7 @@ impl TableView {
         let (rows, columns) = self.cells(cx).map_or((0, 0), |cells| {
             (cells.rows().saturating_sub(1), cells.columns().len())
         });
-        let plural = if rows == 1 { "row" } else { "rows" };
-        format!("{} {plural} × {} columns", grouped(rows), grouped(columns)).into()
+        format_table_size(rows, columns)
     }
 
     pub(super) fn scroll<T: 'static>(&self, scroll: Scroll, cx: &mut Context<T>) {
@@ -350,12 +349,13 @@ impl TableView {
         });
     }
 
-    pub(super) fn render(&self, name: SharedString) -> impl IntoElement + use<> {
+    pub(super) fn render(&self, name: SharedString, find_open: bool) -> impl IntoElement + use<> {
         let state = self.state.clone();
         div()
             .id("stage-table")
             .test_support()
             .size_full()
+            .when(find_open, |el| el.pt(px(56.)))
             .on_action(move |_: &Copy, _, cx| {
                 let table = state.read(cx);
                 let cell = table
@@ -375,5 +375,28 @@ impl TableView {
                     .focus_ring(false)
                     .accessibility_label(name),
             )
+    }
+}
+
+fn format_table_size(rows: usize, columns: usize) -> SharedString {
+    let row_word = if rows == 1 { "row" } else { "rows" };
+    let col_word = if columns == 1 { "column" } else { "columns" };
+    format!(
+        "{} {row_word} × {} {col_word}",
+        grouped(rows),
+        grouped(columns)
+    )
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_table_size;
+
+    #[test]
+    fn table_size_pluralizes_rows_and_columns_singularly() {
+        assert_eq!(format_table_size(1, 1), "1 row × 1 column");
+        assert_eq!(format_table_size(1, 3), "1 row × 3 columns");
+        assert_eq!(format_table_size(1_200, 1), "1,200 rows × 1 column");
     }
 }

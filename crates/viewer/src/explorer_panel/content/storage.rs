@@ -969,6 +969,7 @@ impl ExplorerPanel {
                     .child(
                         div()
                             .text_xs()
+                            .font_features(TABULAR_FIGURES.clone())
                             .text_color(cx.theme().muted_foreground)
                             .child(detail),
                     ),
@@ -984,6 +985,7 @@ impl ExplorerPanel {
             .role(Role::Status)
             .aria_label(status.clone())
             .text_xs()
+            .font_features(TABULAR_FIGURES.clone())
             .text_color(color)
             .child(status)
     }

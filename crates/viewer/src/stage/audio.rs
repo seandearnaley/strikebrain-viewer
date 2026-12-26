@@ -800,6 +800,7 @@ impl Render for AudioView {
                                                 Button::new("audio-slice-search")
                                                     .icon(Icon::new(AssetIcon::Sparkles))
                                                     .label(slice_label)
+                                                    .font_features(TABULAR_FIGURES.clone())
                                                     .small()
                                                     .primary()
                                                     .tooltip("Find Similar")

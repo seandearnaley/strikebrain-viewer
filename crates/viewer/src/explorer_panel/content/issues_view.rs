@@ -319,6 +319,7 @@ fn render_severity_group(
         let sev_panel = panel.clone();
         Button::new(id)
             .label(label)
+            .font_features(TABULAR_FIGURES.clone())
             .selected(active == sev)
             .on_click(move |_, _, cx| {
                 sev_panel.update(cx, |this, cx| this.set_issues_severity(sev, cx));
@@ -326,7 +327,7 @@ fn render_severity_group(
     });
     ButtonGroup::new("issues-severity")
         .xsmall()
-        .outline()
+        .compact()
         .children(buttons)
         .into_any_element()
 }
