@@ -465,3 +465,39 @@ fn selection_bar_trash_works_and_filter_input_keeps_text_editing_shortcuts(
     assert!(dir.path().join("one.txt").exists());
     assert!(dir.path().join("two.txt").exists());
 }
+
+#[gpui_kit::test]
+fn deleting_folder_in_storage_view_updates_and_undo_restores_cleanly(cx: &mut TestAppContext) {
+    let dir = folder(&[
+        ("keep.txt", "stay"),
+        ("archive/big.bin", "0123456789abcdef0123456789abcdef"),
+    ]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![dir.path().to_owned()]),
+        Session {
+            folder_layout: viewer::FolderLayout::Storage,
+            trash_backend: TrashBackend::Directory(trash.path().to_owned()),
+            ..Session::default()
+        },
+    );
+
+    let top = node_at(cx, &view, dir.path());
+    click(cx, handle, row(top));
+    cx.run_until_parked();
+
+    let archive = node(cx, &view, "archive");
+    click(cx, handle, row(archive));
+    dispatch(cx, handle, MoveToTrash);
+
+    assert!(!dir.path().join("archive").exists());
+    assert_eq!(rows_now(cx, handle), under(dir.path(), &["keep.txt"]));
+
+    press(cx, handle, "secondary-z");
+    assert!(dir.path().join("archive/big.bin").exists());
+    assert_eq!(
+        rows_now(cx, handle),
+        under(dir.path(), &["archive", "keep.txt"])
+    );
+}

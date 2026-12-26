@@ -80,6 +80,7 @@ pub(super) struct Folder {
     pub(super) waiting: Option<SavedFolder>,
     /// The latest scan's number; a result from an older one is dropped.
     pub(super) generation: u64,
+    pub(super) scan_mutation_rev: Option<u64>,
     pub(super) activity: Option<ScanActivity>,
     /// The on-demand directory reader during a slow initial scan.
     pub(super) browse: Option<super::browse::Browse>,
@@ -203,6 +204,7 @@ impl Folder {
             size_error: None,
             waiting,
             generation: 0,
+            scan_mutation_rev: None,
             activity: None,
             browse: None,
             cancel: Arc::new(AtomicBool::new(false)),

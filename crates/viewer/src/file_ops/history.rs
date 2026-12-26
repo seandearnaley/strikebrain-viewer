@@ -226,13 +226,29 @@ fn undo_copied(
         .cloned()
         .collect();
     if !existing.is_empty()
-        && let Err(error) = trash_entries(&existing, trash_backend)
+        && let Err(failure) = trash_entries(&existing, trash_backend)
     {
+        let trashed_originals: std::collections::HashSet<PathBuf> = failure
+            .partial
+            .entries
+            .into_iter()
+            .map(|entry| entry.original)
+            .collect();
+        let affected_paths: Vec<PathBuf> = trashed_originals.iter().cloned().collect();
+        let remaining_created: Vec<PathBuf> = created
+            .into_iter()
+            .filter(|path| !trashed_originals.contains(path))
+            .collect();
         return Err(Box::new(UndoFailure {
-            error,
-            affected_paths: Vec::new(),
+            error: failure.error,
+            affected_paths,
             focus_path: None,
-            remaining: Some(UndoEntry::Copied { created, replaced }),
+            remaining: (!remaining_created.is_empty() || !replaced.is_empty()).then_some(
+                UndoEntry::Copied {
+                    created: remaining_created,
+                    replaced,
+                },
+            ),
         }));
     }
     let mut affected = existing;
@@ -263,10 +279,10 @@ fn undo_created_folder(
 ) -> Result<UndoOutcome, Box<UndoFailure>> {
     if path_exists_no_follow(&path)
         && fs::remove_dir(&path).is_err()
-        && let Err(error) = trash_entries(std::slice::from_ref(&path), trash_backend)
+        && let Err(failure) = trash_entries(std::slice::from_ref(&path), trash_backend)
     {
         return Err(Box::new(UndoFailure {
-            error,
+            error: failure.error,
             affected_paths: Vec::new(),
             focus_path: None,
             remaining: Some(UndoEntry::CreatedFolder { path }),

@@ -635,50 +635,71 @@ pub(crate) fn create_folder(
 pub(crate) fn trash_entries(
     paths: &[PathBuf],
     backend: &TrashBackend,
-) -> Result<TrashOutcome, FileOpError> {
+) -> Result<TrashOutcome, Box<TransferError<TrashOutcome>>> {
+    let finish_trash = |entries: Vec<TrashedEntry>| {
+        let undo = entries
+            .iter()
+            .any(|entry| entry.trashed.is_some())
+            .then(|| UndoEntry::Trashed {
+                items: entries.clone(),
+            });
+        TrashOutcome { entries, undo }
+    };
     let paths = dedup_top_level(paths);
     if paths.is_empty() {
-        return Ok(TrashOutcome {
-            entries: Vec::new(),
-            undo: None,
-        });
+        return Ok(finish_trash(Vec::new()));
     }
     if matches!(backend, TrashBackend::Unavailable) {
-        return Err(FileOpError::TrashUnavailable {
-            paths,
-            reason: "This volume does not support Trash".to_owned(),
-        });
+        return Err(Box::new(TransferError {
+            error: FileOpError::TrashUnavailable {
+                paths,
+                reason: "This volume does not support Trash".to_owned(),
+            },
+            partial: finish_trash(Vec::new()),
+        }));
     }
     let mut entries = Vec::with_capacity(paths.len());
     for (idx, path) in paths.iter().enumerate() {
         if !path_exists_no_follow(path) {
-            return Err(FileOpError::NotFound(path.clone()));
+            return Err(Box::new(TransferError {
+                error: FileOpError::NotFound(path.clone()),
+                partial: finish_trash(entries),
+            }));
         }
         match trash_one(path, backend) {
             Ok(entry) => entries.push(entry),
             Err(FileOpError::TrashUnavailable { reason, .. }) => {
-                return Err(FileOpError::TrashUnavailable {
-                    paths: paths[idx..].to_vec(),
-                    reason,
-                });
+                return Err(Box::new(TransferError {
+                    error: FileOpError::TrashUnavailable {
+                        paths: paths[idx..].to_vec(),
+                        reason,
+                    },
+                    partial: finish_trash(entries),
+                }));
             }
-            Err(err) => return Err(err),
+            Err(error) => {
+                return Err(Box::new(TransferError {
+                    error,
+                    partial: finish_trash(entries),
+                }));
+            }
         }
     }
-    let undo = entries
-        .iter()
-        .any(|entry| entry.trashed.is_some())
-        .then(|| UndoEntry::Trashed {
-            items: entries.clone(),
-        });
-    Ok(TrashOutcome { entries, undo })
+    Ok(finish_trash(entries))
 }
 
-pub(crate) fn delete_permanently(paths: &[PathBuf]) -> Result<Vec<PathBuf>, FileOpError> {
+pub(crate) fn delete_permanently(
+    paths: &[PathBuf],
+) -> Result<Vec<PathBuf>, Box<TransferError<Vec<PathBuf>>>> {
     let paths = dedup_top_level(paths);
     let mut deleted = Vec::with_capacity(paths.len());
     for path in paths {
-        remove_path_no_follow(&path)?;
+        if let Err(error) = remove_path_no_follow(&path) {
+            return Err(Box::new(TransferError {
+                error,
+                partial: deleted,
+            }));
+        }
         deleted.push(path);
     }
     Ok(deleted)
@@ -745,6 +766,9 @@ fn remove_symlink(path: &Path) -> io::Result<()> {
 }
 
 fn remove_dir_recursive_no_follow(dir: &Path) -> Result<(), FileOpError> {
+    const PARALLEL_UNLINK_MIN: usize = 16;
+    const PARALLEL_UNLINK_WORKERS: usize = 4;
+
     let mut stack = vec![(dir.to_path_buf(), false)];
     while let Some((current, visited)) = stack.pop() {
         if visited {
@@ -753,6 +777,7 @@ fn remove_dir_recursive_no_follow(dir: &Path) -> Result<(), FileOpError> {
         }
         stack.push((current.clone(), true));
         let entries = fs::read_dir(&current).map_err(|err| map_io_error(&current, &err))?;
+        let mut leaves: Vec<(PathBuf, bool)> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|err| map_io_error(&current, &err))?;
             let child = entry.path();
@@ -760,13 +785,77 @@ fn remove_dir_recursive_no_follow(dir: &Path) -> Result<(), FileOpError> {
                 .file_type()
                 .map_err(|err| map_io_error(&child, &err))?;
             if file_type.is_symlink() {
-                remove_symlink(&child).map_err(|err| map_io_error(&child, &err))?;
+                leaves.push((child, true));
             } else if file_type.is_dir() {
                 stack.push((child, false));
             } else {
-                fs::remove_file(&child).map_err(|err| map_io_error(&child, &err))?;
+                leaves.push((child, false));
             }
         }
+        if leaves.len() < PARALLEL_UNLINK_MIN {
+            for (child, is_symlink) in leaves {
+                remove_leaf_entry(&child, is_symlink)?;
+            }
+        } else {
+            remove_leaves_parallel(&leaves, PARALLEL_UNLINK_WORKERS)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_leaf_entry(child: &Path, is_symlink: bool) -> Result<(), FileOpError> {
+    if is_symlink {
+        remove_symlink(child).map_err(|err| map_io_error(child, &err))
+    } else {
+        fs::remove_file(child).map_err(|err| map_io_error(child, &err))
+    }
+}
+
+fn remove_leaves_parallel(
+    leaves: &[(PathBuf, bool)],
+    max_workers: usize,
+) -> Result<(), FileOpError> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(max_workers)
+        .min(leaves.len());
+    if workers <= 1 {
+        for (child, is_symlink) in leaves {
+            remove_leaf_entry(child, *is_symlink)?;
+        }
+        return Ok(());
+    }
+    let next_ix = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<FileOpError>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let ix = next_ix.fetch_add(1, Ordering::Relaxed);
+                    let Some((child, is_symlink)) = leaves.get(ix) else {
+                        break;
+                    };
+                    if let Err(err) = remove_leaf_entry(child, *is_symlink) {
+                        failed.store(true, Ordering::Relaxed);
+                        if let Ok(mut slot) = first_err.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Ok(mut slot) = first_err.lock()
+        && let Some(err) = slot.take()
+    {
+        return Err(err);
     }
     Ok(())
 }
@@ -1059,13 +1148,45 @@ mod tests {
         let err =
             trash_entries(std::slice::from_ref(&file), &TrashBackend::Unavailable).unwrap_err();
         assert!(matches!(
-            err,
+            err.error,
             FileOpError::TrashUnavailable { ref paths, .. } if paths == std::slice::from_ref(&file)
         ));
+        assert_eq!(err.partial.entries.len(), 0);
         assert!(path_exists_no_follow(&file));
 
         delete_permanently(std::slice::from_ref(&file)).unwrap();
         assert!(!path_exists_no_follow(&file));
+    }
+
+    #[test]
+    fn trash_entries_preserves_partial_outcome_and_undo_on_mid_batch_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let missing = dir.path().join("does_not_exist.txt");
+        fs::write(&first, "saved").unwrap();
+
+        let backend = TrashBackend::Directory(trash.path().to_owned());
+        let failure = trash_entries(&[first.clone(), missing.clone()], &backend).unwrap_err();
+        assert!(matches!(failure.error, FileOpError::NotFound(ref p) if p == &missing));
+        assert_eq!(failure.partial.entries.len(), 1);
+        assert_eq!(failure.partial.entries[0].original, first);
+        assert!(!path_exists_no_follow(&first));
+
+        undo_entry(failure.partial.undo.unwrap(), &backend).unwrap();
+        assert_eq!(fs::read_to_string(&first).unwrap(), "saved");
+    }
+
+    #[test]
+    fn delete_permanently_handles_large_directory_with_parallel_leaf_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("many");
+        fs::create_dir(&big).unwrap();
+        for ix in 0..32 {
+            fs::write(big.join(format!("item_{ix:02}.txt")), "x").unwrap();
+        }
+        delete_permanently(std::slice::from_ref(&big)).unwrap();
+        assert!(!path_exists_no_follow(&big));
     }
 
     #[test]

@@ -116,6 +116,7 @@ struct DuplicatesKey {
     files: IndexedFiles,
     disk_rev: u64,
     sensitivity: DuplicateSensitivity,
+    excluded: Vec<PathBuf>,
 }
 
 struct GroupsOnDisk {
@@ -267,6 +268,54 @@ impl DuplicatesState {
         }
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.stop_search();
+        self.key = None;
+    }
+
+    pub(super) fn prune_paths(&mut self, removed: &[PathBuf]) -> (bool, bool) {
+        if removed.is_empty() || self.groups.is_empty() {
+            return (false, false);
+        }
+        let matches = |path: &Path| removed.iter().any(|r| path == r || path.starts_with(r));
+        let mut changed = false;
+        let mut keeper_removed = false;
+        self.groups.retain_mut(|group| {
+            let before = group.members.len();
+            group.members.retain(|member| !matches(&member.path));
+            if group.members.len() == before {
+                return true;
+            }
+            changed = true;
+            if group.members.len() < 2 {
+                return false;
+            }
+            if !group.members.iter().any(|member| member.is_keeper) {
+                keeper_removed = true;
+                return false;
+            }
+            group.reclaimable_bytes = group
+                .redundant()
+                .fold(0_u64, |acc, member| acc.saturating_add(member.size));
+            true
+        });
+        if changed {
+            if self.groups.is_empty() {
+                self.selected_group = 0;
+                self.selected_candidate = 1;
+            } else {
+                self.selected_group = self.selected_group.min(self.groups.len() - 1);
+                let max_cand = self.groups[self.selected_group]
+                    .members
+                    .len()
+                    .saturating_sub(1)
+                    .max(1);
+                self.selected_candidate = self.selected_candidate.clamp(1, max_cand);
+            }
+        }
+        (changed, keeper_removed)
+    }
+
     #[cfg(test)]
     pub(super) fn search_stop(&self) -> Option<Arc<AtomicBool>> {
         self.search.as_ref().map(|search| Arc::clone(&search.stop))
@@ -295,6 +344,7 @@ impl StorageView {
             files,
             disk_rev: self.disk_rev,
             sensitivity,
+            excluded: self.applied_deleted.clone(),
         };
         let was = self.duplicates.key.as_ref();
         if was == Some(&key) {
@@ -302,8 +352,11 @@ impl StorageView {
         }
         // Groups of other files, or by another measure, are not this tab's:
         // "Check All Redundant" acts on what it holds.
-        if !was.is_some_and(|was| was.sensitivity == sensitivity && key.files.is_newer(&was.files))
-        {
+        if !was.is_some_and(|was| {
+            was.sensitivity == sensitivity
+                && was.excluded == key.excluded
+                && key.files.is_newer(&was.files)
+        }) {
             self.duplicates.groups.clear();
             self.duplicates.no_files = None;
             self.focused_index = None;
@@ -314,7 +367,14 @@ impl StorageView {
         self.duplicates.key = Some(key.clone());
         self.duplicates.search = Some(self.search_index(
             move |store, stop| {
-                let items = key.files.load(store, report.as_deref())?;
+                let mut items = key.files.load(store, report.as_deref())?;
+                if !key.excluded.is_empty() {
+                    items.retain(|item| {
+                        !key.excluded
+                            .iter()
+                            .any(|r| item.path == *r || item.path.starts_with(r))
+                    });
+                }
                 Ok(GroupsOnDisk::find(&items, sensitivity.threshold(), stop))
             },
             |this, found, _| {
@@ -354,8 +414,17 @@ impl StorageView {
             duplicates.selected_candidate = 1;
         }
         duplicates.selected_group = found.unwrap_or_default();
+        if !self.applied_deleted.is_empty() {
+            let (_, keeper_removed) = duplicates.prune_paths(&self.applied_deleted);
+            if keeper_removed {
+                duplicates.key = None;
+            }
+        }
         if self.tab == StorageTab::Duplicates {
-            self.focused_index = self.focused_index.and(found);
+            self.focused_index = self
+                .focused_index
+                .and(found)
+                .filter(|&ix| ix < self.duplicates.groups.len());
         }
     }
 
@@ -1562,5 +1631,63 @@ mod tests {
         state.hardlink_redundant = found.hardlink_redundant;
         assert_eq!(state.summary(explorer::SizeMetric::Allocated).2, 0);
         assert_eq!(state.summary(explorer::SizeMetric::Logical).2, 8192);
+    }
+
+    #[gpui_kit::test]
+    fn arriving_duplicate_results_exclude_optimistically_deleted_paths(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(
+            cx,
+            &[
+                ("shot_0.png", along(0, 1, 1.0)),
+                ("shot_1.jpg", along(0, 1, 0.99)),
+                ("wave_0.png", along(2, 3, 1.0)),
+                ("wave_1.jpg", along(2, 3, 0.99)),
+            ],
+        );
+        let shot_1 = dashboard.files.root.join("shot_1.jpg");
+        let _op_id = dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![shot_1.clone()], crate::state::DeleteVerb::Trash, cx)
+        });
+        dashboard.click_tab(cx, 3);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 1);
+            assert!(
+                storage
+                    .duplicates
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.members)
+                    .all(|m| m.path != shot_1)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_group_keeper_recomputes_remaining_members_instead_of_reusing_stale_scores(
+        cx: &mut TestAppContext,
+    ) {
+        let dashboard = Dashboard::open(
+            cx,
+            &[
+                ("keeper.png", along(0, 1, 1.0)),
+                ("left.jpg", along(0, 1, 19.0_f32.to_radians().cos())),
+                ("right.jpg", along(0, 2, 19.0_f32.to_radians().cos())),
+            ],
+        );
+        let keeper = dashboard.files.root.join("keeper.png");
+        dashboard.click_tab(cx, 3);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 1);
+            assert_eq!(storage.duplicates.groups[0].keeper.path, keeper);
+            assert_eq!(storage.duplicates.groups[0].members.len(), 3);
+        });
+
+        let _op = dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![keeper.clone()], crate::state::DeleteVerb::Trash, cx)
+        });
+        dashboard.settle(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 0);
+        });
     }
 }

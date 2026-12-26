@@ -1310,7 +1310,7 @@ impl AtlasView {
         let state = self.state.read(cx);
         let total = state
             .current_node()
-            .map_or(0, |(e, id)| e.children(id).len());
+            .map_or(0, |(e, id)| e.visible_child_count(id));
         let filtered = state
             .explorer()
             .is_some_and(explorer::Explorer::is_filter_active);

@@ -260,6 +260,7 @@ pub(crate) struct StageSearch {
     freshness: Freshness,
     search_generation: u64,
     last_tree_generation: u64,
+    last_deleted_rev: u64,
     last_roots: Vec<PathBuf>,
     _subscriptions: [Subscription; 2],
 }
@@ -335,9 +336,9 @@ impl StageSearch {
             }
         })
         .detach();
-        let (last_tree_generation, last_roots) = {
+        let (last_tree_generation, last_deleted_rev, last_roots) = {
             let model = state.read(cx);
-            (model.staged().0, model.root_folders())
+            (model.staged().0, model.deleted_rev(), model.root_folders())
         };
         Self {
             state,
@@ -386,6 +387,7 @@ impl StageSearch {
             freshness: Freshness::default(),
             search_generation: 0,
             last_tree_generation,
+            last_deleted_rev,
             last_roots,
             _subscriptions: subscriptions,
         }
@@ -1250,9 +1252,17 @@ impl StageSearch {
             self.active_concept_id = None;
         }
 
+        let deleted_rev = self.state.read(cx).deleted_rev();
+        let deleted_changed = deleted_rev != self.last_deleted_rev;
+        if deleted_changed {
+            self.last_deleted_rev = deleted_rev;
+        }
         if !shows_search {
             if workspace_changed || concept_deleted {
                 self.freshness = Freshness::Stale;
+            }
+            if deleted_changed && !self.results.hits.is_empty() {
+                self.rebuild_visible_hits(cx);
             }
             self.capture_browsed_folder(cx);
             return;
@@ -1268,6 +1278,11 @@ impl StageSearch {
                 self.selected = None;
                 cx.notify();
             }
+        } else if deleted_changed {
+            self.rebuild_visible_hits(cx);
+            self.select_chosen_or_best();
+            self.find_groups();
+            cx.notify();
         } else {
             // Selection state (checkboxes) may have changed; redraw cards/rows.
             cx.notify();
@@ -1582,17 +1597,24 @@ impl StageSearch {
         }
     }
 
+    fn rebuild_visible_hits(&mut self, cx: &App) {
+        let state = self.state.read(cx);
+        let mut sorted = self.order.sorted(&self.results.hits);
+        sorted.retain(|hit| !state.is_path_deleted(&hit.path));
+        self.visible = sorted;
+    }
+
     fn apply_outcome(&mut self, outcome: Result<Results, String>, cx: &mut Context<Self>) {
         match outcome {
             Ok(results) => {
                 self.error = None;
-                self.visible = self.order.sorted(&results.hits);
                 if results.query != self.results.query {
                     self.groups.forget();
                     self.vectors = ResultVectors::Unread;
                     self.scroll_to_top();
                 }
                 self.results = results;
+                self.rebuild_visible_hits(cx);
                 self.select_chosen_or_best();
                 self.find_groups();
                 self.read_vectors(cx);
@@ -1680,7 +1702,7 @@ impl StageSearch {
     fn set_order(&mut self, order: Order, cx: &mut Context<Self>) {
         if self.order != order {
             self.order = order;
-            self.visible = self.order.sorted(&self.results.hits);
+            self.rebuild_visible_hits(cx);
             self.select_chosen_or_best();
             self.scroll_to_top();
             self.find_groups();

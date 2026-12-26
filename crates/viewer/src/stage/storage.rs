@@ -84,7 +84,6 @@ impl ScanPhase {
     }
 }
 
-/// Active visualization inside the Charts tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ChartMode {
     #[default]
@@ -93,7 +92,6 @@ enum ChartMode {
     Bar,
 }
 
-/// How the Storage Treemap groups files inside the focused folder (`STR-68`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum TreemapGrouping {
     #[default]
@@ -101,7 +99,6 @@ enum TreemapGrouping {
     ByTopic,
 }
 
-/// Active tab inside the Storage view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum StorageTab {
     #[default]
@@ -208,7 +205,6 @@ enum NoFiles {
     NoneMatch,
 }
 
-/// Cached completed report for one scanned root.
 struct CachedReport {
     root: PathBuf,
     report: Arc<StorageReport>,
@@ -241,7 +237,6 @@ enum FollowIndicator {
     Active,
 }
 
-/// Storage analysis view for the currently opened folder.
 pub(crate) struct StorageView {
     state: Entity<AppState>,
     stage_focus: FocusHandle,
@@ -256,6 +251,12 @@ pub(crate) struct StorageView {
     target_path: Option<PathBuf>,
     shown: Option<Shown>,
     times_shown: u64,
+    base_report: Option<(Arc<StorageReport>, bool)>,
+    applied_deleted: Vec<PathBuf>,
+    pending_verified_deletes: Vec<PathBuf>,
+    last_deleted_rev: u64,
+    last_delete_activity: Option<SharedString>,
+    covered_mutation_rev: Option<u64>,
     arrived: Option<Arrived>,
     slicing: Option<Task<()>>,
     volume: Option<VolumeInfo>,
@@ -349,6 +350,12 @@ impl StorageView {
             target_path: None,
             shown: None,
             times_shown: 0,
+            base_report: None,
+            applied_deleted: Vec::new(),
+            pending_verified_deletes: Vec::new(),
+            last_deleted_rev: 0,
+            last_delete_activity: None,
+            covered_mutation_rev: None,
             arrived: None,
             slicing: None,
             volume: None,
@@ -456,7 +463,7 @@ impl StorageView {
     /// only when the explorer itself moved to a different folder, and refreshes
     /// live filter slices whenever sidebar query/kind changes.
     pub(crate) fn sync(&mut self, cx: &mut Context<Self>) {
-        let (target, next_filter, following) = {
+        let (target, next_filter, following, deleted_rev, delete_activity) = {
             let state = self.state.read(cx);
             if state.stage_view() != crate::StageView::Folder
                 || state.folder_layout() != FolderLayout::Storage
@@ -487,11 +494,26 @@ impl StorageView {
             } else {
                 FollowIndicator::Off
             };
-            (target, filter, indicator)
+            let active_root = target
+                .as_ref()
+                .map(|(root_abs, _)| root_abs.as_path())
+                .or(self.scan_root.as_deref());
+            let delete_activity = state.active_delete_activity_for(active_root);
+            (
+                target,
+                filter,
+                indicator,
+                state.deleted_rev(),
+                delete_activity,
+            )
         };
 
         if following != self.follow_indicator {
             self.follow_indicator = following;
+            cx.notify();
+        }
+        if delete_activity != self.last_delete_activity {
+            self.last_delete_activity = delete_activity;
             cx.notify();
         }
 
@@ -505,6 +527,9 @@ impl StorageView {
         };
 
         if self.scan_root.as_deref() == Some(root_abs.as_path()) {
+            if deleted_rev != self.last_deleted_rev {
+                self.apply_optimistic_deletions(deleted_rev, cx);
+            }
             let explorer_moved = self.last_explorer_target.as_deref() != Some(folder_abs.as_path());
             if explorer_moved {
                 self.last_explorer_target = Some(folder_abs.clone());
@@ -532,6 +557,92 @@ impl StorageView {
         self.start_scan(root_abs, Some(folder_abs), cx);
     }
 
+    fn active_deleted_for_root(&self, state: &AppState) -> Vec<PathBuf> {
+        let Some(root) = self.scan_root.as_deref() else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = state
+            .deleted_paths()
+            .into_iter()
+            .filter(|p| p == root || p.starts_with(root))
+            .collect();
+        for path in &self.pending_verified_deletes {
+            if path == root || path.starts_with(root) {
+                out.push(path.clone());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn apply_deleted_to_report(
+        report: Arc<StorageReport>,
+        deleted: &[PathBuf],
+    ) -> Arc<StorageReport> {
+        if deleted.is_empty() {
+            report
+        } else {
+            report
+                .without_paths(deleted)
+                .map(Arc::new)
+                .unwrap_or(report)
+        }
+    }
+
+    fn apply_optimistic_deletions(&mut self, deleted_rev: u64, cx: &mut Context<Self>) {
+        let deleted = self.active_deleted_for_root(self.state.read(cx));
+        self.last_deleted_rev = deleted_rev;
+        if deleted == self.applied_deleted {
+            return;
+        }
+        let rolled_back = self
+            .applied_deleted
+            .iter()
+            .any(|path| !deleted.contains(path));
+        self.applied_deleted.clone_from(&deleted);
+        if let Some((base, complete)) = self.base_report.clone() {
+            let effective = Self::apply_deleted_to_report(base, &deleted);
+            self.report_arrived(effective, complete, cx);
+        }
+        if rolled_back {
+            self.duplicates.invalidate();
+            cx.notify();
+        } else if !deleted.is_empty() {
+            let (changed, keeper_removed) = self.duplicates.prune_paths(&deleted);
+            if keeper_removed {
+                self.duplicates.invalidate();
+            }
+            if changed || keeper_removed {
+                if self.tab == StorageTab::Duplicates
+                    && let Some(ix) = self.focused_index
+                    && ix >= self.duplicates.groups.len()
+                {
+                    self.focused_index = self.duplicates.groups.len().checked_sub(1);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn report_from_source(
+        &mut self,
+        report: Arc<StorageReport>,
+        complete: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let dropped = self.base_report.replace((Arc::clone(&report), complete));
+        drop_in_background(dropped, cx);
+        let (deleted, deleted_rev) = {
+            let state = self.state.read(cx);
+            (self.active_deleted_for_root(state), state.deleted_rev())
+        };
+        self.applied_deleted.clone_from(&deleted);
+        self.last_deleted_rev = deleted_rev;
+        let effective = Self::apply_deleted_to_report(report, &deleted);
+        self.report_arrived(effective, complete, cx);
+    }
+
     /// Shows a report kept from before, at the folder `folder_abs`.
     fn show_cached(&mut self, cached: CachedReport, folder_abs: PathBuf, cx: &mut Context<Self>) {
         self.stop_scan();
@@ -539,18 +650,28 @@ impl StorageView {
         self.error = None;
         self.root_label = file_name(&cached.root);
         self.scan_root = Some(cached.root);
+        self.covered_mutation_rev = None;
         // A folder that changed has no report in the cache.
         self.stale = false;
         self.volume = cached.volume;
         self.target_path = Some(folder_abs);
         self.store_cached(Arc::clone(&cached.report), cx);
-        self.report_arrived(cached.report, true, cx);
+        self.report_from_source(cached.report, true, cx);
         cx.notify();
     }
 
     fn forget_report(&mut self, cx: &App) {
         self.slicing = None;
-        drop_in_background((self.shown.take(), self.arrived.take()), cx);
+        drop_in_background(
+            (
+                self.shown.take(),
+                self.arrived.take(),
+                self.base_report.take(),
+            ),
+            cx,
+        );
+        self.applied_deleted.clear();
+        self.pending_verified_deletes.clear();
         self.topics.forget_tiles();
         self.progress = Arc::default();
         self.live_progress = StorageProgress::default();
@@ -561,6 +682,90 @@ impl StorageView {
         self.focused_index = None;
     }
 
+    pub(crate) fn rescan_for_mutation(
+        &mut self,
+        affected: &[PathBuf],
+        mutation_rev: u64,
+        deleted: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if affected.is_empty() {
+            return;
+        }
+        let mut evicted = Vec::new();
+        let mut ix = 0;
+        while ix < self.cache.len() {
+            if root_affected(&self.cache[ix].root, affected) {
+                evicted.push(self.cache.remove(ix));
+            } else {
+                ix += 1;
+            }
+        }
+        drop_in_background(evicted, cx);
+
+        let in_view = self
+            .scan_root
+            .as_deref()
+            .is_some_and(|root| root_affected(root, affected));
+        if !in_view {
+            return;
+        }
+        if !deleted.is_empty()
+            && let Some(root) = self.scan_root.as_deref()
+        {
+            for path in deleted {
+                if path == root || path.starts_with(root) {
+                    self.pending_verified_deletes.push(path.clone());
+                }
+            }
+            self.pending_verified_deletes.sort();
+            self.pending_verified_deletes.dedup();
+        }
+        self.disk_rev += 1;
+        let visible_storage = {
+            let s = self.state.read(cx);
+            s.stage_view() == crate::StageView::Folder && s.folder_layout() == FolderLayout::Storage
+        };
+        if visible_storage {
+            self.covered_mutation_rev = Some(mutation_rev);
+            self.rescan(cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
+    pub(crate) fn clear_verified_deletes(&mut self, restored: &[PathBuf], cx: &mut Context<Self>) {
+        if restored.is_empty() || self.pending_verified_deletes.is_empty() {
+            return;
+        }
+        let before = self.pending_verified_deletes.len();
+        self.pending_verified_deletes
+            .retain(|p| !restored.iter().any(|r| p == r || p.starts_with(r)));
+        if self.pending_verified_deletes.len() != before {
+            let deleted_rev = self.state.read(cx).deleted_rev();
+            self.apply_optimistic_deletions(deleted_rev, cx);
+        }
+    }
+
+    pub(crate) fn rescan_all_for_mutation(&mut self, mutation_rev: u64, cx: &mut Context<Self>) {
+        let evicted = std::mem::take(&mut self.cache);
+        drop_in_background(evicted, cx);
+        if self.scan_root.is_none() {
+            return;
+        }
+        self.disk_rev += 1;
+        let visible_storage = {
+            let s = self.state.read(cx);
+            s.stage_view() == crate::StageView::Folder && s.folder_layout() == FolderLayout::Storage
+        };
+        if visible_storage {
+            self.covered_mutation_rev = Some(mutation_rev);
+            self.rescan(cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
     fn handle_library_change(&mut self, event: &LibraryChange, cx: &mut Context<Self>) {
         match event {
             LibraryChange::Removed(path) | LibraryChange::Unavailable(path) => {
@@ -569,22 +774,33 @@ impl StorageView {
                     self.stop_scan();
                     self.forget_report(cx);
                     self.scan_root = None;
+                    self.covered_mutation_rev = None;
                     self.stale = false;
                     self.last_explorer_target = None;
                     cx.notify();
                 }
             }
             LibraryChange::Listed(path) => {
+                let (in_view, already_covered, visible_storage) = {
+                    let s = self.state.read(cx);
+                    let in_view = self.scan_root.as_ref() == Some(path);
+                    let listed_rev = s.last_listed_mutation_rev(path);
+                    let already_covered = in_view
+                        && listed_rev.is_some_and(|rev| {
+                            self.covered_mutation_rev
+                                .is_some_and(|covered| rev <= covered)
+                        });
+                    let visible = s.stage_view() == crate::StageView::Folder
+                        && s.folder_layout() == FolderLayout::Storage;
+                    (in_view, already_covered, visible)
+                };
+                if already_covered {
+                    return;
+                }
                 self.forget_cached(path, cx);
-                let in_view = self.scan_root.as_ref() == Some(path);
                 if in_view {
                     self.disk_rev += 1;
                 }
-                let visible_storage = {
-                    let s = self.state.read(cx);
-                    s.stage_view() == crate::StageView::Folder
-                        && s.folder_layout() == FolderLayout::Storage
-                };
                 if !in_view {
                     return;
                 }
@@ -647,6 +863,7 @@ impl StorageView {
         if !same_root {
             // Never display the previous folder's charts under a new folder title.
             self.forget_report(cx);
+            self.covered_mutation_rev = None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU64::new(0));
@@ -712,8 +929,9 @@ impl StorageView {
         self.volume = volume;
         match report {
             Ok(report) => {
+                self.pending_verified_deletes.clear();
                 let report = Arc::new(report);
-                self.report_arrived(Arc::clone(&report), true, cx);
+                self.report_from_source(Arc::clone(&report), true, cx);
                 self.error = None;
                 if self.stale {
                     self.rescan(cx);
@@ -741,7 +959,7 @@ impl StorageView {
         if self.scan_phase == ScanPhase::Refreshing {
             drop_in_background(snapshot, cx);
         } else {
-            self.report_arrived(Arc::new(snapshot), false, cx);
+            self.report_from_source(Arc::new(snapshot), false, cx);
         }
     }
 
@@ -829,7 +1047,10 @@ impl StorageView {
             let in_view = was.map(|was| was.abs_path(self.selected));
             let mut wanted = self.target_path.iter().chain(&in_view);
             self.selected = wanted
-                .find_map(|path| next.report.node_for_abs(path))
+                .find_map(|path| {
+                    path.ancestors()
+                        .find_map(|ancestor| next.report.node_for_abs(ancestor))
+                })
                 .unwrap_or(StorageId::ROOT);
             self.hovered = hovered;
             if next.complete {
@@ -1267,6 +1488,9 @@ impl StorageView {
             let node = report.node(self.selected);
             let files = grouped(usize::try_from(node.files).unwrap_or(usize::MAX));
             let folders = grouped(usize::try_from(node.folders).unwrap_or(usize::MAX));
+            if let Some(delete_activity) = &self.last_delete_activity {
+                return format!("{files} files · {folders} folders · {delete_activity}");
+            }
             if self.scan_phase.is_scanning() {
                 let verb = if self.scan_phase == ScanPhase::Refreshing {
                     if seen > 0 {
@@ -2244,7 +2468,7 @@ impl StorageView {
         let state = self.state.read(cx);
         let total = state
             .current_node()
-            .map_or(0, |(e, id)| e.children(id).len());
+            .map_or(0, |(e, id)| e.visible_child_count(id));
         let filtered = !self.active_filter().is_empty()
             || state
                 .explorer()
@@ -2371,13 +2595,16 @@ impl Render for StorageView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .when(self.scan_phase.is_scanning(), |col| {
-                    col.child(
-                        Progress::new("storage-rescan-progress")
-                            .loading(true)
-                            .xsmall(),
-                    )
-                })
+                .when(
+                    self.scan_phase.is_scanning() || self.last_delete_activity.is_some(),
+                    |col| {
+                        col.child(
+                            Progress::new("storage-rescan-progress")
+                                .loading(true)
+                                .xsmall(),
+                        )
+                    },
+                )
                 .child(self.render_controls(&report, &slice, cx))
                 .child(self.render_summary(&report, &slice, cx))
                 .child(self.render_tabs(cx))
@@ -2780,6 +3007,14 @@ fn file_name(path: &Path) -> SharedString {
         .to_string_lossy()
         .into_owned()
         .into()
+}
+
+fn root_affected(root: &Path, affected: &[PathBuf]) -> bool {
+    affected.iter().any(|p| {
+        p == root
+            || p.starts_with(root)
+            || p.parent().is_some_and(|parent| parent.starts_with(root))
+    })
 }
 
 fn drop_in_background(value: impl Send + 'static, cx: &App) {
@@ -3550,5 +3785,122 @@ mod tests {
             bucket_of_path(None, root, Path::new("/tmp/project/src/main.rs")),
             HiddenBucket::Visible
         );
+    }
+
+    #[gpui_kit::test]
+    fn optimistic_deletion_prunes_storage_and_duplicates_immediately_and_rolls_back(
+        cx: &mut TestAppContext,
+    ) {
+        let dashboard = Dashboard::open(cx, &text_files());
+        let notes = dashboard.files.root.join("notes");
+        let a_file = notes.join("a.txt");
+        let b_file = notes.join("b.txt");
+        dashboard.drill_into(cx, "notes");
+        let scans_before = dashboard.update(cx, |s, _| s.scan_id);
+
+        let op_id = dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![notes.clone()], crate::state::DeleteVerb::Trash, cx)
+        });
+        dashboard.draw(cx);
+        assert_eq!(dashboard.folder(cx), "", "stepped up to surviving parent");
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.scan_id, scans_before, "pruned without disk scan");
+            let report = storage.report().unwrap();
+            assert_eq!(report.node(StorageId::ROOT).files, 1);
+            assert_eq!(report.node_for_abs(&notes), None);
+            assert_eq!(storage.last_delete_activity, None);
+        });
+        assert!(!dashboard.shows(cx, "storage-rescan-progress"));
+
+        cx.executor().advance_clock(crate::state::SLOW_DELETE);
+        cx.run_until_parked();
+        dashboard.draw(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(
+                storage.last_delete_activity.as_deref(),
+                Some("Moving 'notes' to Trash…")
+            );
+            assert!(storage.toolbar_count().contains("Moving 'notes' to Trash…"));
+        });
+        assert!(dashboard.shows(cx, "storage-rescan-progress"));
+
+        dashboard.state(cx, |state, cx| {
+            state.rollback_optimistic_delete(op_id, cx);
+        });
+        dashboard.draw(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.scan_id, scans_before, "rollback used base report");
+            let report = storage.report().unwrap();
+            assert_eq!(report.node(StorageId::ROOT).files, 3);
+            assert!(report.node_for_abs(&notes).is_some());
+            assert_eq!(storage.last_delete_activity, None);
+        });
+
+        dashboard.click_tab(cx, 3);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 1);
+        });
+        let dup_op = dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![b_file.clone()], crate::state::DeleteVerb::Trash, cx)
+        });
+        dashboard.draw(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 0);
+        });
+        dashboard.state(cx, |state, cx| {
+            state.rollback_optimistic_delete(dup_op, cx);
+        });
+        dashboard.settle(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 1);
+            assert!(storage.report().unwrap().node_for_abs(&a_file).is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn committed_delete_stays_pruned_if_explorer_finishes_before_storage_and_runs_one_rescan(
+        cx: &mut TestAppContext,
+    ) {
+        let trash = tempfile::tempdir().unwrap();
+        let files = Indexed::new(&text_files());
+        let session = crate::Session {
+            search_dir: Some(files.store.path().to_owned()),
+            folder_layout: FolderLayout::Storage,
+            trash_backend: crate::TrashBackend::Directory(trash.path().to_owned()),
+            ..crate::Session::default()
+        };
+        let (handle, view) = crate::testing::open_app(cx, files.root.clone(), session);
+        let storage = cx.read_entity(&view, |v, cx| v.stage().read(cx).storage().clone());
+        let root_row = cx.read_entity(&view, |v, cx| {
+            v.state().read(cx).explorer().unwrap().rows()[0].index()
+        });
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("row", root_row), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let scans_before = cx.read_entity(&storage, |s, _| s.scan_id);
+        let target = files.root.join("songs/c.txt");
+        let state = cx.read_entity(&view, |v, _| v.state().clone());
+        state.update(cx, |_, cx| {
+            AppState::request_file_op(crate::state::FileOpRequest::Trash(vec![target.clone()]), cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(!target.exists());
+        cx.read_entity(&storage, |s, _| {
+            assert_eq!(
+                s.scan_id,
+                scans_before + 1,
+                "single Storage rescan without duplicate Listed rescan"
+            );
+            assert_eq!(s.report().unwrap().node(StorageId::ROOT).files, 2);
+            assert_eq!(s.report().unwrap().node_for_abs(&target), None);
+        });
     }
 }
