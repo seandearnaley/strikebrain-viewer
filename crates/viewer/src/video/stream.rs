@@ -72,6 +72,7 @@ pub(crate) enum FrameLookup {
         generation: u64,
     },
     Pending,
+    Failed(String),
 }
 
 /// Streaming video playback handle, container metadata, and optional soundtrack.
@@ -112,9 +113,11 @@ pub(crate) fn open_video_playback(path: &Path, cancel: &AtomicBool) -> Result<Vi
         meta.width = w;
         meta.height = h;
     }
-    let seen_ms = stream.max_seen_ms();
-    if meta.duration_ms == 0 && seen_ms > 0 {
-        meta.duration_ms = seen_ms;
+    if meta.duration_ms == 0 && stream.has_ended() {
+        let seen_ms = stream.max_seen_ms();
+        if seen_ms > 0 {
+            meta.duration_ms = seen_ms;
+        }
     }
     let audio = soundtrack(path, &meta, cancel);
     ensure!(!cancel.load(Ordering::Relaxed), "Media request cancelled");
@@ -134,7 +137,7 @@ struct StreamRing {
     stream_start_ms: u64,
     popped_ts: Option<u64>,
     ended: bool,
-    failed: bool,
+    error: Option<String>,
     sought: Option<u64>,
     generation: u64,
     max_seen_ms: u64,
@@ -152,7 +155,7 @@ impl StreamRing {
             stream_start_ms: start_ms,
             popped_ts: None,
             ended: false,
-            failed: false,
+            error: None,
             sought: Some(start_ms),
             generation: 0,
             max_seen_ms: 0,
@@ -209,7 +212,7 @@ impl StreamRing {
         self.stream_start_ms = target_ms;
         self.popped_ts = None;
         self.ended = false;
-        self.failed = false;
+        self.error = None;
         self.sought = Some(target_ms);
         self.generation = self.generation.wrapping_add(1);
         self.generation
@@ -364,7 +367,11 @@ impl VideoStream {
             }
             if !ring.frames.is_empty() {
                 let target = ring.max_frames.min(INITIAL_PREROLL_FRAMES);
-                if ring.frames.len() >= target || ring.ended || ring.failed || !ring.has_room() {
+                if ring.frames.len() >= target
+                    || ring.ended
+                    || ring.error.is_some()
+                    || !ring.has_room()
+                {
                     return Ok(());
                 }
                 let stop_at = *preroll_deadline
@@ -372,7 +379,9 @@ impl VideoStream {
                 if Instant::now() >= stop_at {
                     return Ok(());
                 }
-            } else if ring.failed || (ring.ended && ring.sought.is_none()) {
+            } else if let Some(err) = ring.error.as_ref() {
+                return Err(anyhow!("{err}"));
+            } else if ring.ended && ring.sought.is_none() {
                 return Err(anyhow!("No decodable video frames"));
             } else if Instant::now() >= deadline {
                 drop(ring);
@@ -432,7 +441,54 @@ impl VideoStream {
 
     pub(crate) fn is_seeking(&self) -> bool {
         let ring = self.feed.lock();
-        ring.sought.is_some() || (!ring.ended && !ring.failed && ring.frames.is_empty())
+        ring.sought.is_some() || (!ring.ended && ring.error.is_none() && ring.frames.is_empty())
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        let ring = self.feed.lock();
+        ring.ended && ring.sought.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_error_for_test(&self, msg: &str) {
+        let mut ring = self.feed.lock();
+        ring.error = Some(msg.to_owned());
+        self.feed.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_frames(timestamps_ms: &[u64], ended: bool) -> Self {
+        let feed = Arc::new(VideoFeed::new(0, 48, MAX_STREAM_BYTES, FFMPEG_READ_TIMEOUT));
+        {
+            let mut ring = feed.lock();
+            ring.sought = None;
+            ring.ended = ended;
+            for &ts in timestamps_ms {
+                ring.push(BufferedFrame {
+                    timestamp_ms: ts,
+                    width: 4,
+                    height: 4,
+                    bgra: vec![255; 4 * 4 * 4],
+                });
+            }
+        }
+        Self {
+            feed,
+            worker: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_frame(&self, timestamp_ms: u64, ended: bool) {
+        let mut ring = self.feed.lock();
+        ring.push(BufferedFrame {
+            timestamp_ms,
+            width: 4,
+            height: 4,
+            bgra: vec![255; 4 * 4 * 4],
+        });
+        ring.ended = ended;
+        self.feed.changed.notify_all();
     }
 
     pub(crate) fn seek(&self, target_ms: u64, current_ts: Option<u64>) -> bool {
@@ -443,7 +499,7 @@ impl VideoStream {
             ring.stream_start_ms
         };
         let covered = ring.sought.is_none()
-            && !ring.failed
+            && ring.error.is_none()
             && !ring.frames.is_empty()
             && target_ms >= floor_ms
             && (ring.ended
@@ -476,9 +532,12 @@ impl VideoStream {
         if ring.sought.is_some() {
             return FrameLookup::Pending;
         }
+        if let Some(err) = ring.error.as_ref() {
+            return FrameLookup::Failed(err.clone());
+        }
         let generation = ring.generation;
         if ring.frames.is_empty() {
-            return if ring.ended || ring.failed {
+            return if ring.ended {
                 FrameLookup::Unchanged
             } else {
                 FrameLookup::Pending
@@ -597,7 +656,7 @@ fn wait_for_work(feed: &VideoFeed) -> Option<(Option<u64>, u64)> {
         if let Some(target_ms) = ring.sought {
             return Some((Some(target_ms), ring.generation));
         }
-        if !ring.ended && !ring.failed {
+        if !ring.ended && ring.error.is_none() {
             let _evicted = ring.evict_behind_playhead();
             if ring.has_room() {
                 return Some((None, ring.generation));
@@ -607,6 +666,14 @@ fn wait_for_work(feed: &VideoFeed) -> Option<(Option<u64>, u64)> {
             .changed
             .wait(ring)
             .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+fn stream_error_message(err: &anyhow::Error) -> String {
+    if err.downcast_ref::<super::ToolTimeout>().is_some() {
+        "Video decoding timed out".to_owned()
+    } else {
+        "Video playback interrupted".to_owned()
     }
 }
 
@@ -641,11 +708,12 @@ fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<Vide
                 continue;
             }
             ring.sought = None;
-            if let Ok(src) = opened {
-                backend = Some(src);
-            } else {
-                ring.failed = true;
-                feed.changed.notify_all();
+            match opened {
+                Ok(src) => backend = Some(src),
+                Err(err) => {
+                    ring.error = Some(stream_error_message(&err));
+                    feed.changed.notify_all();
+                }
             }
             continue;
         }
@@ -697,8 +765,8 @@ fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<Vide
                 feed.reap_active_child();
                 feed.changed.notify_all();
             }
-            Err(_) => {
-                ring.failed = true;
+            Err(err) => {
+                ring.error = Some(stream_error_message(&err));
                 drop(ring);
                 backend = None;
                 feed.reap_active_child();
@@ -1771,6 +1839,7 @@ mod tests {
                         assert!(Instant::now() < deadline, "stalled at frame {i}");
                         std::thread::yield_now();
                     }
+                    FrameLookup::Failed(err) => panic!("unexpected stream failure: {err}"),
                 }
             }
         }

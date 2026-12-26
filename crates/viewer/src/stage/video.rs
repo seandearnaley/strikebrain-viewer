@@ -70,6 +70,7 @@ pub(crate) struct VideoView {
     /// Anchor `(wall_time, start_position_ms)` while playing a silent video
     /// (active whenever `playback.audio` is `None` or finished early).
     silent_anchor: Option<(Instant, u64)>,
+    stream_error: Option<SharedString>,
     looping: bool,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     scrubbing: bool,
@@ -112,6 +113,7 @@ impl VideoView {
             heatmap: None,
             position_ms: 0,
             silent_anchor: None,
+            stream_error: None,
             looping: false,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             scrubbing: false,
@@ -145,7 +147,11 @@ impl VideoView {
         }
         self.release_frames(cx);
         let duration_ms = effective_duration_ms(&playback);
-        let clamped_ms = start_ms.min(duration_ms);
+        let clamped_ms = if has_known_duration(&playback) {
+            start_ms.min(duration_ms)
+        } else {
+            start_ms
+        };
         if let Some(audio) = &playback.audio
             && clamped_ms < audio.playable_ms()
         {
@@ -164,11 +170,12 @@ impl VideoView {
         self.playback = Some(playback);
         self.position_ms = clamped_ms;
         self.silent_anchor = None;
+        self.stream_error = None;
         self.scrubbing = false;
         self.playhead_task = None;
         self.seek_task = None;
         let pending = self.sync_frame(clamped_ms, None, cx);
-        if resumes {
+        if resumes && self.stream_error.is_none() {
             self.toggle_play(cx);
         } else {
             self.wait_if_seeking(pending, cx);
@@ -187,6 +194,7 @@ impl VideoView {
         self.heatmap = None;
         self.position_ms = 0;
         self.silent_anchor = None;
+        self.stream_error = None;
         self.scrubbing = false;
         self.playhead_task = None;
         self.seek_task = None;
@@ -221,6 +229,19 @@ impl VideoView {
         self.playback = None;
     }
 
+    fn fail_stream(&mut self, msg: String) {
+        self.position_ms = self.current_position_ms();
+        if let Some(path) = &self.path
+            && self.engine.is_playing_path(path)
+        {
+            self.engine.pause();
+        }
+        self.silent_anchor = None;
+        self.playhead_task = None;
+        self.seek_task = None;
+        self.stream_error = Some(msg.into());
+    }
+
     fn sync_frame(
         &mut self,
         position_ms: u64,
@@ -247,6 +268,10 @@ impl VideoView {
                 false
             }
             FrameLookup::Pending => true,
+            FrameLookup::Failed(msg) => {
+                self.fail_stream(msg);
+                false
+            }
             FrameLookup::Unchanged => false,
         }
     }
@@ -310,16 +335,22 @@ impl VideoView {
             cx.notify();
             return;
         }
-        let restarted = duration_ms > 0 && self.position_ms >= duration_ms;
+        let had_error = self.stream_error.take().is_some();
+        let restarted =
+            has_known_duration(playback) && duration_ms > 0 && self.position_ms >= duration_ms;
         let start = if restarted { 0 } else { self.position_ms };
         self.position_ms = start;
-        if restarted {
+        if restarted || had_error {
             let cur_ts = self.current_frame.as_ref().map(|f| f.timestamp_ms);
-            let _sought = playback.stream.seek(0, cur_ts);
+            let _sought = playback.stream.seek(start, cur_ts);
         }
         let audio = playback.audio.clone();
         self.seek_task = None;
         let _pending = self.sync_frame(start, None, cx);
+        if self.stream_error.is_some() {
+            cx.notify();
+            return;
+        }
         if let Some(audio) = audio
             && start < self.soundtrack_ms(&audio)
             && let Some(path) = self.path.as_ref()
@@ -342,6 +373,7 @@ impl VideoView {
         }
         self.position_ms = 0;
         self.silent_anchor = None;
+        self.stream_error = None;
         self.playhead_task = None;
         self.seek_task = None;
         if let Some(playback) = self.playback.as_ref() {
@@ -374,6 +406,7 @@ impl VideoView {
         let duration_ms = effective_duration_ms(playback);
         let clamped = ms.min(duration_ms);
         let was_playing = self.is_playing();
+        self.stream_error = None;
         let cur_ts = self.current_frame.as_ref().map(|f| f.timestamp_ms);
         let _sought = playback.stream.seek(clamped, cur_ts);
         let audio = playback.audio.clone();
@@ -462,9 +495,17 @@ impl VideoView {
         if let Some((started, base)) = self.silent_anchor {
             let elapsed = self.engine.now().saturating_duration_since(started);
             let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            return base.saturating_add(elapsed).min(duration_ms);
+            let next = base.saturating_add(elapsed);
+            if has_known_duration(playback) {
+                return next.min(duration_ms);
+            }
+            return next.min(playback.stream.max_seen_ms());
         }
-        self.position_ms.min(duration_ms)
+        if has_known_duration(playback) {
+            self.position_ms.min(duration_ms)
+        } else {
+            self.position_ms
+        }
     }
 
     fn start_audio_ticker(&mut self, cx: &mut Context<Self>) {
@@ -477,13 +518,17 @@ impl VideoView {
                 let pos = snap.position_ms;
                 let audio_dur = snap.duration_ms;
                 let snap_path = snap.path;
-                let updated = this.update(cx, |view, cx| {
+                let keep_going = this.update(cx, |view, cx| {
                     let same_track = snap_path.as_deref() == view.path.as_deref();
                     if same_track {
                         view.position_ms = view.position_ms.max(pos);
                     }
                     let duration_ms = view.playback.as_ref().map_or(0, effective_duration_ms);
                     let pending = view.sync_frame(view.position_ms, None, cx);
+                    if view.stream_error.is_some() {
+                        cx.notify();
+                        return false;
+                    }
                     if !playing {
                         let continue_silently =
                             same_track && pos >= audio_dur && view.position_ms < duration_ms;
@@ -505,8 +550,9 @@ impl VideoView {
                         }
                     }
                     cx.notify();
+                    playing
                 });
-                if !playing || updated.is_err() {
+                if !matches!(keep_going, Ok(true)) {
                     break;
                 }
             }
@@ -523,10 +569,23 @@ impl VideoView {
                         view.playhead_task = None;
                         return false;
                     };
+                    let known_duration = has_known_duration(playback);
                     let duration_ms = effective_duration_ms(playback);
+                    let seen_ms = playback.stream.max_seen_ms();
                     let pos = view.current_position_ms();
                     view.position_ms = pos;
                     let pending = view.sync_frame(pos, None, cx);
+                    if view.stream_error.is_some() {
+                        cx.notify();
+                        return false;
+                    }
+                    if !known_duration {
+                        if pos >= seen_ms {
+                            view.silent_anchor = Some((view.engine.now(), seen_ms));
+                        }
+                        cx.notify();
+                        return true;
+                    }
                     if duration_ms == 0 || pos >= duration_ms {
                         view.silent_anchor = None;
                         view.playhead_task = None;
@@ -581,6 +640,15 @@ fn soundtrack_spec(playback: &VideoPlayback) -> Option<String> {
         None if !playback.metadata.has_audio => Some("Silent".into()),
         None => Some("Audio unavailable".into()),
     }
+}
+
+fn has_known_duration(playback: &VideoPlayback) -> bool {
+    playback.metadata.duration_ms > 0
+        || playback
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.metadata.duration_ms > 0)
+        || playback.stream.has_ended()
 }
 
 fn effective_duration_ms(playback: &VideoPlayback) -> u64 {
@@ -830,6 +898,28 @@ impl Render for VideoView {
                 )
             });
 
+        let playback_error = self.stream_error.clone().map(|label| {
+            h_flex()
+                .id("video-playback-error")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(label.clone())
+                .px_2p5()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .rounded(theme.radius)
+                .bg(theme.warning.opacity(0.14))
+                .border_1()
+                .border_color(theme.warning.opacity(0.45))
+                .child(
+                    Icon::new(AssetIcon::TriangleAlert)
+                        .size_3p5()
+                        .text_color(theme.warning),
+                )
+                .child(div().text_xs().text_color(theme.warning).child(label))
+        });
+
         let cinema_frame = div()
             .id("video-frame")
             .test_support()
@@ -955,6 +1045,7 @@ impl Render for VideoView {
                                     ),
                             ),
                     )
+                    .children(playback_error)
                     .child(
                         h_flex()
                             .flex_shrink_0()
@@ -1244,6 +1335,134 @@ mod tests {
                 "expected post-seek frame near {target_ms} ms, got {shown_ts:?}"
             );
             assert!(view.seek_task.is_none());
+        });
+        video.update(cx, VideoView::clear);
+    }
+
+    #[gpui_kit::test]
+    fn mid_stream_decoder_failure_stops_playback_and_surfaces_error(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let frames = [
+            (0, image::RgbImage::new(32, 32)),
+            (1_000, image::RgbImage::new(32, 32)),
+        ];
+        let audio_samples = vec![0i16; 16_000];
+        crate::video::decode::write_test_mkv(&path, &frames, Some(&audio_samples)).unwrap();
+        let playback = crate::video::open_video_playback(&path, &false.into()).unwrap();
+        let stream = Arc::clone(&playback.stream);
+
+        let video = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::Launch::Tree(Arc::new(explorer::Tree::from_paths(&[]).unwrap())),
+                    cx,
+                )
+            });
+            let engine = AudioEngine::new(
+                crate::audio::AudioOutput::Silent,
+                cx.background_executor().clone(),
+            );
+            let volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).default_value(1.0));
+            cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+        });
+
+        video.update(cx, |view, cx| {
+            view.show(
+                Arc::from(path.as_path()),
+                "clip.mkv".into(),
+                0,
+                playback,
+                None,
+                cx,
+            );
+            view.toggle_play(cx);
+            assert!(view.is_playing());
+        });
+
+        stream.inject_error_for_test("Video decoding timed out");
+        cx.executor().advance_clock(PLAYHEAD_TICK);
+        cx.run_until_parked();
+
+        cx.read_entity(&video, |view, _| {
+            assert!(
+                !view.is_playing(),
+                "playback must stop on mid-stream failure"
+            );
+            assert!(view.playhead_task.is_none());
+            assert_eq!(
+                view.stream_error.as_deref(),
+                Some("Video decoding timed out")
+            );
+        });
+        video.update(cx, VideoView::clear);
+    }
+
+    #[gpui_kit::test]
+    fn unknown_duration_stream_buffers_until_eof_instead_of_stopping_early(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let stream = Arc::new(VideoStream::from_test_frames(&[0, 200], false));
+        let playback = VideoPlayback {
+            metadata: crate::video::decode::VideoMetadata {
+                width: 4,
+                height: 4,
+                duration_ms: 0,
+                fps: Some(25.0),
+                codec: "H.264".to_owned(),
+                has_audio: false,
+                title: None,
+            },
+            stream: Arc::clone(&stream),
+            audio: None,
+        };
+        let video = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::Launch::Tree(Arc::new(explorer::Tree::from_paths(&[]).unwrap())),
+                    cx,
+                )
+            });
+            let engine = AudioEngine::new(
+                crate::audio::AudioOutput::Silent,
+                cx.background_executor().clone(),
+            );
+            let volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).default_value(1.0));
+            cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+        });
+
+        let fake_path: Arc<Path> = Arc::from(Path::new("stream.mkv"));
+        video.update(cx, |view, cx| {
+            view.show(fake_path, "stream.mkv".into(), 0, playback, None, cx);
+            view.toggle_play(cx);
+            assert!(view.is_playing());
+        });
+
+        for _ in 0..8 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        cx.read_entity(&video, |view, _| {
+            assert!(
+                view.is_playing(),
+                "unknown-duration video must keep playing while decoder has not reached EOF"
+            );
+            assert_eq!(view.position_ms, 200);
+        });
+
+        stream.push_test_frame(600, true);
+        for _ in 0..6 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        cx.read_entity(&video, |view, _| {
+            assert!(
+                !view.is_playing(),
+                "playback must stop once EOF is confirmed and reached"
+            );
+            assert_eq!(view.position_ms, 600);
         });
         video.update(cx, VideoView::clear);
     }
