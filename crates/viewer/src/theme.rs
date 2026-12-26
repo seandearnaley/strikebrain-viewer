@@ -206,6 +206,35 @@ pub(crate) fn popover_shadow_ink(alpha: f32) -> Hsla {
     gpui_kit::black().opacity(alpha)
 }
 
+pub(crate) fn mermaid_palette(mode: ThemeMode) -> strikebrain_mermaid::DiagramPalette {
+    let pick = |(light, dark): Pair| -> String {
+        let (h, s, l) = if mode.is_dark() { dark } else { light };
+        hsl(h, s, l).to_hex()
+    };
+    let (surface, container, border) = if mode.is_dark() {
+        (pick(MUTED), pick(SECONDARY), pick(ACCENT))
+    } else {
+        (pick(POPOVER), pick(MUTED), pick(SIDEBAR_BORDER))
+    };
+    strikebrain_mermaid::DiagramPalette {
+        canvas: pick(SIDEBAR),
+        surface,
+        container,
+        border,
+        connector: pick(MUTED_FOREGROUND),
+        ink: pick(FOREGROUND),
+        muted_ink: pick(MUTED_FOREGROUND),
+        accent: pick(PRIMARY),
+        info: pick(INFO),
+        success: pick(SUCCESS),
+        warn: pick(WARNING),
+        danger: pick(DANGER),
+        radius_px: 6.0,
+        sans_font: "IBM Plex Sans".to_owned(),
+        mono_font: "Lilex".to_owned(),
+    }
+}
+
 /// The primary button: white text on primary blue at 4.5:1 or more. Dark
 /// mode's primary is too light for white text (3.7:1), so its buttons take
 /// light mode's blue, a step darker on hover and press.
@@ -520,6 +549,43 @@ mod tests {
                     contrast(palette.tile_foreground, *fill)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mermaid_palettes_compile_and_keep_high_contrast() {
+        for (mode, appearance) in [
+            (ThemeMode::Light, strikebrain_mermaid::Appearance::Light),
+            (ThemeMode::Dark, strikebrain_mermaid::Appearance::Dark),
+        ] {
+            let palette = mermaid_palette(mode);
+            let ink = Hsla::parse_hex(&palette.ink).expect("ink hex");
+            let canvas = Hsla::parse_hex(&palette.canvas).expect("canvas hex");
+            let surface = Hsla::parse_hex(&palette.surface).expect("surface hex");
+            assert!(
+                contrast(ink, canvas) >= 7.0,
+                "{mode:?} ink on canvas: {:.2}",
+                contrast(ink, canvas)
+            );
+            assert!(
+                contrast(ink, surface) >= 7.0,
+                "{mode:?} ink on surface: {:.2}",
+                contrast(ink, surface)
+            );
+            let theme = strikebrain_mermaid::DiagramTheme::Palette {
+                appearance,
+                palette: Box::new(palette),
+            };
+            let renderer = strikebrain_mermaid::MermaidRenderer::new(theme)
+                .expect("app mermaid palette compiles");
+            let diagram = renderer
+                .render(
+                    "flowchart LR\nA[Start] --> B[End]",
+                    &strikebrain_mermaid::RenderOptions::default(),
+                    &strikebrain_mermaid::CancelToken::new(),
+                )
+                .expect("sample diagram renders");
+            assert!(diagram.width > 0.0 && diagram.height > 0.0);
         }
     }
 }

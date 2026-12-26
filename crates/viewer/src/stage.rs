@@ -57,6 +57,7 @@ mod inspector;
 mod links;
 pub(crate) mod load;
 mod loading;
+pub(crate) mod mermaid;
 mod pdf;
 pub(crate) mod picture;
 pub(crate) mod raw;

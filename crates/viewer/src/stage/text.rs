@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Copy, Editor, EditorState, GutterStyle, SelectAll};
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, ImageSource, IntoElement, ListOffset,
@@ -38,6 +38,7 @@ use gpui_kit::{
 
 use super::document_images::DocumentImages;
 use super::load::Stamp;
+use super::mermaid::{self, MermaidDiagrams};
 
 /// How far ↑ and ↓ scroll: 40 px, a browser's arrow step.
 const STEP: Pixels = px(40.);
@@ -93,6 +94,8 @@ pub(crate) struct TextViews {
     code_holds: Option<Holds>,
     markdown_holds: Option<Holds>,
     pub(super) images: Entity<DocumentImages>,
+    mermaid: Entity<MermaidDiagrams>,
+    markdown_extensions: MarkdownExtensions,
     /// Whether the code view shows prose: wrapped, with no line numbers.
     code_prose: bool,
 }
@@ -116,12 +119,16 @@ impl TextViews {
                 .context_menu(true)
         });
         let markdown = cx.new(|cx| TextViewState::markdown("", cx).selectable(true));
+        let mermaid = cx.new(MermaidDiagrams::new);
+        let markdown_extensions = mermaid::markdown_extensions(mermaid.clone());
         Self {
             code,
             markdown,
             code_holds: None,
             markdown_holds: None,
             images: cx.new(DocumentImages::new),
+            mermaid,
+            markdown_extensions,
             markdown_source: SharedString::default(),
             code_prose: false,
         }
@@ -187,6 +194,8 @@ impl TextViews {
         cx: &mut Context<T>,
     ) {
         self.images.update(cx, |images, cx| images.open(path, cx));
+        self.mermaid
+            .update(cx, |diagrams, cx| diagrams.open(path, cx));
         let holds = Holds {
             path: Arc::clone(path),
             stamp,
@@ -208,6 +217,8 @@ impl TextViews {
 
     pub(super) fn leave_images<T: 'static>(&self, cx: &mut Context<T>) {
         self.images.update(cx, |images, cx| images.leave_stage(cx));
+        self.mermaid
+            .update(cx, |diagrams, cx| diagrams.leave_stage(cx));
     }
 
     /// Scrolls the code view.
@@ -425,6 +436,7 @@ impl TextViews {
                 TextView::new(&self.markdown)
                     .scrollable(true)
                     .selectable(true)
+                    .markdown_extensions(self.markdown_extensions.clone())
                     .on_link_click(move |url, event, window, cx| {
                         if !is_activation(event) {
                             return;

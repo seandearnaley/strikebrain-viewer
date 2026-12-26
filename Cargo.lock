@@ -9720,6 +9720,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shuttle",
+ "strikebrain-mermaid",
  "symphonia",
  "symphonia-opus",
  "tempfile",
