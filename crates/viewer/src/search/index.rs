@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
@@ -1317,6 +1317,114 @@ impl<'db> SourceFile<'db> {
     }
 }
 
+static READONLY_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct ReadOnlyDb {
+    conn: Option<Connection>,
+    temp_dir: Option<PathBuf>,
+}
+
+impl std::ops::Deref for ReadOnlyDb {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+            .as_ref()
+            .expect("ReadOnlyDb connection stays open until Drop")
+    }
+}
+
+impl Drop for ReadOnlyDb {
+    fn drop(&mut self) {
+        drop(self.conn.take());
+        if let Some(dir) = self.temp_dir.take() {
+            let _removed = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn sqlite_immutable_uri(path: &Path) -> Result<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path)?
+    };
+    let mut uri = url::Url::from_file_path(&abs)
+        .map_err(|()| anyhow::anyhow!("Invalid SQLite file path: {}", abs.display()))?;
+    uri.set_query(Some("immutable=1"));
+    Ok(uri.into())
+}
+
+fn open_temp_wal_snapshot(path: &Path, wal_path: &Path) -> Result<ReadOnlyDb> {
+    let seq = READONLY_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "strikebrain-viewer-ro-{}-{seq}",
+        std::process::id()
+    ));
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&temp_dir)?;
+    let copy_db = temp_dir.join("index.sqlite");
+    let copy_wal = sqlite_sidecar_path(&copy_db, "-wal");
+    let opened = (|| -> Result<Connection> {
+        fs::copy(path, &copy_db)?;
+        fs::copy(wal_path, &copy_wal)?;
+        let db = Connection::open_with_flags(&copy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+        Ok(db)
+    })();
+    match opened {
+        Ok(conn) => Ok(ReadOnlyDb {
+            conn: Some(conn),
+            temp_dir: Some(temp_dir),
+        }),
+        Err(err) => {
+            let _removed = fs::remove_dir_all(&temp_dir);
+            Err(err)
+        }
+    }
+}
+
+fn open_readonly_sqlite(path: &Path) -> Result<ReadOnlyDb> {
+    let wal_path = sqlite_sidecar_path(path, "-wal");
+    let shm_path = sqlite_sidecar_path(path, "-shm");
+    let wal_has_frames = fs::metadata(&wal_path).is_ok_and(|meta| meta.len() > 0);
+    let shm_exists = shm_path.try_exists().unwrap_or(false);
+
+    if !wal_has_frames
+        && !shm_exists
+        && let Ok(uri) = sqlite_immutable_uri(path)
+    {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        if let Ok(db) = Connection::open_with_flags(uri, flags) {
+            let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+            return Ok(ReadOnlyDb {
+                conn: Some(db),
+                temp_dir: None,
+            });
+        }
+    }
+
+    if wal_has_frames && !shm_exists {
+        return open_temp_wal_snapshot(path, &wal_path);
+    }
+
+    match Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(db) => {
+            let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+            Ok(ReadOnlyDb {
+                conn: Some(db),
+                temp_dir: None,
+            })
+        }
+        Err(_) if wal_has_frames => open_temp_wal_snapshot(path, &wal_path),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub(super) struct ScopeIndexInventory {
     pub files: HashMap<String, (i64, i64, MediaKind)>,
     pub text_docs: HashMap<String, (i64, i64, MediaKind)>,
@@ -1334,11 +1442,9 @@ pub(super) fn indexed_roots_read_only(base: &Path, profile: ModelProfile) -> Res
         if path.extension().is_none_or(|ext| ext != "sqlite") {
             continue;
         }
-        let Ok(db) = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
+        let Ok(db) = open_readonly_sqlite(&path) else {
             continue;
         };
-        let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
         if !db.table_exists(None, "files").unwrap_or(false)
             || !meta_matches(&db, profile).unwrap_or(false)
         {
@@ -1438,13 +1544,12 @@ pub(super) fn open_reader(
     store: &Path,
     profile: ModelProfile,
     root: &Path,
-) -> Result<Option<Connection>> {
+) -> Result<Option<ReadOnlyDb>> {
     let path = index_path(store, profile, root);
     if !path.try_exists()? {
         return Ok(None);
     }
-    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    let db = open_readonly_sqlite(&path)?;
     // The first reader may arrive between SQLite creating the file and committing its schema.
     let readable = db.table_exists(None, "files")? && meta_matches(&db, profile)?;
     Ok(readable.then_some(db))

@@ -142,6 +142,7 @@ struct SearchRuntime<'a> {
     profile: ModelProfile,
     compute: ComputeMode,
     vision_detail: VisionDetail,
+    show_ignored: bool,
     policies: &'a BTreeMap<PathBuf, FolderIndexPolicy>,
 }
 
@@ -344,6 +345,7 @@ where
         profile,
         compute: saved.map_or(ComputeMode::Auto, |s| s.compute_mode),
         vision_detail: saved.map_or(VisionDetail::default(), |s| s.vision_detail),
+        show_ignored: saved.is_some_and(|s| s.view.show_ignored),
         policies: saved.map_or(&empty_policies, |s| &s.folder_index_policies),
     };
     let targets = resolve_target_folders(args, store, profile, saved);
@@ -528,7 +530,14 @@ fn inspect_target_folder(scope: &Path, runtime: &SearchRuntime<'_>) -> Result<Ta
     };
     let inventory = index::index_scope_inventory(&db, &root, scope)?;
     let policy = runtime.policies.get(&root).cloned().unwrap_or_default();
-    let scope_inspection = compare_index_with_disk(scope, &root, store, &policy, inventory)?;
+    let scope_inspection = compare_index_with_disk(
+        scope,
+        &root,
+        store,
+        runtime.show_ignored,
+        &policy,
+        inventory,
+    )?;
     Ok(TargetOutcome::Indexed(Box::new(scope_inspection)))
 }
 
@@ -536,7 +545,7 @@ fn find_owning_index(
     store: &Path,
     profile: ModelProfile,
     scope: &Path,
-) -> Result<Option<(PathBuf, rusqlite::Connection)>> {
+) -> Result<Option<(PathBuf, index::ReadOnlyDb)>> {
     for ancestor in scope.ancestors() {
         if let Some(db) = index::open_reader(store, profile, ancestor)? {
             return Ok(Some((ancestor.to_path_buf(), db)));
@@ -606,15 +615,52 @@ fn check_disk_file_against_index(
     }
 }
 
+fn check_unvisited_indexed_key(
+    root: &Path,
+    key: &str,
+    inventory: &ScopeIndexInventory,
+    drift: &mut DiskDrift,
+    missing_paths: &mut HashSet<PathBuf>,
+) {
+    let abs_path = root.join(key);
+    let Ok(meta) = fs::symlink_metadata(&abs_path) else {
+        missing_paths.insert(abs_path);
+        return;
+    };
+    if !meta.file_type().is_file() {
+        missing_paths.insert(abs_path);
+        return;
+    }
+    let Ok(size) = i64::try_from(meta.len()) else {
+        return;
+    };
+    let Ok(mtime) = index::stamp(&meta) else {
+        return;
+    };
+    let stale_file = inventory
+        .files
+        .get(key)
+        .is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
+    let stale_text = inventory
+        .text_docs
+        .get(key)
+        .is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
+    if stale_file || stale_text {
+        drift.modified_files += 1;
+        drift.stale_paths.insert(abs_path);
+    }
+}
+
 fn compare_index_with_disk(
     scope: &Path,
     root: &Path,
     store: &Path,
+    show_ignored: bool,
     policy: &FolderIndexPolicy,
     inventory: ScopeIndexInventory,
 ) -> Result<InspectedScope> {
     let cancel = AtomicBool::new(false);
-    let tree = explorer::scan(scope, ScanOptions::default(), &cancel)?;
+    let tree = explorer::scan(scope, ScanOptions { show_ignored }, &cancel)?;
     let store_canon = explorer::canonical(store).ok();
     let scope_excluded = is_scope_excluded(root, scope, policy);
     let mut drift = DiskDrift::default();
@@ -660,7 +706,7 @@ fn compare_index_with_disk(
         HashSet::with_capacity(inventory.files.len() + inventory.text_docs.len());
     for key in inventory.files.keys().chain(inventory.text_docs.keys()) {
         if indexed_keys.insert(key.as_str()) && !drift.seen_keys.contains(key) {
-            missing_paths.insert(root.join(key));
+            check_unvisited_indexed_key(root, key, &inventory, &mut drift, &mut missing_paths);
         }
     }
 
@@ -828,6 +874,15 @@ fn run_fts_signal(
         if scope.inventory.text_docs.is_empty() {
             continue;
         }
+        let allowed_live: Option<HashSet<String>> = (!scope.missing_paths.is_empty()).then(|| {
+            scope
+                .inventory
+                .text_docs
+                .keys()
+                .filter(|key| !scope.missing_paths.contains(&scope.root.join(key)))
+                .cloned()
+                .collect()
+        });
         match fts::every_word_else_any(query, kind.into(), limit, |search| {
             fts::query_disk(
                 store,
@@ -835,7 +890,7 @@ fn run_fts_signal(
                 &scope.root,
                 &scope.scope,
                 search,
-                None,
+                allowed_live.as_ref(),
             )
         }) {
             Ok(hits) => {
@@ -1528,5 +1583,136 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(out.up_to_date);
         assert_eq!(out.folders[0].new_files, 0);
+    }
+
+    #[test]
+    fn indexed_ignored_files_are_preserved_and_searchable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        let ignored = root.join("build.log");
+        fs::write(&ignored, "critical sneaker error").unwrap();
+
+        seed_vectors_for_test(&store, &root, &[(&ignored, unit_vec(0), Vec::new())]).unwrap();
+
+        let args = CliSearchArgs {
+            folders: vec![root],
+            kind: KindFilter::All,
+            mode: SearchMode::Hybrid,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "sneaker".to_owned(),
+        };
+        let (out, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| Ok(unit_vec(0)));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(out.folders[0].missing_files, 0);
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].path, ignored);
+        assert!(!out.results[0].stale);
+    }
+
+    #[test]
+    fn deleted_fts_matches_do_not_exhaust_candidate_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("notes");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+
+        let mut seeded: Vec<(String, String)> = Vec::new();
+        for ix in 0..50 {
+            let name = format!("deleted_{ix:02}.txt");
+            let body = "red sneakers red sneakers red sneakers";
+            fs::write(root.join(&name), body).unwrap();
+            seeded.push((name, body.to_owned()));
+        }
+        let live = root.join("survivor.txt");
+        fs::write(&live, "one mention of red sneakers").unwrap();
+        seeded.push((
+            "survivor.txt".to_owned(),
+            "one mention of red sneakers".to_owned(),
+        ));
+
+        let refs: Vec<(&str, &str)> = seeded
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        seed_fts_for_test(&store, &root, &refs).unwrap();
+
+        for ix in 0..50 {
+            fs::remove_file(root.join(format!("deleted_{ix:02}.txt"))).unwrap();
+        }
+
+        let args = CliSearchArgs {
+            folders: vec![root],
+            kind: KindFilter::Text,
+            mode: SearchMode::Exact,
+            sensitivity: Sensitivity::Balanced,
+            limit: 5,
+            query: "red sneakers".to_owned(),
+        };
+        let (out, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(out.folders[0].missing_files, 50);
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].path, live);
+    }
+
+    #[test]
+    fn quiescent_index_creates_no_wal_or_shm_sidecars_and_works_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("gallery");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+        let pic = root.join("sneakers.jpg");
+        fs::write(&pic, b"img").unwrap();
+        seed_vectors_for_test(&store, &root, &[(&pic, unit_vec(0), Vec::new())]).unwrap();
+
+        let profile = crate::search::resolve_profile(Some(&store), None);
+        let db_path = crate::search::index_path(&store, profile, &root);
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let mut shm_os = db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let shm_path = PathBuf::from(shm_os);
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+
+        #[cfg(unix)]
+        let index_dir = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = db_path.parent().unwrap().to_path_buf();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            dir
+        };
+
+        let args = CliSearchArgs {
+            folders: Vec::new(),
+            kind: KindFilter::All,
+            mode: SearchMode::Hybrid,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "sneakers".to_owned(),
+        };
+        let (out, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| Ok(unit_vec(0)));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].path, pic);
+        assert!(!wal_path.exists(), "must not create -wal sidecar");
+        assert!(!shm_path.exists(), "must not create -shm sidecar");
     }
 }
