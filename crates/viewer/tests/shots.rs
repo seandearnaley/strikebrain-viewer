@@ -15,11 +15,11 @@ use std::time::Duration;
 
 use explorer::{NodeId, Tree};
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, ExternalPaths, FileDropEvent,
-    HeadlessAppContext, InputEvent as _, Pixels, ScrollDelta, Size, WindowBounds, WindowOptions,
-    point, px, size,
+    HeadlessAppContext, InputEvent as _, MouseButton, Pixels, ScrollDelta, Size, WindowBounds,
+    WindowOptions, point, px, size,
 };
 use viewer::keys::{
     CheckForUpdates, MoveToTrash, RenameItem, SelectAllFiles, ToggleShowIgnored, ToggleSidebar,
@@ -1309,6 +1309,55 @@ fn main() {
             mode,
             &dir,
             &format!("stage-find-markdown-{suffix}"),
+        ));
+
+        let mermaid_md = "# Render Pipeline\n\n\
+            Strikebrain renders Mermaid diagrams natively in Rust without a browser runtime.\n\n\
+            ```mermaid\n\
+            flowchart LR\n\
+                Source[Markdown Block] --> Parser[Merman AST]\n\
+                Parser --> Layout{Shoal Layout}\n\
+                Layout --> Svg[Safe SVG]\n\
+                Svg --> Gpu[GPUI Surface]\n\
+            ```\n\n\
+            ```mermaid\n\
+            sequenceDiagram\n\
+                participant Stage\n\
+                participant Engine\n\
+                Stage->>Engine: Render Request\n\
+                Engine-->>Stage: Cached RenderImage\n\
+            ```\n";
+        let (_mmd_dir, mmd_root) = folder("diagrams", &[("architecture.md", mermaid_md)]);
+        let mut cx = context();
+        let (handle, view) = open_sized(
+            &mut cx,
+            Launch::Folders(vec![mmd_root]),
+            size(px(1200.), px(760.)),
+        );
+        let arch_row = node(&mut cx, &view, "architecture.md");
+        cx.update_window(handle, |_, window, cx| window.click(arch_row, cx))
+            .expect("open mermaid markdown");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-markdown-mermaid-{suffix}"),
+        ));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let expand = window.find_all_by_label("Expand diagram");
+            let pos = expand[0].bounds().center();
+            window.pointer_down(pos, MouseButton::Left, cx);
+            window.pointer_up(pos, MouseButton::Left, cx);
+        })
+        .expect("open mermaid inspector");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-markdown-mermaid-inspector-{suffix}"),
         ));
 
         let (_orders, orders) = folder(

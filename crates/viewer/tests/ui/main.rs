@@ -26,6 +26,7 @@ mod keyboard;
 mod launch;
 mod layout;
 mod menus;
+mod mermaid;
 mod move_to;
 mod pdf;
 #[path = "../support/pdf.rs"]
