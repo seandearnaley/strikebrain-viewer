@@ -3,6 +3,7 @@
 mod actor;
 pub(crate) mod atlas;
 pub(crate) mod backend;
+pub(crate) mod cli;
 pub(crate) mod concepts;
 mod diagnostics;
 pub(crate) mod diff;
@@ -27,6 +28,7 @@ mod results;
 pub(crate) mod slab;
 pub(crate) mod slab_cache;
 
+pub use cli::{CLI_SEARCH_SUBCOMMAND, run_cli_search};
 pub(crate) use hybrid::{HybridRequest, SearchScope};
 pub(crate) use index::{
     StoredIndex, catalog, clear_folder_failures, delete_index, index_path, read_all_issues,

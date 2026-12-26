@@ -787,6 +787,27 @@ impl LlamaBackend {
     /// automatically falling back from GPU to CPU when `ComputeMode::Auto`
     /// encounters an unusable GPU driver.
     pub(crate) fn load(store: &Path, settings: SearchSettings, log: &Journal) -> Result<Self> {
+        Self::load_with_key_dir(store, settings, store.join("runtime"), Some(log))
+    }
+
+    pub(crate) fn load_read_only(
+        store: &Path,
+        settings: SearchSettings,
+        key_dir: PathBuf,
+    ) -> Result<Self> {
+        let text_only = SearchSettings {
+            media_enabled: false,
+            ..settings
+        };
+        Self::load_with_key_dir(store, text_only, key_dir, None)
+    }
+
+    fn load_with_key_dir(
+        store: &Path,
+        settings: SearchSettings,
+        key_dir: PathBuf,
+        log: Option<&Journal>,
+    ) -> Result<Self> {
         let server_bin = resolve_llama_server()?;
         let model_path = pack::model_file(store, settings.profile);
         ensure!(
@@ -800,11 +821,13 @@ impl LlamaBackend {
             server_bin,
             model_path,
             mmproj_path: media_ready.then(|| pack::media_file(store, settings.profile)),
-            key_dir: store.join("runtime"),
+            key_dir,
             settings,
             use_gpu: settings.compute == ComputeMode::Auto,
         };
-        reap_orphaned_servers(&spec.key_dir);
+        if log.is_some() {
+            reap_orphaned_servers(&spec.key_dir);
+        }
         let agent = local_agent();
         let (process, base_url, api_key) = Self::start_or_fall_back(&agent, &mut spec, log)?;
         let using_gpu = spec.use_gpu;
@@ -848,7 +871,7 @@ impl LlamaBackend {
     fn start_or_fall_back(
         agent: &Agent,
         spec: &mut ServerSpec,
-        log: &Journal,
+        log: Option<&Journal>,
     ) -> Result<(ManagedProcess, String, String)> {
         let abort = Arc::new(AtomicBool::new(false));
         let gpu_error = match Self::start_and_wait(agent, spec, Arc::clone(&abort)) {
@@ -856,7 +879,9 @@ impl LlamaBackend {
             started => return started,
         };
         ensure!(!abort.load(Ordering::Relaxed), "Search runtime unloading");
-        log.event("gpu_failed", json!({"error": format!("{gpu_error:#}")}))?;
+        if let Some(log) = log {
+            log.event("gpu_failed", json!({"error": format!("{gpu_error:#}")}))?;
+        }
         spec.use_gpu = false;
         Self::start_and_wait(agent, spec, abort)
             .with_context(|| format!("GPU startup failed ({gpu_error:#}) and CPU fallback failed"))
@@ -2193,7 +2218,7 @@ mod tests {
         let mut spec = scripted(store.path(), &script);
         let cancel = AtomicBool::new(false);
         let error = Journal::run(store.path(), "test", None, &cancel, |log| {
-            LlamaBackend::start_or_fall_back(&local_agent(), &mut spec, log).map(|_| ())
+            LlamaBackend::start_or_fall_back(&local_agent(), &mut spec, Some(log)).map(|_| ())
         })
         .unwrap_err();
         let starts = fs::read_to_string(starts).unwrap();

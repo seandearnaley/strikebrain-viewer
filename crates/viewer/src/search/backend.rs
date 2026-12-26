@@ -115,6 +115,20 @@ pub(super) fn load_backend(
     )
 }
 
+pub(super) fn encode_query_read_only(
+    store: &Path,
+    settings: SearchSettings,
+    query: &str,
+) -> Result<Vec<f32>> {
+    let key_dir = super::index::create_private_temp_dir("strikebrain-viewer-cli")?;
+    let result = (|| {
+        let mut backend = llama::LlamaBackend::load_read_only(store, settings, key_dir.clone())?;
+        backend.encode_query(query)
+    })();
+    let _removed = std::fs::remove_dir_all(&key_dir);
+    result
+}
+
 /// Formats a search query with `EmbeddingGemma` 2's retrieval query prompt.
 pub(super) fn format_query(query: &str) -> String {
     format!("task: search result | query: {query}")

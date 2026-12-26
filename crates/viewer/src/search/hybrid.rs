@@ -39,11 +39,11 @@ const COMMIT_REFRESH_COOLDOWN: Duration = Duration::from_millis(1200);
 /// Standard RRF damping constant.
 pub(crate) const RRF_K: f32 = 60.0;
 
-const W_FILENAME: f32 = 1.2;
-const W_FTS: f32 = 1.1;
-const W_SEMANTIC: f32 = 1.0;
+pub(super) const W_FILENAME: f32 = 1.2;
+pub(super) const W_FTS: f32 = 1.1;
+pub(super) const W_SEMANTIC: f32 = 1.0;
 const W_SIMILAR: f32 = 1.35;
-const EXACT_BASENAME_BONUS: f32 = 0.015;
+pub(super) const EXACT_BASENAME_BONUS: f32 = 0.015;
 
 /// Candidate depth fetched per signal before RRF fusion.
 const SIGNAL_LIMIT: usize = LIMIT * 2;
@@ -300,7 +300,7 @@ fn scope_ranges(tree: &Tree, scope: &SearchScope) -> Vec<std::ops::Range<usize>>
     }
 }
 
-fn token_mask(lower: &str, tokens: &[&str]) -> u64 {
+pub(super) fn token_mask(lower: &str, tokens: &[&str]) -> u64 {
     let mut mask = 0;
     for (i, &tok) in tokens.iter().enumerate() {
         if lower.contains(tok) {
@@ -310,7 +310,7 @@ fn token_mask(lower: &str, tokens: &[&str]) -> u64 {
     mask
 }
 
-fn score_filename(
+pub(super) fn score_filename(
     name: &str,
     lower: &str,
     ext: &str,

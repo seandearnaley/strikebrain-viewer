@@ -2,10 +2,12 @@
 //! vectors and identifying metadata commit together, including on pause.
 mod related;
 use std::collections::HashMap;
-use std::fs::{self, File, Metadata};
+use std::collections::hash_map::RandomState;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
@@ -79,7 +81,7 @@ impl CheckPolicy {
         i64::try_from(tokens).ok()
     }
 
-    fn accepts(self, kind: MediaKind, stored: EncodedAs) -> bool {
+    pub(super) fn accepts(self, kind: MediaKind, stored: EncodedAs) -> bool {
         let wants_soundtrack = kind == MediaKind::Video && self.media_vectors_enabled;
         stored.media_kind == kind as i64
             && stored.vision_tokens == self.vision_tokens_for(kind)
@@ -501,6 +503,11 @@ impl Index {
                  reason TEXT NOT NULL,
                  app_version TEXT NOT NULL
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS media_metadata_checked(
+                 path TEXT PRIMARY KEY,
+                 size INTEGER NOT NULL,
+                 mtime INTEGER NOT NULL
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
              CREATE TEMP TABLE seen(
                  path TEXT PRIMARY KEY,
@@ -626,7 +633,10 @@ impl Index {
         };
         tx.execute_batch(
             "DELETE FROM partial_text;
-             DELETE FROM failed_files WHERE path NOT IN (SELECT path FROM seen);",
+             DELETE FROM failed_files WHERE path NOT IN (SELECT path FROM seen);
+             DELETE FROM media_metadata_checked
+             WHERE path NOT IN (SELECT path FROM seen)
+                OR path IN (SELECT path FROM files);",
         )?;
         fts::reconcile_text(&tx)?;
         for key in &removed_keys {
@@ -712,16 +722,30 @@ impl Index {
         ensure!(meta.is_file(), "File is no longer a regular file");
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
+        let mut has_text = false;
         if kind == MediaKind::Image {
-            if !fts::has_current_text(&self.db, key, size, stamp, kind)? {
-                if let Some(prompt) = crate::metadata::extract_searchable_prompt_text(path) {
-                    fts::upsert_text(&self.db, key, size, stamp, kind, &prompt)?;
-                } else {
-                    fts::delete_text(&self.db, key)?;
-                }
+            if fts::has_current_text(&self.db, key, size, stamp, kind)? {
+                has_text = true;
+            } else if let Some(prompt) = crate::metadata::extract_searchable_prompt_text(path) {
+                fts::upsert_text(&self.db, key, size, stamp, kind, &prompt)?;
+                has_text = true;
+            } else {
+                fts::delete_text(&self.db, key)?;
             }
         } else {
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
+            has_text = fts::has_current_text(&self.db, key, size, stamp, kind)?;
+        }
+        if has_text {
+            self.db
+                .prepare_cached("DELETE FROM media_metadata_checked WHERE path = ?1")?
+                .execute([key])?;
+        } else {
+            self.db
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO media_metadata_checked(path, size, mtime) VALUES(?1, ?2, ?3)",
+                )?
+                .execute(params![key, size, stamp])?;
         }
         self.db
             .prepare_cached(
@@ -950,6 +974,9 @@ impl Index {
         self.db
             .prepare_cached("DELETE FROM text_docs WHERE path=?1 AND (size!=?2 OR mtime!=?3)")?
             .execute(params![key, size, stamp])?;
+        self.db
+            .prepare_cached("DELETE FROM media_metadata_checked WHERE path = ?1")?
+            .execute([key])?;
         self.db
             .prepare_cached("INSERT OR IGNORE INTO seen(path, keep_vectors) VALUES(?, 0)")?
             .execute([key])?;
@@ -1197,6 +1224,9 @@ impl Index {
             .prepare_cached("DELETE FROM failed_files WHERE path = ?")?
             .execute([key])?;
         self.db
+            .prepare_cached("DELETE FROM media_metadata_checked WHERE path = ?")?
+            .execute([key])?;
+        self.db
             .prepare_cached("DELETE FROM atlas_coords WHERE path = ?")?
             .execute([key])?;
         Ok(())
@@ -1315,6 +1345,456 @@ impl<'db> SourceFile<'db> {
         self.store_passage(text, &vector)?;
         Ok((vector, false))
     }
+}
+
+static READONLY_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct ReadOnlyDb {
+    conn: Option<Connection>,
+    temp_dir: Option<PathBuf>,
+}
+
+impl std::ops::Deref for ReadOnlyDb {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+            .as_ref()
+            .expect("ReadOnlyDb connection stays open until Drop")
+    }
+}
+
+impl Drop for ReadOnlyDb {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if self.temp_dir.is_none() {
+                let _ended = conn.execute_batch("ROLLBACK;");
+            }
+            drop(conn);
+        }
+        if let Some(dir) = self.temp_dir.take() {
+            let _removed = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    exists: bool,
+    len: u64,
+    mtime: Option<i64>,
+}
+
+fn file_meta_stamp(path: &Path) -> FileMetaStamp {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => FileMetaStamp {
+            exists: true,
+            len: meta.len(),
+            mtime: stamp(&meta).ok(),
+        },
+        _ => FileMetaStamp {
+            exists: false,
+            len: 0,
+            mtime: None,
+        },
+    }
+}
+
+pub(super) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = READONLY_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u64(seq);
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u32(pid);
+        let candidate = base.join(format!(
+            "{prefix}-{pid}-{:016x}{:016x}",
+            h1.finish(),
+            h2.finish()
+        ));
+        let builder = {
+            #[cfg(unix)]
+            {
+                let mut builder = fs::DirBuilder::new();
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder
+            }
+            #[cfg(not(unix))]
+            {
+                fs::DirBuilder::new()
+            }
+        };
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    anyhow::bail!("Could not allocate exclusive temporary directory")
+}
+
+fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
+    let (mut reader, _) = open_regular(src)?.context("Expected regular SQLite index file")?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut writer = opts.open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    Ok(())
+}
+
+fn open_temp_snapshot(path: &Path) -> Result<ReadOnlyDb> {
+    open_temp_snapshot_inner(path, || {})
+}
+
+fn open_temp_snapshot_inner(path: &Path, mut before_wal_copy: impl FnMut()) -> Result<ReadOnlyDb> {
+    let wal_path = sqlite_sidecar_path(path, "-wal");
+    for _ in 0..5 {
+        let db_before = file_meta_stamp(path);
+        let wal_before = file_meta_stamp(&wal_path);
+        let temp_dir = create_private_temp_dir("strikebrain-viewer-ro")?;
+        let copy_db = temp_dir.join("index.sqlite");
+        let copy_wal = sqlite_sidecar_path(&copy_db, "-wal");
+        let copied = (|| -> Result<bool> {
+            copy_private_file(path, &copy_db)?;
+            if wal_before.exists && wal_before.len > 0 {
+                before_wal_copy();
+                match copy_private_file(&wal_path, &copy_wal) {
+                    Ok(()) => {}
+                    Err(err)
+                        if err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(true)
+        })();
+        match copied {
+            Ok(false) => {
+                let _removed = fs::remove_dir_all(&temp_dir);
+                continue;
+            }
+            Err(err) => {
+                let _removed = fs::remove_dir_all(&temp_dir);
+                if file_meta_stamp(path) != db_before || file_meta_stamp(&wal_path) != wal_before {
+                    continue;
+                }
+                return Err(err);
+            }
+            Ok(true) => {}
+        }
+        let db_after = file_meta_stamp(path);
+        let wal_after = file_meta_stamp(&wal_path);
+        if db_before != db_after || wal_before != wal_after {
+            let _removed = fs::remove_dir_all(&temp_dir);
+            continue;
+        }
+        let opened = (|| -> Result<Connection> {
+            let db =
+                Connection::open_with_flags(&copy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+            db.execute_batch("PRAGMA query_only = ON;")?;
+            Ok(db)
+        })();
+        return match opened {
+            Ok(conn) => Ok(ReadOnlyDb {
+                conn: Some(conn),
+                temp_dir: Some(temp_dir),
+            }),
+            Err(err) => {
+                let _removed = fs::remove_dir_all(&temp_dir);
+                Err(err)
+            }
+        };
+    }
+    let shm_exists = sqlite_sidecar_path(path, "-shm")
+        .try_exists()
+        .unwrap_or(false);
+    ensure!(
+        shm_exists,
+        "Index database changed while snapshotting: {}",
+        path.display()
+    );
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    db.execute_batch(
+        "PRAGMA query_only = ON; BEGIN DEFERRED; SELECT 1 FROM sqlite_master LIMIT 1;",
+    )?;
+    Ok(ReadOnlyDb {
+        conn: Some(db),
+        temp_dir: None,
+    })
+}
+
+pub(super) struct ScopeFileRecord {
+    pub size: i64,
+    pub mtime: i64,
+    pub kind: MediaKind,
+    pub encoded_as: EncodedAs,
+}
+
+pub(super) struct ScopeIndexInventory {
+    pub files: HashMap<String, ScopeFileRecord>,
+    pub text_docs: HashMap<String, (i64, i64, MediaKind)>,
+    pub failed_files: HashMap<String, (i64, i64)>,
+    pub metadata_checked: HashMap<String, (i64, i64)>,
+}
+
+pub(super) fn open_cli_reader(
+    store: &Path,
+    profile: ModelProfile,
+    root: &Path,
+) -> Result<Option<ReadOnlyDb>> {
+    let path = index_path(store, profile, root);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = open_temp_snapshot(&path)?;
+    let readable = db.table_exists(None, "files")? && meta_matches(&db, profile)?;
+    Ok(readable.then_some(db))
+}
+
+pub(super) struct DiscoveredIndexes {
+    pub roots: Vec<(PathBuf, ReadOnlyDb)>,
+    pub failures: Vec<String>,
+}
+
+pub(super) fn open_indexed_roots_read_only(
+    base: &Path,
+    profile: ModelProfile,
+) -> DiscoveredIndexes {
+    let mut out = DiscoveredIndexes {
+        roots: Vec::new(),
+        failures: Vec::new(),
+    };
+    let dir = index_dir(base, profile);
+    match dir.try_exists() {
+        Ok(false) => return out,
+        Ok(true) => {}
+        Err(err) => {
+            out.failures.push(format!(
+                "{}: could not inspect index directory ({err})",
+                dir.display()
+            ));
+            return out;
+        }
+    }
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            out.failures.push(format!(
+                "{}: could not read index directory ({err})",
+                dir.display()
+            ));
+            return out;
+        }
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(err) => {
+                out.failures.push(format!(
+                    "{}: could not list index entry ({err})",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
+        if path.extension().is_none_or(|ext| ext != "sqlite") {
+            continue;
+        }
+        let db = match open_temp_snapshot(&path) {
+            Ok(db) => db,
+            Err(err) => {
+                out.failures
+                    .push(format!("{}: could not open index ({err})", path.display()));
+                continue;
+            }
+        };
+        match (
+            db.table_exists(None, "files"),
+            db.table_exists(None, "index_meta"),
+        ) {
+            (Ok(true), Ok(true)) => match meta_matches(&db, profile) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    out.failures.push(format!(
+                        "{}: could not validate index ({err})",
+                        path.display()
+                    ));
+                    continue;
+                }
+            },
+            (Ok(_), Ok(_)) => continue,
+            (Err(err), _) | (_, Err(err)) => {
+                out.failures.push(format!(
+                    "{}: could not validate index ({err})",
+                    path.display()
+                ));
+                continue;
+            }
+        }
+        match db.query_row("SELECT name FROM source LIMIT 1", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(name) if !name.is_empty() => out.roots.push((PathBuf::from(name), db)),
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(err) => out.failures.push(format!(
+                "{}: could not read index root ({err})",
+                path.display()
+            )),
+        }
+    }
+    out.roots.sort_by(|a, b| a.0.cmp(&b.0));
+    out.failures.sort();
+    out
+}
+
+fn scope_bounds(root: &Path, scope: &Path) -> Result<Option<(String, String)>> {
+    let relative = scope
+        .strip_prefix(root)
+        .context("Search scope outside index root")?
+        .to_str()
+        .context("Invalid search scope")?;
+    if relative.is_empty() {
+        return Ok(None);
+    }
+    let separator = std::path::MAIN_SEPARATOR;
+    let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
+    Ok(Some((
+        format!("{relative}{separator}"),
+        format!("{relative}{after}"),
+    )))
+}
+
+fn query_scope_files(
+    db: &Connection,
+    bounds: Option<&(String, String)>,
+) -> Result<HashMap<String, ScopeFileRecord>> {
+    let mut files = HashMap::new();
+    if !db.table_exists(None, "files")? {
+        return Ok(files);
+    }
+    let mut stmt;
+    let mut rows = if let Some((lo, hi)) = bounds {
+        stmt = db.prepare(
+            "SELECT path, size, mtime, media_kind, audio_vec, vision_tokens FROM files WHERE path >= ?1 AND path < ?2",
+        )?;
+        stmt.query(params![lo, hi])?
+    } else {
+        stmt = db
+            .prepare("SELECT path, size, mtime, media_kind, audio_vec, vision_tokens FROM files")?;
+        stmt.query([])?
+    };
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let media_kind: i64 = row.get(3)?;
+        let kind = MediaKind::from_db(media_kind)?;
+        files.insert(
+            path,
+            ScopeFileRecord {
+                size: row.get(1)?,
+                mtime: row.get(2)?,
+                kind,
+                encoded_as: EncodedAs {
+                    media_kind,
+                    soundtrack: Soundtrack::from_db(row.get(4)?),
+                    vision_tokens: row.get(5)?,
+                },
+            },
+        );
+    }
+    Ok(files)
+}
+
+pub(super) fn index_scope_inventory(
+    db: &Connection,
+    root: &Path,
+    scope: &Path,
+    ffmpeg_stamp: Option<(u64, i64)>,
+) -> Result<ScopeIndexInventory> {
+    let bounds = scope_bounds(root, scope)?;
+    let files = query_scope_files(db, bounds.as_ref())?;
+    let mut text_docs = HashMap::new();
+    let mut failed_files = HashMap::new();
+    let mut metadata_checked = HashMap::new();
+    if db.table_exists(None, "text_docs")? {
+        let mut stmt;
+        let mut rows = if let Some((lo, hi)) = &bounds {
+            stmt = db.prepare(
+                "SELECT path, size, mtime, media_kind FROM text_docs WHERE path >= ?1 AND path < ?2",
+            )?;
+            stmt.query(params![lo, hi])?
+        } else {
+            stmt = db.prepare("SELECT path, size, mtime, media_kind FROM text_docs")?;
+            stmt.query([])?
+        };
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            let mtime: i64 = row.get(2)?;
+            let kind = MediaKind::from_db(row.get(3)?)?;
+            text_docs.insert(path, (size, mtime, kind));
+        }
+    }
+    if db.table_exists(None, "failed_files")? {
+        let video_ver = failure_version(MediaKind::Video, ffmpeg_stamp);
+        let mut stmt;
+        let mut rows = if let Some((lo, hi)) = &bounds {
+            stmt = db.prepare(
+                "SELECT path, size, mtime FROM failed_files
+                 WHERE path >= ?1 AND path < ?2
+                   AND ((media_kind != ?3 AND app_version = ?4)
+                        OR (media_kind = ?3 AND app_version = ?5))",
+            )?;
+            stmt.query(params![
+                lo,
+                hi,
+                MediaKind::Video as i64,
+                APP_VERSION,
+                video_ver
+            ])?
+        } else {
+            stmt = db.prepare(
+                "SELECT path, size, mtime FROM failed_files
+                 WHERE (media_kind != ?1 AND app_version = ?2)
+                    OR (media_kind = ?1 AND app_version = ?3)",
+            )?;
+            stmt.query(params![MediaKind::Video as i64, APP_VERSION, video_ver])?
+        };
+        while let Some(row) = rows.next()? {
+            failed_files.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        }
+    }
+    if db.table_exists(None, "media_metadata_checked")? {
+        let mut stmt;
+        let mut rows = if let Some((lo, hi)) = &bounds {
+            stmt = db.prepare(
+                "SELECT path, size, mtime FROM media_metadata_checked WHERE path >= ?1 AND path < ?2",
+            )?;
+            stmt.query(params![lo, hi])?
+        } else {
+            stmt = db.prepare("SELECT path, size, mtime FROM media_metadata_checked")?;
+            stmt.query([])?
+        };
+        while let Some(row) = rows.next()? {
+            metadata_checked.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        }
+    }
+    Ok(ScopeIndexInventory {
+        files,
+        text_docs,
+        failed_files,
+        metadata_checked,
+    })
 }
 
 /// Opens `root`'s index to read it, unless there is none, or none of this
@@ -1573,7 +2053,7 @@ fn meta_matches(db: &Connection, profile: ModelProfile) -> Result<bool> {
     Ok(true)
 }
 
-fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
+pub(super) fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
     let relative = scope
         .strip_prefix(root)?
         .to_str()
@@ -2931,5 +3411,79 @@ mod library_tests {
             )
             .unwrap();
         assert_eq!(count_after, 0);
+    }
+
+    #[test]
+    fn temp_snapshot_retries_when_wal_disappears_mid_copy() {
+        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(folder.path()).unwrap();
+        let profile = ModelProfile::BalancedQ8;
+        let note = root.join("note.txt");
+        let body = "checkpointed when last connection closes";
+        fs::write(&note, body).unwrap();
+
+        let mut writer = Some(Index::open(store.path(), profile, &root).unwrap());
+        let meta = fs::symlink_metadata(&note).unwrap();
+        let mtime = stamp(&meta).unwrap();
+        writer
+            .as_mut()
+            .unwrap()
+            .upsert_text_for_test("note.txt", i64::try_from(body.len()).unwrap(), mtime, body)
+            .unwrap();
+
+        let db_path = index_path(store.path(), profile, &root);
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        assert!(wal_path.exists());
+
+        let mut hook_runs = 0usize;
+        let snapshot = open_temp_snapshot_inner(&db_path, || {
+            hook_runs += 1;
+            drop(writer.take());
+        })
+        .unwrap();
+        assert_eq!(hook_runs, 1);
+        assert!(!wal_path.exists());
+        let inventory = index_scope_inventory(&snapshot, &root, &root, None).unwrap();
+        assert!(inventory.text_docs.contains_key("note.txt"));
+    }
+
+    #[test]
+    fn scope_inventory_excludes_expired_app_and_ffmpeg_failures() {
+        let store = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(folder.path()).unwrap();
+        let profile = ModelProfile::BalancedQ8;
+        let bad_img = root.join("corrupt.png");
+        let old_img = root.join("legacy.png");
+        let bad_vid = root.join("clip.mp4");
+        fs::write(&bad_img, b"not-a-png").unwrap();
+        fs::write(&old_img, b"not-a-png").unwrap();
+        fs::write(&bad_vid, b"not-an-mp4").unwrap();
+
+        let db = Index::open(store.path(), profile, &root).unwrap();
+        db.record_failure(&bad_img, MediaKind::Image, "Corrupt image", None)
+            .unwrap();
+        db.record_failure(&old_img, MediaKind::Image, "Old failure", None)
+            .unwrap();
+        db.record_failure(&bad_vid, MediaKind::Video, "Needs ffmpeg", None)
+            .unwrap();
+        db.db
+            .execute(
+                "UPDATE failed_files SET app_version = '0.0.1' WHERE path = 'legacy.png'",
+                [],
+            )
+            .unwrap();
+
+        let without_ffmpeg = index_scope_inventory(&db.db, &root, &root, None).unwrap();
+        assert!(without_ffmpeg.failed_files.contains_key("corrupt.png"));
+        assert!(!without_ffmpeg.failed_files.contains_key("legacy.png"));
+        assert!(without_ffmpeg.failed_files.contains_key("clip.mp4"));
+
+        let with_ffmpeg =
+            index_scope_inventory(&db.db, &root, &root, Some((1024, 1_700_000_000))).unwrap();
+        assert!(with_ffmpeg.failed_files.contains_key("corrupt.png"));
+        assert!(!with_ffmpeg.failed_files.contains_key("legacy.png"));
+        assert!(!with_ffmpeg.failed_files.contains_key("clip.mp4"));
     }
 }

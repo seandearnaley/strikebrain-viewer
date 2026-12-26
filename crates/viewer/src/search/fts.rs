@@ -815,7 +815,7 @@ pub(crate) fn query_disk(
     query_connection(&db, root, scope, search, allowed)
 }
 
-fn query_connection(
+pub(super) fn query_connection(
     db: &Connection,
     root: &Path,
     scope: &Path,
