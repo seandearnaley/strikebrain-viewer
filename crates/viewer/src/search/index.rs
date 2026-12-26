@@ -1561,37 +1561,101 @@ pub(super) fn open_cli_reader(
     Ok(readable.then_some(db))
 }
 
+pub(super) struct DiscoveredIndexes {
+    pub roots: Vec<(PathBuf, ReadOnlyDb)>,
+    pub failures: Vec<String>,
+}
+
 pub(super) fn open_indexed_roots_read_only(
     base: &Path,
     profile: ModelProfile,
-) -> Result<Vec<(PathBuf, ReadOnlyDb)>> {
+) -> DiscoveredIndexes {
+    let mut out = DiscoveredIndexes {
+        roots: Vec::new(),
+        failures: Vec::new(),
+    };
     let dir = index_dir(base, profile);
-    if !dir.try_exists()? {
-        return Ok(Vec::new());
+    match dir.try_exists() {
+        Ok(false) => return out,
+        Ok(true) => {}
+        Err(err) => {
+            out.failures.push(format!(
+                "{}: could not inspect index directory ({err})",
+                dir.display()
+            ));
+            return out;
+        }
     }
-    let mut roots = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            out.failures.push(format!(
+                "{}: could not read index directory ({err})",
+                dir.display()
+            ));
+            return out;
+        }
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(err) => {
+                out.failures.push(format!(
+                    "{}: could not list index entry ({err})",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
         if path.extension().is_none_or(|ext| ext != "sqlite") {
             continue;
         }
-        let Ok(db) = open_temp_snapshot(&path) else {
-            continue;
+        let db = match open_temp_snapshot(&path) {
+            Ok(db) => db,
+            Err(err) => {
+                out.failures
+                    .push(format!("{}: could not open index ({err})", path.display()));
+                continue;
+            }
         };
-        if !db.table_exists(None, "files").unwrap_or(false)
-            || !meta_matches(&db, profile).unwrap_or(false)
-        {
-            continue;
+        match (
+            db.table_exists(None, "files"),
+            db.table_exists(None, "index_meta"),
+        ) {
+            (Ok(true), Ok(true)) => match meta_matches(&db, profile) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    out.failures.push(format!(
+                        "{}: could not validate index ({err})",
+                        path.display()
+                    ));
+                    continue;
+                }
+            },
+            (Ok(_), Ok(_)) => continue,
+            (Err(err), _) | (_, Err(err)) => {
+                out.failures.push(format!(
+                    "{}: could not validate index ({err})",
+                    path.display()
+                ));
+                continue;
+            }
         }
-        if let Ok(name) = db.query_row("SELECT name FROM source LIMIT 1", [], |row| {
+        match db.query_row("SELECT name FROM source LIMIT 1", [], |row| {
             row.get::<_, String>(0)
-        }) && !name.is_empty()
-        {
-            roots.push((PathBuf::from(name), db));
+        }) {
+            Ok(name) if !name.is_empty() => out.roots.push((PathBuf::from(name), db)),
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(err) => out.failures.push(format!(
+                "{}: could not read index root ({err})",
+                path.display()
+            )),
         }
     }
-    roots.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(roots)
+    out.roots.sort_by(|a, b| a.0.cmp(&b.0));
+    out.failures.sort();
+    out
 }
 
 fn scope_bounds(root: &Path, scope: &Path) -> Result<Option<(String, String)>> {

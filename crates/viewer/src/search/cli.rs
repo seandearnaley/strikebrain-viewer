@@ -367,8 +367,9 @@ where
         check_policy,
         policies: saved.map_or(&empty_policies, |s| &s.folder_index_policies),
     };
-    let (targets, mut preopened) = resolve_target_folders(args, store, profile, saved);
     let mut warnings = Vec::new();
+    let (targets, mut preopened, had_discovery_failures) =
+        resolve_target_folders(args, store, profile, saved, &mut warnings);
     let (folder_reports, inspected) =
         collect_inspected_scopes(targets, &mut preopened, &runtime, &mut warnings);
 
@@ -417,7 +418,8 @@ where
     };
     let results = fuse_cli_results(signals, &fusion);
 
-    let up_to_date = !folder_reports.is_empty()
+    let up_to_date = !had_discovery_failures
+        && !folder_reports.is_empty()
         && folder_reports
             .iter()
             .all(|f| f.status == FolderStatus::Indexed && f.unreadable_entries == 0);
@@ -495,8 +497,10 @@ fn resolve_target_folders(
     store: Option<&Path>,
     profile: ModelProfile,
     saved: Option<&Saved>,
-) -> (Vec<PathBuf>, HashMap<PathBuf, index::ReadOnlyDb>) {
+    warnings: &mut Vec<String>,
+) -> (Vec<PathBuf>, HashMap<PathBuf, index::ReadOnlyDb>, bool) {
     let mut preopened = HashMap::new();
+    let mut had_discovery_failures = false;
     let raw: Vec<PathBuf> = if !args.folders.is_empty() {
         args.folders.clone()
     } else if let Some(saved) = saved
@@ -504,8 +508,11 @@ fn resolve_target_folders(
     {
         saved.view.folders.iter().map(|f| f.path.clone()).collect()
     } else if let Some(store) = store {
+        let discovered = index::open_indexed_roots_read_only(store, profile);
+        had_discovery_failures = !discovered.failures.is_empty();
+        warnings.extend(discovered.failures);
         let mut paths = Vec::new();
-        for (root, db) in index::open_indexed_roots_read_only(store, profile).unwrap_or_default() {
+        for (root, db) in discovered.roots {
             let resolved = resolve(&root);
             preopened.entry(resolved.clone()).or_insert(db);
             paths.push(resolved);
@@ -522,7 +529,7 @@ fn resolve_target_folders(
             deduped.push(resolved);
         }
     }
-    (deduped, preopened)
+    (deduped, preopened, had_discovery_failures)
 }
 
 enum TargetOutcome {
@@ -2275,5 +2282,70 @@ mod tests {
         assert_eq!(detailed.folders[0].modified_files, 1);
         assert_eq!(detailed.results.len(), 1);
         assert!(detailed.results[0].stale);
+    }
+
+    #[test]
+    fn corrupt_index_during_discovery_surfaces_warning_and_marks_not_up_to_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("healthy");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+
+        let pic = root.join("sneakers.jpg");
+        fs::write(&pic, b"\xff\xd8\xff\xe0healthy").unwrap();
+        seed_vectors_for_test(&store, &root, &[(&pic, unit_vec(0), Vec::new())]).unwrap();
+
+        let profile = crate::search::resolve_profile(Some(&store), None);
+        let healthy_db = crate::search::index::index_path(&store, profile, &root);
+        let index_dir = healthy_db.parent().unwrap();
+
+        let incompatible = index_dir.join("legacy-schema.sqlite");
+        let legacy_conn = rusqlite::Connection::open(&incompatible).unwrap();
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE files(path TEXT PRIMARY KEY);
+                 CREATE TABLE index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO index_meta(key, value) VALUES('schema_version', '2');",
+            )
+            .unwrap();
+        drop(legacy_conn);
+
+        let args = CliSearchArgs {
+            folders: Vec::new(),
+            kind: KindFilter::All,
+            mode: SearchMode::Exact,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "sneakers".to_owned(),
+        };
+        let (with_legacy, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(with_legacy.up_to_date);
+        assert_eq!(with_legacy.warnings.len(), 0);
+        assert_eq!(with_legacy.results.len(), 1);
+
+        let corrupt = index_dir.join("broken.sqlite");
+        fs::write(&corrupt, b"not a valid sqlite database").unwrap();
+        let (with_corrupt, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!with_corrupt.up_to_date);
+        assert_eq!(with_corrupt.results.len(), 1);
+        assert!(
+            with_corrupt
+                .warnings
+                .iter()
+                .any(|w| w.contains("broken.sqlite"))
+        );
+        assert!(
+            !with_corrupt
+                .warnings
+                .iter()
+                .any(|w| w.contains("legacy-schema.sqlite"))
+        );
     }
 }
