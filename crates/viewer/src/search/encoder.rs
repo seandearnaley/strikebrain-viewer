@@ -29,6 +29,7 @@ use super::pack::{ComputeMode, SearchSettings};
 use super::results::{MediaKind, SegmentSpan};
 use crate::audio::decode::AudioMetadata;
 use crate::audio::resample::{AudioWindow, decode_mono_16k_from_file, window_pcm_16k};
+use crate::stage::color::SrgbConverter;
 use crate::stage::heif;
 use crate::stage::load::{IMAGE_LIMIT, TEXT_LIMIT, open_regular};
 use crate::stage::picture::{THUMBNAIL_PIXEL_BYTES, decode_within, scales_within_limits};
@@ -287,24 +288,36 @@ fn decode_oriented_rgb_bytes(bytes: &[u8], max_soft_tokens: usize) -> Result<Rgb
     let format = image::guess_format(bytes).context("Identify image format")?;
     let mut decoder = ImageReader::with_format(Cursor::new(bytes), format).into_decoder()?;
     let orientation = decoder.orientation()?;
+    let icc = decoder.icc_profile().ok().flatten();
 
     if format == ImageFormat::Jpeg
-        && let Some(rgb) = decode_jpeg_fast(bytes, max_soft_tokens, orientation)
+        && let Some(rgb) = decode_jpeg_fast(bytes, max_soft_tokens, orientation, icc.as_deref())
     {
         return Ok(rgb);
     }
 
-    let image = decode_within(decoder, THUMBNAIL_PIXEL_BYTES)?;
+    let mut image = decode_within(decoder, THUMBNAIL_PIXEL_BYTES)?;
     let (orig_w, orig_h) = (image.width(), image.height());
     ensure!(orig_w > 0 && orig_h > 0, "Empty image dimensions");
+    let converter = SrgbConverter::from_icc(icc.as_deref());
+    let convert_before_rgb8 = !matches!(
+        image,
+        DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_)
+    );
+    if convert_before_rgb8 && converter.is_active() {
+        converter.convert_dynamic(&mut image);
+    }
     let rgb = image.into_rgb8();
-    let scaled =
+    let mut scaled =
         if let Some((dst_w, dst_h)) = downscale_size_for_budget(orig_w, orig_h, max_soft_tokens) {
             let raw = resize_rgb_pixels(orig_w, orig_h, rgb.as_raw(), dst_w, dst_h)?;
             RgbImage::from_raw(dst_w, dst_h, raw).context("Build resized RGB image")?
         } else {
             rgb
         };
+    if !convert_before_rgb8 {
+        converter.convert_rgb8(&mut scaled);
+    }
     let mut oriented = DynamicImage::ImageRgb8(scaled);
     oriented.apply_orientation(orientation);
     Ok(oriented.into_rgb8())
@@ -325,6 +338,7 @@ fn decode_jpeg_fast(
     bytes: &[u8],
     max_soft_tokens: usize,
     orientation: Orientation,
+    icc: Option<&[u8]>,
 ) -> Option<RgbImage> {
     let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
     dec.set_max_decoding_buffer_size(MAX_DECODE_BUFFER_BYTES);
@@ -352,34 +366,45 @@ fn decode_jpeg_fast(
     let decoded = dec.decode().ok()?;
     let out = dec.info()?;
     let (dec_w, dec_h) = (u32::from(out.width), u32::from(out.height));
+    let icc_fallback = if icc.is_none() {
+        dec.icc_profile()
+    } else {
+        None
+    };
+    let converter = SrgbConverter::from_icc(icc.or(icc_fallback.as_deref()));
 
-    let rgb = match out.pixel_format {
+    let mut image = match out.pixel_format {
         jpeg_decoder::PixelFormat::RGB24 => {
-            if let Some((dst_w, dst_h)) = target
+            let rgb = if let Some((dst_w, dst_h)) = target
                 && (dec_w != dst_w || dec_h != dst_h)
             {
                 let pixels = resize_rgb_pixels(dec_w, dec_h, &decoded, dst_w, dst_h).ok()?;
                 RgbImage::from_raw(dst_w, dst_h, pixels)?
             } else {
                 RgbImage::from_raw(dec_w, dec_h, decoded)?
-            }
+            };
+            DynamicImage::ImageRgb8(rgb)
         }
         jpeg_decoder::PixelFormat::L8 => {
-            let gray = GrayImage::from_raw(dec_w, dec_h, decoded)?;
-            let rgb = DynamicImage::ImageLuma8(gray).into_rgb8();
-            if let Some((dst_w, dst_h)) = target
+            let mut gray = DynamicImage::ImageLuma8(GrayImage::from_raw(dec_w, dec_h, decoded)?);
+            converter.convert_dynamic(&mut gray);
+            let rgb = gray.into_rgb8();
+            let scaled = if let Some((dst_w, dst_h)) = target
                 && (dec_w != dst_w || dec_h != dst_h)
             {
                 let pixels = resize_rgb_pixels(dec_w, dec_h, rgb.as_raw(), dst_w, dst_h).ok()?;
                 RgbImage::from_raw(dst_w, dst_h, pixels)?
             } else {
                 rgb
-            }
+            };
+            DynamicImage::ImageRgb8(scaled)
         }
         _ => return None,
     };
 
-    let mut image = DynamicImage::ImageRgb8(rgb);
+    if matches!(out.pixel_format, jpeg_decoder::PixelFormat::RGB24) {
+        converter.convert_dynamic(&mut image);
+    }
     image.apply_orientation(orientation);
     Some(image.into_rgb8())
 }

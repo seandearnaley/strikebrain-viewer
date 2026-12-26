@@ -29,9 +29,11 @@ use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer
 use gpui_kit::{DevicePixels, RenderImage, SharedString, SvgRenderer, SvgSize, size};
 use image::metadata::Orientation;
 use image::{
-    DynamicImage, GrayImage, ImageDecoder as _, ImageFormat, ImageReader, RgbImage, RgbaImage,
+    DynamicImage, GrayAlphaImage, GrayImage, ImageDecoder as _, ImageFormat, ImageReader, RgbImage,
+    RgbaImage,
 };
 
+use super::super::color::SrgbConverter;
 use super::super::heif;
 use super::super::load::{Stamp, TEXT_LIMIT, image_limit, open_regular, read_picture};
 use super::super::picture::{
@@ -417,6 +419,7 @@ fn raster(bytes: &[u8], format: ImageFormat, target_box: (u32, u32)) -> Option<R
         .into_decoder()
         .ok()?;
     let orientation = decoder.orientation().ok()?;
+    let icc = decoder.icc_profile().ok().flatten();
     let quarter = matches!(
         orientation,
         Orientation::Rotate90
@@ -431,15 +434,26 @@ fn raster(bytes: &[u8], format: ImageFormat, target_box: (u32, u32)) -> Option<R
     };
 
     if format == ImageFormat::Jpeg
-        && let Some(thumb) = decode_jpeg_fast(bytes, pre_turn_box, orientation)
+        && let Some(thumb) = decode_jpeg_fast(bytes, pre_turn_box, orientation, icc.as_deref())
     {
         return Some(thumb);
     }
 
-    let image = decode_within(decoder, THUMBNAIL_PIXEL_BYTES).ok()?;
+    let mut image = decode_within(decoder, THUMBNAIL_PIXEL_BYTES).ok()?;
     let (orig_w, orig_h) = (image.width(), image.height());
     if orig_w == 0 || orig_h == 0 {
         return None;
+    }
+    let converter = SrgbConverter::from_icc(icc.as_deref());
+    let is_16bit = matches!(
+        image,
+        DynamicImage::ImageRgb16(_)
+            | DynamicImage::ImageRgba16(_)
+            | DynamicImage::ImageLuma16(_)
+            | DynamicImage::ImageLumaA16(_)
+    );
+    if is_16bit && converter.is_active() {
+        converter.convert_dynamic(&mut image);
     }
     let whole = orig_w <= pre_turn_box.0 && orig_h <= pre_turn_box.1;
     let mut image = if whole {
@@ -447,6 +461,9 @@ fn raster(bytes: &[u8], format: ImageFormat, target_box: (u32, u32)) -> Option<R
     } else {
         fast_downscale(image, pre_turn_box)?
     };
+    if !is_16bit {
+        converter.convert_dynamic(&mut image);
+    }
     image.apply_orientation(orientation);
     dynamic_to_bgra(image, whole)
 }
@@ -458,6 +475,7 @@ fn decode_jpeg_fast(
     bytes: &[u8],
     pre_turn_box: (u32, u32),
     orientation: Orientation,
+    icc: Option<&[u8]>,
 ) -> Option<RenderedThumb> {
     let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
     dec.set_max_decoding_buffer_size(MAX_DECODE_BUFFER_BYTES);
@@ -490,6 +508,12 @@ fn decode_jpeg_fast(
     let decoded = dec.decode().ok()?;
     let out = dec.info()?;
     let (dec_w, dec_h) = (u32::from(out.width), u32::from(out.height));
+    let icc_fallback = if icc.is_none() {
+        dec.icc_profile()
+    } else {
+        None
+    };
+    let converter = SrgbConverter::from_icc(icc.or(icc_fallback.as_deref()));
 
     let mut image = match out.pixel_format {
         jpeg_decoder::PixelFormat::RGB24 => {
@@ -510,6 +534,7 @@ fn decode_jpeg_fast(
         }
         _ => return None,
     };
+    converter.convert_dynamic(&mut image);
     image.apply_orientation(orientation);
     dynamic_to_bgra(image, whole)
 }
@@ -517,18 +542,49 @@ fn decode_jpeg_fast(
 fn fast_downscale(image: DynamicImage, fit: (u32, u32)) -> Option<DynamicImage> {
     let (orig_w, orig_h) = (image.width(), image.height());
     let (dst_w, dst_h) = disk_cache::fit_dimensions(orig_w, orig_h, fit);
-    if image.color().has_alpha() {
-        let rgba = image.into_rgba8().into_raw();
-        let resized = resize_pixels(orig_w, orig_h, rgba, dst_w, dst_h, PixelType::U8x4, true)?;
-        Some(DynamicImage::ImageRgba8(RgbaImage::from_raw(
-            dst_w, dst_h, resized,
-        )?))
-    } else {
-        let rgb = image.into_rgb8().into_raw();
-        let resized = resize_pixels(orig_w, orig_h, rgb, dst_w, dst_h, PixelType::U8x3, false)?;
-        Some(DynamicImage::ImageRgb8(RgbImage::from_raw(
-            dst_w, dst_h, resized,
-        )?))
+    match image {
+        DynamicImage::ImageLuma8(gray) => {
+            let resized = resize_pixels(
+                orig_w,
+                orig_h,
+                gray.into_raw(),
+                dst_w,
+                dst_h,
+                PixelType::U8,
+                false,
+            )?;
+            Some(DynamicImage::ImageLuma8(GrayImage::from_raw(
+                dst_w, dst_h, resized,
+            )?))
+        }
+        DynamicImage::ImageLumaA8(gray_a) => {
+            let resized = resize_pixels(
+                orig_w,
+                orig_h,
+                gray_a.into_raw(),
+                dst_w,
+                dst_h,
+                PixelType::U8x2,
+                true,
+            )?;
+            Some(DynamicImage::ImageLumaA8(GrayAlphaImage::from_raw(
+                dst_w, dst_h, resized,
+            )?))
+        }
+        other if other.color().has_alpha() => {
+            let rgba = other.into_rgba8().into_raw();
+            let resized = resize_pixels(orig_w, orig_h, rgba, dst_w, dst_h, PixelType::U8x4, true)?;
+            Some(DynamicImage::ImageRgba8(RgbaImage::from_raw(
+                dst_w, dst_h, resized,
+            )?))
+        }
+        other => {
+            let rgb = other.into_rgb8().into_raw();
+            let resized = resize_pixels(orig_w, orig_h, rgb, dst_w, dst_h, PixelType::U8x3, false)?;
+            Some(DynamicImage::ImageRgb8(RgbImage::from_raw(
+                dst_w, dst_h, resized,
+            )?))
+        }
     }
 }
 
@@ -1124,5 +1180,99 @@ mod tests {
             &stop,
         );
         assert_eq!(picture(&updated), ((100, 200), false));
+    }
+
+    #[gpui_kit::test]
+    fn gallery_thumbnails_agree_with_stage_on_icc_profiles(cx: &mut TestAppContext) {
+        use crate::stage::color::tests::{display_p3_icc, jpeg_with_icc, png_with_icc};
+        let svg = svg(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let p3 = display_p3_icc();
+        let red_p3 = image::RgbImage::from_pixel(320, 240, image::Rgb([234, 51, 35]));
+
+        let jpg_path = write(dir.path(), "p3.jpg", &jpeg_with_icc(&red_p3, Some(&p3)));
+        let png_path = write(
+            dir.path(),
+            "p3.png",
+            &png_with_icc(&image::DynamicImage::ImageRgb8(red_p3.clone()), Some(&p3)),
+        );
+        let raw_path = write(
+            dir.path(),
+            "p3.nef",
+            &raw::fixtures::nikon(
+                &jpeg_with_icc(&red_p3, Some(&p3)),
+                &jpeg_with_icc(
+                    &image::RgbImage::from_pixel(32, 24, image::Rgb([234, 51, 35])),
+                    Some(&p3),
+                ),
+            ),
+        );
+
+        for (path, name) in [
+            (&jpg_path, "p3.jpg"),
+            (&png_path, "p3.png"),
+            (&raw_path, "p3.nef"),
+        ] {
+            let Read::Image { image: thumb, .. } = read(path, name, None, (128, 128), &svg) else {
+                panic!("expected thumbnail for {name}");
+            };
+            let stage = crate::stage::picture::read(path, &svg).unwrap();
+            let thumb_px = &thumb.as_bytes(0).unwrap()[..4];
+            let stage_px = &stage.image.as_bytes(0).unwrap()[..4];
+            for c in 0..3 {
+                assert!(
+                    thumb_px[c].abs_diff(stage_px[c]) <= 4,
+                    "{name}: thumb {thumb_px:?} vs stage {stage_px:?}"
+                );
+            }
+            assert!(
+                thumb_px[2] >= 248 && thumb_px[1] <= 16 && thumb_px[0] <= 16,
+                "{name}: {thumb_px:?}"
+            );
+        }
+
+        let linear_gray = moxcms::ColorProfile::new_gray_with_gamma(1.0)
+            .encode()
+            .unwrap();
+        let luma_path = write(
+            dir.path(),
+            "gray_linear.png",
+            &png_with_icc(
+                &image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(
+                    320,
+                    240,
+                    image::Luma([128]),
+                )),
+                Some(&linear_gray),
+            ),
+        );
+        let luma_a_path = write(
+            dir.path(),
+            "gray_alpha_linear.png",
+            &png_with_icc(
+                &image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_pixel(
+                    320,
+                    240,
+                    image::LumaA([128, 200]),
+                )),
+                Some(&linear_gray),
+            ),
+        );
+        for (path, name, expected_alpha) in [
+            (&luma_path, "gray_linear.png", 255_u8),
+            (&luma_a_path, "gray_alpha_linear.png", 200_u8),
+        ] {
+            let Read::Image { image: thumb, .. } = read(path, name, None, (128, 128), &svg) else {
+                panic!("expected grayscale thumbnail for {name}");
+            };
+            let stage = crate::stage::picture::read(path, &svg).unwrap();
+            let thumb_px = &thumb.as_bytes(0).unwrap()[..4];
+            let stage_px = &stage.image.as_bytes(0).unwrap()[..4];
+            assert_eq!(thumb_px[3], expected_alpha, "{name}: alpha");
+            assert!(
+                (180..=195).contains(&thumb_px[0]) && thumb_px[0].abs_diff(stage_px[0]) <= 2,
+                "{name}: thumb {thumb_px:?} vs stage {stage_px:?}"
+            );
+        }
     }
 }

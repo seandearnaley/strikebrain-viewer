@@ -59,6 +59,9 @@ heifer = { version = "1.7.0", default-features = false, features = ["avif", "hei
 # Fast DCT-scaled JPEG decoding and SIMD downscaling for gallery thumbnails.
 jpeg-decoder = { version = "0.3.2", default-features = false }
 fast_image_resize = "6.2.0"
+# Embedded ICC colour profile conversion to sRGB. Already built by `image` and
+# `hayro-interpret`, so listing it adds no crate.
+moxcms = { version = "0.8.2", features = ["in_place"] }
 # PDF pages, drawn only in the helper process (`src/pdf`). Pure Rust with
 # `unsafe_code` forbidden, where the usual renderer, PDFium, is C++ and ships
 # as a library of its own.

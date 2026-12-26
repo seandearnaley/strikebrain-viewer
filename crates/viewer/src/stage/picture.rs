@@ -2,8 +2,8 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{bail, ensure};
-use gpui_kit::{DevicePixels, Image, ImageCacheError, RenderImage, Size, SvgRenderer};
+use anyhow::ensure;
+use gpui_kit::{DevicePixels, ImageCacheError, RenderImage, Size, SvgRenderer};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::error::{DecodingError, ImageFormatHint, LimitError, LimitErrorKind};
@@ -13,6 +13,7 @@ use image::{
 };
 use roxmltree::{Document, ParsingOptions};
 
+use super::color::SrgbConverter;
 use super::{heif, load::read_whole_picture};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -62,45 +63,33 @@ impl Picture {
 
 pub(crate) fn read(path: &Path, svg: &SvgRenderer) -> Decoded {
     let (_, bytes) = read_whole_picture(path)?;
-    decode(bytes, svg)
+    decode(&bytes, svg)
 }
 
-pub(crate) fn decode(bytes: Vec<u8>, svg: &SvgRenderer) -> Decoded {
-    if heif::is_heif(&bytes) {
-        let still = Frame::new(bgra(heif::decode(&bytes, STAGE_PIXEL_BYTES)?));
+pub(crate) fn decode(bytes: &[u8], svg: &SvgRenderer) -> Decoded {
+    if heif::is_heif(bytes) {
+        let still = Frame::new(bgra(heif::decode(bytes, STAGE_PIXEL_BYTES)?));
         return Ok(Picture {
             image: Arc::new(RenderImage::new(vec![still])),
             vector: false,
         });
     }
-    let Ok(format) = image::guess_format(&bytes) else {
-        check_svg(&bytes)?;
+    let Ok(format) = image::guess_format(bytes) else {
+        check_svg(bytes)?;
         return Ok(Picture {
-            image: svg.render_single_frame(&bytes, 1.)?,
+            image: svg.render_single_frame(bytes, 1.)?,
             vector: true,
         });
     };
-    let image = if let Some(frames) = animated(&bytes, format, STAGE_PIXEL_BYTES)? {
+    let image = if let Some(frames) = animated(bytes, format, STAGE_PIXEL_BYTES)? {
         Arc::new(RenderImage::new(frames))
     } else {
-        ensure_within(&decoder(&bytes, format)?, STAGE_PIXEL_BYTES)?;
-        Image::from_bytes(as_gpui_names(format)?, bytes).to_image_data(svg.clone())?
+        let image = decode_stage_still(bytes, format, STAGE_PIXEL_BYTES)?;
+        Arc::new(RenderImage::new(vec![Frame::new(dynamic_to_bgra(image))]))
     };
     Ok(Picture {
         image,
         vector: false,
-    })
-}
-
-fn as_gpui_names(format: ImageFormat) -> anyhow::Result<gpui_kit::ImageFormat> {
-    Ok(match format {
-        ImageFormat::Png => gpui_kit::ImageFormat::Png,
-        ImageFormat::Jpeg => gpui_kit::ImageFormat::Jpeg,
-        ImageFormat::WebP => gpui_kit::ImageFormat::Webp,
-        ImageFormat::Bmp => gpui_kit::ImageFormat::Bmp,
-        ImageFormat::Tiff => gpui_kit::ImageFormat::Tiff,
-        ImageFormat::Ico => gpui_kit::ImageFormat::Ico,
-        other => bail!("No decoder for {other:?}"),
     })
 }
 
@@ -115,11 +104,24 @@ pub(crate) fn decode_whole(bytes: &[u8], limit: u64) -> anyhow::Result<DynamicIm
     Ok(decode_upright(bytes, image::guess_format(bytes)?, limit)?)
 }
 
+fn decode_stage_still(bytes: &[u8], format: ImageFormat, limit: u64) -> ImageResult<DynamicImage> {
+    let mut decoder = decoder(bytes, format)?;
+    ensure_within(&decoder, limit)?;
+    let orientation = decoder.orientation()?;
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    SrgbConverter::from_icc(icc.as_deref()).convert_dynamic(&mut image);
+    Ok(image)
+}
+
 fn decode_upright(bytes: &[u8], format: ImageFormat, limit: u64) -> ImageResult<DynamicImage> {
     let mut decoder = decoder(bytes, format)?;
     let orientation = decoder.orientation()?;
+    let icc = decoder.icc_profile().ok().flatten();
     let mut image = decode_within(decoder, limit)?;
     image.apply_orientation(orientation);
+    SrgbConverter::from_icc(icc.as_deref()).convert_dynamic(&mut image);
     Ok(image)
 }
 
@@ -167,14 +169,21 @@ fn no_frames() -> ImageError {
 
 fn animated(bytes: &[u8], format: ImageFormat, limit: u64) -> ImageResult<Option<Vec<Frame>>> {
     match format {
-        ImageFormat::Gif => frames(GifDecoder::new(Cursor::new(bytes))?, limit).map(Some),
+        ImageFormat::Gif => frames(
+            GifDecoder::new(Cursor::new(bytes))?,
+            limit,
+            &SrgbConverter::default(),
+        )
+        .map(Some),
         ImageFormat::WebP => {
             let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
             if !decoder.has_animation() {
                 return Ok(None);
             }
+            let converter =
+                SrgbConverter::from_icc(decoder.icc_profile().ok().flatten().as_deref());
             decoder.set_background_color(Rgba([0; 4]))?;
-            frames(decoder, limit).map(Some)
+            frames(decoder, limit, &converter).map(Some)
         }
         _ => Ok(None),
     }
@@ -183,6 +192,7 @@ fn animated(bytes: &[u8], format: ImageFormat, limit: u64) -> ImageResult<Option
 fn frames<'a>(
     mut decoder: impl ImageDecoder + AnimationDecoder<'a>,
     limit: u64,
+    converter: &SrgbConverter,
 ) -> ImageResult<Vec<Frame>> {
     ensure_within(&decoder, limit)?;
     let each = pixel_bytes(&decoder);
@@ -200,12 +210,38 @@ fn frames<'a>(
         };
         room = room.checked_sub(each).ok_or_else(over_the_limit)?;
         let delay = frame.delay();
-        frames.push(Frame::from_parts(bgra(frame.into_buffer()), 0, 0, delay));
+        let mut buffer = frame.into_buffer();
+        converter.convert_rgba8(&mut buffer);
+        frames.push(Frame::from_parts(bgra(buffer), 0, 0, delay));
     }
     if frames.is_empty() {
         return Err(no_frames());
     }
     Ok(frames)
+}
+
+fn dynamic_to_bgra(image: DynamicImage) -> RgbaImage {
+    match image {
+        DynamicImage::ImageRgb8(rgb) => {
+            let (width, height) = rgb.dimensions();
+            let raw = rgb.into_raw();
+            let mut out = Vec::with_capacity(raw.len() / 3 * 4);
+            for px in raw.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+            RgbaImage::from_raw(width, height, out).expect("BGRA8 buffer matches image dimensions")
+        }
+        DynamicImage::ImageLuma8(gray) => {
+            let (width, height) = gray.dimensions();
+            let raw = gray.into_raw();
+            let mut out = Vec::with_capacity(raw.len() * 4);
+            for y in raw {
+                out.extend_from_slice(&[y, y, y, 255]);
+            }
+            RgbaImage::from_raw(width, height, out).expect("BGRA8 buffer matches image dimensions")
+        }
+        other => bgra(other.into_rgba8()),
+    }
 }
 
 fn bgra(mut image: RgbaImage) -> RgbaImage {
@@ -458,8 +494,48 @@ mod tests {
         let (_, linked) = fixtures::svgs_linked_to(&target).swap_remove(0);
         let data = fixtures::data_url("image/svg+xml", &linked);
         let outer = fixtures::svg_of(&format!(r#"<image width="8" height="8" href="{data}"/>"#));
-        let drawn = decode(outer.into_bytes(), &svg).unwrap();
+        let drawn = decode(outer.as_bytes(), &svg).unwrap();
         assert!(!fixtures::has_red(&drawn.image));
+    }
+
+    #[gpui_kit::test]
+    fn embedded_icc_profiles_convert_to_srgb_and_untagged_stay_unchanged(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::stage::color::tests::{display_p3_icc, jpeg_with_icc, png_with_icc};
+        let svg = cx.update(|cx| cx.svg_renderer());
+        let p3 = display_p3_icc();
+        let red_p3 = image::RgbImage::from_pixel(16, 16, image::Rgb([234, 51, 35]));
+
+        let p3_png = png_with_icc(&DynamicImage::ImageRgb8(red_p3.clone()), Some(&p3));
+        let plain_png = png_with_icc(&DynamicImage::ImageRgb8(red_p3.clone()), None);
+        let p3_jpg = jpeg_with_icc(&red_p3, Some(&p3));
+
+        let stage_png = decode(&p3_png, &svg).unwrap();
+        let stage_bgra = &stage_png.image.as_bytes(0).unwrap()[..4];
+        assert!(
+            stage_bgra[2] >= 250 && stage_bgra[1] <= 12 && stage_bgra[0] <= 12,
+            "stage PNG BGRA: {stage_bgra:?}"
+        );
+
+        let whole_png = decode_whole(&p3_png, STAGE_PIXEL_BYTES)
+            .unwrap()
+            .into_rgb8();
+        let whole_rgb = whole_png.get_pixel(0, 0).0;
+        assert_eq!([whole_rgb[2], whole_rgb[1], whole_rgb[0], 255], stage_bgra);
+
+        let stage_jpg = decode(&p3_jpg, &svg).unwrap();
+        let jpg_bgra = &stage_jpg.image.as_bytes(0).unwrap()[..4];
+        assert!(
+            jpg_bgra[2] >= 248 && jpg_bgra[1] <= 16 && jpg_bgra[0] <= 16,
+            "stage JPEG BGRA: {jpg_bgra:?}"
+        );
+
+        let untagged = decode(&plain_png, &svg).unwrap();
+        assert_eq!(
+            &untagged.image.as_bytes(0).unwrap()[..4],
+            &[35, 51, 234, 255]
+        );
     }
 }
 

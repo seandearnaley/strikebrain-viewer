@@ -256,7 +256,7 @@ fn read(folder: Option<&Path>, url: &str, held: Option<Stamp>, svg: &SvgRenderer
         let picture = data
             .decode_to_vec()
             .map_err(|_| ImageCacheError::Asset("not base64".into()))
-            .and_then(|(bytes, _fragment)| picture::decode(bytes, svg));
+            .and_then(|(bytes, _fragment)| picture::decode(&bytes, svg));
         return Read::Fresh(None, picture);
     }
     let Some(path) = folder.and_then(|folder| file_at(folder, url)) else {
@@ -267,7 +267,7 @@ fn read(folder: Option<&Path>, url: &str, held: Option<Stamp>, svg: &SvgRenderer
         return Read::Unchanged;
     }
     match load::read_whole_picture(&path) {
-        Ok((stamp, bytes)) => Read::Fresh(Some(stamp), picture::decode(bytes, svg)),
+        Ok((stamp, bytes)) => Read::Fresh(Some(stamp), picture::decode(&bytes, svg)),
         Err(err) => Read::Fresh(None, Err(err.into())),
     }
 }
