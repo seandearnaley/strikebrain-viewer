@@ -87,6 +87,7 @@ struct Seen {
     sort: Sort,
     tile_size_px: u16,
     tile_crop: TileCrop,
+    following: bool,
 }
 
 #[expect(
@@ -109,6 +110,7 @@ impl Seen {
             sort: state.sort(),
             tile_size_px: tile_size_key(state.tile_size()),
             tile_crop: state.tile_crop(),
+            following: state.is_following_folder(),
         }
     }
 }
@@ -1719,6 +1721,9 @@ impl Gallery {
             layout: folder_layout,
             total: e.children(id).len(),
             filtered: e.is_filter_active(),
+            follow: state
+                .can_follow_folder()
+                .then(|| state.is_following_folder()),
         });
         let list = folder.is_some() && folder_layout == FolderLayout::List;
         let header = options.filter(|_| list).map(|o| {

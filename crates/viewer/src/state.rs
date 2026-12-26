@@ -19,6 +19,7 @@ mod checks;
 mod file_ops;
 mod filter;
 mod folders;
+mod follow;
 mod gallery;
 mod history;
 mod restore;
@@ -38,6 +39,7 @@ use crate::file_ops::{ClipboardBackend, FileClipboard, TrashBackend, UndoStack};
 use crate::persist::{SavedConcept, SavedSmartView, SavedView};
 pub(crate) use file_ops::FileOpRequest;
 use folders::{AskedFiles, Folder, PendingOpens, Places};
+pub use follow::FOLLOW_SETTLE_DELAY;
 pub use gallery::{
     FolderLayout, StageView, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
 };
@@ -310,6 +312,7 @@ pub struct AppState {
     restore_top: Option<PathBuf>,
     /// How to follow the folders on disk; `None` does not.
     watching: Option<Watching>,
+    follow: Option<follow::FollowState>,
     scan_cache: Option<PathBuf>,
     /// Which row is at the top of the tree's scroll, given how many rows
     /// there are: a probe the tree view hands over, so a change of folders
@@ -425,6 +428,7 @@ impl AppState {
             watching: options.watch.then_some(Watching {
                 quiet: options.quiet,
             }),
+            follow: None,
             top_row: None,
             file_clipboard: None,
             clipboard_generation: 0,

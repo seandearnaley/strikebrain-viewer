@@ -1323,6 +1323,9 @@ impl AtlasView {
                 layout: FolderLayout::Atlas,
                 total,
                 filtered,
+                follow: state
+                    .can_follow_folder()
+                    .then(|| state.is_following_folder()),
             }),
             state: self.state.clone(),
             density: None,

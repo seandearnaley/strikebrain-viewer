@@ -162,6 +162,7 @@ actions!(
         SelectFile,
         /// Shows or hides the files the ignore rules leave out.
         ToggleShowIgnored,
+        ToggleFollowFolder,
         /// Rescans every folder.
         Refresh,
         /// Minimizes the window.

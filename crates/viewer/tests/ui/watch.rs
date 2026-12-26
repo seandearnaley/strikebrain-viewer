@@ -14,7 +14,7 @@ use viewer::{AppState, AppView, Launch, ScanStatus, Session};
 
 use crate::races::click_when_the_tree_swaps;
 use crate::stage::code_view;
-use crate::{folder, node, not_found, open_app_with_session, read, row, until, write};
+use crate::{click, folder, node, not_found, open_app_with_session, read, row, until, write};
 
 /// Opens the app over `dir`, following it on disk, in a 1000 x 700 window.
 fn open_watching(cx: &mut TestAppContext, dir: &Path) -> (AnyWindowHandle, Entity<AppView>) {
@@ -427,4 +427,107 @@ async fn a_replaced_folder_still_reports_new_files(cx: &mut TestAppContext) {
         |cx| has(cx, &view, "later.txt"),
     )
     .await;
+}
+
+#[gpui_kit::test]
+async fn follow_folder_shows_new_files_in_stage_and_presentation(cx: &mut TestAppContext) {
+    let dir = folder(&[("first.txt", "first")]);
+    let (handle, view) = open_watching(cx, dir.path());
+    caught_up(cx, &view, &[dir.path()]).await;
+
+    let top = read(cx, &view, |state| {
+        let tree = state.explorer().unwrap().tree();
+        tree.hold(tree.folders().next().unwrap())
+    });
+    click(cx, handle, row(top));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("folder-follow").visible());
+    })
+    .unwrap();
+    click(cx, handle, "folder-follow");
+    assert!(read(cx, &view, AppState::is_following_folder));
+
+    write(dir.path(), "second.txt", "second body");
+    until(cx, "follow shows the new file once settled", |cx| {
+        current(cx, &view).as_deref() == Some("second.txt")
+            && code(cx, handle).as_deref() == Some("second body")
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("stage-follow-active").visible());
+    })
+    .unwrap();
+
+    let state = crate::state(cx, &view);
+    state.update(cx, AppState::start_presenting);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-follow-active").is_none());
+    })
+    .unwrap();
+
+    write(dir.path(), "third.txt", "third body");
+    until(cx, "follow updates inside presentation", |cx| {
+        read(cx, &view, AppState::is_presenting)
+            && current(cx, &view).as_deref() == Some("third.txt")
+            && code(cx, handle).as_deref() == Some("third body")
+    })
+    .await;
+
+    state.update(cx, AppState::stop_presenting);
+    cx.run_until_parked();
+    click(cx, handle, "stage-follow-active");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-follow-active").is_none());
+    })
+    .unwrap();
+    assert!(!read(cx, &view, AppState::is_following_folder));
+
+    write(dir.path(), "fourth.txt", "fourth body");
+    until(cx, "fourth file appears in tree", |cx| {
+        has(cx, &view, "fourth.txt")
+    })
+    .await;
+    pause(cx, Duration::from_millis(450)).await;
+    assert_eq!(current(cx, &view).as_deref(), Some("third.txt"));
+}
+
+#[gpui_kit::test]
+fn follow_folder_shows_active_indicator_in_image_hud_and_toggles_off(cx: &mut TestAppContext) {
+    let dir = folder(&[("first.png", "")]);
+    write(dir.path(), "first.png", crate::stage::png(64, 48));
+    let (handle, view) = crate::open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let top = read(cx, &view, |state| {
+        let tree = state.explorer().unwrap().tree();
+        tree.hold(tree.folders().next().unwrap())
+    });
+    click(cx, handle, row(top));
+    click(cx, handle, "folder-follow");
+
+    write(dir.path(), "second.png", crate::stage::png(64, 48));
+    let state = crate::state(cx, &view);
+    state.update(cx, AppState::disk_changed);
+    cx.run_until_parked();
+    cx.executor().advance_clock(viewer::FOLLOW_SETTLE_DELAY);
+    cx.run_until_parked();
+
+    assert_eq!(current(cx, &view).as_deref(), Some("second.png"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("image-hud").visible());
+        assert!(window.find("stage-follow-active").visible());
+    })
+    .unwrap();
+
+    click(cx, handle, "stage-follow-active");
+    assert!(!read(cx, &view, AppState::is_following_folder));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-follow-active").is_none());
+    })
+    .unwrap();
 }

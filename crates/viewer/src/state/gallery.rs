@@ -197,6 +197,7 @@ impl AppState {
         if self.presenting {
             return;
         }
+        self.clear_follow();
         self.clear_compare_silently();
         self.view = StageView::Search;
         self.record(Record::Add);
@@ -220,6 +221,7 @@ impl AppState {
         if self.presenting {
             self.presenting = false;
         }
+        self.clear_follow();
         self.clear_compare_silently();
         self.search_seeds.clone_from(&seeds);
         self.pending_similar = Some(seeds);
@@ -286,6 +288,7 @@ impl AppState {
         if self.presenting {
             self.presenting = false;
         }
+        self.clear_follow();
         self.clear_compare_silently();
         self.search_seeds = view
             .seeds
@@ -377,6 +380,7 @@ impl AppState {
         if self.presenting {
             self.presenting = false;
         }
+        self.clear_follow();
         self.clear_compare_silently();
         self.search_seeds = concept
             .positives
@@ -639,6 +643,7 @@ impl AppState {
 
     /// Opens the checked file `node` in the file view.
     fn open(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        self.clear_follow();
         self.clear_compare_silently();
         self.fragment = None;
         self.pending_link = None;
@@ -681,6 +686,7 @@ impl AppState {
         if self.gallery_len() < 2 || self.presenting {
             return false;
         }
+        self.clear_follow();
         self.clear_compare_silently();
         self.view = StageView::Gallery;
         self.set_tile(self.nearest_tile(self.current));

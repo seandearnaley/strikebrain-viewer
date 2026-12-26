@@ -46,8 +46,8 @@ use crate::keys::{
     FocusFilter, FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView,
     FolderStorageView, GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane,
     OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, SelectFile, StartPresenting,
-    ToggleCheckAutomatically, ToggleFullScreen, ToggleInspector, ToggleRelated, ToggleShowIgnored,
-    ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    ToggleCheckAutomatically, ToggleFollowFolder, ToggleFullScreen, ToggleInspector, ToggleRelated,
+    ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -675,6 +675,11 @@ impl AppView {
         let menu_bar = MenuBar {
             folder_layout: self.state.read(cx).folder_layout(),
             shows_ignored: self.state.read(cx).shows_ignored(),
+            following_folder: if self.state.read(cx).is_following_folder() {
+                menus::FollowMenu::Active
+            } else {
+                menus::FollowMenu::Off
+            },
             explorer_hidden: self.explorer_hidden,
             check_updates: self
                 .updater
@@ -913,6 +918,15 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.state.update(cx, AppState::toggle_show_ignored);
+    }
+
+    fn toggle_follow_folder(
+        &mut self,
+        _: &ToggleFollowFolder,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, AppState::toggle_follow_folder);
     }
 
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
@@ -1160,10 +1174,14 @@ impl AppView {
     }
 
     fn view_actions(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let can_follow = self.state.read(cx).can_follow_folder();
         let root = v_flex()
             .size_full()
             .when(self.menu_bar.staged_check.is_some(), |root| {
                 root.on_action(cx.listener(Self::select_file))
+            })
+            .when(can_follow, |root| {
+                root.on_action(cx.listener(Self::toggle_follow_folder))
             });
         if self.state.read(cx).stage_view() != crate::StageView::Folder {
             return root;

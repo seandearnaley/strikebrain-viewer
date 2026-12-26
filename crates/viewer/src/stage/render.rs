@@ -10,8 +10,9 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Entity, Hsla, IntoElement, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, Hsla, IntoElement, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    prelude::*, px,
 };
 
 use crate::keys::{
@@ -41,6 +42,22 @@ pub(super) fn select_file(
         .tooltip("Select (X)")
         .accessibility_label("Select File")
         .on_change(window.listener_for(stage, |this, _, _, cx| this.toggle_check(cx)))
+}
+
+pub(super) fn following_button(cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    Button::new("stage-follow-active")
+        .icon(Icon::new(AssetIcon::Radio).text_color(theme.primary))
+        .label("Following")
+        .ghost()
+        .compact()
+        .small()
+        .selected(true)
+        .tooltip("Stop Following Folder")
+        .accessibility_label("Following Folder")
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(crate::keys::ToggleFollowFolder), cx);
+        })
 }
 
 impl Stage {
@@ -121,11 +138,15 @@ impl Stage {
             .child(
                 h_flex()
                     .flex_1()
+                    .gap_1()
                     .children(
                         self.asked
                             .check
                             .map(|selected| select_file(&cx.entity(), selected, window)),
                     )
+                    .when(self.asked.following && !self.asked.presenting, |row| {
+                        row.child(following_button(cx))
+                    })
                     .children(self.render_table_switch(cx))
                     .children(self.render_pdf_controls(window, cx)),
             )

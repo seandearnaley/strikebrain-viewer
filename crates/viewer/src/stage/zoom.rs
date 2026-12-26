@@ -31,7 +31,7 @@ use super::{
     Content, File, Stage,
     load::read_whole_picture,
     picture::{Picture, STAGE_PIXEL_BYTES, decode_whole},
-    render::{path_key, select_file, unsupported},
+    render::{following_button, path_key, select_file, unsupported},
 };
 
 /// Multiplicative zoom factor for one keyboard or button step.
@@ -176,6 +176,7 @@ struct HudContext {
     position: Option<(usize, usize)>,
     back: Option<crate::StageView>,
     check: Option<bool>,
+    following: bool,
     meta: SharedString,
 }
 
@@ -339,6 +340,7 @@ impl Stage {
             position: self.asked.position,
             back: self.asked.back,
             check: self.asked.check,
+            following: self.asked.following && !self.asked.presenting,
             meta: format_image_meta(known_dimensions, &file.name, len),
         };
         viewport
@@ -778,7 +780,8 @@ fn image_hud(
     cx: &gpui_kit::App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let has_nav = info.back.is_some() || info.position.is_some() || info.check.is_some();
+    let has_nav =
+        info.back.is_some() || info.position.is_some() || info.check.is_some() || info.following;
     let show_meta = frame.viewport.width >= px(480.);
     let divider = || div().w(px(1.)).h_3p5().mx_1().bg(theme.border);
 
@@ -839,6 +842,7 @@ fn image_hud(
             info.check
                 .map(|selected| div().px_1().child(select_file(stage, selected, window))),
         )
+        .when(info.following, |row| row.child(following_button(cx)))
         .when(has_nav, |row| row.child(divider()))
         .children(hud_zoom_buttons(stage, frame, scale, is_fitted, window))
         .when(!search_btns.is_empty(), |row| {
