@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, MouseButton, Role, TestAppContext};
 use viewer::keys::{AppearanceDark, AppearanceLight, ZoomIn, ZoomReset};
@@ -211,7 +213,12 @@ fn standalone_mermaid_file_renders_toggles_zooms_finds_and_presents(cx: &mut Tes
             window.find("stage-mermaid-family").label(),
             Some("Flowchart")
         );
-        assert!(window.try_find("stage-mermaid-hud").is_some());
+        let family_bounds = window.find("stage-mermaid-family").bounds();
+        let hud_bounds = window.find("stage-mermaid-hud").bounds();
+        assert!(
+            (f32::from(hud_bounds.center().y - family_bounds.center().y)).abs() < 6.0,
+            "standalone Mermaid zoom controls should sit inline in the bottom bar"
+        );
     })
     .expect("verify standalone mmd diagram");
 
@@ -319,9 +326,88 @@ fn invalid_standalone_mermaid_shows_error_and_source_and_gallery_renders_thumbs(
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("stage-mermaid-error").is_some());
-        assert!(window.try_find_by_label("Mermaid source").is_some());
+        assert!(window.try_find("stage-mermaid-hud").is_none());
+        let stage_bounds = window.find("stage-mermaid").bounds();
+        let src_bounds = window.find_by_label("Mermaid source").bounds();
+        assert!(
+            (f32::from(stage_bounds.bottom() - src_bounds.bottom())).abs() < 4.0,
+            "broken standalone Mermaid source should fill stage height"
+        );
     })
     .expect("verify invalid standalone mmd error banner");
+}
+
+#[gpui_kit::test]
+fn mermaid_inspector_supports_keyboard_zoom_copy_feedback_and_escape(cx: &mut TestAppContext) {
+    let dir = folder(&[("arch.md", DOC_WITH_DIAGRAM)]);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let file = node(cx, &view, "arch.md");
+    click(cx, handle, row(file));
+    settle(cx, handle);
+
+    click_label(cx, handle, "Expand diagram");
+    let before_width = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("mermaid-inspector-diagram").bounds().size.width
+        })
+        .expect("read initial diagram width");
+
+    dispatch(cx, handle, ZoomIn);
+    settle(cx, handle);
+    let after_width = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("mermaid-inspector-diagram").bounds().size.width
+        })
+        .expect("read zoomed diagram width");
+    assert!(
+        after_width > before_width,
+        "expected ZoomIn inside Mermaid inspector to enlarge diagram: {before_width:?} -> {after_width:?}"
+    );
+
+    dispatch(cx, handle, ZoomReset);
+    settle(cx, handle);
+    let reset_width = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("mermaid-inspector-diagram").bounds().size.width
+        })
+        .expect("read reset diagram width");
+    assert!(
+        (f32::from(reset_width - before_width)).abs() < 1.0,
+        "expected ZoomReset inside Mermaid inspector to restore fit width: {before_width:?} vs {reset_width:?}"
+    );
+
+    click(cx, handle, "mermaid-inspector-copy");
+    assert_eq!(clipboard(cx).as_deref(), Some(FLOWCHART_SOURCE));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("mermaid-inspector-copy").label(),
+            Some("Copied")
+        );
+    })
+    .expect("verify copied label");
+
+    cx.executor().advance_clock(Duration::from_millis(1_600));
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("mermaid-inspector-copy").label(),
+            Some("Copy Source")
+        );
+    })
+    .expect("verify copy label resets");
+
+    press(cx, handle, "escape");
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("mermaid-inspector").is_none());
+    })
+    .expect("verify escape still closes inspector");
 }
 
 #[gpui_kit::test]

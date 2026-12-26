@@ -1,20 +1,22 @@
+use std::cell::Cell;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use explorer::{HEAD_LEN, Viewer, format_size, viewer_for};
 use gpui_kit::assets::IconName as Icons;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonGroup, ButtonVariants};
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement as _, Pixels, Point, Render, RenderImage, Role, ScrollEvent,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, SvgRenderer, TestSupportExt as _, Window, container_query, div, img, point,
-    prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, CursorStyle, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
+    RenderImage, Role, ScrollEvent, SharedString, Size, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, SvgRenderer, TestSupportExt as _, Window,
+    container_query, div, img, point, prelude::FluentBuilder as _, px,
 };
 
 use crate::audio::decode::{AudioMetadata, format_duration_ms, probe_audio_metadata};
@@ -36,7 +38,7 @@ const TEXT_PREVIEW_BYTES: usize = 4_096;
 const TEXT_PREVIEW_LINES: usize = 24;
 const PANE_LABELS: [&str; MAX_COMPARE_PANES] = ["A", "B", "C", "D"];
 const ZOOM_STEP: f32 = 1.25;
-const MIN_ZOOM: f32 = 0.5;
+const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 8.0;
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,13 @@ enum CompareContent {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PaneMetrics {
+    excess_x: f32,
+    excess_y: f32,
+    fit_zoom: f32,
+}
+
 #[derive(Clone, Debug)]
 struct ComparePane {
     path: PathBuf,
@@ -67,6 +76,7 @@ struct ComparePane {
     size: u64,
     zoom: f32,
     pan: Point<f32>,
+    metrics: Rc<Cell<PaneMetrics>>,
     content: CompareContent,
 }
 
@@ -79,6 +89,7 @@ impl ComparePane {
             size,
             zoom: 0.0,
             pan: point(0.0, 0.0),
+            metrics: Rc::new(Cell::new(PaneMetrics::default())),
             content: CompareContent::Loading,
         }
     }
@@ -483,6 +494,68 @@ impl CompareView {
         }
     }
 
+    fn toggle_sync_zoom(&mut self, cx: &mut Context<Self>) {
+        self.sync_zoom = !self.sync_zoom;
+        if self.sync_zoom {
+            let zoom = self.panes.get(self.active).map_or(0.0, |p| p.zoom);
+            let pan = self
+                .panes
+                .get(self.active)
+                .map_or_else(|| point(0.0, 0.0), |p| p.pan);
+            self.zoom = zoom;
+            self.pan = pan;
+            for pane in &mut self.panes {
+                pane.zoom = zoom;
+                pane.pan = pan;
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_zoom_controls(&self, cx: &Context<Self>) -> AnyElement {
+        let active_zoom = self.effective_zoom(self.active);
+        let presets = [
+            (0.0_f32, "Fit"),
+            (1.0, "100%"),
+            (2.0, "200%"),
+            (4.0, "400%"),
+        ];
+        let buttons = presets.into_iter().enumerate().map(|(ix, (level, label))| {
+            let selected = if level <= 0.0 {
+                active_zoom <= 0.0
+            } else {
+                (active_zoom - level).abs() < 0.05
+            };
+            Button::new(("compare-zoom", ix))
+                .label(label)
+                .font_features(TABULAR_FIGURES.clone())
+                .selected(selected)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_zoom(level, cx)))
+        });
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+                ButtonGroup::new("compare-zoom-presets")
+                    .xsmall()
+                    .compact()
+                    .children(buttons),
+            )
+            .child(
+                Button::new("compare-sync-toggle")
+                    .xsmall()
+                    .when(self.sync_zoom, ButtonVariants::primary)
+                    .outline()
+                    .selected(self.sync_zoom)
+                    .toggled(self.sync_zoom)
+                    .icon(Icons::Link2)
+                    .label("Sync")
+                    .tooltip("Synchronize zoom and pan across panes")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sync_zoom(cx))),
+            )
+            .into_any_element()
+    }
+
     fn render_toolbar(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let has_images = self.panes.iter().any(ComparePane::is_image);
@@ -495,56 +568,7 @@ impl CompareView {
         } else {
             format!("Comparing {} files", self.panes.len())
         };
-        let active_zoom = self.effective_zoom(self.active);
-
-        let presets = [
-            (0.0_f32, "Fit"),
-            (1.0, "100%"),
-            (2.0, "200%"),
-            (4.0, "400%"),
-        ];
-        let zoom_controls = has_images.then(|| {
-            let buttons = presets.into_iter().enumerate().map(|(ix, (level, label))| {
-                let selected = if level <= 0.0 {
-                    active_zoom <= 0.0
-                } else {
-                    (active_zoom - level).abs() < 0.05
-                };
-                Button::new(("compare-zoom", ix))
-                    .label(label)
-                    .selected(selected)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_zoom(level, cx)))
-            });
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    ButtonGroup::new("compare-zoom-presets")
-                        .xsmall()
-                        .outline()
-                        .children(buttons),
-                )
-                .child(
-                    Button::new("compare-sync-toggle")
-                        .xsmall()
-                        .when(self.sync_zoom, ButtonVariants::primary)
-                        .outline()
-                        .icon(Icons::Link2)
-                        .label("Sync")
-                        .tooltip("Synchronize zoom and pan across panes")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync_zoom = !this.sync_zoom;
-                            if this.sync_zoom {
-                                this.zoom = this.panes.get(this.active).map_or(0.0, |p| p.zoom);
-                                this.pan = this
-                                    .panes
-                                    .get(this.active)
-                                    .map_or_else(|| point(0.0, 0.0), |p| p.pan);
-                            }
-                            cx.notify();
-                        })),
-                )
-        });
+        let zoom_controls = has_images.then(|| self.render_zoom_controls(cx));
 
         h_flex()
             .id("compare-toolbar")
@@ -624,11 +648,17 @@ impl CompareView {
                         });
                     })),
             )
-            .child(
+            .child({
+                let trash_style = ButtonCustomVariant::new(cx)
+                    .color(theme.transparent)
+                    .foreground(theme.secondary_foreground)
+                    .hover_foreground(theme.danger)
+                    .hover(theme.danger.opacity(0.12))
+                    .active(theme.danger.opacity(0.2));
                 Button::new(("compare-trash", ix))
                     .xsmall()
-                    .ghost()
-                    .icon(Icon::new(Icons::Trash).text_color(theme.danger))
+                    .custom(trash_style)
+                    .icon(Icons::Trash)
                     .accessibility_label("Move to Trash")
                     .tooltip("Move to Trash")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -638,8 +668,8 @@ impl CompareView {
                                 cx,
                             );
                         });
-                    })),
-            )
+                    }))
+            })
             .into_any_element()
     }
 
@@ -811,14 +841,20 @@ impl CompareView {
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(pane.name.clone())
-                .child(format_size(pane.size))
+                .child(
+                    div()
+                        .font_features(TABULAR_FIGURES.clone())
+                        .child(format_size(pane.size)),
+                )
                 .into_any_element(),
         }
     }
 
     fn handle_image_drag(&mut self, ix: usize, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
+            if self.drag.take().is_some() {
+                cx.notify();
+            }
             return;
         }
         let Some(drag) = self.drag else {
@@ -826,10 +862,23 @@ impl CompareView {
         };
         if drag.pane_ix != ix || self.effective_zoom(ix) <= 0.0 {
             self.drag = None;
+            cx.notify();
             return;
         }
-        let dx = f32::from(event.position.x - drag.start_pos.x) / 180.0;
-        let dy = f32::from(event.position.y - drag.start_pos.y) / 180.0;
+        let metrics = self
+            .panes
+            .get(ix)
+            .map_or_else(PaneMetrics::default, |p| p.metrics.get());
+        let dx = if metrics.excess_x > 0.0 {
+            f32::from(event.position.x - drag.start_pos.x) / metrics.excess_x
+        } else {
+            0.0
+        };
+        let dy = if metrics.excess_y > 0.0 {
+            f32::from(event.position.y - drag.start_pos.y) / metrics.excess_y
+        } else {
+            0.0
+        };
         let next = point(
             (drag.start_pan.x + dx).clamp(-1.0, 1.0),
             (drag.start_pan.y + dy).clamp(-1.0, 1.0),
@@ -854,6 +903,11 @@ impl CompareView {
     ) -> AnyElement {
         let zoom = self.effective_zoom(ix);
         let pan = self.effective_pan(ix);
+        let metrics = Rc::clone(&self.panes[ix].metrics);
+        let current_metrics = metrics.get();
+        let can_pan =
+            zoom > 0.0 && (current_metrics.excess_x > 0.0 || current_metrics.excess_y > 0.0);
+        let dragging = self.drag.is_some_and(|d| d.pane_ix == ix);
         #[expect(
             clippy::cast_precision_loss,
             reason = "image dimensions are pixel extents for layout sizing"
@@ -866,14 +920,29 @@ impl CompareView {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .when(zoom > 0.0, gpui_kit::Styled::cursor_grab)
+            .when(dragging, |el| el.cursor(CursorStyle::ClosedHand))
+            .when(!dragging && can_pan, |el| el.cursor(CursorStyle::OpenHand))
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 this.active = ix;
-                let dy = event.delta.pixel_delta(px(16.)).y;
-                if dy > px(0.) {
-                    this.zoom_in(cx);
-                } else if dy < px(0.) {
-                    this.zoom_out(cx);
+                let delta = event.delta.pixel_delta(px(32.)).y;
+                if delta == px(0.) {
+                    return;
+                }
+                let factor = 2_f32.powf(delta / px(128.));
+                let current = this.effective_zoom(ix);
+                let base = if current <= 0.0 {
+                    let fit = this.panes.get(ix).map_or(1.0, |p| p.metrics.get().fit_zoom);
+                    if fit > 0.0 { fit } else { 1.0 }
+                } else {
+                    current
+                };
+                let next = base * factor;
+                if delta < px(0.) && (current <= 0.0 || next < MIN_ZOOM) {
+                    if current > 0.0 {
+                        this.zoom_reset(cx);
+                    }
+                } else {
+                    this.set_zoom(next, cx);
                 }
                 cx.stop_propagation();
             }))
@@ -890,7 +959,11 @@ impl CompareView {
                         this.set_zoom(next, cx);
                         return;
                     }
-                    if this.effective_zoom(ix) > 0.0 {
+                    let m = this
+                        .panes
+                        .get(ix)
+                        .map_or_else(PaneMetrics::default, |p| p.metrics.get());
+                    if this.effective_zoom(ix) > 0.0 && (m.excess_x > 0.0 || m.excess_y > 0.0) {
                         let start_pan = this.effective_pan(ix);
                         this.drag = Some(DragState {
                             pane_ix: ix,
@@ -906,17 +979,23 @@ impl CompareView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                    this.drag = None;
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                    this.drag = None;
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
-            .child(render_zoomed_image(picture, nat_w, nat_h, zoom, pan))
+            .child(render_zoomed_image(
+                picture, nat_w, nat_h, zoom, pan, metrics,
+            ))
             .into_any_element()
     }
 
@@ -1187,10 +1266,24 @@ fn render_zoomed_image(
     nat_h: f32,
     zoom: f32,
     pan: Point<f32>,
+    metrics: Rc<Cell<PaneMetrics>>,
 ) -> AnyElement {
-    container_query(move |size: Size<Pixels>, _, _| {
+    container_query(move |size: Size<Pixels>, window, _| {
         let image = Arc::clone(&picture.image);
+        let density = window.scale_factor().max(1.0);
+        let logical_w = (nat_w / density).max(1.0);
+        let logical_h = (nat_h / density).max(1.0);
+        let vp_w = f32::from(size.width).max(1.0);
+        let vp_h = f32::from(size.height).max(1.0);
+        let fit_zoom = (((vp_w - 16.0).max(1.0) / logical_w)
+            .min((vp_h - 16.0).max(1.0) / logical_h))
+        .min(density);
         if zoom <= 0.0 {
+            metrics.set(PaneMetrics {
+                excess_x: 0.0,
+                excess_y: 0.0,
+                fit_zoom,
+            });
             return div()
                 .size_full()
                 .p_2()
@@ -1200,12 +1293,15 @@ fn render_zoomed_image(
                 .child(img(image).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element();
         }
-        let draw_w = nat_w * zoom;
-        let draw_h = nat_h * zoom;
-        let vp_w = f32::from(size.width).max(1.0);
-        let vp_h = f32::from(size.height).max(1.0);
+        let draw_w = logical_w * zoom;
+        let draw_h = logical_h * zoom;
         let excess_x = ((draw_w - vp_w) * 0.5).max(0.0);
         let excess_y = ((draw_h - vp_h) * 0.5).max(0.0);
+        metrics.set(PaneMetrics {
+            excess_x,
+            excess_y,
+            fit_zoom,
+        });
         let left = (vp_w - draw_w) * 0.5 + pan.x * excess_x;
         let top = (vp_h - draw_h) * 0.5 + pan.y * excess_y;
         div()

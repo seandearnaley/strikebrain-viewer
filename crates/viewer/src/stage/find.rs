@@ -1071,7 +1071,13 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
-            assert!(w.find("audio-semantic-heatmap").visible());
+            let strip = w.find("audio-semantic-heatmap");
+            assert!(strip.visible());
+            let span0 = w.find(("audio-heatmap-span", 0usize));
+            assert!(
+                (f32::from(span0.bounds().origin.x - strip.bounds().origin.x) - 14.0).abs() < 1.0,
+                "audio heatmap strip must inset by WAVEFORM_PAD_X (14 px)"
+            );
             w.click(("audio-heatmap-span", 2usize), cx);
         })
         .unwrap();
@@ -1090,7 +1096,13 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
-            assert!(w.find("video-semantic-heatmap").visible());
+            let strip = w.find("video-semantic-heatmap");
+            assert!(strip.visible());
+            let span0 = w.find(("video-heatmap-span", 0usize));
+            assert!(
+                (f32::from(span0.bounds().origin.x - strip.bounds().origin.x) - 10.0).abs() < 1.0,
+                "video heatmap strip must inset by TIMELINE_PAD_X (10 px)"
+            );
             w.click(("video-heatmap-span", 2usize), cx);
         })
         .unwrap();

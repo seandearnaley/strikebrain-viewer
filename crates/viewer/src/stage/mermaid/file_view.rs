@@ -4,8 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Icons;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, Entity, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point,
@@ -21,7 +20,6 @@ use super::{
     render_source_block,
 };
 use crate::stage::load::Stamp;
-use crate::theme::TABULAR_FIGURES;
 
 const STANDALONE_CONTAINER_WIDTH: f32 = 960.0;
 
@@ -127,6 +125,7 @@ impl MermaidFileView {
         self.scale = None;
         self.pan = Point::default();
         self.drag = None;
+        self.frame.set(None);
         cx.notify();
     }
 
@@ -155,6 +154,25 @@ impl MermaidFileView {
             FileRenderState::Ready(card) => Some(card.family.clone()),
             FileRenderState::Failed(_) => Some(SharedString::from("Mermaid error")),
             FileRenderState::Pending => None,
+        }
+    }
+
+    pub(crate) fn zoom_status(&self) -> Option<(f32, bool, bool)> {
+        if !matches!(self.state, FileRenderState::Ready(_)) || self.display_image.is_none() {
+            return None;
+        }
+        let frame = self.frame.get().filter(|f| f.fit > 0.0)?;
+        let scale = self.scale.unwrap_or(frame.fit);
+        let is_fitted = self.is_fitted(frame);
+        let is_actual = !is_fitted && (scale - 1.0).abs() < FITTED_EPSILON;
+        Some((scale, is_fitted, is_actual))
+    }
+
+    pub(crate) fn zoom_actual(&mut self, cx: &mut Context<Self>) {
+        if let Some(frame) = self.frame.get()
+            && frame.fit > 0.0
+        {
+            self.set_scale(frame, 1.0, Point::default(), cx);
         }
     }
 
@@ -306,6 +324,7 @@ impl MermaidFileView {
         self.scale = None;
         self.pan = Point::default();
         self.drag = None;
+        self.frame.set(None);
         cx.notify();
     }
 
@@ -426,16 +445,18 @@ impl MermaidFileView {
                     native,
                     fit,
                 };
+                let prev_fit = frame_slot.get().map(|prev| prev.fit);
                 frame_slot.set(Some(frame));
+                if prev_fit.is_none_or(|prev| (prev - fit).abs() > 0.001) {
+                    let weak = entity.downgrade();
+                    cx.defer(move |cx| {
+                        let _alive = weak.update(cx, |_, cx| cx.notify());
+                    });
+                }
                 let scale = zoom_scale.unwrap_or(fit);
-                let is_fitted = zoom_scale.is_none_or(|s| (s - fit).abs() < FITTED_EPSILON);
-                let is_actual = !is_fitted && (scale - 1.0).abs() < FITTED_EPSILON;
                 let drawn = native.map(|axis| axis * scale);
                 let origin = size.center() - drawn.center() + frame.offset(zoom_pan, scale);
                 let can_pan = drawn.width > size.width || drawn.height > size.height;
-                let hud = (!presenting).then(|| {
-                    render_file_hud(&entity, frame, scale, is_fitted, is_actual, window, cx)
-                });
                 render_file_surface(
                     &entity,
                     FileSurfaceArgs {
@@ -448,7 +469,6 @@ impl MermaidFileView {
                         display_image,
                         family_aria,
                     },
-                    hud,
                     window,
                 )
             }))
@@ -497,6 +517,7 @@ impl MermaidFileView {
                 0,
                 &self.source,
                 None,
+                None,
                 cx,
             )))
             .into_any_element()
@@ -539,90 +560,11 @@ struct FileSurfaceArgs {
     family_aria: SharedString,
 }
 
-fn render_file_hud(
-    entity: &Entity<MermaidFileView>,
-    frame: InspectorFrame,
-    scale: f32,
-    is_fitted: bool,
-    is_actual: bool,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    h_flex()
-        .id("stage-mermaid-hud")
-        .test_support()
-        .items_center()
-        .gap_0p5()
-        .px_2()
-        .py_1()
-        .rounded_full()
-        .bg(theme
-            .popover
-            .opacity(if theme.is_dark() { 0.88 } else { 0.92 }))
-        .border_1()
-        .border_color(theme.border)
-        .shadow_md()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            Button::new("stage-mermaid-zoom-out")
-                .label("−")
-                .small()
-                .compact()
-                .ghost()
-                .tooltip("Zoom out")
-                .accessibility_label("Zoom out")
-                .on_click(window.listener_for(entity, move |view, _, _, cx| {
-                    view.set_scale(frame, scale / INSPECTOR_ZOOM_STEP, Point::default(), cx);
-                })),
-        )
-        .child(
-            Button::new("stage-mermaid-zoom-actual")
-                .label(format!("{:.0}%", scale * 100.0))
-                .font_features(TABULAR_FIGURES.clone())
-                .small()
-                .compact()
-                .ghost()
-                .selected(is_actual)
-                .tooltip("Actual size (100%)")
-                .accessibility_label("Actual size (100%)")
-                .on_click(window.listener_for(entity, move |view, _, _, cx| {
-                    view.set_scale(frame, 1.0, Point::default(), cx);
-                })),
-        )
-        .child(
-            Button::new("stage-mermaid-zoom-in")
-                .label("+")
-                .small()
-                .compact()
-                .ghost()
-                .tooltip("Zoom in")
-                .accessibility_label("Zoom in")
-                .on_click(window.listener_for(entity, move |view, _, _, cx| {
-                    view.set_scale(frame, scale * INSPECTOR_ZOOM_STEP, Point::default(), cx);
-                })),
-        )
-        .child(
-            Button::new("stage-mermaid-zoom-fit")
-                .label("Fit")
-                .small()
-                .compact()
-                .ghost()
-                .selected(is_fitted)
-                .tooltip("Fit to window")
-                .accessibility_label("Fit to window")
-                .on_click(window.listener_for(entity, move |view, _, _, cx| {
-                    view.reset(cx);
-                })),
-        )
-}
-
-fn render_file_surface<E: IntoElement + 'static>(
+fn render_file_surface(
     entity: &Entity<MermaidFileView>,
     args: FileSurfaceArgs,
-    hud: Option<E>,
     window: &Window,
-) -> impl IntoElement + use<E> {
+) -> impl IntoElement + use<> {
     let frame = args.frame;
     let fit = frame.fit;
     let can_pan = args.can_pan;
@@ -706,18 +648,6 @@ fn render_file_surface<E: IntoElement + 'static>(
                         .object_fit(ObjectFit::Contain),
                 ),
         )
-        .when_some(hud, |el, hud| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom_2()
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(hud),
-            )
-        })
 }
 
 #[cfg(test)]

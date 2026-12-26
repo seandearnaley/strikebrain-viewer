@@ -266,3 +266,49 @@ fn compare_selected_leaves_search_view_and_displays_compare(cx: &mut TestAppCont
     .unwrap();
     assert!(!read(cx, &view, viewer::AppState::shows_search));
 }
+
+#[gpui_kit::test]
+fn compare_sync_toggle_preserves_synced_zoom_across_panes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = explorer::canonical(dir.path()).unwrap();
+    let one = root.join("one.png");
+    let two = root.join("two.png");
+    write_png(&one, [200, 40, 40]);
+    write_png(&two, [40, 120, 200]);
+
+    let (window, view) = open_app_with_session(
+        cx,
+        Launch::Folders(vec![root]),
+        Session {
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+
+    dispatch(cx, window, ExpandAll);
+    for path in [&one, &two] {
+        let id = node_at(cx, &view, path);
+        cx.update_window(window, |_, w, cx| {
+            w.within(row(id)).click("check", cx);
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+
+    dispatch(cx, window, CompareSelected);
+    cx.run_until_parked();
+
+    click(cx, window, "compare-sync-toggle");
+    click(cx, window, ("compare-zoom", 2usize));
+    click(cx, window, "compare-sync-toggle");
+    click(cx, window, "compare-sync-toggle");
+    press(cx, window, "2");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("compare-zoom", 2usize)).checked(), Some(true));
+        assert_eq!(w.find("compare-sync-toggle").checked(), Some(false));
+    })
+    .unwrap();
+}
