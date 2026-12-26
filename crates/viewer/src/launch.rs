@@ -5,7 +5,9 @@
 //! URLs. A file shows where a folder lists it, or as a row of its own.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
+use explorer::{ScanOptions, Tree};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, Result, Task, WindowBounds,
@@ -13,7 +15,12 @@ use gpui_kit::{
 };
 
 use crate::app::{AppView, EXPLORER_MIN_WIDTH, STAGE_MIN_WIDTH, Session};
-use crate::persist::{APP_ID, SavedWindow, StateStore, fit};
+use crate::audio::AudioOutput;
+use crate::persist::{APP_ID, ResolvedOpen, SavedWindow, StateStore, fit, resolve_open_path};
+use crate::quick::{
+    OpenFullCallback, QUICK_MIN_HEIGHT, QUICK_MIN_WIDTH, QuickView, quick_window_size,
+};
+use crate::theme::Appearance;
 use crate::update::{self, Owner, UpdateOptions, UpdateSettings};
 
 /// The shortest the window can be made, in pixels: the bar, the filter and
@@ -27,6 +34,89 @@ const GITHUB_FEED: &str =
 /// Points the update checks at another feed, such as one served on this
 /// machine for the check by hand.
 const FEED_VAR: &str = "STRIKEBRAIN_VIEWER_UPDATE_FEED";
+
+#[must_use]
+pub fn single_file_target(paths: &[PathBuf]) -> Option<PathBuf> {
+    if paths.len() != 1 {
+        return None;
+    }
+    match resolve_open_path(&paths[0]) {
+        ResolvedOpen::Path(resolved) => std::fs::metadata(&resolved)
+            .ok()?
+            .is_file()
+            .then_some(resolved),
+        ResolvedOpen::BrokenAlias { .. } => None,
+    }
+}
+
+pub fn open_quick_window(
+    path: PathBuf,
+    store: Option<StateStore>,
+    audio_output: AudioOutput,
+    quit_when_last: bool,
+    on_open_full: Option<OpenFullCallback>,
+    cx: &mut App,
+) -> Task<Result<(AnyWindowHandle, Entity<QuickView>)>> {
+    let primary = cx.primary_display();
+    let display_id = primary.as_ref().map(|display| display.id());
+    let display_size = primary.map_or(size(px(1440.), px(900.)), |display| {
+        display.visible_bounds().size
+    });
+    cx.spawn(async move |cx| {
+        let (canonical, tree, appearance, win_size) = cx
+            .background_spawn(async move {
+                let appearance = store
+                    .as_ref()
+                    .and_then(StateStore::load)
+                    .map_or(Appearance::System, |saved| saved.appearance);
+                let cancel = AtomicBool::new(false);
+                let tree = explorer::scan(&path, ScanOptions::default(), &cancel)
+                    .unwrap_or_else(|_| Tree::unreadable(&path));
+                let canonical = tree.root_path().to_path_buf();
+                let win_size = quick_window_size(&canonical, display_size);
+                (canonical, tree, appearance, win_size)
+            })
+            .await;
+        let opening = cx.update(|cx| {
+            let window_bounds = Some(WindowBounds::centered(display_id, win_size, cx));
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds,
+                    display_id,
+                    window_min_size: Some(size(px(QUICK_MIN_WIDTH), px(QUICK_MIN_HEIGHT))),
+                    app_id: Some(APP_ID.to_owned()),
+                    ..TitleBar::window_options()
+                },
+                cx,
+                move |window, cx| {
+                    window.on_window_should_close(cx, move |window, cx| {
+                        if quit_when_last {
+                            let this = window.window_handle();
+                            if !cx.windows().into_iter().any(|other| other != this) {
+                                cx.quit();
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    cx.new(|cx| {
+                        QuickView::new(
+                            canonical,
+                            &tree,
+                            appearance,
+                            audio_output,
+                            quit_when_last,
+                            on_open_full,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+        });
+        opening.await
+    })
+}
 
 /// Opens the main window. `folders` are the command line's paths, folders
 /// or files: the folders open as they would without the files, and each
@@ -81,7 +171,7 @@ pub fn open_main_window(
         folder_index_policies: saved.folder_index_policies,
         store,
         watch,
-        audio_output: crate::AudioOutput::System,
+        audio_output: AudioOutput::System,
         trash_backend: crate::TrashBackend::System,
         clipboard_backend: crate::ClipboardBackend::System,
         opened_at: window_bounds.map(|bounds| bounds.get_bounds()),
@@ -198,7 +288,26 @@ pub fn path_from_url(url: &str) -> Option<PathBuf> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{GITHUB_FEED, feed, path_from_url};
+    use super::{GITHUB_FEED, feed, path_from_url, single_file_target};
+
+    #[test]
+    fn single_file_target_matches_only_one_existing_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        let second = dir.path().join("other.txt");
+        std::fs::write(&file, "hi").unwrap();
+        std::fs::write(&second, "there").unwrap();
+
+        let expected = explorer::canonical(&file).unwrap();
+        assert_eq!(
+            single_file_target(std::slice::from_ref(&file)),
+            Some(expected)
+        );
+        assert_eq!(single_file_target(&[]), None);
+        assert_eq!(single_file_target(&[dir.path().to_path_buf()]), None);
+        assert_eq!(single_file_target(&[file, second]), None);
+        assert_eq!(single_file_target(&[dir.path().join("missing.txt")]), None);
+    }
 
     #[test]
     fn the_feed_is_githubs_unless_the_variable_names_another() {

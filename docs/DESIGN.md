@@ -43,7 +43,8 @@ Every command available in the title bar, More menu, system menu bar, context me
 - **Stable anchors across updates:** Rescans, folder additions/removals, filtering updates, and resizes preserve the user's reading anchor (top visible row and sub-row offset in the tree; focused tile or viewport share in the gallery; scroll position and selection in unchanged files).
 
 ### 7. Context-aware, consistent keyboard navigation
-- **`Space`** follows focus: toggles a checkbox in the tree, plays or pauses audio/video on the stage, and starts presentation on other files or focused gallery tiles.
+- **`Space`** follows focus: toggles a checkbox in the tree, plays or pauses audio/video on the stage, starts presentation on other files or focused gallery tiles, and closes a compact single-file window.
+- **Compact single-file window:** Opening a single file from the system defaults to a bare window sized to fit it with only its title and an **Open in Full Window** control; `Space` or `Esc` closes it, and `Enter` opens the same file in the full workspace window.
 - **`X`** selects or deselects the file on the stage, in the window and in a presentation, and stays on it.
 - **`T`** shows a CSV or TSV file as a table or as its text, in the window and in a presentation. Find carries over from one to the other.
 - **`Esc`** always steps cleanly outward: clears filter text → returns to the tree; leaves presentation → returns to the file or gallery it started from; returns from a file view → checked gallery or folder → explorer.

@@ -76,8 +76,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use explorer::{HeldNode, Viewer};
 use gpui_kit::component::slider::SliderState;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, Result, SharedString,
-    Subscription, Task, Window, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Result,
+    SharedString, Subscription, Task, Window, px,
 };
 
 use crate::audio::AudioEngine;
@@ -199,7 +199,13 @@ impl Asked {
             || ((self.check.is_some() || self.following) && !self.presenting)
     }
 
-    fn of(state: &AppState) -> Self {
+    fn of(state: &AppState, quick_view: bool) -> Self {
+        if quick_view {
+            return Self {
+                staged: state.staged(),
+                ..Self::default()
+            };
+        }
         let presenting = state.is_presenting();
         let mode = if state.shows_search() {
             StageMode::Search
@@ -502,6 +508,7 @@ impl StageProbe {
 /// The stage pane. See the module docs.
 pub(crate) struct Stage {
     state: Entity<AppState>,
+    quick_view: bool,
     focus_handle: FocusHandle,
     asked: Asked,
     content: Content,
@@ -557,6 +564,11 @@ impl std::fmt::Debug for Stage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PromotePath(pub(crate) std::path::PathBuf);
+
+impl EventEmitter<PromotePath> for Stage {}
+
 impl Focusable for Stage {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -592,6 +604,7 @@ impl Stage {
         focus_handle: &FocusHandle,
         session: &crate::Session,
         audio_engine: &AudioEngine,
+        quick_view: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (StageSubViews, crate::ModelProfile) {
@@ -605,11 +618,11 @@ impl Stage {
         let volume = volume_slider(audio_engine, cx);
         let audio = {
             let (state, eng, volume) = (state.clone(), audio_engine.clone(), volume.clone());
-            cx.new(|cx| AudioView::new(state, eng, volume, cx))
+            cx.new(|cx| AudioView::new(state, eng, volume, quick_view, cx))
         };
         let video = {
             let (state, eng) = (state.clone(), audio_engine.clone());
-            cx.new(|cx| VideoView::new(state, eng, volume, cx))
+            cx.new(|cx| VideoView::new(state, eng, volume, quick_view, cx))
         };
         let gallery = {
             let (state, focus, store, cache, eng) = (
@@ -672,6 +685,25 @@ impl Stage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_chrome(state, session, false, window, cx)
+    }
+
+    pub(crate) fn new_quick(
+        state: Entity<AppState>,
+        session: &crate::Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_chrome(state, session, true, window, cx)
+    }
+
+    fn with_chrome(
+        state: Entity<AppState>,
+        session: &crate::Session,
+        quick_view: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // The state changes on every key in the tree; the stage acts only
         // when what it is asked to show does.
         let observe = cx.observe_in(&state, window, |this, _, window, cx| this.sync(window, cx));
@@ -679,8 +711,15 @@ impl Stage {
         let focus_handle = cx.focus_handle();
         let audio_engine = AudioEngine::new(session.audio_output, cx.background_executor().clone());
         let search_store = session.search_dir.clone();
-        let (views, search_profile) =
-            Self::build_sub_views(&state, &focus_handle, session, &audio_engine, window, cx);
+        let (views, search_profile) = Self::build_sub_views(
+            &state,
+            &focus_handle,
+            session,
+            &audio_engine,
+            quick_view,
+            window,
+            cx,
+        );
         let text_views = TextViews::new(window, cx);
         let images = cx.new(StageImages::new);
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
@@ -699,6 +738,7 @@ impl Stage {
         });
         let mut this = Self {
             state,
+            quick_view,
             focus_handle,
             asked: Asked::default(),
             content: Content::Blank,

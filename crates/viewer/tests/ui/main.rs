@@ -33,6 +33,7 @@ mod pdf_support;
 mod persist;
 mod polish;
 mod presentation;
+mod quick;
 mod races;
 mod redraw;
 mod refresh;

@@ -73,6 +73,7 @@ fn slice_bounds_ms(start_frac: f32, end_frac: f32, duration_ms: u64) -> (u64, u6
 pub(crate) struct AudioView {
     state: Entity<AppState>,
     engine: AudioEngine,
+    quick_view: bool,
     path: Option<Arc<Path>>,
     name: SharedString,
     file_size: u64,
@@ -94,6 +95,7 @@ impl AudioView {
         state: Entity<AppState>,
         engine: AudioEngine,
         volume: Entity<SliderState>,
+        quick_view: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let volume_sub = cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
@@ -105,6 +107,7 @@ impl AudioView {
         Self {
             state,
             engine,
+            quick_view,
             path: None,
             name: SharedString::default(),
             file_size: 0,
@@ -518,7 +521,7 @@ impl Render for AudioView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    if this.slice_mode || ev.modifiers.shift {
+                    if !this.quick_view && (this.slice_mode || ev.modifiers.shift) {
                         if let Some(frac) = this.fraction_at_x(ev.position.x) {
                             this.scrubbing = false;
                             this.selecting_slice = Some(frac);
@@ -583,10 +586,11 @@ impl Render for AudioView {
         } else {
             AssetIcon::Play
         };
-        let play_label = if playing {
-            "Pause (Space)"
-        } else {
-            "Play (Space)"
+        let play_label = match (playing, self.quick_view) {
+            (true, true) => "Pause",
+            (false, true) => "Play",
+            (true, false) => "Pause (Space)",
+            (false, false) => "Play (Space)",
         };
 
         let play_btn = Button::new("audio-play-toggle")
@@ -688,7 +692,7 @@ impl Render for AudioView {
                     .child(play_btn)
                     .child(stop_btn)
                     .child(loop_btn)
-                    .child(auto_btn),
+                    .when(!self.quick_view, |row| row.child(auto_btn)),
             )
             .child(
                 h_flex()
@@ -805,7 +809,10 @@ impl Render for AudioView {
                                         },
                                     )
                                     .when_some(
-                                        self.path.as_ref().filter(|p| p.is_absolute()).cloned(),
+                                        (!self.quick_view)
+                                            .then(|| self.path.as_ref().filter(|p| p.is_absolute()))
+                                            .flatten()
+                                            .cloned(),
                                         |row, path| {
                                             let slice_btn = {
                                                 let btn = Button::new("audio-slice-toggle")

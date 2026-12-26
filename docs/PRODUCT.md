@@ -17,7 +17,7 @@ What began as a million-file tree beside a quick stage has matured into a unifie
 
 Strikebrain Viewer is growing toward deeper understanding of large personal, creative, and engineering corpora — local drives and network shares alike — without turning into a cloud service, a bloated Digital Asset Manager (DAM), or a heavy IDE.
 
-- **Collection-scale comprehension, single-file speed:** Make it effortless to move between understanding a whole library (concepts, drift, duplicates, storage, semantic maps) and opening one photo or log file from Finder in 200 ms.
+- **Collection-scale comprehension, single-file speed:** Make it effortless to move between understanding a whole library (concepts, drift, duplicates, storage, semantic maps) and opening one photo or log file from Finder in 200 ms. Opening a single file from the system defaults to a compact, bare window sized to fit it — closed by `Space` or `Esc`, with `Enter` to open the same file in the full workspace window.
 - **Fewer moving parts over time:** Move toward native, self-contained decoding and inference wherever quality and portability allow, shrinking reliance on sidecar and host binaries.
 - **Rock-solid cross-platform reality:** Close the gap between macOS, Windows, and Linux — especially on real network shares, multi-gigabyte media libraries, and long-running background work.
 
@@ -65,13 +65,13 @@ The ideal Strikebrain Viewer is a single self-contained native binary. Every ext
 - Core workflows must never depend on a user installing third-party host binaries.
 
 ### 7. Keep the default surface quiet; earn every control
-Power must not tax the common case. Advanced capabilities (semantic models, Smart Views, Concepts, Compass, Storage, Companion Rail) stay invisible until invoked or pinned. Launching the app on one folder or opening a single file from Finder must remain immediate, calm, and uncluttered.
+Power must not tax the common case. Advanced capabilities (semantic models, Smart Views, Concepts, Compass, Storage, Companion Rail) stay invisible until invoked or pinned. Launching the app on a folder opens the calm workspace; opening a single file from the system defaults to a compact, bare window sized to fit that file, with zero sidebar or search chrome until you promote it to the full workspace window (`Enter`).
 
 ### 8. Respect OS ownership and user state
 - Never silently destroy unreadable or newer-version saved state; preserve a backup (`state.json.bak`) before writing fresh state.
 - Register as an alternate viewer, never hijacking the user's default apps.
 - Respect whoever owns the installation for updates: in-place bundle swap for writable macOS `.app` installs, Inno Setup for installed Windows copies, the system software installer for `.deb` packages, and the release page for portable archives or source builds.
-- Opening a file on its own must never read or watch its parent folder.
+- Opening a file on its own must never read or watch its parent folder, and its compact window never alters saved workspace folders or window geometry.
 
 ### 9. Encode invariants in code once they are settled
 This document governs product judgment and trade-offs. Whenever a rule can be enforced mechanically — through architecture (one owner, one code path), the type system (borrowing or scoped handles that prevent stale state), lints, or automated tests — move the enforcement into code so neither humans nor agents have to remember it.
@@ -81,5 +81,5 @@ This document governs product judgment and trade-offs. Whenever a rule can be en
 - **No file-content editing or sidecar metadata:** Not a text/code/image/audio editor, batch tag writer, or sidecar database polluting user folders. Reversible filesystem organization (Cut, Copy, Paste, Move, Rename, New Folder, Move to Trash) is in scope; mutating file contents is not.
 - **No cloud dependency:** No user accounts, sync services, hosted search, remote inference, or analytics.
 - **No filter-bar sprawl:** The sidebar tree filter remains one compact input (ANDed terms, `-exclude`, and five kind tabs) — no regex mode, glob lists, or chip builders there.
-- **No workspace/IDE bloat:** One calm window with top-level folders, a unified title bar, and a single stage with Back/Forward history — not tabbed documents, floating tool palettes, or a plugin marketplace.
+- **No workspace/IDE bloat:** One calm workspace window with top-level folders, a unified title bar, and a single stage with Back/Forward history (plus compact bare preview windows when opening a single file from the system) — not tabbed documents, floating tool palettes, or a plugin marketplace.
 - **No bespoke update frameworks or channels:** No Sparkle, Velopack, delta patchers, or beta release channels; standard OS packages and signed releases only.

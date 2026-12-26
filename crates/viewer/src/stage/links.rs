@@ -101,8 +101,12 @@ impl Stage {
             .explorer()
             .and_then(|e| e.tree().find_abs(&path).map(|id| e.tree().is_file(id)))
         {
-            self.state
-                .update(cx, |s, cx| s.follow_document(path, file, fragment, cx));
+            if self.quick_view && !file {
+                cx.emit(super::PromotePath(path));
+            } else {
+                self.state
+                    .update(cx, |s, cx| s.follow_document(path, file, fragment, cx));
+            }
             return;
         }
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -119,9 +123,14 @@ impl Stage {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match target {
-                Ok((path, file)) => this
-                    .state
-                    .update(cx, |s, cx| s.follow_document(path, file, fragment, cx)),
+                Ok((path, file)) => {
+                    if this.quick_view && !file {
+                        cx.emit(super::PromotePath(path));
+                    } else {
+                        this.state
+                            .update(cx, |s, cx| s.follow_document(path, file, fragment, cx));
+                    }
+                }
                 Err(err) => drop(window.prompt(
                     PromptLevel::Warning,
                     "Couldn't open link",
