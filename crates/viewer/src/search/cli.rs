@@ -588,6 +588,33 @@ struct DiskCheckContext<'a> {
     inventory: &'a ScopeIndexInventory,
 }
 
+fn check_indexed_rows(
+    ctx: &DiskCheckContext<'_>,
+    key: &str,
+    abs_path: PathBuf,
+    size: i64,
+    mtime: i64,
+    require_media_vectors: bool,
+    drift: &mut DiskDrift,
+) {
+    let file_row = ctx.inventory.files.get(key);
+    let text_row = ctx.inventory.text_docs.get(key);
+    let failed_row = ctx.inventory.failed_files.get(key);
+    let stale_file = file_row.is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
+    let stale_text = text_row.is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
+    let missing_media_vectors = require_media_vectors
+        && ctx.media_vectors_enabled
+        && file_row.is_none()
+        && text_row.is_some_and(|&(_, _, kind)| kind != MediaKind::Text)
+        && failed_row.is_none_or(|&(fs, fm)| (size, mtime) != (fs, fm));
+    if stale_file || stale_text {
+        drift.modified_files += 1;
+        drift.stale_paths.insert(abs_path);
+    } else if missing_media_vectors {
+        drift.new_files += 1;
+    }
+}
+
 fn check_disk_file_against_index(
     ctx: &DiskCheckContext<'_>,
     child_path: PathBuf,
@@ -628,15 +655,8 @@ fn check_disk_file_against_index(
         return;
     };
     drift.seen_keys.insert(key.clone());
-    let file_row = ctx.inventory.files.get(&key);
-    let text_row = ctx.inventory.text_docs.get(&key);
-    if file_row.is_some() || text_row.is_some() {
-        let stale_file = file_row.is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
-        let stale_text = text_row.is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
-        if stale_file || stale_text {
-            drift.modified_files += 1;
-            drift.stale_paths.insert(child_path);
-        }
+    if ctx.inventory.files.contains_key(&key) || ctx.inventory.text_docs.contains_key(&key) {
+        check_indexed_rows(ctx, &key, child_path, size, mtime, true, drift);
     } else if let Some(&(fail_size, fail_mtime)) = ctx.inventory.failed_files.get(&key) {
         if (size, mtime) != (fail_size, fail_mtime) {
             drift.modified_files += 1;
@@ -681,15 +701,14 @@ fn regular_file_without_symlink_ancestors(
 }
 
 fn check_unvisited_indexed_key(
-    root: &Path,
+    ctx: &DiskCheckContext<'_>,
     key: &str,
-    inventory: &ScopeIndexInventory,
     dir_cache: &mut HashMap<PathBuf, bool>,
     drift: &mut DiskDrift,
     missing_paths: &mut HashSet<PathBuf>,
 ) {
-    let abs_path = root.join(key);
-    let Some(meta) = regular_file_without_symlink_ancestors(root, key, dir_cache) else {
+    let abs_path = ctx.root.join(key);
+    let Some(meta) = regular_file_without_symlink_ancestors(ctx.root, key, dir_cache) else {
         missing_paths.insert(abs_path);
         return;
     };
@@ -699,18 +718,22 @@ fn check_unvisited_indexed_key(
     let Ok(mtime) = index::stamp(&meta) else {
         return;
     };
-    let stale_file = inventory
-        .files
-        .get(key)
-        .is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
-    let stale_text = inventory
+    let policy_wants_kind = ctx
+        .inventory
         .text_docs
         .get(key)
-        .is_some_and(|&(s, m, _)| (size, mtime) != (s, m));
-    if stale_file || stale_text {
-        drift.modified_files += 1;
-        drift.stale_paths.insert(abs_path);
-    }
+        .is_some_and(|&(_, _, kind)| ctx.policy.includes_kind(kind));
+    let require_media_vectors =
+        policy_wants_kind && !is_scope_excluded(ctx.root, &abs_path, ctx.policy);
+    check_indexed_rows(
+        ctx,
+        key,
+        abs_path,
+        size,
+        mtime,
+        require_media_vectors,
+        drift,
+    );
 }
 
 fn walk_scope_tree(
@@ -795,9 +818,8 @@ fn compare_index_with_disk(
     for key in inventory.files.keys().chain(inventory.text_docs.keys()) {
         if indexed_keys.insert(key.as_str()) && !drift.seen_keys.contains(key) {
             check_unvisited_indexed_key(
-                root,
+                &check_ctx,
                 key,
-                &inventory,
                 &mut dir_cache,
                 &mut drift,
                 &mut missing_paths,
@@ -2102,5 +2124,80 @@ mod tests {
         assert!(out.warnings.iter().any(|w| w.contains("unreadable folder")));
         assert_eq!(out.results.len(), 1);
         assert_eq!(out.results[0].path, pic);
+    }
+
+    #[test]
+    fn metadata_only_tagged_image_reports_missing_vectors_when_media_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("renders");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+
+        let prompt_png = root.join("render.png");
+        let mut png_bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        let payload = b"Description\0vintage red sneakers studio lighting";
+        png_bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+        png_bytes.extend_from_slice(b"tEXt");
+        png_bytes.extend_from_slice(payload);
+        png_bytes.extend_from_slice(&[0; 4]);
+        png_bytes.extend_from_slice(&0_u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IEND");
+        png_bytes.extend_from_slice(&[0; 4]);
+        fs::write(&prompt_png, &png_bytes).unwrap();
+
+        let profile = crate::search::resolve_profile(Some(&store), None);
+        let mut idx = crate::search::index::Index::open(&store, profile, &root).unwrap();
+        idx.index_media_metadata_only(&prompt_png, crate::search::MediaKind::Image)
+            .unwrap();
+        drop(idx);
+
+        let args = CliSearchArgs {
+            folders: vec![root.clone()],
+            kind: KindFilter::Images,
+            mode: SearchMode::Exact,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "red sneakers".to_owned(),
+        };
+        let (no_pack, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(no_pack.up_to_date);
+        assert_eq!(no_pack.folders[0].status, FolderStatus::Indexed);
+        assert_eq!(no_pack.folders[0].new_files, 0);
+        assert_eq!(no_pack.results.len(), 1);
+        assert_eq!(no_pack.results[0].path, prompt_png);
+
+        crate::search::pack::create_sparse_installed_for(&store, profile);
+        crate::search::pack::create_sparse_media_for(&store, profile);
+
+        let (enabled, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!enabled.up_to_date);
+        assert_eq!(enabled.folders[0].status, FolderStatus::Stale);
+        assert_eq!(enabled.folders[0].new_files, 1);
+
+        let idx = crate::search::index::Index::open(&store, profile, &root).unwrap();
+        idx.record_failure(
+            &prompt_png,
+            crate::search::MediaKind::Image,
+            "Invalid PNG image stream",
+            None,
+        )
+        .unwrap();
+        drop(idx);
+
+        let (failed_recorded, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(failed_recorded.up_to_date);
+        assert_eq!(failed_recorded.folders[0].status, FolderStatus::Indexed);
+        assert_eq!(failed_recorded.folders[0].new_files, 0);
+        assert_eq!(failed_recorded.folders[0].failed_files, 1);
     }
 }
