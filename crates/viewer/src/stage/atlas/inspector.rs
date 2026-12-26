@@ -271,7 +271,7 @@ impl AtlasView {
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child("NEAREST NEIGHBORS"),
+                        .child("Nearest Neighbors"),
                 )
                 .children(rows)
                 .into_any_element(),
@@ -581,7 +581,7 @@ fn render_compass_pole_pins(idx: usize, cx: &Context<AtlasView>) -> impl IntoEle
                 .text_size(px(10.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child("COMPASS POLE"),
+                .child("Compass Pole"),
         )
         .child(row)
 }

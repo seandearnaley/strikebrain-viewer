@@ -176,6 +176,7 @@ fn cmd_i_toggles_floating_inspector_with_zero_layout_shift_and_copies_ai_prompt(
         w.render_frame(cx);
         assert_eq!(w.find("stage").bounds(), stage_bounds_before);
         assert_eq!(w.find("inspector-toggle").label(), Some("Hide Inspector"));
+        assert_eq!(w.find("inspector-close").label(), Some("Hide Inspector"));
         assert!(w.find("stage-inspector").visible());
         assert_eq!(w.find("inspector-title").label(), Some("cathedral.png"));
         assert_eq!(

@@ -143,9 +143,7 @@ impl RenderOnce for SelectionBar {
     }
 }
 
-/// `n` with its digits grouped in threes: 1,650,231.
-pub(crate) fn grouped(n: usize) -> String {
-    let digits = n.to_string();
+fn grouped_digits(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (ix, digit) in digits.chars().enumerate() {
         if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
@@ -154,6 +152,15 @@ pub(crate) fn grouped(n: usize) -> String {
         out.push(digit);
     }
     out
+}
+
+/// `n` with its digits grouped in threes: 1,650,231.
+pub(crate) fn grouped(n: usize) -> String {
+    grouped_digits(&n.to_string())
+}
+
+pub(crate) fn grouped_u64(n: u64) -> String {
+    grouped_digits(&n.to_string())
 }
 
 #[cfg(test)]

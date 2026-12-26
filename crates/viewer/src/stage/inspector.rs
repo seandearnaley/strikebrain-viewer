@@ -16,6 +16,7 @@ use gpui_kit::{
 
 use crate::audio::decode::AudioMetadata;
 use crate::audio::format_duration_ms;
+use crate::explorer_panel::{grouped, grouped_u64};
 use crate::menus::REVEAL;
 use crate::metadata::{
     ExifMeta, FileMetadata, GenerationMeta, ImageMeta, MediaDetail, TextMeta, inspect_file,
@@ -240,8 +241,8 @@ impl InspectorOverlay {
                     .xsmall()
                     .ghost()
                     .icon(Icons::Close)
-                    .accessibility_label("Close Inspector")
-                    .tooltip("Close Inspector")
+                    .accessibility_label("Hide Inspector")
+                    .tooltip("Hide Inspector")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, AppState::close_inspector);
                     })),
@@ -384,6 +385,7 @@ impl InspectorOverlay {
                         Button::new("inspector-reveal")
                             .xsmall()
                             .ghost()
+                            .icon(Icons::FolderOpen)
                             .label("Reveal")
                             .tooltip(REVEAL)
                             .accessibility_label(REVEAL)
@@ -603,7 +605,7 @@ fn render_audio_specs(audio: &AudioMetadata, cx: &App) -> AnyElement {
     let bpm = audio.bpm.map(|b| format!("{b} BPM"));
     let loop_range = audio
         .loop_frames
-        .map(|(start, end)| format!("{start}–{end} frames"));
+        .map(|(start, end)| format!("{}–{} frames", grouped_u64(start), grouped_u64(end)));
 
     v_flex()
         .gap_1p5()
@@ -685,14 +687,14 @@ fn render_video_specs(video: &VideoMetadata, cx: &App) -> AnyElement {
 
 fn render_text_specs(text: &TextMeta, cx: &App) -> AnyElement {
     let lines = if text.truncated {
-        format!("{}+", text.lines)
+        format!("{}+", grouped(text.lines))
     } else {
-        text.lines.to_string()
+        grouped(text.lines)
     };
     let chars = if text.truncated {
-        format!("{}+", text.chars)
+        format!("{}+", grouped(text.chars))
     } else {
-        text.chars.to_string()
+        grouped(text.chars)
     };
     v_flex()
         .gap_1p5()
