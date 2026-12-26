@@ -132,7 +132,10 @@ pub(crate) struct RenderedCard {
 enum CardEntry {
     Ready(RenderedCard),
     Failed(SharedString),
+    NoRoom { bytes: usize },
 }
+
+const NO_ROOM_MESSAGE: &str = "Diagram exceeds cache memory budget";
 
 type RenderKey = (u64, bool);
 
@@ -145,6 +148,7 @@ struct DrawnBlocks {
 pub(crate) struct MermaidDiagrams {
     document: Option<Arc<Path>>,
     entries: Lru<RenderKey, CardEntry>,
+    max_entries: usize,
     drawing: DrawnBlocks,
     on_screen: DrawnBlocks,
     in_flight: HashMap<RenderKey, (CancelToken, Task<()>)>,
@@ -183,6 +187,7 @@ impl MermaidDiagrams {
         Self {
             document: None,
             entries: Lru::with_max_len(CACHE_BUDGET_BYTES, CACHE_MAX_ENTRIES),
+            max_entries: CACHE_MAX_ENTRIES,
             drawing: DrawnBlocks::default(),
             on_screen: DrawnBlocks::default(),
             in_flight: HashMap::new(),
@@ -262,14 +267,40 @@ impl MermaidDiagrams {
         self.notify_host(cx);
     }
 
+    fn kept_usage(&self, excluding: RenderKey) -> (usize, usize) {
+        let mut count = 0;
+        let mut bytes = 0usize;
+        for (k, _) in self.entries.iter() {
+            if *k != excluding && self.on_screen.all.contains(k) {
+                count += 1;
+                bytes = bytes.saturating_add(self.entries.cost(k).unwrap_or(0));
+            }
+        }
+        (count, bytes)
+    }
+
+    fn has_room_for(&self, key: RenderKey, bytes: usize) -> bool {
+        if bytes > self.entries.budget() {
+            return false;
+        }
+        let (kept_count, kept_bytes) = self.kept_usage(key);
+        kept_count < self.max_entries && kept_bytes.saturating_add(bytes) <= self.entries.budget()
+    }
+
+    fn needs_render(&self, key: RenderKey) -> bool {
+        match self.entries.peek(&key) {
+            None => self.has_room_for(key, 0),
+            Some(CardEntry::NoRoom { bytes }) => self.has_room_for(key, *bytes),
+            Some(CardEntry::Ready(_) | CardEntry::Failed(_)) => false,
+        }
+    }
+
     fn render_on_screen(&mut self, cx: &mut Context<Self>) {
         let pending: Vec<(RenderKey, SharedString)> = self
             .on_screen
             .in_order
             .iter()
-            .filter(|(key, _)| {
-                !self.in_flight.contains_key(key) && self.entries.peek(key).is_none()
-            })
+            .filter(|(key, _)| !self.in_flight.contains_key(key) && self.needs_render(*key))
             .take(MAX_IN_FLIGHT.saturating_sub(self.in_flight.len()))
             .cloned()
             .collect();
@@ -312,10 +343,25 @@ impl MermaidDiagrams {
         result: Result<RenderedCard, SharedString>,
         cx: &mut Context<Self>,
     ) {
+        let (kept_count, kept_bytes) = self.kept_usage(key);
+        if kept_count >= self.max_entries {
+            if let Ok(card) = result {
+                cx.drop_image(card.image, None);
+            }
+            self.notify_host(cx);
+            return;
+        }
         let (entry, cost) = match result {
             Ok(card) => {
                 let bytes = card.bytes;
-                (CardEntry::Ready(card), bytes)
+                if bytes <= self.entries.budget()
+                    && kept_bytes.saturating_add(bytes) <= self.entries.budget()
+                {
+                    (CardEntry::Ready(card), bytes)
+                } else {
+                    cx.drop_image(card.image, None);
+                    (CardEntry::NoRoom { bytes }, 0)
+                }
             }
             Err(message) => (CardEntry::Failed(message), 0),
         };
@@ -346,7 +392,9 @@ impl MermaidDiagrams {
                 });
             });
         }
-        if self.drawing.all.insert(key) {
+        let over_entry_limit =
+            !self.drawing.all.contains(&key) && self.drawing.all.len() >= self.max_entries;
+        if !over_entry_limit && self.drawing.all.insert(key) {
             self.drawing.in_order.push((key, block.source.clone()));
         }
 
@@ -359,10 +407,15 @@ impl MermaidDiagrams {
             }
             _ => PLACEHOLDER_HEIGHT,
         };
-        let card_state = self.entries.get(&key).map(|entry| match entry {
-            CardEntry::Ready(card) => Ok(card.clone()),
-            CardEntry::Failed(msg) => Err(msg.clone()),
-        });
+        let card_state = self
+            .entries
+            .get(&key)
+            .map(|entry| match entry {
+                CardEntry::Ready(card) => Ok(card.clone()),
+                CardEntry::Failed(msg) => Err(msg.clone()),
+                CardEntry::NoRoom { .. } => Err(SharedString::from(NO_ROOM_MESSAGE)),
+            })
+            .or_else(|| over_entry_limit.then(|| Err(SharedString::from(NO_ROOM_MESSAGE))));
         let (title_text, is_error) = match &card_state {
             Some(Ok(card)) => (card.family.clone(), false),
             Some(Err(_)) => (SharedString::from("Mermaid error"), true),
@@ -1378,5 +1431,69 @@ mod tests {
         assert!((raster_bucket(1.8, 600.0, 400.0) - 2.0).abs() < 0.01);
         assert!((raster_bucket(3.5, 400.0, 300.0) - 4.0).abs() < 0.01);
         assert!(raster_bucket(4.0, 2000.0, 400.0) <= 1.05);
+    }
+
+    #[gpui_kit::test]
+    fn cache_admission_enforces_byte_and_entry_limits_for_visible_diagrams(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let make_card = |svg: &SvgRenderer, bytes: usize| {
+            let parsed = svg
+                .parse_svg(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>",
+                )
+                .unwrap();
+            let image = svg.render_parsed(&parsed, 1.0_f32).unwrap();
+            RenderedCard {
+                image,
+                parsed: Arc::new(parsed),
+                width: 10.0,
+                height: 10.0,
+                family: SharedString::from("Flowchart"),
+                bytes,
+            }
+        };
+
+        let diagrams = cx.new(|cx| {
+            let mut d = MermaidDiagrams::new(cx);
+            d.entries = Lru::with_max_len(100, 2);
+            d.max_entries = 2;
+            d
+        });
+
+        diagrams.update(cx, |d, cx| {
+            let svg = d.svg.clone();
+            let k1 = (1, false);
+            let k2 = (2, false);
+            let k3 = (3, false);
+            d.on_screen.all.insert(k1);
+            d.on_screen.all.insert(k2);
+
+            d.landed(k1, Ok(make_card(&svg, 60)), cx);
+            assert_eq!(d.entries.used(), 60);
+            assert_eq!(d.entries.len(), 1);
+            assert!(matches!(d.entries.peek(&k1), Some(CardEntry::Ready(_))));
+
+            d.landed(k2, Ok(make_card(&svg, 60)), cx);
+            assert_eq!(d.entries.used(), 60);
+            assert_eq!(d.entries.len(), 2);
+            assert!(matches!(
+                d.entries.peek(&k2),
+                Some(CardEntry::NoRoom { bytes: 60 })
+            ));
+            assert!(!d.needs_render(k2));
+
+            d.landed(k3, Ok(make_card(&svg, 10)), cx);
+            assert_eq!(d.entries.used(), 60);
+            assert_eq!(d.entries.len(), 2);
+            assert!(d.entries.peek(&k3).is_none());
+
+            d.on_screen.all.remove(&k1);
+            assert!(d.needs_render(k2));
+            d.landed(k2, Ok(make_card(&svg, 60)), cx);
+            assert_eq!(d.entries.used(), 60);
+            assert!(matches!(d.entries.peek(&k2), Some(CardEntry::Ready(_))));
+            assert!(d.entries.peek(&k1).is_none());
+        });
     }
 }
