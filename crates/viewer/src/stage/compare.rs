@@ -229,13 +229,32 @@ impl CompareView {
         }
     }
 
+    fn zoom_bounds(&self) -> (f32, f32) {
+        let fit = self
+            .panes
+            .get(self.active)
+            .map_or(MIN_ZOOM, |p| p.metrics.get().fit_zoom);
+        let min_zoom = if fit > 0.0 {
+            fit.min(MIN_ZOOM)
+        } else {
+            MIN_ZOOM
+        };
+        (min_zoom, fit.max(MAX_ZOOM))
+    }
+
     pub(crate) fn zoom_in(&mut self, cx: &mut Context<Self>) {
         let current = self.effective_zoom(self.active);
-        let next = if current <= 0.0 {
-            1.0
+        let (min_zoom, max_zoom) = self.zoom_bounds();
+        let base = if current <= 0.0 {
+            let fit = self
+                .panes
+                .get(self.active)
+                .map_or(1.0, |p| p.metrics.get().fit_zoom);
+            if fit > 0.0 { fit } else { 1.0 }
         } else {
-            (current * ZOOM_STEP).clamp(MIN_ZOOM, MAX_ZOOM)
+            current
         };
+        let next = (base * ZOOM_STEP).clamp(min_zoom, max_zoom);
         self.set_zoom(next, cx);
     }
 
@@ -244,8 +263,9 @@ impl CompareView {
         if current <= 0.0 {
             return;
         }
+        let (min_zoom, _) = self.zoom_bounds();
         let next = current / ZOOM_STEP;
-        if next < MIN_ZOOM {
+        if next < min_zoom {
             self.zoom_reset(cx);
         } else {
             self.set_zoom(next, cx);
@@ -257,10 +277,11 @@ impl CompareView {
     }
 
     fn set_zoom(&mut self, next: f32, cx: &mut Context<Self>) {
+        let (min_zoom, max_zoom) = self.zoom_bounds();
         let clamped = if next <= 0.0 {
             0.0
         } else {
-            next.clamp(MIN_ZOOM, MAX_ZOOM)
+            next.clamp(min_zoom, max_zoom)
         };
         if self.sync_zoom {
             self.zoom = clamped;
@@ -930,14 +951,19 @@ impl CompareView {
                 }
                 let factor = 2_f32.powf(delta / px(128.));
                 let current = this.effective_zoom(ix);
+                let fit = this.panes.get(ix).map_or(1.0, |p| p.metrics.get().fit_zoom);
                 let base = if current <= 0.0 {
-                    let fit = this.panes.get(ix).map_or(1.0, |p| p.metrics.get().fit_zoom);
                     if fit > 0.0 { fit } else { 1.0 }
                 } else {
                     current
                 };
+                let min_zoom = if fit > 0.0 {
+                    fit.min(MIN_ZOOM)
+                } else {
+                    MIN_ZOOM
+                };
                 let next = base * factor;
-                if delta < px(0.) && (current <= 0.0 || next < MIN_ZOOM) {
+                if delta < px(0.) && (current <= 0.0 || next < min_zoom) {
                     if current > 0.0 {
                         this.zoom_reset(cx);
                     }
@@ -1284,13 +1310,20 @@ fn render_zoomed_image(
                 excess_y: 0.0,
                 fit_zoom,
             });
+            let draw_w = logical_w * fit_zoom;
+            let draw_h = logical_h * fit_zoom;
             return div()
                 .size_full()
                 .p_2()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(image).size_full().object_fit(ObjectFit::Contain))
+                .child(
+                    img(image)
+                        .w(px(draw_w))
+                        .h(px(draw_h))
+                        .object_fit(ObjectFit::Contain),
+                )
                 .into_any_element();
         }
         let draw_w = logical_w * zoom;
