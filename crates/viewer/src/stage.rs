@@ -169,6 +169,7 @@ struct Asked {
     presenting: bool,
     mode: StageMode,
     check: Option<bool>,
+    following: bool,
     /// Collapsible Related neighbor rail visibility.
     related: RelatedVisibility,
     inspector: InspectorVisibility,
@@ -193,7 +194,9 @@ impl Asked {
     }
 
     fn has_bar(self) -> bool {
-        self.position.is_some() || self.back.is_some() || (self.check.is_some() && !self.presenting)
+        self.position.is_some()
+            || self.back.is_some()
+            || ((self.check.is_some() || self.following) && !self.presenting)
     }
 
     fn of(state: &AppState) -> Self {
@@ -218,6 +221,7 @@ impl Asked {
             presenting,
             mode,
             check: state.staged_check(),
+            following: state.is_following_folder(),
             related: if state.shows_related() && file_view {
                 RelatedVisibility::Open
             } else {

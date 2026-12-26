@@ -401,6 +401,7 @@ impl AppState {
         self.settle_asked_files(cx);
         self.settle_link(cx);
         self.prune_missing_compare_items(cx);
+        self.on_follow_scan_settled(&path, readable, cx);
         self.scan_settled(key, cx);
         (readable && !tree.has_sizes()).then_some(tree)
     }
@@ -522,6 +523,7 @@ impl AppState {
         }
         if !removed.file {
             self.forget_listing(removed.path.clone(), cx);
+            self.stop_following_if_removed(&removed.path);
         }
         std::mem::take(&mut removed.asked_inside)
     }

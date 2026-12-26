@@ -171,6 +171,7 @@ pub(super) struct FolderToolbar {
     pub(super) layout: FolderLayout,
     pub(super) total: usize,
     pub(super) filtered: bool,
+    pub(super) follow: Option<bool>,
 }
 
 pub(super) fn toolbar(bar: Toolbar, cx: &App) -> impl IntoElement + use<> {
@@ -317,6 +318,26 @@ fn crop_button(crop: TileCrop, state: Entity<AppState>) -> impl IntoElement + us
         .on_click(move |_, _, cx| state.update(cx, AppState::toggle_tile_crop))
 }
 
+fn follow_button(following: bool, labels: bool, cx: &App) -> impl IntoElement + use<> {
+    let icon_color = if following {
+        cx.theme().primary
+    } else {
+        cx.theme().muted_foreground
+    };
+    Button::new("folder-follow")
+        .ghost()
+        .small()
+        .compact()
+        .icon(Icon::new(Icons::Radio).text_color(icon_color))
+        .when(labels, |button| button.label("Follow"))
+        .tooltip("Follow Folder")
+        .accessibility_label("Follow Folder")
+        .selected(following)
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(crate::keys::ToggleFollowFolder), cx);
+        })
+}
+
 fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl IntoElement + use<> {
     let Toolbar {
         sort,
@@ -393,7 +414,11 @@ fn toolbar_contents(bar: Toolbar, width: gpui_kit::Pixels, cx: &App) -> impl Int
             |row, ctrl| row.child(grouping_button(ctrl, cx)),
         )
         .when_some(folder, |row, folder| {
-            row.child(
+            let show_follow_label = width >= px(640.);
+            row.when_some(folder.follow, |row, following| {
+                row.child(follow_button(following, show_follow_label, cx))
+            })
+            .child(
                 Button::new("folder-filter")
                     .ghost()
                     .small()
@@ -585,6 +610,7 @@ mod tests {
                 layout: FolderLayout::List,
                 total,
                 filtered: false,
+                follow: Some(false),
             })
         };
         assert_eq!(toolbar_count(1, None), "1 selected");

@@ -132,6 +132,7 @@ impl AppState {
         if total < 2 {
             return false;
         }
+        self.clear_follow();
         self.compare_items = unique;
         self.compare_total = total;
         if self.view == super::StageView::Search {

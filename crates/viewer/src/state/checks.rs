@@ -271,6 +271,7 @@ impl AppState {
     /// After the person changed the checks, the file on the stage having
     /// been `before`: the stage shows what they hold, a new step.
     fn checks_changed(&mut self, before: Option<HeldNode>, cx: &mut Context<Self>) {
+        self.clear_follow();
         self.gallery_order = None;
         self.fragment = None;
         self.pending_link = None;
@@ -288,6 +289,7 @@ impl AppState {
 
     /// Opens an entry on the stage without changing its checkbox.
     pub(crate) fn show(&mut self, node: HeldNode, cx: &mut Context<Self>) {
+        self.clear_follow();
         if self.gallery_len() < 2 {
             self.show_browser_entry(node, Record::Add, cx);
             return;
@@ -322,6 +324,7 @@ impl AppState {
         if !self.is_on_screen(node) {
             return;
         }
+        self.clear_follow();
         self.use_browsed_row(node);
         self.reveal(node, cx);
         self.show_browser_entry(node, Record::Add, cx);
@@ -333,6 +336,7 @@ impl AppState {
         record: Record,
         cx: &mut Context<Self>,
     ) {
+        self.clear_follow();
         self.fragment = None;
         self.pending_link = None;
         self.open_entry(node, cx);
@@ -408,6 +412,7 @@ impl AppState {
 
     fn move_to_neighbour(&mut self, to: Option<HeldNode>, cx: &mut Context<Self>) {
         if let Some(to) = to {
+            self.clear_follow();
             self.fragment = None;
             self.pending_link = None;
             self.current = Some(to);

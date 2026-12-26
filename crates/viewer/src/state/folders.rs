@@ -870,6 +870,7 @@ impl AppState {
             return false;
         };
         let fragment = self.pending_link.take().and_then(|link| link.fragment);
+        self.clear_follow();
         self.use_browsed_row(node);
         self.reveal(node, cx);
         self.open_entry(node, cx);
@@ -971,6 +972,7 @@ impl AppState {
                 let Some(node) = self.listed(path) else {
                     continue;
                 };
+                self.clear_follow();
                 if asked.check {
                     self.check_and_show(node, cx);
                 } else {
@@ -1177,6 +1179,7 @@ impl AppState {
         for batch in removed_batches {
             self.record_batch_resolution(batch, None, None, cx);
         }
+        self.stop_following_if_removed(&path);
         if self
             .pending_link
             .as_ref()

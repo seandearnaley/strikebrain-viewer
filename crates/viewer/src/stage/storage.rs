@@ -234,6 +234,13 @@ enum Row {
     File(PathBuf),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FollowIndicator {
+    #[default]
+    Off,
+    Active,
+}
+
 /// Storage analysis view for the currently opened folder.
 pub(crate) struct StorageView {
     state: Entity<AppState>,
@@ -245,6 +252,7 @@ pub(crate) struct StorageView {
     /// Last folder path synced from the sidebar explorer so unrelated `AppState`
     /// notifications (Expand All, Sort, Check, Filter) never reset drill-down.
     last_explorer_target: Option<PathBuf>,
+    follow_indicator: FollowIndicator,
     target_path: Option<PathBuf>,
     shown: Option<Shown>,
     times_shown: u64,
@@ -337,6 +345,7 @@ impl StorageView {
             scan_root: None,
             stale: false,
             last_explorer_target: None,
+            follow_indicator: FollowIndicator::Off,
             target_path: None,
             shown: None,
             times_shown: 0,
@@ -447,7 +456,7 @@ impl StorageView {
     /// only when the explorer itself moved to a different folder, and refreshes
     /// live filter slices whenever sidebar query/kind changes.
     pub(crate) fn sync(&mut self, cx: &mut Context<Self>) {
-        let (target, next_filter) = {
+        let (target, next_filter, following) = {
             let state = self.state.read(cx);
             if state.stage_view() != crate::StageView::Folder
                 || state.folder_layout() != FolderLayout::Storage
@@ -473,8 +482,18 @@ impl StorageView {
                     .map_or_else(|| folder_abs.clone(), |top| tree.abs_path(top));
                 Some((root_abs, folder_abs))
             });
-            (target, filter)
+            let indicator = if state.is_following_folder() {
+                FollowIndicator::Active
+            } else {
+                FollowIndicator::Off
+            };
+            (target, filter, indicator)
         };
+
+        if following != self.follow_indicator {
+            self.follow_indicator = following;
+            cx.notify();
+        }
 
         if next_filter != self.last_filter {
             self.last_filter = next_filter;
@@ -2244,6 +2263,9 @@ impl StorageView {
                 layout: FolderLayout::Storage,
                 total,
                 filtered,
+                follow: state
+                    .can_follow_folder()
+                    .then(|| state.is_following_folder()),
             }),
             state: self.state.clone(),
             density: None,

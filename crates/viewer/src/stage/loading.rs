@@ -111,6 +111,7 @@ impl Stage {
                 asked.presenting,
                 asked.mode,
                 asked.check,
+                asked.following,
                 asked.folder_layout,
                 asked.related,
                 asked.inspector,

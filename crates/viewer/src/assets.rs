@@ -49,6 +49,7 @@ icon_assets!(
         Columns2,
         Link2,
         Maximize2,
+        Radio,
         Trash
     ]
 );

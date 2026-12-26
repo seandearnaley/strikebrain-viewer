@@ -19,8 +19,8 @@ use crate::keys::{
     CloseWindow, CompareSelected, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView,
     FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers,
     Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal,
-    SelectFile, ShowAll, StartPresenting, ToggleCheckAutomatically, ToggleInspector,
-    ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    SelectFile, ShowAll, StartPresenting, ToggleCheckAutomatically, ToggleFollowFolder,
+    ToggleInspector, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -35,12 +35,20 @@ pub(crate) const REVEAL: &str = if cfg!(target_os = "macos") {
     "Show in File Manager"
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FollowMenu {
+    #[default]
+    Off,
+    Active,
+}
+
 /// What the menu bar shows of the window's state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MenuBar {
     pub(crate) folder_layout: crate::FolderLayout,
     /// Whether Show Ignored is checked.
     pub(crate) shows_ignored: bool,
+    pub(crate) following_folder: FollowMenu,
     /// Whether the View menu offers Show Sidebar.
     pub(crate) explorer_hidden: bool,
     /// Whether Check Automatically is checked.
@@ -121,6 +129,8 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::action("Zoom to Fit", ZoomReset),
             MenuItem::separator(),
             MenuItem::action("Show Ignored", ToggleShowIgnored).checked(bar.shows_ignored),
+            MenuItem::action("Follow Folder", ToggleFollowFolder)
+                .checked(bar.following_folder == FollowMenu::Active),
             MenuItem::action("Refresh", Refresh),
             MenuItem::separator(),
             MenuItem::action("As Gallery", FolderGalleryView)
@@ -304,6 +314,7 @@ mod tests {
                 "Zoom to Fit",
                 "-",
                 "Show Ignored",
+                "Follow Folder",
                 "Refresh",
                 "-",
                 "As Gallery",
@@ -325,6 +336,7 @@ mod tests {
                 .1
         };
         assert!(!view_checked(&bar, "Show Ignored"));
+        assert!(!view_checked(&bar, "Follow Folder"));
         assert!(!bar[0].1[2].1);
     }
 
@@ -359,6 +371,19 @@ mod tests {
         assert!(
             checked(cx, automatic)[0].1[2].1,
             "Check Automatically is checked"
+        );
+        let following = MenuBar {
+            following_folder: super::FollowMenu::Active,
+            ..MenuBar::default()
+        };
+        assert!(
+            checked(cx, following)[3]
+                .1
+                .iter()
+                .find(|(name, _)| name == "Follow Folder")
+                .expect("Follow Folder item")
+                .1,
+            "Follow Folder is checked"
         );
     }
 }
