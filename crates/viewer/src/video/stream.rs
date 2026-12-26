@@ -571,7 +571,7 @@ impl DecodeBackend {
             }
         }
         Ok(Self::Ffmpeg(FfmpegSource::spawn(
-            path, meta.fps, target_ms, work_gen, feed,
+            path, meta, target_ms, work_gen, feed,
         )?))
     }
 
@@ -1292,20 +1292,38 @@ struct FfmpegSource {
     reader: BufReader<ChildStdout>,
     rgb_scratch: Vec<u8>,
     watchdog: FfmpegWatchdog,
+    skip_until_ms: Option<u64>,
+    last_skipped: Option<BufferedFrame>,
+    pending: Option<BufferedFrame>,
+    eof: bool,
 }
 
 impl FfmpegSource {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "positive clamped fps produces a small positive frame duration in ms"
+    )]
     fn spawn(
         path: &Path,
-        fps: Option<f32>,
-        start_ms: u64,
+        meta: &VideoMetadata,
+        target_ms: u64,
         work_gen: u64,
         feed: &Arc<VideoFeed>,
     ) -> Result<Self> {
-        let fps = fps
+        let fps = meta
+            .fps
             .filter(|f| f.is_finite() && *f >= 1.0)
             .unwrap_or(30.0)
             .clamp(1.0, 60.0);
+        let tail_pad = 250u64.max(((1000.0 / f64::from(fps)).ceil() as u64).saturating_mul(2));
+        let start_ms =
+            if meta.duration_ms > 0 && target_ms >= meta.duration_ms.saturating_sub(tail_pad) {
+                meta.duration_ms.saturating_sub(tail_pad)
+            } else {
+                target_ms
+            };
+        let skip_until_ms = (start_ms < target_ms).then_some(target_ms);
         let legacy = VSYNC_MODE.load(Ordering::Relaxed) == VSYNC_LEGACY;
         let watchdog = FfmpegWatchdog::new(Arc::clone(feed), feed.read_timeout)?;
         let reader = Self::spawn_process(path, fps, start_ms, legacy, work_gen, feed)?;
@@ -1318,6 +1336,10 @@ impl FfmpegSource {
             reader,
             rgb_scratch: Vec::new(),
             watchdog,
+            skip_until_ms,
+            last_skipped: None,
+            pending: None,
+            eof: false,
         })
     }
 
@@ -1438,11 +1460,11 @@ impl FfmpegSource {
         result
     }
 
-    fn next_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
+    fn next_raw_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
         if feed.is_stopped() {
             return Ok(None);
         }
-        let dims = match self.read_ppm_frame_timed() {
+        let mut dims = match self.read_ppm_frame_timed() {
             Ok(Some(dims)) => {
                 if VSYNC_MODE.load(Ordering::Relaxed) == VSYNC_UNKNOWN {
                     VSYNC_MODE.store(
@@ -1476,6 +1498,33 @@ impl FfmpegSource {
             Ok(None) => None,
             Err(err) => return Err(err),
         };
+        if dims.is_none()
+            && self.frame_index == 0
+            && self.start_ms > 0
+            && !self.watchdog.timed_out()
+            && !feed.is_stopped()
+        {
+            self.skip_until_ms.get_or_insert(self.start_ms);
+            let mut backoff = 1_000u64;
+            while self.start_ms > 0 && !feed.is_stopped() {
+                feed.reap_active_child();
+                self.start_ms = self.start_ms.saturating_sub(backoff);
+                self.reader = Self::spawn_process(
+                    &self.path,
+                    self.fps,
+                    self.start_ms,
+                    self.legacy_vsync,
+                    work_gen,
+                    feed,
+                )?;
+                let retried = self.read_ppm_frame_timed()?;
+                if retried.is_some() {
+                    dims = retried;
+                    break;
+                }
+                backoff = backoff.saturating_mul(2);
+            }
+        }
         let Some((width, height)) = dims else {
             return Ok(None);
         };
@@ -1491,6 +1540,41 @@ impl FfmpegSource {
             height,
             bgra,
         }))
+    }
+
+    fn next_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
+        if let Some(frame) = self.pending.take() {
+            return Ok(Some(frame));
+        }
+        if self.eof || feed.is_stopped() {
+            return Ok(None);
+        }
+        loop {
+            let Some(frame) = self.next_raw_frame(feed, work_gen)? else {
+                self.eof = true;
+                if self.skip_until_ms.take().is_some()
+                    && let Some(last) = self.last_skipped.take()
+                {
+                    return Ok(Some(last));
+                }
+                return Ok(None);
+            };
+            if let Some(target) = self.skip_until_ms {
+                if frame.timestamp_ms < target {
+                    self.last_skipped = Some(frame);
+                    continue;
+                }
+                self.skip_until_ms = None;
+                if frame.timestamp_ms > target
+                    && let Some(prev) = self.last_skipped.take()
+                {
+                    self.pending = Some(frame);
+                    return Ok(Some(prev));
+                }
+                self.last_skipped = None;
+            }
+            return Ok(Some(frame));
+        }
     }
 }
 
@@ -1893,12 +1977,22 @@ mod tests {
         assert_eq!(f0.timestamp_ms, 0);
 
         let _ = playback.stream.seek(1_500, Some(0));
-        let (f_mid, _) = wait_frame(&playback.stream, 1_500, Some(0), cur_gen);
+        let (f_mid, mid_gen) = wait_frame(&playback.stream, 1_500, Some(0), cur_gen);
         assert_eq!((f_mid.width, f_mid.height), (320, 180));
         assert!(
             (1_400..=1_700).contains(&f_mid.timestamp_ms),
             "expected ffmpeg stream seek near 1500 ms, got {} ms",
             f_mid.timestamp_ms
+        );
+
+        let end_ms = playback.metadata.duration_ms.max(3_000);
+        let _ = playback.stream.seek(end_ms, Some(f_mid.timestamp_ms));
+        let (f_end, _) = wait_frame(&playback.stream, end_ms, Some(f_mid.timestamp_ms), mid_gen);
+        assert_eq!((f_end.width, f_end.height), (320, 180));
+        assert!(
+            f_end.timestamp_ms >= end_ms.saturating_sub(300),
+            "expected final frame near {end_ms} ms, got {} ms",
+            f_end.timestamp_ms
         );
         playback.stream.close_and_join();
     }
@@ -1971,6 +2065,10 @@ mod tests {
             reader: BufReader::new(stdout),
             rgb_scratch: Vec::new(),
             watchdog,
+            skip_until_ms: None,
+            last_skipped: None,
+            pending: None,
+            eof: false,
         };
         let first = src.next_frame(&feed, 0).unwrap();
         assert!(first.is_some(), "initial frame arrives immediately");
