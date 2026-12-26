@@ -2240,46 +2240,27 @@ mod tests {
 
     #[test]
     fn ffmpeg_nonzero_exit_after_frames_reports_stream_error() {
-        if !has_ffmpeg() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let corrupt = dir.path().join("partial.ppm");
-        let mut payload = Vec::new();
-        payload.extend_from_slice(b"P6\n4 4\n255\n");
-        payload.extend_from_slice(&[255, 0, 0].repeat(16));
-        payload.extend_from_slice(b"P6\n4 4\n255\nCORRUPT");
-        std::fs::write(&corrupt, payload).unwrap();
-
         let feed = Arc::new(VideoFeed::new(0, 4, 1024 * 1024, Duration::from_secs(5)));
-        let mut cmd = Command::new(resolve_media_tool("ffmpeg"));
-        cmd.args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-xerror",
-            "-f",
-            "image2pipe",
-            "-c:v",
-            "ppm",
-            "-i",
-        ])
-        .arg(&corrupt)
-        .args([
-            "-f",
-            "image2pipe",
-            "-c:v",
-            "ppm",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ]);
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", r"printf 'P6\n1 1\n255\nABC'; exit 2"]);
+            c
+        };
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(
-            &mut cmd,
-            crate::video::decode::external::CREATE_NO_WINDOW,
-        );
+        let mut cmd = {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::OpenStandardOutput().Write([byte[]]@(80,54,10,49,32,49,10,50,53,53,10,255,0,0),0,14); exit 2",
+            ]);
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut c,
+                crate::video::decode::external::CREATE_NO_WINDOW,
+            );
+            c
+        };
         let mut child = cmd
             .stdin(Stdio::null())
             .stderr(Stdio::null())
