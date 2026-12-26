@@ -625,7 +625,9 @@ impl VideoStream {
             return FrameLookup::Unchanged;
         }
         let frame = ring.frames[idx].clone();
-        ring.popped_ts = None;
+        if ring.popped_ts.take().is_some() {
+            ring.stream_start_ms = ring.frames.front().map_or(target_ts, |f| f.timestamp_ms);
+        }
         if ring.evict_behind_playhead() {
             self.feed.changed.notify_all();
         }
@@ -2314,6 +2316,46 @@ mod tests {
         assert!(
             src.next_frame(&feed, 0).unwrap().is_none(),
             "superseded generation must abort native forward scan immediately"
+        );
+    }
+
+    #[test]
+    fn clearing_popped_frame_marker_advances_seek_floor() {
+        let feed = Arc::new(VideoFeed::new(0, 3, MAX_STREAM_BYTES, FFMPEG_READ_TIMEOUT));
+        {
+            let mut ring = feed.lock();
+            ring.sought = None;
+            ring.ended = true;
+            for ts in [0u64, 100, 200] {
+                ring.push(BufferedFrame {
+                    timestamp_ms: ts,
+                    width: 4,
+                    height: 4,
+                    bgra: vec![255; 4 * 4 * 4],
+                });
+            }
+        }
+        let stream = VideoStream {
+            feed,
+            worker: Mutex::new(None),
+        };
+        let FrameLookup::Ready {
+            frame: f0,
+            generation: gen0,
+        } = stream.frame_for(0, None, u64::MAX)
+        else {
+            panic!("expected high-pressure pop of frame 0");
+        };
+        assert_eq!(f0.timestamp_ms, 0);
+
+        let FrameLookup::Ready { frame: f1, .. } = stream.frame_for(100, Some(0), gen0) else {
+            panic!("expected low-pressure clone of frame 100");
+        };
+        assert_eq!(f1.timestamp_ms, 100);
+
+        assert!(
+            stream.seek(0, Some(100)),
+            "seeking back to popped frame 0 after moving to frame 100 must request a new decode"
         );
     }
 }
