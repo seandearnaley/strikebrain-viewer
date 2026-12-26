@@ -113,6 +113,7 @@ Written in Rust (`#![forbid(unsafe_code)]`) and drawn directly on the GPU throug
 
 | Version | Highlights |
 | --- | --- |
+| **0.16** | Multi-folder indexing progress, continuous elapsed time, modality-weighted ETA, Homebrew tap & WinGet manifests |
 | **0.15** | Native Rust Mermaid rendering in Markdown and standalone `.mmd`/`.mermaid` files |
 | **0.14** | In-app release notes in the Update Available sheet |
 | **0.13** | Compact single-file QuickView windows and optimistic Trash/delete updates |
