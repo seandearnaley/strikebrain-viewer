@@ -39,6 +39,7 @@ const MIN_BUFFERED_FRAMES: usize = 2;
 const INITIAL_PREROLL_FRAMES: usize = 6;
 const INITIAL_PREROLL_BUDGET: Duration = Duration::from_millis(150);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
+const FFMPEG_READ_TIMEOUT: Duration = Duration::from_secs(12);
 const WAIT_SLICE: Duration = Duration::from_millis(20);
 const REORDER_WINDOW: usize = 8;
 const PPM_HEADER_LIMIT: usize = 64;
@@ -220,16 +221,18 @@ struct VideoFeed {
     changed: Condvar,
     stop: AtomicBool,
     child_gen: AtomicU64,
+    read_timeout: Duration,
     active_child: Mutex<Option<Child>>,
 }
 
 impl VideoFeed {
-    fn new(start_ms: u64, max_frames: usize, max_bytes: usize) -> Self {
+    fn new(start_ms: u64, max_frames: usize, max_bytes: usize, read_timeout: Duration) -> Self {
         Self {
             ring: Mutex::new(StreamRing::new(start_ms, max_frames, max_bytes)),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
             child_gen: AtomicU64::new(0),
+            read_timeout,
             active_child: Mutex::new(None),
         }
     }
@@ -329,7 +332,12 @@ impl VideoStream {
         max_bytes: usize,
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        let feed = Arc::new(VideoFeed::new(start_ms, max_frames, max_bytes));
+        let feed = Arc::new(VideoFeed::new(
+            start_ms,
+            max_frames,
+            max_bytes,
+            FFMPEG_READ_TIMEOUT,
+        ));
         let worker_feed = Arc::clone(&feed);
         let worker_path = path.to_path_buf();
         let handle = std::thread::Builder::new()
@@ -382,6 +390,10 @@ impl VideoStream {
                 .unwrap_or_else(PoisonError::into_inner);
             ring = guard;
         }
+    }
+
+    pub(crate) fn close(&self) {
+        self.feed.close();
     }
 
     pub(crate) fn close_and_join(&self) {
@@ -525,7 +537,7 @@ impl DecodeBackend {
         target_ms: u64,
         prefer_ffmpeg: bool,
         work_gen: u64,
-        feed: &VideoFeed,
+        feed: &Arc<VideoFeed>,
     ) -> Result<Self> {
         if !prefer_ffmpeg
             && let Ok(file) = open_video(path)
@@ -598,7 +610,7 @@ fn wait_for_work(feed: &VideoFeed) -> Option<(Option<u64>, u64)> {
     }
 }
 
-fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &VideoFeed) {
+fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<VideoFeed>) {
     let mut backend: Option<DecodeBackend> = None;
     let mut prefer_ffmpeg = false;
     let mut ever_emitted = false;
@@ -1176,6 +1188,101 @@ impl H264Source {
     }
 }
 
+struct WatchdogState {
+    armed: Option<Instant>,
+    shutdown: bool,
+}
+
+struct FfmpegWatchdog {
+    state: Arc<(Mutex<WatchdogState>, Condvar)>,
+    timed_out: Arc<AtomicBool>,
+    timeout: Duration,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FfmpegWatchdog {
+    fn new(feed: Arc<VideoFeed>, timeout: Duration) -> Result<Self> {
+        let state = Arc::new((
+            Mutex::new(WatchdogState {
+                armed: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let bg_state = Arc::clone(&state);
+        let bg_timed_out = Arc::clone(&timed_out);
+        let thread = std::thread::Builder::new()
+            .name("video-ffmpeg-watchdog".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*bg_state;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if guard.shutdown {
+                        return;
+                    }
+                    let Some(deadline) = guard.armed else {
+                        guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        guard.armed = None;
+                        bg_timed_out.store(true, Ordering::Release);
+                        drop(guard);
+                        feed.kill_active_child();
+                        guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(guard, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = next;
+                }
+            })
+            .context("spawn ffmpeg read watchdog")?;
+        Ok(Self {
+            state,
+            timed_out,
+            timeout,
+            thread: Some(thread),
+        })
+    }
+
+    fn arm(&self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.armed = Some(Instant::now() + self.timeout);
+        cv.notify_all();
+    }
+
+    fn disarm(&self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.armed = None;
+        cv.notify_all();
+    }
+
+    fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for FfmpegWatchdog {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.shutdown = true;
+            guard.armed = None;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _joined = handle.join();
+        }
+    }
+}
+
 struct FfmpegSource {
     path: PathBuf,
     fps: f32,
@@ -1184,6 +1291,7 @@ struct FfmpegSource {
     legacy_vsync: bool,
     reader: BufReader<ChildStdout>,
     rgb_scratch: Vec<u8>,
+    watchdog: FfmpegWatchdog,
 }
 
 impl FfmpegSource {
@@ -1192,13 +1300,14 @@ impl FfmpegSource {
         fps: Option<f32>,
         start_ms: u64,
         work_gen: u64,
-        feed: &VideoFeed,
+        feed: &Arc<VideoFeed>,
     ) -> Result<Self> {
         let fps = fps
             .filter(|f| f.is_finite() && *f >= 1.0)
             .unwrap_or(30.0)
             .clamp(1.0, 60.0);
         let legacy = VSYNC_MODE.load(Ordering::Relaxed) == VSYNC_LEGACY;
+        let watchdog = FfmpegWatchdog::new(Arc::clone(feed), feed.read_timeout)?;
         let reader = Self::spawn_process(path, fps, start_ms, legacy, work_gen, feed)?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -1208,6 +1317,7 @@ impl FfmpegSource {
             legacy_vsync: legacy,
             reader,
             rgb_scratch: Vec::new(),
+            watchdog,
         })
     }
 
@@ -1252,7 +1362,7 @@ impl FfmpegSource {
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(
             &mut cmd,
-            super::decode::external::CREATE_NO_WINDOW,
+            crate::video::decode::external::CREATE_NO_WINDOW,
         );
         let mut child = cmd
             .stdin(Stdio::null())
@@ -1318,11 +1428,21 @@ impl FfmpegSource {
         self.start_ms.saturating_add(offset)
     }
 
+    fn read_ppm_frame_timed(&mut self) -> Result<Option<(u32, u32)>> {
+        self.watchdog.arm();
+        let result = self.read_ppm_frame();
+        self.watchdog.disarm();
+        if self.watchdog.timed_out() {
+            return Err(anyhow::Error::new(super::ToolTimeout));
+        }
+        result
+    }
+
     fn next_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
         if feed.is_stopped() {
             return Ok(None);
         }
-        let dims = match self.read_ppm_frame() {
+        let dims = match self.read_ppm_frame_timed() {
             Ok(Some(dims)) => {
                 if VSYNC_MODE.load(Ordering::Relaxed) == VSYNC_UNKNOWN {
                     VSYNC_MODE.store(
@@ -1339,6 +1459,7 @@ impl FfmpegSource {
             Ok(None)
                 if self.frame_index == 0
                     && !self.legacy_vsync
+                    && !self.watchdog.timed_out()
                     && VSYNC_MODE.load(Ordering::Relaxed) == VSYNC_UNKNOWN
                     && !feed.is_stopped() =>
             {
@@ -1346,7 +1467,7 @@ impl FfmpegSource {
                 self.legacy_vsync = true;
                 self.reader =
                     Self::spawn_process(&self.path, self.fps, self.start_ms, true, work_gen, feed)?;
-                let retried = self.read_ppm_frame()?;
+                let retried = self.read_ppm_frame_timed()?;
                 if retried.is_some() {
                     VSYNC_MODE.store(VSYNC_LEGACY, Ordering::Relaxed);
                 }
@@ -1780,5 +1901,87 @@ mod tests {
             f_mid.timestamp_ms
         );
         playback.stream.close_and_join();
+    }
+
+    #[test]
+    fn ffmpeg_read_watchdog_kills_stalled_child_and_marks_timeout() {
+        let feed = Arc::new(VideoFeed::new(0, 4, 1024, Duration::from_millis(80)));
+        let watchdog = FfmpegWatchdog::new(Arc::clone(&feed), Duration::from_millis(80)).unwrap();
+        assert!(!watchdog.timed_out());
+        watchdog.arm();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !watchdog.timed_out() {
+            assert!(Instant::now() < deadline, "watchdog should fire promptly");
+            std::thread::yield_now();
+        }
+        watchdog.disarm();
+        assert!(watchdog.timed_out());
+    }
+
+    #[test]
+    fn stalled_ffmpeg_pipe_read_times_out_reaps_child_and_fails_stream() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let feed = Arc::new(VideoFeed::new(
+            0,
+            4,
+            1024 * 1024,
+            Duration::from_millis(120),
+        ));
+        let mut cmd = Command::new(resolve_media_tool("ffmpeg"));
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=32x32:r=0.2:d=15",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "ppm",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut cmd,
+            crate::video::decode::external::CREATE_NO_WINDOW,
+        );
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        assert!(feed.set_active_child(child, 0));
+        let watchdog = FfmpegWatchdog::new(Arc::clone(&feed), Duration::from_secs(5)).unwrap();
+        let mut src = FfmpegSource {
+            path: PathBuf::new(),
+            fps: 1.0,
+            start_ms: 0,
+            frame_index: 0,
+            legacy_vsync: false,
+            reader: BufReader::new(stdout),
+            rgb_scratch: Vec::new(),
+            watchdog,
+        };
+        let first = src.next_frame(&feed, 0).unwrap();
+        assert!(first.is_some(), "initial frame arrives immediately");
+        src.watchdog.timeout = Duration::from_millis(150);
+        let stalled = src.next_frame(&feed, 0);
+        let err = stalled.err().expect("stalled second frame must time out");
+        assert!(
+            err.downcast_ref::<crate::video::ToolTimeout>().is_some(),
+            "expected ToolTimeout, got {err:#}"
+        );
+        drop(src);
+        feed.reap_active_child();
     }
 }

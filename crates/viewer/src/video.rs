@@ -10,5 +10,5 @@ pub(crate) mod thumb;
 pub(crate) use decode::{
     ToolTimeout, VIDEO_FILE_LIMIT, extract_index_frames, ffmpeg_stamp, probe_video_metadata,
 };
-pub(crate) use stream::{FrameLookup, VideoPlayback, open_video_playback};
+pub(crate) use stream::{FrameLookup, VideoPlayback, VideoStream, open_video_playback};
 pub(crate) use thumb::{video_contact_strip_cached, video_poster_cached};

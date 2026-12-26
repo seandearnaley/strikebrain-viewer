@@ -26,7 +26,7 @@ use crate::audio::{AudioEngine, DecodedAudio, format_duration_ms};
 use crate::search::SemanticHeatmap;
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
-use crate::video::{FrameLookup, VideoPlayback};
+use crate::video::{FrameLookup, VideoPlayback, VideoStream};
 
 /// Horizontal padding inside the timeline canvas so clicks map pixel-for-pixel
 /// to the painted track and playhead.
@@ -193,12 +193,13 @@ impl VideoView {
         cx.notify();
     }
 
-    pub(crate) fn release_handles(&mut self, cx: &mut Context<Self>) {
-        let playback = self.playback.take();
+    pub(crate) fn release_handles(&mut self, cx: &mut Context<Self>) -> Option<Arc<VideoStream>> {
+        let stream = self.playback.take().map(|playback| {
+            playback.stream.close();
+            playback.stream
+        });
         self.clear(cx);
-        if let Some(playback) = playback {
-            playback.stream.close_and_join();
-        }
+        stream
     }
 
     pub(crate) fn set_heatmap(&mut self, heatmap: Option<SemanticHeatmap>, cx: &mut Context<Self>) {

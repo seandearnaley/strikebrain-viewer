@@ -1199,7 +1199,7 @@ impl Stage {
         &mut self,
         paths: &[std::path::PathBuf],
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Arc<crate::video::VideoStream>> {
         self.compare
             .update(cx, |compare, _| compare.release_handles_for(paths));
         let touches = |target: &Path| paths.iter().any(|p| target == p || target.starts_with(p));
@@ -1209,6 +1209,7 @@ impl Stage {
             self.audio_engine.unload(&playing);
         }
         let mut cleared_content = false;
+        let mut released_video = None;
         if let Content::Audio(file) = &self.content
             && touches(&file.path)
         {
@@ -1218,7 +1219,7 @@ impl Stage {
         if let Content::Video(file) = &self.content
             && touches(&file.path)
         {
-            self.video.update(cx, VideoView::release_handles);
+            released_video = self.video.update(cx, VideoView::release_handles);
             cleared_content = true;
         }
         if cleared_content {
@@ -1227,6 +1228,7 @@ impl Stage {
             self.load = None;
             cx.notify();
         }
+        released_video
     }
 
     pub(crate) fn gallery_pointed(&self, cx: &App) -> Option<HeldNode> {
