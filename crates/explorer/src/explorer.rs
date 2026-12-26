@@ -8,11 +8,13 @@
 //! gives it for that.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use fixedbitset::FixedBitSet;
 
+use crate::bits::Ranks;
 use crate::remap::IdMap;
 use crate::rows::flatten;
 use crate::sort::DisplayOrder;
@@ -56,6 +58,8 @@ pub struct Explorer {
     sort: Sort,
     order: DisplayOrder,
     rows: Vec<NodeId<'static>>,
+    hidden: Option<(FixedBitSet, Ranks)>,
+    hidden_stamp: u64,
     /// The checked files in display order under a sort other than the
     /// tree's own; made on first use, dropped on any change to the checks,
     /// the order or the tree.
@@ -91,6 +95,8 @@ impl Explorer {
             sort: Sort::default(),
             order: DisplayOrder::default(),
             rows: Vec::new(),
+            hidden: None,
+            hidden_stamp: 0,
             gallery: OnceLock::new(),
             tree,
         };
@@ -133,6 +139,7 @@ impl Explorer {
             .ok()?;
         let visible_file = |&child: &NodeId| {
             self.tree.is_file(child)
+                && !self.is_hidden(child)
                 && self.visibility.is_visible(child)
                 && kind.passes(self.tree.extension(child))
         };
@@ -282,7 +289,7 @@ impl Explorer {
     /// row. `None` for the root, or for a node the active filter hides.
     pub fn reveal(&mut self, id: NodeId) -> Option<usize> {
         self.catch_up();
-        if id == NodeId::ROOT || !self.visibility.is_visible(id) {
+        if id == NodeId::ROOT || !self.visibility.is_visible(id) || self.is_hidden(id) {
             return None;
         }
         let active = self.visibility.is_active();
@@ -309,7 +316,9 @@ impl Explorer {
     /// filter shows.
     #[must_use]
     pub fn check(&self, id: NodeId) -> Check {
-        self.selection.check(&self.tree, &self.visibility, id)
+        let excluded = self.hidden.as_ref().map(|(bits, ranks)| (bits, ranks));
+        self.selection
+            .check_excluding(&self.tree, &self.visibility, id, excluded)
     }
 
     /// Whether the file `id` is checked.
@@ -339,14 +348,18 @@ impl Explorer {
             return;
         }
         self.catch_up();
-        self.selection.toggle(&self.tree, &self.visibility, id);
+        let excluded = self.hidden.as_ref().map(|(bits, ranks)| (bits, ranks));
+        self.selection
+            .toggle_excluding(&self.tree, &self.visibility, id, excluded);
         self.forget_gallery();
     }
 
     /// Checks every file the filter shows. Checked files stay checked.
     pub fn select_all(&mut self) {
         self.catch_up();
-        self.selection.select_all(&self.tree, &self.visibility);
+        let excluded = self.hidden.as_ref().map(|(bits, _)| bits);
+        self.selection
+            .select_all_excluding(&self.tree, &self.visibility, excluded);
         self.forget_gallery();
     }
 
@@ -389,11 +402,85 @@ impl Explorer {
     }
 
     /// How many files the filter applied shows, in closed folders too: every
-    /// file with none. In constant time.
+    /// file with none, excluding any optimistically hidden nodes.
     #[must_use]
     pub fn visible_file_count(&self) -> usize {
-        self.visibility
-            .file_count(&self.tree, 0..self.tree.node_count())
+        let range = 0..self.tree.node_count();
+        let base = self.visibility.file_count(&self.tree, range.clone());
+        let Some((hidden, ranks)) = &self.hidden else {
+            return base;
+        };
+        let universe = self.visibility.universe_files(&self.tree).as_slice();
+        let hidden = hidden.as_slice();
+        let hidden_visible_files = ranks.count(|w| hidden[w] & universe[w], range);
+        base.saturating_sub(hidden_visible_files)
+    }
+
+    /// Whether `id` is optimistically hidden.
+    #[must_use]
+    pub fn is_hidden(&self, id: NodeId) -> bool {
+        self.hidden
+            .as_ref()
+            .is_some_and(|(bits, _)| bits.contains(id.index()))
+    }
+
+    /// Whether any node is optimistically hidden.
+    #[must_use]
+    pub const fn has_hidden(&self) -> bool {
+        self.hidden.is_some()
+    }
+
+    /// Stamp bumped when the hidden-node set changes.
+    #[must_use]
+    pub const fn hidden_stamp(&self) -> u64 {
+        self.hidden_stamp
+    }
+
+    /// Immediate children of `folder` that are not hidden.
+    #[must_use]
+    pub fn visible_child_count(&self, folder: NodeId) -> usize {
+        let children = self.children(folder);
+        let Some((hidden, _)) = &self.hidden else {
+            return children.len();
+        };
+        children
+            .iter()
+            .filter(|&&child| !hidden.contains(child.index()))
+            .count()
+    }
+
+    /// Hides every node and subtree matching `paths`; returns whether the mask changed.
+    pub fn set_hidden_paths(&mut self, paths: &[PathBuf]) -> bool {
+        self.catch_up();
+        let next = if paths.is_empty() {
+            None
+        } else {
+            let mut bits = FixedBitSet::with_capacity(self.tree.node_count());
+            let mut any = false;
+            for path in paths {
+                if let Some(id) = self.tree.find_abs(path)
+                    && id != NodeId::ROOT
+                {
+                    bits.insert_range(self.tree.subtree(id));
+                    any = true;
+                }
+            }
+            any.then_some(bits)
+        };
+        if next.as_ref() == self.hidden.as_ref().map(|(bits, _)| bits) {
+            return false;
+        }
+        if let Some(bits) = &next {
+            self.selection.difference_with(bits);
+            self.forget_gallery();
+        }
+        self.hidden = next.map(|bits| {
+            let ranks = hidden_ranks(&self.tree, &self.visibility, &bits);
+            (bits, ranks)
+        });
+        self.hidden_stamp = self.hidden_stamp.wrapping_add(1);
+        self.rebuild_rows();
+        true
     }
 
     /// Whether the rows on screen are filtered: a query or a kind other
@@ -447,6 +534,9 @@ impl Explorer {
         let visibility = filter(&tree, &Query::parse(text), *kind);
         self.order = DisplayOrder::new(&tree, self.sort);
         self.forget_gallery();
+        if self.hidden.take().is_some() {
+            self.hidden_stamp = self.hidden_stamp.wrapping_add(1);
+        }
         self.tree = tree;
         let (text, kind) = self.requested.clone();
         self.install(text, kind, visibility);
@@ -461,6 +551,9 @@ impl Explorer {
             self.applied = applied;
         }
         self.visibility = visibility;
+        if let Some((bits, ranks)) = &mut self.hidden {
+            *ranks = hidden_ranks(&self.tree, &self.visibility, bits);
+        }
         self.rebuild_rows();
     }
 
@@ -482,16 +575,21 @@ impl Explorer {
         folders
     }
 
-    /// Rebuilds the rows from the open folders, the filter and the sort.
+    /// Rebuilds the rows from the open folders, the filter, hidden nodes, and the sort.
     fn rebuild_rows(&mut self) {
         let mut rows = std::mem::take(&mut self.rows);
         let (tree, order) = (&*self.tree, &self.order);
-        let (visibility, expanded, collapsed) = (&self.visibility, &self.expanded, &self.collapsed);
+        let (visibility, expanded, collapsed, hidden) = (
+            &self.visibility,
+            &self.expanded,
+            &self.collapsed,
+            self.hidden.as_ref().map(|(bits, _)| bits),
+        );
         if visibility.is_active() {
             flatten(
                 tree,
                 order,
-                |id| visibility.is_visible(id),
+                |id| visibility.is_visible(id) && !hidden.is_some_and(|h| h.contains(id.index())),
                 |id| visibility.opens(id) && !collapsed.contains(id.index()),
                 &mut rows,
             );
@@ -499,11 +597,17 @@ impl Explorer {
             flatten(
                 tree,
                 order,
-                |_| true,
+                |id| !hidden.is_some_and(|h| h.contains(id.index())),
                 |id| expanded.contains(id.index()),
                 &mut rows,
             );
         }
         self.rows = rows;
     }
+}
+
+fn hidden_ranks(tree: &Tree, visibility: &Visibility, bits: &FixedBitSet) -> Ranks {
+    let universe = visibility.universe_files(tree).as_slice();
+    let hidden = bits.as_slice();
+    Ranks::new((0..hidden.len()).map(|w| hidden[w] & universe[w]))
 }

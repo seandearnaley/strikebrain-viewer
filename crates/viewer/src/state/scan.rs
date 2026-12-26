@@ -29,6 +29,9 @@ pub(super) const SLOW_SCAN: Duration = Duration::from_millis(200);
 impl AppState {
     /// A slow operation's actual phase, folder and discovery count.
     pub(crate) fn folder_activity(&self) -> Option<SharedString> {
+        if let Some(delete_label) = self.active_delete_activity() {
+            return Some(delete_label);
+        }
         let Some((folder, activity)) = self
             .folders
             .iter()
@@ -86,6 +89,25 @@ impl AppState {
         self.rescan_all(CacheMode::Rebuild, cx);
     }
 
+    pub(crate) fn refresh_with_rev(&mut self, cx: &mut Context<Self>) -> u64 {
+        if self.has_pending_opens() {
+            self.pending_opens.cache_mode = Some(CacheMode::Rebuild);
+        }
+        self.mutation_rev += 1;
+        let rev = self.mutation_rev;
+        let keys: Vec<u64> = self.folders.iter().map(|folder| folder.key).collect();
+        for key in keys {
+            if self
+                .folder(key)
+                .is_some_and(|folder| folder.watch_error.is_some())
+            {
+                self.follow(key, cx);
+            }
+            self.start_scan_for_mutation(key, CacheMode::Rebuild, Some(rev), cx);
+        }
+        rev
+    }
+
     pub(super) fn rescan_all(&mut self, mode: CacheMode, cx: &mut Context<Self>) {
         let keys: Vec<u64> = self.folders.iter().map(|folder| folder.key).collect();
         for key in keys {
@@ -138,6 +160,16 @@ impl AppState {
     /// Scans the folder `key` on the background executor and puts its tree
     /// on screen, superseding its running scan.
     pub(super) fn start_scan(&mut self, key: u64, mode: CacheMode, cx: &mut Context<Self>) {
+        self.start_scan_for_mutation(key, mode, None, cx);
+    }
+
+    pub(super) fn start_scan_for_mutation(
+        &mut self,
+        key: u64,
+        mode: CacheMode,
+        mutation_rev: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let cache = self.scan_cache.clone();
         let options = ScanOptions {
             show_ignored: self.show_ignored,
@@ -150,6 +182,7 @@ impl AppState {
         };
         folder.rescan_pending = false;
         folder.size_error = None;
+        folder.scan_mutation_rev = mutation_rev;
         let entries = Arc::new(AtomicUsize::new(0));
         let reported = Arc::clone(&entries);
         folder.cancel.store(true, Ordering::Relaxed);
@@ -353,12 +386,12 @@ impl AppState {
         folder.pending_resolve = None;
         folder.path.clone_from(&path);
         let readable = error.is_none();
+        let listed_mutation = folder.scan_mutation_rev.take();
+        let is_file = folder.file;
         folder.error = error.map(Into::into);
-        if !folder.file {
-            super::LibraryChange::listed(&tree, readable, cx);
-        }
+        self.finish_scan_library(&tree, generation, readable, is_file, listed_mutation, cx);
         let waiting = if readable {
-            folder.waiting.take()
+            self.folder_mut(key).and_then(|f| f.waiting.take())
         } else {
             None
         };
@@ -404,6 +437,27 @@ impl AppState {
         self.on_follow_scan_settled(&path, readable, cx);
         self.scan_settled(key, cx);
         (readable && !tree.has_sizes()).then_some(tree)
+    }
+
+    fn finish_scan_library(
+        &mut self,
+        tree: &Tree,
+        generation: u64,
+        readable: bool,
+        is_file: bool,
+        listed_mutation: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let path = tree.root_path();
+        self.reconcile_deleted_after_scan(path, generation, readable);
+        if !is_file {
+            if let Some(rev) = listed_mutation {
+                self.last_listed_mutation.insert(path.to_owned(), rev);
+            } else {
+                self.last_listed_mutation.remove(path);
+            }
+            super::LibraryChange::listed(tree, readable, cx);
+        }
     }
 
     pub(super) fn install_folder(
@@ -519,6 +573,8 @@ impl AppState {
             self.record_batch_resolution(pending.batch, None, None, cx);
         }
         if removed.shown && !removed.file {
+            self.last_listed_mutation.remove(&removed.path);
+            self.drop_completed_deletes_for_root(&removed.path);
             cx.emit(super::LibraryChange::Removed(removed.path.clone()));
         }
         if !removed.file {

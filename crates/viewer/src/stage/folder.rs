@@ -28,6 +28,7 @@ use crate::theme::TABULAR_FIGURES;
 pub(super) struct Options {
     pub(super) sort: Sort,
     filter: u64,
+    hidden: u64,
     sized: bool,
 }
 
@@ -36,6 +37,7 @@ impl Options {
         Self {
             sort: e.sort(),
             filter: e.visibility().stamp(),
+            hidden: e.hidden_stamp(),
             sized: e.tree().size(id).is_some(),
         }
     }
@@ -50,10 +52,10 @@ pub(super) struct Folder {
 
 impl Folder {
     pub(super) fn new(e: &Explorer, id: NodeId) -> Self {
-        let filtered = e.is_filter_active().then(|| {
+        let filtered = (e.is_filter_active() || e.has_hidden()).then(|| {
             e.children(id)
                 .iter()
-                .filter(|&&child| e.visibility().is_visible(child))
+                .filter(|&&child| e.visibility().is_visible(child) && !e.is_hidden(child))
                 .map(|&child| e.tree().hold(child))
                 .collect()
         });
@@ -84,7 +86,7 @@ impl Folder {
             "Folder unavailable"
         } else if id.is_some_and(|id| tree.is_partial(id)) {
             "Reading folder…"
-        } else if self.filtered.is_some() && id.is_some_and(|id| !e.children(id).is_empty()) {
+        } else if e.is_filter_active() && id.is_some_and(|id| e.visible_child_count(id) > 0) {
             "No matching items"
         } else {
             "Empty folder"
@@ -96,12 +98,17 @@ impl Folder {
         if self.path != previous.path {
             return false;
         }
-        if let Some((_, name)) = &previous.focus {
-            let ix = self
-                .entries(e)
-                .from(0)
-                .position(|id| e.tree().name(id) == name);
-            self.focus = ix.map(|ix| (ix, name.clone()));
+        if let Some((prev_ix, name)) = &previous.focus {
+            let entries = self.entries(e);
+            let found = entries.from(0).position(|id| e.tree().name(id) == name);
+            let len = entries.len();
+            if let Some(ix) = found {
+                self.focus = Some((ix, name.clone()));
+            } else if e.has_hidden() && len > 0 {
+                self.focus((*prev_ix).min(len - 1), e);
+            } else {
+                self.focus = None;
+            }
         }
         true
     }

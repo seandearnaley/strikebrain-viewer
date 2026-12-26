@@ -110,6 +110,17 @@ impl Selection {
     /// If the selection or the visibility was made for another tree.
     #[must_use]
     pub(crate) fn check(&self, tree: &Tree, visibility: &Visibility, id: NodeId) -> Check {
+        self.check_excluding(tree, visibility, id, None)
+    }
+
+    #[must_use]
+    pub(crate) fn check_excluding(
+        &self,
+        tree: &Tree,
+        visibility: &Visibility,
+        id: NodeId,
+        excluded: Option<(&FixedBitSet, &Ranks)>,
+    ) -> Check {
         self.assert_sized_for(tree, visibility);
         if tree.is_file(id) {
             return if self.is_selected(id) {
@@ -119,11 +130,17 @@ impl Selection {
             };
         }
         let range = tree.subtree(id);
-        let total = visibility.file_count(tree, range.clone());
+        let mut total = visibility.file_count(tree, range.clone());
+        if let Some((hidden, ranks)) = excluded {
+            let universe = visibility.universe_files(tree).as_slice();
+            let hidden = hidden.as_slice();
+            let hidden_in_range = ranks.count(|w| hidden[w] & universe[w], range.clone());
+            total = total.saturating_sub(hidden_in_range);
+        }
         let selected = self.count_in(tree, visibility, range);
         match selected {
             0 => Check::Off,
-            _ if selected == total => Check::On,
+            _ if selected >= total && total > 0 => Check::On,
             _ => Check::Mixed,
         }
     }
@@ -160,14 +177,31 @@ impl Selection {
     /// # Panics
     ///
     /// If the selection or the visibility was made for another tree.
+    #[cfg(test)]
     pub(crate) fn toggle(&mut self, tree: &Tree, visibility: &Visibility, id: NodeId) {
+        self.toggle_excluding(tree, visibility, id, None);
+    }
+
+    pub(crate) fn toggle_excluding(
+        &mut self,
+        tree: &Tree,
+        visibility: &Visibility,
+        id: NodeId,
+        excluded: Option<(&FixedBitSet, &Ranks)>,
+    ) {
         if tree.is_file(id) {
+            if excluded.is_some_and(|(hidden, _)| hidden.contains(id.index())) {
+                return;
+            }
             self.bits.toggle(id.index());
-        } else if self.check(tree, visibility, id) == Check::On {
+        } else if self.check_excluding(tree, visibility, id, excluded) == Check::On {
             self.bits.remove_range(tree.subtree(id));
         } else {
             let universe = visibility.universe_files(tree);
             bits::or_range(&mut self.bits, universe, tree.subtree(id));
+            if let Some((hidden, _)) = excluded {
+                self.bits.difference_with(hidden);
+            }
         }
         self.changed();
     }
@@ -178,10 +212,28 @@ impl Selection {
     /// # Panics
     ///
     /// If the selection or the visibility was made for another tree.
+    #[cfg(test)]
     pub(crate) fn select_all(&mut self, tree: &Tree, visibility: &Visibility) {
+        self.select_all_excluding(tree, visibility, None);
+    }
+
+    pub(crate) fn select_all_excluding(
+        &mut self,
+        tree: &Tree,
+        visibility: &Visibility,
+        excluded: Option<&FixedBitSet>,
+    ) {
         self.assert_sized_for(tree, visibility);
         let universe = visibility.universe_files(tree);
         bits::or_range(&mut self.bits, universe, tree.subtree(NodeId::ROOT));
+        if let Some(hidden) = excluded {
+            self.bits.difference_with(hidden);
+        }
+        self.changed();
+    }
+
+    pub(crate) fn difference_with(&mut self, excluded: &FixedBitSet) {
+        self.bits.difference_with(excluded);
         self.changed();
     }
 

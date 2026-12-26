@@ -930,8 +930,9 @@ impl AppView {
     }
 
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.update(cx, AppState::refresh);
-        self.stage.update(cx, Stage::refresh_storage);
+        let rev = self.state.update(cx, AppState::refresh_with_rev);
+        self.stage
+            .update(cx, |stage, cx| stage.refresh_storage_all(rev, cx));
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {

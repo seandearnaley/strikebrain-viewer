@@ -1,14 +1,94 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use explorer::{CacheMode, HeldNode};
-use gpui_kit::{Context, EventEmitter};
+use explorer::{CacheMode, HeldNode, NodeId};
+use gpui_kit::{Context, EventEmitter, SharedString, Task};
 
+use crate::explorer_panel::grouped;
 use crate::file_ops::{
-    ClipboardBackend, FileClipboard, FileClipboardOp, TrashBackend, UndoEntry,
+    ClipboardBackend, FileClipboard, FileClipboardOp, TrashBackend, UndoEntry, display_name,
     write_os_clipboard_files,
 };
 
-use super::AppState;
+use super::{AppState, StageView, StateEvent};
+
+pub const SLOW_DELETE: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteVerb {
+    Trash,
+    Permanent,
+}
+
+pub(super) struct PendingDelete {
+    id: u64,
+    verb: DeleteVerb,
+    paths: Vec<PathBuf>,
+    saved_checks: Vec<PathBuf>,
+    saved_compare: Option<(Vec<PathBuf>, usize)>,
+    saved_stage: Option<(PathBuf, StageView)>,
+    auto_stage: Option<HeldNode>,
+    saved_focus: Option<PathBuf>,
+    auto_focus: Option<HeldNode>,
+    slow: bool,
+    _slow_task: Task<()>,
+}
+
+pub(super) struct CompletedDelete {
+    paths: Vec<PathBuf>,
+    root_gens: Vec<(PathBuf, u64)>,
+}
+
+fn path_within_any(path: &Path, roots: &[PathBuf]) -> bool {
+    roots
+        .iter()
+        .any(|root| path == root || path.starts_with(root))
+}
+
+fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn format_delete_activity(ops: &[&PendingDelete]) -> Option<SharedString> {
+    if ops.is_empty() {
+        return None;
+    }
+    let total: usize = ops.iter().map(|op| op.paths.len()).sum();
+    if total == 0 {
+        return None;
+    }
+    let all_trash = ops.iter().all(|op| op.verb == DeleteVerb::Trash);
+    let all_perm = ops.iter().all(|op| op.verb == DeleteVerb::Permanent);
+    if total == 1
+        && let Some(path) = ops.iter().find_map(|op| op.paths.first())
+    {
+        let name = display_name(path);
+        let text = if all_trash {
+            format!("Moving '{name}' to Trash…")
+        } else if all_perm {
+            format!("Deleting '{name}'…")
+        } else {
+            format!("Removing '{name}'…")
+        };
+        return Some(text.into());
+    }
+    let count = grouped(total);
+    let text = if all_trash {
+        format!("Moving {count} items to Trash…")
+    } else if all_perm {
+        format!("Deleting {count} items…")
+    } else {
+        format!("Removing {count} items…")
+    };
+    Some(text.into())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FileOpRequest {
@@ -135,11 +215,11 @@ impl AppState {
         self.clear_follow();
         self.compare_items = unique;
         self.compare_total = total;
-        if self.view == super::StageView::Search {
+        if self.view == StageView::Search {
             self.view = if self.gallery_len() >= 2 {
-                super::StageView::Gallery
+                StageView::Gallery
             } else {
-                super::StageView::File
+                StageView::File
             };
         }
         cx.notify();
@@ -282,10 +362,12 @@ impl AppState {
         paths: &[PathBuf],
         focus_path: Option<PathBuf>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> (Vec<(PathBuf, u64)>, u64) {
         if let Some(target) = focus_path {
             self.pending_focus_path = Some(target);
         }
+        self.mutation_rev += 1;
+        let rev = self.mutation_rev;
         let mut keys_to_scan = Vec::new();
         let mut missing_standalone: Vec<HeldNode> = Vec::new();
         for folder in &self.folders {
@@ -302,16 +384,395 @@ impl AppState {
                     missing_standalone.push(node);
                 }
             } else {
-                keys_to_scan.push(folder.key);
+                keys_to_scan.push((folder.key, folder.path.clone(), folder.file));
             }
         }
         for node in missing_standalone {
             self.remove_folder(node, cx);
         }
-        for key in keys_to_scan {
-            self.start_scan(key, CacheMode::Rebuild, cx);
+        let mut started = Vec::new();
+        for (key, root, is_file) in keys_to_scan {
+            self.start_scan_for_mutation(key, CacheMode::Rebuild, Some(rev), cx);
+            if !is_file && let Some(folder) = self.folder(key) {
+                started.push((root, folder.generation));
+            }
         }
         self.prune_missing_compare_items(cx);
+        (started, rev)
+    }
+
+    #[must_use]
+    pub(crate) fn deleted_rev(&self) -> u64 {
+        self.deleted_rev
+    }
+
+    #[must_use]
+    pub(crate) fn last_listed_mutation_rev(&self, root: &Path) -> Option<u64> {
+        self.last_listed_mutation.get(root).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn deleted_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for op in &self.in_flight_deletes {
+            out.extend(op.paths.iter().cloned());
+        }
+        for op in &self.completed_deletes {
+            out.extend(op.paths.iter().cloned());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    #[must_use]
+    pub(crate) fn is_path_deleted(&self, path: &Path) -> bool {
+        self.in_flight_deletes
+            .iter()
+            .any(|op| path_within_any(path, &op.paths))
+            || self
+                .completed_deletes
+                .iter()
+                .any(|op| path_within_any(path, &op.paths))
+    }
+
+    #[must_use]
+    pub(crate) fn is_path_deleting(&self, path: &Path) -> bool {
+        self.in_flight_deletes
+            .iter()
+            .any(|op| path_within_any(path, &op.paths))
+    }
+
+    #[must_use]
+    pub(crate) fn has_slow_delete(&self) -> bool {
+        self.in_flight_deletes.iter().any(|op| op.slow)
+    }
+
+    #[must_use]
+    pub(crate) fn active_delete_activity(&self) -> Option<SharedString> {
+        let slow: Vec<&PendingDelete> =
+            self.in_flight_deletes.iter().filter(|op| op.slow).collect();
+        format_delete_activity(&slow)
+    }
+
+    #[must_use]
+    pub(crate) fn active_delete_activity_for(&self, root: Option<&Path>) -> Option<SharedString> {
+        let slow: Vec<&PendingDelete> = self
+            .in_flight_deletes
+            .iter()
+            .filter(|op| {
+                op.slow && root.is_none_or(|r| op.paths.iter().any(|p| p == r || p.starts_with(r)))
+            })
+            .collect();
+        format_delete_activity(&slow)
+    }
+
+    pub(crate) fn begin_optimistic_delete(
+        &mut self,
+        paths: Vec<PathBuf>,
+        verb: DeleteVerb,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let paths = dedup_paths(paths);
+        let op_id = self.next_delete_op_id;
+        self.next_delete_op_id = self.next_delete_op_id.wrapping_add(1);
+
+        let saved_checks = self.explorer.as_ref().map_or_else(Vec::new, |explorer| {
+            let tree = explorer.tree();
+            explorer
+                .gallery()
+                .map(|id| tree.abs_path(id))
+                .filter(|abs| path_within_any(abs, &paths))
+                .collect()
+        });
+        let saved_stage = self.current_node().and_then(|(explorer, id)| {
+            let abs = explorer.tree().abs_path(id);
+            path_within_any(&abs, &paths).then_some((abs, self.view))
+        });
+        let saved_focus = self.explorer.as_ref().and_then(|explorer| {
+            let tree = explorer.tree();
+            let id = tree.node(self.focus?)?;
+            let abs = tree.abs_path(id);
+            path_within_any(&abs, &paths).then_some(abs)
+        });
+        let saved_compare = self
+            .compare_items
+            .iter()
+            .any(|p| path_within_any(p, &paths))
+            .then(|| (self.compare_items.clone(), self.compare_total));
+
+        let slow_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLOW_DELETE).await;
+            let _alive = this.update(cx, |this, cx| {
+                if let Some(op) = this.in_flight_deletes.iter_mut().find(|op| op.id == op_id) {
+                    op.slow = true;
+                    cx.notify();
+                }
+            });
+        });
+
+        self.in_flight_deletes.push(PendingDelete {
+            id: op_id,
+            verb,
+            paths: paths.clone(),
+            saved_checks,
+            saved_compare: saved_compare.clone(),
+            saved_stage: saved_stage.clone(),
+            auto_stage: None,
+            saved_focus,
+            auto_focus: None,
+            slow: false,
+            _slow_task: slow_task,
+        });
+        self.deleted_rev = self.deleted_rev.wrapping_add(1);
+        self.sync_explorer_hidden_paths();
+
+        if saved_compare.is_some() {
+            self.compare_items.retain(|p| !path_within_any(p, &paths));
+            self.compare_total = self.compare_total.min(self.compare_items.len());
+            if self.compare_items.len() == 1 {
+                let winner = self.compare_items.remove(0);
+                self.compare_total = 0;
+                self.open_search_hit(&winner, None, None, None, false, cx);
+            } else if self.compare_items.is_empty() {
+                self.compare_total = 0;
+            }
+        }
+        if saved_stage.is_some() && !self.shows_compare() {
+            self.step_away_from_hidden_current();
+        }
+        self.selection_changed();
+        self.settle_focus();
+        let (auto_stage, auto_focus) = (self.current, self.focus);
+        if let Some(op) = self.in_flight_deletes.iter_mut().find(|op| op.id == op_id) {
+            op.auto_stage = auto_stage;
+            op.auto_focus = auto_focus;
+        }
+        cx.emit(StateEvent::RowsReplaced);
+        cx.notify();
+        op_id
+    }
+
+    pub(crate) fn commit_optimistic_delete(
+        &mut self,
+        op_id: u64,
+        succeeded: &[PathBuf],
+        started_scans: &[(PathBuf, u64)],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.in_flight_deletes.iter().position(|op| op.id == op_id) else {
+            return;
+        };
+        let pending = self.in_flight_deletes.remove(pos);
+        let failed: Vec<PathBuf> = pending
+            .paths
+            .into_iter()
+            .filter(|p| !path_within_any(p, succeeded))
+            .collect();
+
+        if !succeeded.is_empty() {
+            let root_gens: Vec<(PathBuf, u64)> = started_scans
+                .iter()
+                .filter(|(root, _)| {
+                    succeeded.iter().any(|p| {
+                        p == root
+                            || p.starts_with(root)
+                            || p.parent().is_some_and(|parent| parent.starts_with(root))
+                    })
+                })
+                .cloned()
+                .collect();
+            if !root_gens.is_empty() {
+                self.completed_deletes.push(CompletedDelete {
+                    paths: succeeded.to_vec(),
+                    root_gens,
+                });
+            }
+        }
+
+        self.deleted_rev = self.deleted_rev.wrapping_add(1);
+        self.sync_explorer_hidden_paths();
+
+        if !failed.is_empty() {
+            let restore_checks: Vec<PathBuf> = pending
+                .saved_checks
+                .into_iter()
+                .filter(|p| path_within_any(p, &failed) && !self.is_path_deleted(p))
+                .collect();
+            if !restore_checks.is_empty() {
+                self.check_paths_in_folder(&restore_checks, cx);
+            }
+            if let Some((saved_items, saved_total)) = pending.saved_compare
+                && self.compare_items.is_empty()
+                && saved_items.iter().all(|p| !self.is_path_deleted(p))
+            {
+                self.compare_items = saved_items;
+                self.compare_total = saved_total;
+            }
+            if let Some((saved_path, saved_view)) = pending.saved_stage
+                && (self.current.is_none() || self.current == pending.auto_stage)
+                && path_within_any(&saved_path, &failed)
+                && !self.is_path_deleted(&saved_path)
+                && let Some(node) = self.node_on_disk(&saved_path)
+            {
+                self.current = Some(node);
+                self.view = saved_view;
+            }
+            if let Some(saved_focus_path) = pending.saved_focus
+                && (self.focus.is_none() || self.focus == pending.auto_focus)
+                && path_within_any(&saved_focus_path, &failed)
+                && !self.is_path_deleted(&saved_focus_path)
+                && let Some(explorer) = self.explorer.as_mut()
+            {
+                let tree = std::sync::Arc::clone(explorer.tree());
+                if let Some(id) = tree.find_abs(&saved_focus_path)
+                    && let Some(row) = explorer.row_of(id)
+                {
+                    let held = tree.hold(id);
+                    self.set_focus(held, row);
+                }
+            }
+        }
+
+        self.selection_changed();
+        self.settle_focus();
+        cx.emit(StateEvent::RowsReplaced);
+        cx.notify();
+    }
+
+    pub(crate) fn rollback_optimistic_delete(&mut self, op_id: u64, cx: &mut Context<Self>) {
+        self.commit_optimistic_delete(op_id, &[], &[], cx);
+    }
+
+    pub(crate) fn clear_optimistic_deleted_paths(
+        &mut self,
+        restored: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if restored.is_empty() || self.completed_deletes.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in &mut self.completed_deletes {
+            let before = entry.paths.len();
+            entry.paths.retain(|p| !path_within_any(p, restored));
+            changed |= entry.paths.len() != before;
+        }
+        self.completed_deletes
+            .retain(|entry| !entry.paths.is_empty());
+        if changed {
+            self.deleted_rev = self.deleted_rev.wrapping_add(1);
+            self.sync_explorer_hidden_paths();
+            self.settle_focus();
+            cx.emit(StateEvent::RowsReplaced);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reconcile_deleted_after_scan(
+        &mut self,
+        scanned_root: &Path,
+        generation: u64,
+        readable: bool,
+    ) {
+        if readable && !self.completed_deletes.is_empty() {
+            let mut changed = false;
+            for entry in &mut self.completed_deletes {
+                let before = entry.root_gens.len();
+                entry
+                    .root_gens
+                    .retain(|(root, req_gen)| !(root == scanned_root && generation >= *req_gen));
+                changed |= entry.root_gens.len() != before;
+            }
+            let before_len = self.completed_deletes.len();
+            self.completed_deletes
+                .retain(|entry| !entry.root_gens.is_empty());
+            if changed || self.completed_deletes.len() != before_len {
+                self.deleted_rev = self.deleted_rev.wrapping_add(1);
+            }
+        }
+        self.sync_explorer_hidden_paths();
+    }
+
+    pub(super) fn drop_completed_deletes_for_root(&mut self, removed_root: &Path) {
+        if self.completed_deletes.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in &mut self.completed_deletes {
+            let before = entry.root_gens.len();
+            entry.root_gens.retain(|(root, _)| root != removed_root);
+            changed |= entry.root_gens.len() != before;
+        }
+        self.completed_deletes
+            .retain(|entry| !entry.root_gens.is_empty());
+        if changed {
+            self.deleted_rev = self.deleted_rev.wrapping_add(1);
+        }
+    }
+
+    fn sync_explorer_hidden_paths(&mut self) {
+        let paths = self.deleted_paths();
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_hidden_paths(&paths);
+        }
+    }
+
+    fn step_away_from_hidden_current(&mut self) {
+        let Some(explorer) = self.explorer.as_ref() else {
+            return;
+        };
+        let tree = explorer.tree();
+        let Some(cur_id) = self.current.and_then(|held| tree.node(held)) else {
+            return;
+        };
+        if !explorer.is_hidden(cur_id) {
+            return;
+        }
+        let surviving_ancestor = |start: NodeId<'_>| {
+            let mut cursor = tree.parent(start);
+            while let Some(parent) = cursor.filter(|&p| p != NodeId::ROOT) {
+                if !explorer.is_hidden(parent) {
+                    return Some(tree.hold(parent));
+                }
+                cursor = tree.parent(parent);
+            }
+            None
+        };
+        match self.view {
+            StageView::Folder => {
+                self.current = surviving_ancestor(cur_id);
+            }
+            StageView::FolderFile => {
+                if let Some(sib) = explorer
+                    .sibling_file(cur_id, true)
+                    .or_else(|| explorer.sibling_file(cur_id, false))
+                {
+                    self.current = Some(tree.hold(sib));
+                } else {
+                    self.current = surviving_ancestor(cur_id);
+                    if self.current.is_some() {
+                        self.view = StageView::Folder;
+                    }
+                }
+            }
+            StageView::File | StageView::Gallery => {
+                if let Some(next) = explorer
+                    .gallery_next(cur_id)
+                    .or_else(|| explorer.gallery_previous(cur_id))
+                    .or_else(|| explorer.sibling_file(cur_id, true))
+                    .or_else(|| explorer.sibling_file(cur_id, false))
+                {
+                    self.current = Some(tree.hold(next));
+                } else {
+                    self.current = surviving_ancestor(cur_id);
+                    if self.current.is_some() {
+                        self.view = StageView::Folder;
+                    }
+                }
+            }
+            StageView::Search => {}
+        }
     }
 
     pub(crate) fn set_pending_inline_rename(&mut self, path: PathBuf) {
@@ -367,7 +828,7 @@ impl AppState {
         }
         if let Some(target) = self.pending_inline_rename.clone() {
             if self.node_on_disk(&target).is_some() {
-                cx.emit(super::StateEvent::InlineRenamePending);
+                cx.emit(StateEvent::InlineRenamePending);
             } else if target.starts_with(scanned_root)
                 || !self
                     .folders
@@ -441,5 +902,61 @@ mod tests {
                 .collect()
         });
         assert_eq!(live_paths, desired);
+    }
+
+    #[gpui_kit::test]
+    fn optimistic_delete_hides_items_tracks_slow_activity_and_restores_on_rollback(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        std::fs::write(sub.join("deep.txt"), "d").unwrap();
+
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+
+        state.update(cx, |s, cx| {
+            s.expand_all(cx);
+            s.check_paths_in_folder(&[a.clone(), b.clone()], cx);
+            assert_eq!(s.selected_count(), 2);
+        });
+
+        let op_id = state.update(cx, |s, cx| {
+            s.begin_optimistic_delete(vec![a.clone(), sub.clone()], DeleteVerb::Trash, cx)
+        });
+        state.read_with(cx, |s, _| {
+            assert!(s.is_path_deleting(&a));
+            assert!(s.is_path_deleting(&sub.join("deep.txt")));
+            assert!(!s.is_path_deleting(&b));
+            assert_eq!(s.selected_count(), 1);
+            assert_eq!(s.explorer().unwrap().visible_file_count(), 1);
+            assert_eq!(s.folder_activity(), None);
+            assert!(!s.has_slow_delete());
+        });
+
+        cx.executor().advance_clock(SLOW_DELETE);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(s.has_slow_delete());
+            assert_eq!(
+                s.folder_activity().as_deref(),
+                Some("Moving 2 items to Trash…")
+            );
+        });
+
+        state.update(cx, |s, cx| s.rollback_optimistic_delete(op_id, cx));
+        state.read_with(cx, |s, _| {
+            assert!(!s.is_path_deleted(&a));
+            assert!(!s.has_slow_delete());
+            assert_eq!(s.folder_activity(), None);
+            assert_eq!(s.selected_count(), 2);
+            assert_eq!(s.explorer().unwrap().visible_file_count(), 3);
+        });
     }
 }

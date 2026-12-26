@@ -27,6 +27,7 @@ mod rows;
 mod scan;
 mod watch;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,7 +38,8 @@ use gpui_kit::{Context, EventEmitter, Result, Task};
 
 use crate::file_ops::{ClipboardBackend, FileClipboard, TrashBackend, UndoStack};
 use crate::persist::{SavedConcept, SavedSmartView, SavedView};
-pub(crate) use file_ops::FileOpRequest;
+pub use file_ops::SLOW_DELETE;
+pub(crate) use file_ops::{DeleteVerb, FileOpRequest};
 use folders::{AskedFiles, Folder, PendingOpens, Places};
 pub use follow::FOLLOW_SETTLE_DELAY;
 pub use gallery::{
@@ -328,6 +330,12 @@ pub struct AppState {
     clipboard_backend: ClipboardBackend,
     pending_focus_path: Option<PathBuf>,
     pending_inline_rename: Option<PathBuf>,
+    in_flight_deletes: Vec<file_ops::PendingDelete>,
+    completed_deletes: Vec<file_ops::CompletedDelete>,
+    next_delete_op_id: u64,
+    deleted_rev: u64,
+    mutation_rev: u64,
+    last_listed_mutation: HashMap<PathBuf, u64>,
 }
 
 /// See [`AppState::probe_top_row`].
@@ -440,6 +448,12 @@ impl AppState {
             clipboard_backend: options.clipboard_backend,
             pending_focus_path: None,
             pending_inline_rename: None,
+            in_flight_deletes: Vec::new(),
+            completed_deletes: Vec::new(),
+            next_delete_op_id: 0,
+            deleted_rev: 0,
+            mutation_rev: 0,
+            last_listed_mutation: HashMap::new(),
         };
         // The filter and the rules apply to the first scans already.
         let waiting = options.view.map(|view| state.take_view(view));

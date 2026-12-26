@@ -18,8 +18,7 @@ use crate::file_ops::{
     stem_selection_end, validate_entry_name,
 };
 use crate::keys::{MoveHere, MoveTo, MoveToTrash, NewFolder, RenameItem};
-use crate::stage::Stage;
-use crate::state::{AppState, FileOpRequest, StageView};
+use crate::state::{AppState, DeleteVerb, FileOpRequest, StageView};
 
 use super::{AppView, Pane};
 
@@ -33,8 +32,14 @@ pub(super) enum QueuedFileOp {
         policy: ConflictPolicy,
         clear_clipboard: Option<u64>,
     },
-    Trash(Vec<PathBuf>),
-    PermanentDelete(Vec<PathBuf>),
+    Trash {
+        op_id: u64,
+        paths: Vec<PathBuf>,
+    },
+    PermanentDelete {
+        op_id: u64,
+        paths: Vec<PathBuf>,
+    },
     Rename {
         path: PathBuf,
         new_name: String,
@@ -532,7 +537,9 @@ impl AppView {
         paths
             .into_iter()
             .filter(|path| {
-                path.is_absolute() && (allow_top_level || !state.is_top_level_path(path))
+                path.is_absolute()
+                    && !state.is_path_deleting(path)
+                    && (allow_top_level || !state.is_top_level_path(path))
             })
             .collect()
     }
@@ -712,14 +719,14 @@ impl AppView {
                     );
                     return;
                 }
-                QueuedFileOp::Trash(paths) => {
+                QueuedFileOp::Trash { op_id, paths } => {
                     self.file_op_running = true;
-                    self.run_trash_now(paths, window, cx);
+                    self.run_trash_now(op_id, paths, window, cx);
                     return;
                 }
-                QueuedFileOp::PermanentDelete(paths) => {
+                QueuedFileOp::PermanentDelete { op_id, paths } => {
                     self.file_op_running = true;
-                    self.run_permanent_delete_now(paths, window, cx);
+                    self.run_permanent_delete_now(op_id, paths, window, cx);
                     return;
                 }
                 QueuedFileOp::Rename { path, new_name } => {
@@ -844,10 +851,19 @@ impl AppView {
         if paths.is_empty() {
             return;
         }
-        self.enqueue_file_op(QueuedFileOp::Trash(paths), window, cx);
+        let op_id = self.state.update(cx, |state, cx| {
+            state.begin_optimistic_delete(paths.clone(), DeleteVerb::Trash, cx)
+        });
+        self.enqueue_file_op(QueuedFileOp::Trash { op_id, paths }, window, cx);
     }
 
-    fn run_trash_now(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_trash_now(
+        &mut self,
+        op_id: u64,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stage
             .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
         let backend: TrashBackend = self.state.read(cx).trash_backend().clone();
@@ -869,18 +885,43 @@ impl AppView {
                                 .update(cx, |state, cx| state.push_undo_entry(entry, cx));
                         }
                         if count > 0 {
-                            this.after_disk_change(&affected, None, cx);
+                            this.commit_delete_and_refresh(op_id, &affected, cx);
                             let message = match single_name {
                                 Some(name) => format!("Moved '{name}' to Trash"),
                                 None => format!("Moved {} to Trash", item_count_label(count)),
                             };
                             Self::push_undo_toast(message, undo_tip, window, cx);
+                        } else {
+                            this.state.update(cx, |state, cx| {
+                                state.rollback_optimistic_delete(op_id, cx);
+                            });
                         }
                     }
-                    Err(FileOpError::TrashUnavailable { paths, .. }) => {
-                        Self::open_permanent_delete_dialog(paths, window, cx);
+                    Err(err) => {
+                        let partial_affected: Vec<PathBuf> = err
+                            .partial
+                            .entries
+                            .iter()
+                            .map(|e| e.original.clone())
+                            .collect();
+                        if let Some(entry) = err.partial.undo {
+                            this.state
+                                .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+                        }
+                        if partial_affected.is_empty() {
+                            this.state.update(cx, |state, cx| {
+                                state.rollback_optimistic_delete(op_id, cx);
+                            });
+                        } else {
+                            this.commit_delete_and_refresh(op_id, &partial_affected, cx);
+                        }
+                        match err.error {
+                            FileOpError::TrashUnavailable { paths, .. } => {
+                                Self::open_permanent_delete_dialog(paths, window, cx);
+                            }
+                            other => push_error_toast(&other, window, cx),
+                        }
                     }
-                    Err(err) => push_error_toast(&err, window, cx),
                 }
                 this.finish_file_op(window, cx);
             });
@@ -939,11 +980,15 @@ impl AppView {
         if paths.is_empty() {
             return;
         }
-        self.enqueue_file_op(QueuedFileOp::PermanentDelete(paths), window, cx);
+        let op_id = self.state.update(cx, |state, cx| {
+            state.begin_optimistic_delete(paths.clone(), DeleteVerb::Permanent, cx)
+        });
+        self.enqueue_file_op(QueuedFileOp::PermanentDelete { op_id, paths }, window, cx);
     }
 
     fn run_permanent_delete_now(
         &mut self,
+        op_id: u64,
         paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -957,8 +1002,12 @@ impl AppView {
             let _alive = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(deleted) => {
-                        if !deleted.is_empty() {
-                            this.after_disk_change(&deleted, None, cx);
+                        if deleted.is_empty() {
+                            this.state.update(cx, |state, cx| {
+                                state.rollback_optimistic_delete(op_id, cx);
+                            });
+                        } else {
+                            this.commit_delete_and_refresh(op_id, &deleted, cx);
                             let msg = if deleted.len() == 1 {
                                 format!("Deleted '{}'", display_name(&deleted[0]))
                             } else {
@@ -967,7 +1016,16 @@ impl AppView {
                             Self::push_undo_toast(msg, None, window, cx);
                         }
                     }
-                    Err(err) => push_error_toast(&err, window, cx),
+                    Err(err) => {
+                        if err.partial.is_empty() {
+                            this.state.update(cx, |state, cx| {
+                                state.rollback_optimistic_delete(op_id, cx);
+                            });
+                        } else {
+                            this.commit_delete_and_refresh(op_id, &err.partial, cx);
+                        }
+                        push_error_toast(&err.error, window, cx);
+                    }
                 }
                 this.finish_file_op(window, cx);
             });
@@ -1033,7 +1091,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !path.is_absolute() || self.state.read(cx).is_top_level_path(&path) {
+        let state = self.state.read(cx);
+        if !path.is_absolute() || state.is_top_level_path(&path) || state.is_path_deleting(&path) {
             return;
         }
         self.enqueue_file_op(QueuedFileOp::Rename { path, new_name }, window, cx);
@@ -1135,6 +1194,12 @@ impl AppView {
             let _alive = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(outcome) => {
+                        this.state.update(cx, |state, cx| {
+                            state.clear_optimistic_deleted_paths(&outcome.affected_paths, cx);
+                        });
+                        this.stage.update(cx, |stage, cx| {
+                            stage.clear_storage_deleted(&outcome.affected_paths, cx);
+                        });
                         this.after_disk_change(&outcome.affected_paths, outcome.focus_path, cx);
                         Self::push_undo_toast(outcome.summary, None, window, cx);
                     }
@@ -1144,6 +1209,12 @@ impl AppView {
                                 .update(cx, |state, cx| state.push_undo_entry(remaining, cx));
                         }
                         if !failure.affected_paths.is_empty() {
+                            this.state.update(cx, |state, cx| {
+                                state.clear_optimistic_deleted_paths(&failure.affected_paths, cx);
+                            });
+                            this.stage.update(cx, |stage, cx| {
+                                stage.clear_storage_deleted(&failure.affected_paths, cx);
+                            });
                             this.after_disk_change(&failure.affected_paths, failure.focus_path, cx);
                         }
                         push_error_toast(&failure.error, window, cx);
@@ -1162,10 +1233,28 @@ impl AppView {
         focus_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        self.state.update(cx, |state, cx| {
-            state.refresh_affected_paths(affected, focus_path, cx);
+        let (_, rev) = self.state.update(cx, |state, cx| {
+            state.refresh_affected_paths(affected, focus_path, cx)
         });
-        self.stage.update(cx, Stage::refresh_storage);
+        self.stage.update(cx, |stage, cx| {
+            stage.refresh_storage_for(affected, rev, &[], cx);
+        });
+    }
+
+    fn commit_delete_and_refresh(
+        &mut self,
+        op_id: u64,
+        succeeded: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let rev = self.state.update(cx, |state, cx| {
+            let (started, rev) = state.refresh_affected_paths(succeeded, None, cx);
+            state.commit_optimistic_delete(op_id, succeeded, &started, cx);
+            rev
+        });
+        self.stage.update(cx, |stage, cx| {
+            stage.refresh_storage_for(succeeded, rev, succeeded, cx);
+        });
     }
 
     fn push_undo_toast(

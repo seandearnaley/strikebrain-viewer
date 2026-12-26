@@ -1207,8 +1207,8 @@ impl Gallery {
         let is_video = matches!(look, Some(thumbs::Look::Video { .. }));
         let folder = self.folder.as_ref();
         let folder_count = (kind == Some(Kind::Dir)
-            && (!tree.is_partial(id) || !tree.children(id).is_empty()))
-        .then(|| tree.children(id).len());
+            && (!tree.is_partial(id) || explorer.visible_child_count(id) > 0))
+            .then(|| explorer.visible_child_count(id));
         let reveal_check =
             self.hovered_tile == Some(ix) || (folder.is_some() && state.selected_count() > 0);
         let entry = match folder {
@@ -1719,7 +1719,7 @@ impl Gallery {
         let options = folder_id.map(|(e, id)| folder::Options::new(e, id));
         let folder_bar = folder_id.map(|(e, id)| folder::FolderToolbar {
             layout: folder_layout,
-            total: e.children(id).len(),
+            total: e.visible_child_count(id),
             filtered: e.is_filter_active(),
             follow: state
                 .can_follow_folder()

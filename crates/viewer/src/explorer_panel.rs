@@ -1184,7 +1184,13 @@ impl ExplorerPanel {
             });
         let progress_bar = self
             .library_progress_bar()
-            .or_else(|| self.download_progress_bar());
+            .or_else(|| self.download_progress_bar())
+            .or_else(|| {
+                self.state
+                    .read(cx)
+                    .has_slow_delete()
+                    .then_some(content::ActivityBar::Indeterminate)
+            });
         let multi_row = self.library_is_active();
         h_flex()
             .id("sidebar-footer")

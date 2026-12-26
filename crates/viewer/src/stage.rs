@@ -1076,11 +1076,32 @@ impl Stage {
         }
     }
 
-    /// Refreshes the active Storage analysis when Storage layout is showing.
-    pub(crate) fn refresh_storage(&mut self, cx: &mut Context<Self>) {
-        if self.asked.folder.is_some() && self.asked.folder_layout == crate::FolderLayout::Storage {
-            self.storage.update(cx, StorageView::rescan);
-        }
+    pub(crate) fn refresh_storage_for(
+        &mut self,
+        affected: &[std::path::PathBuf],
+        mutation_rev: u64,
+        deleted: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        self.storage.update(cx, |storage, cx| {
+            storage.rescan_for_mutation(affected, mutation_rev, deleted, cx);
+        });
+    }
+
+    pub(crate) fn clear_storage_deleted(
+        &mut self,
+        restored: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        self.storage.update(cx, |storage, cx| {
+            storage.clear_verified_deletes(restored, cx);
+        });
+    }
+
+    pub(crate) fn refresh_storage_all(&mut self, mutation_rev: u64, cx: &mut Context<Self>) {
+        self.storage.update(cx, |storage, cx| {
+            storage.rescan_all_for_mutation(mutation_rev, cx);
+        });
     }
 
     pub(crate) fn compare_focus_handle(&self, cx: &App) -> FocusHandle {

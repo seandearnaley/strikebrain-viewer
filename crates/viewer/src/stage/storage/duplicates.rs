@@ -267,6 +267,55 @@ impl DuplicatesState {
         }
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.stop_search();
+        self.key = None;
+    }
+
+    pub(super) fn prune_paths(&mut self, removed: &[PathBuf]) -> bool {
+        if removed.is_empty() || self.groups.is_empty() {
+            return false;
+        }
+        let matches = |path: &Path| removed.iter().any(|r| path == r || path.starts_with(r));
+        let mut changed = false;
+        self.groups.retain_mut(|group| {
+            let before = group.members.len();
+            group.members.retain(|member| !matches(&member.path));
+            if group.members.len() == before {
+                return true;
+            }
+            changed = true;
+            if group.members.len() < 2 {
+                return false;
+            }
+            if !group.members.iter().any(|member| member.is_keeper) {
+                group.members[0].is_keeper = true;
+                group.members[0].is_redundant = false;
+                group.members[0].similarity_to_keeper = 1.0;
+                group.keeper = group.members[0].clone();
+            }
+            group.reclaimable_bytes = group
+                .redundant()
+                .fold(0_u64, |acc, member| acc.saturating_add(member.size));
+            true
+        });
+        if changed {
+            if self.groups.is_empty() {
+                self.selected_group = 0;
+                self.selected_candidate = 1;
+            } else {
+                self.selected_group = self.selected_group.min(self.groups.len() - 1);
+                let max_cand = self.groups[self.selected_group]
+                    .members
+                    .len()
+                    .saturating_sub(1)
+                    .max(1);
+                self.selected_candidate = self.selected_candidate.clamp(1, max_cand);
+            }
+        }
+        changed
+    }
+
     #[cfg(test)]
     pub(super) fn search_stop(&self) -> Option<Arc<AtomicBool>> {
         self.search.as_ref().map(|search| Arc::clone(&search.stop))
