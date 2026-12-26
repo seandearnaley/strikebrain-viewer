@@ -1,0 +1,39 @@
+# Created by packaging/winget/generate.py
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+
+PackageIdentifier: SeanDearnaley.StrikebrainViewer
+PackageVersion: 0.15.0
+PackageLocale: en-US
+Publisher: Sean Dearnaley
+PublisherUrl: https://github.com/seandearnaley/strikebrain-viewer
+PublisherSupportUrl: https://github.com/seandearnaley/strikebrain-viewer/issues
+Author: Sean Dearnaley
+PackageName: Strikebrain Viewer
+PackageUrl: https://github.com/seandearnaley/strikebrain-viewer
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/seandearnaley/strikebrain-viewer/blob/main/LICENSE-MIT
+Copyright: Copyright (c) 2026 Sean Dearnaley
+ShortDescription: Quick Look for whole folders — images, audio, video, PDFs, text and Mermaid.
+Description: |-
+  Strikebrain Viewer is a native, local-first desktop viewer for folders of images,
+  audio, video, PDFs, tables, Markdown, Mermaid diagrams, and code. It supports
+  instant full-text search, optional offline multimodal semantic search, a 2D
+  Semantic Atlas, disk-true Storage analysis, and reversible file organization.
+Moniker: strikebrain-viewer
+Tags:
+- file-viewer
+- quick-look
+- image-viewer
+- audio
+- video
+- pdf
+- markdown
+- mermaid
+- semantic-search
+- rust
+ReleaseNotesUrl: https://github.com/seandearnaley/strikebrain-viewer/releases/tag/v0.15.0
+Documentations:
+- DocumentLabel: User Guide
+  DocumentUrl: https://github.com/seandearnaley/strikebrain-viewer/blob/main/docs/GUIDE.md
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

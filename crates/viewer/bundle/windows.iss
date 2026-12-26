@@ -7,6 +7,8 @@
 AppId=ai.brainstrike.viewer
 AppName=Strikebrain Viewer
 AppVersion={#Version}
+; Keep Add/Remove Programs version-free so winget and the updater match cleanly.
+UninstallDisplayName=Strikebrain Viewer
 AppPublisher=Sean Dearnaley
 AppPublisherURL=https://github.com/seandearnaley/strikebrain-viewer
 ; For the person who runs it, in their own Programs folder: no administrator
