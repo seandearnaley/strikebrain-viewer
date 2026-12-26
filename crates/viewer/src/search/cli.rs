@@ -333,6 +333,39 @@ fn parse_limit(value: &str) -> Result<usize, String> {
     Ok(parsed)
 }
 
+impl<'a> SearchRuntime<'a> {
+    fn build(
+        store: Option<&'a Path>,
+        saved: Option<&'a Saved>,
+        empty_policies: &'a BTreeMap<PathBuf, FolderIndexPolicy>,
+    ) -> Self {
+        let profile = super::resolve_profile(store, saved.and_then(|s| s.model_profile));
+        let compute = saved.map_or(ComputeMode::Auto, |s| s.compute_mode);
+        let vision_detail = saved.map_or(VisionDetail::default(), |s| s.vision_detail);
+        let media_enabled = saved.is_none_or(|s| s.media_indexing.is_enabled());
+        let media_vectors_enabled =
+            media_enabled && store.is_some_and(|s| super::pack::media_installed_for(s, profile));
+        let check_policy = index::CheckPolicy::from_settings(
+            SearchSettings {
+                profile,
+                compute,
+                media_enabled,
+                vision_detail,
+            },
+            media_vectors_enabled,
+        );
+        Self {
+            store,
+            profile,
+            compute,
+            vision_detail,
+            show_ignored: saved.is_some_and(|s| s.view.show_ignored),
+            check_policy,
+            policies: saved.map_or(empty_policies, |s| &s.folder_index_policies),
+        }
+    }
+}
+
 pub(crate) fn execute_cli_search<F>(
     args: &CliSearchArgs,
     store: Option<&Path>,
@@ -342,40 +375,18 @@ pub(crate) fn execute_cli_search<F>(
 where
     F: FnOnce(&Path, SearchSettings, &str) -> Result<Vec<f32>>,
 {
-    let profile = super::resolve_profile(store, saved.and_then(|s| s.model_profile));
     let empty_policies = BTreeMap::new();
-    let compute = saved.map_or(ComputeMode::Auto, |s| s.compute_mode);
-    let vision_detail = saved.map_or(VisionDetail::default(), |s| s.vision_detail);
-    let media_enabled = saved.is_none_or(|s| s.media_indexing.is_enabled());
-    let media_vectors_enabled =
-        media_enabled && store.is_some_and(|s| super::pack::media_installed_for(s, profile));
-    let check_policy = index::CheckPolicy::from_settings(
-        SearchSettings {
-            profile,
-            compute,
-            media_enabled,
-            vision_detail,
-        },
-        media_vectors_enabled,
-    );
-    let runtime = SearchRuntime {
-        store,
-        profile,
-        compute,
-        vision_detail,
-        show_ignored: saved.is_some_and(|s| s.view.show_ignored),
-        check_policy,
-        policies: saved.map_or(&empty_policies, |s| &s.folder_index_policies),
-    };
+    let runtime = SearchRuntime::build(store, saved, &empty_policies);
+    let profile = runtime.profile;
     let mut warnings = Vec::new();
     let (targets, mut preopened, had_discovery_failures) =
         resolve_target_folders(args, store, profile, saved, &mut warnings);
-    let (folder_reports, inspected) =
+    let (mut folder_reports, inspected) =
         collect_inspected_scopes(targets, &mut preopened, &runtime, &mut warnings);
 
     let any_indexed = !inspected.is_empty();
     let signal_limit = args.limit.saturating_mul(3).max(40);
-    let (semantic_used, semantic_hits) = run_semantic_signal(
+    let semantic = run_semantic_signal(
         args,
         &runtime,
         &inspected,
@@ -383,9 +394,10 @@ where
         &mut warnings,
         encode_query,
     );
+    mark_failed_scopes_incomplete(&mut folder_reports, &semantic.failed_scopes);
 
     let (missing_paths, stale_paths) = collect_stale_and_missing(&inspected);
-    let (filenames, fts_hits) = if any_indexed && args.mode.includes_lexical() {
+    let (filenames, fts_hits, fts_failed_scopes) = if any_indexed && args.mode.includes_lexical() {
         let filenames = rank_indexed_filenames(
             &inspected,
             &args.query,
@@ -393,7 +405,7 @@ where
             signal_limit,
             &missing_paths,
         );
-        let fts_hits = run_fts_signal(
+        let (fts_hits, failed_scopes) = run_fts_signal(
             &inspected,
             &args.query,
             args.kind,
@@ -401,15 +413,16 @@ where
             &missing_paths,
             &mut warnings,
         );
-        (filenames, fts_hits)
+        (filenames, fts_hits, failed_scopes)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), HashSet::new())
     };
+    mark_failed_scopes_incomplete(&mut folder_reports, &fts_failed_scopes);
 
     let signals = SearchSignals {
         filenames,
         fts_hits,
-        semantic: semantic_hits,
+        semantic: semantic.hits,
     };
     let fusion = FusionContext {
         mode: args.mode,
@@ -418,12 +431,15 @@ where
     };
     let results = fuse_cli_results(signals, &fusion);
 
-    let up_to_date = !had_discovery_failures
+    let had_read_failure = had_discovery_failures
+        || !semantic.failed_scopes.is_empty()
+        || !fts_failed_scopes.is_empty();
+    let up_to_date = !had_read_failure
         && !folder_reports.is_empty()
         && folder_reports
             .iter()
             .all(|f| f.status == FolderStatus::Indexed && f.unreadable_entries == 0);
-    let failed_contract = !any_indexed || (args.mode == SearchMode::Semantic && !semantic_used);
+    let failed_contract = !any_indexed || (args.mode == SearchMode::Semantic && !semantic.used);
     let code = if failed_contract {
         ExitCode::from(2)
     } else {
@@ -436,7 +452,7 @@ where
         mode: mode_name(args.mode),
         kind: kind_filter_name(args.kind),
         profile: profile.id(),
-        semantic_used,
+        semantic_used: semantic.used,
         up_to_date,
         warnings,
         folders: folder_reports,
@@ -927,6 +943,23 @@ fn relative_key(root: &Path, path: &Path) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+struct SemanticOutcome {
+    used: bool,
+    hits: Vec<(f32, Hit)>,
+    failed_scopes: HashSet<PathBuf>,
+}
+
+fn mark_failed_scopes_incomplete(
+    folder_reports: &mut [CliFolderReport],
+    failed_scopes: &HashSet<PathBuf>,
+) {
+    for report in folder_reports {
+        if report.status == FolderStatus::Indexed && failed_scopes.contains(&report.path) {
+            report.status = FolderStatus::Incomplete;
+        }
+    }
+}
+
 fn run_semantic_signal<F>(
     args: &CliSearchArgs,
     runtime: &SearchRuntime<'_>,
@@ -934,16 +967,21 @@ fn run_semantic_signal<F>(
     signal_limit: usize,
     warnings: &mut Vec<String>,
     encode_query: F,
-) -> (bool, Vec<(f32, Hit)>)
+) -> SemanticOutcome
 where
     F: FnOnce(&Path, SearchSettings, &str) -> Result<Vec<f32>>,
 {
+    let empty = || SemanticOutcome {
+        used: false,
+        hits: Vec::new(),
+        failed_scopes: HashSet::new(),
+    };
     if inspected.is_empty() || !args.mode.includes_semantic() {
-        return (false, Vec::new());
+        return empty();
     }
     let Some(store) = runtime.store else {
         warnings.push("Search index directory is unavailable; semantic search skipped.".to_owned());
-        return (false, Vec::new());
+        return empty();
     };
     let has_vectors = inspected.iter().any(|s| !s.inventory.files.is_empty());
     if !has_vectors {
@@ -951,7 +989,7 @@ where
             "Indexed folders hold no semantic embeddings yet; returning lexical matches only."
                 .to_owned(),
         );
-        return (false, Vec::new());
+        return empty();
     }
     let settings = SearchSettings {
         profile: runtime.profile,
@@ -965,18 +1003,21 @@ where
             warnings.push(format!(
                 "Semantic search unavailable ({err}); returning lexical matches from existing indexes only."
             ));
-            return (false, Vec::new());
+            return empty();
         }
     };
 
     let mut entries = Vec::new();
     let mut seen_entry_paths = HashSet::new();
+    let mut scopes_searched = 0usize;
+    let mut failed_scopes = HashSet::new();
     for scope in inspected {
         if scope.inventory.files.is_empty() {
             continue;
         }
         match index::read_entries(&scope.db, &scope.root, &scope.scope) {
             Ok(loaded) => {
+                scopes_searched += 1;
                 for entry in loaded {
                     if !scope.missing_paths.contains(&entry.hit.path)
                         && seen_entry_paths.insert(entry.hit.path.clone())
@@ -985,14 +1026,28 @@ where
                     }
                 }
             }
-            Err(err) => warnings.push(format!(
-                "{}: could not read stored embeddings ({err})",
-                scope.scope.display()
-            )),
+            Err(err) => {
+                failed_scopes.insert(scope.scope.clone());
+                warnings.push(format!(
+                    "{}: could not read stored embeddings ({err})",
+                    scope.scope.display()
+                ));
+            }
         }
     }
+    if scopes_searched == 0 {
+        return SemanticOutcome {
+            used: false,
+            hits: Vec::new(),
+            failed_scopes,
+        };
+    }
     if entries.is_empty() {
-        return (true, Vec::new());
+        return SemanticOutcome {
+            used: true,
+            hits: Vec::new(),
+            failed_scopes,
+        };
     }
     let slab = VectorSlab::from_entries(entries);
     let ranked = slab.rank_semantic_scored(
@@ -1003,7 +1058,11 @@ where
         args.sensitivity.semantic_min_score(),
         signal_limit,
     );
-    (true, ranked)
+    SemanticOutcome {
+        used: true,
+        hits: ranked,
+        failed_scopes,
+    }
 }
 
 fn run_fts_signal(
@@ -1013,8 +1072,9 @@ fn run_fts_signal(
     limit: usize,
     missing_paths: &HashSet<PathBuf>,
     warnings: &mut Vec<String>,
-) -> Vec<FtsHit> {
+) -> (Vec<FtsHit>, HashSet<PathBuf>) {
     let mut lists = Vec::new();
+    let mut failed_scopes = HashSet::new();
     for scope in inspected {
         if scope.inventory.text_docs.is_empty() {
             continue;
@@ -1046,13 +1106,16 @@ fn run_fts_signal(
                     lists.push(live);
                 }
             }
-            Err(err) => warnings.push(format!(
-                "{}: could not query text index ({err})",
-                scope.scope.display()
-            )),
+            Err(err) => {
+                failed_scopes.insert(scope.scope.clone());
+                warnings.push(format!(
+                    "{}: could not query text index ({err})",
+                    scope.scope.display()
+                ));
+            }
         }
     }
-    fts::interleave_ranked_fts(lists, limit)
+    (fts::interleave_ranked_fts(lists, limit), failed_scopes)
 }
 
 fn rank_indexed_filenames(
@@ -2347,5 +2410,61 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("legacy-schema.sqlite"))
         );
+    }
+
+    #[test]
+    fn corrupt_embedding_blob_fails_semantic_contract_and_marks_not_up_to_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("damaged");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+
+        let pic = root.join("sneakers.jpg");
+        fs::write(&pic, b"\xff\xd8\xff\xe0img").unwrap();
+        seed_vectors_for_test(&store, &root, &[(&pic, unit_vec(0), Vec::new())]).unwrap();
+
+        let profile = crate::search::resolve_profile(Some(&store), None);
+        let db_path = crate::search::index::index_path(&store, profile, &root);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE files SET vectors = X'010203'", [])
+            .unwrap();
+        drop(conn);
+
+        let semantic_args = CliSearchArgs {
+            folders: vec![root],
+            kind: KindFilter::Images,
+            mode: SearchMode::Semantic,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "sneakers".to_owned(),
+        };
+        let (sem_out, sem_code) =
+            execute_cli_search(&semantic_args, Some(&store), None, |_, _, _| {
+                Ok(unit_vec(0))
+            });
+        assert_eq!(sem_code, ExitCode::from(2));
+        assert!(!sem_out.semantic_used);
+        assert!(!sem_out.up_to_date);
+        assert_eq!(sem_out.folders[0].status, FolderStatus::Incomplete);
+        assert!(
+            sem_out
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not read stored embeddings"))
+        );
+
+        let hybrid_args = CliSearchArgs {
+            mode: SearchMode::Hybrid,
+            ..semantic_args
+        };
+        let (hyb_out, hyb_code) =
+            execute_cli_search(&hybrid_args, Some(&store), None, |_, _, _| Ok(unit_vec(0)));
+        assert_eq!(hyb_code, ExitCode::SUCCESS);
+        assert!(!hyb_out.semantic_used);
+        assert!(!hyb_out.up_to_date);
+        assert_eq!(hyb_out.folders[0].status, FolderStatus::Incomplete);
+        assert_eq!(hyb_out.results.len(), 1);
+        assert_eq!(hyb_out.results[0].path, pic);
     }
 }
