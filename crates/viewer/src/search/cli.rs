@@ -65,6 +65,7 @@ enum CliCommand {
 pub(crate) enum FolderStatus {
     Indexed,
     Stale,
+    Incomplete,
     NotIndexed,
     Missing,
     NotADirectory,
@@ -81,6 +82,7 @@ pub(crate) struct CliFolderReport {
     pub modified_files: usize,
     pub missing_files: usize,
     pub failed_files: usize,
+    pub unreadable_entries: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -402,7 +404,7 @@ where
     let up_to_date = !folder_reports.is_empty()
         && folder_reports
             .iter()
-            .all(|f| f.status == FolderStatus::Indexed);
+            .all(|f| f.status == FolderStatus::Indexed && f.unreadable_entries == 0);
     let failed_contract = !any_indexed || (args.mode == SearchMode::Semantic && !semantic_used);
     let code = if failed_contract {
         ExitCode::from(2)
@@ -578,6 +580,7 @@ struct DiskDrift {
     stale_paths: HashSet<PathBuf>,
     new_files: usize,
     modified_files: usize,
+    unreadable_entries: usize,
 }
 
 fn check_disk_file_against_index(
@@ -718,6 +721,9 @@ fn compare_index_with_disk(
         && policy.any_kind_enabled()
         && !store_canon.as_ref().is_some_and(|s| scope.starts_with(s))
     {
+        if tree.kind(NodeId::ROOT) == Kind::Unreadable {
+            drift.unreadable_entries += 1;
+        }
         let mut stack = vec![(NodeId::ROOT, scope.to_path_buf())];
         while let Some((dir_id, dir_path)) = stack.pop() {
             for &child in tree.children(dir_id) {
@@ -744,7 +750,14 @@ fn compare_index_with_disk(
                         &inventory,
                         &mut drift,
                     ),
-                    Kind::Symlink | Kind::Unreadable => {}
+                    Kind::Unreadable => {
+                        if !is_bundle_dir_name(tree.name(child))
+                            && !is_rel_excluded(root, &child_path, policy)
+                        {
+                            drift.unreadable_entries += 1;
+                        }
+                    }
+                    Kind::Symlink => {}
                 }
             }
         }
@@ -772,6 +785,8 @@ fn compare_index_with_disk(
     let failed_files = inventory.failed_files.len();
     let status = if drift.new_files > 0 || drift.modified_files > 0 || missing_files > 0 {
         FolderStatus::Stale
+    } else if drift.unreadable_entries > 0 {
+        FolderStatus::Incomplete
     } else {
         FolderStatus::Indexed
     };
@@ -785,6 +800,7 @@ fn compare_index_with_disk(
         modified_files: drift.modified_files,
         missing_files,
         failed_files,
+        unreadable_entries: drift.unreadable_entries,
     };
 
     Ok(InspectedScope {
@@ -1214,6 +1230,18 @@ fn push_folder_warning(report: &CliFolderReport, warnings: &mut Vec<String>) {
                 report.new_files, report.modified_files, report.missing_files
             ));
         }
+        FolderStatus::Incomplete => {
+            warnings.push(format!(
+                "{path} could not be fully scanned ({} unreadable folder(s)); freshness could not be confirmed.",
+                report.unreadable_entries
+            ));
+        }
+    }
+    if report.status == FolderStatus::Stale && report.unreadable_entries > 0 {
+        warnings.push(format!(
+            "{path} also has {} unreadable folder(s) that could not be checked.",
+            report.unreadable_entries
+        ));
     }
 }
 
@@ -1227,6 +1255,7 @@ const fn empty_report(path: PathBuf, status: FolderStatus) -> CliFolderReport {
         modified_files: 0,
         missing_files: 0,
         failed_files: 0,
+        unreadable_entries: 0,
     }
 }
 
@@ -1899,5 +1928,56 @@ mod tests {
         assert_eq!(out.folders[0].status, FolderStatus::Stale);
         assert_eq!(out.folders[0].new_files, 1);
         assert_eq!(out.results.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectory_marks_comparison_incomplete_with_warning() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct DirLock(PathBuf);
+        impl Drop for DirLock {
+            fn drop(&mut self) {
+                let _restored = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("library");
+        let locked = root.join("restricted");
+        fs::create_dir_all(&locked).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+        let locked = root.join("restricted");
+
+        let pic = root.join("sneakers.jpg");
+        fs::write(&pic, b"img").unwrap();
+        fs::write(locked.join("hidden.jpg"), b"unindexed").unwrap();
+        seed_vectors_for_test(&store, &root, &[(&pic, unit_vec(0), Vec::new())]).unwrap();
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let _guard = DirLock(locked.clone());
+        if fs::read_dir(&locked).is_ok() {
+            return;
+        }
+
+        let args = CliSearchArgs {
+            folders: vec![root],
+            kind: KindFilter::All,
+            mode: SearchMode::Exact,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "sneakers".to_owned(),
+        };
+        let (out, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!out.up_to_date);
+        assert_eq!(out.folders[0].status, FolderStatus::Incomplete);
+        assert_eq!(out.folders[0].unreadable_entries, 1);
+        assert!(out.warnings.iter().any(|w| w.contains("unreadable folder")));
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].path, pic);
     }
 }
