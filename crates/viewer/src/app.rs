@@ -45,9 +45,10 @@ use crate::keys::{
     CollapseAll, CompareSelected, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer,
     FocusFilter, FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView,
     FolderStorageView, GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane,
-    OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, SelectFile, StartPresenting,
-    ToggleCheckAutomatically, ToggleFollowFolder, ToggleFullScreen, ToggleInspector, ToggleRelated,
-    ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, SelectFile, ShowUpdate,
+    StartPresenting, ToggleCheckAutomatically, ToggleFollowFolder, ToggleFullScreen,
+    ToggleInspector, ToggleRelated, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -58,7 +59,7 @@ use crate::state::{
 };
 use crate::theme::{self, Appearance};
 use crate::title_bar;
-use crate::update::{UpdateEvent, UpdateOptions, UpdateSettings, Updater};
+use crate::update::{Offer, UpdateEvent, UpdateOptions, UpdateSettings, Updater};
 
 /// Starting width of the explorer pane, in pixels.
 pub const EXPLORER_WIDTH: f32 = 300.0;
@@ -473,9 +474,14 @@ impl AppView {
                 // The bar shows the offer.
                 cx.notify();
             }),
-            cx.subscribe_in(updater, window, |_, _, event: &UpdateEvent, window, cx| {
-                menus::update_alert(event, window, cx);
-            }),
+            cx.subscribe_in(
+                updater,
+                window,
+                |this, _, event: &UpdateEvent, window, cx| match event {
+                    UpdateEvent::Ready(offer) => this.open_update_dialog(offer.clone(), window, cx),
+                    other => menus::update_alert(other, window, cx),
+                },
+            ),
         ]
     }
 
@@ -1043,6 +1049,33 @@ impl AppView {
         }
     }
 
+    fn show_update(&mut self, _: &ShowUpdate, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(offer) = self
+            .updater
+            .as_ref()
+            .and_then(|updater| updater.read(cx).offer().cloned())
+        {
+            self.open_update_dialog(offer, window, cx);
+        }
+    }
+
+    fn open_update_dialog(&self, offer: Offer, window: &mut Window, cx: &mut Context<Self>) {
+        if self.presenting || window.has_active_dialog(cx) {
+            return;
+        }
+        let view = cx.weak_entity();
+        crate::update::dialog::open(
+            offer,
+            move |window, cx| {
+                let _alive = view.update(cx, |this, cx| {
+                    this.install_update(&InstallUpdate, window, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
     fn install_update(&mut self, _: &InstallUpdate, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(updater) = &self.updater {
             updater.update(cx, Updater::install);
@@ -1323,6 +1356,7 @@ impl Render for AppView {
             .when(self.updater.is_some(), |root| {
                 root.on_action(cx.listener(Self::check_for_updates))
                     .on_action(cx.listener(Self::toggle_check_automatically))
+                    .on_action(cx.listener(Self::show_update))
                     .on_action(cx.listener(Self::install_update))
             });
         if self.presenting {

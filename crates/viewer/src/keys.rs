@@ -233,6 +233,8 @@ actions!(
         CheckForUpdates,
         /// Turns the automatic checks for updates off, or on again.
         ToggleCheckAutomatically,
+        /// Shows the release notes dialog for the offered update.
+        ShowUpdate,
         /// Installs the update the bar offers.
         InstallUpdate,
         /// Follow the operating system's light or dark appearance.
@@ -977,7 +979,7 @@ mod tests {
 
     #[test]
     fn the_menu_only_actions_have_no_key() {
-        let actions: [&dyn Action; 15] = [
+        let actions: [&dyn Action; 16] = [
             &About,
             &StartPresenting,
             &SelectFile,
@@ -989,6 +991,7 @@ mod tests {
             &DeselectAll,
             &CheckForUpdates,
             &ToggleCheckAutomatically,
+            &ShowUpdate,
             &InstallUpdate,
             &AppearanceSystem,
             &AppearanceLight,

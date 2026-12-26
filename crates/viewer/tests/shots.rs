@@ -128,7 +128,14 @@ fn update_offered() -> UpdateOptions {
         while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
             line.clear();
         }
-        let body = r#"{"tag_name": "v9.9.9", "html_url": "https://github.com/seandearnaley/strikebrain-viewer/releases/tag/v9.9.9", "assets": []}"#;
+        let body = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/seandearnaley/strikebrain-viewer/releases/tag/v9.9.9",
+            "published_at": "2026-12-26T06:07:29Z",
+            "body": "## What's Changed\r\n* Play whole videos across Mac, Windows, and Linux by @seandearnaley in https://github.com/seandearnaley/strikebrain-viewer/pull/139\r\n* Open a single file in a small, bare window by @seandearnaley in https://github.com/seandearnaley/strikebrain-viewer/pull/138\r\n* Optimistic deletion and in-flight feedback for large and network folders by @seandearnaley in https://github.com/seandearnaley/strikebrain-viewer/pull/137\r\n\r\n**Full Changelog**: https://github.com/seandearnaley/strikebrain-viewer/compare/v0.12.0...v0.13.0",
+            "assets": [],
+        })
+        .to_string();
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -824,6 +831,15 @@ fn main() {
         cx.update_window(handle, |_, window, cx| window.click(readme, cx))
             .expect("show a file");
         dispatch(&mut cx, handle, CheckForUpdates);
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("update-notes-{suffix}"),
+        ));
+        cx.update_window(handle, |_, window, cx| window.click("update-later", cx))
+            .expect("dismiss update dialog");
         written.push(save(
             &mut cx,
             handle,

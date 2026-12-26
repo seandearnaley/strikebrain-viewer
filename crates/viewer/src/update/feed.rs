@@ -5,6 +5,7 @@ use std::fmt;
 use serde::Deserialize;
 
 use super::install::Owner;
+use super::notes;
 
 /// The latest release: its version, its page and the files it carries.
 #[derive(Debug)]
@@ -12,6 +13,8 @@ pub(crate) struct Release {
     pub(crate) version: semver::Version,
     /// The release's page on GitHub, which opens where nothing installs.
     pub(crate) page: String,
+    pub(crate) notes: Option<String>,
+    pub(crate) published: Option<String>,
     /// Only files GitHub gave a `sha256` digest for: a file without one
     /// cannot be verified, so it is not offered.
     pub(crate) assets: Vec<Asset>,
@@ -65,6 +68,10 @@ struct RawRelease {
     tag_name: String,
     html_url: String,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
     draft: bool,
     #[serde(default)]
     prerelease: bool,
@@ -113,6 +120,11 @@ pub(crate) fn parse(json: &[u8]) -> Result<Release, FeedError> {
     Ok(Release {
         version,
         page: raw.html_url,
+        notes: raw.body.as_deref().and_then(notes::format_release_notes),
+        published: raw
+            .published_at
+            .as_deref()
+            .and_then(notes::format_published_date),
         assets: raw
             .assets
             .into_iter()
@@ -300,6 +312,28 @@ mod tests {
     fn a_file_the_release_lacks_is_none() {
         let release = parse(br#"{"tag_name":"v0.1.3","html_url":"x","assets":[]}"#).unwrap();
         assert!(file_for(&release, Owner::MacBundle).is_none());
+    }
+
+    #[test]
+    fn parses_optional_release_notes_and_published_date() {
+        let json = br###"{
+          "tag_name": "v0.14.0",
+          "html_url": "https://github.com/seandearnaley/strikebrain-viewer/releases/tag/v0.14.0",
+          "published_at": "2026-12-26T06:07:29Z",
+          "body": "## What's Changed\r\n* Added release notes by @seandearnaley in https://github.com/seandearnaley/strikebrain-viewer/pull/141",
+          "assets": []
+        }"###;
+        let release = parse(json).unwrap();
+        assert_eq!(release.published.as_deref(), Some("Dec 26, 2026"));
+        assert_eq!(
+            release.notes.as_deref(),
+            Some(
+                "## What's Changed\n* Added release notes by @seandearnaley in [#141](https://github.com/seandearnaley/strikebrain-viewer/pull/141)"
+            )
+        );
+        let without = parse(SAMPLE.as_bytes()).unwrap();
+        assert_eq!(without.notes, None);
+        assert_eq!(without.published, None);
     }
 
     #[test]

@@ -42,13 +42,13 @@ use gpui_kit::{
 
 use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
-    DeselectAll, ExpandAll, GoBack, GoForward, InstallUpdate, OpenInFullWindow, OpenSearch,
-    Refresh, SelectAllFiles, StartPresenting, ToggleCheckAutomatically, ToggleInspector,
+    DeselectAll, ExpandAll, GoBack, GoForward, OpenInFullWindow, OpenSearch, Refresh,
+    SelectAllFiles, ShowUpdate, StartPresenting, ToggleCheckAutomatically, ToggleInspector,
     ToggleRelated, ToggleShowIgnored, ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
 use crate::theme::Appearance;
-use crate::update::{How, Offer, Updater};
+use crate::update::{Offer, Updater};
 
 /// The traffic lights' room at the bar's left, as the Kit's bar leaves it:
 /// in fullscreen Linux still pads its inner bar `rems(0.75)`, while macOS and
@@ -518,24 +518,16 @@ pub(crate) fn activity_label(
         .child(label)
 }
 
-/// The update ready to install: the Kit's primary button, small, named
-/// for how it installs. Its tooltip gives the version, and the Kit gives
+/// The update ready to install: the Kit's primary button, small, opening the
+/// release notes dialog. Its tooltip gives the version, and the Kit gives
 /// the tooltip to assistive technology as the button's description.
 fn update_button(offer: &Offer) -> Button {
     Button::new("update")
         .primary()
         .small()
-        .label(install_label(offer.how))
+        .label("Update Available")
         .tooltip(format!("Version {}", offer.version))
-        .on_click(|_, window, cx| window.dispatch_action(Box::new(InstallUpdate), cx))
-}
-
-/// What the update button says for an update that installs `how`.
-fn install_label(how: How) -> &'static str {
-    match how {
-        How::Restart => "Restart to Update",
-        How::Install => "Install Update",
-    }
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowUpdate), cx))
 }
 
 /// Whether a breadcrumb trail of `names` should collapse its middle segments
@@ -715,8 +707,8 @@ fn breadcrumbs(
 
 #[cfg(test)]
 mod tests {
-    use super::{install_label, should_collapse_breadcrumbs};
-    use crate::update::How;
+    use super::should_collapse_breadcrumbs;
+    use crate::update::{How, install_label};
 
     #[test]
     fn the_update_button_says_how_the_update_installs() {

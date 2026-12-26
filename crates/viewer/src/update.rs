@@ -16,6 +16,7 @@
 
 #[cfg(any(target_os = "macos", windows, test))]
 mod command;
+pub(crate) mod dialog;
 pub(crate) mod download;
 mod feed;
 mod install;
@@ -23,6 +24,7 @@ mod install;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+pub(crate) mod notes;
 #[cfg(test)]
 pub(crate) mod test_server;
 #[cfg(any(windows, test))]
@@ -189,7 +191,20 @@ pub(crate) enum Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Offer {
     pub(crate) version: semver::Version,
+    pub(crate) running: semver::Version,
     pub(crate) how: How,
+    pub(crate) notes: Option<String>,
+    pub(crate) published: Option<String>,
+    pub(crate) page: Option<String>,
+    pub(crate) opens_page: bool,
+}
+
+/// What the install button says for an update that installs `how`.
+pub(crate) const fn install_label(how: How) -> &'static str {
+    match how {
+        How::Restart => "Restart to Update",
+        How::Install => "Install Update",
+    }
 }
 
 /// How an update installs, which names the bar's button.
@@ -267,6 +282,7 @@ struct Swap {
 pub(crate) enum UpdateEvent {
     /// The running version, this one, is the latest.
     UpToDate(semver::Version),
+    Ready(Offer),
     /// The check failed, for this reason.
     CheckFailed(String),
     /// The install failed, for this reason. The release page opened in its
@@ -296,6 +312,8 @@ pub(crate) struct Updater {
     /// The page of the release found, which opens where the person installs
     /// the update: only an address `download::allowed` passes.
     page: Option<String>,
+    notes: Option<String>,
+    published: Option<String>,
     /// What installing the update offered does; set with the offer.
     plan: Option<Plan>,
     /// When the last check started, settled or not, in seconds since the
@@ -338,6 +356,8 @@ impl Updater {
             phase: Phase::Idle,
             asked: false,
             page: None,
+            notes: None,
+            published: None,
             plan: None,
             last_attempt: None,
             retry,
@@ -398,7 +418,12 @@ impl Updater {
                 }
                 return;
             }
-            Phase::Ready(_) => return,
+            Phase::Ready(ref offer) => {
+                if manual {
+                    cx.emit(UpdateEvent::Ready(offer.clone()));
+                }
+                return;
+            }
         }
         self.asked = manual;
         self.last_attempt = Some(now(cx));
@@ -599,6 +624,8 @@ impl Updater {
             let _opened = self.open_page(cx);
         }
         cx.emit(UpdateEvent::InstallFailed(reason.clone()));
+        self.notes = None;
+        self.published = None;
         self.phase = Phase::Failed(reason);
         cx.notify();
     }
@@ -639,10 +666,16 @@ impl Updater {
             Err(err) => return self.end_with(Phase::Failed(err.reason), err.offline, cx),
         };
         if !feed::newer(&release, &self.running) {
+            self.page = None;
+            self.notes = None;
+            self.published = None;
             return self.end(Phase::Idle, cx);
         }
-        self.page = Some(release.page.clone());
-        match feed::file_for(&release, owner).cloned() {
+        let asset = feed::file_for(&release, owner).cloned();
+        self.page = Some(release.page);
+        self.notes = release.notes;
+        self.published = release.published;
+        match asset {
             Some(asset) => self.download(agent, asset, release.version, owner, cx),
             None => self.make_offer(release.version, How::Install, Plan::Page, cx),
         }
@@ -856,8 +889,23 @@ impl Updater {
         plan: Plan,
         cx: &mut Context<Self>,
     ) {
+        let opens_page = matches!(plan, Plan::Page);
+        let page = self
+            .page
+            .as_deref()
+            .filter(|url| notes::is_safe_release_link(url))
+            .map(ToOwned::to_owned);
+        let offer = Offer {
+            version,
+            running: self.running.clone(),
+            how,
+            notes: self.notes.clone(),
+            published: self.published.clone(),
+            page,
+            opens_page,
+        };
         self.plan = Some(plan);
-        self.end(Phase::Ready(Offer { version, how }), cx);
+        self.end(Phase::Ready(offer), cx);
     }
 
     /// Ends a check in `phase`. One asked for hears how it went when there
@@ -874,12 +922,15 @@ impl Updater {
         if std::mem::take(&mut self.asked) {
             match &phase {
                 Phase::Idle => cx.emit(UpdateEvent::UpToDate(self.running.clone())),
+                Phase::Ready(offer) => cx.emit(UpdateEvent::Ready(offer.clone())),
                 Phase::Failed(reason) => cx.emit(UpdateEvent::CheckFailed(reason.clone())),
                 _ => {}
             }
         }
         match phase {
             Phase::Idle => {
+                self.notes = None;
+                self.published = None;
                 self.settings.last_check = Some(now(cx));
                 self.retry.clear();
                 save_retry(self.updates_dir.as_deref(), self.retry);
@@ -890,8 +941,14 @@ impl Updater {
                 save_retry(self.updates_dir.as_deref(), self.retry);
             }
             Phase::Failed(_) if !offline => {
+                self.notes = None;
+                self.published = None;
                 self.retry.record_failure(now(cx));
                 save_retry(self.updates_dir.as_deref(), self.retry);
+            }
+            Phase::Failed(_) => {
+                self.notes = None;
+                self.published = None;
             }
             _ => {}
         }
@@ -1026,10 +1083,16 @@ mod tests {
             };
             let mut updater = Updater::new(options, settings, cx);
             updater.page = Some(page.to_owned());
+            let opens_page = matches!(plan, Plan::Page);
             updater.plan = Some(plan);
             updater.phase = Phase::Ready(Offer {
                 version: offered(),
+                running: semver::Version::new(0, 0, 1),
                 how: How::Install,
+                notes: None,
+                published: None,
+                page: super::notes::is_safe_release_link(page).then(|| page.to_owned()),
+                opens_page,
             });
             updater
         })

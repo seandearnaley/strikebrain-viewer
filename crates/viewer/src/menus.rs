@@ -195,6 +195,7 @@ pub(crate) fn update_alert(event: &UpdateEvent, window: &mut Window, cx: &mut Ap
             format!("{APP_NAME} is up to date"),
             format!("Version {version}"),
         ),
+        UpdateEvent::Ready(_) => return,
         UpdateEvent::CheckFailed(reason) => (
             PromptLevel::Warning,
             "Couldn't check for updates".to_owned(),
