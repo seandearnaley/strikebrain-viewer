@@ -167,11 +167,11 @@ impl VideoView {
         self.scrubbing = false;
         self.playhead_task = None;
         self.seek_task = None;
-        if self.sync_frame(clamped_ms, None, cx) {
-            self.start_seek_waiter(cx);
-        }
+        let pending = self.sync_frame(clamped_ms, None, cx);
         if resumes {
             self.toggle_play(cx);
+        } else {
+            self.wait_if_seeking(pending, cx);
         }
         cx.notify();
     }
@@ -251,6 +251,19 @@ impl VideoView {
         }
     }
 
+    fn wait_if_seeking(&mut self, pending: bool, cx: &mut Context<Self>) {
+        if pending
+            || self
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.stream.is_seeking())
+        {
+            self.start_seek_waiter(cx);
+        } else {
+            self.seek_task = None;
+        }
+    }
+
     fn start_seek_waiter(&mut self, cx: &mut Context<Self>) {
         self.seek_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -283,7 +296,8 @@ impl VideoView {
         };
         let duration_ms = effective_duration_ms(playback);
         if self.is_playing() {
-            self.position_ms = self.current_position_ms();
+            let pos = self.current_position_ms();
+            self.position_ms = pos;
             if let Some(path) = &self.path
                 && self.engine.is_playing_path(path)
             {
@@ -291,6 +305,8 @@ impl VideoView {
             }
             self.silent_anchor = None;
             self.playhead_task = None;
+            let pending = self.sync_frame(pos, None, cx);
+            self.wait_if_seeking(pending, cx);
             cx.notify();
             return;
         }
@@ -332,9 +348,8 @@ impl VideoView {
             let cur_ts = self.current_frame.as_ref().map(|f| f.timestamp_ms);
             let _sought = playback.stream.seek(0, cur_ts);
         }
-        if self.sync_frame(0, None, cx) {
-            self.start_seek_waiter(cx);
-        }
+        let pending = self.sync_frame(0, None, cx);
+        self.wait_if_seeking(pending, cx);
         cx.notify();
     }
 
@@ -393,10 +408,10 @@ impl VideoView {
             self.silent_anchor = Some((self.engine.now(), clamped));
         }
         let pending = self.sync_frame(clamped, None, cx);
-        if pending && !was_playing {
-            self.start_seek_waiter(cx);
-        } else {
+        if was_playing {
             self.seek_task = None;
+        } else {
+            self.wait_if_seeking(pending, cx);
         }
         cx.notify();
     }
@@ -468,7 +483,7 @@ impl VideoView {
                         view.position_ms = view.position_ms.max(pos);
                     }
                     let duration_ms = view.playback.as_ref().map_or(0, effective_duration_ms);
-                    let _pending = view.sync_frame(view.position_ms, None, cx);
+                    let pending = view.sync_frame(view.position_ms, None, cx);
                     if !playing {
                         let continue_silently =
                             same_track && pos >= audio_dur && view.position_ms < duration_ms;
@@ -486,6 +501,7 @@ impl VideoView {
                             view.toggle_play(cx);
                         } else {
                             view.playhead_task = None;
+                            view.wait_if_seeking(pending, cx);
                         }
                     }
                     cx.notify();
@@ -510,13 +526,14 @@ impl VideoView {
                     let duration_ms = effective_duration_ms(playback);
                     let pos = view.current_position_ms();
                     view.position_ms = pos;
-                    let _pending = view.sync_frame(pos, None, cx);
+                    let pending = view.sync_frame(pos, None, cx);
                     if duration_ms == 0 || pos >= duration_ms {
                         view.silent_anchor = None;
                         view.playhead_task = None;
                         if view.looping && duration_ms > 0 {
                             view.toggle_play(cx);
                         } else {
+                            view.wait_if_seeking(pending, cx);
                             cx.notify();
                         }
                         return false;
@@ -1149,5 +1166,85 @@ mod tests {
         assert_eq!(soundtrack_spec(&playback).as_deref(), Some("Silent"));
         assert_eq!(effective_duration_ms(&playback), 4000);
         playback.stream.close_and_join();
+    }
+
+    #[gpui_kit::test]
+    fn pausing_mid_seek_keeps_seek_waiter_alive_until_frame_lands(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long_seek.mkv");
+        let frames: Vec<(u64, image::RgbImage)> = (0..64u64)
+            .map(|i| {
+                let c = u8::try_from((i * 4) % 256).unwrap();
+                (
+                    i * 40,
+                    image::RgbImage::from_pixel(160, 120, image::Rgb([c, 255 - c, 64])),
+                )
+            })
+            .collect();
+        crate::video::decode::write_test_mkv(&path, &frames, None).unwrap();
+        let playback = crate::video::open_video_playback(&path, &false.into()).unwrap();
+
+        let video = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::Launch::Tree(Arc::new(explorer::Tree::from_paths(&[]).unwrap())),
+                    cx,
+                )
+            });
+            let engine = AudioEngine::new(
+                crate::audio::AudioOutput::Silent,
+                cx.background_executor().clone(),
+            );
+            let volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).default_value(1.0));
+            cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+        });
+
+        let target_ms = 63 * 40;
+        video.update(cx, |view, cx| {
+            view.show(
+                Arc::from(path.as_path()),
+                "long_seek.mkv".into(),
+                0,
+                playback,
+                None,
+                cx,
+            );
+            view.toggle_play(cx);
+            assert!(view.is_playing());
+            view.seek_ms(target_ms, cx);
+            assert!(view.seek_task.is_none());
+            view.toggle_play(cx);
+            assert!(!view.is_playing());
+            assert!(
+                view.seek_task.is_some(),
+                "pausing while seek is pending must start seek_task"
+            );
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.executor().advance_clock(SEEK_POLL_TICK);
+            cx.run_until_parked();
+            let settled = cx.read_entity(&video, |view, _| view.seek_task.is_none());
+            if settled {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "seek_task should settle after frame arrives"
+            );
+            std::thread::yield_now();
+        }
+        cx.read_entity(&video, |view, _| {
+            let shown_ts = view.current_frame.as_ref().map(|f| f.timestamp_ms);
+            assert!(
+                shown_ts.is_some_and(|ts| ts >= target_ms - 40),
+                "expected post-seek frame near {target_ms} ms, got {shown_ts:?}"
+            );
+            assert!(view.seek_task.is_none());
+        });
+        video.update(cx, VideoView::clear);
     }
 }
