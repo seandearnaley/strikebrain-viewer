@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
@@ -591,12 +591,7 @@ fn check_disk_file_against_index(
     if ext.eq_ignore_ascii_case("svg") || is_binary_extension(ext) {
         return;
     }
-    let media = if ext.is_empty() {
-        MediaKind::Text
-    } else {
-        MediaKind::from_ext(ext)
-    };
-    if !policy.includes_kind(media) {
+    if !ext.is_empty() && !policy.includes_kind(MediaKind::from_ext(ext)) {
         return;
     }
     let Some(key) = relative_key(root, &child_path) else {
@@ -607,6 +602,16 @@ fn check_disk_file_against_index(
     };
     if !meta.file_type().is_file() {
         return;
+    }
+    if ext.is_empty() && !(policy.images && policy.audio && policy.video && policy.text) {
+        let media = if child_path.is_absolute() {
+            super::inventory::sniff(&child_path).unwrap_or(MediaKind::Text)
+        } else {
+            MediaKind::Text
+        };
+        if !policy.includes_kind(media) {
+            return;
+        }
     }
     let Ok(size) = i64::try_from(meta.len()) else {
         return;
@@ -633,22 +638,47 @@ fn check_disk_file_against_index(
     }
 }
 
+fn regular_file_without_symlink_ancestors(
+    root: &Path,
+    key: &str,
+    dir_cache: &mut HashMap<PathBuf, bool>,
+) -> Option<fs::Metadata> {
+    let mut parts = Path::new(key).components().peekable();
+    parts.peek()?;
+    let mut current = root.to_path_buf();
+    while let Some(part) = parts.next() {
+        let Component::Normal(segment) = part else {
+            return None;
+        };
+        current.push(segment);
+        if parts.peek().is_some() {
+            let is_real_dir = *dir_cache.entry(current.clone()).or_insert_with(|| {
+                fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_dir())
+            });
+            if !is_real_dir {
+                return None;
+            }
+        } else {
+            let meta = fs::symlink_metadata(&current).ok()?;
+            return meta.file_type().is_file().then_some(meta);
+        }
+    }
+    None
+}
+
 fn check_unvisited_indexed_key(
     root: &Path,
     key: &str,
     inventory: &ScopeIndexInventory,
+    dir_cache: &mut HashMap<PathBuf, bool>,
     drift: &mut DiskDrift,
     missing_paths: &mut HashSet<PathBuf>,
 ) {
     let abs_path = root.join(key);
-    let Ok(meta) = fs::symlink_metadata(&abs_path) else {
+    let Some(meta) = regular_file_without_symlink_ancestors(root, key, dir_cache) else {
         missing_paths.insert(abs_path);
         return;
     };
-    if !meta.file_type().is_file() {
-        missing_paths.insert(abs_path);
-        return;
-    }
     let Ok(size) = i64::try_from(meta.len()) else {
         return;
     };
@@ -721,11 +751,19 @@ fn compare_index_with_disk(
     }
 
     let mut missing_paths = HashSet::new();
+    let mut dir_cache = HashMap::new();
     let mut indexed_keys =
         HashSet::with_capacity(inventory.files.len() + inventory.text_docs.len());
     for key in inventory.files.keys().chain(inventory.text_docs.keys()) {
         if indexed_keys.insert(key.as_str()) && !drift.seen_keys.contains(key) {
-            check_unvisited_indexed_key(root, key, &inventory, &mut drift, &mut missing_paths);
+            check_unvisited_indexed_key(
+                root,
+                key,
+                &inventory,
+                &mut dir_cache,
+                &mut drift,
+                &mut missing_paths,
+            );
         }
     }
 
@@ -1771,5 +1809,95 @@ mod tests {
         assert_eq!(out.results.len(), 1);
         assert_eq!(out.results[0].path, doc);
         drop(live_writer);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_symlink_subdirectory_marks_indexed_files_missing_and_excludes_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("lib");
+        let sub = root.join("sub");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+        let outside = explorer::canonical(&outside).unwrap();
+
+        let body = "red sneakers inside secret directory";
+        let secret = root.join("sub").join("secret.txt");
+        fs::write(&secret, body).unwrap();
+        seed_vectors_for_test(&store, &root, &[(&secret, unit_vec(0), Vec::new())]).unwrap();
+        seed_fts_for_test(&store, &root, &[("sub/secret.txt", body)]).unwrap();
+
+        let moved = outside.join("secret.txt");
+        fs::rename(&secret, &moved).unwrap();
+        fs::remove_dir(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+
+        let args = CliSearchArgs {
+            folders: vec![root],
+            kind: KindFilter::All,
+            mode: SearchMode::Hybrid,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "secret".to_owned(),
+        };
+        let (out, code) = execute_cli_search(&args, Some(&store), None, |_, _, _| Ok(unit_vec(0)));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!out.up_to_date);
+        assert_eq!(out.folders[0].status, FolderStatus::Stale);
+        assert_eq!(out.folders[0].missing_files, 1);
+        assert_eq!(out.results.len(), 0);
+    }
+
+    #[test]
+    fn extensionless_image_is_sniffed_under_image_only_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("photos");
+        fs::create_dir_all(&root).unwrap();
+        let root = explorer::canonical(&root).unwrap();
+
+        let existing = root.join("existing.jpg");
+        fs::write(&existing, b"\xff\xd8\xff\xe0existing").unwrap();
+        seed_vectors_for_test(&store, &root, &[(&existing, unit_vec(0), Vec::new())]).unwrap();
+
+        fs::write(root.join("fresh_photo"), b"\xff\xd8\xff\xe0fresh-jpeg").unwrap();
+        fs::write(root.join("plain_notes"), b"just plain text").unwrap();
+
+        let mut policies = std::collections::BTreeMap::new();
+        policies.insert(
+            root.clone(),
+            crate::FolderIndexPolicy {
+                enabled: true,
+                images: true,
+                audio: false,
+                video: false,
+                text: false,
+                excluded_subfolders: Vec::new(),
+            },
+        );
+        let saved = crate::persist::Saved {
+            folder_index_policies: policies,
+            ..crate::persist::Saved::default()
+        };
+
+        let args = CliSearchArgs {
+            folders: vec![root],
+            kind: KindFilter::Images,
+            mode: SearchMode::Exact,
+            sensitivity: Sensitivity::Balanced,
+            limit: 10,
+            query: "existing".to_owned(),
+        };
+        let (out, code) = execute_cli_search(&args, Some(&store), Some(&saved), |_, _, _| {
+            unreachable!("exact mode must not invoke semantic encoder")
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!out.up_to_date);
+        assert_eq!(out.folders[0].status, FolderStatus::Stale);
+        assert_eq!(out.folders[0].new_files, 1);
+        assert_eq!(out.results.len(), 1);
     }
 }
