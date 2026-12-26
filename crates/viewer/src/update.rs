@@ -972,7 +972,6 @@ fn schedule(cx: &mut Context<Updater>) -> Task<()> {
         let mut wait = FIRST_CHECK;
         loop {
             cx.background_executor().timer(wait).await;
-            // The updater is gone.
             if this.update(cx, Updater::check_if_due).is_err() {
                 return;
             }
