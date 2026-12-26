@@ -411,8 +411,14 @@ impl Source {
         }
     }
 
+    fn has_counted_inventory(&self) -> bool {
+        self.counts.is_some() && !matches!(self.phase, None | Some(IndexPhase::Scanning { .. }))
+    }
+
     fn remaining_by_kind(&self) -> KindCounts {
-        if let Some(counts) = self.counts.as_ref() {
+        if self.has_counted_inventory()
+            && let Some(counts) = self.counts.as_ref()
+        {
             if !counts.remaining_by_kind.is_empty() || counts.done() >= counts.total {
                 return counts.remaining_by_kind;
             }
@@ -431,7 +437,9 @@ impl Source {
     }
 
     fn work_progress(&self, media_vectors: bool) -> (f64, f64) {
-        if let Some(counts) = self.counts.as_ref() {
+        if self.has_counted_inventory()
+            && let Some(counts) = self.counts.as_ref()
+        {
             if !counts.total_by_kind.is_empty() {
                 let total = work_units(counts.total_by_kind, media_vectors);
                 let rem = work_units(counts.remaining_by_kind, media_vectors);
@@ -820,34 +828,61 @@ impl Library {
             }
     }
 
-    /// Aggregated multi-folder session progress, elapsed time, and modality-weighted ETA.
-    pub(super) fn overview(&self, now: Instant, media_vectors: bool) -> Option<QueueOverview> {
-        let (active, source) = self.active_source()?;
-        let mut queued_folders = 0usize;
-        let mut queued_remaining = KindCounts::default();
-        let mut queued_estimates_pending = false;
+    fn queued_summary(&self, active_root: &Path) -> (usize, KindCounts, bool) {
+        let mut count = 0usize;
+        let mut remaining = KindCounts::default();
+        let mut estimates_pending = false;
         for other in &self.sources {
-            if self.is_queued_pending(other, &active.root) {
-                queued_folders += 1;
+            if self.is_queued_pending(other, active_root) {
+                count += 1;
                 match other.estimate {
-                    Some(est) => {
-                        queued_remaining = queued_remaining.saturating_add(est.pending());
-                    }
-                    None => queued_estimates_pending = true,
+                    Some(est) => remaining = remaining.saturating_add(est.pending()),
+                    None => estimates_pending = true,
                 }
             }
         }
+        (count, remaining, estimates_pending)
+    }
+
+    fn eta_for_remaining(
+        &self,
+        remaining: KindCounts,
+        now: Instant,
+        media_vectors: bool,
+        fallback_rate: Option<(MediaKind, f64)>,
+    ) -> Option<String> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.eta_seconds(remaining, now, media_vectors, fallback_rate))
+            .or_else(|| {
+                IndexSession::new(now).eta_seconds(remaining, now, media_vectors, fallback_rate)
+            })
+            .map(format_duration)
+    }
+
+    /// Aggregated multi-folder session progress, elapsed time, and modality-weighted ETA.
+    pub(super) fn overview(&self, now: Instant, media_vectors: bool) -> Option<QueueOverview> {
+        let (active, source) = self.active_source()?;
+        let (queued_folders, queued_remaining, queued_estimates_pending) =
+            self.queued_summary(&active.root);
         let completed_folders = self.session.as_ref().map_or(0, |s| s.completed_folders);
         let completed_files = self.session.as_ref().map_or(0, |s| s.completed_files);
         let completed_work = self.session.as_ref().map_or(0.0, |s| s.completed_work);
         let active_folder_index = completed_folders + 1;
         let total_folders = active_folder_index + queued_folders;
 
-        let active_done = source.counts.as_ref().map_or(0, Results::done);
-        let active_total = source.counts.as_ref().map_or_else(
-            || source.estimate.map_or(0, |e| e.pending().total()),
-            |c| c.total,
-        );
+        let active_counted = source.has_counted_inventory();
+        let active_unestimated = !active_counted && source.estimate.is_none();
+        let active_done = if active_counted {
+            source.counts.as_ref().map_or(0, Results::done)
+        } else {
+            0
+        };
+        let active_total = if active_counted {
+            source.counts.as_ref().map_or(0, |c| c.total)
+        } else {
+            source.estimate.map_or(0, |e| e.pending().total())
+        };
         let overall_done = completed_files.saturating_add(active_done);
         let overall_total = completed_files
             .saturating_add(active_total)
@@ -859,49 +894,43 @@ impl Library {
         let live_rate = source.files_per_sec_at(now);
         let fallback_rate = live_rate.map(|r| (active_kind.unwrap_or(MediaKind::Image), r));
 
-        let folder_eta = self
-            .session
-            .as_ref()
-            .and_then(|s| s.eta_seconds(active_remaining, now, media_vectors, fallback_rate))
-            .or_else(|| source.eta_seconds_at(now))
-            .map(format_duration);
-        let overall_eta = if queued_folders == 0 {
-            folder_eta.clone()
-        } else if queued_estimates_pending {
+        let folder_eta = if active_unestimated {
             None
         } else {
-            self.session
-                .as_ref()
-                .and_then(|s| s.eta_seconds(overall_remaining, now, media_vectors, fallback_rate))
-                .or_else(|| {
-                    IndexSession::new(now).eta_seconds(
-                        overall_remaining,
-                        now,
-                        media_vectors,
-                        fallback_rate,
-                    )
-                })
-                .map(format_duration)
+            self.eta_for_remaining(active_remaining, now, media_vectors, fallback_rate)
+                .or_else(|| source.eta_seconds_at(now).map(format_duration))
+        };
+        let overall_eta = if queued_folders == 0 {
+            folder_eta.clone()
+        } else if queued_estimates_pending || active_unestimated {
+            None
+        } else {
+            self.eta_for_remaining(overall_remaining, now, media_vectors, fallback_rate)
         };
 
         let (active_done_work, active_total_work) = source.work_progress(media_vectors);
         let overall_percent = if total_folders == 1 {
-            if source
-                .counts
-                .as_ref()
-                .is_some_and(|c| !c.total_by_kind.is_empty())
+            if active_counted
+                && source
+                    .counts
+                    .as_ref()
+                    .is_some_and(|c| !c.total_by_kind.is_empty())
             {
                 work_percent(active_done_work, active_total_work, 100.0)
             } else {
                 source.percent_done()
             }
-        } else if queued_estimates_pending {
+        } else if queued_estimates_pending || active_unestimated {
             None
         } else {
             let queued_work = work_units(queued_remaining, media_vectors);
             let done_work = completed_work + active_done_work;
             let total_work = completed_work + active_total_work + queued_work;
-            let cap = if queued_folders > 0 { 99.0 } else { 100.0 };
+            let cap = if queued_folders > 0 || !active_counted {
+                99.0
+            } else {
+                100.0
+            };
             work_percent(done_work, total_work, cap)
         };
 
@@ -2287,5 +2316,65 @@ mod tests {
             assert!(window.find("monitor-folder-progress").visible());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn last_folder_scanning_retains_estimate_and_never_reports_hundred_percent(
+        cx: &mut TestAppContext,
+    ) {
+        let mut library = Library::new(false, BTreeMap::new(), cx.background_executor.clone());
+        let t0 = Instant::now();
+        let first_root = PathBuf::from("/tmp/Samples");
+        let last_root = PathBuf::from("/tmp/Photos");
+
+        let mut first = active_audio_source(&first_root, t0, 20, 20);
+        first.counts.as_mut().unwrap().complete = true;
+        first.phase = None;
+
+        let mut last = queued_source("/tmp/Photos", MediaKind::Image, 600, 0);
+        last.queue = QueueState::Current;
+        last.run_started = Some(t0 + Duration::from_secs(4));
+        last.enter_phase(IndexPhase::Scanning {
+            scanned: 50,
+            total: 600,
+        });
+        last.counts = Some(Results {
+            complete: false,
+            ..Results::default()
+        });
+
+        library.sources = vec![first, last];
+        library.active = Some(pass(&last_root));
+        let mut session = IndexSession::new(t0);
+        session.record_completions(t0, MediaKind::Audio, 6);
+        session.record_completions(t0 + Duration::from_secs(3), MediaKind::Audio, 14);
+        session.completed_folders = 1;
+        session.completed_files = 20;
+        let mut done_kinds = KindCounts::default();
+        done_kinds.add(MediaKind::Audio, 20);
+        session.completed_work = work_units(done_kinds, true);
+        library.session = Some(session);
+
+        let t_scan = t0 + Duration::from_secs(5);
+        let with_est = library.overview(t_scan, true).unwrap();
+        assert_eq!(with_est.active_folder_index, 2);
+        assert_eq!(with_est.total_folders, 2);
+        assert_eq!(with_est.overall_total, 620);
+        assert!(with_est.overall_percent.unwrap() < 5.0);
+        assert!(with_est.overall_eta.is_some());
+
+        library.sources[1].estimate = None;
+        let without_est = library.overview(t_scan, true).unwrap();
+        assert_eq!(without_est.overall_percent, None);
+        assert_eq!(without_est.overall_eta, None);
+
+        let mut cached_only = KindCounts::default();
+        cached_only.add(MediaKind::Image, 600);
+        library.sources[1].estimate = Some(SourceEstimate {
+            total: cached_only,
+            cached: cached_only,
+        });
+        let cached_scan = library.overview(t_scan, true).unwrap();
+        assert!(cached_scan.overall_percent.unwrap() <= 99.0);
     }
 }
