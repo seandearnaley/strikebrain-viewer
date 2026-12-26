@@ -26,6 +26,7 @@ pub(super) struct PendingDelete {
     paths: Vec<PathBuf>,
     saved_checks: Vec<PathBuf>,
     saved_compare: Option<(Vec<PathBuf>, usize)>,
+    auto_compare: Option<Vec<PathBuf>>,
     saved_stage: Option<(PathBuf, StageView)>,
     auto_stage: Option<HeldNode>,
     saved_focus: Option<PathBuf>,
@@ -517,6 +518,7 @@ impl AppState {
             paths: paths.clone(),
             saved_checks,
             saved_compare: saved_compare.clone(),
+            auto_compare: None,
             saved_stage: saved_stage.clone(),
             auto_stage: None,
             saved_focus,
@@ -527,7 +529,7 @@ impl AppState {
         self.deleted_rev = self.deleted_rev.wrapping_add(1);
         self.sync_explorer_hidden_paths();
 
-        if saved_compare.is_some() {
+        let auto_compare = if saved_compare.is_some() {
             self.compare_items.retain(|p| !path_within_any(p, &paths));
             self.compare_total = self.compare_total.min(self.compare_items.len());
             if self.compare_items.len() == 1 {
@@ -537,7 +539,10 @@ impl AppState {
             } else if self.compare_items.is_empty() {
                 self.compare_total = 0;
             }
-        }
+            Some(self.compare_items.clone())
+        } else {
+            None
+        };
         if saved_stage.is_some() && !self.shows_compare() {
             self.step_away_from_hidden_current();
         }
@@ -545,6 +550,7 @@ impl AppState {
         self.settle_focus();
         let (auto_stage, auto_focus) = (self.current, self.focus);
         if let Some(op) = self.in_flight_deletes.iter_mut().find(|op| op.id == op_id) {
+            op.auto_compare = auto_compare;
             op.auto_stage = auto_stage;
             op.auto_focus = auto_focus;
         }
@@ -603,11 +609,22 @@ impl AppState {
                 self.check_paths_in_folder(&restore_checks, cx);
             }
             if let Some((saved_items, saved_total)) = pending.saved_compare
-                && self.compare_items.is_empty()
-                && saved_items.iter().all(|p| !self.is_path_deleted(p))
+                && pending.auto_compare.as_deref() == Some(self.compare_items.as_slice())
+                && saved_items.iter().any(|p| path_within_any(p, &failed))
             {
-                self.compare_items = saved_items;
-                self.compare_total = saved_total;
+                let original_len = saved_items.len();
+                let restored: Vec<PathBuf> = saved_items
+                    .into_iter()
+                    .filter(|p| !self.is_path_deleted(p))
+                    .collect();
+                if restored.len() >= 2 {
+                    self.compare_total = if restored.len() == original_len {
+                        saved_total
+                    } else {
+                        restored.len()
+                    };
+                    self.compare_items = restored;
+                }
             }
             if let Some((saved_path, saved_view)) = pending.saved_stage
                 && (self.current.is_none() || self.current == pending.auto_stage)
@@ -957,6 +974,36 @@ mod tests {
             assert_eq!(s.folder_activity(), None);
             assert_eq!(s.selected_count(), 2);
             assert_eq!(s.explorer().unwrap().visible_file_count(), 3);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rollback_restores_failed_delete_into_surviving_multi_pane_compare(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let c = root.join("c.txt");
+        for (p, body) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+            std::fs::write(p, body).unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root]), cx));
+        cx.run_until_parked();
+
+        state.update(cx, |s, cx| {
+            assert!(s.open_compare(vec![a.clone(), b.clone(), c.clone()], cx));
+            assert_eq!(s.compare_items(), &[a.clone(), b.clone(), c.clone()]);
+        });
+        let op = state.update(cx, |s, cx| {
+            s.begin_optimistic_delete(vec![a.clone()], DeleteVerb::Trash, cx)
+        });
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.compare_items(), &[b.clone(), c.clone()]);
+        });
+        state.update(cx, |s, cx| s.rollback_optimistic_delete(op, cx));
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.compare_items(), &[a, b, c]);
+            assert_eq!(s.compare_total(), 3);
         });
     }
 }

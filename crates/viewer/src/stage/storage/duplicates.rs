@@ -116,6 +116,7 @@ struct DuplicatesKey {
     files: IndexedFiles,
     disk_rev: u64,
     sensitivity: DuplicateSensitivity,
+    excluded: Vec<PathBuf>,
 }
 
 struct GroupsOnDisk {
@@ -272,12 +273,13 @@ impl DuplicatesState {
         self.key = None;
     }
 
-    pub(super) fn prune_paths(&mut self, removed: &[PathBuf]) -> bool {
+    pub(super) fn prune_paths(&mut self, removed: &[PathBuf]) -> (bool, bool) {
         if removed.is_empty() || self.groups.is_empty() {
-            return false;
+            return (false, false);
         }
         let matches = |path: &Path| removed.iter().any(|r| path == r || path.starts_with(r));
         let mut changed = false;
+        let mut keeper_removed = false;
         self.groups.retain_mut(|group| {
             let before = group.members.len();
             group.members.retain(|member| !matches(&member.path));
@@ -289,10 +291,8 @@ impl DuplicatesState {
                 return false;
             }
             if !group.members.iter().any(|member| member.is_keeper) {
-                group.members[0].is_keeper = true;
-                group.members[0].is_redundant = false;
-                group.members[0].similarity_to_keeper = 1.0;
-                group.keeper = group.members[0].clone();
+                keeper_removed = true;
+                return false;
             }
             group.reclaimable_bytes = group
                 .redundant()
@@ -313,7 +313,7 @@ impl DuplicatesState {
                 self.selected_candidate = self.selected_candidate.clamp(1, max_cand);
             }
         }
-        changed
+        (changed, keeper_removed)
     }
 
     #[cfg(test)]
@@ -344,6 +344,7 @@ impl StorageView {
             files,
             disk_rev: self.disk_rev,
             sensitivity,
+            excluded: self.applied_deleted.clone(),
         };
         let was = self.duplicates.key.as_ref();
         if was == Some(&key) {
@@ -351,8 +352,11 @@ impl StorageView {
         }
         // Groups of other files, or by another measure, are not this tab's:
         // "Check All Redundant" acts on what it holds.
-        if !was.is_some_and(|was| was.sensitivity == sensitivity && key.files.is_newer(&was.files))
-        {
+        if !was.is_some_and(|was| {
+            was.sensitivity == sensitivity
+                && was.excluded == key.excluded
+                && key.files.is_newer(&was.files)
+        }) {
             self.duplicates.groups.clear();
             self.duplicates.no_files = None;
             self.focused_index = None;
@@ -363,7 +367,14 @@ impl StorageView {
         self.duplicates.key = Some(key.clone());
         self.duplicates.search = Some(self.search_index(
             move |store, stop| {
-                let items = key.files.load(store, report.as_deref())?;
+                let mut items = key.files.load(store, report.as_deref())?;
+                if !key.excluded.is_empty() {
+                    items.retain(|item| {
+                        !key.excluded
+                            .iter()
+                            .any(|r| item.path == *r || item.path.starts_with(r))
+                    });
+                }
                 Ok(GroupsOnDisk::find(&items, sensitivity.threshold(), stop))
             },
             |this, found, _| {
@@ -404,7 +415,10 @@ impl StorageView {
         }
         duplicates.selected_group = found.unwrap_or_default();
         if !self.applied_deleted.is_empty() {
-            duplicates.prune_paths(&self.applied_deleted);
+            let (_, keeper_removed) = duplicates.prune_paths(&self.applied_deleted);
+            if keeper_removed {
+                duplicates.key = None;
+            }
         }
         if self.tab == StorageTab::Duplicates {
             self.focused_index = self
@@ -1645,6 +1659,35 @@ mod tests {
                     .flat_map(|g| &g.members)
                     .all(|m| m.path != shot_1)
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_group_keeper_recomputes_remaining_members_instead_of_reusing_stale_scores(
+        cx: &mut TestAppContext,
+    ) {
+        let dashboard = Dashboard::open(
+            cx,
+            &[
+                ("keeper.png", along(0, 1, 1.0)),
+                ("left.jpg", along(0, 1, 19.0_f32.to_radians().cos())),
+                ("right.jpg", along(0, 2, 19.0_f32.to_radians().cos())),
+            ],
+        );
+        let keeper = dashboard.files.root.join("keeper.png");
+        dashboard.click_tab(cx, 3);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 1);
+            assert_eq!(storage.duplicates.groups[0].keeper.path, keeper);
+            assert_eq!(storage.duplicates.groups[0].members.len(), 3);
+        });
+
+        let _op = dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![keeper.clone()], crate::state::DeleteVerb::Trash, cx)
+        });
+        dashboard.settle(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 0);
         });
     }
 }

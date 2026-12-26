@@ -608,14 +608,20 @@ impl StorageView {
         if rolled_back {
             self.duplicates.invalidate();
             cx.notify();
-        } else if !deleted.is_empty() && self.duplicates.prune_paths(&deleted) {
-            if self.tab == StorageTab::Duplicates
-                && let Some(ix) = self.focused_index
-                && ix >= self.duplicates.groups.len()
-            {
-                self.focused_index = self.duplicates.groups.len().checked_sub(1);
+        } else if !deleted.is_empty() {
+            let (changed, keeper_removed) = self.duplicates.prune_paths(&deleted);
+            if keeper_removed {
+                self.duplicates.invalidate();
             }
-            cx.notify();
+            if changed || keeper_removed {
+                if self.tab == StorageTab::Duplicates
+                    && let Some(ix) = self.focused_index
+                    && ix >= self.duplicates.groups.len()
+                {
+                    self.focused_index = self.duplicates.groups.len().checked_sub(1);
+                }
+                cx.notify();
+            }
         }
     }
 
