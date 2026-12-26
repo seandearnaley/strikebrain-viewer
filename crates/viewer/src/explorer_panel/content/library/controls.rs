@@ -17,7 +17,10 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px,
 };
 
-use super::{ActivityBar, ExplorerPanel, QueueState, Source, format_percent, format_rate, percent};
+use super::{
+    ActivityBar, ExplorerPanel, QueueState, Source, SourceEstimate, format_percent, format_rate,
+    percent,
+};
 use crate::explorer_panel::content::storage::{Remove, SettingsTab};
 use crate::explorer_panel::grouped;
 use crate::search::issues::FolderIssueSummary;
@@ -40,7 +43,9 @@ impl ExplorerPanel {
     }
 
     pub(in crate::explorer_panel) fn library_progress_bar(&self) -> Option<ActivityBar> {
-        self.content.library.progress_bar()
+        self.content
+            .library
+            .progress_bar(self.media_vectors_enabled())
     }
 
     pub(in crate::explorer_panel) fn library_is_active(&self) -> bool {
@@ -902,7 +907,8 @@ impl Source {
         } else if self.queue == QueueState::Current {
             "Preparing…".into()
         } else {
-            "Queued".into()
+            self.estimate
+                .map_or_else(|| "Queued".into(), SourceEstimate::queued_label)
         }
     }
 }

@@ -77,6 +77,66 @@ impl MediaKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct KindCounts([usize; 4]);
+
+impl KindCounts {
+    pub(crate) const ALL: [MediaKind; 4] = [
+        MediaKind::Text,
+        MediaKind::Image,
+        MediaKind::Audio,
+        MediaKind::Video,
+    ];
+
+    pub(crate) const fn get(self, kind: MediaKind) -> usize {
+        self.0[kind.as_index()]
+    }
+
+    pub(crate) fn add(&mut self, kind: MediaKind, count: usize) {
+        let slot = &mut self.0[kind.as_index()];
+        *slot = slot.saturating_add(count);
+    }
+
+    pub(crate) fn total(self) -> usize {
+        self.0.iter().copied().fold(0usize, usize::saturating_add)
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.total() == 0
+    }
+
+    pub(crate) fn saturating_add(self, other: Self) -> Self {
+        Self([
+            self.0[0].saturating_add(other.0[0]),
+            self.0[1].saturating_add(other.0[1]),
+            self.0[2].saturating_add(other.0[2]),
+            self.0[3].saturating_add(other.0[3]),
+        ])
+    }
+
+    pub(crate) fn saturating_sub(self, other: Self) -> Self {
+        Self([
+            self.0[0].saturating_sub(other.0[0]),
+            self.0[1].saturating_sub(other.0[1]),
+            self.0[2].saturating_sub(other.0[2]),
+            self.0[3].saturating_sub(other.0[3]),
+        ])
+    }
+
+    pub(crate) fn single_kind(self) -> Option<MediaKind> {
+        let mut found = None;
+        for kind in Self::ALL {
+            if self.get(kind) > 0 {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(kind);
+            }
+        }
+        found
+    }
+}
+
 /// Matched millisecond range inside a windowed audio or video recording.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SegmentSpan {

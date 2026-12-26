@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::Results;
 use super::issues::{IssueSeverity, classify_issue, is_bundle_dir_name, is_routine_skip_reason};
 use super::policy::FolderIndexPolicy;
-use super::results::MediaKind;
+use super::results::{KindCounts, MediaKind};
 
 const ISSUE_LIMIT: usize = 8;
 
@@ -314,8 +314,17 @@ impl<'t> Inventory<'t> {
             excluded: self.excluded_count,
             ..Results::default()
         };
-        for group in [&self.images, &self.audio, &self.videos, &self.text] {
-            r.total += group.total();
+        for (kind, group) in [
+            (MediaKind::Image, &self.images),
+            (MediaKind::Audio, &self.audio),
+            (MediaKind::Video, &self.videos),
+            (MediaKind::Text, &self.text),
+        ] {
+            let group_total = group.total();
+            let remaining = group.pending.len().saturating_add(group.in_flight);
+            r.total += group_total;
+            r.total_by_kind.add(kind, group_total);
+            r.remaining_by_kind.add(kind, remaining);
             r.indexed += group.indexed;
             r.ignored += group.ignored;
             r.failed += group.failed;
@@ -332,6 +341,63 @@ impl<'t> Inventory<'t> {
         r.complete = r.done() == r.total;
         r
     }
+}
+
+pub(crate) fn estimate_source_counts(
+    tree: &Tree,
+    root: &Path,
+    store: &Path,
+    policy: &FolderIndexPolicy,
+) -> KindCounts {
+    if !policy.enabled || !policy.any_kind_enabled() {
+        return KindCounts::default();
+    }
+    let Some(top) = tree.find_abs(root) else {
+        return KindCounts::default();
+    };
+    let excluded = explorer::canonical(store).ok();
+    if excluded
+        .as_deref()
+        .is_some_and(|dir| tree.abs_path(top).starts_with(dir))
+    {
+        return KindCounts::default();
+    }
+    let skip = excluded
+        .as_deref()
+        .and_then(|dir| tree.find_abs(dir))
+        .map(|id| tree.subtree(id));
+    let mut counts = KindCounts::default();
+    let range = tree.subtree(top);
+    let mut skip_until = 0usize;
+    for id in tree.ids().skip(range.start).take(range.len()) {
+        if skip.as_ref().is_some_and(|r| r.contains(&id.index())) || id.index() < skip_until {
+            continue;
+        }
+        let kind = tree.kind(id);
+        if kind == Kind::Dir && id != top {
+            let rel = tree.path_from(top, id);
+            if is_bundle_dir_name(tree.name(id)) || policy.is_excluded_rel(&rel) {
+                skip_until = skip_until.max(tree.subtree(id).end);
+            }
+            continue;
+        }
+        if kind != Kind::File {
+            continue;
+        }
+        let ext = tree.extension(id);
+        if ext.eq_ignore_ascii_case("svg") || is_binary_extension(ext) {
+            continue;
+        }
+        let media = if ext.is_empty() {
+            MediaKind::Text
+        } else {
+            MediaKind::from_ext(ext)
+        };
+        if policy.includes_kind(media) {
+            counts.add(media, 1);
+        }
+    }
+    counts
 }
 
 pub(super) fn sniff(path: &Path) -> anyhow::Result<MediaKind> {
@@ -614,5 +680,48 @@ mod tests {
         assert_eq!(results.errors, 1);
         assert_eq!(results.warnings, 1);
         assert_eq!(results.details.len(), 2);
+    }
+
+    #[test]
+    fn estimate_source_counts_respects_policy_bundles_and_binary_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("art")).unwrap();
+        std::fs::create_dir_all(root.join("SteamLibrary")).unwrap();
+        std::fs::create_dir_all(root.join("Game.app/Contents")).unwrap();
+        for rel in [
+            "art/one.png",
+            "art/two.jpg",
+            "art/track.wav",
+            "art/clip.mp4",
+            "art/notes.md",
+            "art/vector.svg",
+            "art/archive.zip",
+            "SteamLibrary/ignored.png",
+            "Game.app/Contents/icon.png",
+        ] {
+            std::fs::write(root.join(rel), b"x").unwrap();
+        }
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap();
+        let mut policy = FolderIndexPolicy::default();
+        assert!(policy.exclude_subfolder("SteamLibrary"));
+        let all = estimate_source_counts(&tree, &root, store.path(), &policy);
+        assert_eq!(all.get(MediaKind::Image), 2);
+        assert_eq!(all.get(MediaKind::Audio), 1);
+        assert_eq!(all.get(MediaKind::Video), 1);
+        assert_eq!(all.get(MediaKind::Text), 1);
+        assert_eq!(all.total(), 5);
+
+        policy.audio = false;
+        policy.video = false;
+        let filtered = estimate_source_counts(&tree, &root, store.path(), &policy);
+        assert_eq!(filtered.get(MediaKind::Image), 2);
+        assert_eq!(filtered.get(MediaKind::Audio), 0);
+        assert_eq!(filtered.get(MediaKind::Video), 0);
+        assert_eq!(filtered.get(MediaKind::Text), 1);
+
+        policy.enabled = false;
+        assert!(estimate_source_counts(&tree, &root, store.path(), &policy).is_empty());
     }
 }

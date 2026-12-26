@@ -100,6 +100,18 @@ pub(crate) enum IndexPhase {
     Finalizing,
 }
 
+impl IndexPhase {
+    pub(crate) const fn kind(&self) -> Option<MediaKind> {
+        match self {
+            Self::Reading { kind, .. } | Self::Embedding { kind, .. } => Some(*kind),
+            Self::Scanning { .. }
+            | Self::Checking
+            | Self::LoadingModel { .. }
+            | Self::Finalizing => None,
+        }
+    }
+}
+
 pub(crate) struct Progress {
     pub encoded_delta: usize,
     pub slab_changed: bool,

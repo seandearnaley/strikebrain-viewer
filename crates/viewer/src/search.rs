@@ -31,10 +31,11 @@ pub(crate) mod slab_cache;
 pub use cli::{CLI_SEARCH_SUBCOMMAND, run_cli_search};
 pub(crate) use hybrid::{HybridRequest, SearchScope};
 pub(crate) use index::{
-    StoredIndex, catalog, clear_folder_failures, delete_index, index_path, read_all_issues,
-    score_file_heatmap,
+    StoredIndex, cached_counts_by_kind, catalog, clear_folder_failures, delete_index, index_path,
+    read_all_issues, score_file_heatmap,
 };
 use inventory::Inventory;
+pub(crate) use inventory::estimate_source_counts;
 pub(crate) use library::{BatchTiming, IndexPhase, PriorityFocus};
 pub use pack::{ComputeMode, MediaIndexing, ModelProfile, SearchSettings, VisionDetail};
 pub(crate) use pack::{
@@ -47,8 +48,8 @@ pub(crate) use pack::{
 };
 pub use policy::FolderIndexPolicy;
 pub(crate) use results::{
-    Hit, MediaKind, ModifiedFilter, Order, Query, ResultLimit, SearchOptions, SeedTarget, SeedTerm,
-    SegmentSpan, SemanticHeatmap, SizeFilter, Snippet,
+    Hit, KindCounts, MediaKind, ModifiedFilter, Order, Query, ResultLimit, SearchOptions,
+    SeedTarget, SeedTerm, SegmentSpan, SemanticHeatmap, SizeFilter, Snippet,
 };
 pub use results::{SearchMode, SeedPolarity, Sensitivity};
 
@@ -92,6 +93,8 @@ pub(crate) struct Results {
     pub ignored: usize,
     pub excluded: usize,
     pub total: usize,
+    pub remaining_by_kind: KindCounts,
+    pub total_by_kind: KindCounts,
     pub failed: usize,
     pub errors: usize,
     pub warnings: usize,
