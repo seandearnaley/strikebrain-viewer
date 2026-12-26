@@ -1338,7 +1338,12 @@ impl std::ops::Deref for ReadOnlyDb {
 
 impl Drop for ReadOnlyDb {
     fn drop(&mut self) {
-        drop(self.conn.take());
+        if let Some(conn) = self.conn.take() {
+            if self.temp_dir.is_none() {
+                let _ended = conn.execute_batch("ROLLBACK;");
+            }
+            drop(conn);
+        }
         if let Some(dir) = self.temp_dir.take() {
             let _removed = fs::remove_dir_all(dir);
         }
@@ -1457,6 +1462,9 @@ fn open_temp_snapshot(path: &Path) -> Result<ReadOnlyDb> {
     );
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let _timeout = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    db.execute_batch(
+        "PRAGMA query_only = ON; BEGIN DEFERRED; SELECT 1 FROM sqlite_master LIMIT 1;",
+    )?;
     Ok(ReadOnlyDb {
         conn: Some(db),
         temp_dir: None,
