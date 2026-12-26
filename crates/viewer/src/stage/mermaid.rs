@@ -19,7 +19,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
-    EntityId, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    EntityId, FocusHandle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     ParentElement as _, ParsedSvg, Pixels, Point, Render, RenderImage, Role, ScrollEvent,
     SharedString, Size, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     SvgRenderer, SvgSize, SvgTextFont, Task, TestSupportExt as _, Window, container_query, div,
@@ -31,6 +31,7 @@ use strikebrain_mermaid::{
 
 use super::cache::Lru;
 use super::picture;
+use crate::keys::{ZoomIn, ZoomOut, ZoomReset};
 use crate::theme::{self, TABULAR_FIGURES};
 
 const NODE_NAME: &str = "mermaid";
@@ -661,8 +662,10 @@ fn render_card_body(
                 )
                 .into_any_element()
         }
-        Some(Ok(_)) => render_source_block(instance_id, source, None, cx),
-        Some(Err(error)) => render_source_block(instance_id, source, Some(&error), cx),
+        Some(Ok(_)) => render_source_block(instance_id, source, None, Some(px(480.)), cx),
+        Some(Err(error)) => {
+            render_source_block(instance_id, source, Some(&error), Some(px(480.)), cx)
+        }
         None => div()
             .id(("mermaid-pending", instance_id))
             .test_support()
@@ -676,6 +679,7 @@ fn render_source_block(
     instance_id: u64,
     source: &SharedString,
     error: Option<&SharedString>,
+    max_height: Option<Pixels>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -691,6 +695,7 @@ fn render_source_block(
         .collect();
     v_flex()
         .w_full()
+        .when(max_height.is_none(), Styled::size_full)
         .when_some(error.cloned(), |col, msg| {
             col.child(
                 div()
@@ -716,7 +721,8 @@ fn render_source_block(
                 .role(Role::Group)
                 .aria_label("Mermaid source")
                 .w_full()
-                .max_h(px(480.))
+                .when_some(max_height, Styled::max_h)
+                .when(max_height.is_none(), |el| el.flex_1().min_h_0())
                 .overflow_scroll()
                 .bg(theme.background)
                 .p_3()
@@ -962,6 +968,7 @@ impl InspectorFrame {
 struct MermaidInspectorView {
     card: RenderedCard,
     svg: SvgRenderer,
+    focus_handle: FocusHandle,
     display_image: Arc<RenderImage>,
     extra_image: Option<Arc<RenderImage>>,
     raster_scale: f32,
@@ -976,6 +983,7 @@ struct MermaidInspectorView {
 impl MermaidInspectorView {
     fn new(card: RenderedCard, svg: SvgRenderer, cx: &mut Context<Self>) -> Self {
         let display_image = Arc::clone(&card.image);
+        let focus_handle = cx.focus_handle();
         cx.on_release(|this, cx| {
             this.raster_task = None;
             if let Some(extra) = this.extra_image.take() {
@@ -986,6 +994,7 @@ impl MermaidInspectorView {
         Self {
             card,
             svg,
+            focus_handle,
             display_image,
             extra_image: None,
             raster_scale: 1.0,
@@ -995,6 +1004,24 @@ impl MermaidInspectorView {
             pan: Point::default(),
             drag: None,
             frame: Rc::new(Cell::new(None)),
+        }
+    }
+
+    fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(frame) = self.frame.get()
+            && frame.fit > 0.0
+        {
+            let target = self.scale.unwrap_or(frame.fit) * INSPECTOR_ZOOM_STEP;
+            self.set_scale(frame, target, Point::default(), cx);
+        }
+    }
+
+    fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        if let Some(frame) = self.frame.get()
+            && frame.fit > 0.0
+        {
+            let target = self.scale.unwrap_or(frame.fit) / INSPECTOR_ZOOM_STEP;
+            self.set_scale(frame, target, Point::default(), cx);
         }
     }
 
@@ -1107,6 +1134,19 @@ impl Render for MermaidInspectorView {
             })
             .id("mermaid-inspector")
             .test_support()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.zoom_in(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.zoom_out(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.reset(cx);
+                cx.stop_propagation();
+            }))
             .role(Role::Group)
             .aria_label(label.clone())
             .w_full()
@@ -1327,6 +1367,8 @@ fn render_inspector_surface<E: IntoElement + 'static>(
         )
         .child(
             div()
+                .id("mermaid-inspector-diagram")
+                .test_support()
                 .absolute()
                 .left(args.origin.x)
                 .top(args.origin.y)
@@ -1351,6 +1393,53 @@ fn render_inspector_surface<E: IntoElement + 'static>(
         )
 }
 
+struct InspectorCopyButton {
+    source: SharedString,
+    copied: bool,
+    reset_task: Option<Task<()>>,
+}
+
+impl InspectorCopyButton {
+    const fn new(source: SharedString) -> Self {
+        Self {
+            source,
+            copied: false,
+            reset_task: None,
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.source.to_string()));
+        self.copied = true;
+        cx.notify();
+        self.reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_RESET_DELAY).await;
+            let _alive = this.update(cx, |this, cx| {
+                this.copied = false;
+                this.reset_task = None;
+                cx.notify();
+            });
+        }));
+    }
+}
+
+impl Render for InspectorCopyButton {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (icon, label, color) = if self.copied {
+            (Icons::Check, "Copied", theme.success)
+        } else {
+            (Icons::Copy, "Copy Source", theme.muted_foreground)
+        };
+        Button::new("mermaid-inspector-copy")
+            .ghost()
+            .small()
+            .icon(Icon::new(icon).text_color(color))
+            .label(label)
+            .on_click(cx.listener(|this, _, _, cx| this.copy(cx)))
+    }
+}
+
 pub(crate) fn open_inspector(
     card: RenderedCard,
     source: SharedString,
@@ -1361,18 +1450,12 @@ pub(crate) fn open_inspector(
     let title = card.family.clone();
     let dialog_width = (window.viewport_size().width - px(96.)).clamp(px(560.), px(1080.));
     let body = cx.new(|cx| MermaidInspectorView::new(card, svg, cx));
+    let focus = body.read(cx).focus_handle.clone();
+    let copy_button = cx.new(|_| InspectorCopyButton::new(source));
 
     window.open_dialog(cx, move |dialog, _, _| {
         let body = body.clone();
-        let source = source.clone();
-        let copy = Button::new("mermaid-inspector-copy")
-            .ghost()
-            .small()
-            .icon(Icons::Copy)
-            .label("Copy Source")
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(source.to_string()));
-            });
+        let copy_button = copy_button.clone();
         let done = Button::new("mermaid-inspector-done")
             .primary()
             .small()
@@ -1382,7 +1465,7 @@ pub(crate) fn open_inspector(
             .w_full()
             .justify_between()
             .items_center()
-            .child(copy)
+            .child(copy_button)
             .child(done);
 
         dialog
@@ -1399,6 +1482,7 @@ pub(crate) fn open_inspector(
             })
             .footer(footer)
     });
+    window.focus(&focus, cx);
 }
 
 #[cfg(test)]

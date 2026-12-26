@@ -15,6 +15,7 @@ use gpui_kit::{
     prelude::*, px,
 };
 
+use crate::audio::format_duration_ms;
 use crate::keys::{
     ATLAS, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, GALLERY, OpenTile, PRESENTATION,
@@ -23,12 +24,88 @@ use crate::keys::{
     StorageFocusPageDown, StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused,
     StorageParentFolder, ToggleCheck, ToggleTable,
 };
+use crate::search::SemanticHeatmap;
 use crate::state::{Motion, TileMotion};
 use crate::theme::TABULAR_FIGURES;
 
+use super::mermaid::MermaidFileView;
 use super::text::Scroll;
 use super::zoom::zoom_buttons;
 use super::{Content, Gallery, Stage};
+
+pub(super) fn render_semantic_heatmap_strip<V: 'static>(
+    group_id: &'static str,
+    span_prefix: &'static str,
+    heatmap: &SemanticHeatmap,
+    pad_x: f32,
+    accent: Hsla,
+    cx: &Context<V>,
+    on_seek: fn(&mut V, u64, &mut Context<V>),
+) -> impl IntoElement + use<V> {
+    let theme = cx.theme();
+    let aria: SharedString = format!("{} semantic segments", heatmap.spans.len()).into();
+    div()
+        .id(group_id)
+        .test_support()
+        .role(Role::Group)
+        .aria_label(aria)
+        .w_full()
+        .h(px(12.))
+        .px(px(pad_x))
+        .rounded_sm()
+        .bg(theme
+            .secondary
+            .opacity(if theme.is_dark() { 0.35 } else { 0.45 }))
+        .overflow_hidden()
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .children(heatmap.spans.iter().enumerate().map(|(ix, span)| {
+                    let width_frac = (span.end_frac - span.start_frac).max(0.02);
+                    let is_peak = ix == heatmap.peak_index;
+                    let bar_h = if is_peak {
+                        1.0_f32
+                    } else {
+                        (0.22 + 0.78 * span.intensity).clamp(0.22, 1.0)
+                    };
+                    let opacity = (0.14 + 0.82 * span.intensity).clamp(0.14, 0.96);
+                    let start_ms = span.start_ms.unwrap_or(0);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "cosine score clamped to 0..=1 maps to percentage"
+                    )]
+                    let pct = (span.score.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    let tip: SharedString =
+                        format!("{} · {pct}%", format_duration_ms(start_ms, false)).into();
+                    div()
+                        .id((span_prefix, ix))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(tip.clone())
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui_kit::relative(span.start_frac))
+                        .w(gpui_kit::relative(width_frac))
+                        .flex()
+                        .items_end()
+                        .cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_seek(this, start_ms, cx);
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(gpui_kit::relative(bar_h))
+                                .rounded_t(px(1.5))
+                                .bg(accent.opacity(opacity)),
+                        )
+                })),
+        )
+}
 
 pub(super) fn select_file(
     stage: &Entity<Stage>,
@@ -231,6 +308,68 @@ impl Stage {
         )
     }
 
+    fn render_mermaid_zoom(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (scale, is_fitted, is_actual) = self.mermaid_file.read(cx).zoom_status()?;
+        Some(
+            h_flex()
+                .id("stage-mermaid-hud")
+                .test_support()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    Button::new("stage-mermaid-zoom-out")
+                        .label("−")
+                        .small()
+                        .compact()
+                        .ghost()
+                        .tooltip("Zoom out")
+                        .accessibility_label("Zoom out")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mermaid_file.update(cx, MermaidFileView::zoom_out);
+                        })),
+                )
+                .child(
+                    Button::new("stage-mermaid-zoom-actual")
+                        .label(format!("{:.0}%", scale * 100.0))
+                        .font_features(TABULAR_FIGURES.clone())
+                        .small()
+                        .compact()
+                        .ghost()
+                        .selected(is_actual)
+                        .tooltip("Actual size (100%)")
+                        .accessibility_label("Actual size (100%)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mermaid_file.update(cx, MermaidFileView::zoom_actual);
+                        })),
+                )
+                .child(
+                    Button::new("stage-mermaid-zoom-in")
+                        .label("+")
+                        .small()
+                        .compact()
+                        .ghost()
+                        .tooltip("Zoom in")
+                        .accessibility_label("Zoom in")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mermaid_file.update(cx, MermaidFileView::zoom_in);
+                        })),
+                )
+                .child(
+                    Button::new("stage-mermaid-zoom-fit")
+                        .label("Fit")
+                        .small()
+                        .compact()
+                        .ghost()
+                        .selected(is_fitted)
+                        .tooltip("Fit to window")
+                        .accessibility_label("Fit to window")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mermaid_file.update(cx, MermaidFileView::zoom_reset);
+                        })),
+                ),
+        )
+    }
+
     fn render_mermaid_switch(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let as_diagram = self.shows_mermaid()?;
         let family = as_diagram
@@ -246,6 +385,9 @@ impl Stage {
                     .text_color(cx.theme().muted_foreground)
                     .child(label)
             });
+        let zoom = (as_diagram && !self.asked.presenting)
+            .then(|| self.render_mermaid_zoom(cx))
+            .flatten();
         let button = |id, label: &'static str, selected| {
             let stage = self.focus_handle.clone();
             Button::new(id)
@@ -260,13 +402,20 @@ impl Stage {
                 })
         };
         Some(
-            h_flex().ml_auto().pr_2().gap_3().children(family).child(
-                ButtonGroup::new("stage-mermaid-switch")
-                    .xsmall()
-                    .compact()
-                    .child(button("stage-as-mermaid", "Diagram", as_diagram))
-                    .child(button("stage-as-mermaid-source", "Source", !as_diagram)),
-            ),
+            h_flex()
+                .ml_auto()
+                .pr_2()
+                .gap_3()
+                .items_center()
+                .children(family)
+                .children(zoom)
+                .child(
+                    ButtonGroup::new("stage-mermaid-switch")
+                        .xsmall()
+                        .compact()
+                        .child(button("stage-as-mermaid", "Diagram", as_diagram))
+                        .child(button("stage-as-mermaid-source", "Source", !as_diagram)),
+                ),
         )
     }
 

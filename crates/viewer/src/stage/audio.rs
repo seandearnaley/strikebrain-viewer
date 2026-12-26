@@ -13,7 +13,6 @@ use explorer::format_size;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -492,12 +491,14 @@ impl Render for AudioView {
         .size_full();
 
         let semantic_strip = self.heatmap.as_ref().map(|hm| {
-            render_media_heatmap_strip(
+            super::render::render_semantic_heatmap_strip(
                 "audio-semantic-heatmap",
                 "audio-heatmap-span",
                 hm,
+                WAVEFORM_PAD_X,
                 warning,
                 cx,
+                Self::seek_ms,
             )
         });
 
@@ -900,73 +901,6 @@ impl Render for AudioView {
             )
             .into_any_element()
     }
-}
-
-fn render_media_heatmap_strip(
-    group_id: &'static str,
-    span_prefix: &'static str,
-    heatmap: &SemanticHeatmap,
-    accent: gpui_kit::Hsla,
-    cx: &Context<AudioView>,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let aria: SharedString = format!("{} semantic segments", heatmap.spans.len()).into();
-    div()
-        .id(group_id)
-        .test_support()
-        .role(Role::Group)
-        .aria_label(aria)
-        .relative()
-        .w_full()
-        .h(px(12.))
-        .rounded_sm()
-        .bg(theme
-            .secondary
-            .opacity(if theme.is_dark() { 0.35 } else { 0.45 }))
-        .overflow_hidden()
-        .children(heatmap.spans.iter().enumerate().map(|(ix, span)| {
-            let width_frac = (span.end_frac - span.start_frac).max(0.02);
-            let is_peak = ix == heatmap.peak_index;
-            let bar_h = if is_peak {
-                1.0_f32
-            } else {
-                (0.22 + 0.78 * span.intensity).clamp(0.22, 1.0)
-            };
-            let opacity = (0.14 + 0.82 * span.intensity).clamp(0.14, 0.96);
-            let start_ms = span.start_ms.unwrap_or(0);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "cosine score clamped to 0..=1 maps to percentage"
-            )]
-            let pct = (span.score.clamp(0.0, 1.0) * 100.0).round() as u8;
-            let tip: SharedString =
-                format!("{} · {pct}%", format_duration_ms(start_ms, false)).into();
-            div()
-                .id((span_prefix, ix))
-                .test_support()
-                .role(Role::Button)
-                .aria_label(tip.clone())
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(gpui_kit::relative(span.start_frac))
-                .w(gpui_kit::relative(width_frac))
-                .flex()
-                .items_end()
-                .cursor_pointer()
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.seek_ms(start_ms, cx);
-                }))
-                .child(
-                    div()
-                        .w_full()
-                        .h(gpui_kit::relative(bar_h))
-                        .rounded_t(px(1.5))
-                        .bg(accent.opacity(opacity)),
-                )
-        }))
 }
 
 fn paint_waveform_heatmap(
