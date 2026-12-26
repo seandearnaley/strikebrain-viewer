@@ -249,6 +249,10 @@ impl VideoFeed {
         self.stop.load(Ordering::Acquire)
     }
 
+    fn is_cancelled(&self, expected_gen: u64) -> bool {
+        self.is_stopped() || self.child_gen.load(Ordering::Acquire) != expected_gen
+    }
+
     fn close(&self) {
         let _guard = self.lock();
         self.stop.store(true, Ordering::Release);
@@ -478,9 +482,17 @@ impl VideoStream {
         self.feed.lock().first_frame_size
     }
 
-    pub(crate) fn is_seeking(&self) -> bool {
+    pub(crate) fn awaiting_frame(&self, position_ms: u64) -> bool {
         let ring = self.feed.lock();
-        ring.sought.is_some() || (!ring.ended && ring.error.is_none() && ring.frames.is_empty())
+        if ring.ended || ring.error.is_some() {
+            return false;
+        }
+        if ring.sought.is_some() || ring.frames.is_empty() {
+            return true;
+        }
+        ring.frames
+            .back()
+            .is_some_and(|last| last.timestamp_ms < position_ms)
     }
 
     pub(crate) fn has_ended(&self) -> bool {
@@ -664,7 +676,8 @@ impl DecodeBackend {
                         rotation,
                         target_ms,
                     },
-                    &feed.stop,
+                    feed,
+                    work_gen,
                 )?)));
             }
         }
@@ -679,8 +692,8 @@ impl DecodeBackend {
 
     fn next_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
         match self {
-            Self::Mjpeg(src) => src.next_frame(&feed.stop),
-            Self::H264(src) => src.next_frame(&feed.stop),
+            Self::Mjpeg(src) => src.next_frame(feed, work_gen),
+            Self::H264(src) => src.next_frame(feed, work_gen),
             Self::Ffmpeg(src) => src.next_frame(feed, work_gen),
         }
     }
@@ -763,6 +776,9 @@ fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<Vide
         };
         if feed.is_stopped() {
             break;
+        }
+        if feed.is_cancelled(work_gen) {
+            continue;
         }
 
         let fallback_needed = !ever_emitted
@@ -890,13 +906,13 @@ impl MjpegSource {
         Some(rgb_into_buffered_frame(timestamp_ms, &rgb))
     }
 
-    fn next_frame(&mut self, stop: &AtomicBool) -> Result<Option<BufferedFrame>> {
+    fn next_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
         if let Some((ts, data)) = self.pending_after.take()
             && let Some(frame) = self.decode_jpeg(ts, &data)
         {
             return Ok(Some(frame));
         }
-        while !self.eof && !stop.load(Ordering::Relaxed) {
+        while !self.eof && !feed.is_cancelled(work_gen) {
             let Some(packet) = next_container_packet(self.format.as_mut())? else {
                 self.eof = true;
                 break;
@@ -936,7 +952,8 @@ impl MjpegSource {
                 return Ok(Some(frame));
             }
         }
-        if self.skip_until_ms.take().is_some()
+        if !feed.is_cancelled(work_gen)
+            && self.skip_until_ms.take().is_some()
             && let Some((prev_ts, prev_data)) = self.last_before.take()
         {
             return Ok(self.decode_jpeg(prev_ts, &prev_data));
@@ -965,6 +982,10 @@ fn packet_has_idr(data: &[u8], length_size: Option<usize>) -> bool {
         .any(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal IDR seek helper keeps track parameters and cancellation handle explicit"
+)]
 fn seek_to_preceding_idr(
     path: &Path,
     format: &mut Box<dyn FormatReader>,
@@ -972,7 +993,8 @@ fn seek_to_preceding_idr(
     length_size: Option<usize>,
     time_base: Option<TimeBase>,
     target_ms: u64,
-    stop: &AtomicBool,
+    feed: &VideoFeed,
+    work_gen: u64,
 ) -> Result<(Option<Packet>, bool)> {
     let Some(tb) = time_base else {
         let file = open_video(path)?;
@@ -989,7 +1011,7 @@ fn seek_to_preceding_idr(
         )
         .is_ok()
     {
-        while !stop.load(Ordering::Relaxed) {
+        while !feed.is_cancelled(work_gen) {
             let Ok(Some(pkt)) = format.next_packet() else {
                 break;
             };
@@ -1009,7 +1031,7 @@ fn seek_to_preceding_idr(
     let mut best_idr: Option<Timestamp> = None;
 
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if feed.is_cancelled(work_gen) {
             return Ok((None, true));
         }
         let probe_ms = upper_ms.saturating_sub(backoff_ms);
@@ -1030,7 +1052,7 @@ fn seek_to_preceding_idr(
         };
         if sought_ok {
             let mut saw_track_packet = false;
-            while !stop.load(Ordering::Relaxed) {
+            while !feed.is_cancelled(work_gen) {
                 let Ok(Some(pkt)) = format.next_packet() else {
                     break;
                 };
@@ -1046,6 +1068,9 @@ fn seek_to_preceding_idr(
                     best_idr = Some(pkt.pts);
                 }
             }
+        }
+        if feed.is_cancelled(work_gen) {
+            return Ok((None, true));
         }
         if let Some(idr_pts) = best_idr {
             if format
@@ -1100,7 +1125,7 @@ struct H264Source {
 }
 
 impl H264Source {
-    fn new(open: H264Open<'_>, stop: &AtomicBool) -> Result<Self> {
+    fn new(open: H264Open<'_>, feed: &VideoFeed, work_gen: u64) -> Result<Self> {
         let H264Open {
             path,
             mut format,
@@ -1119,7 +1144,8 @@ impl H264Source {
                 length_size,
                 time_base,
                 target_ms,
-                stop,
+                feed,
+                work_gen,
             )?;
             (peeked, seen_idr, Some(target_ms))
         } else {
@@ -1217,12 +1243,12 @@ impl H264Source {
         }
     }
 
-    fn next_frame(&mut self, stop: &AtomicBool) -> Result<Option<BufferedFrame>> {
+    fn next_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
         loop {
             if let Some(frame) = self.ready.pop_front() {
                 return Ok(Some(frame));
             }
-            if self.eof || stop.load(Ordering::Relaxed) {
+            if self.eof || feed.is_cancelled(work_gen) {
                 return Ok(None);
             }
             let packet = if let Some(pkt) = self.peeked.take() {
@@ -1585,7 +1611,7 @@ impl FfmpegSource {
     }
 
     fn next_raw_frame(&mut self, feed: &VideoFeed, work_gen: u64) -> Result<Option<BufferedFrame>> {
-        if feed.is_stopped() {
+        if feed.is_cancelled(work_gen) {
             return Ok(None);
         }
         let mut dims = match self.read_ppm_frame_timed() {
@@ -1607,7 +1633,7 @@ impl FfmpegSource {
                     && !self.legacy_vsync
                     && !self.watchdog.timed_out()
                     && VSYNC_MODE.load(Ordering::Relaxed) == VSYNC_UNKNOWN
-                    && !feed.is_stopped() =>
+                    && !feed.is_cancelled(work_gen) =>
             {
                 feed.reap_active_child();
                 self.legacy_vsync = true;
@@ -1629,11 +1655,11 @@ impl FfmpegSource {
             && self.frame_index == 0
             && self.start_ms > 0
             && !self.watchdog.timed_out()
-            && !feed.is_stopped()
+            && !feed.is_cancelled(work_gen)
         {
             self.skip_until_ms.get_or_insert(self.start_ms);
             let mut backoff = 1_000u64;
-            while self.start_ms > 0 && !feed.is_stopped() {
+            while self.start_ms > 0 && !feed.is_cancelled(work_gen) {
                 feed.reap_active_child();
                 self.start_ms = self.start_ms.saturating_sub(backoff);
                 self.reader = Self::spawn_process(
@@ -1674,7 +1700,7 @@ impl FfmpegSource {
         if let Some(frame) = self.pending.take() {
             return Ok(Some(frame));
         }
-        if self.eof || feed.is_stopped() {
+        if self.eof || feed.is_cancelled(work_gen) {
             return Ok(None);
         }
         loop {
@@ -2286,5 +2312,27 @@ mod tests {
         );
         drop(src);
         feed.reap_active_child();
+    }
+
+    #[test]
+    fn superseded_seek_cancels_in_flight_native_scan_via_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan_cancel.mkv");
+        let frames: Vec<(u64, RgbImage)> = (0..32u64)
+            .map(|i| (i * 50, RgbImage::from_pixel(32, 24, Rgb([100, 120, 140]))))
+            .collect();
+        write_test_mkv(&path, &frames, None).unwrap();
+
+        let file = open_video(&path).unwrap();
+        let mut format = open_container(&path, file).unwrap();
+        let (_, track_id, _, time_base) = read_container_info(format.as_mut()).unwrap();
+        let mut src = MjpegSource::new(&path, format, track_id, time_base, 0, 1_500).unwrap();
+
+        let feed = VideoFeed::new(0, 8, 1024 * 1024, FFMPEG_READ_TIMEOUT);
+        feed.child_gen.store(1, Ordering::Release);
+        assert!(
+            src.next_frame(&feed, 0).unwrap().is_none(),
+            "superseded generation must abort native forward scan immediately"
+        );
     }
 }

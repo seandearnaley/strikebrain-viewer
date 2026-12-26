@@ -178,7 +178,7 @@ impl VideoView {
         if resumes && self.stream_error.is_none() {
             self.toggle_play(cx);
         } else {
-            self.wait_if_seeking(pending, cx);
+            self.wait_if_seeking(pending, clamped_ms, cx);
         }
         cx.notify();
     }
@@ -276,12 +276,12 @@ impl VideoView {
         }
     }
 
-    fn wait_if_seeking(&mut self, pending: bool, cx: &mut Context<Self>) {
+    fn wait_if_seeking(&mut self, pending: bool, position_ms: u64, cx: &mut Context<Self>) {
         if pending
             || self
                 .playback
                 .as_ref()
-                .is_some_and(|p| p.stream.is_seeking())
+                .is_some_and(|p| p.stream.awaiting_frame(position_ms))
         {
             self.start_seek_waiter(cx);
         } else {
@@ -296,16 +296,16 @@ impl VideoView {
                 let keep_waiting = this.update(cx, |view, cx| {
                     let pos = view.current_position_ms();
                     let pending = view.sync_frame(pos, None, cx);
-                    let still_seeking = pending
+                    let still_waiting = pending
                         || view
                             .playback
                             .as_ref()
-                            .is_some_and(|p| p.stream.is_seeking());
-                    if !still_seeking {
+                            .is_some_and(|p| p.stream.awaiting_frame(pos));
+                    if !still_waiting {
                         view.seek_task = None;
                     }
                     cx.notify();
-                    still_seeking && !view.is_playing()
+                    still_waiting && !view.is_playing()
                 });
                 if !matches!(keep_waiting, Ok(true)) {
                     break;
@@ -331,7 +331,7 @@ impl VideoView {
             self.silent_anchor = None;
             self.playhead_task = None;
             let pending = self.sync_frame(pos, None, cx);
-            self.wait_if_seeking(pending, cx);
+            self.wait_if_seeking(pending, pos, cx);
             cx.notify();
             return;
         }
@@ -381,7 +381,7 @@ impl VideoView {
             let _sought = playback.stream.seek(0, cur_ts);
         }
         let pending = self.sync_frame(0, None, cx);
-        self.wait_if_seeking(pending, cx);
+        self.wait_if_seeking(pending, 0, cx);
         cx.notify();
     }
 
@@ -444,7 +444,7 @@ impl VideoView {
         if was_playing {
             self.seek_task = None;
         } else {
-            self.wait_if_seeking(pending, cx);
+            self.wait_if_seeking(pending, clamped, cx);
         }
         cx.notify();
     }
@@ -546,7 +546,8 @@ impl VideoView {
                             view.toggle_play(cx);
                         } else {
                             view.playhead_task = None;
-                            view.wait_if_seeking(pending, cx);
+                            let pos = view.position_ms;
+                            view.wait_if_seeking(pending, pos, cx);
                         }
                     }
                     cx.notify();
@@ -592,7 +593,7 @@ impl VideoView {
                         if view.looping && duration_ms > 0 {
                             view.toggle_play(cx);
                         } else {
-                            view.wait_if_seeking(pending, cx);
+                            view.wait_if_seeking(pending, pos, cx);
                             cx.notify();
                         }
                         return false;
@@ -1463,6 +1464,78 @@ mod tests {
                 "playback must stop once EOF is confirmed and reached"
             );
             assert_eq!(view.position_ms, 600);
+        });
+        video.update(cx, VideoView::clear);
+    }
+
+    #[gpui_kit::test]
+    fn slow_decoder_trailing_end_of_known_duration_converges_to_final_frame(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let stream = Arc::new(VideoStream::from_test_frames(&[0, 400], false));
+        let playback = VideoPlayback {
+            metadata: crate::video::decode::VideoMetadata {
+                width: 4,
+                height: 4,
+                duration_ms: 1_000,
+                fps: Some(25.0),
+                codec: "H.264".to_owned(),
+                has_audio: false,
+                title: None,
+            },
+            stream: Arc::clone(&stream),
+            audio: None,
+        };
+        let video = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::Launch::Tree(Arc::new(explorer::Tree::from_paths(&[]).unwrap())),
+                    cx,
+                )
+            });
+            let engine = AudioEngine::new(
+                crate::audio::AudioOutput::Silent,
+                cx.background_executor().clone(),
+            );
+            let volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).default_value(1.0));
+            cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+        });
+
+        let fake_path: Arc<Path> = Arc::from(Path::new("slow.mkv"));
+        video.update(cx, |view, cx| {
+            view.show(fake_path, "slow.mkv".into(), 0, playback, None, cx);
+            view.toggle_play(cx);
+        });
+
+        for _ in 0..12 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        cx.read_entity(&video, |view, _| {
+            assert!(!view.is_playing());
+            assert_eq!(view.position_ms, 1_000);
+            assert!(
+                view.seek_task.is_some(),
+                "waiter must remain active until decoder catches up to final frame"
+            );
+            assert_eq!(
+                view.current_frame.as_ref().map(|f| f.timestamp_ms),
+                Some(400)
+            );
+        });
+
+        stream.push_test_frame(960, true);
+        cx.executor().advance_clock(SEEK_POLL_TICK);
+        cx.run_until_parked();
+        cx.read_entity(&video, |view, _| {
+            assert_eq!(
+                view.current_frame.as_ref().map(|f| f.timestamp_ms),
+                Some(960)
+            );
+            assert!(
+                view.seek_task.is_none(),
+                "waiter must stop once EOF and final frame arrive"
+            );
         });
         video.update(cx, VideoView::clear);
     }
