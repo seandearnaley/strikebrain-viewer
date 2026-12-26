@@ -301,6 +301,8 @@ pub fn quick_window_size(path: &Path, display: Size<Pixels>) -> Size<Pixels> {
         Viewer::Code => {
             if is_delimited(name) {
                 (860.0, 620.0)
+            } else if crate::stage::mermaid::is_mermaid_file(Path::new(name)) {
+                (860.0, 640.0)
             } else {
                 (780.0, 660.0)
             }
@@ -431,6 +433,11 @@ mod tests {
         std::fs::write(&csv, "a,b\n1,2\n").unwrap();
         let csv_size = quick_window_size(&csv, display);
         assert_eq!(csv_size, size(px(860.), px(620.)));
+
+        let mmd = dir.path().join("flow.mmd");
+        std::fs::write(&mmd, "flowchart LR\nA-->B\n").unwrap();
+        let mmd_size = quick_window_size(&mmd, display);
+        assert_eq!(mmd_size, size(px(860.), px(640.)));
 
         let audio = dir.path().join("clip.wav");
         std::fs::write(&audio, b"RIFF\x00\x00\x00\x00WAVE").unwrap();

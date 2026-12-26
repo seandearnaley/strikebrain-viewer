@@ -1,9 +1,9 @@
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, MouseButton, Role, TestAppContext};
-use viewer::Launch;
-use viewer::keys::{AppearanceDark, AppearanceLight};
+use viewer::keys::{AppearanceDark, AppearanceLight, ZoomIn, ZoomReset};
+use viewer::{AudioOutput, Launch, open_quick_window};
 
-use crate::{click, clipboard, dispatch, folder, node, open_app, press, row};
+use crate::{click, clipboard, dispatch, finish_open, folder, node, open_app, press, row};
 
 const FLOWCHART_SOURCE: &str = "flowchart LR\n    Client[Desktop App] --> Router{API Router}\n    Router --> Engine[Rust Engine]\n    Router --> Cache[(SQLite)]";
 
@@ -186,4 +186,172 @@ fn duplicate_mermaid_blocks_toggle_independently(cx: &mut TestAppContext) {
         assert_eq!(window.find_all_by_label("Mermaid source").len(), 1);
     })
     .expect("verify only first block toggled");
+}
+
+const SEQUENCE_FILE: &str = "sequenceDiagram\n    participant Client\n    participant Worker\n    Client->>Worker: Render\n    Worker-->>Client: Image\n";
+
+#[gpui_kit::test]
+fn standalone_mermaid_file_renders_toggles_zooms_finds_and_presents(cx: &mut TestAppContext) {
+    let dir = folder(&[
+        ("pipeline.mmd", FLOWCHART_SOURCE),
+        ("handshake.mermaid", SEQUENCE_FILE),
+    ]);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let first = node(cx, &view, "pipeline.mmd");
+    click(cx, handle, row(first));
+    settle(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-mermaid").is_some());
+        let diagram = window.find("stage-mermaid-diagram");
+        assert_eq!(diagram.role(), Some(Role::Image));
+        assert_eq!(diagram.label(), Some("Flowchart diagram"));
+        assert_eq!(
+            window.find("stage-mermaid-family").label(),
+            Some("Flowchart")
+        );
+        assert!(window.try_find("stage-mermaid-hud").is_some());
+    })
+    .expect("verify standalone mmd diagram");
+
+    dispatch(cx, handle, ZoomIn);
+    settle(cx, handle);
+    let zoomed_label = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find("stage-mermaid-zoom-actual")
+                .label()
+                .map(str::to_owned)
+        })
+        .expect("read zoom label");
+    assert_ne!(zoomed_label.as_deref(), Some("100%"));
+    dispatch(cx, handle, ZoomReset);
+    settle(cx, handle);
+
+    click(cx, handle, "stage-as-mermaid-source");
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-code").is_some());
+        assert!(window.try_find("stage-mermaid").is_none());
+    })
+    .expect("verify source switch button");
+
+    click(cx, handle, "stage");
+    press(cx, handle, "t");
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-mermaid").is_some());
+    })
+    .expect("verify T shortcut returns to diagram");
+
+    press(cx, handle, "space");
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-mermaid-diagram").is_some());
+        assert!(window.try_find("stage-mermaid-hud").is_none());
+    })
+    .expect("verify presentation hides HUD");
+    press(cx, handle, "escape");
+    settle(cx, handle);
+
+    click(cx, handle, "stage");
+    press(cx, handle, "secondary-f");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("SQLite", cx);
+    })
+    .expect("find in standalone mermaid");
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-code").is_some());
+        assert_eq!(window.find("stage-find-count").label(), Some("1 of 1"));
+    })
+    .expect("verify find switches to source and matches");
+
+    press(cx, handle, "escape");
+    settle(cx, handle);
+    click(cx, handle, "stage-as-mermaid");
+    settle(cx, handle);
+    let second = node(cx, &view, "handshake.mermaid");
+    click(cx, handle, row(second));
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("stage-mermaid-family").label(),
+            Some("Sequence")
+        );
+    })
+    .expect("verify .mermaid extension renders Sequence diagram");
+}
+
+#[gpui_kit::test]
+fn invalid_standalone_mermaid_shows_error_and_source_and_gallery_renders_thumbs(
+    cx: &mut TestAppContext,
+) {
+    let dir = folder(&[
+        ("good.mmd", FLOWCHART_SOURCE),
+        ("bad.mmd", "flowchart LR\n    A[Unclosed -->\n"),
+    ]);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let root = node(cx, &view, "");
+    click(cx, handle, row(root));
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let images = window.find_all_by_role(Role::Image);
+        assert!(
+            !images.is_empty(),
+            "expected Gallery to render thumbnail image for valid .mmd file"
+        );
+    })
+    .expect("verify gallery thumbnail for valid mmd");
+
+    let bad = node(cx, &view, "bad.mmd");
+    click(cx, handle, row(bad));
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-mermaid-error").is_some());
+        assert!(window.try_find_by_label("Mermaid source").is_some());
+    })
+    .expect("verify invalid standalone mmd error banner");
+}
+
+#[gpui_kit::test]
+fn standalone_mermaid_opens_in_quick_view_with_zoom_and_source_toggle(cx: &mut TestAppContext) {
+    let dir = folder(&[("quick.mmd", FLOWCHART_SOURCE)]);
+    let path = dir.path().join("quick.mmd");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        viewer::init(cx);
+    });
+    let opening =
+        cx.update(|cx| open_quick_window(path, None, AudioOutput::Silent, false, None, cx));
+    let (handle, _) = finish_open(cx, opening).expect("open quick window");
+    settle(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-mermaid").is_some());
+        assert_eq!(
+            window.find("stage-mermaid-diagram").label(),
+            Some("Flowchart diagram")
+        );
+    })
+    .expect("verify quick view renders standalone mmd");
+
+    press(cx, handle, "t");
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-code").is_some());
+    })
+    .expect("verify T toggles quick view to source");
 }

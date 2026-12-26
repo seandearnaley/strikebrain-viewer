@@ -56,13 +56,7 @@ impl Stage {
         }
         self.sync_hidden_folder_views(was, asked, cx);
         let is_file_view = asked.mode == super::StageMode::File && asked.folder.is_none();
-        if !is_file_view {
-            self.images.update(cx, |images, cx| images.leave_stage(cx));
-            self.text_views.leave_images(cx);
-            self.pdf.update(cx, |pdf, cx| pdf.rest(cx));
-        }
-        self.pdf
-            .update(cx, |pdf, cx| pdf.present(asked.presenting, cx));
+        self.sync_file_view_lifecycles(is_file_view, asked.presenting, cx);
         if asked.is_search() || asked.is_compare() {
             self.load = None;
             self.preload = None;
@@ -123,6 +117,23 @@ impl Stage {
         if shape(asked) != shape(was) || was.folder.is_some() {
             cx.notify();
         }
+    }
+
+    fn sync_file_view_lifecycles(
+        &mut self,
+        is_file_view: bool,
+        presenting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !is_file_view {
+            self.images.update(cx, |images, cx| images.leave_stage(cx));
+            self.text_views.leave_images(cx);
+            self.mermaid_file.update(cx, super::MermaidFileView::rest);
+            self.pdf.update(cx, |pdf, cx| pdf.rest(cx));
+        }
+        self.mermaid_file
+            .update(cx, |view, cx| view.present(presenting, cx));
+        self.pdf.update(cx, |pdf, cx| pdf.present(presenting, cx));
     }
 
     fn sync_hidden_folder_views(&mut self, was: Asked, asked: Asked, cx: &mut Context<Self>) {
@@ -259,6 +270,7 @@ impl Stage {
                 | Content::Video(shown)
                 | Content::Markdown(shown)
                 | Content::Table(shown)
+                | Content::Mermaid(shown)
                 | Content::Pdf(shown)
                 | Content::Code(shown) = &mut self.content
                 {
@@ -421,6 +433,15 @@ impl Stage {
             self.table.show(&file.path, stamp, cells, window, cx);
             return Content::Table(file);
         }
+        if super::mermaid::is_mermaid_file(&file.path)
+            && self.mermaid_mode == super::MermaidMode::Diagram
+            && text.len() <= strikebrain_mermaid::MAX_SOURCE_BYTES
+        {
+            self.mermaid_file.update(cx, |view, cx| {
+                view.show(&file.path, stamp, file.name.clone(), text, cx);
+            });
+            return Content::Mermaid(file);
+        }
         self.text_views.show_code(
             &file.path,
             stamp,
@@ -474,6 +495,7 @@ impl Stage {
             | Content::Video(f)
             | Content::Markdown(f)
             | Content::Table(f)
+            | Content::Mermaid(f)
             | Content::Pdf(f)
             | Content::Code(f) => Some(Arc::clone(&f.path)),
             Content::Blank | Content::Unsupported { .. } => self.asked_file(cx).map(|f| f.path),
@@ -519,6 +541,7 @@ impl Stage {
             | Content::Video(f)
             | Content::Code(f)
             | Content::Table(f)
+            | Content::Mermaid(f)
             | Content::Markdown(f) => Some(Arc::clone(&f.path)),
             Content::Blank | Content::Image(..) | Content::Pdf(_) | Content::Unsupported { .. } => {
                 None

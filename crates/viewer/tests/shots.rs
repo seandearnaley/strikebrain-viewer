@@ -1327,7 +1327,25 @@ fn main() {
                 Stage->>Engine: Render Request\n\
                 Engine-->>Stage: Cached RenderImage\n\
             ```\n";
-        let (_mmd_dir, mmd_root) = folder("diagrams", &[("architecture.md", mermaid_md)]);
+        let (_mmd_dir, mmd_root) = folder(
+            "diagrams",
+            &[
+                ("architecture.md", mermaid_md),
+                (
+                    "pipeline.mmd",
+                    "flowchart LR\n\
+                        subgraph Ingest[Ingest]\n\
+                            Files[Local Files] --> Scan[Parallel Scan]\n\
+                        end\n\
+                        subgraph Index[Semantic Index]\n\
+                            Scan --> Embed[EmbeddingGemma 2]\n\
+                            Embed --> Store[(SQLite Vectors)]\n\
+                        end\n\
+                        Store --> Atlas[2D Atlas]\n\
+                        Store --> Search[Hybrid Search]\n",
+                ),
+            ],
+        );
         let mut cx = context();
         let (handle, view) = open_sized(
             &mut cx,
@@ -1358,6 +1376,21 @@ fn main() {
             mode,
             &dir,
             &format!("stage-markdown-mermaid-inspector-{suffix}"),
+        ));
+        cx.update_window(handle, |_, window, cx| {
+            window.click("mermaid-inspector-done", cx);
+        })
+        .expect("close mermaid inspector");
+        cx.run_until_parked();
+        let pipeline_row = node(&mut cx, &view, "pipeline.mmd");
+        cx.update_window(handle, |_, window, cx| window.click(pipeline_row, cx))
+            .expect("open standalone mmd");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-mermaid-file-{suffix}"),
         ));
 
         let (_orders, orders) = folder(

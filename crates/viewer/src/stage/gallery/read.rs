@@ -20,8 +20,9 @@
 use std::fs;
 use std::io::{self, Cursor, Read as _};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use explorer::{HEAD_LEN, Viewer, viewer_for};
 use fast_image_resize::images::Image as FirImage;
@@ -160,9 +161,13 @@ fn try_read(
     // A cached picture was already decoded successfully. On a miss always
     // inspect the header before choosing a decoder, even for a media extension.
     let by_name = viewer_for(name, &[]);
+    let is_mermaid = super::super::mermaid::is_mermaid_file(Path::new(name));
     let within_limit = match by_name {
         Viewer::Image => meta_stamp.len() <= image_limit(name, &[]),
         Viewer::Pdf => meta_stamp.len() <= DOCUMENT_LIMIT,
+        Viewer::Code if is_mermaid => {
+            meta_stamp.len() <= strikebrain_mermaid::MAX_SOURCE_BYTES as u64
+        }
         _ => false,
     };
     if within_limit && let Some((image, whole)) = cache.and_then(|c| c.get(path, meta_stamp, fit)) {
@@ -214,6 +219,11 @@ fn try_read(
         }
         Viewer::Pdf => read_first_page(path, file, stamp, fit, cache, stop),
         kind @ (Viewer::Audio | Viewer::Video) => read_media(path, kind, stamp, fit, cache, stop),
+        Viewer::Code
+            if is_mermaid && stamp.len() <= strikebrain_mermaid::MAX_SOURCE_BYTES as u64 =>
+        {
+            read_mermaid_thumb(path, file, bytes, stamp, fit, svg, cache, stop)?
+        }
         _ if stamp.len() > TEXT_LIMIT => unsupported,
         _ => Read::Text {
             stamp,
@@ -298,6 +308,70 @@ fn read_media(
     } else {
         thumbnail.unwrap_or(Read::Unsupported { stamp: Some(stamp) })
     }
+}
+
+static MERMAID_THUMB_RENDERER: LazyLock<strikebrain_mermaid::MermaidRenderer> =
+    LazyLock::new(|| {
+        let palette = crate::theme::mermaid_palette(gpui_kit::component::ThemeMode::Light);
+        let theme = strikebrain_mermaid::DiagramTheme::Palette {
+            appearance: strikebrain_mermaid::Appearance::Light,
+            palette: Box::new(palette),
+        };
+        strikebrain_mermaid::MermaidRenderer::new(theme)
+            .expect("mermaid thumbnail palette compiles")
+    });
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches gallery thumbnail helper inputs (path, open handle, head bytes, stamp, fit, renderer, cache, stop)"
+)]
+fn read_mermaid_thumb(
+    path: &Path,
+    file: fs::File,
+    mut bytes: Vec<u8>,
+    stamp: Stamp,
+    fit: (u32, u32),
+    svg: &SvgRenderer,
+    cache: Option<&DiskCache>,
+    stop: &AtomicBool,
+) -> io::Result<Read> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(Read::Stopped);
+    }
+    let max_bytes = strikebrain_mermaid::MAX_SOURCE_BYTES as u64;
+    let remaining = max_bytes
+        .saturating_add(1)
+        .saturating_sub(bytes.len() as u64);
+    file.take(remaining).read_to_end(&mut bytes)?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(Read::Stopped);
+    }
+    if bytes.len() as u64 <= max_bytes {
+        let source = String::from_utf8_lossy(&bytes);
+        let options = strikebrain_mermaid::RenderOptions {
+            timeout: Duration::from_secs(2),
+            ..strikebrain_mermaid::RenderOptions::default()
+        };
+        let cancel = strikebrain_mermaid::CancelToken::new();
+        if let Ok(diagram) = MERMAID_THUMB_RENDERER.render(&source, &options, &cancel) {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(Read::Stopped);
+            }
+            if let Some((image, whole)) =
+                picture_cached(path, stamp, diagram.svg.as_bytes(), fit, svg, cache)
+            {
+                return Ok(Read::Image {
+                    stamp,
+                    image,
+                    whole,
+                });
+            }
+        }
+    }
+    Ok(Read::Text {
+        stamp,
+        head: head(&bytes, bytes.len() as u64 >= stamp.len()),
+    })
 }
 
 /// The top of a text: its first lines, each cut short, tabs as four

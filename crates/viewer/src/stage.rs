@@ -98,6 +98,7 @@ pub use gallery::GalleryProbe;
 use images::StageImages;
 use inspector::InspectorOverlay;
 use load::Stamp;
+use mermaid::MermaidFileView;
 use pdf::PdfView;
 use related::RelatedRail;
 use search::StageSearch;
@@ -286,6 +287,7 @@ enum Content {
     Markdown(File),
     Code(File),
     Table(File),
+    Mermaid(File),
     Pdf(File),
     Unsupported {
         name: SharedString,
@@ -511,6 +513,13 @@ impl StageProbe {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MermaidMode {
+    #[default]
+    Diagram,
+    Source,
+}
+
 /// The stage pane. See the module docs.
 pub(crate) struct Stage {
     state: Entity<AppState>,
@@ -537,6 +546,8 @@ pub(crate) struct Stage {
     table: TableView,
     cells: Option<Arc<Cells>>,
     tables_as_text: bool,
+    mermaid_file: Entity<MermaidFileView>,
+    mermaid_mode: MermaidMode,
     find: StageFind,
     gallery: Entity<Gallery>,
     storage: Entity<StorageView>,
@@ -555,6 +566,7 @@ pub(crate) struct Stage {
     heading_task: Option<Task<Result<()>>>,
     section: Option<(Arc<Path>, String)>,
     _markdown_observer: Subscription,
+    _mermaid_observer: Subscription,
     _media_observers: [Subscription; 2],
     _compare_observer: Subscription,
     _state_events: Subscription,
@@ -739,6 +751,8 @@ impl Stage {
             });
         let media_observers = Self::wire_media_observers(&views.audio, &views.video, window, cx);
         let pdf = Self::wire_pdf(window, cx);
+        let mermaid_file = cx.new(MermaidFileView::new);
+        let mermaid_observer = cx.observe(&mermaid_file, |_, _, cx| cx.notify());
         let compare_observer = cx.observe(&views.compare, |this, _, cx| {
             this.sync_inspector(false, cx);
         });
@@ -764,11 +778,14 @@ impl Stage {
             table: TableView::new(window, cx),
             cells: None,
             tables_as_text: false,
+            mermaid_file,
+            mermaid_mode: MermaidMode::Diagram,
             find,
             link: None,
             heading_task: None,
             section: None,
             _markdown_observer: markdown_observer,
+            _mermaid_observer: mermaid_observer,
             _media_observers: media_observers,
             _compare_observer: compare_observer,
             _state_events: state_events,
@@ -950,6 +967,7 @@ impl Stage {
             | Content::Image(..)
             | Content::Audio(_)
             | Content::Video(_)
+            | Content::Mermaid(_)
             | Content::Unsupported { .. } => px(0.),
         };
         let audio_snap = self.audio_engine.snapshot();
@@ -1046,12 +1064,73 @@ impl Stage {
         }
     }
 
+    fn shows_mermaid(&self) -> Option<bool> {
+        match &self.content {
+            Content::Mermaid(_) => Some(true),
+            Content::Code(file) if mermaid::is_mermaid_file(&file.path) => {
+                let within_limit =
+                    self.showing
+                        .as_ref()
+                        .and_then(|s| s.stamp)
+                        .is_none_or(|stamp| {
+                            stamp.len() <= strikebrain_mermaid::MAX_SOURCE_BYTES as u64
+                        });
+                within_limit.then_some(false)
+            }
+            _ => None,
+        }
+    }
+
     fn has_bar(&self) -> bool {
-        let has_controls = self.shows_table().is_some() || matches!(self.content, Content::Pdf(_));
+        let has_controls = self.shows_table().is_some()
+            || self.shows_mermaid().is_some()
+            || matches!(self.content, Content::Pdf(_));
         self.asked.has_bar() || (!self.asked.presenting && has_controls)
     }
 
+    pub(super) fn switch_mermaid_to_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Content::Mermaid(file), Some(stamp)) = (
+            self.content.clone(),
+            self.showing.as_ref().and_then(|showing| showing.stamp),
+        ) else {
+            return false;
+        };
+        let text = self.texts.get(&file.path).map_or_else(
+            || self.mermaid_file.read(cx).source(),
+            |cached| cached.text.clone(),
+        );
+        self.mermaid_mode = MermaidMode::Source;
+        self.content = self.show_text(file, stamp, &text, window, cx);
+        true
+    }
+
     fn toggle_table(&mut self, _: &ToggleTable, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(as_mermaid) = self.shows_mermaid() {
+            let (Content::Mermaid(file) | Content::Code(file), Some(stamp)) = (
+                self.content.clone(),
+                self.showing.as_ref().and_then(|showing| showing.stamp),
+            ) else {
+                return;
+            };
+            let text = self.texts.get(&file.path).map_or_else(
+                || self.mermaid_file.read(cx).source(),
+                |cached| cached.text.clone(),
+            );
+            self.mermaid_mode = if as_mermaid {
+                MermaidMode::Source
+            } else {
+                MermaidMode::Diagram
+            };
+            self.focus_from_view(window, cx);
+            self.content = self.show_text(file, stamp, &text, window, cx);
+            self.apply_find(true, cx);
+            cx.notify();
+            return;
+        }
         let Some(as_table) = self.shows_table() else {
             return cx.propagate();
         };
@@ -1330,6 +1409,7 @@ impl Stage {
             | Content::Image(..)
             | Content::Audio(_)
             | Content::Video(_)
+            | Content::Mermaid(_)
             | Content::Unsupported { .. } => {}
         }
     }

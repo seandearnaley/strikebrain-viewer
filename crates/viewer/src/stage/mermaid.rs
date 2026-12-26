@@ -1,3 +1,7 @@
+mod file_view;
+
+pub(super) use file_view::MermaidFileView;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -43,6 +47,12 @@ const INSPECTOR_MIN_SCALE: f32 = 0.25;
 const INSPECTOR_MAX_SCALE: f32 = 4.0;
 const FITTED_EPSILON: f32 = 0.005;
 const MAX_RASTER_LOGICAL_SIDE: f32 = 2_048.0;
+
+pub(crate) fn is_mermaid_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mmd") || ext.eq_ignore_ascii_case("mermaid"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct WidthKey {

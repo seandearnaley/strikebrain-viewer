@@ -194,6 +194,12 @@ impl Stage {
             && self.asked.folder.is_none()
     }
 
+    fn shows_mermaid_diagram(&self) -> bool {
+        matches!(self.content, Content::Mermaid(_))
+            && self.asked.mode == super::StageMode::File
+            && self.asked.folder.is_none()
+    }
+
     fn is_atlas_active(&self) -> bool {
         self.asked.folder.is_some()
             && self.asked.folder_layout == crate::FolderLayout::Atlas
@@ -212,6 +218,11 @@ impl Stage {
         }
         if self.shows_pdf() {
             self.pdf.update(cx, |pdf, cx| pdf.step_scale(ZOOM_STEP, cx));
+            return;
+        }
+        if self.shows_mermaid_diagram() {
+            self.mermaid_file
+                .update(cx, super::MermaidFileView::zoom_in);
             return;
         }
         if !self.can_zoom_image() {
@@ -240,6 +251,11 @@ impl Stage {
                 .update(cx, |pdf, cx| pdf.step_scale(ZOOM_STEP.recip(), cx));
             return;
         }
+        if self.shows_mermaid_diagram() {
+            self.mermaid_file
+                .update(cx, super::MermaidFileView::zoom_out);
+            return;
+        }
         if !self.can_zoom_image() {
             return;
         }
@@ -263,6 +279,11 @@ impl Stage {
         }
         if self.shows_pdf() {
             self.pdf.update(cx, |pdf, cx| pdf.set_scale(None, cx));
+            return;
+        }
+        if self.shows_mermaid_diagram() {
+            self.mermaid_file
+                .update(cx, super::MermaidFileView::zoom_reset);
             return;
         }
         if !self.can_zoom_image() {
