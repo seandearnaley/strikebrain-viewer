@@ -432,7 +432,11 @@ fn stage_part(
                 (Icons::PanelRightOpen, "Show Related")
             };
             let disabled = !state.can_toggle_related();
-            part.child(command("related-toggle", icon, label, ToggleRelated).disabled(disabled))
+            part.child(
+                command("related-toggle", icon, label, ToggleRelated)
+                    .selected(related_open)
+                    .disabled(disabled),
+            )
         })
         .child(
             command("present", Icons::Play, "Present", StartPresenting)

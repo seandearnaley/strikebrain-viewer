@@ -503,6 +503,8 @@ impl AtlasView {
                             },
                         ))
                         .label("Audition")
+                        .tooltip("Audition audio on hover")
+                        .accessibility_label("Audition audio on hover")
                         .toggled(self.hover_audition)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_hover_audition(cx))),
                 );

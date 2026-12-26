@@ -20,7 +20,8 @@ use crate::keys::{
     FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers,
     Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal,
     SelectFile, ShowAll, StartPresenting, ToggleCheckAutomatically, ToggleFollowFolder,
-    ToggleInspector, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    ToggleInspector, ToggleRelated, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -35,11 +36,29 @@ pub(crate) const REVEAL: &str = if cfg!(target_os = "macos") {
     "Show in File Manager"
 };
 
+pub(crate) const REVEAL_SHORT: &str = if cfg!(target_os = "macos") {
+    "Reveal"
+} else {
+    "Show"
+};
+
+pub(crate) const REVEAL_DIAGNOSTIC_LOG: &str = if cfg!(target_os = "macos") {
+    "Reveal Diagnostic Log"
+} else {
+    "Show Diagnostic Log"
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum FollowMenu {
     #[default]
     Off,
     Active,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MenuPanels {
+    pub(crate) inspector: bool,
+    pub(crate) related: bool,
 }
 
 /// What the menu bar shows of the window's state.
@@ -51,6 +70,7 @@ pub(crate) struct MenuBar {
     pub(crate) following_folder: FollowMenu,
     /// Whether the View menu offers Show Sidebar.
     pub(crate) explorer_hidden: bool,
+    pub(crate) panels: MenuPanels,
     /// Whether Check Automatically is checked.
     pub(crate) check_updates: bool,
     /// Which appearance option is checked in the Appearance submenu.
@@ -122,7 +142,8 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::separator(),
             MenuItem::action("Present", StartPresenting),
             MenuItem::action("Compare Selected", CompareSelected),
-            MenuItem::action("Inspector", ToggleInspector),
+            MenuItem::action("Inspector", ToggleInspector).checked(bar.panels.inspector),
+            MenuItem::action("Related", ToggleRelated).checked(bar.panels.related),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
@@ -235,6 +256,15 @@ mod tests {
             .collect()
     }
 
+    fn view_checked(menus: &[(String, Vec<(String, bool)>)], label: &str) -> bool {
+        menus[3]
+            .1
+            .iter()
+            .find(|(name, _)| name == label)
+            .unwrap_or_else(|| panic!("missing View menu item {label}"))
+            .1
+    }
+
     #[gpui_kit::test]
     fn the_menu_bar_holds_the_app_file_edit_view_go_and_window_menus(cx: &mut TestAppContext) {
         cx.update(|cx| install(MenuBar::default(), cx));
@@ -306,6 +336,7 @@ mod tests {
                 "Present",
                 "Compare Selected",
                 "Inspector",
+                "Related",
                 "-",
                 "Zoom In",
                 "Zoom Out",
@@ -325,16 +356,9 @@ mod tests {
         );
         assert_eq!(items(4), ["Back", "Forward"]);
         assert_eq!(items(5), ["Minimize", "Zoom"]);
-        let view_checked = |menus: &[(String, Vec<(String, bool)>)], label: &str| {
-            menus[3]
-                .1
-                .iter()
-                .find(|(name, _)| name == label)
-                .unwrap_or_else(|| panic!("missing View menu item {label}"))
-                .1
-        };
-        assert!(!view_checked(&bar, "Show Ignored"));
-        assert!(!view_checked(&bar, "Follow Folder"));
+        for label in ["Inspector", "Related", "Show Ignored", "Follow Folder"] {
+            assert!(!view_checked(&bar, label), "{label} starts unchecked");
+        }
         assert!(!bar[0].1[2].1);
     }
 
@@ -344,17 +368,22 @@ mod tests {
             cx.update(|cx| install(bar, cx));
             menus(cx)
         };
+        let shows_panels = MenuBar {
+            panels: super::MenuPanels {
+                inspector: true,
+                related: true,
+            },
+            ..MenuBar::default()
+        };
+        let panels = checked(cx, shows_panels);
+        assert!(view_checked(&panels, "Inspector"), "Inspector is checked");
+        assert!(view_checked(&panels, "Related"), "Related is checked");
         let shows_ignored = MenuBar {
             shows_ignored: true,
             ..MenuBar::default()
         };
         assert!(
-            checked(cx, shows_ignored)[3]
-                .1
-                .iter()
-                .find(|(name, _)| name == "Show Ignored")
-                .expect("Show Ignored item")
-                .1,
+            view_checked(&checked(cx, shows_ignored), "Show Ignored"),
             "Show Ignored is checked"
         );
         let hidden = MenuBar {
@@ -375,12 +404,7 @@ mod tests {
             ..MenuBar::default()
         };
         assert!(
-            checked(cx, following)[3]
-                .1
-                .iter()
-                .find(|(name, _)| name == "Follow Folder")
-                .expect("Follow Folder item")
-                .1,
+            view_checked(&checked(cx, following), "Follow Folder"),
             "Follow Folder is checked"
         );
     }

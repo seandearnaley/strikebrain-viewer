@@ -18,7 +18,7 @@ use gpui_kit::{
 use super::ExplorerPanel;
 use super::storage::Storage;
 use crate::explorer_panel::grouped;
-use crate::menus::REVEAL;
+use crate::menus::{REVEAL, REVEAL_SHORT};
 use crate::search::issues::{IndexIssue, IssueCategory, IssueSeverity, format_issue_report};
 use crate::theme::TABULAR_FIGURES;
 
@@ -528,11 +528,7 @@ fn render_issue_row_actions(
             Button::new(("issue-reveal", index))
                 .xsmall()
                 .ghost()
-                .label(if cfg!(target_os = "macos") {
-                    "Reveal"
-                } else {
-                    "Show"
-                })
+                .label(REVEAL_SHORT)
                 .tooltip(REVEAL)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
         )

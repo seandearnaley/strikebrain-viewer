@@ -687,6 +687,10 @@ impl AppView {
                 menus::FollowMenu::Off
             },
             explorer_hidden: self.explorer_hidden,
+            panels: menus::MenuPanels {
+                inspector: self.state.read(cx).shows_inspector(),
+                related: self.state.read(cx).shows_related(),
+            },
             check_updates: self
                 .updater
                 .as_ref()

@@ -27,7 +27,7 @@ use gpui_kit::{
 
 use super::charts::ClearFilterFn;
 use super::{IndexedFiles, NoFiles, StorageTab, StorageView, file_name, render_no_files};
-use crate::menus::REVEAL;
+use crate::menus::{REVEAL, REVEAL_SHORT};
 use crate::row::file_icon;
 use crate::search::MediaKind;
 use crate::search::diff::is_as_indexed;
@@ -1238,7 +1238,7 @@ fn render_loupe_actions(
                 .compact()
                 .ghost()
                 .icon(Icons::FolderOpen)
-                .when(!is_candidate, |btn| btn.label("Reveal"))
+                .when(!is_candidate, |btn| btn.label(REVEAL_SHORT))
                 .tooltip(REVEAL)
                 .accessibility_label(REVEAL)
                 .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),

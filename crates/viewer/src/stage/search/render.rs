@@ -2416,7 +2416,9 @@ fn render_steer_button(
             this.steer_file_seed(path.clone(), polarity, cx);
         }))
         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+            if !ev.keystroke.modifiers.modified()
+                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+            {
                 cx.stop_propagation();
                 this.steer_file_seed(key_path.clone(), polarity, cx);
             }
@@ -2458,7 +2460,9 @@ fn render_similar_button(
             this.pivot_similar(path.clone(), cx);
         }))
         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+            if !ev.keystroke.modifiers.modified()
+                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+            {
                 cx.stop_propagation();
                 this.pivot_similar(key_path.clone(), cx);
             }
@@ -2515,7 +2519,9 @@ fn render_audition_button(
             this.toggle_audition(Arc::clone(&path), start_ms, cx);
         }))
         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+            if !ev.keystroke.modifiers.modified()
+                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+            {
                 cx.stop_propagation();
                 this.toggle_audition(Arc::clone(&key_path), start_ms, cx);
             }
@@ -2995,6 +3001,7 @@ fn render_search_stack_badge(
     } else {
         format!("Expand stack of {count} similar items").into()
     };
+    let tip = aria.clone();
     h_flex()
         .id(("search-stack-badge", stack_id))
         .test_support()
@@ -3016,6 +3023,7 @@ fn render_search_stack_badge(
         .border_1()
         .border_color(theme.primary.opacity(0.65))
         .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
@@ -3023,7 +3031,9 @@ fn render_search_stack_badge(
             cx.notify();
         }))
         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+            if !ev.keystroke.modifiers.modified()
+                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+            {
                 cx.stop_propagation();
                 this.groups.toggle_stack(stack_id);
                 cx.notify();

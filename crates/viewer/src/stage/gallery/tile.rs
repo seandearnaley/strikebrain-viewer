@@ -16,6 +16,7 @@ use explorer::{Check, Kind};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, IntoElement, KeyDownEvent, MouseButton,
@@ -603,11 +604,13 @@ impl Tile {
         } else {
             AssetIcon::Play
         };
-        let label = if playing {
+        let label: SharedString = if playing {
             format!("Stop {}", self.name)
         } else {
             format!("Play {}", self.name)
-        };
+        }
+        .into();
+        let tip = label.clone();
         let on_audition_key = Rc::clone(&on_audition);
         Some(
             div()
@@ -633,6 +636,7 @@ impl Tile {
                 })
                 .border_1()
                 .border_color(if playing { theme.primary } else { theme.border })
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -642,7 +646,9 @@ impl Tile {
                     on_audition(window, cx);
                 })
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    if !ev.keystroke.modifiers.modified()
+                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                    {
                         cx.stop_propagation();
                         on_audition_key(window, cx);
                     }
@@ -674,6 +680,7 @@ impl Tile {
         } else {
             format!("Expand stack of {} similar items", badge.count).into()
         };
+        let tip = aria.clone();
         let left = if self.audition.is_some() {
             px(36.)
         } else {
@@ -703,13 +710,16 @@ impl Tile {
                 .border_1()
                 .border_color(theme.primary.opacity(0.65))
                 .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     on_toggle(window, cx);
                 })
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    if !ev.keystroke.modifiers.modified()
+                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                    {
                         cx.stop_propagation();
                         on_toggle_key(window, cx);
                     }
