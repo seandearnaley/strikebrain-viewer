@@ -48,16 +48,17 @@ fn the_engine_has_no_ui_dependency() {
     let locked = locked();
     assert!(brings_in_ui(&locked, "viewer"));
 
-    let ui: Vec<_> = locked["explorer"]
-        .iter()
-        .filter(|dependency| brings_in_ui(&locked, dependency))
-        .collect();
-    assert!(
-        ui.is_empty(),
-        "crates/explorer/Cargo.toml lists {ui:?}, which bring in GPUI or a window system. \
-         The engine has no UI: put the code that needs them in crates/viewer, and have the engine \
-         return plain data for it to draw."
-    );
+    for headless in ["explorer", "strikebrain-mermaid"] {
+        let ui: Vec<_> = locked[headless]
+            .iter()
+            .filter(|dependency| brings_in_ui(&locked, dependency))
+            .collect();
+        assert!(
+            ui.is_empty(),
+            "{headless} lists {ui:?}, which bring in GPUI or a window system. \
+             Keep headless crates UI-free and put GPUI adapters in crates/viewer."
+        );
+    }
 }
 
 #[test]

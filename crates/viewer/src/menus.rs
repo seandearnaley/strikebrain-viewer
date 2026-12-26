@@ -176,10 +176,8 @@ pub(crate) fn about(_: &About, cx: &mut App) {
     // waits until that is over.
     cx.defer(move |cx| {
         let shown = window.update(cx, |_, window, cx| {
-            // The only answer is OK; nothing waits for it.
             drop(window.prompt(PromptLevel::Info, APP_NAME, Some(&version), &["OK"], cx));
         });
-        // A window closed meanwhile shows nothing.
         shown.unwrap_or_default();
     });
 }
@@ -207,7 +205,6 @@ pub(crate) fn update_alert(event: &UpdateEvent, window: &mut Window, cx: &mut Ap
             reason.clone(),
         ),
     };
-    // The only answer is OK; nothing waits for it.
     drop(window.prompt(level, &message, Some(&detail), &["OK"], cx));
 }
 
