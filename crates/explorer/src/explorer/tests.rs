@@ -858,3 +858,34 @@ fn hidden_paths_hide_subtrees_from_rows_siblings_and_counts_and_restore_cleanly(
         ["sub", "sub/nested.txt", "a.txt", "b.txt", "c.txt"]
     );
 }
+
+#[test]
+fn hidden_paths_survive_adding_and_removing_other_top_level_folders() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let root_a = crate::canonical(dir_a.path()).unwrap();
+    let root_b = crate::canonical(dir_b.path()).unwrap();
+    std::fs::write(root_a.join("keep.txt"), "k").unwrap();
+    std::fs::write(root_a.join("deleting.txt"), "d").unwrap();
+    std::fs::write(root_b.join("other.txt"), "o").unwrap();
+
+    let tree_a = crate::scan(&root_a, crate::ScanOptions::default(), &false.into()).unwrap();
+    let tree_b = crate::scan(&root_b, crate::ScanOptions::default(), &false.into()).unwrap();
+    let mut e = Explorer::empty();
+    let _ = e.add_folder(&tree_a, 0, None).unwrap();
+    let _ = e.add_folder(&tree_b, 1, None).unwrap();
+    e.expand_all();
+
+    let deleting = root_a.join("deleting.txt");
+    assert!(e.set_hidden_paths(std::slice::from_ref(&deleting)));
+    assert_eq!(e.visible_file_count(), 2);
+
+    let tree = Arc::clone(e.tree());
+    let top_b = tree.folder_at(&root_b).unwrap();
+    let _ = e.remove_folder(top_b, None);
+    assert!(e.has_hidden());
+    let del_id = e.tree().find_abs(&deleting).unwrap();
+    assert!(e.is_hidden(del_id));
+    assert_eq!(e.visible_file_count(), 1);
+    assert!(e.row_of(del_id).is_none());
+}

@@ -403,8 +403,14 @@ impl StorageView {
             duplicates.selected_candidate = 1;
         }
         duplicates.selected_group = found.unwrap_or_default();
+        if !self.applied_deleted.is_empty() {
+            duplicates.prune_paths(&self.applied_deleted);
+        }
         if self.tab == StorageTab::Duplicates {
-            self.focused_index = self.focused_index.and(found);
+            self.focused_index = self
+                .focused_index
+                .and(found)
+                .filter(|&ix| ix < self.duplicates.groups.len());
         }
     }
 
@@ -1611,5 +1617,34 @@ mod tests {
         state.hardlink_redundant = found.hardlink_redundant;
         assert_eq!(state.summary(explorer::SizeMetric::Allocated).2, 0);
         assert_eq!(state.summary(explorer::SizeMetric::Logical).2, 8192);
+    }
+
+    #[gpui_kit::test]
+    fn arriving_duplicate_results_exclude_optimistically_deleted_paths(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(
+            cx,
+            &[
+                ("shot_0.png", along(0, 1, 1.0)),
+                ("shot_1.jpg", along(0, 1, 0.99)),
+                ("wave_0.png", along(2, 3, 1.0)),
+                ("wave_1.jpg", along(2, 3, 0.99)),
+            ],
+        );
+        let shot_1 = dashboard.files.root.join("shot_1.jpg");
+        let _op_id = dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![shot_1.clone()], crate::state::DeleteVerb::Trash, cx)
+        });
+        dashboard.click_tab(cx, 3);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 1);
+            assert!(
+                storage
+                    .duplicates
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.members)
+                    .all(|m| m.path != shot_1)
+            );
+        });
     }
 }

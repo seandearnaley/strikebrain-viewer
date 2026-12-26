@@ -454,6 +454,12 @@ pub struct TopFile {
     native_rel_path: Option<Box<Path>>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct GroupData {
+    kinds: KindBuckets,
+    extensions: Vec<ExtensionStat>,
+}
+
 /// Complete or partial disk usage snapshot of one root directory (or single file).
 #[derive(Clone, Debug)]
 pub struct StorageReport {
@@ -461,8 +467,8 @@ pub struct StorageReport {
     nodes: Vec<StorageNode>,
     native_names: Vec<(StorageId, Box<OsStr>)>,
     child_ids: Vec<StorageId>,
-    /// What each `[N Files]` group holds by kind, in id order.
-    groups: Vec<(StorageId, Box<KindBuckets>)>,
+    /// What each `[N Files]` group holds by kind and extension, in id order.
+    groups: Vec<(StorageId, Box<GroupData>)>,
     extensions: Vec<ExtensionStat>,
     top_allocated: Vec<TopFile>,
     top_logical: Vec<TopFile>,
@@ -653,14 +659,22 @@ impl StorageReport {
             return None;
         }
         let mut ext_deltas = folded.ext_deltas;
+        let mut group_ext_removals: Vec<&ExtensionStat> = Vec::new();
         for (ix, node) in self.nodes.iter().enumerate() {
-            if removed_mask[ix] && node.kind == StorageKind::File {
+            if !removed_mask[ix] {
+                continue;
+            }
+            if node.kind == StorageKind::File {
                 ext_deltas.push((ext_of(&node.name), node.flags.bucket(), node.size));
+            } else if node.kind == StorageKind::FileGroup
+                && let Ok(at) = self.groups.binary_search_by_key(&node.id, |(id, _)| *id)
+            {
+                group_ext_removals.extend(self.groups[at].1.extensions.iter());
             }
         }
 
         let compacted = self.compact_after_prune(&removed_mask, &folded.group_delta);
-        let extensions = prune_extensions(&self.extensions, ext_deltas);
+        let extensions = prune_extensions(&self.extensions, ext_deltas, &group_ext_removals);
         let filter_top = |list: &[TopFile]| -> Vec<TopFile> {
             list.iter()
                 .filter(|tf| !matches_removed(&self.top_file_path(tf)))
@@ -722,25 +736,40 @@ impl StorageReport {
         let mut ext_deltas: Vec<ExtDelta> = Vec::new();
         let mut seen_folded: HashSet<PathBuf> = HashSet::new();
         let mut any_change = false;
-        for tf in self.top_allocated.iter().chain(&self.top_logical) {
+        let all_tops = self
+            .top_allocated
+            .iter()
+            .chain(&self.top_logical)
+            .chain(self.top_allocated_by_kind.iter().flatten())
+            .chain(self.top_logical_by_kind.iter().flatten())
+            .chain(self.top_allocated_by_bucket.iter().flatten())
+            .chain(self.top_logical_by_bucket.iter().flatten());
+        for tf in all_tops {
             let abs = self.top_file_path(tf);
             if !matches_removed(&abs) {
                 continue;
             }
             any_change = true;
             if self.node_for_abs(&abs).is_none() && seen_folded.insert(abs.clone()) {
+                let Some(parent_id) = abs.parent().and_then(|p| self.node_for_abs(p)) else {
+                    continue;
+                };
+                if removed_mask[parent_id.index()] {
+                    continue;
+                }
                 let bucket = tf.flags.bucket();
                 ext_deltas.push((Arc::clone(&tf.ext), bucket, tf.size));
-                if let Some(parent_id) = abs.parent().and_then(|p| self.node_for_abs(p))
-                    && !removed_mask[parent_id.index()]
-                    && let Some(&group_id) = self
-                        .children(parent_id)
-                        .iter()
-                        .find(|&&cid| self.node(cid).kind == StorageKind::FileGroup)
+                if let Some(&group_id) = self
+                    .children(parent_id)
+                    .iter()
+                    .find(|&&cid| self.node(cid).kind == StorageKind::FileGroup)
                 {
                     let entry = group_delta.entry(group_id).or_default();
                     entry.buckets.add(bucket, tf.size);
                     entry.kinds.add(kind_slot_for_ext(&tf.ext), bucket, tf.size);
+                    entry
+                        .ext_deltas
+                        .push((Arc::clone(&tf.ext), bucket, tf.size));
                     entry.files += 1;
                 }
             }
@@ -770,7 +799,7 @@ impl StorageReport {
         let mut old_to_new: Vec<Option<StorageId>> = vec![None; self.nodes.len()];
         let mut new_nodes: Vec<StorageNode> = Vec::with_capacity(self.nodes.len());
         let mut new_native_names: Vec<(StorageId, Box<OsStr>)> = Vec::new();
-        let mut new_groups: Vec<(StorageId, Box<KindBuckets>)> = Vec::new();
+        let mut new_groups: Vec<(StorageId, Box<GroupData>)> = Vec::new();
 
         for (ix, old) in self.nodes.iter().enumerate() {
             if removed_mask[ix] {
@@ -826,7 +855,7 @@ impl StorageReport {
         new_id: StorageId,
         node: &mut StorageNode,
         group_delta: &HashMap<StorageId, GroupDelta>,
-        new_groups: &mut Vec<(StorageId, Box<KindBuckets>)>,
+        new_groups: &mut Vec<(StorageId, Box<GroupData>)>,
     ) -> bool {
         if let Some(delta) = group_delta.get(&old_id) {
             node.files = node.files.saturating_sub(delta.files);
@@ -841,11 +870,12 @@ impl StorageReport {
                 count => Arc::from(format!("[{count} Files]")),
             };
             if let Ok(at) = self.groups.binary_search_by_key(&old_id, |(id, _)| *id) {
-                let mut kb = *self.groups[at].1;
+                let mut data = (*self.groups[at].1).clone();
                 for slot in 0..KIND_SLOTS {
-                    kb.0[slot].sub_assign(delta.kinds.0[slot]);
+                    data.kinds.0[slot].sub_assign(delta.kinds.0[slot]);
                 }
-                new_groups.push((new_id, Box::new(kb)));
+                data.extensions = prune_extensions(&data.extensions, delta.ext_deltas.clone(), &[]);
+                new_groups.push((new_id, Box::new(data)));
             }
         } else if let Ok(at) = self.groups.binary_search_by_key(&old_id, |(id, _)| *id) {
             new_groups.push((new_id, self.groups[at].1.clone()));
@@ -860,6 +890,7 @@ type ExtDelta = (Arc<str>, HiddenBucket, SizePair);
 struct GroupDelta {
     buckets: StorageBuckets,
     kinds: KindBuckets,
+    ext_deltas: Vec<ExtDelta>,
     files: u64,
 }
 
@@ -873,7 +904,7 @@ struct CompactedNodes {
     nodes: Vec<StorageNode>,
     native_names: Vec<(StorageId, Box<OsStr>)>,
     child_ids: Vec<StorageId>,
-    groups: Vec<(StorageId, Box<KindBuckets>)>,
+    groups: Vec<(StorageId, Box<GroupData>)>,
     unreadable_count: u64,
 }
 
@@ -911,9 +942,10 @@ fn rollup_pruned_nodes(nodes: &mut [StorageNode], child_ids: &[StorageId]) -> u6
 fn prune_extensions(
     extensions: &[ExtensionStat],
     ext_deltas: Vec<(Arc<str>, HiddenBucket, SizePair)>,
+    group_ext_removals: &[&ExtensionStat],
 ) -> Vec<ExtensionStat> {
     let mut out = extensions.to_vec();
-    if ext_deltas.is_empty() {
+    if ext_deltas.is_empty() && group_ext_removals.is_empty() {
         return out;
     }
     let ext_index: HashMap<Arc<str>, usize> = out
@@ -929,6 +961,17 @@ fn prune_extensions(
             stat.files = stat.files.saturating_sub(1);
             let bi = bucket.index();
             stat.bucket_files[bi] = stat.bucket_files[bi].saturating_sub(1);
+        }
+    }
+    for removed in group_ext_removals {
+        if let Some(&idx) = ext_index.get(&removed.ext) {
+            let stat = &mut out[idx];
+            stat.size.sub_assign(removed.size);
+            stat.buckets.sub_assign(removed.buckets);
+            stat.files = stat.files.saturating_sub(removed.files);
+            for (dst_c, src_c) in stat.bucket_files.iter_mut().zip(removed.bucket_files) {
+                *dst_c = dst_c.saturating_sub(src_c);
+            }
         }
     }
     out.retain(|stat| stat.files > 0 || stat.size.logical > 0 || stat.size.allocated > 0);
@@ -1427,6 +1470,7 @@ struct Remainder {
     count: u64,
     buckets: StorageBuckets,
     kinds: Box<KindBuckets>,
+    extensions: HashMap<Arc<str>, ExtensionStat>,
 }
 
 impl DirData {
@@ -2079,6 +2123,28 @@ impl DirectTracker {
         remainder.count += 1;
         remainder.buckets.add(bucket, file.size);
         remainder.kinds.add(file.kind_slot, bucket, file.size);
+        let ext = ext_of(&file.name);
+        if let Some(stat) = remainder.extensions.get_mut(&ext) {
+            stat.size.add_assign(file.size);
+            stat.buckets.add(bucket, file.size);
+            stat.files += 1;
+            stat.bucket_files[bucket.index()] += 1;
+        } else {
+            let mut buckets = StorageBuckets::default();
+            buckets.add(bucket, file.size);
+            let mut bucket_files = [0_u64; 4];
+            bucket_files[bucket.index()] = 1;
+            remainder.extensions.insert(
+                Arc::clone(&ext),
+                ExtensionStat {
+                    ext,
+                    size: file.size,
+                    buckets,
+                    files: 1,
+                    bucket_files,
+                },
+            );
+        }
     }
 }
 
@@ -2259,7 +2325,7 @@ struct Emitted {
     nodes: Vec<StorageNode>,
     native_names: Vec<(StorageId, Box<OsStr>)>,
     child_ids: Vec<StorageId>,
-    groups: Vec<(StorageId, Box<KindBuckets>)>,
+    groups: Vec<(StorageId, Box<GroupData>)>,
 }
 
 fn emit_nodes(
@@ -2351,7 +2417,13 @@ fn emit_direct_files(
         };
         let id = out.push(node)?;
         out.child_ids.push(id);
-        out.groups.push((id, rest.kinds));
+        out.groups.push((
+            id,
+            Box::new(GroupData {
+                kinds: *rest.kinds,
+                extensions: rest.extensions.into_values().collect(),
+            }),
+        ));
     }
     Ok(())
 }
@@ -3435,5 +3507,40 @@ mod tests {
                 .iter()
                 .all(|tf| pruned.top_file_path(tf) != folded)
         );
+    }
+
+    #[test]
+    fn without_paths_subtracts_all_folded_file_group_extensions_when_deleting_large_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::canonical(dir.path()).unwrap();
+        let bulk = root.join("bulk");
+        fs::create_dir(&bulk).unwrap();
+        fs::write(root.join("keep.txt"), vec![b'k'; 64]).unwrap();
+        let bulk_files = MAX_DIRECT_FILES + 120;
+        for i in 0..bulk_files {
+            fs::write(
+                bulk.join(format!("item_{i:03}.log")),
+                vec![b'l'; 10 + (i % 5)],
+            )
+            .unwrap();
+        }
+        let report = scan_storage(&root, &AtomicBool::new(false), None).unwrap();
+        let log_before = report
+            .extensions
+            .iter()
+            .find(|s| s.ext.as_ref() == "log")
+            .unwrap();
+        assert_eq!(log_before.files, bulk_files as u64);
+
+        let pruned = report.without_paths(std::slice::from_ref(&bulk)).unwrap();
+        assert_eq!(pruned.node(StorageId::ROOT).files, 1);
+        assert!(pruned.extensions.iter().all(|s| s.ext.as_ref() != "log"));
+        let txt = pruned
+            .extensions
+            .iter()
+            .find(|s| s.ext.as_ref() == "txt")
+            .unwrap();
+        assert_eq!(txt.files, 1);
+        assert_eq!(txt.size.logical, 64);
     }
 }

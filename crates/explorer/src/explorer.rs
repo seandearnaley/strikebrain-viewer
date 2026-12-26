@@ -534,7 +534,20 @@ impl Explorer {
         let visibility = filter(&tree, &Query::parse(text), *kind);
         self.order = DisplayOrder::new(&tree, self.sort);
         self.forget_gallery();
-        if self.hidden.take().is_some() {
+        if let Some((old_bits, _)) = self.hidden.take() {
+            let mut carried = map.carry(&old_bits, n);
+            let carried_dirs: Vec<usize> = carried
+                .ones()
+                .filter(|&ix| !tree.is_file(NodeId::from_index(ix)))
+                .collect();
+            for ix in carried_dirs {
+                carried.insert_range(tree.subtree(NodeId::from_index(ix)));
+            }
+            if carried.count_ones(..) > 0 {
+                self.selection.difference_with(&carried);
+                let ranks = hidden_ranks(&tree, &visibility, &carried);
+                self.hidden = Some((carried, ranks));
+            }
             self.hidden_stamp = self.hidden_stamp.wrapping_add(1);
         }
         self.tree = tree;

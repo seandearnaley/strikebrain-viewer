@@ -217,7 +217,7 @@ impl StorageReport {
             .binary_search_by_key(&group.id, |(id, _)| *id)
             .map_or_else(
                 |_| StorageBuckets::default(),
-                |at| self.groups[at].1.of(kind),
+                |at| self.groups[at].1.kinds.of(kind),
             )
     }
 
