@@ -26,7 +26,7 @@ An identifier such as FILE-4 names a fault that was found and fixed; the row in 
 
 ## Faults found, by impact
 
-71 faults were confirmed and fixed. 96 of the 100 tests that came with the fixes were seen to fail before them. Of the other four, `a_pane_still_loading_when_its_folder_changes_loads_once_more`, `an_update_that_restarts_the_app_waits_and_no_other_does` and `a_file_its_folder_folds_away_keeps_its_bucket` fail when the fix is taken out, and `a_closed_quick_window_leaves_no_player_behind` guards a leak that was not reproduced.
+71 faults were confirmed and fixed. 97 of the 101 tests that came with the fixes were seen to fail before them. Of the other four, `a_pane_still_loading_when_its_folder_changes_loads_once_more`, `an_update_that_restarts_the_app_waits_and_no_other_does` and `a_file_its_folder_folds_away_keeps_its_bucket` fail when the fix is taken out, and `a_closed_quick_window_leaves_no_player_behind` guards a leak that was not reproduced.
 
 Numbers follow the audit's notes. One that is missing was the same fault seen from another subsystem. The fixes were then reviewed in their turn; where that found a gap in one, the test that closed it is in the row of the fault. The last column is the Linear issue that groups the fault with the ones fixed beside it.
 
@@ -39,7 +39,7 @@ Numbers follow the audit's notes. One that is missing was the same fault seen fr
 | UPDATE-3 | Opening a file in a quick window made its reading of the saved state this copy's base, so the next save undid what another copy had saved. | A quick window only looks (`peek`) | `opening_a_quick_window_does_not_undo_what_another_copy_saved` | STR-197 |
 | UPDATE-1 | An update staged by one copy waited while another copy updated the app further; installing it then put the older version back. | An offer never replaces an app that has reached it | `an_offer_never_replaces_an_app_updated_to_it_or_past_it_meanwhile` | STR-197 |
 | UPDATE-2 | Two copies staging updates at once removed each other's folders. | The staging folder's lock is checked to be the one on disk | `copies_that_stage_at_once_never_take_each_others_folders` | STR-197 |
-| SEARCH-5 | A concept's training was dropped by a scan or another search, or wrote an old copy over a newer example or name; a deleted concept came back. | Lessons queue, and each starts from what is saved | `a_concept_learns_every_example_whatever_happens_meanwhile`, `a_concept_deleted_while_it_learns_stays_deleted`, `an_example_that_cannot_be_learned_is_told_of_whatever_the_next_does`, `a_concept_learned_after_the_person_typed_on_does_not_take_over` | STR-203 |
+| SEARCH-5 | A concept's training was dropped by a scan or another search, or wrote an old copy over a newer example or name; a deleted concept came back. | Lessons queue, and each starts from what is saved | `a_concept_learns_every_example_whatever_happens_meanwhile`, `a_concept_deleted_while_it_learns_stays_deleted`, `an_example_that_cannot_be_learned_is_told_of_whatever_the_next_does`, `a_concept_learned_after_the_person_typed_on_does_not_take_over`, `a_concept_that_fails_after_the_person_typed_on_is_told_of_where_it_was_asked` | STR-203 |
 | EXP-3 | Removing a folder that was still being read also dropped the open folders that waited inside it, with their saved views. | They are opened on their own | `removing_a_slow_folder_keeps_a_folder_that_waits_inside_it` | STR-199 |
 | FILE-5 | Trash Redundant took every copy if the one to keep was trashed while the others were being compared. | A copy on its way out keeps nothing | `no_copy_is_trashed_once_its_keeper_is_on_its_way_out` | STR-198 |
 | FILE-2 | Moving an item up over a folder of its own name, with Replace, trashed the folder that held the item, and then failed. | It is refused before anything moves | `replace_never_trashes_the_folder_that_holds_the_source` | STR-196 |
@@ -1080,7 +1080,7 @@ Where: `Lesson`, `Searched`, `to_learn`, `training`, `unlearned`, `learn_next`; 
 | Waiting, Learning | the concept is deleted | dropped |
 | Open | typing, pasting an example, Esc | an ordinary search (SEARCH-6) |
 
-Invariants: every example ends in the saved concept or in an error, whatever happens meanwhile, and a deleted concept stays deleted (SEARCH-5).
+Invariants: every example ends in the saved concept or in an error, whatever happens meanwhile; the error shows with the search it was asked from, and with no other; and a deleted concept stays deleted (SEARCH-5).
 
 ### Search in the history
 

@@ -896,8 +896,13 @@ impl StageSearch {
         self.learn_next(cx);
     }
 
-    fn not_learned(&mut self, why: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.unlearned = Some((self.searched(cx), why.into()));
+    fn not_learned(
+        &mut self,
+        about: Searched,
+        why: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.unlearned = Some((about, why.into()));
         cx.notify();
     }
 
@@ -949,7 +954,7 @@ impl StageSearch {
             };
             match self.lesson_as_saved_now(lesson, cx) {
                 Some(concept) if concept.positives.is_empty() => {
-                    self.not_learned(LAST_EXAMPLE, cx);
+                    self.not_learned(about, LAST_EXAMPLE, cx);
                 }
                 Some(concept) => break (example, concept, about),
                 None => {}
@@ -981,7 +986,7 @@ impl StageSearch {
                 .await;
             drop(this.update(cx, |this, cx| {
                 this.training = None;
-                this.learned(outcome, concept, &about, cx);
+                this.learned(outcome, concept, about, cx);
                 this.learn_next(cx);
                 cx.notify();
             }));
@@ -993,21 +998,21 @@ impl StageSearch {
         &mut self,
         outcome: anyhow::Result<search::concepts::TrainOutcome>,
         concept: SavedConcept,
-        about: &Searched,
+        about: Searched,
         cx: &mut Context<Self>,
     ) {
         let trained = match outcome {
             Ok(search::concepts::TrainOutcome::Trained(trained)) => trained,
             Ok(search::concepts::TrainOutcome::MissingExamples) => {
-                return self.not_learned(MISSING_EXAMPLES, cx);
+                return self.not_learned(about, MISSING_EXAMPLES, cx);
             }
             Ok(search::concepts::TrainOutcome::NotIndexed) => {
-                return self.not_learned(NOT_INDEXED, cx);
+                return self.not_learned(about, NOT_INDEXED, cx);
             }
-            Err(error) => return self.not_learned(error.to_string(), cx),
+            Err(error) => return self.not_learned(about, error.to_string(), cx),
         };
         let seeds = examples_as_seeds(&concept);
-        let still_shown = self.searched(cx) == *about;
+        let still_shown = self.searched(cx) == about;
         let concept = SavedConcept {
             weights: trained.weights,
             bias: trained.bias,
@@ -3492,6 +3497,7 @@ mod tests {
             assert!(s.job.is_none(), "names and words are found meanwhile");
             assert!(!s.visible.is_empty() && !s.is_searching());
         });
+        cx.executor().allow_parking();
         search.update(cx, |s, cx| {
             s.handle_index_event(&model_state(SearchHold::Free), cx);
             assert!(s.job.is_some(), "then the meaning too");
@@ -3589,6 +3595,31 @@ mod tests {
         assert_eq!(trained.label(cx, "search-concept-chip"), None);
         let shown = trained.search.read_with(cx, |s, _| s.results.query.clone());
         assert_eq!(shown.text, "neg");
+    }
+
+    #[gpui_kit::test]
+    fn a_concept_that_fails_after_the_person_typed_on_is_told_of_where_it_was_asked(
+        cx: &mut TestAppContext,
+    ) {
+        let trained = Trained::open(cx);
+        std::fs::write(trained.files.root.join("unindexed.txt"), "x").unwrap();
+        trained.similar_to(cx, &["unindexed.txt"]);
+        let asked = trained.search.read_with(cx, super::StageSearch::recipe);
+        cx.update_window(trained.handle, |_, w, cx| {
+            trained.search.update(cx, |s, cx| {
+                s.save_current_concept(cx);
+                s.set_query_for_test("neg", w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(trained.said(cx), None, "another search");
+        cx.update_window(trained.handle, |_, w, cx| {
+            trained.search.update(cx, |s, cx| s.restore(asked, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(trained.said(cx).as_deref(), Some(super::NOT_INDEXED));
     }
 
     #[gpui_kit::test]
