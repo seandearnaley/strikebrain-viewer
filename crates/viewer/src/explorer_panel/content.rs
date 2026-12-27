@@ -8,7 +8,7 @@ mod storage;
 pub(in crate::explorer_panel) use library::ActivityBar;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use futures::StreamExt as _;
@@ -34,6 +34,21 @@ impl DownloadKind {
     const fn is_repair(self) -> bool {
         match self {
             Self::Core { repair, .. } | Self::Media { repair, .. } => repair,
+        }
+    }
+
+    const fn installs(self, is_media: bool) -> bool {
+        match self {
+            Self::Core { include_media, .. } => include_media || !is_media,
+            Self::Media { .. } => is_media,
+        }
+    }
+
+    fn takes_over(self, stopped: Self) -> bool {
+        match (self, stopped) {
+            (Self::Core { profile, .. }, Self::Core { profile: other, .. })
+            | (Self::Media { profile, .. }, Self::Media { profile: other, .. }) => profile == other,
+            _ => false,
         }
     }
 
@@ -170,12 +185,34 @@ pub(crate) enum IndexEvent {
         media_installed: bool,
         downloading_media: bool,
         downloading: Option<ModelDownloadState>,
+        hold: SearchHold,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SearchHold {
+    #[default]
+    Free,
+    WithoutModel,
+    Stopped,
 }
 
 struct DownloadJob {
     kind: DownloadKind,
     stop: Arc<AtomicBool>,
+    done: Arc<WorkerDone>,
+    replaces_files: bool,
+}
+
+impl DownloadJob {
+    fn new(kind: DownloadKind) -> Self {
+        Self {
+            kind,
+            stop: Arc::default(),
+            done: Arc::default(),
+            replaces_files: kind.is_repair(),
+        }
+    }
 }
 
 impl Drop for DownloadJob {
@@ -193,6 +230,7 @@ pub(super) struct Content {
     issues_severity_filter: Option<search::issues::IssueSeverity>,
     issues_category_filter: Option<search::issues::IssueCategory>,
     settings_generation: u64,
+    settings_changes: Arc<AtomicU64>,
     store: Option<PathBuf>,
     thumbnail_cache_dir: Option<PathBuf>,
     search_settings: SearchSettings,
@@ -201,10 +239,11 @@ pub(super) struct Content {
     media_installed: bool,
     download: Option<DownloadJob>,
     download_generation: u64,
+    stopping_downloads: Vec<(DownloadKind, Arc<WorkerDone>)>,
     download_state: Option<ModelDownloadState>,
     /// What `download_state` is about: kept after a failure, which it names.
     download_kind: Option<DownloadKind>,
-    verify_cancel: Option<Arc<AtomicBool>>,
+    checks: storage::FileChecks,
     search_listening: bool,
 }
 
@@ -233,6 +272,7 @@ impl Content {
             issues_severity_filter: None,
             issues_category_filter: None,
             settings_generation: 0,
+            settings_changes: Arc::default(),
             store,
             thumbnail_cache_dir: session.thumbnail_cache_dir.clone(),
             search_settings,
@@ -241,9 +281,10 @@ impl Content {
             media_installed: false,
             download: None,
             download_generation: 0,
+            stopping_downloads: Vec::new(),
             download_state: None,
             download_kind: None,
-            verify_cancel: None,
+            checks: storage::FileChecks::default(),
             search_listening: false,
         };
         content.read_installed();
@@ -256,18 +297,10 @@ impl Content {
         self.media_installed = store.is_some_and(|dir| search::media_installed(dir, profile));
     }
 
-    pub(super) fn stop_verify(&mut self) {
-        if let Some(cancel) = self.verify_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        if let Some(settings) = &mut self.settings {
-            settings.forget_verifying();
-        }
-    }
-
-    fn begin_download(&mut self, kind: DownloadKind, stop: Arc<AtomicBool>) {
+    fn begin_download(&mut self, job: DownloadJob) {
+        let kind = job.kind;
         self.download_generation += 1;
-        self.download = Some(DownloadJob { kind, stop });
+        self.download = Some(job);
         self.download_kind = Some(kind);
         self.download_state = Some(ModelDownloadState::Progress {
             bytes: 0,
@@ -281,16 +314,26 @@ impl Content {
     }
 
     fn is_repairing(&self) -> bool {
-        self.download
-            .as_ref()
-            .is_some_and(|job| job.kind.is_repair())
+        self.download.as_ref().is_some_and(|job| job.replaces_files)
     }
 
     pub(super) fn stop_download(&mut self) {
         self.download_generation += 1;
-        self.download = None;
+        if let Some(job) = self.download.take() {
+            self.stopping_downloads
+                .push((job.kind, Arc::clone(&job.done)));
+        }
         self.download_state = None;
         self.download_kind = None;
+    }
+
+    fn downloads_in_the_way_of(&mut self, next: Option<DownloadKind>) -> Vec<Arc<WorkerDone>> {
+        self.stopping_downloads.retain(|(_, done)| !done.is_done());
+        self.stopping_downloads
+            .iter()
+            .filter(|(kind, _)| !next.is_some_and(|next| next.takes_over(*kind)))
+            .map(|(_, done)| Arc::clone(done))
+            .collect()
     }
 
     fn downloads_media(&self) -> bool {
@@ -453,16 +496,24 @@ impl ExplorerPanel {
             return;
         };
         let barrier = Self::stop_search(cx);
-        if kind.is_repair() {
+        let mut job = DownloadJob::new(kind);
+        if let DownloadKind::Media { profile, .. } = kind {
+            job.replaces_files |= search::media_status(&store, profile) == ModelStatus::Damaged;
+        }
+        if job.replaces_files {
             self.content.library.stop_before(&barrier);
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&stop);
+        for done in self.content.downloads_in_the_way_of(Some(kind)) {
+            barrier.register(done);
+        }
+        let cancel = Arc::clone(&job.stop);
+        let done = DoneGuard(Arc::clone(&job.done));
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let updates = tx.clone();
         let spawn_result = std::thread::Builder::new()
             .name("model-download".into())
             .spawn(move || {
+                let _done = done;
                 barrier.wait_all();
                 let outcome = match kind {
                     DownloadKind::Core {
@@ -500,7 +551,7 @@ impl ExplorerPanel {
             cx.notify();
             return;
         }
-        self.content.begin_download(kind, stop);
+        self.content.begin_download(job);
         let generation = self.content.download_generation;
         self.emit_model_state(cx);
         cx.notify();
@@ -547,10 +598,22 @@ impl ExplorerPanel {
         message: Result<Option<DownloadEvent>, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.content.download_generation != generation {
-            return;
-        }
+        let late = self.content.download_generation != generation;
         match message {
+            Ok(None) => {
+                let kind = self.content.download_kind.filter(|_| !late);
+                for is_media in [false, true] {
+                    if kind.is_none_or(|kind| kind.installs(is_media)) {
+                        self.content.checks.forget(is_media);
+                    }
+                }
+                if !late {
+                    self.content.stop_download();
+                }
+                self.requeue_library_for_settings();
+                self.download_ended(cx);
+            }
+            _ if late => return,
             Ok(Some(event)) => {
                 if let Some(ModelDownloadState::Progress { bytes, status, .. }) =
                     &mut self.content.download_state
@@ -564,11 +627,6 @@ impl ExplorerPanel {
                     }
                 }
             }
-            Ok(None) => {
-                self.content.stop_download();
-                self.requeue_library_for_settings();
-                self.download_ended(cx);
-            }
             Err(error) => {
                 self.content.download = None;
                 self.content.download_state = Some(ModelDownloadState::Error(error));
@@ -579,6 +637,16 @@ impl ExplorerPanel {
         cx.notify();
     }
 
+    fn search_hold(&self) -> SearchHold {
+        if self.content.library.is_removing() {
+            SearchHold::Stopped
+        } else if self.content.is_repairing() {
+            SearchHold::WithoutModel
+        } else {
+            SearchHold::Free
+        }
+    }
+
     pub(super) fn emit_model_state(&self, cx: &mut Context<Self>) {
         cx.emit(IndexEvent::ModelState {
             settings: self.content.search_settings,
@@ -586,6 +654,7 @@ impl ExplorerPanel {
             media_installed: self.content.media_installed,
             downloading_media: self.content.downloads_media(),
             downloading: self.content.download_state.clone(),
+            hold: self.search_hold(),
         });
     }
 
@@ -718,6 +787,24 @@ mod tests {
             lock
         }
 
+        pub(super) fn stalled_download(&self, cx: &mut TestAppContext, kind: DownloadKind) {
+            let job = DownloadJob::new(kind);
+            let (stop, done) = (Arc::clone(&job.stop), DoneGuard(Arc::clone(&job.done)));
+            let lock = self.refuse_installs_while_held(cx);
+            std::thread::spawn(move || {
+                let _done = done;
+                let (_never, stalled) = mpsc::channel::<()>();
+                let slice = std::time::Duration::from_millis(50);
+                while !stop.load(Ordering::Relaxed) {
+                    let _timed_out = stalled.recv_timeout(slice);
+                }
+                let _timed_out = stalled.recv_timeout(slice * 4);
+                drop(lock);
+            });
+            self.panel
+                .update(cx, |panel, _| panel.content.begin_download(job));
+        }
+
         pub(super) fn render(&self, cx: &mut TestAppContext) {
             cx.update_window(self.handle, |_, window, cx| window.render_frame(cx))
                 .unwrap();
@@ -725,8 +812,9 @@ mod tests {
     }
 
     pub(super) fn download_nothing(panel: &mut ExplorerPanel, kind: DownloadKind) {
-        let stop = Arc::new(AtomicBool::new(false));
-        panel.content.begin_download(kind, stop);
+        let job = DownloadJob::new(kind);
+        job.done.mark_done();
+        panel.content.begin_download(job);
     }
 
     pub(super) const MEDIA: DownloadKind = DownloadKind::Media {
@@ -780,6 +868,31 @@ mod tests {
             assert!(panel.content.download.is_some());
             panel.storage_operation(Some(storage::Remove::MediaPartial), cx);
             assert!(panel.content.download.is_none(), "its own file goes");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn another_download_waits_for_the_one_that_was_cancelled(cx: &mut TestAppContext) {
+        let app = Opened::downloading(cx, MEDIA);
+        app.panel.update(cx, |panel, _| {
+            let content = &mut panel.content;
+            let stalled = Arc::new(WorkerDone::default());
+            content.download.as_mut().unwrap().done = Arc::clone(&stalled);
+            content.stop_download();
+            assert_eq!(
+                content.downloads_in_the_way_of(Some(MODEL_AND_MEDIA)).len(),
+                1
+            );
+            assert_eq!(
+                content.downloads_in_the_way_of(Some(MEDIA)).len(),
+                0,
+                "the same file is taken over where it stopped"
+            );
+            stalled.mark_done();
+            assert_eq!(
+                content.downloads_in_the_way_of(Some(MODEL_AND_MEDIA)).len(),
+                0
+            );
         });
     }
 

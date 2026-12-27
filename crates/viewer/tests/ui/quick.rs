@@ -29,6 +29,46 @@ fn open_quick(
 }
 
 #[gpui_kit::test]
+fn a_window_on_its_way_to_the_full_one_never_quits_the_app(cx: &mut TestAppContext) {
+    let dir = folder(&[("poem.txt", "Body text.")]);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        viewer::init(cx);
+    });
+    let asked = Rc::new(RefCell::new(0));
+    let count = Rc::clone(&asked);
+    let to_full = OpenFullCallback::new(move |_, _, _| *count.borrow_mut() += 1);
+    let path = dir.path().join("poem.txt");
+    let opening =
+        cx.update(|cx| open_quick_window(path, None, AudioOutput::Silent, true, Some(to_full), cx));
+    let (handle, _) = finish_open(cx, opening).expect("open quick window");
+    cx.run_until_parked();
+    let closes_alone = |cx: &mut TestAppContext| {
+        gpui_kit::VisualTestContext::from_window(handle, cx).simulate_close()
+    };
+    assert!(!closes_alone(cx), "the last window quits the app");
+    press(cx, handle, "enter");
+    assert_eq!(*asked.borrow(), 1);
+    assert!(closes_alone(cx), "the full window is still opening");
+}
+
+#[gpui_kit::test]
+fn a_closed_quick_window_leaves_no_player_behind(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kick = dir.path().join("kick.wav");
+    crate::audio::write_sample_wav(&kick, 48_000, 800, 62.0, None, None);
+    let (handle, quick) = open_quick(cx, kick, None, None);
+    let playing = cx.update(|cx| quick.read(cx).stage_probe(cx).audio_playing());
+    assert!(playing);
+    let state = cx.update(|cx| quick.read(cx).state().downgrade());
+    drop(quick);
+    press(cx, handle, "escape");
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+    assert!(state.upgrade().is_none());
+}
+
+#[gpui_kit::test]
 fn single_image_opens_bare_window_sized_to_fit_without_workspace_chrome(cx: &mut TestAppContext) {
     let dir = folder(&[("sibling.txt", "ignored sibling")]);
     let img_path = dir.path().join("wide.png");
@@ -250,6 +290,44 @@ fn csv_quick_window_toggles_table_and_closes_without_affecting_open_workspace(
         vec![main_handle],
         "closing a quick window leaves the open workspace window intact"
     );
+}
+
+#[gpui_kit::test]
+fn opening_a_quick_window_does_not_undo_what_another_copy_saved(cx: &mut TestAppContext) {
+    let dir = folder(&[("note.txt", "a note")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let ours = StateStore::at(&state_path);
+    let launch = |cx: &mut TestAppContext, store: StateStore| {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            viewer::init(cx);
+        });
+        let opening = cx.update(|cx| open_main_window(Vec::new(), Some(store), false, false, cx));
+        let (handle, _) = finish_open(cx, opening).expect("open the main window");
+        cx.run_until_parked();
+        handle
+    };
+    let main = launch(cx, ours.clone());
+    let other_copy = launch(cx, StateStore::at(&state_path));
+    let save_after = |cx: &mut TestAppContext, handle, action: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            let action = cx.build_action(action, None).unwrap();
+            window.dispatch_action(action, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(viewer::SAVE_DELAY);
+        cx.run_until_parked();
+        StateStore::at(&state_path).load().expect("a state file")
+    };
+
+    let saved = save_after(cx, other_copy, "viewer::AppearanceDark");
+    assert_eq!(saved.appearance, viewer::Appearance::Dark);
+    open_quick(cx, dir.path().join("note.txt"), Some(ours), None);
+    let saved = save_after(cx, main, "viewer::ToggleSidebar");
+    assert!(saved.explorer_hidden);
+    assert_eq!(saved.appearance, viewer::Appearance::Dark);
 }
 
 fn click_markdown_link(cx: &mut TestAppContext, handle: AnyWindowHandle) {

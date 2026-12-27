@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use explorer::{
-    CacheMode, Explorer, HeldNode, IdMap, Kind, SavedFolder, ScanError, ScanOptions, SortKey, Tree,
-    TreeError, read_sizes,
+    CacheMode, Explorer, HeldNode, IdMap, Kind, NodeId, SavedFolder, ScanError, ScanOptions,
+    SortKey, Tree, TreeError, read_sizes,
 };
 use gpui_kit::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
 
 use super::AppState;
-use super::folders::{AskedInside, ResolvedKind, Reveal, ScanActivity, ScanPhase};
+use super::folders::{AskedInside, NextChange, ResolvedKind, Reveal, ScanActivity, ScanPhase};
 use super::history::Record;
 
 /// A scan that takes longer than this shows the progress bar.
@@ -387,19 +387,16 @@ impl AppState {
         folder.path.clone_from(&path);
         let readable = error.is_none();
         let listed_mutation = folder.scan_mutation_rev.take();
+        let became_folder = readable && folder.file && tree.kind(NodeId::ROOT) == Kind::Dir;
+        folder.file &= !became_folder;
         let is_file = folder.file;
         folder.error = error.map(Into::into);
+        if became_folder {
+            self.follow(key, cx);
+        }
         self.finish_scan_library(&tree, generation, readable, is_file, listed_mutation, cx);
-        let waiting = if readable {
-            self.folder_mut(key).and_then(|f| f.waiting.take())
-        } else {
-            None
-        };
-        if let (Some(saved), Some(explorer)) = (waiting, self.explorer.as_mut()) {
-            explorer.restore_folder(&SavedFolder {
-                path: path.clone(),
-                ..saved
-            });
+        if readable {
+            self.restore_waiting(key, &path);
         }
         self.selection_changed();
         self.settle_pending_focus_path(&path, cx);
@@ -598,10 +595,20 @@ impl AppState {
         }
     }
 
+    fn restore_waiting(&mut self, key: u64, path: &Path) {
+        let waiting = self.folder_mut(key).and_then(|f| f.waiting.take());
+        if let (Some(saved), Some(explorer)) = (waiting, self.explorer.as_mut()) {
+            explorer.restore_folder(&SavedFolder {
+                path: path.to_path_buf(),
+                ..saved
+            });
+        }
+    }
+
     /// The sizes of the folder `key` on screen are in. Under a Size sort
     /// they reorder the rows, which keeps the focus row on screen as any
     /// command that rebuilds the rows does.
-    fn finish_sizes(&mut self, key: u64, generation: u64, cx: &mut Context<Self>) {
+    pub(super) fn finish_sizes(&mut self, key: u64, generation: u64, cx: &mut Context<Self>) {
         let Some(folder) = self
             .folder_mut(key)
             .filter(|folder| folder.generation == generation)
@@ -610,6 +617,7 @@ impl AppState {
         };
         folder.activity = None;
         folder.slow_task = None;
+        folder.next_change = NextChange::Rescans;
         let Some(explorer) = &mut self.explorer else {
             return;
         };
@@ -626,6 +634,7 @@ impl AppState {
         } else {
             cx.notify();
         }
+        self.scan_settled(key, cx);
     }
 
     /// A scan of the folder `key` landed or failed: if its folder changed
@@ -635,7 +644,7 @@ impl AppState {
             .folder_mut(key)
             .is_some_and(|folder| std::mem::take(&mut folder.rescan_pending));
         if pending {
-            self.refresh_folder(key, cx);
+            self.folder_changed(key, cx);
         }
     }
 
@@ -645,6 +654,7 @@ impl AppState {
         };
         folder.activity = None;
         folder.slow_task = None;
+        folder.next_change = NextChange::Rescans;
         if !matches!(err, ScanError::Cancelled) {
             folder.size_error = Some(
                 format!(
@@ -656,6 +666,7 @@ impl AppState {
             );
         }
         cx.notify();
+        self.scan_settled(key, cx);
     }
 
     /// Puts a tree built in memory on screen, as it is, with the filter

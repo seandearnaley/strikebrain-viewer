@@ -1,6 +1,8 @@
 //! Local hybrid search (filename + SQLite FTS5 + semantic embeddings).
 //! Workers own inference and storage; GPUI receives bounded result lists.
 mod actor;
+#[cfg(test)]
+pub(crate) use actor::{pretend_loaded, unloads};
 pub(crate) mod atlas;
 pub(crate) mod backend;
 pub(crate) mod cli;
@@ -54,7 +56,7 @@ pub(crate) use results::{
 pub use results::{SearchMode, SeedPolarity, Sensitivity};
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 
@@ -136,7 +138,7 @@ pub(crate) fn install_model(
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
-    with_encoder_unloaded(store, "model_install", cancel, |log| {
+    unloading_encoders_after(store, "model_install", cancel, |log| {
         log.event(
             "model_setup",
             json!({"download": true, "profile": profile.id(), "include_media": include_media}),
@@ -157,7 +159,8 @@ pub(crate) fn repair_model(
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
-    with_encoder_unloaded(store, "model_repair", cancel, |log| {
+    letting_encoders_go(store, cancel)?;
+    unloading_encoders_after(store, "model_repair", cancel, |log| {
         log.event(
             "model_setup",
             json!({"repair": true, "profile": profile.id(), "include_media": include_media}),
@@ -177,7 +180,8 @@ pub(crate) fn repair_media(
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
-    with_encoder_unloaded(store, "media_model_repair", cancel, |log| {
+    letting_encoders_go(store, cancel)?;
+    unloading_encoders_after(store, "media_model_repair", cancel, |log| {
         log.event(
             "media_model_setup",
             json!({"repair": true, "profile": profile.id()}),
@@ -199,7 +203,7 @@ pub(crate) fn install_media(
     cancel: &AtomicBool,
     mut emit: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf> {
-    with_encoder_unloaded(store, "media_model_install", cancel, |log| {
+    unloading_encoders_after(store, "media_model_install", cancel, |log| {
         log.event(
             "media_model_setup",
             json!({"download": true, "profile": profile.id()}),
@@ -213,16 +217,21 @@ pub(crate) fn install_media(
     })
 }
 
-/// Installs with no encoder holding the store's files, nor one left from the
-/// download: indexing or a search may start one meanwhile, and it knows only
-/// what was installed when it started.
-fn with_encoder_unloaded(
+fn letting_encoders_go(store: &Path, cancel: &AtomicBool) -> Result<()> {
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    actor::unload_store(store, None);
+    Ok(())
+}
+
+/// Installs, then lets go of any encoder started before or meanwhile: it knows
+/// only what was installed when it started. Until then indexing goes on with
+/// the files it has, which `publish_target` alone replaces.
+fn unloading_encoders_after(
     store: &Path,
     task: &str,
     cancel: &AtomicBool,
     install: impl FnOnce(&Journal) -> Result<PathBuf>,
 ) -> Result<PathBuf> {
-    actor::unload_store(store, None);
     let installed = Journal::run(store, task, None, cancel, install)?;
     actor::unload_store(store, None);
     Ok(installed)

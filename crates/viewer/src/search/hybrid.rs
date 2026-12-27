@@ -942,6 +942,13 @@ impl MultiRootVectors {
         removed_overlay || removed.iter().any(|p| self.in_scope(p))
     }
 
+    fn still_holds(&self, removed: &[PathBuf]) -> bool {
+        self.slabs.iter().any(|scoped| {
+            let slab = scoped.slab.read().unwrap_or_else(PoisonError::into_inner);
+            removed.iter().any(|path| slab.kind_of(path).is_some())
+        })
+    }
+
     fn vectors_for(&self, path: &Path) -> Option<Vec<f32>> {
         if let Some(vecs) = self.overlay.seed_vectors_for(path) {
             return Some(vecs);
@@ -1872,6 +1879,7 @@ impl HybridSession {
                         if vec_store.remove_paths(&paths) {
                             reconciled_changed = true;
                         }
+                        reload |= vec_store.still_holds(&paths);
                     } else {
                         reconciled_changed = true;
                     }
@@ -3790,5 +3798,51 @@ mod tests {
         assert_eq!(fts_hits[0].hit.path, img);
         assert_eq!(fused.len(), 1);
         assert_eq!(fused[0].path, img);
+    }
+
+    #[test]
+    fn an_open_search_drops_what_a_pass_removed_after_an_interrupted_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let store = store.path();
+        let [kept, dropped, late] = ["kept.txt", "dropped.txt", "late.txt"].map(|name| {
+            let path = root.join(name);
+            std::fs::write(&path, name).unwrap();
+            path
+        });
+        let query = Query {
+            text: "sunset".into(),
+            ..Query::default()
+        };
+        let mut session = session_with_model(store, &query);
+        let profile = session.settings.profile;
+        let index = |files: &[&PathBuf]| {
+            let mut db = Index::open(store, profile, &root).unwrap();
+            for file in files {
+                db.vectors(file, |_| Ok(unit_vec(0))).unwrap();
+            }
+            db
+        };
+        drop(index(&[&kept, &dropped]));
+        session.scopes = vec![(root.clone(), root.clone())];
+        session.vectors =
+            Some(MultiRootVectors::load(store, profile, session.scopes.clone()).unwrap());
+
+        drop(index(&[&late]));
+        super::super::slab_cache::record_pass_began(store, profile, &root);
+        let removed = index(&[&kept, &late]).reconcile().unwrap();
+        assert_eq!(removed, [dropped]);
+        super::super::slab_cache::record_pruned(store, profile, &root, &removed);
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let pruned = Read::Reconciled(ReconcileDelta::Pruned(removed));
+        session
+            .apply_commands(pruned, &rx, &mut query.clone())
+            .unwrap();
+        let ranked = session.vectors.unwrap().rank_text(&unit_vec(0), &query);
+        let mut paths: Vec<_> = ranked.into_iter().map(|hit| hit.path).collect();
+        paths.sort();
+        assert_eq!(paths, [kept, late]);
     }
 }

@@ -734,12 +734,15 @@ impl StageSearch {
             )
     }
 
-    fn search_error(&self, cx: &App) -> Option<SharedString> {
+    pub(super) fn search_error(&self, cx: &App) -> Option<SharedString> {
         let searches = self.has_active_query(cx);
         let unreadable = searches && matches!(self.vectors, ResultVectors::Unreadable);
+        let unlearned = self.unlearned.as_ref();
+        let unlearned = unlearned.filter(|(about, _)| *about == self.searched(cx));
         self.error
             .clone()
             .map(SharedString::from)
+            .or_else(|| unlearned.map(|(_, why)| why.clone()))
             .or_else(|| unreadable.then(|| "Couldn't read search index".into()))
     }
 
@@ -1370,6 +1373,7 @@ impl StageSearch {
                     .label("Retry")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.error = None;
+                        this.unlearned = None;
                         if retry_concept {
                             this.run_concept_search(cx);
                         } else {

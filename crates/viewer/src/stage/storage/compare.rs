@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use explorer::{SizeMetric, format_size};
+use explorer::{SizeMetric, format_size, scan_storage};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
@@ -16,7 +17,8 @@ use gpui_kit::{
 
 use super::charts::ClearFilterFn;
 use super::duplicates::similarity_pct;
-use super::{IndexedFiles, NoFiles, StorageView, file_name, render_no_files};
+use super::volume::VolumeInfo;
+use super::{CachedReport, IndexedFiles, NoFiles, StorageView, file_name, render_no_files};
 use crate::explorer_panel::grouped;
 use crate::row::file_icon;
 use crate::search::diff::{DiffItem, FolderDiffReport, Gaps, compare_folder_centroids};
@@ -42,6 +44,7 @@ pub(super) struct CompareState {
     found: Option<Result<CompareResult, NoFiles>>,
     key: Option<CompareKey>,
     search: Option<Load>,
+    folder_rev: u64,
 }
 
 impl CompareState {
@@ -79,9 +82,11 @@ impl StorageView {
         let Some(folder_b) = folder_b.or_else(|| others.first().cloned()) else {
             return;
         };
+        let mut b = self.indexed_files_in(&folder_b, folder_b.clone(), cx);
+        b.sorted_by = self.bucket_filter.map(|_| self.compare.folder_rev);
         let key = CompareKey {
             a: self.indexed_files_in(&folder_a, folder_a.clone(), cx),
-            b: self.indexed_files_in(&folder_b, folder_b.clone(), cx),
+            b,
         };
         self.compare.other_folder = Some(folder_b.clone());
         let was = self.compare.key.as_ref();
@@ -90,49 +95,83 @@ impl StorageView {
         }
         if !was.is_some_and(|was| key.a.is_newer(&was.a) && key.b.is_newer(&was.b)) {
             self.compare.found = None;
+            self.compare.stop_search();
         } else if self.compare.search.is_some() {
             return;
         }
+        if self.waits_to_sort() {
+            return;
+        }
         let report_a = self.report().cloned();
-        let report_b = self.cached_report(&folder_b);
+        let cached = self.cached_report(&folder_b);
+        let sorts = self.bucket_filter.is_some();
+        let folder_rev = self.compare.folder_rev;
         self.compare.key = Some(key.clone());
         self.compare.search = Some(self.search_index(
             move |store, stop| {
-                let load = |files: IndexedFiles, rep: Option<&explorer::StorageReport>| match files
-                    .load(store, rep)
-                {
-                    Err(NoFiles::NoneMatch) => Ok(Vec::new()),
-                    read => read,
-                };
-                let (a, b) = (
-                    load(key.a, report_a.as_deref())?,
-                    load(key.b, report_b.as_deref())?,
-                );
-                if a.is_empty() && b.is_empty() {
-                    return Err(NoFiles::NoneMatch);
-                }
-                let report = compare_folder_centroids(folder_a, &a, folder_b, &b, DIFF_LIMIT, stop)
-                    .ok_or(NoFiles::NoneMatch)?;
-                let mut allocated = HashMap::new();
-                for item in report
-                    .gaps_in_b
-                    .least_like
-                    .iter()
-                    .chain(&report.gaps_in_a.least_like)
-                    .chain(&report.outliers_a)
-                {
-                    if let Ok(meta) = std::fs::symlink_metadata(&item.path) {
-                        allocated.insert(item.path.clone(), allocated_size_of(&meta));
+                let scanned = (sorts && cached.is_none())
+                    .then(|| scan_storage(&folder_b, stop, None).ok().map(Arc::new))
+                    .flatten();
+                let report_b = cached.or_else(|| scanned.clone());
+                let visit = scanned.map(|report| CachedReport {
+                    root: folder_b.clone(),
+                    report,
+                    volume: VolumeInfo::query(&folder_b),
+                });
+                let find = || {
+                    let load =
+                        |files: IndexedFiles, rep: Option<&explorer::StorageReport>| match files
+                            .load(store, rep)
+                        {
+                            Err(NoFiles::NoneMatch) => Ok(Vec::new()),
+                            read => read,
+                        };
+                    let (a, b) = (
+                        load(key.a, report_a.as_deref())?,
+                        load(key.b, report_b.as_deref())?,
+                    );
+                    if a.is_empty() && b.is_empty() {
+                        return Err(NoFiles::NoneMatch);
                     }
-                }
-                Ok(CompareResult { report, allocated })
+                    let report =
+                        compare_folder_centroids(folder_a, &a, folder_b, &b, DIFF_LIMIT, stop)
+                            .ok_or(NoFiles::NoneMatch)?;
+                    let mut allocated = HashMap::new();
+                    for item in report
+                        .gaps_in_b
+                        .least_like
+                        .iter()
+                        .chain(&report.gaps_in_a.least_like)
+                        .chain(&report.outliers_a)
+                    {
+                        if let Ok(meta) = std::fs::symlink_metadata(&item.path) {
+                            allocated.insert(item.path.clone(), allocated_size_of(&meta));
+                        }
+                    }
+                    Ok(CompareResult { report, allocated })
+                };
+                (find(), visit)
             },
-            |this, found, _| {
+            move |this, (found, visit), cx| {
                 this.compare.search = None;
                 this.compare.found = Some(found);
+                if let Some(visit) = visit.filter(|_| this.compare.folder_rev == folder_rev) {
+                    this.cache_report(visit, cx);
+                }
             },
             cx,
         ));
+    }
+
+    pub(super) fn compare_folder_changed(
+        &mut self,
+        changed: impl FnOnce(&Path) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compare.other_folder.as_deref().is_some_and(changed) {
+            self.compare.folder_rev += 1;
+            cx.notify();
+        }
     }
 
     fn set_compare_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
@@ -437,6 +476,69 @@ mod tests {
         dashboard.click_tab(cx, 4);
         assert!(!dashboard.shows(cx, "compare-gaps-b"));
         assert!(!dashboard.shows(cx, "storage-compare-overlap"));
+    }
+
+    #[gpui_kit::test]
+    fn the_other_folders_ignored_files_are_known_before_it_is_visited(cx: &mut TestAppContext) {
+        let (dashboard, second, _other) = beside(cx, &[("out/x.txt", along(0, 1, 1.0))]);
+        std::fs::create_dir(second.join(".git")).unwrap();
+        std::fs::write(second.join(".gitignore"), "out/\n").unwrap();
+        dashboard.update(cx, |storage, cx| {
+            storage.toggle_bucket_filter(explorer::HiddenBucket::Ignored, cx);
+        });
+        dashboard.click_tab(cx, 4);
+        dashboard.update(cx, |storage, _| {
+            let report = storage.compare.report().unwrap();
+            let names = report.gaps_in_a.least_like.iter();
+            let names: Vec<_> = names.map(|item| file_name(&item.path)).collect();
+            assert_eq!(names, ["x.txt"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_report_whose_folder_changed_while_it_was_read_is_not_kept(cx: &mut TestAppContext) {
+        type Change = fn(&mut StorageView, &Path, &mut Context<StorageView>);
+
+        let (dashboard, second, _other) = beside(cx, &[("out/x.txt", along(0, 1, 1.0))]);
+        dashboard.update(cx, |storage, cx| {
+            storage.toggle_bucket_filter(explorer::HiddenBucket::Visible, cx);
+        });
+        dashboard.settle(cx);
+        let ways: [(&str, Change, bool); 4] = [
+            ("nothing", |_, _, _| {}, true),
+            (
+                "listed again",
+                |storage, folder, cx| {
+                    let listed = LibraryChange::Listed(folder.to_owned());
+                    storage.handle_library_change(&listed, cx);
+                },
+                false,
+            ),
+            (
+                "a file operation",
+                |storage, folder, cx| {
+                    storage.rescan_for_mutation(&[folder.join("out")], 1, &[], cx);
+                },
+                false,
+            ),
+            (
+                "all folders",
+                |storage, _, cx| storage.rescan_all_for_mutation(1, cx),
+                false,
+            ),
+        ];
+        for (way, change, kept) in ways {
+            dashboard.update(cx, |storage, cx| {
+                storage.forget_cached(&second, cx);
+                storage.compare.key = None;
+                storage.ensure_compare_loaded(cx);
+                change(storage, &second, cx);
+            });
+            cx.run_until_parked();
+            dashboard.update(cx, |storage, _| {
+                assert_eq!(storage.cached_report(&second).is_some(), kept, "{way}");
+            });
+        }
     }
 
     #[gpui_kit::test]

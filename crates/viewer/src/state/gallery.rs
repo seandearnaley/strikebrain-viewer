@@ -13,12 +13,13 @@
 //! is, so it survives the gallery changing around it; while the gallery
 //! shows it is always a checked file.
 
+use std::collections::HashSet;
 use std::hash::{BuildHasher as _, RandomState};
 
 use explorer::HeldNode;
 use gpui_kit::{Context, SharedString};
 
-use super::history::Record;
+use super::history::{Record, SearchRecipe};
 use super::{AppState, StateEvent};
 use crate::menus::APP_NAME;
 
@@ -199,6 +200,7 @@ impl AppState {
         }
         self.clear_follow();
         self.clear_compare_silently();
+        self.forget_pending_jump();
         self.view = StageView::Search;
         self.record(Record::Add);
         cx.emit(StateEvent::SearchOpened);
@@ -223,7 +225,13 @@ impl AppState {
         }
         self.clear_follow();
         self.clear_compare_silently();
-        self.search_seeds.clone_from(&seeds);
+        self.forget_pending_jump();
+        self.search_recipe = SearchRecipe {
+            seeds: seeds.clone(),
+            scope: self.search_recipe.scope.clone(),
+            options: self.search_recipe.options,
+            ..SearchRecipe::default()
+        };
         self.pending_similar = Some(seeds);
         self.view = StageView::Search;
         self.record(Record::Add);
@@ -290,14 +298,11 @@ impl AppState {
         }
         self.clear_follow();
         self.clear_compare_silently();
-        self.search_seeds = view
-            .seeds
-            .iter()
-            .map(|seed| crate::search::SeedTerm {
-                target: crate::search::SeedTarget::File(seed.path.clone()),
-                polarity: seed.polarity,
-            })
-            .collect();
+        self.forget_pending_jump();
+        self.search_recipe = SearchRecipe {
+            order: self.search_recipe.order,
+            ..SearchRecipe::from(&view)
+        };
         self.pending_smart_view = Some(view);
         self.view = StageView::Search;
         self.record(Record::Add);
@@ -315,7 +320,7 @@ impl AppState {
         &self.concepts
     }
 
-    /// Saves or updates a trained Personal Concept and returns its stable id.
+    /// Saves a trained Personal Concept, or what one still saved has learned.
     pub fn save_concept(
         &mut self,
         mut concept: crate::persist::SavedConcept,
@@ -324,12 +329,8 @@ impl AppState {
         if !concept.has_examples() {
             return None;
         }
-        if !concept.id.trim().is_empty()
-            && let Some(existing) = self.concepts.iter_mut().find(|c| c.id == concept.id)
-        {
-            if !concept.name.trim().is_empty() {
-                existing.name = concept.name;
-            }
+        if !concept.id.trim().is_empty() {
+            let existing = self.concepts.iter_mut().find(|c| c.id == concept.id)?;
             existing.positives = concept.positives;
             existing.negatives = concept.negatives;
             existing.weights = concept.weights;
@@ -382,7 +383,10 @@ impl AppState {
         }
         self.clear_follow();
         self.clear_compare_silently();
-        self.search_seeds = concept
+        self.forget_pending_jump();
+        self.search_recipe.text.clear();
+        self.search_recipe.concept = Some(concept.id.clone());
+        self.search_recipe.seeds = concept
             .positives
             .iter()
             .map(|p| crate::search::SeedTerm::positive_file(p.clone()))
@@ -467,20 +471,24 @@ impl AppState {
         }
     }
 
-    pub(crate) fn search_seeds(&self) -> &[crate::search::SeedTerm] {
-        &self.search_seeds
+    pub(crate) fn take_pending_recipe(&mut self) -> Option<SearchRecipe> {
+        self.pending_recipe.take()
     }
 
-    pub(crate) fn sync_search_seeds(
-        &mut self,
-        seeds: Vec<crate::search::SeedTerm>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.search_seeds != seeds {
-            self.search_seeds = seeds;
-            if self.view == StageView::Search {
-                self.record(Record::Replace);
-            }
+    pub(crate) fn keep_search_recipe(&mut self, recipe: SearchRecipe, cx: &mut Context<Self>) {
+        let asked_for_another = self.pending_recipe.is_some()
+            || self.pending_similar.is_some()
+            || self.pending_smart_view.is_some()
+            || self.pending_concept.is_some();
+        if asked_for_another || self.search_recipe == recipe {
+            return;
+        }
+        let other_seeds = self.search_recipe.seeds != recipe.seeds;
+        self.search_recipe = recipe;
+        if self.view == StageView::Search {
+            self.record(Record::Replace);
+        }
+        if other_seeds {
             cx.notify();
         }
     }
@@ -545,6 +553,13 @@ impl AppState {
             self.pending_heatmap = pending_heatmap;
             self.open_paths(vec![path.to_owned()], Vec::new(), cx);
         }
+    }
+
+    pub(super) fn forget_pending_jump(&mut self) {
+        self.pending_link = None;
+        self.pending_match = None;
+        self.pending_seek = None;
+        self.pending_heatmap = None;
     }
 
     pub(crate) fn pending_match(&self) -> Option<&super::PendingMatch> {
@@ -646,10 +661,7 @@ impl AppState {
         self.clear_follow();
         self.clear_compare_silently();
         self.fragment = None;
-        self.pending_link = None;
-        self.pending_match = None;
-        self.pending_seek = None;
-        self.pending_heatmap = None;
+        self.forget_pending_jump();
         self.current = Some(node);
         self.set_tile(Some(node));
         self.view = StageView::File;
@@ -688,6 +700,7 @@ impl AppState {
         }
         self.clear_follow();
         self.clear_compare_silently();
+        self.forget_pending_jump();
         self.view = StageView::Gallery;
         self.set_tile(self.nearest_tile(self.current));
         cx.emit(StateEvent::RevealTile);
@@ -701,12 +714,20 @@ impl AppState {
         let order = self.gallery_order.as_ref()?;
         let explorer = self.explorer.as_ref()?;
         let tree = explorer.tree();
-        let live: Vec<HeldNode> = order
+        let mut live: Vec<HeldNode> = order
             .iter()
             .copied()
             .filter(|&held| tree.node(held).is_some_and(|id| explorer.is_selected(id)))
             .collect();
-        (!live.is_empty()).then_some(live)
+        if live.is_empty() {
+            return None;
+        }
+        if live.len() < explorer.gallery_len() {
+            let ordered: HashSet<HeldNode> = live.iter().copied().collect();
+            let checked_since = explorer.gallery().map(|id| tree.hold(id));
+            live.extend(checked_since.filter(|held| !ordered.contains(held)));
+        }
+        Some(live)
     }
 
     pub(crate) fn move_tile(
@@ -904,7 +925,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::{AppContext as _, Context, TestAppContext};
 
     use super::{TileMotion, tile_after};
     use crate::persist::{SavedConcept, SavedSmartView};
@@ -1014,5 +1035,42 @@ mod tests {
     fn one_column_moves_by_one_either_way() {
         assert_eq!(tile_after(TileMotion::Down, 2, 5, 1), 3);
         assert_eq!(tile_after(TileMotion::Up, 2, 5, 0), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_jump_that_never_landed_is_forgotten_when_the_person_goes_elsewhere(
+        cx: &mut TestAppContext,
+    ) {
+        type Leave<'a> = &'a dyn Fn(&mut AppState, &mut Context<AppState>);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        for name in ["a.wav", "b.txt", "c.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        let node = |state: &AppState, name: &str| state.node_on_disk(&root.join(name)).unwrap();
+        let ways: [(&str, Leave<'_>); 6] = [
+            ("a click", &|s, cx| s.show(node(s, "b.txt"), cx)),
+            ("a listing", &|s, cx| s.navigate(node(s, "b.txt"), cx)),
+            ("the keys", &|s, cx| s.show_next(cx)),
+            ("back", &|s, cx| s.go_back(cx)),
+            ("search", &|s, cx| s.open_search(cx)),
+            ("compare", &|s, cx| {
+                assert!(s.open_compare(vec![root.join("b.txt"), root.join("c.txt")], cx));
+            }),
+        ];
+        for (way, leave) in ways {
+            state.update(cx, |state, cx| {
+                state.show(node(state, "c.txt"), cx);
+                let query = Some(vec![1.0].into());
+                state.open_search_hit(&root.join("a.wav"), None, Some(5_000), query, false, cx);
+                assert!(state.pending_seek().is_some());
+                leave(state, cx);
+                assert!(state.pending_seek().is_none(), "{way}");
+                assert!(state.pending_heatmap().is_none(), "{way}");
+            });
+        }
     }
 }

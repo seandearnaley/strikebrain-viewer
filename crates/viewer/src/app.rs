@@ -22,7 +22,7 @@
 //! Automatically and the bar's button, and shows a manual check's answer in
 //! the system's alert.
 
-mod file_ops;
+pub(crate) mod file_ops;
 mod move_dialog;
 
 use std::path::PathBuf;
@@ -41,14 +41,13 @@ use gpui_kit::{
 
 use crate::explorer_panel::{ExplorerFocus, ExplorerPanel, IndexEvent};
 use crate::keys::{
-    AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CloseWindow,
-    CollapseAll, CompareSelected, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer,
-    FocusFilter, FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView,
-    FolderStorageView, GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane,
-    OpenSearch, PreviousPane, Refresh, Reveal, SelectAllFiles, SelectFile, ShowUpdate,
-    StartPresenting, ToggleCheckAutomatically, ToggleFollowFolder, ToggleFullScreen,
-    ToggleInspector, ToggleRelated, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut,
-    ZoomReset,
+    AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
+    CompareSelected, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
+    FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView, FolderStorageView,
+    GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane, OpenSearch,
+    PreviousPane, Refresh, Reveal, SelectAllFiles, SelectFile, ShowUpdate, StartPresenting,
+    ToggleCheckAutomatically, ToggleFollowFolder, ToggleFullScreen, ToggleInspector, ToggleRelated,
+    ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -59,7 +58,7 @@ use crate::state::{
 };
 use crate::theme::{self, Appearance};
 use crate::title_bar;
-use crate::update::{Offer, UpdateEvent, UpdateOptions, UpdateSettings, Updater};
+use crate::update::{How, Offer, UpdateEvent, UpdateOptions, UpdateSettings, Updater};
 
 /// Starting width of the explorer pane, in pixels.
 pub const EXPLORER_WIDTH: f32 = 300.0;
@@ -235,6 +234,7 @@ pub struct AppView {
     external_drag: Option<ExternalDrag>,
     file_op_running: bool,
     pending_file_ops: std::collections::VecDeque<file_ops::QueuedFileOp>,
+    leaving: file_ops::leave::Leaving,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -348,6 +348,7 @@ impl AppView {
             external_drag: None,
             file_op_running: false,
             pending_file_ops: std::collections::VecDeque::new(),
+            leaving: file_ops::leave::Leaving::default(),
             _subscriptions: subscriptions,
         };
         view.window = Some(view.place(window, cx));
@@ -1080,8 +1081,17 @@ impl AppView {
         );
     }
 
-    fn install_update(&mut self, _: &InstallUpdate, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(updater) = &self.updater {
+    fn install_update(&mut self, _: &InstallUpdate, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(updater) = &self.updater else {
+            return;
+        };
+        let restarts = updater
+            .read(cx)
+            .offer()
+            .is_some_and(|offer| matches!(offer.how, How::Restart));
+        if restarts {
+            self.leave(file_ops::leave::Exit::Update, window, cx);
+        } else {
             updater.update(cx, Updater::install);
         }
     }
@@ -1355,7 +1365,7 @@ impl Render for AppView {
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
             // Closing the window quits, as its close button does.
-            .on_action(|_: &CloseWindow, _, cx| cx.quit())
+            .on_action(cx.listener(Self::close_window))
             // With no updater the menu bar shows these disabled.
             .when(self.updater.is_some(), |root| {
                 root.on_action(cx.listener(Self::check_for_updates))

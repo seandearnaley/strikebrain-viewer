@@ -1,4 +1,3 @@
-#[cfg(any(not(target_os = "macos"), test))]
 use std::fs;
 #[cfg(any(not(target_os = "macos"), test))]
 use std::io;
@@ -6,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(not(target_os = "macos"), test))]
 use super::map_io_error;
-#[cfg(any(not(target_os = "macos"), test))]
 use super::remove_path_no_follow;
 use super::{FileOpError, TrashedEntry};
 
@@ -16,7 +14,7 @@ pub(crate) fn copy_path(src: &Path, dst: &Path) -> Result<(), FileOpError> {
     let src_url = file_url(src);
     let dst_url = file_url(dst);
     fm.copyItemAtURL_toURL_error(&src_url, &dst_url)
-        .map_err(|err| ns_error(src, &err))
+        .map_err(|err| copy_error(src, dst, &err))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -26,6 +24,9 @@ pub(crate) fn copy_path(src: &Path, dst: &Path) -> Result<(), FileOpError> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn move_path(src: &Path, dst: &Path) -> Result<(), FileOpError> {
+    if goes_to_another_volume(src, dst) {
+        return move_by_copy(src, dst);
+    }
     let fm = objc2_foundation::NSFileManager::new();
     let src_url = file_url(src);
     let dst_url = file_url(dst);
@@ -37,12 +38,30 @@ pub(crate) fn move_path(src: &Path, dst: &Path) -> Result<(), FileOpError> {
 pub(crate) fn move_path(src: &Path, dst: &Path) -> Result<(), FileOpError> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(err) if is_cross_device(&err) => {
-            copy_recursive_no_follow(src, dst)?;
-            remove_path_no_follow(src)
-        }
+        Err(err) if is_cross_device(&err) => move_by_copy(src, dst),
         Err(err) => Err(map_io_error(src, &err)),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn goes_to_another_volume(src: &Path, dst: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let volume = |path: &Path| fs::symlink_metadata(path).map(|meta| meta.dev()).ok();
+    let into = dst.parent().and_then(|parent| fs::metadata(parent).ok());
+    volume(src)
+        .zip(into)
+        .is_some_and(|(from, into)| from != into.dev())
+}
+
+fn move_by_copy(src: &Path, dst: &Path) -> Result<(), FileOpError> {
+    if let Err(error) = copy_path(src, dst) {
+        if !matches!(error, FileOpError::AlreadyExists(_)) {
+            let _cleaned = remove_path_no_follow(dst);
+        }
+        return Err(error);
+    }
+    remove_path_no_follow(src).map_err(|_| FileOpError::OriginalLeft(src.to_path_buf()))
 }
 
 #[cfg(target_os = "macos")]
@@ -149,6 +168,29 @@ fn ns_error(path: &Path, err: &objc2_foundation::NSError) -> FileOpError {
             message: err.localizedDescription().to_string(),
         },
     }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_error(src: &Path, dst: &Path, err: &objc2_foundation::NSError) -> FileOpError {
+    let clash = err
+        .userInfo()
+        .objectForKey(objc2_foundation::ns_string!("NSDestinationFilePath"))
+        .and_then(|at| at.downcast::<objc2_foundation::NSString>().ok())
+        .map(|at| PathBuf::from(at.to_string()));
+    match ns_error(src, err) {
+        FileOpError::AlreadyExists(path) if is_inside_copy(clash.as_deref(), dst) => {
+            FileOpError::Io {
+                path,
+                message: err.localizedDescription().to_string(),
+            }
+        }
+        error => error,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_inside_copy(clash: Option<&Path>, copy: &Path) -> bool {
+    clash.is_some_and(|clash| clash != copy && clash.starts_with(copy))
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -503,6 +545,61 @@ mod tests {
             fs::read_to_string(dst.join("a/b/leaf.txt")).unwrap(),
             "leaf"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clash_inside_a_copied_folder_is_not_one_with_the_copy() {
+        let copy = Path::new("/to/pack");
+        for (clash, inside) in [
+            (Some("/to/pack"), false),
+            (Some("/to/pack/A.txt"), true),
+            (Some("/to/pack 2"), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                is_inside_copy(clash.map(Path::new), copy),
+                inside,
+                "{clash:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        for path in [&from, &to] {
+            fs::write(path, "x").unwrap();
+        }
+        let there = copy_path(&from, &to).unwrap_err();
+        assert_eq!(there, FileOpError::AlreadyExists(from));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_move_to_another_volume_is_made_by_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "a").unwrap();
+        assert!(!goes_to_another_volume(&file, &dir.path().join("b.txt")));
+        assert!(goes_to_another_volume(&file, Path::new("/dev/b.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_between_volumes_that_leaves_its_original_says_so() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("trip"), dir.path().join("moved"));
+        let locked = from.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("a.txt"), "a").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let left = move_by_copy(&from, &to).unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(left, FileOpError::OriginalLeft(from));
+        assert_eq!(fs::read(to.join("locked/a.txt")).unwrap(), b"a");
     }
 
     #[cfg(unix)]

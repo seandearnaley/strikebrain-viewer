@@ -121,15 +121,17 @@ struct IndexedFiles {
     profile: crate::ModelProfile,
     /// How often the index has changed.
     index_rev: u64,
+    sorted_by: Option<u64>,
 }
 
 impl IndexedFiles {
     /// Whether these are the files of `other`, as the index now has them.
     fn is_newer(&self, other: &Self) -> bool {
-        let index_rev = self.index_rev;
+        let (index_rev, sorted_by) = (self.index_rev, self.sorted_by);
         *self
             == Self {
                 index_rev,
+                sorted_by,
                 ..other.clone()
             }
     }
@@ -164,8 +166,8 @@ impl IndexedFiles {
 
 fn bucket_of_path(report: Option<&StorageReport>, root: &Path, path: &Path) -> HiddenBucket {
     if let Some(report) = report {
-        if let Some(id) = report.node_for_abs(path) {
-            return report.node(id).flags.bucket();
+        if let Some(bucket) = report.file_bucket(path) {
+            return bucket;
         }
         for ancestor in path.ancestors().skip(1) {
             if let Some(id) = report.node_for_abs(ancestor) {
@@ -596,33 +598,20 @@ impl StorageView {
         if deleted == self.applied_deleted {
             return;
         }
-        let rolled_back = self
-            .applied_deleted
-            .iter()
-            .any(|path| !deleted.contains(path));
         self.applied_deleted.clone_from(&deleted);
         if let Some((base, complete)) = self.base_report.clone() {
             let effective = Self::apply_deleted_to_report(base, &deleted);
             self.report_arrived(effective, complete, cx);
         }
-        if rolled_back {
+        let on_groups = self.tab == StorageTab::Duplicates;
+        let focused = self.focused_index.as_mut().filter(|_| on_groups);
+        if self.duplicates.prune_paths(&deleted, focused) {
             self.duplicates.invalidate();
-            cx.notify();
-        } else if !deleted.is_empty() {
-            let (changed, keeper_removed) = self.duplicates.prune_paths(&deleted);
-            if keeper_removed {
-                self.duplicates.invalidate();
-            }
-            if changed || keeper_removed {
-                if self.tab == StorageTab::Duplicates
-                    && let Some(ix) = self.focused_index
-                    && ix >= self.duplicates.groups.len()
-                {
-                    self.focused_index = self.duplicates.groups.len().checked_sub(1);
-                }
-                cx.notify();
-            }
         }
+        if on_groups && self.duplicates.groups.is_empty() {
+            self.focused_index = None;
+        }
+        cx.notify();
     }
 
     fn report_from_source(
@@ -702,6 +691,7 @@ impl StorageView {
             }
         }
         drop_in_background(evicted, cx);
+        self.compare_folder_changed(|root| root_affected(root, affected), cx);
 
         let in_view = self
             .scan_root
@@ -750,6 +740,7 @@ impl StorageView {
     pub(crate) fn rescan_all_for_mutation(&mut self, mutation_rev: u64, cx: &mut Context<Self>) {
         let evicted = std::mem::take(&mut self.cache);
         drop_in_background(evicted, cx);
+        self.compare_folder_changed(|_| true, cx);
         if self.scan_root.is_none() {
             return;
         }
@@ -798,12 +789,10 @@ impl StorageView {
                     return;
                 }
                 self.forget_cached(path, cx);
-                if in_view {
-                    self.disk_rev += 1;
-                }
                 if !in_view {
-                    return;
+                    return self.compare_folder_changed(|root| root == path, cx);
                 }
+                self.disk_rev += 1;
                 if visible_storage && !self.scan_phase.is_scanning() {
                     self.rescan(cx);
                 } else {
@@ -843,15 +832,20 @@ impl StorageView {
     }
 
     fn store_cached(&mut self, report: Arc<StorageReport>, cx: &App) {
-        let Some(root) = self.scan_root.clone() else {
-            return;
-        };
-        self.forget_cached(&root, cx);
-        self.cache.push(CachedReport {
-            root,
-            report,
-            volume: self.volume,
-        });
+        if let Some(root) = self.scan_root.clone() {
+            let volume = self.volume;
+            let cached = CachedReport {
+                root,
+                report,
+                volume,
+            };
+            self.cache_report(cached, cx);
+        }
+    }
+
+    fn cache_report(&mut self, cached: CachedReport, cx: &App) {
+        self.forget_cached(&cached.root, cx);
+        self.cache.push(cached);
         let sizes: Vec<usize> = self.cache.iter().map(|e| e.report.node_count()).collect();
         let evicted: Vec<_> = self.cache.drain(..oldest_to_evict(&sizes)).collect();
         drop_in_background(evicted, cx);
@@ -976,6 +970,11 @@ impl StorageView {
 
     fn report(&self) -> Option<&Arc<StorageReport>> {
         self.shown.as_ref().map(|shown| &shown.report)
+    }
+
+    fn waits_to_sort(&self) -> bool {
+        let whole = self.shown.as_ref().is_some_and(|shown| shown.complete);
+        self.bucket_filter.is_some() && !whole
     }
 
     fn holds_complete_report(&self) -> bool {
@@ -1163,6 +1162,7 @@ impl StorageView {
             query: state.query().to_owned(),
             profile: self.search_profile,
             index_rev: self.index_rev,
+            sorted_by: self.bucket_filter.map(|_| self.times_shown),
         }
     }
 
@@ -3783,6 +3783,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_the_report_folds_away_keeps_its_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.bak.png\n").unwrap();
+        for ix in 0..20 {
+            std::fs::write(root.join(format!("large_{ix}.png")), [0; 256]).unwrap();
+        }
+        std::fs::write(root.join("a.bak.png"), "a").unwrap();
+        std::fs::write(root.join("a.png"), "a").unwrap();
+        let report = explorer::scan_storage(&root, &AtomicBool::new(false), None).unwrap();
+        let bucket = |name: &str| bucket_of_path(Some(&report), &root, &root.join(name));
+        for folded in ["a.bak.png", "a.png"] {
+            assert_eq!(report.node_for_abs(&root.join(folded)), None);
+        }
+        assert_eq!(bucket("a.bak.png"), HiddenBucket::Ignored);
+        assert_eq!(bucket("a.png"), HiddenBucket::Visible);
+        assert_eq!(bucket("large_0.png"), HiddenBucket::Visible);
+    }
+
+    #[test]
     fn bucket_of_path_detects_git_and_dot_ancestors_without_report() {
         let root = Path::new("/tmp/project");
         assert_eq!(
@@ -3837,7 +3858,7 @@ mod tests {
         assert!(dashboard.shows(cx, "storage-rescan-progress"));
 
         dashboard.state(cx, |state, cx| {
-            state.rollback_optimistic_delete(op_id, cx);
+            state.commit_optimistic_delete(op_id, &[], &[], cx);
         });
         dashboard.draw(cx);
         dashboard.update(cx, |storage, _| {
@@ -3860,7 +3881,7 @@ mod tests {
             assert_eq!(storage.duplicates.groups.len(), 0);
         });
         dashboard.state(cx, |state, cx| {
-            state.rollback_optimistic_delete(dup_op, cx);
+            state.commit_optimistic_delete(dup_op, &[], &[], cx);
         });
         dashboard.settle(cx);
         dashboard.update(cx, |storage, _| {

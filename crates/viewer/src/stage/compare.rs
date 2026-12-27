@@ -69,7 +69,6 @@ struct PaneMetrics {
     fit_zoom: f32,
 }
 
-#[derive(Clone, Debug)]
 struct ComparePane {
     path: PathBuf,
     name: SharedString,
@@ -78,6 +77,9 @@ struct ComparePane {
     pan: Point<f32>,
     metrics: Rc<Cell<PaneMetrics>>,
     content: CompareContent,
+    stamp: Option<Stamp>,
+    load: Option<Load>,
+    check_again: bool,
 }
 
 impl ComparePane {
@@ -91,6 +93,9 @@ impl ComparePane {
             pan: point(0.0, 0.0),
             metrics: Rc::new(Cell::new(PaneMetrics::default())),
             content: CompareContent::Loading,
+            stamp: None,
+            load: None,
+            check_again: false,
         }
     }
 
@@ -158,8 +163,7 @@ pub(crate) struct CompareView {
     pan: Point<f32>,
     sync_zoom: bool,
     drag: Option<DragState>,
-    generation: u64,
-    loads: Vec<Load>,
+    tree_stamp: u64,
     _observe: Subscription,
 }
 
@@ -203,8 +207,7 @@ impl CompareView {
             pan: point(0.0, 0.0),
             sync_zoom: true,
             drag: None,
-            generation: 0,
-            loads: Vec::new(),
+            tree_stamp: 0,
             _observe: observe,
         };
         view.sync_from_state(cx);
@@ -219,14 +222,8 @@ impl CompareView {
         self.panes.get(self.active).map(|pane| pane.path.clone())
     }
 
-    pub(crate) fn release_handles_for(&mut self, paths: &[PathBuf]) {
-        if let Some(playing) = self.audio_engine.snapshot().path
-            && paths
-                .iter()
-                .any(|p| playing.as_ref() == p.as_path() || playing.starts_with(p))
-        {
-            self.audition.stop();
-        }
+    pub(crate) fn release_audition(&mut self, paths: &[PathBuf]) {
+        self.audition.release(paths);
     }
 
     fn zoom_bounds(&self) -> (f32, f32) {
@@ -322,9 +319,13 @@ impl CompareView {
     }
 
     fn sync_from_state(&mut self, cx: &mut Context<Self>) {
-        let (items, total) = {
+        let (items, total, tree_stamp) = {
             let state = self.state.read(cx);
-            (state.compare_items().to_vec(), state.compare_total())
+            (
+                state.compare_items().to_vec(),
+                state.compare_total(),
+                state.tree_stamp(),
+            )
         };
         if items.len() < 2 {
             if !self.panes.is_empty() {
@@ -340,21 +341,24 @@ impl CompareView {
                 .zip(&items)
                 .all(|(pane, path)| pane.path == *path);
         self.total_selected = total;
+        let tree_changed = std::mem::replace(&mut self.tree_stamp, tree_stamp) != tree_stamp;
         if same {
+            if tree_changed {
+                for ix in 0..self.panes.len() {
+                    self.load_pane(ix, cx);
+                }
+            }
             return;
         }
 
+        let active = self.active_path();
         let mut existing: std::collections::HashMap<PathBuf, ComparePane> = self
             .panes
             .drain(..)
             .map(|pane| (pane.path.clone(), pane))
             .collect();
-        self.loads.clear();
         self.drag = None;
-        self.generation += 1;
-        let generation = self.generation;
 
-        let mut to_load = Vec::new();
         let sizes: Vec<u64> = {
             let state = self.state.read(cx);
             let tree = state.explorer().map(explorer::Explorer::tree);
@@ -366,33 +370,27 @@ impl CompareView {
                 })
                 .collect()
         };
-        for (ix, (path, size)) in items.into_iter().zip(sizes).enumerate() {
-            if let Some(pane) = existing.remove(&path) {
-                if matches!(pane.content, CompareContent::Loading) {
-                    to_load.push((ix, pane.path.clone()));
-                }
-                self.panes.push(pane);
-            } else {
-                to_load.push((ix, path.clone()));
-                self.panes.push(ComparePane::new(path, size));
-            }
+        for (path, size) in items.into_iter().zip(sizes) {
+            let pane = existing.remove(&path);
+            self.panes
+                .push(pane.unwrap_or_else(|| ComparePane::new(path, size)));
         }
         release_pane_images(existing.into_values(), cx);
-        if self.active >= self.panes.len() {
-            self.active = self.panes.len().saturating_sub(1);
-        }
-        if self.panes.iter().all(|p| !p.is_audio()) {
-            self.audition.stop();
-        }
-        for (ix, path) in to_load {
-            self.spawn_pane_load(generation, ix, path, cx);
+        self.active = self
+            .panes
+            .iter()
+            .position(|pane| Some(&pane.path) == active.as_ref())
+            .unwrap_or_else(|| self.active.min(self.panes.len().saturating_sub(1)));
+        self.audition
+            .stop_unless(|playing| self.panes.iter().any(|pane| pane.path == playing));
+        for ix in 0..self.panes.len() {
+            self.load_pane(ix, cx);
         }
         cx.notify();
     }
 
     fn clear_panes(&mut self, cx: &mut Context<Self>) {
         self.audition.stop();
-        self.loads.clear();
         release_pane_images(self.panes.drain(..), cx);
         self.total_selected = 0;
         self.active = 0;
@@ -402,46 +400,56 @@ impl CompareView {
         cx.notify();
     }
 
-    fn spawn_pane_load(
-        &mut self,
-        generation: u64,
-        ix: usize,
-        path: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_pane(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let pane = &mut self.panes[ix];
+        if pane.load.is_some() {
+            pane.check_again = true;
+            return;
+        }
+        let (path, shown) = (pane.path.clone(), pane.stamp);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let stop_check = Arc::clone(&stop);
         let svg = self.svg.clone();
         let disk_cache = self.disk_cache.clone();
         let task = cx.spawn(async move |this, cx| {
-            let (loaded_size, loaded) = cx
+            let (path, loaded) = cx
                 .background_spawn(async move {
-                    load_pane_content(&path, &svg, disk_cache.as_deref(), &stop_bg)
+                    let loaded =
+                        load_pane_content(&path, shown, &svg, disk_cache.as_deref(), &stop_bg);
+                    (path, loaded)
                 })
                 .await;
-            if stop_check.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let _alive = this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    drop_content_images(loaded, cx);
-                    return;
-                }
-                if let Some(pane) = this.panes.get_mut(ix) {
-                    if let Some(size) = loaded_size {
-                        pane.size = size;
-                    }
-                    let old = std::mem::replace(&mut pane.content, loaded);
-                    drop_content_images(old, cx);
-                    cx.notify();
-                } else {
-                    drop_content_images(loaded, cx);
-                }
-            });
-            Ok(())
+            this.update(cx, |this, cx| this.pane_loaded(&path, loaded, cx))
         });
-        self.loads.push(Load { _task: task, stop });
+        self.panes[ix].load = Some(Load { _task: task, stop });
+    }
+
+    fn pane_loaded(
+        &mut self,
+        path: &Path,
+        loaded: Option<(Option<Stamp>, CompareContent)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.panes.iter().position(|pane| pane.path == path) else {
+            if let Some((_, content)) = loaded {
+                drop_content_images(content, cx);
+            }
+            return;
+        };
+        let pane = &mut self.panes[ix];
+        pane.load = None;
+        if let Some((stamp, content)) = loaded {
+            if let Some(stamp) = stamp {
+                pane.size = stamp.len();
+            }
+            pane.stamp = stamp;
+            let old = std::mem::replace(&mut pane.content, content);
+            drop_content_images(old, cx);
+            cx.notify();
+        }
+        if std::mem::take(&mut pane.check_again) {
+            self.load_pane(ix, cx);
+        }
     }
 
     fn select_pane(&mut self, ix: usize, play_if_audio: bool, cx: &mut Context<Self>) {
@@ -1202,17 +1210,21 @@ fn release_pane_images(panes: impl IntoIterator<Item = ComparePane>, cx: &mut gp
 
 fn load_pane_content(
     path: &Path,
+    shown: Option<Stamp>,
     svg: &SvgRenderer,
     disk_cache: Option<&DiskCache>,
     stop: &AtomicBool,
-) -> (Option<u64>, CompareContent) {
+) -> Option<(Option<Stamp>, CompareContent)> {
     if stop.load(Ordering::Relaxed) {
-        return (None, CompareContent::Other);
+        return None;
     }
     let Ok(Some((mut file, meta))) = open_regular(path) else {
-        return (None, CompareContent::Other);
+        return Some((None, CompareContent::Other));
     };
-    let size = Some(meta.len());
+    let stamp = Stamp::of(&meta);
+    if shown == Some(stamp) {
+        return None;
+    }
     let name = display_name(path);
     let mut head = Vec::with_capacity(HEAD_LEN);
     let _read = file.by_ref().take(HEAD_LEN as u64).read_to_end(&mut head);
@@ -1229,7 +1241,6 @@ fn load_pane_content(
             Err(_) => CompareContent::Other,
         },
         Viewer::Audio => {
-            let stamp = Stamp::of(&meta);
             if let Some((waveform, audio_meta)) =
                 waveform_thumbnail_cached(path, stamp, (640, 160), disk_cache, stop)
             {
@@ -1247,7 +1258,6 @@ fn load_pane_content(
             }
         }
         Viewer::Video => {
-            let stamp = Stamp::of(&meta);
             let poster = video_poster_cached(path, stamp, (480, 270), disk_cache, stop)
                 .and_then(|strip| strip.frames.into_iter().next());
             let label = probe_video_metadata(path, stop)
@@ -1283,7 +1293,7 @@ fn load_pane_content(
         }
         Viewer::Pdf | Viewer::Unsupported => CompareContent::Other,
     };
-    (size, content)
+    Some((Some(stamp), content))
 }
 
 fn render_zoomed_image(
@@ -1353,4 +1363,130 @@ fn render_zoomed_image(
     })
     .size_full()
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+
+    use super::{CompareContent, CompareView};
+    use crate::state::FileOpRequest;
+    use crate::testing::open_app;
+    use crate::{AppState, Session};
+
+    struct Comparing {
+        _dir: tempfile::TempDir,
+        paths: Vec<PathBuf>,
+        handle: AnyWindowHandle,
+        state: Entity<AppState>,
+        compare: Entity<CompareView>,
+    }
+
+    fn write_png(path: &Path, side: u32) {
+        image::RgbImage::new(side, side).save(path).unwrap();
+    }
+
+    fn compare(cx: &mut TestAppContext, names: &[&str]) -> Comparing {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let paths: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+        for path in &paths {
+            write_png(path, 16);
+        }
+        let (handle, view) = open_app(cx, root, Session::default());
+        let (state, compare) = view.read_with(cx, |view, cx| {
+            (view.state().clone(), view.stage().read(cx).compare.clone())
+        });
+        state.update(cx, |state, cx| {
+            assert!(state.open_compare(paths.clone(), cx));
+        });
+        cx.run_until_parked();
+        Comparing {
+            _dir: dir,
+            paths,
+            handle,
+            state,
+            compare,
+        }
+    }
+
+    fn sides(view: &CompareView) -> Vec<Option<u32>> {
+        let side = |content: &CompareContent| match content {
+            CompareContent::Image { dims, .. } => Some(dims.0),
+            _ => None,
+        };
+        view.panes.iter().map(|pane| side(&pane.content)).collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_shows_its_file_as_it_is_now(cx: &mut TestAppContext) {
+        let open = compare(cx, &["a.png", "b.png"]);
+        open.compare
+            .read_with(cx, |view, _| assert_eq!(sides(view), [Some(16), Some(16)]));
+        write_png(&open.paths[0], 32);
+        open.state.update(cx, AppState::refresh);
+        cx.run_until_parked();
+        open.compare
+            .read_with(cx, |view, _| assert_eq!(sides(view), [Some(32), Some(16)]));
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_still_loading_when_its_folder_changes_loads_once_more(cx: &mut TestAppContext) {
+        let open = compare(cx, &["a.png", "b.png"]);
+        write_png(&open.paths[0], 32);
+        open.compare.update(cx, |view, cx| {
+            view.load_pane(0, cx);
+            write_png(&open.paths[0], 64);
+            view.load_pane(0, cx);
+            assert!(view.panes[0].check_again);
+        });
+        cx.run_until_parked();
+        open.compare.read_with(cx, |view, _| {
+            assert_eq!(sides(view), [Some(64), Some(16)]);
+            assert!(view.panes.iter().all(|pane| pane.load.is_none()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_that_goes_leaves_the_active_one_active(cx: &mut TestAppContext) {
+        let open = compare(cx, &["a.png", "b.png", "c.png"]);
+        open.compare
+            .update(cx, |view, cx| view.select_pane(1, false, cx));
+        std::fs::remove_file(&open.paths[0]).unwrap();
+        open.state.update(cx, AppState::refresh);
+        cx.run_until_parked();
+        open.compare.read_with(cx, |view, _| {
+            assert_eq!(view.panes.len(), 2);
+            assert_eq!(view.active_path().as_ref(), Some(&open.paths[1]));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_renamed_file_stays_in_the_comparison(cx: &mut TestAppContext) {
+        let open = compare(cx, &["a.png", "b.png"]);
+        let renamed = open.paths[0].with_file_name("a2.png");
+        open.state.update(cx, |_, cx| {
+            let path = open.paths[0].clone();
+            let new_name = "a2.png".to_owned();
+            AppState::request_file_op(FileOpRequest::CommitRename { path, new_name }, cx);
+        });
+        cx.run_until_parked();
+        let compared = |cx: &mut TestAppContext| {
+            open.compare.read_with(cx, |view, _| {
+                let paths = view.panes.iter().map(|pane| pane.path.clone());
+                (paths.collect::<Vec<_>>(), view.active_path().unwrap())
+            })
+        };
+        let after = vec![renamed.clone(), open.paths[1].clone()];
+        assert_eq!(compared(cx), (after, renamed));
+
+        cx.update_window(open.handle, |_, window, cx| {
+            window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(compared(cx), (open.paths.clone(), open.paths[0].clone()));
+    }
 }

@@ -41,7 +41,6 @@ impl AppState {
         if folder.file
             || folder.shown
             || folder.pending_resolve.is_some()
-            || self.folder_node(&root).is_some()
             || folder
                 .waiting
                 .as_ref()
@@ -59,7 +58,12 @@ impl AppState {
         let (requests, mut paths) = unbounded::<PathBuf>();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
-        let saved = folder.waiting.clone();
+        let saved = folder.waiting.clone().or_else(|| {
+            let explorer = self.explorer.as_ref()?;
+            let tree = explorer.tree();
+            let top = tree.node(self.folder_node(&root)?)?;
+            Some(explorer.snapshot().folder(top))
+        });
         let task = cx.spawn(async move |this, cx| {
             let initial_cancel = Arc::clone(&stop);
             let (mut outline, first) = match cx
@@ -628,6 +632,54 @@ mod tests {
             state.finish_scan(0, generation, Ok(Arc::new(tree)), cx);
             assert_eq!(state.focus(), state.listed(&root.join("art")));
             assert!(state.focus().is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn removing_a_slow_folder_keeps_a_folder_that_waits_inside_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("inner")).unwrap();
+        fs::write(dir.path().join("inner/kept.txt"), "kept").unwrap();
+        fs::write(dir.path().join(".gitignore"), "inner/\n").unwrap();
+        let outer = explorer::canonical(dir.path()).unwrap();
+        let inner = outer.join("inner");
+        let (state, _) = browsing(cx, &outer);
+        state.update(cx, |state, cx| {
+            state.open_paths(vec![inner.clone()], Vec::new(), cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            let top = state.folder_node(&outer).unwrap();
+            state.remove_folder(top, cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            let open: Vec<_> = state.folders.iter().map(|f| f.path.clone()).collect();
+            assert_eq!(open, [inner]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_slow_folder_can_still_be_browsed_after_a_refresh(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("art")).unwrap();
+        fs::write(dir.path().join("art/demo.txt"), "demo").unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let (state, _) = browsing(cx, &root);
+        state.update(cx, |state, cx| {
+            state.refresh(cx);
+            state.folders[0].scan_task = None;
+        });
+        cx.executor().advance_clock(super::super::scan::SLOW_SCAN);
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            state.move_focus(Motion::Down(1), cx);
+            state.expand(cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            let tree = state.explorer().unwrap().tree();
+            assert!(tree.find_abs(&root.join("art/demo.txt")).is_some());
         });
     }
 }

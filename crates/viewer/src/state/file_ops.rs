@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use explorer::{CacheMode, HeldNode, NodeId};
+use explorer::{CacheMode, HeldNode, IdMap, NodeId};
 use gpui_kit::{Context, EventEmitter, SharedString, Task};
 
 use crate::explorer_panel::grouped;
 use crate::file_ops::{
-    ClipboardBackend, FileClipboard, FileClipboardOp, TrashBackend, UndoEntry, display_name,
-    write_os_clipboard_files,
+    ClipboardBackend, FileClipboard, FileClipboardOp, TrashBackend, UndoEntry, UndoId,
+    display_name, write_os_clipboard_files,
 };
 
 use super::{AppState, StageView, StateEvent};
@@ -29,10 +29,19 @@ pub(super) struct PendingDelete {
     auto_compare: Option<Vec<PathBuf>>,
     saved_stage: Option<(PathBuf, StageView)>,
     auto_stage: Option<HeldNode>,
+    auto_view: (StageView, bool),
     saved_focus: Option<PathBuf>,
     auto_focus: Option<HeldNode>,
     slow: bool,
     _slow_task: Task<()>,
+}
+
+impl PendingDelete {
+    pub(super) fn carry(&mut self, map: &IdMap) {
+        for node in [&mut self.auto_stage, &mut self.auto_focus] {
+            *node = node.and_then(|held| map.get(held));
+        }
+    }
 }
 
 pub(super) struct CompletedDelete {
@@ -214,6 +223,7 @@ impl AppState {
             return false;
         }
         self.clear_follow();
+        self.forget_pending_jump();
         self.compare_items = unique;
         self.compare_total = total;
         if self.view == StageView::Search {
@@ -237,6 +247,18 @@ impl AppState {
     pub(crate) fn open_compare_winner(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.clear_compare_silently();
         self.open_search_hit(path, None, None, None, false, cx);
+    }
+
+    pub(crate) fn rename_compare_items(&mut self, from: &Path, to: &Path) {
+        for path in &mut self.compare_items {
+            if let Ok(inside) = path.strip_prefix(from) {
+                *path = if inside.as_os_str().is_empty() {
+                    to.to_owned()
+                } else {
+                    to.join(inside)
+                };
+            }
+        }
     }
 
     pub(crate) fn prune_missing_compare_items(&mut self, cx: &mut Context<Self>) {
@@ -316,32 +338,46 @@ impl AppState {
         }
     }
 
-    pub(crate) fn clear_file_clipboard_if_generation(
+    pub(crate) fn keep_in_file_clipboard(
         &mut self,
+        left: &[PathBuf],
         generation: u64,
         cx: &mut Context<Self>,
     ) {
-        if self
+        if let Some(clip) = self
             .file_clipboard
-            .as_ref()
-            .is_some_and(|clip| clip.generation() == generation)
+            .take_if(|clip| clip.generation() == generation)
         {
-            self.file_clipboard = None;
+            self.file_clipboard = clip.with_only(left);
             cx.notify();
         }
     }
 
-    pub(crate) fn push_undo_entry(&mut self, entry: UndoEntry, cx: &mut Context<Self>) {
-        self.undo_stack.push(entry);
+    pub(crate) fn push_undo_entry(&mut self, entry: UndoEntry, cx: &mut Context<Self>) -> UndoId {
         cx.notify();
+        self.undo_stack.push(entry)
     }
 
-    pub(crate) fn pop_undo_entry(&mut self, cx: &mut Context<Self>) -> Option<UndoEntry> {
-        let entry = self.undo_stack.pop();
-        if entry.is_some() {
+    pub(crate) fn take_undo_entry(
+        &mut self,
+        id: Option<UndoId>,
+        cx: &mut Context<Self>,
+    ) -> Option<(UndoId, UndoEntry)> {
+        let taken = self.undo_stack.take(id);
+        if taken.is_some() {
             cx.notify();
         }
-        entry
+        taken
+    }
+
+    pub(crate) fn put_back_undo_entry(
+        &mut self,
+        id: UndoId,
+        entry: UndoEntry,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_stack.put_back(id, entry);
+        cx.notify();
     }
 
     pub(crate) fn request_file_op(request: FileOpRequest, cx: &mut Context<Self>) {
@@ -521,6 +557,7 @@ impl AppState {
             auto_compare: None,
             saved_stage: saved_stage.clone(),
             auto_stage: None,
+            auto_view: (self.view, self.presenting),
             saved_focus,
             auto_focus: None,
             slow: false,
@@ -549,9 +586,11 @@ impl AppState {
         self.selection_changed();
         self.settle_focus();
         let (auto_stage, auto_focus) = (self.current, self.focus);
+        let auto_view = (self.view, self.presenting);
         if let Some(op) = self.in_flight_deletes.iter_mut().find(|op| op.id == op_id) {
             op.auto_compare = auto_compare;
             op.auto_stage = auto_stage;
+            op.auto_view = auto_view;
             op.auto_focus = auto_focus;
         }
         cx.emit(StateEvent::RowsReplaced);
@@ -608,7 +647,10 @@ impl AppState {
             if !restore_checks.is_empty() {
                 self.check_paths_in_folder(&restore_checks, cx);
             }
+            let stage_unmoved = (self.current.is_none() || self.current == pending.auto_stage)
+                && (self.view, self.presenting) == pending.auto_view;
             if let Some((saved_items, saved_total)) = pending.saved_compare
+                && stage_unmoved
                 && pending.auto_compare.as_deref() == Some(self.compare_items.as_slice())
                 && saved_items.iter().any(|p| path_within_any(p, &failed))
             {
@@ -627,7 +669,7 @@ impl AppState {
                 }
             }
             if let Some((saved_path, saved_view)) = pending.saved_stage
-                && (self.current.is_none() || self.current == pending.auto_stage)
+                && stage_unmoved
                 && path_within_any(&saved_path, &failed)
                 && !self.is_path_deleted(&saved_path)
                 && let Some(node) = self.node_on_disk(&saved_path)
@@ -655,10 +697,6 @@ impl AppState {
         self.settle_focus();
         cx.emit(StateEvent::RowsReplaced);
         cx.notify();
-    }
-
-    pub(crate) fn rollback_optimistic_delete(&mut self, op_id: u64, cx: &mut Context<Self>) {
-        self.commit_optimistic_delete(op_id, &[], &[], cx);
     }
 
     pub(crate) fn clear_optimistic_deleted_paths(
@@ -816,7 +854,7 @@ impl AppState {
         Some((row, is_dir))
     }
 
-    pub(super) fn settle_pending_focus_path(
+    pub(crate) fn settle_pending_focus_path(
         &mut self,
         scanned_root: &Path,
         cx: &mut Context<Self>,
@@ -878,10 +916,10 @@ mod tests {
             let gen2 = s.file_clipboard().unwrap().generation();
             assert_ne!(gen1, gen2);
 
-            s.clear_file_clipboard_if_generation(gen1, cx);
+            s.keep_in_file_clipboard(&[], gen1, cx);
             assert_eq!(s.file_clipboard().unwrap().paths, vec![second.clone()]);
 
-            s.clear_file_clipboard_if_generation(gen2, cx);
+            s.keep_in_file_clipboard(&[], gen2, cx);
             assert!(s.file_clipboard().is_none());
         });
     }
@@ -918,7 +956,155 @@ mod tests {
                 .filter_map(|held| tree.node(held).map(|id| tree.abs_path(id)))
                 .collect()
         });
-        assert_eq!(live_paths, desired);
+        let with_the_new_file = [desired, vec![root.join("d.txt")]].concat();
+        assert_eq!(live_paths, with_the_new_file);
+    }
+
+    #[gpui_kit::test]
+    fn the_checked_gallery_shows_every_file_a_command_on_the_checks_takes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let at = |name: &str| root.join(name);
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            std::fs::write(at(name), name).unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            s.open_storyboard_gallery(&[at("c.txt"), at("a.txt"), at("b.txt")], cx);
+            s.check_paths_in_folder(&[at("e.txt")], cx);
+            s.view = StageView::Folder;
+            let d = s.node_on_disk(&at("d.txt")).unwrap();
+            s.toggle_tile_check(d, cx);
+            let tree = s.explorer().unwrap().tree();
+            let shown: Vec<PathBuf> = s
+                .gallery_order_live()
+                .unwrap()
+                .into_iter()
+                .map(|held| tree.abs_path(tree.node(held).unwrap()))
+                .collect();
+            let order = ["c.txt", "a.txt", "b.txt", "d.txt", "e.txt"].map(at);
+            assert_eq!(shown, order);
+            assert_eq!(s.selected_paths().len(), shown.len());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_delete_that_fails_leaves_what_was_opened_since(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let at = |name: &str| root.join(name);
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(at(name), name).unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        let begin_in_compare = |s: &mut AppState, cx: &mut Context<AppState>| {
+            s.open_compare(vec![at("a.txt"), at("b.txt")], cx);
+            assert!(s.shows_compare());
+            s.begin_optimistic_delete(vec![at("a.txt")], DeleteVerb::Trash, cx)
+        };
+        state.update(cx, |s, cx| {
+            let op = begin_in_compare(s, cx);
+            s.start_presenting(cx);
+            assert!(s.is_presenting());
+            s.commit_optimistic_delete(op, &[], &[], cx);
+            assert!(!s.shows_compare(), "over a presentation");
+            s.stop_presenting(cx);
+
+            let op = begin_in_compare(s, cx);
+            s.open_search(cx);
+            s.commit_optimistic_delete(op, &[], &[], cx);
+            assert!(!s.shows_compare(), "over a search");
+
+            let a = s.node_on_disk(&at("a.txt")).unwrap();
+            s.show(a, cx);
+            let op = s.begin_optimistic_delete(vec![at("a.txt")], DeleteVerb::Trash, cx);
+            s.open_search(cx);
+            s.commit_optimistic_delete(op, &[], &[], cx);
+            assert!(s.shows_search());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_delete_that_fails_after_a_rescan_brings_back_what_was_open(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let (a, b) = (root.join("b1.txt"), root.join("b2.txt"));
+        for path in [&a, &b] {
+            std::fs::write(path, "x").unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        let shown = |s: &AppState| {
+            let tree = s.explorer().unwrap().tree();
+            let path = |held| Some(tree.abs_path(tree.node(held?)?));
+            (path(s.current), path(s.focus), s.shows_compare())
+        };
+        for (compared, added) in [(false, "a1.txt"), (true, "a2.txt")] {
+            let (op, before) = state.update(cx, |s, cx| {
+                let node = s.node_on_disk(&a).unwrap();
+                s.show(node, cx);
+                let explorer = s.explorer().unwrap();
+                let row = explorer.row_of(explorer.tree().node(node).unwrap());
+                s.set_focus(node, row.unwrap());
+                if compared {
+                    assert!(s.open_compare(vec![a.clone(), b.clone()], cx));
+                }
+                let before = shown(s);
+                let deleted = vec![a.clone()];
+                (
+                    s.begin_optimistic_delete(deleted, DeleteVerb::Trash, cx),
+                    before,
+                )
+            });
+            assert_eq!(before, (Some(a.clone()), Some(a.clone()), compared));
+            std::fs::write(root.join(added), "new").unwrap();
+            state.update(cx, AppState::refresh);
+            cx.run_until_parked();
+            state.update(cx, |s, cx| {
+                assert!(s.node_on_disk(&root.join(added)).is_some());
+                assert_ne!(shown(s), before);
+                s.commit_optimistic_delete(op, &[], &[], cx);
+                assert_eq!(shown(s), before);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn back_passes_over_a_file_on_its_way_out(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            for name in ["a.txt", "b.txt"] {
+                let node = s.node_on_disk(&root.join(name)).unwrap();
+                s.show(node, cx);
+            }
+            assert!(s.can_go_back());
+            s.begin_optimistic_delete(vec![root.join("a.txt")], DeleteVerb::Trash, cx);
+            assert!(!s.can_go_back());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn moving_on_ends_the_rename_a_new_folder_asked_for(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            s.set_pending_inline_rename(root.join("Untitled Folder"));
+            s.move_focus(crate::state::Motion::Down(1), cx);
+            assert_eq!(s.take_pending_inline_rename(), None);
+        });
     }
 
     #[gpui_kit::test]
@@ -967,7 +1153,7 @@ mod tests {
             );
         });
 
-        state.update(cx, |s, cx| s.rollback_optimistic_delete(op_id, cx));
+        state.update(cx, |s, cx| s.commit_optimistic_delete(op_id, &[], &[], cx));
         state.read_with(cx, |s, _| {
             assert!(!s.is_path_deleted(&a));
             assert!(!s.has_slow_delete());
@@ -1000,7 +1186,7 @@ mod tests {
         state.read_with(cx, |s, _| {
             assert_eq!(s.compare_items(), &[b.clone(), c.clone()]);
         });
-        state.update(cx, |s, cx| s.rollback_optimistic_delete(op, cx));
+        state.update(cx, |s, cx| s.commit_optimistic_delete(op, &[], &[], cx));
         state.read_with(cx, |s, _| {
             assert_eq!(s.compare_items(), &[a, b, c]);
             assert_eq!(s.compare_total(), 3);

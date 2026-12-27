@@ -4,12 +4,13 @@
 //! GPUI's clock, which a test moves.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{self, Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 use gpui_kit::BackgroundExecutor;
@@ -92,9 +93,12 @@ impl StreamHandle {
             .clamp(16_384, 192_000);
         let feed = Arc::new(Feed::new(start_frame, channels, max_frames));
         let shared = Arc::clone(&feed);
-        let _spawned = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("audio-stream".to_owned())
             .spawn(move || feed_from_file(&path, file_limit, &shared));
+        if spawned.is_err() {
+            feed.abandon();
+        }
         Self { feed }
     }
 
@@ -111,15 +115,21 @@ impl Drop for StreamHandle {
 
 fn feed_from_file(path: &Path, file_limit: u64, feed: &Feed) {
     let mut stream = None;
+    serve(feed, |work| {
+        let mut reading = stream.take();
+        let chunk = read_chunk(path, file_limit, &mut reading, work, feed.stopped())?;
+        stream = reading;
+        Ok(chunk)
+    });
+}
+
+fn serve(feed: &Feed, mut read: impl FnMut(&Work) -> Result<Chunk>) {
+    let mut read = |work: &Work| {
+        catch_unwind(AssertUnwindSafe(|| read(work)))
+            .unwrap_or_else(|_| Err(anyhow!("The decoder failed on this file")))
+    };
     while let Some(work) = feed.next_work() {
-        let chunk =
-            read_chunk(path, file_limit, &mut stream, &work, feed.stopped()).or_else(|_| {
-                stream = None;
-                read_chunk(path, file_limit, &mut stream, &work, feed.stopped())
-            });
-        if chunk.is_err() {
-            stream = None;
-        }
+        let chunk = read(&work).or_else(|_| read(&work));
         feed.deliver(&work, chunk.ok());
     }
 }
@@ -369,6 +379,19 @@ pub(crate) struct AudioEngine {
     state: Arc<SharedState>,
     output: AudioOutput,
     clock: BackgroundExecutor,
+    speaker: Arc<Speaker>,
+}
+
+#[derive(Default)]
+struct Speaker(Mutex<Option<mpsc::Sender<()>>>);
+
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        let end = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(end) = end.take() {
+            end.send(()).unwrap_or_default();
+        }
+    }
 }
 
 impl std::fmt::Debug for AudioEngine {
@@ -389,6 +412,7 @@ impl AudioEngine {
             state: Arc::new(SharedState::new()),
             output,
             clock,
+            speaker: Arc::default(),
         }
     }
 
@@ -756,6 +780,26 @@ impl AudioEngine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn without_output(clock: BackgroundExecutor) -> Self {
+        let engine = Self::new(AudioOutput::System, clock);
+        engine.state.device.set(Device::Opening);
+        let why = "No audio output device";
+        engine.state.set_output_error(Some(why));
+        engine
+    }
+
+    fn stream_end(&self) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+        let (end, ends) = mpsc::channel();
+        let mut speaker = self
+            .speaker
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *speaker = Some(end.clone());
+        (end, ends)
+    }
+
     /// Opens the OS `cpal` output stream on a dedicated helper thread, unless
     /// one is open, so `AudioEngine` stays `Send + Sync` on every OS and never
     /// blocks startup when no audio is played.
@@ -767,9 +811,10 @@ impl AudioEngine {
             return;
         };
         let state = Arc::clone(&self.state);
+        let (lost, ends) = self.stream_end();
         let spawned = std::thread::Builder::new()
             .name("audio-out".to_owned())
-            .spawn(move || run_output(&state, generation));
+            .spawn(move || run_output(&state, generation, lost, &ends));
         if spawned.is_err() {
             let _ = self.state.device.finish_open(generation, false);
             self.state.set_output_error(Some("No audio output device"));
@@ -777,9 +822,13 @@ impl AudioEngine {
     }
 }
 
-fn run_output(state: &Arc<SharedState>, generation: u64) {
-    let (lost_tx, lost_rx) = mpsc::channel();
-    let stream = open_cpal_stream(state, lost_tx).filter(|stream| stream.play().is_ok());
+fn run_output(
+    state: &Arc<SharedState>,
+    generation: u64,
+    lost: mpsc::Sender<()>,
+    ends: &mpsc::Receiver<()>,
+) {
+    let stream = open_cpal_stream(state, lost).filter(|stream| stream.play().is_ok());
     if stream.is_none() {
         if state.device.finish_open(generation, false) || state.device.get() == Device::Missing {
             state.set_output_error(Some("No audio output device"));
@@ -791,7 +840,7 @@ fn run_output(state: &Arc<SharedState>, generation: u64) {
         return;
     }
     state.set_output_error(None);
-    let _lost = lost_rx.recv();
+    let _ended = ends.recv();
     if state.device.mark_lost(generation) {
         state.playing.store(false, Ordering::Release);
         state.set_output_error(Some("Audio output lost"));
@@ -799,9 +848,12 @@ fn run_output(state: &Arc<SharedState>, generation: u64) {
 }
 
 fn loses_the_device(error: ErrorKind) -> bool {
-    matches!(
+    !matches!(
         error,
-        ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated
+        ErrorKind::DeviceChanged
+            | ErrorKind::RealtimeDenied
+            | ErrorKind::ResourceExhausted
+            | ErrorKind::Xrun
     )
 }
 
@@ -1615,8 +1667,52 @@ mod tests {
         assert!(!device.mark_lost(stale_gen));
         assert!(loses_the_device(ErrorKind::DeviceNotAvailable));
         assert!(loses_the_device(ErrorKind::StreamInvalidated));
+        assert!(loses_the_device(ErrorKind::HostUnavailable));
+        assert!(loses_the_device(ErrorKind::BackendError));
         assert!(!loses_the_device(ErrorKind::DeviceChanged));
+        assert!(!loses_the_device(ErrorKind::RealtimeDenied));
         assert!(!loses_the_device(ErrorKind::Xrun));
+    }
+
+    #[gpui_kit::test]
+    fn the_device_is_let_go_with_the_last_engine(cx: &mut TestAppContext) {
+        let engine = AudioEngine::new(AudioOutput::Silent, cx.executor());
+        let (_lost, ends) = engine.stream_end();
+        let other = engine.clone();
+        drop(engine);
+        assert!(ends.try_recv().is_err(), "another view still plays");
+        drop(other);
+        assert_eq!(ends.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn a_decoder_that_panics_fails_and_can_be_tried_again() {
+        let feed = Arc::new(Feed::new(0, 1, 16));
+        let shared = Arc::clone(&feed);
+        let mut reads = 0;
+        let decoder = std::thread::spawn(move || {
+            serve(&shared, |work| {
+                reads += 1;
+                assert!(reads > 2, "a damaged file");
+                Ok(Chunk {
+                    samples: vec![0.0; work.frames].into(),
+                    first_frame: work.frame,
+                    ended: true,
+                })
+            });
+        });
+        let settled = || {
+            let mut ring = feed.lock();
+            while ring.is_seeking() {
+                ring = feed.wait(ring);
+            }
+            ring.failed()
+        };
+        assert!(settled());
+        feed.seek(&mut feed.lock(), 0);
+        assert!(!settled());
+        feed.close();
+        decoder.join().unwrap();
     }
 
     #[gpui_kit::test]

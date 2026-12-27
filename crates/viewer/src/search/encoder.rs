@@ -165,7 +165,7 @@ impl Undecodable {
         anyhow::Error::new(Self(error))
     }
 
-    fn because(reason: &'static str) -> anyhow::Error {
+    pub(super) fn because(reason: &'static str) -> anyhow::Error {
         Self::mark(anyhow::Error::msg(reason))
     }
 

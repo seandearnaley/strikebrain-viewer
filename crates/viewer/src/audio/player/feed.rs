@@ -12,6 +12,7 @@ pub(super) struct Ring {
     max_frames: usize,
     ended: bool,
     failed: bool,
+    abandoned: bool,
     sought: Option<u64>,
     generation: u64,
 }
@@ -50,6 +51,9 @@ impl Ring {
     }
 
     fn seek(&mut self, target: u64) {
+        if self.abandoned {
+            return;
+        }
         let here = target >= self.start_frame && (self.ended || target < self.buffered_to());
         if here && !self.failed && self.sought.is_none() {
             self.consume_to(target);
@@ -94,6 +98,7 @@ impl Feed {
                 max_frames,
                 ended: false,
                 failed: false,
+                abandoned: false,
                 sought: Some(start_frame),
                 generation: 0,
             }),
@@ -126,6 +131,13 @@ impl Feed {
         if ring.is_seeking() || ring.runs_low() {
             self.changed.notify_all();
         }
+    }
+
+    pub(super) fn abandon(&self) {
+        let mut ring = self.lock();
+        ring.abandoned = true;
+        ring.failed = true;
+        ring.sought = None;
     }
 
     pub(super) fn stopped(&self) -> &AtomicBool {

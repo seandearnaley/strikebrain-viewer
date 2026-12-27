@@ -89,6 +89,7 @@ pub(crate) struct RelatedRail {
     focused_index: Option<usize>,
     target: Option<Arc<Path>>,
     active_moment: Option<SharedString>,
+    shows_a_part: bool,
     asked_moment: Option<u64>,
     hits: Vec<Hit>,
     failed: bool,
@@ -129,6 +130,7 @@ impl RelatedRail {
             focused_index: None,
             target: None,
             active_moment: None,
+            shows_a_part: false,
             asked_moment: None,
             hits: Vec::new(),
             failed: false,
@@ -206,6 +208,7 @@ impl RelatedRail {
         self.focused_index = None;
         self.target = None;
         self.active_moment = None;
+        self.shows_a_part = false;
         self.asked_moment = None;
         self.hits.clear();
         self.failed = false;
@@ -262,6 +265,7 @@ impl RelatedRail {
             return;
         };
         let (profile, roots, moment) = (query.profile, query.roots, query.moment);
+        let needs_whole = of == NeighborsOf::PartOrWholeFile || self.shows_a_part;
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -281,7 +285,7 @@ impl RelatedRail {
                         .flatten()
                     });
                     let found = part.as_ref().is_some_and(|(hits, _)| !hits.is_empty());
-                    let whole = (of == NeighborsOf::PartOrWholeFile && !found).then(|| {
+                    let whole = (needs_whole && !found).then(|| {
                         search::hybrid::find_related_cached(
                             &store,
                             profile,
@@ -297,24 +301,25 @@ impl RelatedRail {
             let _alive = this.update_in(cx, |this, window, cx| {
                 this.load = None;
                 this.loading = false;
+                let focused = this
+                    .focused_index
+                    .and_then(|ix| this.ordered_hits().into_iter().nth(ix));
                 if let Some(whole) = whole {
                     this.active_moment = None;
+                    this.shows_a_part = false;
                     this.failed = whole.is_err();
                     this.hits = whole.unwrap_or_default();
                 }
-                if let Some((hits, label)) = part {
-                    if !hits.is_empty() {
-                        this.active_moment = label.map(SharedString::from);
-                        this.failed = false;
-                        this.hits = hits;
-                    } else if of == NeighborsOf::PartAtMoment {
-                        this.active_moment = None;
-                        this.hits.clear();
-                    }
+                if let Some((hits, label)) = part.filter(|(hits, _)| !hits.is_empty()) {
+                    this.active_moment = label.map(SharedString::from);
+                    this.shows_a_part = true;
+                    this.failed = false;
+                    this.hits = hits;
                 }
-                if this.focused_index.is_some_and(|ix| ix >= this.hits.len()) {
-                    this.focused_index = None;
-                }
+                this.focused_index = focused.and_then(|focused| {
+                    let mut rows = this.ordered_hits().into_iter();
+                    rows.position(|hit| hit.path == focused.path)
+                });
                 this.pump_thumbs(window, cx);
                 cx.notify();
                 if let Some((query, of)) = this.read_next.take() {
@@ -1249,6 +1254,79 @@ mod tests {
         assert_eq!(first_hit_and_badge(cx, handle), at("near_end.txt", "0:02"));
         cx.run_until_parked();
         assert_eq!(first_hit_and_badge(cx, handle), at("near_end.txt", "0:02"));
+    }
+
+    fn album(
+        cx: &mut TestAppContext,
+        second: Vec<f32>,
+    ) -> (Indexed, AnyWindowHandle, Entity<Stage>) {
+        let files = Indexed::new(&[
+            ("near_start.txt", along(0, 2, 1.0)),
+            ("also_start.txt", along(0, 2, 0.9)),
+            ("near_end.txt", along(1, 2, 1.0)),
+        ]);
+        let path = files.root.join("album.wav");
+        let four_seconds = vec![700; 32_000];
+        crate::audio::decode::write_test_wav(&path, 8_000, 1, &four_seconds, None, None).unwrap();
+        let spans = [0, 2_000].map(|start_ms| SegmentSpan {
+            start_ms,
+            end_ms: start_ms + 2_000,
+        });
+        let vectors = [along(0, 2, 1.0), second].concat();
+        let parts = [(path.as_path(), vectors, spans.to_vec())];
+        crate::search::seed_vectors_for_test(files.store.path(), &files.root, &parts).unwrap();
+        let (handle, view) = files.open(cx, FolderLayout::Gallery);
+        let stage = cx.read_entity(&view, |view, _| view.stage().clone());
+        open_file(cx, handle, &view, "album.wav");
+        toggle_rail(cx, handle);
+        (files, handle, stage)
+    }
+
+    fn rows(cx: &mut TestAppContext, stage: &Entity<Stage>) -> Vec<String> {
+        cx.read_entity(stage, |stage, cx| {
+            let hits = stage.related.read(cx).ordered_hits();
+            let names = hits.iter().map(|hit| hit.path.file_name().unwrap());
+            names.map(|name| name.to_string_lossy().into()).collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_moment_like_nothing_lists_what_opening_the_file_there_does(cx: &mut TestAppContext) {
+        let (_files, handle, stage) = album(cx, along(7, 8, 1.0));
+        let audio = cx.read_entity(&stage, |stage, _| stage.audio.clone());
+        audio.update(cx, |audio, cx| audio.seek_ms(3_000, cx));
+        cx.run_until_parked();
+        let followed = rows(cx, &stage);
+        cx.update_window(handle, |_, w, cx| {
+            stage.update(cx, |stage, cx| {
+                stage.forward_index_event(&IndexEvent::IndexMoved, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(followed, rows(cx, &stage));
+        assert_ne!(followed, [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn the_focused_neighbour_is_the_one_that_opens(cx: &mut TestAppContext) {
+        let (_files, _handle, stage) = album(cx, along(1, 0, 0.8));
+        let related = cx.read_entity(&stage, |stage, _| stage.related.clone());
+        let focused = |cx: &mut TestAppContext| {
+            cx.read_entity(&related, |rail, _| {
+                let hit = rail.ordered_hits().into_iter().nth(rail.focused_index?)?;
+                hit.path.file_name().map(std::ffi::OsStr::to_os_string)
+            })
+        };
+        related.update(cx, super::RelatedRail::move_focus_first);
+        let first = focused(cx);
+        let before = rows(cx, &stage);
+        let audio = cx.read_entity(&stage, |stage, _| stage.audio.clone());
+        audio.update(cx, |audio, cx| audio.seek_ms(3_000, cx));
+        cx.run_until_parked();
+        assert_ne!(before[0], rows(cx, &stage)[0], "the rows moved");
+        assert!(first.is_some());
+        assert_eq!(focused(cx), first);
     }
 
     #[gpui_kit::test]

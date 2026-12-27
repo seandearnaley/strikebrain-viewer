@@ -332,6 +332,7 @@ mod tests {
     use gpui_kit::RenderImage;
 
     use super::{ENTRY_BYTES, Look, Reading, Thumbs};
+    use crate::pdf::Refused;
     use crate::stage::gallery::read::Read;
     use crate::stage::load::stamp;
 
@@ -477,6 +478,26 @@ mod tests {
         // A picture that fitted its box fits any larger one.
         thumbs.insert(Arc::clone(&a), image(32, true), (64, 48), 2);
         assert_eq!(thumbs.wants(&a, 2, (128, 96)), None);
+    }
+
+    #[test]
+    fn a_tile_that_failed_for_want_of_a_tool_is_read_again() {
+        let mut thumbs = Thumbs::with_budget(1 << 20);
+        let clip = path("clip.mkv");
+        for (tool_found, held) in [(false, None), (true, Some(some_stamp()))] {
+            let failed = Read::of_failed_media(some_stamp(), tool_found);
+            thumbs.insert(Arc::clone(&clip), failed, (64, 48), 1);
+            assert_eq!(thumbs.wants(&clip, 2, (64, 48)), Some(Reading { held }));
+        }
+        let report = path("report.pdf");
+        for (why, held) in [
+            (Refused::Failed, None),
+            (Refused::Damaged, Some(some_stamp())),
+        ] {
+            let failed = Read::of_refused_page(some_stamp(), why);
+            thumbs.insert(Arc::clone(&report), failed, (64, 48), 1);
+            assert_eq!(thumbs.wants(&report, 2, (64, 48)), Some(Reading { held }));
+        }
     }
 
     #[test]

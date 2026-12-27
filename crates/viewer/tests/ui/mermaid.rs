@@ -441,3 +441,32 @@ fn standalone_mermaid_opens_in_quick_view_with_zoom_and_source_toggle(cx: &mut T
     })
     .expect("verify T toggles quick view to source");
 }
+
+#[gpui_kit::test]
+fn going_back_to_the_diagram_closes_the_find_bar(cx: &mut TestAppContext) {
+    let dir = folder(&[("pipeline.mmd", FLOWCHART_SOURCE)]);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let first = node(cx, &view, "pipeline.mmd");
+    click(cx, handle, row(first));
+    settle(cx, handle);
+
+    click(cx, handle, "stage");
+    press(cx, handle, "secondary-f");
+    settle(cx, handle);
+    let bar = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("stage-find-bar").is_some()
+        })
+        .unwrap()
+    };
+    assert!(bar(cx));
+    click(cx, handle, "stage-as-mermaid");
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stage-mermaid").is_some());
+    })
+    .unwrap();
+    assert!(!bar(cx));
+}

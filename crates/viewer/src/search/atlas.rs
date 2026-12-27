@@ -1813,4 +1813,42 @@ mod tests {
             "neutral stays centered at origin"
         );
     }
+
+    #[test]
+    fn a_layout_that_outlives_its_index_does_not_bring_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let profile = ModelProfile::BalancedQ8;
+        let files = [root.join("a.txt"), root.join("b.txt")];
+        for file in &files {
+            fs::write(file, b"data").unwrap();
+        }
+        let vectors = [noisy_axis(0, 1, 0.05), noisy_axis(3, 4, 0.05)];
+        crate::search::seed_vectors_for_test(
+            store.path(),
+            &root,
+            &[
+                (&files[0], vectors[0].to_vec(), Vec::new()),
+                (&files[1], vectors[1].to_vec(), Vec::new()),
+            ],
+        )
+        .unwrap();
+        let index = crate::search::index::index_path(store.path(), profile, &root);
+        let layout = build_or_load_atlas(
+            store.path(),
+            profile,
+            std::slice::from_ref(&root),
+            &root,
+            &AtomicBool::new(false),
+            |_| {
+                if index.exists() {
+                    crate::search::index::delete_index(&index).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(layout.nodes.len(), 2);
+        assert!(!index.exists());
+    }
 }

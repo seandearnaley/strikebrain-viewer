@@ -87,6 +87,18 @@ pub(crate) enum Read {
     Stopped,
 }
 
+impl Read {
+    pub(super) fn of_failed_media(stamp: Stamp, tool_found: bool) -> Self {
+        let stamp = tool_found.then_some(stamp);
+        Self::Unsupported { stamp }
+    }
+
+    pub(super) fn of_refused_page(stamp: Stamp, why: Refused) -> Self {
+        let stamp = (!matches!(why, Refused::Failed)).then_some(stamp);
+        Self::Unsupported { stamp }
+    }
+}
+
 impl std::fmt::Debug for Read {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -250,7 +262,7 @@ fn read_first_page(
     let (tile, bgra) = match first_page(path, file, stamp, target_box, stop) {
         Ok(drawn) => drawn,
         Err(Refused::Stopped) => return Read::Stopped,
-        Err(_) => return unsupported,
+        Err(why) => return Read::of_refused_page(stamp, why),
     };
     let (width, height) = (tile.width, tile.height);
     if let Some(cache) = cache {
@@ -301,12 +313,13 @@ fn read_media(
                 }
             })
         }
-        _ => None,
+        _ => return Read::Unsupported { stamp: Some(stamp) },
     };
     if stop.load(Ordering::Relaxed) {
         Read::Stopped
     } else {
-        thumbnail.unwrap_or(Read::Unsupported { stamp: Some(stamp) })
+        let tool_found = || crate::video::ffmpeg_stamp().is_some();
+        thumbnail.unwrap_or_else(|| Read::of_failed_media(stamp, tool_found()))
     }
 }
 

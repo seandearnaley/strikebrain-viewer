@@ -103,6 +103,12 @@ impl AudioView {
                 cx.notify();
             }
         });
+        cx.on_release(|this, _| {
+            if let Some(path) = &this.path {
+                this.engine.unload(path);
+            }
+        })
+        .detach();
         Self {
             state,
             engine,
@@ -217,6 +223,12 @@ impl AudioView {
             self.start_playhead_ticker(cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn audition_again(&mut self, cx: &mut Context<Self>) {
+        if self.engine.auto_audition() && !self.engine.is_playing() {
+            self.toggle_play(cx);
+        }
     }
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1250,5 +1262,37 @@ mod slice_tests {
             "got {}",
             streamed_slice.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+    use crate::audio::AudioOutput;
+
+    #[gpui_kit::test]
+    fn a_sound_ends_with_its_view(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kick.wav");
+        crate::audio::decode::write_test_wav(&path, 16_000, 1, &[900; 3_200], None, None).unwrap();
+        let decoded = crate::audio::decode_audio(&path, 100).unwrap();
+        let engine = AudioEngine::new(AudioOutput::Silent, cx.executor());
+        let shared = engine.clone();
+        let view = cx.update(|cx| {
+            let state = cx.new(|cx| AppState::new(crate::Launch::Empty, cx));
+            let volume = cx.new(|_| SliderState::new());
+            cx.new(|cx| {
+                let mut view = AudioView::new(state, shared, volume, true, cx);
+                view.show(path.into(), "kick.wav".into(), 0, decoded, None, cx);
+                view
+            })
+        });
+        assert!(engine.is_playing());
+        cx.update(|_| drop(view));
+        cx.run_until_parked();
+        assert!(!engine.is_playing());
+        assert_eq!(engine.snapshot().path, None);
     }
 }

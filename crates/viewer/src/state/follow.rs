@@ -11,6 +11,7 @@ use super::{AppState, StageView, StateEvent};
 pub const FOLLOW_SETTLE_DELAY: Duration = Duration::from_millis(250);
 
 const FOLLOW_MAX_STABILITY_CHECKS: usize = 240;
+const FOLLOW_STRAGGLER_CHECKS: usize = 2;
 
 pub(super) struct FollowState {
     folder: PathBuf,
@@ -18,6 +19,13 @@ pub(super) struct FollowState {
     pending_candidates: HashSet<PathBuf>,
     generation: u64,
     settle_task: Option<Task<Result<()>>>,
+    listed: Listed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Listed {
+    show_ignored: bool,
+    whole: bool,
 }
 
 impl std::fmt::Debug for FollowState {
@@ -67,7 +75,10 @@ fn probe_regular_file(path: &Path) -> Option<FileStamp> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum SettleOutcome {
-    Ready(PathBuf),
+    Ready {
+        newest: PathBuf,
+        growing: Vec<PathBuf>,
+    },
     Gone,
     TimedOut(Vec<PathBuf>),
 }
@@ -109,33 +120,25 @@ async fn wait_for_stable_candidate(
     if prev.is_empty() {
         return SettleOutcome::Gone;
     }
+    let mut waited_for_growing = 0;
     for _ in 0..max_checks {
         executor.timer(FOLLOW_SETTLE_DELAY).await;
-        let step = executor
-            .spawn(async move {
-                let mut next = HashMap::with_capacity(prev.len());
-                let mut stable = true;
-                for (path, old_stamp) in prev {
-                    if let Some(stamp) = probe_regular_file(&path) {
-                        if stamp.write_locked || stamp != old_stamp {
-                            stable = false;
-                        }
-                        next.insert(path, stamp);
-                    }
-                }
-                if next.is_empty() {
-                    return (next, Some(SettleOutcome::Gone));
-                }
-                if stable && let Some(winner) = pick_newest(&next) {
-                    return (next, Some(SettleOutcome::Ready(winner)));
-                }
-                (next, None)
-            })
-            .await;
-        if let Some(outcome) = step.1 {
-            return outcome;
+        let now = probe_candidates(prev.keys().cloned().collect(), &executor).await;
+        if now.is_empty() {
+            return SettleOutcome::Gone;
         }
-        prev = step.0;
+        let (stable, growing): (HashMap<_, _>, HashMap<_, _>) = now
+            .iter()
+            .map(|(path, stamp)| (path.clone(), *stamp))
+            .partition(|(path, stamp)| !stamp.write_locked && prev.get(path) == Some(stamp));
+        if let Some(newest) = pick_newest(&stable) {
+            if growing.is_empty() || waited_for_growing == FOLLOW_STRAGGLER_CHECKS {
+                let growing = growing.into_keys().collect();
+                return SettleOutcome::Ready { newest, growing };
+            }
+            waited_for_growing += 1;
+        }
+        prev = now;
     }
     SettleOutcome::TimedOut(prev.into_keys().collect())
 }
@@ -203,6 +206,10 @@ impl AppState {
             return;
         };
         let (seen, _) = collect_regular_files(explorer, folder_id, &target);
+        let listed = Listed {
+            show_ignored: self.show_ignored,
+            whole: !explorer.tree().is_partial(folder_id),
+        };
         if let Some(root_key) = self
             .folders
             .iter()
@@ -217,6 +224,7 @@ impl AppState {
             pending_candidates: HashSet::new(),
             generation: 0,
             settle_task: None,
+            listed,
         });
         cx.notify();
     }
@@ -265,9 +273,17 @@ impl AppState {
             return;
         };
         let (current_files, visible_files) = collect_regular_files(explorer, folder_id, &target);
+        let listed = Listed {
+            show_ignored: self.show_ignored,
+            whole: !explorer.tree().is_partial(folder_id),
+        };
         let Some(follow) = self.follow.as_mut() else {
             return;
         };
+        if std::mem::replace(&mut follow.listed, listed) != listed {
+            follow.seen.extend(current_files);
+            return;
+        }
         let mut added = false;
         for path in visible_files {
             if !follow.seen.contains(&path) && follow.pending_candidates.insert(path) {
@@ -278,9 +294,15 @@ impl AppState {
             current_files.contains(path) || follow.pending_candidates.contains(path)
         });
         follow.seen.extend(current_files);
-        if !added {
-            return;
+        if added {
+            self.settle_followed_files(cx);
         }
+    }
+
+    fn settle_followed_files(&mut self, cx: &mut Context<Self>) {
+        let Some(follow) = self.follow.as_mut() else {
+            return;
+        };
         follow.generation = follow.generation.wrapping_add(1);
         let generation = follow.generation;
         let candidates: Vec<PathBuf> = follow.pending_candidates.iter().cloned().collect();
@@ -309,7 +331,14 @@ impl AppState {
         follow.settle_task = None;
         follow.pending_candidates.clear();
         match outcome {
-            SettleOutcome::Ready(path) => self.show_followed_file(&path, cx),
+            SettleOutcome::Ready { newest, growing } => {
+                follow.pending_candidates.extend(growing);
+                let growing = !follow.pending_candidates.is_empty();
+                self.show_followed_file(&newest, cx);
+                if growing {
+                    self.settle_followed_files(cx);
+                }
+            }
             SettleOutcome::Gone => {}
             SettleOutcome::TimedOut(paths) => {
                 for path in &paths {
@@ -347,10 +376,7 @@ impl AppState {
         };
         self.clear_compare_silently();
         self.fragment = None;
-        self.pending_link = None;
-        self.pending_match = None;
-        self.pending_seek = None;
-        self.pending_heatmap = None;
+        self.forget_pending_jump();
         self.current = Some(node);
         self.view = target_view;
         self.record(record);
@@ -712,6 +738,94 @@ mod tests {
         cx.run_until_parked();
         state.read_with(cx, |s, _| {
             assert_eq!(current_name(s).as_deref(), Some("long_render.txt"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn files_that_only_became_listed_are_not_followed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(root.join("old.log"), "old").unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            s.toggle_follow_folder(cx);
+            s.toggle_show_ignored(cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(FOLLOW_SETTLE_DELAY);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert_eq!(current_name(s), None));
+
+        std::fs::write(root.join("new.log"), "new").unwrap();
+        state.update(cx, AppState::refresh);
+        cx.run_until_parked();
+        cx.executor().advance_clock(FOLLOW_SETTLE_DELAY);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert_eq!(current_name(s).as_deref(), Some("new.log"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn follow_turned_on_during_a_slow_scan_waits_for_what_is_new(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/old.txt"), "old").unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        state.update(cx, |s, _| {
+            s.folders[0].scan_task = None;
+            s.folders[0].pending_resolve = None;
+        });
+        cx.executor().advance_clock(crate::state::scan::SLOW_SCAN);
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            s.toggle_follow_folder(cx);
+            assert!(s.is_following_folder());
+            let tree = explorer::scan(
+                &root,
+                explorer::ScanOptions::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+            let generation = s.folders[0].generation;
+            s.finish_scan(0, generation, Ok(Arc::new(tree)), cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(FOLLOW_SETTLE_DELAY);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert_eq!(current_name(s), None));
+    }
+
+    #[gpui_kit::test]
+    fn a_file_that_never_stops_growing_does_not_hide_the_finished_ones(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::write(root.join("seed.txt"), "seed").unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        state.update(cx, AppState::toggle_follow_folder);
+        let mut log = std::fs::File::create(root.join("render.log")).unwrap();
+        std::fs::write(root.join("frame.txt"), "frame").unwrap();
+        state.update(cx, AppState::refresh_and_land);
+        cx.run_until_parked();
+        for _ in 0..20 {
+            log.write_all(b"line\n").unwrap();
+            log.flush().unwrap();
+            cx.executor().advance_clock(FOLLOW_SETTLE_DELAY);
+            cx.run_until_parked();
+        }
+        state.read_with(cx, |s, _| {
+            assert_eq!(current_name(s).as_deref(), Some("frame.txt"));
+        });
+        drop(log);
+        cx.executor().advance_clock(FOLLOW_SETTLE_DELAY);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert_eq!(current_name(s).as_deref(), Some("render.log"));
         });
     }
 }

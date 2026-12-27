@@ -532,7 +532,7 @@ pub(super) fn details_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     let muted = cx.theme().muted_foreground;
     let hover = cx.theme().muted;
     let drag = (tree.is_joined() || tree.root_path().is_absolute())
-        .then(|| crate::drag::DraggedItems::for_node(state.clone(), node, false));
+        .then(|| crate::drag::DraggedItems::for_node(state.clone(), tree, node, false));
     let is_cut = state.read(cx).is_path_cut(&tree.abs_path(id));
     columns::line()
         .id(("folder-entry", id.index()))

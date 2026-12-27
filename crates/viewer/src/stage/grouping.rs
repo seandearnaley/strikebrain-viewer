@@ -432,6 +432,16 @@ impl Groups {
         self.scroll.get_or_insert_with(VirtualListScrollHandle::new)
     }
 
+    pub(crate) fn shows_row(&self, row: usize, viewport: Pixels) -> bool {
+        let Some(((_, layout), scroll)) = self.layout.as_ref().zip(self.scroll.as_ref()) else {
+            return false;
+        };
+        let above = layout.sizes.iter().take(row);
+        let top = above.fold(scroll.offset().y, |top, size| top + size.height);
+        let height = layout.sizes.get(row).map(|size| size.height);
+        height.is_some_and(|height| top + height > px(0.) && top < viewport)
+    }
+
     pub(crate) fn scroll_to_top(&mut self) {
         self.scroll = None;
     }
