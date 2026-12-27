@@ -1,0 +1,10 @@
+/dist/
+/tour/build/
+/node_modules/
+/shots/
+.next/
+.vercel/
+next-env.d.ts
+*.tsbuildinfo
+/playwright-report/
+/test-results/
