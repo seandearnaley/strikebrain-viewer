@@ -166,6 +166,20 @@ fn a_bar_click_hides_the_ring_and_keeps_focus_in_the_tree(cx: &mut TestAppContex
     })
     .unwrap();
 
+    click(cx, handle, "back");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("ring").is_none());
+    })
+    .unwrap();
+    assert!(is_focused(cx, handle, "tree"));
+
+    press(cx, handle, "down");
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.try_find("ring").is_some());
+    })
+    .unwrap();
+
     click(cx, handle, "add-folder");
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|_| None);
@@ -177,7 +191,6 @@ fn a_bar_click_hides_the_ring_and_keeps_focus_in_the_tree(cx: &mut TestAppContex
     .unwrap();
     assert!(is_focused(cx, handle, "tree"));
 
-    // The next key brings the ring back.
     press(cx, handle, "down");
     cx.update_window(handle, |_, window, _| {
         assert!(window.try_find("ring").is_some());

@@ -42,7 +42,7 @@ A new version downloads by itself, is checked against GitHub's digest (and on ma
 
 ## Folders and files
 
-Add Folder (⌘O, the bar's folder button, or File > Add Folder…) adds a folder, as does dropping one on the window. Each folder is a top-level row in the sidebar. Remove one with the button that shows on its row when you point at it, or with ⌘⌫ (Ctrl+Backspace on Windows and Linux); that takes it out of the sidebar and leaves it on disk.
+Add Folder (⌘O, **Add Folder** in the sidebar footer, right-clicking empty space in the sidebar, or File > Add Folder…) adds a folder, as does dropping one on the window. Each folder is a top-level row in the sidebar. Remove one with the button that shows on its row when you point at it, or with ⌘⌫ (Ctrl+Backspace on Windows and Linux); that takes it out of the sidebar and leaves it on disk.
 
 A file opened on its own (named on the command line, dropped on the window, or sent by Open With) shows in an open folder that holds it, or else as a row of its own until the app quits. The app does not read the folder around it.
 

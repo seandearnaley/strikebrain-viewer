@@ -1,12 +1,11 @@
-//! The explorer pane: the folder tree and the controls above it.
+//! The explorer pane: the folder tree and the controls around it.
 //!
-//! Top to bottom, the spec's regions: filter input and kind control
-//! (`filter_bar.rs`), column header (`columns/header.rs`), the tree with a
-//! selection bar floating over it (`selection_bar.rs`), Smart Views and
-//! Concepts (`smart_views.rs`), and a footer with what is being indexed and the way
-//! to Index Settings (`content/`). The pane
-//! starts at the filter: its commands are in the window's title bar
-//! (`title_bar.rs`). With no folder the pane shows only "Add Folder".
+//! Top to bottom: filter input and kind control (`filter_bar.rs`), column
+//! header (`columns/header.rs`), the tree with a selection bar floating over
+//! it (`selection_bar.rs`), Smart Views and Concepts (`smart_views.rs`), and
+//! a persistent footer holding Add Folder, Index Settings, and live activity
+//! (`content/`). With no folder the pane shows an empty dropzone above the
+//! same footer.
 
 mod content;
 mod filter_bar;
@@ -25,6 +24,7 @@ use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -32,8 +32,8 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EventEmitter,
     FocusHandle, Focusable, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
     ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window, canvas, div, point,
-    prelude::*, px, uniform_list,
+    TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window, canvas, container_query, div,
+    point, prelude::*, px, uniform_list,
 };
 
 use crate::app::AppView;
@@ -56,6 +56,8 @@ pub(crate) use selection_bar::{grouped, grouped_u64};
 
 /// Rows a page key moves when the tree has not been laid out yet.
 const FALLBACK_PAGE: usize = 10;
+
+const COMPACT_FOOTER_WIDTH: f32 = 244.0;
 
 /// The part of the explorer pane that holds keyboard focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -889,6 +891,7 @@ impl ExplorerPanel {
         .absolute()
         .inset_0();
         let indicator = self.render_drop_indicator(rows_len, cx);
+        let menu_state = self.state.clone();
 
         let tree = div()
             .id("tree")
@@ -932,7 +935,10 @@ impl ExplorerPanel {
                     .vertical_scrollbar(&self.scroll)
                 }
             })
-            .children(indicator);
+            .children(indicator)
+            .context_menu(move |menu, _, cx| {
+                crate::context_menu::build_explorer_menu(menu, &menu_state, cx)
+            });
 
         div()
             .relative()
@@ -1091,6 +1097,7 @@ impl ExplorerPanel {
     /// place, in its own key context: Tab, shift-Tab and ⌘F reach the root
     /// view, and the tree's keys have nothing to act on.
     fn render_without_tree(&self, content: Option<AnyElement>) -> AnyElement {
+        let menu_state = self.state.clone();
         div()
             .id("explorer-body")
             .test_support()
@@ -1100,11 +1107,12 @@ impl ExplorerPanel {
             .min_h_0()
             .w_full()
             .children(content)
+            .context_menu(move |menu, _, cx| {
+                crate::context_menu::build_explorer_menu(menu, &menu_state, cx)
+            })
             .into_any_element()
     }
 
-    /// No folder: canonical empty state with a dashed dropzone frame and
-    /// primary Add Folder action.
     fn render_empty(cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         div()
@@ -1129,16 +1137,6 @@ impl ExplorerPanel {
                                     ),
                             )
                             .title(EmptyTitle::new().child("No Folders")),
-                    )
-                    .content(
-                        EmptyContent::new().child(
-                            Button::new("add-folder")
-                                .primary()
-                                .label("Add Folder")
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(AddFolder), cx);
-                                }),
-                        ),
                     ),
             )
             .into_any_element()
@@ -1181,9 +1179,6 @@ impl ExplorerPanel {
             )
             .into_any_element()
     }
-    /// Quiet status and settings footer at the bottom of the sidebar: live
-    /// indexing/folder activity on the left and a muted Index Settings pill on
-    /// the right.
     fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let status = self
@@ -1206,17 +1201,12 @@ impl ExplorerPanel {
                     .then_some(content::ActivityBar::Indeterminate)
             });
         let multi_row = self.library_is_active();
-        h_flex()
+        v_flex()
             .id("sidebar-footer")
             .test_support()
             .relative()
             .flex_shrink_0()
-            .when(multi_row, |f| f.min_h(px(44.)).py_1())
-            .when(!multi_row, Styled::h_7)
-            .px_2()
-            .gap_1()
-            .items_center()
-            .justify_between()
+            .w_full()
             .border_t_1()
             .border_color(theme.sidebar_border)
             .when_some(progress_bar, |footer, bar| {
@@ -1234,13 +1224,56 @@ impl ExplorerPanel {
                 };
                 footer.child(div().absolute().left_0().right_0().top_0().child(indicator))
             })
+            .when_some(status, |footer, status| {
+                footer.child(
+                    h_flex()
+                        .id("sidebar-activity")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .when(multi_row, |row| row.min_h(px(40.)).py_1())
+                        .when(!multi_row, Styled::h_7)
+                        .px_2()
+                        .gap_1()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.sidebar_border)
+                        .child(status),
+                )
+            })
+            .child(div().w_full().h_7().child(container_query(|size, _, cx| {
+                Self::render_footer_actions(size.width < px(COMPACT_FOOTER_WIDTH), cx)
+            })))
+    }
+
+    fn render_footer_actions(compact: bool, cx: &App) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        h_flex()
+            .size_full()
+            .px_1p5()
+            .gap_1()
+            .items_center()
+            .justify_between()
             .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .children(status),
+                Button::new("add-folder")
+                    .xsmall()
+                    .ghost()
+                    .icon(
+                        Icon::new(Icons::FolderPlus)
+                            .size_3()
+                            .text_color(theme.sidebar_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.sidebar_foreground)
+                            .child("Add Folder"),
+                    )
+                    .tooltip_with_action("Add Folder", &AddFolder, None)
+                    .accessibility_label("Add Folder")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(AddFolder), cx);
+                    }),
             )
             .child(
                 Button::new("index-settings")
@@ -1251,12 +1284,14 @@ impl ExplorerPanel {
                             .size_3()
                             .text_color(theme.muted_foreground),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Index Settings"),
-                    )
+                    .when(!compact, |btn| {
+                        btn.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Index Settings"),
+                        )
+                    })
                     .tooltip("Index Settings")
                     .accessibility_label("Index Settings")
                     .on_click(|_, window, cx| {
@@ -1440,7 +1475,9 @@ impl Render for ExplorerPanel {
 
         let state = self.state.read(cx);
         if state.is_empty() {
-            return panel.child(self.render_without_tree(Some(Self::render_empty(cx))));
+            return panel
+                .child(self.render_without_tree(Some(Self::render_empty(cx))))
+                .child(self.render_footer(cx));
         }
         // The header labels rows, so it shows only with a tree.
         let (header, body) = match state.explorer() {

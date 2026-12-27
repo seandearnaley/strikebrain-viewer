@@ -4,7 +4,7 @@
 //!
 //! Its part over the explorer is exactly as wide as the explorer, so the
 //! rule beside it continues the split's divider: the traffic lights'
-//! room and the sidebar button, then Add Folder and More at its right end,
+//! room and the sidebar button, then More at its right end,
 //! and the scan's progress along its bottom edge. While the explorer is
 //! hidden the part holds only the lights' room and the sidebar button, and
 //! no rule is drawn. Its part over the stage holds Back and Forward, the
@@ -41,10 +41,10 @@ use gpui_kit::{
 };
 
 use crate::keys::{
-    AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
-    DeselectAll, ExpandAll, GoBack, GoForward, OpenInFullWindow, OpenSearch, Refresh,
-    SelectAllFiles, ShowUpdate, StartPresenting, ToggleCheckAutomatically, ToggleInspector,
-    ToggleRelated, ToggleShowIgnored, ToggleSidebar,
+    AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll, DeselectAll,
+    ExpandAll, GoBack, GoForward, OpenInFullWindow, OpenSearch, Refresh, SelectAllFiles,
+    ShowUpdate, StartPresenting, ToggleCheckAutomatically, ToggleInspector, ToggleRelated,
+    ToggleShowIgnored, ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
 use crate::theme::Appearance;
@@ -211,14 +211,6 @@ fn explorer_part(
         .child(div().flex_1())
         .when_some(warning, |part, message| {
             part.child(warning_refresh(&message, cx))
-        })
-        .when(open, |part| {
-            part.child(command(
-                "add-folder",
-                Icons::FolderPlus,
-                "Add Folder",
-                AddFolder,
-            ))
         })
         .child(more(state, open, appearance, automatic))
         .when(slow, |part| {
