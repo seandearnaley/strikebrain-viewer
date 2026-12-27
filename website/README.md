@@ -37,3 +37,13 @@ Ultracite runs Oxfmt and type-aware Oxlint. The npm prepare step adds Effect dia
 Vercel project `brainstrike/strikebrain-viewer` tracks `seandearnaley/strikebrain-viewer` with `website` as its root directory. Vercel builds previews from branches and serves `main` at <https://strikebrain.brainstrike.ai>. Only the website dependencies are installed. The app and the Remotion renderer do not run on Vercel.
 
 [Website CI](../.github/workflows/website.yml) checks the site and film on website pull requests and pushes to main. The repository's Rust checks still apply. Review the preview and all checks before merging. For a rollback, restore the previous verified production deployment in Vercel and revert the source change through a pull request.
+
+### Release webhook
+
+GitHub sends release events as JSON to `https://strikebrain.brainstrike.ai/api/github-release`. The [handler](pages/api/github-release.ts) uses the Pages API so `res.revalidate("/")` regenerates the homepage before it acknowledges a successful refresh. The hourly check remains a fallback for missed deliveries. Publishing requires no site commit or deploy.
+
+The [Effect program](server/webhook.ts) verifies GitHub’s SHA-256 signature over the raw request body, checks the repository and accepts stable publications and promotions. It retries briefly while GitHub updates its latest release. Only a matching tag with all expected assets can trigger a refresh. Download URLs always come from the existing package definitions.
+
+The repository webhook subscribes only to **Releases**, with TLS verification enabled. Its secret matches the production-only Vercel Secret `GITHUB_RELEASE_WEBHOOK_SECRET`. For rotation, generate 32 random bytes, encode as hex, update Vercel, redeploy production, then update the GitHub hook with the same value. Keep it out of source control and previews.
+
+Use **Settings → Webhooks → Recent Deliveries** in GitHub to check delivery. A successful refresh returns 200. Pings and ignored actions return 204. A 503 means the site could not confirm or refresh the release, or the secret is missing. Verify the release and configuration, then redeliver the publication. The tests use an ephemeral secret and a simulated feed.

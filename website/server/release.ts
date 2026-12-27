@@ -5,12 +5,13 @@ import { fallbackVersion, packages } from "../lib/downloads.ts";
 
 const endpoint =
   "https://api.github.com/repos/seandearnaley/strikebrain-viewer/releases/latest";
+export const stableTag = Schema.String.check(
+  Schema.isPattern(/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u)
+);
 const Release = Schema.Struct({
   draft: Schema.Literal(false),
   prerelease: Schema.Literal(false),
-  tag_name: Schema.String.check(
-    Schema.isPattern(/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u)
-  ),
+  tag_name: stableTag,
   assets: Schema.Array(
     Schema.Struct({
       name: Schema.String,
