@@ -274,7 +274,7 @@ impl AppState {
         self.clear_follow();
         self.gallery_order = None;
         self.fragment = None;
-        self.pending_link = None;
+        self.forget_pending_jump();
         self.settle_checks(before, cx);
         self.record(Record::Add);
     }
@@ -295,7 +295,7 @@ impl AppState {
             return;
         }
         self.fragment = None;
-        self.pending_link = None;
+        self.forget_pending_jump();
         self.open_entry(node, cx);
         self.record(Record::Add);
     }
@@ -338,7 +338,7 @@ impl AppState {
     ) {
         self.clear_follow();
         self.fragment = None;
-        self.pending_link = None;
+        self.forget_pending_jump();
         self.open_entry(node, cx);
         if self.view == super::StageView::File
             && self.explorer.as_ref().is_some_and(|e| {
@@ -414,7 +414,7 @@ impl AppState {
         if let Some(to) = to {
             self.clear_follow();
             self.fragment = None;
-            self.pending_link = None;
+            self.forget_pending_jump();
             self.current = Some(to);
             self.record(Record::Replace);
             cx.emit(StateEvent::CurrentMoved);

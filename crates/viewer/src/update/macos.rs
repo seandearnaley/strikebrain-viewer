@@ -19,6 +19,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -340,7 +341,7 @@ fn stage_offer_with(
     populate: impl FnOnce(&Path, &Path) -> Result<PathBuf, Error>,
 ) -> Result<(PathBuf, OfferLease), Error> {
     let staging_root = installed.with_file_name(STAGING);
-    fs::create_dir_all(&staging_root).map_err(Error::Io)?;
+    let root_lock = lock_staging_root(&staging_root)?;
     cleanup_stale_offers(installed, &staging_root, Some(offer_id));
 
     let offer_dir = staging_root.join(offer_id);
@@ -350,7 +351,11 @@ fn stage_offer_with(
 
     fs::create_dir_all(&offer_dir).map_err(Error::Io)?;
     let lease_file = open_lock_file(&offer_dir.join(OFFER_LEASE))?;
-    acquire_lock(&lease_file, LOCK_TIMEOUT)?;
+    let leased = lease_file.try_lock().is_ok();
+    drop(root_lock);
+    if !leased {
+        acquire_lock(&lease_file, LOCK_TIMEOUT)?;
+    }
 
     if !offer_dir.join(OLD).exists()
         && let Ok(existing) = the_app(&offer_dir)
@@ -415,7 +420,7 @@ fn clear_offer_bundles(offer_dir: &Path, installed: &Path) -> Result<(), Error> 
     Ok(())
 }
 
-pub(crate) fn check_staged(
+fn check_staged(
     installed: &Path,
     staged: &Path,
     signer: &Signer,
@@ -465,6 +470,33 @@ fn acquire_lock(file: &File, timeout: Duration) -> Result<(), Error> {
     }
 }
 
+fn lock_staging_root(staging_root: &Path) -> Result<File, Error> {
+    let lock_path = staging_root.join(ROOT_LOCK);
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        let opened = fs::create_dir_all(staging_root)
+            .map_err(Error::Io)
+            .and_then(|()| open_lock_file(&lock_path));
+        let left = deadline.saturating_duration_since(Instant::now());
+        match opened {
+            Ok(lock) => {
+                acquire_lock(&lock, left)?;
+                if is_still_at(&lock, &lock_path) {
+                    return Ok(lock);
+                }
+            }
+            Err(error) if left.is_zero() => return Err(error),
+            Err(_) => std::thread::yield_now(),
+        }
+    }
+}
+
+fn is_still_at(file: &File, path: &Path) -> bool {
+    file.metadata().is_ok_and(|held| {
+        fs::metadata(path).is_ok_and(|named| (held.dev(), held.ino()) == (named.dev(), named.ino()))
+    })
+}
+
 fn has_recoverable_old(dir: &Path, installed: &Path) -> bool {
     dir.join(OLD).is_dir() && !installed.exists()
 }
@@ -504,8 +536,8 @@ fn try_prune_empty_staging_root(staging_root: &Path) {
     let lock_path = staging_root.join(ROOT_LOCK);
     let lock = match OpenOptions::new().read(true).write(true).open(&lock_path) {
         Ok(file) => match file.try_lock() {
-            Ok(()) => Some(file),
-            Err(_) => return,
+            Ok(()) if is_still_at(&file, &lock_path) => Some(file),
+            Ok(()) | Err(_) => return,
         },
         Err(_) => None,
     };
@@ -739,11 +771,25 @@ fn said(output: &Output) -> String {
         .unwrap_or_else(|| output.status.to_string())
 }
 
-pub(crate) fn swap(
+pub(crate) fn install(
     installed: &Path,
     staged: &Path,
-    lease: Option<OfferLease>,
+    signer: &Signer,
+    version: &semver::Version,
+    mut lease: Option<OfferLease>,
 ) -> Result<(), Error> {
+    let installing = check_staged(installed, staged, signer, version, &mut lease)
+        .and_then(|()| swap(installed, staged, lease));
+    installing.or_else(|error| {
+        if has_reached(installed, version) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
+}
+
+fn swap(installed: &Path, staged: &Path, lease: Option<OfferLease>) -> Result<(), Error> {
     swap_with(installed, staged, lease, |from, to| fs::rename(from, to))
 }
 
@@ -755,11 +801,7 @@ fn swap_with(
 ) -> Result<(), Error> {
     let staging_root = staging_root_of(staged);
     let root_lock = match staging_root {
-        Some(root) => {
-            let lock = open_lock_file(&root.join(ROOT_LOCK))?;
-            acquire_lock(&lock, LOCK_TIMEOUT)?;
-            Some((root, lock))
-        }
+        Some(root) => Some((root, lock_staging_root(root)?)),
         None => None,
     };
 
@@ -767,6 +809,10 @@ fn swap_with(
         drop(lease);
         drop(root_lock);
         return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
+    }
+    if parsed_version(staged).is_some_and(|offered| has_reached(installed, &offered)) {
+        finish_swap(installed, staged, lease, root_lock);
+        return Ok(());
     }
 
     let old = staged.with_file_name(OLD);
@@ -795,6 +841,25 @@ fn swap_with(
         };
     }
 
+    finish_swap(installed, staged, lease, root_lock);
+    Ok(())
+}
+
+fn parsed_version(app: &Path) -> Option<semver::Version> {
+    let found = version_of(app).ok().flatten()?;
+    semver::Version::parse(&found).ok()
+}
+
+fn has_reached(app: &Path, version: &semver::Version) -> bool {
+    parsed_version(app).is_some_and(|found| found >= *version)
+}
+
+fn finish_swap(
+    installed: &Path,
+    staged: &Path,
+    lease: Option<OfferLease>,
+    root_lock: Option<(&Path, File)>,
+) {
     drop(lease);
     remove_offer_dir_only(installed, staged);
     if let Some((root, lock)) = root_lock {
@@ -802,7 +867,6 @@ fn swap_with(
         drop(lock);
         try_prune_empty_staging_root(root);
     }
-    Ok(())
 }
 
 fn staging_root_of(staged: &Path) -> Option<&Path> {
@@ -816,10 +880,12 @@ fn staging_root_of(staged: &Path) -> Option<&Path> {
 }
 
 fn remove_offer_if_unheld(installed: &Path, staged: &Path) {
-    let root = staging_root_of(staged).map(Path::to_path_buf);
+    let root = staging_root_of(staged);
+    let lock = root.and_then(|root| lock_staging_root(root).ok());
     remove_offer_dir_only(installed, staged);
+    drop(lock);
     if let Some(root) = root {
-        try_prune_empty_staging_root(&root);
+        try_prune_empty_staging_root(root);
     }
 }
 
@@ -1065,6 +1131,19 @@ Chosen signature=1
         );
         assert_eq!(listing(tmp.path()), ["Strikebrain Viewer.app"]);
         assert_eq!(executable(&installed), "old");
+    }
+
+    #[test]
+    fn an_offer_another_copy_installed_only_needs_the_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (installed, staged) = installed_and_staged(tmp.path());
+        let offered = semver::Version::new(9, 9, 9);
+        fs::remove_dir_all(&staged).unwrap();
+        for (found, only_restarts) in [("9.9.8", false), ("9.9.9", true), ("10.0.0", true)] {
+            bundle_of_version(&installed, found);
+            let result = install(&installed, &staged, &ours(), &offered, None);
+            assert_eq!(result.is_ok(), only_restarts, "{found}: {result:?}");
+        }
     }
 
     #[test]
@@ -1618,6 +1697,80 @@ Chosen signature=1
         swap(&installed, &staged_c, Some(lease_c)).unwrap();
         assert_eq!(executable(&installed), "v4");
         assert_eq!(listing(tmp.path()), ["Strikebrain Viewer.app"]);
+    }
+
+    fn an_offer_of(version: &str, installed: &Path) -> (PathBuf, OfferLease) {
+        let release: semver::Version = version.parse().unwrap();
+        stage_offer_with(
+            Path::new("unused.dmg"),
+            &offer_key(&release, &[0x77; 32]),
+            installed,
+            |_| Ok(()),
+            |_, dir| {
+                let app = dir.join("Strikebrain Viewer.app");
+                bundle_of_version(&app, version);
+                Ok(app)
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_offer_never_replaces_an_app_updated_to_it_or_past_it_meanwhile() {
+        for (now_installed, left) in [("2.0.0", "2.0.0"), ("3.0.0", "3.0.0"), ("1.5.0", "2.0.0")] {
+            let apps = tempfile::tempdir().unwrap();
+            let installed = apps.path().join("Strikebrain Viewer.app");
+            bundle_of_version(&installed, "1.0.0");
+            let (staged, lease) = an_offer_of("2.0.0", &installed);
+            bundle_of_version(&installed, now_installed);
+            swap(&installed, &staged, Some(lease)).unwrap();
+            assert_eq!(
+                version_of(&installed).unwrap().as_deref(),
+                Some(left),
+                "installed meanwhile: {now_installed}"
+            );
+            assert_eq!(listing(apps.path()), ["Strikebrain Viewer.app"]);
+        }
+    }
+
+    #[test]
+    fn copies_that_stage_at_once_never_take_each_others_folders() {
+        const COPIES: u8 = 6;
+        const ROUNDS: u8 = 60;
+        let apps = tempfile::tempdir().unwrap();
+        let installed = apps.path().join("Strikebrain Viewer.app");
+        bundle(&installed, "installed");
+        let failures: Vec<String> = std::thread::scope(|scope| {
+            let copies: Vec<_> = (0..COPIES)
+                .map(|copy| {
+                    let installed = &installed;
+                    scope.spawn(move || {
+                        (0..ROUNDS)
+                            .filter_map(|round| {
+                                let release = semver::Version::new(2, copy.into(), round.into());
+                                let staged = stage_offer_with(
+                                    Path::new("unused.dmg"),
+                                    &offer_key(&release, &[copy; 32]),
+                                    installed,
+                                    |_| Ok(()),
+                                    |_, dir| {
+                                        let app = dir.join("Strikebrain Viewer.app");
+                                        fs::create_dir(&app).map_err(Error::Io)?;
+                                        Ok(app)
+                                    },
+                                );
+                                staged.err().map(|error| format!("{release}: {error}"))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            copies
+                .into_iter()
+                .flat_map(|copy| copy.join().unwrap())
+                .collect()
+        });
+        assert_eq!(failures, Vec::<String>::new());
     }
 
     #[test]

@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::explorer_panel::grouped;
 
@@ -16,6 +16,13 @@ pub(crate) struct TrashedEntry {
     pub(crate) original: PathBuf,
     pub(crate) trashed: Option<PathBuf>,
     pub(crate) trashinfo: Option<PathBuf>,
+}
+
+impl TrashedEntry {
+    pub(super) fn is_lost(&self) -> bool {
+        let trashed = self.trashed.as_deref();
+        trashed.is_none_or(|at| !path_exists_no_follow(at))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,21 +93,37 @@ pub(crate) struct UndoFailure {
     pub(crate) remaining: Option<UndoEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct UndoId(u64);
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UndoStack {
-    entries: VecDeque<UndoEntry>,
+    entries: VecDeque<(UndoId, UndoEntry)>,
+    pushed: u64,
 }
 
 impl UndoStack {
-    pub(crate) fn push(&mut self, entry: UndoEntry) {
-        if self.entries.len() >= MAX_UNDO_DEPTH {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(entry);
+    pub(crate) fn push(&mut self, entry: UndoEntry) -> UndoId {
+        self.pushed += 1;
+        let id = UndoId(self.pushed);
+        self.put_back(id, entry);
+        id
     }
 
-    pub(crate) fn pop(&mut self) -> Option<UndoEntry> {
-        self.entries.pop_back()
+    pub(crate) fn take(&mut self, id: Option<UndoId>) -> Option<(UndoId, UndoEntry)> {
+        let Some(id) = id else {
+            return self.entries.pop_back();
+        };
+        let at = self.entries.iter().position(|(held, _)| *held == id)?;
+        self.entries.remove(at)
+    }
+
+    pub(crate) fn put_back(&mut self, id: UndoId, entry: UndoEntry) {
+        let at = self.entries.partition_point(|(held, _)| *held < id);
+        self.entries.insert(at, (id, entry));
+        if self.entries.len() > MAX_UNDO_DEPTH {
+            self.entries.pop_front();
+        }
     }
 
     #[cfg(test)]
@@ -112,7 +135,7 @@ impl UndoStack {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn peek_label(&self) -> Option<String> {
-        self.entries.back().map(UndoEntry::label)
+        self.entries.back().map(|(_, entry)| entry.label())
     }
 }
 
@@ -131,65 +154,94 @@ pub(crate) fn execute_undo(
 
 fn undo_moved(
     mut pairs: Vec<(PathBuf, PathBuf)>,
-    replaced: Vec<TrashedEntry>,
+    mut replaced: Vec<TrashedEntry>,
 ) -> Result<UndoOutcome, Box<UndoFailure>> {
+    let mut taken: HashSet<PathBuf> = pairs.iter().map(|(_, current)| current.clone()).collect();
     let mut affected = Vec::with_capacity(pairs.len() * 2 + replaced.len());
     let mut focus = None;
-    while let Some((original, current)) = pairs.pop() {
-        let step_err = if !path_exists_no_follow(&current) {
-            Some(FileOpError::NotFound(current.clone()))
-        } else if path_exists_no_follow(&original) {
-            Some(FileOpError::AlreadyExists(original.clone()))
-        } else {
-            move_path(&current, &original).err()
+    let mut lost = None;
+    let stuck = loop {
+        if let Some(entry) = replaced.pop_if(|entry| !taken.contains(&entry.original)) {
+            match put_back(&entry) {
+                Ok(()) => affected.push(entry.original),
+                Err(error) if entry.is_lost() => {
+                    lost.get_or_insert(error);
+                }
+                Err(error) => {
+                    replaced.push(entry);
+                    break Some(error);
+                }
+            }
+            continue;
+        }
+        let Some((original, current)) = pairs.pop() else {
+            break None;
         };
-        if let Some(error) = step_err {
+        if !path_exists_no_follow(&current) {
+            taken.remove(&current);
+            lost.get_or_insert(FileOpError::NotFound(current));
+            continue;
+        }
+        if let Err(error) = move_home(&current, &original) {
             pairs.push((original, current));
-            return Err(Box::new(UndoFailure {
-                error,
-                affected_paths: affected,
-                focus_path: focus,
-                remaining: Some(UndoEntry::Moved { pairs, replaced }),
-            }));
+            break Some(error);
         }
-        if focus.is_none() {
-            focus = Some(original.clone());
-        }
+        taken.remove(&current);
+        focus.get_or_insert_with(|| original.clone());
         affected.push(current);
         affected.push(original);
+    };
+    let remaining = stuck
+        .is_some()
+        .then_some(UndoEntry::Moved { pairs, replaced });
+    match stuck.or(lost) {
+        None => Ok(UndoOutcome {
+            summary: "Moved back".to_owned(),
+            affected_paths: affected,
+            focus_path: focus,
+        }),
+        Some(error) => Err(Box::new(UndoFailure {
+            error,
+            affected_paths: affected,
+            focus_path: focus,
+            remaining,
+        })),
     }
-    if !replaced.is_empty() {
-        match restore_trashed_entries(replaced) {
-            Ok((restored_paths, restored_focus)) => {
-                if focus.is_none() {
-                    focus = restored_focus;
-                }
-                affected.extend(restored_paths);
-            }
-            Err(mut failure) => {
-                affected.extend(failure.affected_paths);
-                failure.affected_paths = affected;
-                if failure.focus_path.is_none() {
-                    failure.focus_path = focus;
-                }
-                return Err(failure);
-            }
-        }
+}
+
+fn move_home(current: &Path, original: &Path) -> Result<(), FileOpError> {
+    if path_exists_no_follow(original) {
+        return Err(FileOpError::AlreadyExists(original.to_path_buf()));
     }
-    Ok(UndoOutcome {
-        summary: "Moved back".to_owned(),
-        affected_paths: affected,
-        focus_path: focus,
-    })
+    if let Some(parent) = original.parent()
+        && !path_exists_no_follow(parent)
+    {
+        fs::create_dir_all(parent).map_err(|err| map_io_error(parent, &err))?;
+    }
+    move_path(current, original)
+}
+
+pub(super) fn put_back(entry: &TrashedEntry) -> Result<(), FileOpError> {
+    let Some(trashed) = &entry.trashed else {
+        return Err(FileOpError::StillInTrash(entry.original.clone()));
+    };
+    if !path_exists_no_follow(trashed) {
+        return Err(FileOpError::NotFound(entry.original.clone()));
+    }
+    move_home(trashed, &entry.original)?;
+    if let Some(info) = &entry.trashinfo {
+        let _removed = fs::remove_file(info);
+    }
+    Ok(())
 }
 
 fn undo_renamed(from: PathBuf, to: PathBuf) -> Result<UndoOutcome, Box<UndoFailure>> {
     let Ok(to_meta) = fs::symlink_metadata(&to) else {
         return Err(Box::new(UndoFailure {
-            error: FileOpError::NotFound(to.clone()),
+            error: FileOpError::NotFound(to),
             affected_paths: Vec::new(),
             focus_path: None,
-            remaining: Some(UndoEntry::Renamed { from, to }),
+            remaining: None,
         }));
     };
     if path_exists_no_follow(&from) && !is_case_only_same_entry(&to, &to_meta, &from) {
@@ -228,7 +280,7 @@ fn undo_copied(
     if !existing.is_empty()
         && let Err(failure) = trash_entries(&existing, trash_backend)
     {
-        let trashed_originals: std::collections::HashSet<PathBuf> = failure
+        let trashed_originals: HashSet<PathBuf> = failure
             .partial
             .entries
             .into_iter()
@@ -239,38 +291,35 @@ fn undo_copied(
             .into_iter()
             .filter(|path| !trashed_originals.contains(path))
             .collect();
+        let is_over = replaced.is_empty()
+            && (remaining_created.is_empty()
+                || matches!(failure.error, FileOpError::TrashUnavailable { .. }));
         return Err(Box::new(UndoFailure {
             error: failure.error,
             affected_paths,
             focus_path: None,
-            remaining: (!remaining_created.is_empty() || !replaced.is_empty()).then_some(
-                UndoEntry::Copied {
-                    created: remaining_created,
-                    replaced,
-                },
-            ),
+            remaining: (!is_over).then_some(UndoEntry::Copied {
+                created: remaining_created,
+                replaced,
+            }),
         }));
     }
-    let mut affected = existing;
-    let mut focus = None;
-    if !replaced.is_empty() {
-        match restore_trashed_entries(replaced) {
-            Ok((restored_paths, restored_focus)) => {
-                focus = restored_focus;
-                affected.extend(restored_paths);
-            }
-            Err(mut failure) => {
-                affected.extend(failure.affected_paths);
-                failure.affected_paths = affected;
-                return Err(failure);
-            }
+    let mut affected_paths = existing;
+    match restore_trashed_entries(replaced) {
+        Ok((restored, focus_path)) => {
+            affected_paths.extend(restored);
+            Ok(UndoOutcome {
+                summary: "Undid copy".to_owned(),
+                affected_paths,
+                focus_path,
+            })
+        }
+        Err(mut failure) => {
+            affected_paths.append(&mut failure.affected_paths);
+            failure.affected_paths = affected_paths;
+            Err(failure)
         }
     }
-    Ok(UndoOutcome {
-        summary: "Undid copy".to_owned(),
-        affected_paths: affected,
-        focus_path: focus,
-    })
 }
 
 fn undo_created_folder(
@@ -281,11 +330,12 @@ fn undo_created_folder(
         && fs::remove_dir(&path).is_err()
         && let Err(failure) = trash_entries(std::slice::from_ref(&path), trash_backend)
     {
+        let is_over = matches!(failure.error, FileOpError::TrashUnavailable { .. });
         return Err(Box::new(UndoFailure {
             error: failure.error,
             affected_paths: Vec::new(),
             focus_path: None,
-            remaining: Some(UndoEntry::CreatedFolder { path }),
+            remaining: (!is_over).then_some(UndoEntry::CreatedFolder { path }),
         }));
     }
     Ok(UndoOutcome {
@@ -300,44 +350,36 @@ fn restore_trashed_entries(
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>), Box<UndoFailure>> {
     let mut affected = Vec::with_capacity(items.len());
     let mut focus = None;
+    let mut lost = None;
     while let Some(item) = items.pop() {
-        let Some(trashed) = item.trashed.as_ref() else {
-            continue;
-        };
-        let step_err = if !path_exists_no_follow(trashed) {
-            Some(FileOpError::NotFound(trashed.clone()))
-        } else if path_exists_no_follow(&item.original) {
-            Some(FileOpError::AlreadyExists(item.original.clone()))
-        } else {
-            let parent_err = item
-                .original
-                .parent()
-                .filter(|parent| !path_exists_no_follow(parent))
-                .and_then(|parent| {
-                    fs::create_dir_all(parent)
-                        .err()
-                        .map(|err| map_io_error(parent, &err))
-                });
-            parent_err.or_else(|| move_path(trashed, &item.original).err())
-        };
-        if let Some(error) = step_err {
-            items.push(item);
-            return Err(Box::new(UndoFailure {
-                error,
-                affected_paths: affected,
-                focus_path: focus,
-                remaining: Some(UndoEntry::Trashed { items }),
-            }));
+        match put_back(&item) {
+            Ok(()) => {
+                focus.get_or_insert_with(|| item.original.clone());
+                affected.push(item.original);
+            }
+            Err(error) if item.is_lost() => {
+                lost.get_or_insert(error);
+            }
+            Err(error) => {
+                items.push(item);
+                return Err(Box::new(UndoFailure {
+                    error,
+                    affected_paths: affected,
+                    focus_path: focus,
+                    remaining: Some(UndoEntry::Trashed { items }),
+                }));
+            }
         }
-        if let Some(info) = item.trashinfo {
-            let _removed = fs::remove_file(info);
-        }
-        if focus.is_none() {
-            focus = Some(item.original.clone());
-        }
-        affected.push(item.original);
     }
-    Ok((affected, focus))
+    match lost {
+        None => Ok((affected, focus)),
+        Some(error) => Err(Box::new(UndoFailure {
+            error,
+            affected_paths: affected,
+            focus_path: focus,
+            remaining: None,
+        })),
+    }
 }
 
 fn undo_trashed(items: Vec<TrashedEntry>) -> Result<UndoOutcome, Box<UndoFailure>> {
@@ -373,12 +415,58 @@ mod tests {
         assert!(stack.can_undo());
         assert_eq!(stack.entries.len(), MAX_UNDO_DEPTH);
         assert_eq!(stack.peek_label().as_deref(), Some("Undo New Folder 'f29'"));
-        let top = stack.pop().unwrap();
+        let (_, top) = stack.take(None).unwrap();
         assert_eq!(
             top,
             UndoEntry::CreatedFolder {
                 path: PathBuf::from("/tmp/f29")
             }
         );
+    }
+
+    #[test]
+    fn undo_goes_on_past_what_is_gone_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("dest")).unwrap();
+        for name in ["dest/first.txt", "dest/last.txt"] {
+            fs::write(at(name), name).unwrap();
+        }
+        let failure = execute_undo(
+            UndoEntry::Moved {
+                pairs: ["first.txt", "gone.txt", "last.txt"]
+                    .map(|name| (at(name), at("dest").join(name)))
+                    .to_vec(),
+                replaced: Vec::new(),
+            },
+            &TrashBackend::Unavailable,
+        )
+        .unwrap_err();
+        assert_eq!(failure.error, FileOpError::NotFound(at("dest/gone.txt")));
+        assert_eq!(failure.remaining, None);
+        assert!(at("first.txt").exists() && at("last.txt").exists());
+    }
+
+    #[test]
+    fn undoing_a_replace_says_when_the_replaced_file_stays_in_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.txt"), dir.path().join("dest/a.txt"));
+        fs::create_dir(dir.path().join("dest")).unwrap();
+        fs::write(&to, "new").unwrap();
+        let failure = execute_undo(
+            UndoEntry::Moved {
+                pairs: vec![(from.clone(), to.clone())],
+                replaced: vec![TrashedEntry {
+                    original: to.clone(),
+                    trashed: None,
+                    trashinfo: None,
+                }],
+            },
+            &TrashBackend::Unavailable,
+        )
+        .unwrap_err();
+        assert_eq!(failure.error, FileOpError::StillInTrash(to));
+        assert_eq!(failure.remaining, None);
+        assert_eq!(fs::read_to_string(from).unwrap(), "new");
     }
 }

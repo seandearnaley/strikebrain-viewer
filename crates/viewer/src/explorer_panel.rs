@@ -36,6 +36,7 @@ use gpui_kit::{
     prelude::*, px, uniform_list,
 };
 
+use crate::app::AppView;
 use crate::context_menu::IndexMenuActions;
 use crate::drag::DraggedItems;
 
@@ -47,7 +48,9 @@ use crate::keys::{
 use crate::row::TreeRow;
 use crate::state::{AppState, DrawnRow, FileOpRequest, Motion, RowAction, StateEvent};
 
-pub(crate) use content::{DoneGuard, IndexEvent, ModelDownloadState, WorkerDone};
+#[cfg(test)]
+pub(crate) use content::WorkerBarrier;
+pub(crate) use content::{DoneGuard, IndexEvent, ModelDownloadState, SearchHold, WorkerDone};
 use selection_bar::SelectionBar;
 pub(crate) use selection_bar::{grouped, grouped_u64};
 
@@ -195,6 +198,7 @@ impl ExplorerPanel {
                         if let Some(path) = this
                             .state
                             .update(cx, |state, _| state.take_pending_inline_rename())
+                            && !AppView::editing_text_or_dialog(window, cx)
                             && !this.begin_inline_rename(path.clone(), window, cx)
                         {
                             this.state.update(cx, |_, cx| {
@@ -207,7 +211,7 @@ impl ExplorerPanel {
                     | StateEvent::FolderAdded
                     | StateEvent::SearchOpened
                     | StateEvent::FindSimilarRequested
-                    | StateEvent::SearchSeedSynced
+                    | StateEvent::SearchRestored
                     | StateEvent::SmartViewRequested
                     | StateEvent::ConceptRequested => {}
                 },
@@ -779,7 +783,14 @@ impl ExplorerPanel {
                 }))
                 .drag(
                     (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute())
-                        .then(|| DraggedItems::for_node(state_entity.clone(), node, folder)),
+                        .then(|| {
+                            DraggedItems::for_node(
+                                state_entity.clone(),
+                                explorer.tree(),
+                                node,
+                                folder,
+                            )
+                        }),
                 )
                 .context_menu(move |menu, _, cx| {
                     let actions = Self::index_menu_actions(&menu_panel, node, cx);
@@ -945,9 +956,11 @@ impl ExplorerPanel {
         cx: &mut Context<Self>,
     ) {
         let dragged = event.drag(cx);
-        if let Some(top_id) = dragged.reordered_folder() {
+        if dragged.reorders() {
             self.drag_folder_probe = None;
-            let next = self.drop_indicator_at(event.event.position, Some(top_id), cx);
+            let next = dragged
+                .reordered_folder(self.state.read(cx))
+                .and_then(|top| self.drop_indicator_at(event.event.position, Some(top), cx));
             if next != self.drop_indicator || self.drop_folder.take().is_some() {
                 self.drop_indicator = next;
                 cx.notify();
@@ -999,7 +1012,8 @@ impl ExplorerPanel {
         self.drag_folder_probe = None;
         let indicator = self.drop_indicator.take();
         let folder_target = self.drop_folder.take();
-        if let (Some(top_id), Some(indicator)) = (dragged.reordered_folder(), indicator) {
+        let reordered = dragged.reordered_folder(self.state.read(cx));
+        if let (Some(top_id), Some(indicator)) = (reordered, indicator) {
             self.state.update(cx, |state, cx| {
                 let _moved = state.move_folder(top_id, indicator.slot, cx);
             });
@@ -1448,5 +1462,59 @@ impl Render for ExplorerPanel {
             .children(self.render_smart_views(cx))
             .children(self.render_concepts(cx))
             .child(self.render_footer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
+
+    use crate::Session;
+    use crate::testing::open_app;
+
+    #[gpui_kit::test]
+    fn a_new_folders_rename_never_interrupts_what_is_being_typed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let (handle, view) = open_app(cx, root.clone(), Session::default());
+        let (panel, state) = view.read_with(cx, |view, _| {
+            (view.explorer().clone(), view.state().clone())
+        });
+        let landed = |cx: &mut TestAppContext| {
+            state.update(cx, |state, cx| {
+                state.set_pending_inline_rename(root.join("b.txt"));
+                state.settle_pending_focus_path(&root, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        let filter = panel.read_with(cx, |panel, _| panel.filter.clone());
+        cx.update_window(handle, |_, window, cx| {
+            let focus = filter.focus_handle(cx);
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        landed(cx);
+        panel.read_with(cx, |panel, _| assert!(panel.inline_rename.is_none()));
+
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                assert!(panel.begin_inline_rename(root.join("a.txt"), window, cx));
+            });
+            window.render_frame(cx);
+            window.input("typed", cx);
+        })
+        .unwrap();
+        landed(cx);
+        panel.read_with(cx, |panel, cx| {
+            let open = panel.inline_rename.as_ref().unwrap();
+            assert_eq!(open.path, root.join("a.txt"));
+            assert_eq!(open.input.read(cx).value().as_ref(), "typed.txt");
+        });
     }
 }

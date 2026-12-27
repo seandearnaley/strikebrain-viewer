@@ -14,6 +14,7 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 
+use crate::app::file_ops::leave::Exit;
 use crate::app::{AppView, EXPLORER_MIN_WIDTH, STAGE_MIN_WIDTH, Session};
 use crate::audio::AudioOutput;
 use crate::persist::{APP_ID, ResolvedOpen, SavedWindow, StateStore, fit, resolve_open_path};
@@ -67,7 +68,7 @@ pub fn open_quick_window(
             .background_spawn(async move {
                 let appearance = store
                     .as_ref()
-                    .and_then(StateStore::load)
+                    .and_then(StateStore::peek)
                     .map_or(Appearance::System, |saved| saved.appearance);
                 let cancel = AtomicBool::new(false);
                 let tree = explorer::scan(&path, ScanOptions::default(), &cancel)
@@ -89,17 +90,7 @@ pub fn open_quick_window(
                 },
                 cx,
                 move |window, cx| {
-                    window.on_window_should_close(cx, move |window, cx| {
-                        if quit_when_last {
-                            let this = window.window_handle();
-                            if !cx.windows().into_iter().any(|other| other != this) {
-                                cx.quit();
-                                return false;
-                            }
-                        }
-                        true
-                    });
-                    cx.new(|cx| {
+                    let view = cx.new(|cx| {
                         QuickView::new(
                             canonical,
                             &tree,
@@ -110,7 +101,20 @@ pub fn open_quick_window(
                             window,
                             cx,
                         )
-                    })
+                    });
+                    let quick = view.downgrade();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        let quits = quick.read_with(cx, |quick, _| quick.quits_when_last());
+                        if quits.unwrap_or(quit_when_last) {
+                            let this = window.window_handle();
+                            if !cx.windows().into_iter().any(|other| other != this) {
+                                cx.quit();
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    view
                 },
             )
         });
@@ -201,13 +205,21 @@ pub fn open_main_window(
         },
         cx,
         |window, cx| {
-            window.on_window_should_close(cx, |_, cx| {
-                cx.quit();
-                false
-            });
             // Resolve CLI and saved paths off the UI thread so slow mounts never block
             // window creation, while initializing deferred state before sidebar visibility.
-            cx.new(|cx| AppView::with_deferred_launch(folders, saved_opt, session, window, cx))
+            let view =
+                cx.new(|cx| AppView::with_deferred_launch(folders, saved_opt, session, window, cx));
+            let app = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                if app
+                    .update(cx, |app, cx| app.leave(Exit::Quit, window, cx))
+                    .is_err()
+                {
+                    cx.quit();
+                }
+                false
+            });
+            view
         },
     )
 }

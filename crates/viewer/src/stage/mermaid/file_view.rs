@@ -109,6 +109,9 @@ impl MermaidFileView {
         cx: &mut Context<Self>,
     ) {
         if self.path.as_ref() == Some(path) && self.stamp == Some(stamp) && self.source == *source {
+            if let Some(scale) = self.scale {
+                self.ensure_sharp_raster(scale, cx);
+            }
             return;
         }
         self.cancel_in_flight();
@@ -232,7 +235,13 @@ impl MermaidFileView {
     }
 
     fn ensure_rendered(&mut self, is_dark: bool, cx: &mut Context<Self>) {
-        if self.path.is_none() || self.rendered_dark == Some(is_dark) {
+        if self.path.is_none() {
+            return;
+        }
+        if self.rendered_dark == Some(is_dark) {
+            if self.in_flight.is_some() {
+                self.cancel_in_flight();
+            }
             return;
         }
         if self
@@ -680,5 +689,55 @@ mod tests {
             assert_eq!(v.rendered_dark, Some(false));
             assert_eq!(v.family_label().as_deref(), Some("Flowchart"));
         });
+    }
+
+    fn shown(cx: &mut gpui_kit::TestAppContext) -> (tempfile::TempDir, Entity<MermaidFileView>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path: Arc<Path> = dir.path().join("flow.mmd").into();
+        std::fs::write(&path, FLOW).unwrap();
+        let view = cx.new(MermaidFileView::new);
+        view.update(cx, |v, cx| {
+            show_again(v, &path, cx);
+            v.ensure_rendered(false, cx);
+        });
+        cx.run_until_parked();
+        (dir, view)
+    }
+
+    fn show_again(view: &mut MermaidFileView, path: &Arc<Path>, cx: &mut Context<MermaidFileView>) {
+        let stamp = Stamp::of(&std::fs::metadata(path).unwrap());
+        let name = SharedString::from("flow.mmd");
+        view.show(path, stamp, name, &SharedString::from(FLOW), cx);
+    }
+
+    const FLOW: &str = "flowchart LR\nA[Start] --> B[End]\n";
+
+    #[gpui_kit::test]
+    fn a_theme_changed_and_changed_back_draws_nothing_in_the_other(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_dir, view) = shown(cx);
+        view.update(cx, |v, cx| {
+            v.ensure_rendered(true, cx);
+            v.ensure_rendered(false, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.rendered_dark, Some(false)));
+    }
+
+    #[gpui_kit::test]
+    fn a_zoomed_diagram_left_before_it_sharpened_sharpens_on_return(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_dir, view) = shown(cx);
+        view.update(cx, |v, cx| {
+            v.scale = Some(4.0);
+            v.ensure_sharp_raster(4.0, cx);
+            v.rest(cx);
+            let path = v.path.clone().unwrap();
+            show_again(v, &path, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.raster_scale > 1.0));
     }
 }

@@ -10,6 +10,8 @@ Read the relevant principle doc(s) before making product, UX, or security decisi
 - `docs/DESIGN.md` — visual grammar, interaction/focus/keyboard rules, copy/naming rules, and accessibility invariants. Read before changing any view, control, wording, theme token, or layout.
 - `docs/SECURITY.md` — threat model, untrusted-file/Markdown containment, TCC privacy, subprocess/loopback isolation, updater/model verification, and supply chain. Read before touching file I/O, paths, decoders, caches, subprocesses, networking, updates, CI, or packaging.
 
+`docs/STATE_MACHINES.md` holds the app's state machines: their states, transitions and invariants, and the faults found in them. Read a machine's section before changing it, and change the section in the same commit as the code.
+
 Historical and milestone-level feature design lives in `docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md`. Where it conflicts with the principle docs above, the principle docs win.
 
 ## Rules

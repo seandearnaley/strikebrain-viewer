@@ -489,10 +489,9 @@ impl Updater {
             swap.signer.clone(),
         );
         let version = swap.version.clone();
-        let mut lease = swap.lease.take();
+        let lease = swap.lease.take();
         let swapping = cx.background_spawn(async move {
-            macos::check_staged(&installed, &staged, &signer, &version, &mut lease)?;
-            macos::swap(&installed, &staged, lease)
+            macos::install(&installed, &staged, &signer, &version, lease)
         });
         self.step = Some(cx.spawn(async move |this, cx| {
             let outcome = swapping.await;
@@ -1045,6 +1044,35 @@ fn now(cx: &App) -> u64 {
         .utc_now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[cfg(test)]
+impl Updater {
+    pub(crate) fn offering_its_page(how: How, cx: &mut Context<Self>) -> Self {
+        let running = semver::Version::new(0, 0, 1);
+        let options = UpdateOptions {
+            feed: String::new(),
+            running: running.clone(),
+            owner: Owner::ReleasePage,
+            updates_dir: None,
+        };
+        let settings = UpdateSettings {
+            automatic: false,
+            last_check: None,
+        };
+        let mut updater = Self::new(options, settings, cx);
+        updater.plan = Some(Plan::Page);
+        updater.phase = Phase::Ready(Offer {
+            version: semver::Version::new(9, 9, 9),
+            running,
+            how,
+            notes: None,
+            published: None,
+            page: None,
+            opens_page: true,
+        });
+        updater
+    }
 }
 
 #[cfg(test)]

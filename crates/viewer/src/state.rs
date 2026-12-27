@@ -46,6 +46,7 @@ pub use gallery::{
     FolderLayout, StageView, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
 };
 pub(crate) use gallery::{TileMotion, clamp_tile_size, tile_after};
+pub(crate) use history::SearchRecipe;
 use history::{Record, Step};
 use restore::Pending;
 use watch::Watching;
@@ -183,8 +184,8 @@ pub(crate) enum StateEvent {
     SearchOpened,
     /// Cross-modal "Find Similar" was invoked on a file: seed Stage Search with it.
     FindSimilarRequested,
-    /// Back/Forward navigation restored a different Stage Search similarity seed.
-    SearchSeedSynced,
+    /// Back/Forward navigation restored a different Stage Search.
+    SearchRestored,
     /// A pinned Smart View was activated from the sidebar: restore query, seeds, and filters.
     SmartViewRequested,
     ConceptRequested,
@@ -255,9 +256,10 @@ pub struct AppState {
     pending_match: Option<PendingMatch>,
     pending_seek: Option<PendingSeek>,
     pending_heatmap: Option<PendingHeatmap>,
-    /// Active example seeds in Stage Search ("Find Similar" and vector algebra),
-    /// mirrored for navigation history.
-    search_seeds: Vec<crate::search::SeedTerm>,
+    /// What Stage Search searches for and how, mirrored for navigation
+    /// history.
+    search_recipe: SearchRecipe,
+    pending_recipe: Option<SearchRecipe>,
     /// Example seeds queued by `find_similar` / `find_similar_with_seeds` for `StageSearch` to pick up.
     pending_similar: Option<Vec<crate::search::SeedTerm>>,
     /// Pinned semantic Smart Views displayed in the Explorer sidebar (`STR-69`).
@@ -404,7 +406,8 @@ impl AppState {
             pending_match: None,
             pending_seek: None,
             pending_heatmap: None,
-            search_seeds: Vec::new(),
+            search_recipe: SearchRecipe::default(),
+            pending_recipe: None,
             pending_similar: None,
             smart_views: options.smart_views,
             pending_smart_view: None,
@@ -679,6 +682,9 @@ impl AppState {
             (!mapped.is_empty()).then_some(mapped)
         });
         self.selection_anchor = None;
+        for op in &mut self.in_flight_deletes {
+            op.carry(map);
+        }
     }
 
     fn set_focus(&mut self, node: HeldNode, row: usize) {
@@ -691,7 +697,7 @@ impl AppState {
         explorer.is_some_and(|e| e.tree().node(node).is_some())
     }
 
-    fn node_on_disk(&self, path: &Path) -> Option<HeldNode> {
+    pub(crate) fn node_on_disk(&self, path: &Path) -> Option<HeldNode> {
         let tree = self.explorer.as_ref()?.tree();
         Some(tree.hold(tree.find_abs(path)?))
     }

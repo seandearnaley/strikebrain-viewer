@@ -687,10 +687,19 @@ impl StateStore {
     /// a file that is there and could not be used.
     #[must_use]
     pub fn load(&self) -> Option<Saved> {
-        let bytes = fs::read(&self.path).ok()?;
-        let saved = decode(&bytes)?;
+        let (bytes, saved) = self.read()?;
         self.lock().asked = Some(bytes);
         Some(saved)
+    }
+
+    pub(crate) fn peek(&self) -> Option<Saved> {
+        self.read().map(|(_, saved)| saved)
+    }
+
+    fn read(&self) -> Option<(Vec<u8>, Saved)> {
+        let bytes = fs::read(&self.path).ok()?;
+        let saved = decode(&bytes)?;
+        Some((bytes, saved))
     }
 
     pub(crate) fn scope_baseline_folders(&self, opened: &[PathBuf]) {

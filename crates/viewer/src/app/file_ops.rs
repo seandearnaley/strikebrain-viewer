@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use explorer::{Check, Kind};
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogEntrance, DialogFooter};
 use gpui_kit::component::input::{Copy, Cut, Input, InputEvent, InputState, Paste, Undo};
 use gpui_kit::component::notification::Notification;
@@ -14,17 +14,25 @@ use gpui_kit::{
 
 use crate::explorer_panel::grouped;
 use crate::file_ops::{
-    self, ConflictPolicy, FileClipboardOp, FileOpError, TrashBackend, UndoEntry, display_name,
-    stem_selection_end, validate_entry_name,
+    self, ConflictPolicy, FileClipboardOp, FileOpError, TrashBackend, UndoEntry, UndoFailure,
+    UndoId, display_name, stem_selection_end, validate_entry_name,
 };
 use crate::keys::{MoveHere, MoveTo, MoveToTrash, NewFolder, RenameItem};
 use crate::state::{AppState, DeleteVerb, FileOpRequest, StageView};
 
 use super::{AppView, Pane};
 
+pub(crate) mod leave;
+
 struct FileOpToast;
 
 pub(super) enum QueuedFileOp {
+    CheckTransfer {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        clear_clipboard: Option<u64>,
+    },
     Transfer {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
@@ -45,7 +53,12 @@ pub(super) enum QueuedFileOp {
         new_name: String,
     },
     NewFolder(PathBuf),
-    Undo,
+    Undo(Option<UndoId>),
+}
+
+struct UndoOffer {
+    id: UndoId,
+    label: String,
 }
 
 type RenameSubmitFn = Box<dyn Fn(String, &mut Window, &mut App)>;
@@ -263,7 +276,7 @@ impl AppView {
         if Self::editing_text_or_dialog(window, cx) {
             return;
         }
-        self.run_file_undo(window, cx);
+        self.run_file_undo(None, window, cx);
     }
 
     fn action_rename_item(&mut self, _: &RenameItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -300,7 +313,7 @@ impl AppView {
         self.create_new_folder(parent, window, cx);
     }
 
-    fn editing_text_or_dialog(window: &mut Window, cx: &mut App) -> bool {
+    pub(crate) fn editing_text_or_dialog(window: &mut Window, cx: &mut App) -> bool {
         window.has_active_dialog(cx)
             || window
                 .focused_input(cx)
@@ -545,7 +558,7 @@ impl AppView {
     }
 
     pub(super) fn start_transfer(
-        &self,
+        &mut self,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
         is_move: bool,
@@ -557,28 +570,44 @@ impl AppView {
         if sources.is_empty() {
             return;
         }
-        let check_sources = sources.clone();
-        let check_dest = dest_dir.clone();
+        self.enqueue_file_op(
+            QueuedFileOp::CheckTransfer {
+                sources,
+                dest_dir,
+                is_move,
+                clear_clipboard,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_transfer_check_now(
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        clear_clipboard: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
-            let conflicts = cx
+            let (sources, dest_dir, conflicts) = cx
                 .background_spawn(async move {
-                    file_ops::detect_conflicts(&check_sources, &check_dest, is_move)
+                    let conflicts = file_ops::detect_conflicts(&sources, &dest_dir, is_move);
+                    (sources, dest_dir, conflicts)
                 })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
                 if conflicts.is_empty() {
-                    this.enqueue_file_op(
-                        QueuedFileOp::Transfer {
-                            sources,
-                            dest_dir,
-                            is_move,
-                            policy: ConflictPolicy::Fail,
-                            clear_clipboard,
-                        },
-                        window,
-                        cx,
-                    );
+                    this.pending_file_ops.push_front(QueuedFileOp::Transfer {
+                        sources,
+                        dest_dir,
+                        is_move,
+                        policy: ConflictPolicy::Fail,
+                        clear_clipboard,
+                    });
                 } else {
+                    this.stay(window, cx);
                     Self::open_conflict_dialog(
                         sources,
                         dest_dir,
@@ -589,6 +618,7 @@ impl AppView {
                         cx,
                     );
                 }
+                this.finish_file_op(window, cx);
             });
         })
         .detach();
@@ -692,6 +722,7 @@ impl AppView {
     fn finish_file_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_op_running = false;
         self.drain_file_op_queue(window, cx);
+        self.leave_if_idle(window, cx);
     }
 
     fn drain_file_op_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -700,6 +731,23 @@ impl AppView {
         }
         while let Some(next) = self.pending_file_ops.pop_front() {
             match next {
+                QueuedFileOp::CheckTransfer {
+                    sources,
+                    dest_dir,
+                    is_move,
+                    clear_clipboard,
+                } => {
+                    self.file_op_running = true;
+                    Self::run_transfer_check_now(
+                        sources,
+                        dest_dir,
+                        is_move,
+                        clear_clipboard,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
                 QueuedFileOp::Transfer {
                     sources,
                     dest_dir,
@@ -739,8 +787,8 @@ impl AppView {
                     Self::run_new_folder_now(parent, window, cx);
                     return;
                 }
-                QueuedFileOp::Undo => {
-                    if self.run_undo_now(window, cx) {
+                QueuedFileOp::Undo(id) => {
+                    if self.run_undo_now(id, window, cx) {
                         self.file_op_running = true;
                         return;
                     }
@@ -782,6 +830,7 @@ impl AppView {
         };
         let backend: TrashBackend = self.state.read(cx).trash_backend().clone();
         let dest_for_msg = dest_dir.clone();
+        let asked: Vec<PathBuf> = sources.iter().chain([&dest_dir]).cloned().collect();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
@@ -792,14 +841,18 @@ impl AppView {
                         match file_ops::move_entries(&sources, &dest_dir, policy, &backend) {
                             Ok(res) => Ok(unpack_move_outcome(res, &dest_dir)),
                             Err(err) => {
-                                Err((err.error, unpack_move_outcome(err.partial, &dest_dir)))
+                                let mut left = sources;
+                                left.retain(|path| file_ops::path_exists_no_follow(path));
+                                let partial = unpack_move_outcome(err.partial, &dest_dir);
+                                Err((err.error, partial, left))
                             }
                         }
                     } else {
                         match file_ops::copy_entries(&sources, &dest_dir, policy, &backend) {
                             Ok(res) => Ok(unpack_copy_outcome(res, &dest_dir)),
                             Err(err) => {
-                                Err((err.error, unpack_copy_outcome(err.partial, &dest_dir)))
+                                let partial = unpack_copy_outcome(err.partial, &dest_dir);
+                                Err((err.error, partial, sources))
                             }
                         }
                     }
@@ -810,15 +863,13 @@ impl AppView {
                     Ok((affected, focus, undo, count)) => {
                         if let Some(generation) = clear_clipboard {
                             this.state.update(cx, |state, cx| {
-                                state.clear_file_clipboard_if_generation(generation, cx);
+                                state.keep_in_file_clipboard(&[], generation, cx);
                             });
                         }
-                        let undo_tip = undo.as_ref().map(UndoEntry::label);
-                        if let Some(entry) = undo {
-                            this.state
-                                .update(cx, |state, cx| state.push_undo_entry(entry, cx));
-                        }
-                        if count > 0 {
+                        let offer = this.remember_undo(undo, cx);
+                        if count == 0 {
+                            this.after_disk_change(&asked, None, cx);
+                        } else {
                             if is_move {
                                 this.state.update(cx, |s, _| {
                                     s.record_move_destination(dest_for_msg.clone());
@@ -831,18 +882,19 @@ impl AppView {
                                 item_count_label(count),
                                 display_name(&dest_for_msg)
                             );
-                            Self::push_undo_toast(message, undo_tip, window, cx);
+                            Self::push_undo_toast(message, offer, window, cx);
                         }
                     }
-                    Err((err, (affected, focus, undo, count))) => {
-                        if let Some(entry) = undo {
-                            this.state
-                                .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+                    Err((err, (affected, focus, undo, _), left)) => {
+                        if let Some(generation) = clear_clipboard {
+                            this.state.update(cx, |state, cx| {
+                                state.keep_in_file_clipboard(&left, generation, cx);
+                            });
                         }
-                        if count > 0 {
-                            this.after_disk_change(&affected, focus, cx);
-                        }
-                        push_error_toast(&err, window, cx);
+                        let _offer = this.remember_undo(undo, cx);
+                        let touched: Vec<PathBuf> = affected.into_iter().chain(asked).collect();
+                        this.after_disk_change(&touched, focus, cx);
+                        this.report_failure(&err, window, cx);
                     }
                 }
                 this.finish_file_op(window, cx);
@@ -873,6 +925,7 @@ impl AppView {
             .stage
             .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
         let backend: TrashBackend = self.state.read(cx).trash_backend().clone();
+        let asked = paths.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -890,22 +943,14 @@ impl AppView {
                             outcome.entries.iter().map(|e| e.original.clone()).collect();
                         let single_name =
                             (count == 1).then(|| display_name(&outcome.entries[0].original));
-                        let undo_tip = outcome.undo.as_ref().map(UndoEntry::label);
-                        if let Some(entry) = outcome.undo {
-                            this.state
-                                .update(cx, |state, cx| state.push_undo_entry(entry, cx));
-                        }
+                        let offer = this.remember_undo(outcome.undo, cx);
+                        this.commit_delete_and_refresh(op_id, &affected, &asked, cx);
                         if count > 0 {
-                            this.commit_delete_and_refresh(op_id, &affected, cx);
                             let message = match single_name {
                                 Some(name) => format!("Moved '{name}' to Trash"),
                                 None => format!("Moved {} to Trash", item_count_label(count)),
                             };
-                            Self::push_undo_toast(message, undo_tip, window, cx);
-                        } else {
-                            this.state.update(cx, |state, cx| {
-                                state.rollback_optimistic_delete(op_id, cx);
-                            });
+                            Self::push_undo_toast(message, offer, window, cx);
                         }
                     }
                     Err(err) => {
@@ -915,29 +960,35 @@ impl AppView {
                             .iter()
                             .map(|e| e.original.clone())
                             .collect();
-                        if let Some(entry) = err.partial.undo {
-                            this.state
-                                .update(cx, |state, cx| state.push_undo_entry(entry, cx));
-                        }
-                        if partial_affected.is_empty() {
-                            this.state.update(cx, |state, cx| {
-                                state.rollback_optimistic_delete(op_id, cx);
-                            });
-                        } else {
-                            this.commit_delete_and_refresh(op_id, &partial_affected, cx);
-                        }
-                        match err.error {
-                            FileOpError::TrashUnavailable { paths, .. } => {
-                                Self::open_permanent_delete_dialog(paths, window, cx);
-                            }
-                            other => push_error_toast(&other, window, cx),
-                        }
+                        let _offer = this.remember_undo(err.partial.undo, cx);
+                        this.commit_delete_and_refresh(op_id, &partial_affected, &asked, cx);
+                        this.report_or_offer_permanent_delete(err.error, window, cx);
                     }
                 }
                 this.finish_file_op(window, cx);
             });
         })
         .detach();
+    }
+
+    fn report_failure(&mut self, error: &FileOpError, window: &mut Window, cx: &mut Context<Self>) {
+        self.stay(window, cx);
+        push_error_toast(error, window, cx);
+    }
+
+    fn report_or_offer_permanent_delete(
+        &mut self,
+        error: FileOpError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match error {
+            FileOpError::TrashUnavailable { paths, .. } => {
+                self.stay(window, cx);
+                Self::open_permanent_delete_dialog(paths, window, cx);
+            }
+            other => self.report_failure(&other, window, cx),
+        }
     }
 
     fn open_permanent_delete_dialog(
@@ -964,20 +1015,30 @@ impl AppView {
             let view = view.clone();
             let paths = paths.clone();
             alert
-                .confirm()
                 .centered()
                 .entrance(DialogEntrance::None)
                 .title("Delete Permanently?")
                 .description(description.clone())
-                .ok_text("Delete Permanently")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("Cancel")
-                .on_ok(move |_, window, cx| {
-                    let _alive = view.update(cx, |this, cx| {
-                        this.execute_permanent_delete(paths.clone(), window, cx);
-                    });
-                    true
-                })
+                .on_ok(|_, _, _| true)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("delete-permanently")
+                                .label("Delete Permanently")
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _alive = view.update(cx, |this, cx| {
+                                        this.execute_permanent_delete(paths.clone(), window, cx);
+                                    });
+                                }),
+                        ),
+                )
         });
     }
 
@@ -1007,6 +1068,7 @@ impl AppView {
         let released_video = self
             .stage
             .update(cx, |stage, cx| stage.release_handles_for(&paths, cx));
+        let asked = paths.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -1019,12 +1081,8 @@ impl AppView {
             let _alive = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(deleted) => {
-                        if deleted.is_empty() {
-                            this.state.update(cx, |state, cx| {
-                                state.rollback_optimistic_delete(op_id, cx);
-                            });
-                        } else {
-                            this.commit_delete_and_refresh(op_id, &deleted, cx);
+                        this.commit_delete_and_refresh(op_id, &deleted, &asked, cx);
+                        if !deleted.is_empty() {
                             let msg = if deleted.len() == 1 {
                                 format!("Deleted '{}'", display_name(&deleted[0]))
                             } else {
@@ -1034,14 +1092,8 @@ impl AppView {
                         }
                     }
                     Err(err) => {
-                        if err.partial.is_empty() {
-                            this.state.update(cx, |state, cx| {
-                                state.rollback_optimistic_delete(op_id, cx);
-                            });
-                        } else {
-                            this.commit_delete_and_refresh(op_id, &err.partial, cx);
-                        }
-                        push_error_toast(&err.error, window, cx);
+                        this.commit_delete_and_refresh(op_id, &err.partial, &asked, cx);
+                        this.report_failure(&err.error, window, cx);
                     }
                 }
                 this.finish_file_op(window, cx);
@@ -1125,6 +1177,7 @@ impl AppView {
         let released_video = self.stage.update(cx, |stage, cx| {
             stage.release_handles_for(std::slice::from_ref(&path), cx)
         });
+        let asked = path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -1136,23 +1189,26 @@ impl AppView {
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(outcome) => {
-                        if outcome.from != outcome.to {
-                            let renamed_to = display_name(&outcome.to);
-                            let affected = vec![outcome.from, outcome.to.clone()];
-                            let undo_tip = Some(outcome.undo.label());
-                            this.state
-                                .update(cx, |state, cx| state.push_undo_entry(outcome.undo, cx));
-                            this.after_disk_change(&affected, Some(outcome.to), cx);
-                            Self::push_undo_toast(
-                                format!("Renamed to '{renamed_to}'"),
-                                undo_tip,
-                                window,
-                                cx,
-                            );
-                        }
+                    Ok(outcome) if outcome.from != outcome.to => {
+                        let renamed_to = display_name(&outcome.to);
+                        this.state.update(cx, |state, _| {
+                            state.rename_compare_items(&outcome.from, &outcome.to);
+                        });
+                        let affected = vec![outcome.from, outcome.to.clone()];
+                        let offer = this.remember_undo(Some(outcome.undo), cx);
+                        this.after_disk_change(&affected, Some(outcome.to), cx);
+                        Self::push_undo_toast(
+                            format!("Renamed to '{renamed_to}'"),
+                            offer,
+                            window,
+                            cx,
+                        );
                     }
-                    Err(err) => push_error_toast(&err, window, cx),
+                    Ok(_) => this.after_disk_change(&[asked], None, cx),
+                    Err(err) => {
+                        this.after_disk_change(&[asked], None, cx);
+                        this.report_failure(&err, window, cx);
+                    }
                 }
                 this.finish_file_op(window, cx);
             });
@@ -1177,17 +1233,16 @@ impl AppView {
                     Ok((created, undo)) => {
                         let name = display_name(&created);
                         let affected = vec![created.clone()];
-                        let undo_tip = Some(undo.label());
-                        this.state.update(cx, |state, cx| {
-                            state.push_undo_entry(undo, cx);
-                            if !this.explorer_hidden {
+                        let offer = this.remember_undo(Some(undo), cx);
+                        if !this.explorer_hidden {
+                            this.state.update(cx, |state, _| {
                                 state.set_pending_inline_rename(created.clone());
-                            }
-                        });
+                            });
+                        }
                         this.after_disk_change(&affected, Some(created), cx);
-                        Self::push_undo_toast(format!("Created '{name}'"), undo_tip, window, cx);
+                        Self::push_undo_toast(format!("Created '{name}'"), offer, window, cx);
                     }
-                    Err(err) => push_error_toast(&err, window, cx),
+                    Err(err) => this.report_failure(&err, window, cx),
                 }
                 this.finish_file_op(window, cx);
             });
@@ -1195,15 +1250,40 @@ impl AppView {
         .detach();
     }
 
-    fn run_file_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.enqueue_file_op(QueuedFileOp::Undo, window, cx);
+    fn remember_undo(
+        &mut self,
+        entry: Option<UndoEntry>,
+        cx: &mut Context<Self>,
+    ) -> Option<UndoOffer> {
+        let entry = entry?;
+        let label = entry.label();
+        let id = self
+            .state
+            .update(cx, |state, cx| state.push_undo_entry(entry, cx));
+        Some(UndoOffer { id, label })
     }
 
-    fn run_undo_now(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(entry) = self.state.update(cx, AppState::pop_undo_entry) else {
+    fn run_file_undo(&mut self, id: Option<UndoId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.enqueue_file_op(QueuedFileOp::Undo(id), window, cx);
+    }
+
+    fn run_undo_now(
+        &mut self,
+        id: Option<UndoId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let taken = self
+            .state
+            .update(cx, |state, cx| state.take_undo_entry(id, cx));
+        let Some((id, entry)) = taken else {
             return false;
         };
         let release = undo_paths_to_release(&entry);
+        let renamed = match &entry {
+            UndoEntry::Renamed { from, to } => Some((to.clone(), from.clone())),
+            _ => None,
+        };
         let released_video = if release.is_empty() {
             None
         } else {
@@ -1225,6 +1305,9 @@ impl AppView {
                     Ok(outcome) => {
                         this.state.update(cx, |state, cx| {
                             state.clear_optimistic_deleted_paths(&outcome.affected_paths, cx);
+                            if let Some((from, to)) = &renamed {
+                                state.rename_compare_items(from, to);
+                            }
                         });
                         this.stage.update(cx, |stage, cx| {
                             stage.clear_storage_deleted(&outcome.affected_paths, cx);
@@ -1233,20 +1316,24 @@ impl AppView {
                         Self::push_undo_toast(outcome.summary, None, window, cx);
                     }
                     Err(failure) => {
-                        if let Some(remaining) = failure.remaining {
-                            this.state
-                                .update(cx, |state, cx| state.push_undo_entry(remaining, cx));
-                        }
-                        if !failure.affected_paths.is_empty() {
-                            this.state.update(cx, |state, cx| {
-                                state.clear_optimistic_deleted_paths(&failure.affected_paths, cx);
-                            });
-                            this.stage.update(cx, |stage, cx| {
-                                stage.clear_storage_deleted(&failure.affected_paths, cx);
-                            });
-                            this.after_disk_change(&failure.affected_paths, failure.focus_path, cx);
-                        }
-                        push_error_toast(&failure.error, window, cx);
+                        let UndoFailure {
+                            error,
+                            affected_paths: mut touched,
+                            focus_path,
+                            remaining,
+                        } = *failure;
+                        this.state.update(cx, |state, cx| {
+                            if let Some(remaining) = remaining {
+                                state.put_back_undo_entry(id, remaining, cx);
+                            }
+                            state.clear_optimistic_deleted_paths(&touched, cx);
+                        });
+                        this.stage.update(cx, |stage, cx| {
+                            stage.clear_storage_deleted(&touched, cx);
+                        });
+                        touched.extend(release);
+                        this.after_disk_change(&touched, focus_path, cx);
+                        this.report_or_offer_permanent_delete(error, window, cx);
                     }
                 }
                 this.finish_file_op(window, cx);
@@ -1274,21 +1361,22 @@ impl AppView {
         &mut self,
         op_id: u64,
         succeeded: &[PathBuf],
+        asked: &[PathBuf],
         cx: &mut Context<Self>,
     ) {
         let rev = self.state.update(cx, |state, cx| {
-            let (started, rev) = state.refresh_affected_paths(succeeded, None, cx);
+            let (started, rev) = state.refresh_affected_paths(asked, None, cx);
             state.commit_optimistic_delete(op_id, succeeded, &started, cx);
             rev
         });
         self.stage.update(cx, |stage, cx| {
-            stage.refresh_storage_for(succeeded, rev, succeeded, cx);
+            stage.refresh_storage_for(asked, rev, succeeded, cx);
         });
     }
 
     fn push_undo_toast(
         message: String,
-        undo_tooltip: Option<String>,
+        offer: Option<UndoOffer>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1300,7 +1388,7 @@ impl AppView {
             .py_2()
             .px_3()
             .message(message);
-        if let Some(tip) = undo_tooltip {
+        if let Some(UndoOffer { id, label }) = offer {
             let view: WeakEntity<Self> = cx.weak_entity();
             note = note
                 .action(move |_, _, cx| {
@@ -1308,11 +1396,11 @@ impl AppView {
                     Button::new("file-op-undo")
                         .outline()
                         .label("Undo")
-                        .tooltip(tip.clone())
+                        .tooltip(label.clone())
                         .on_click(cx.listener(move |toast, _, window, cx| {
                             toast.dismiss(window, cx);
                             let _alive = view.update(cx, |this, cx| {
-                                this.run_file_undo(window, cx);
+                                this.run_file_undo(Some(id), window, cx);
                             });
                         }))
                 })

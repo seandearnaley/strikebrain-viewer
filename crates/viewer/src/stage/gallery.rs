@@ -211,6 +211,12 @@ impl GalleryProbe {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Drew {
+    Grid,
+    Groups { focused_row: Option<usize> },
+}
+
 /// The gallery. See the module docs.
 pub(crate) struct Gallery {
     state: Entity<AppState>,
@@ -223,6 +229,7 @@ pub(crate) struct Gallery {
     grid: Option<Grid>,
     /// The tree of that layout, and the place of the focused tile in it.
     laid_out_in: Option<(u64, Option<usize>)>,
+    drew: Drew,
     /// The first tile last drawn: its place and its file.
     first_drawn: Option<(usize, PathBuf)>,
     /// Scroll the focused tile into view at the next layout.
@@ -321,6 +328,7 @@ impl Gallery {
                         this.clear_hover_strip(None, cx);
                     }
                     this.seen = seen;
+                    this.stop_a_sound_left_behind(cx);
                     cx.notify();
                 }
             }),
@@ -357,6 +365,7 @@ impl Gallery {
             scroll: UniformListScrollHandle::new(),
             grid: None,
             laid_out_in: None,
+            drew: Drew::Grid,
             first_drawn: None,
             reveal: true,
             ring: false,
@@ -798,6 +807,7 @@ impl Gallery {
             // The tile it plays from is not on screen, nor its button.
             self.stop_audition();
         }
+        self.stop_a_sound_left_behind(cx);
         self.reveal |= !same || self.focus_was_on_screen();
         cx.notify();
     }
@@ -996,6 +1006,7 @@ impl Gallery {
         let state = self.state.read(cx);
         let focused = self.focused_place(state);
         let tree = state.gallery_version().0;
+        self.drew = Drew::Grid;
         if self.laid_out_in.is_some_and(|(was, _)| was != tree) {
             self.follow_rescan(focused, state);
         }
@@ -1054,6 +1065,10 @@ impl Gallery {
     }
 
     fn focus_was_on_screen(&self) -> bool {
+        if let Drew::Groups { focused_row } = self.drew {
+            let row = focused_row.zip(self.grid);
+            return row.is_some_and(|(row, grid)| self.groups.shows_row(row, grid.viewport));
+        }
         let focused = self.laid_out_in.and_then(|(_, focused)| focused);
         let scrolled = -self.scroll.0.borrow().base_handle.offset().y;
         self.grid
@@ -1259,8 +1274,10 @@ impl Gallery {
         })
         .at(at.0, at.1)
         .drag(
-            (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute())
-                .then(|| crate::drag::DraggedItems::for_node(self.state.clone(), node, false)),
+            (explorer.tree().is_joined() || explorer.tree().root_path().is_absolute()).then(|| {
+                let state = self.state.clone();
+                crate::drag::DraggedItems::for_node(state, explorer.tree(), node, false)
+            }),
         )
         .context_menu(move |menu, _, cx| {
             build_node_menu(menu, &menu_state, node, IndexMenuActions::default(), cx)
@@ -1292,8 +1309,21 @@ impl Gallery {
         Some(tile)
     }
 
+    pub(crate) fn release_audition(&mut self, paths: &[PathBuf]) {
+        self.audition.release(paths);
+    }
+
     pub(crate) fn stop_audition(&mut self) {
         self.audition.stop();
+    }
+
+    fn stop_a_sound_left_behind(&mut self, cx: &App) {
+        let Some(playing) = self.audition.path() else {
+            return;
+        };
+        if self.place_of(&playing, self.state.read(cx)).is_none() {
+            self.stop_audition();
+        }
     }
 
     fn toggle_inline_audition(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
@@ -1370,12 +1400,15 @@ impl Gallery {
             return div().into_any_element();
         };
         let focused = self.focused_item(self.state.read(cx));
+        let focused = focused.and_then(|item| layout.slot_of(item));
+        let focused_row = focused.map(|slot| layout.row_of(slot));
+        self.drew = Drew::Groups { focused_row };
         if std::mem::take(&mut self.reveal)
-            && let Some(slot) = focused.and_then(|item| layout.slot_of(item))
+            && let Some(row) = focused_row
         {
             self.groups
                 .scroll()
-                .scroll_to_item(layout.row_of(slot), ScrollStrategy::Nearest);
+                .scroll_to_item(row, ScrollStrategy::Nearest);
         }
         let sizes = Rc::clone(&layout.sizes);
         v_virtual_list(
@@ -2170,6 +2203,50 @@ mod tests {
             place(&before).abs_diff(place(&after)) < row,
             "{before}, then {after}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_rescan_leaves_grouped_tiles_where_they_were_scrolled_to(cx: &mut TestAppContext) {
+        let seeded = seed(1);
+        let names: Vec<String> = (0..60).map(|n| format!("walk_{n:02}.txt")).collect();
+        let more: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| (name.as_str(), along(10 + n, 80, 1.0)))
+            .collect();
+        seeded.add(&more);
+        let (handle, view) = seeded.open(cx, FolderLayout::Gallery);
+        let gallery = cx.read_entity(&view, |v, cx| v.stage().read(cx).gallery().clone());
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        draw(cx);
+        gallery.update(cx, |g, cx| g.move_focus(TileMotion::First, cx));
+        draw(cx);
+        gallery.update(cx, |g, cx| g.set_grouping(ResultGrouping::Stacks, cx));
+        draw(cx);
+        draw(cx);
+        let rescanned = |cx: &mut TestAppContext, name: &str, scrolled: f32| {
+            gallery.update(cx, |g, cx| {
+                g.groups.scroll().set_offset(point(px(0.), px(scrolled)));
+                cx.notify();
+            });
+            draw(cx);
+            std::fs::write(seeded.root.join(name), "new").unwrap();
+            view.update(cx, |view, cx| {
+                let state = view.state().clone();
+                state.update(cx, AppState::refresh);
+            });
+            for _ in 0..3 {
+                cx.run_until_parked();
+                draw(cx);
+            }
+            gallery.update(cx, |g, _| g.groups.scroll().offset().y)
+        };
+        assert_eq!(rescanned(cx, "z_new.txt", -900.), px(-900.));
+        assert_eq!(rescanned(cx, "z_newer.txt", -20.), px(0.), "still in view");
     }
 
     #[gpui_kit::test]

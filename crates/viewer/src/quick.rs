@@ -190,8 +190,13 @@ impl QuickView {
         self.promote_path(self.path.clone(), window, cx);
     }
 
-    fn promote_path(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn quits_when_last(&self) -> bool {
+        self.quit_when_last
+    }
+
+    fn promote_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(callback) = self.on_open_full.clone() {
+            self.quit_when_last = false;
             let handle = window.window_handle();
             cx.defer(move |cx| callback.call(path, handle, cx));
         }

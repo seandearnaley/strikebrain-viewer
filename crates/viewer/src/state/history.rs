@@ -11,9 +11,45 @@
 
 use std::path::PathBuf;
 
+use explorer::KindFilter;
 use gpui_kit::Context;
 
 use super::{AppState, StageView, StateEvent};
+use crate::persist::SavedSmartView;
+use crate::search::{Order, SearchOptions, SearchScope, SeedTarget, SeedTerm};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SearchRecipe {
+    pub text: String,
+    pub seeds: Vec<SeedTerm>,
+    pub kind: KindFilter,
+    pub scope: SearchScope,
+    pub options: SearchOptions,
+    pub order: Order,
+    pub concept: Option<String>,
+}
+
+impl From<&SavedSmartView> for SearchRecipe {
+    fn from(view: &SavedSmartView) -> Self {
+        let seeds = view.seeds.iter().map(|seed| SeedTerm {
+            target: SeedTarget::File(seed.path.clone()),
+            polarity: seed.polarity,
+        });
+        let scope = view.scope.clone();
+        Self {
+            text: view.query.trim().to_owned(),
+            seeds: seeds.collect(),
+            kind: view.kind,
+            scope: scope.map_or(SearchScope::AllFolders, SearchScope::Folder),
+            options: SearchOptions {
+                mode: view.mode,
+                sensitivity: view.sensitivity,
+                ..SearchOptions::default()
+            },
+            ..Self::default()
+        }
+    }
+}
 
 /// A step of the stage's history.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +59,7 @@ pub(crate) enum Step {
     /// The gallery.
     Gallery,
     /// Full-width hybrid search on the stage, optionally seeded by example terms.
-    Search(Vec<crate::search::SeedTerm>),
+    Search(SearchRecipe),
 }
 
 /// How a change to what the stage shows enters the history.
@@ -39,7 +75,7 @@ impl AppState {
     /// What the stage shows as a step; `None` while it is blank.
     fn step_now(&self) -> Option<Step> {
         if self.view == StageView::Search {
-            return Some(Step::Search(self.search_seeds.clone()));
+            return Some(Step::Search(self.search_recipe.clone()));
         }
         if self.view == StageView::Gallery && self.gallery_len() >= 2 {
             return Some(Step::Gallery);
@@ -74,7 +110,8 @@ impl AppState {
             Step::Gallery => self.gallery_len() >= 2,
             Step::Entry(path, _, _) => self.explorer.as_ref().is_some_and(|explorer| {
                 let tree = explorer.tree();
-                tree.find_abs(path).is_some()
+                tree.find_abs(path)
+                    .is_some_and(|id| !explorer.is_hidden(id))
             }),
         }
     }
@@ -145,7 +182,7 @@ impl AppState {
     fn show_step(&mut self, step: Step, cx: &mut Context<Self>) {
         self.clear_follow();
         self.clear_compare_silently();
-        self.pending_link = None;
+        self.forget_pending_jump();
         self.fragment = None;
         match step {
             Step::Entry(path, fragment, view) => {
@@ -165,11 +202,12 @@ impl AppState {
                 self.set_tile(self.nearest_tile(self.current));
                 cx.emit(StateEvent::RevealTile);
             }
-            Step::Search(seeds) => {
+            Step::Search(recipe) => {
                 self.view = StageView::Search;
-                if self.search_seeds != seeds {
-                    self.search_seeds = seeds;
-                    cx.emit(StateEvent::SearchSeedSynced);
+                if self.search_recipe != recipe {
+                    self.search_recipe.clone_from(&recipe);
+                    self.pending_recipe = Some(recipe);
+                    cx.emit(StateEvent::SearchRestored);
                 }
             }
         }

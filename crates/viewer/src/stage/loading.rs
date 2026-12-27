@@ -12,7 +12,9 @@ use gpui_kit::{App, AppContext as _, Context, SharedString, Window};
 use super::load::{self, Held, Loaded, Stamp};
 use super::raw;
 use super::related::{RelatedQuery, RelatedRail};
-use super::{Asked, AtlasView, CachedText, Content, File, Load, Showing, Stage, StorageView};
+use super::{
+    Asked, AtlasView, AudioView, CachedText, Content, File, Load, Showing, Stage, StorageView,
+};
 use crate::search::slab_cache::MomentQuery;
 
 impl Stage {
@@ -32,7 +34,7 @@ impl Stage {
             self.reveal_heatmap(cx);
             return;
         }
-        self.drop_link_if_its_document_was_left(cx);
+        self.drop_link_if_its_document_was_left(asked, cx);
         let was = std::mem::replace(&mut self.asked, asked);
         self.presents_check &= asked.presenting && asked.staged == was.staged;
         let shows = |asked: Asked| (asked.presenting, asked.mode, asked.folder.is_some());
@@ -220,12 +222,11 @@ impl Stage {
             };
             return self.show(content, None, window, cx);
         }
-        if self
-            .showing
-            .as_ref()
-            .is_some_and(|showing| showing.path != file.path)
+        if let Some(showing) = &mut self.showing
+            && showing.path != file.path
         {
             self.audio_engine.stop();
+            showing.sound_left = true;
         }
         let held = Held {
             shown: self
@@ -249,6 +250,31 @@ impl Stage {
         self.load = Some(Load { _task: task, stop });
     }
 
+    /// The same file as on the stage, unchanged: its view stays as it is,
+    /// scrolled, with its selection and focus.
+    fn keep_showing(&mut self, file: &File, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Image(shown, _)
+        | Content::Audio(shown)
+        | Content::Video(shown)
+        | Content::Markdown(shown)
+        | Content::Table(shown)
+        | Content::Mermaid(shown)
+        | Content::Pdf(shown)
+        | Content::Code(shown) = &mut self.content
+        {
+            shown.staged = file.staged;
+        }
+        if matches!(self.content, Content::Audio(_)) {
+            self.hear_again(&file.path, cx);
+        }
+        self.refresh_pictures(cx);
+        self.reveal_fragment(window, cx);
+        self.reveal_match(window, cx);
+        self.reveal_seek(cx);
+        self.reveal_heatmap(cx);
+        self.preload_neighbours(cx);
+    }
+
     /// Shows a read, if it is for the file still asked for.
     fn finish_load(
         &mut self,
@@ -262,27 +288,7 @@ impl Stage {
         }
         self.load = None;
         let (content, showing) = match loaded {
-            Loaded::Unchanged => {
-                // The same file as on the stage, unchanged: its view stays
-                // as it is, scrolled, with its selection and focus.
-                if let Content::Image(shown, _)
-                | Content::Audio(shown)
-                | Content::Video(shown)
-                | Content::Markdown(shown)
-                | Content::Table(shown)
-                | Content::Mermaid(shown)
-                | Content::Pdf(shown)
-                | Content::Code(shown) = &mut self.content
-                {
-                    shown.staged = file.staged;
-                }
-                self.refresh_pictures(cx);
-                self.reveal_fragment(window, cx);
-                self.reveal_match(window, cx);
-                self.reveal_seek(cx);
-                self.reveal_heatmap(cx);
-                return self.preload_neighbours(cx);
-            }
+            Loaded::Unchanged => return self.keep_showing(&file, window, cx),
             Loaded::Image(stamp) => {
                 self.images.update(cx, |images, cx| {
                     images.prepare(&file.path, stamp, true, cx);
@@ -390,6 +396,14 @@ impl Stage {
                 cx,
             );
         });
+        self.hear_again(&file.path, cx);
+    }
+
+    fn hear_again(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let showing = self.showing.as_mut().filter(|was| *was.path == *path);
+        if showing.is_some_and(|was| std::mem::take(&mut was.sound_left)) {
+            self.audio.update(cx, AudioView::audition_again);
+        }
     }
 
     fn apply_loaded_text(
@@ -567,7 +581,7 @@ impl Stage {
         let profile = self.search_profile;
         let roots = self.state.read(cx).root_folders();
         let text_contents = self.texts.peek(&path).map(|cached| cached.text.clone());
-        let staged = self.asked.staged;
+        let stamp = self.showing.as_ref().and_then(|showing| showing.stamp);
         let target_path = Arc::clone(&path);
         self.heatmap_task = Some(cx.spawn(async move |this, cx| {
             let heatmap = cx
@@ -583,7 +597,11 @@ impl Stage {
                 })
                 .await;
             let _alive = this.update(cx, |this, cx| {
-                if this.asked.staged != staged {
+                if this
+                    .showing
+                    .as_ref()
+                    .is_none_or(|now| now.path != path || now.stamp != stamp)
+                {
                     return;
                 }
                 this.heatmap_task = None;
@@ -609,7 +627,7 @@ impl Stage {
     /// instead of hitting `Loaded::Unchanged` against an empty player.
     fn clear_media_players(&mut self, cx: &mut Context<Self>) {
         self.clear_heatmap(cx);
-        self.audio.update(cx, super::audio::AudioView::clear);
+        self.audio.update(cx, AudioView::clear);
         self.video.update(cx, super::video::VideoView::clear);
         if matches!(self.content, Content::Audio(_) | Content::Video(_)) {
             self.content = Content::Blank;
@@ -629,7 +647,7 @@ impl Stage {
         cx: &mut Context<Self>,
     ) {
         if !matches!(content, Content::Audio(_)) {
-            self.audio.update(cx, super::audio::AudioView::clear);
+            self.audio.update(cx, AudioView::clear);
         }
         if !matches!(content, Content::Video(_)) {
             self.video.update(cx, super::video::VideoView::clear);
@@ -647,8 +665,11 @@ impl Stage {
             (Some(was), Some(now)) => was.same_view(now),
             _ => false,
         };
-        if !same_view {
+        let stamp_of = |showing: &Option<Showing>| showing.as_ref().and_then(|now| now.stamp);
+        if !same_view || stamp_of(&self.showing) != stamp_of(&showing) {
             self.clear_heatmap(cx);
+        }
+        if !same_view {
             self.zoom = self
                 .zoom
                 .arriving_at(showing.as_ref().map(|now| &*now.path));
@@ -714,5 +735,73 @@ impl Stage {
                 });
             })
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::TestAppContext;
+
+    use crate::testing::{Indexed, along};
+    use crate::{AppState, FolderLayout};
+
+    #[gpui_kit::test]
+    fn the_strip_marks_the_text_it_was_scored_on(cx: &mut TestAppContext) {
+        let passages = [along(0, 1, 0.95), along(0, 1, 0.2)].concat();
+        let files = Indexed::new(&[("a.txt", passages)]);
+        let (_, view) = files.open(cx, FolderLayout::default());
+        let model = view.read_with(cx, |view, _| view.state().clone());
+        let stage = view.read_with(cx, |view, _| view.stage().clone());
+        let a = files.root.join("a.txt");
+        let query: Arc<[f32]> = along(0, 1, 1.0).into();
+        let open_hit = |state: &mut AppState, cx: &mut gpui_kit::Context<AppState>| {
+            state.open_search_hit(&a, None, None, Some(Arc::clone(&query)), false, cx);
+        };
+        let has_strip =
+            |cx: &mut TestAppContext| stage.read_with(cx, |stage, _| stage.heatmap.is_some());
+
+        model.update(cx, |state, cx| {
+            let node = state.node_on_disk(&a).unwrap();
+            state.show(node, cx);
+        });
+        cx.run_until_parked();
+        assert!(!has_strip(cx));
+
+        model.update(cx, open_hit);
+        model.update(cx, AppState::refresh_and_land);
+        cx.run_until_parked();
+        assert!(has_strip(cx), "a rescan landed while it was scored");
+
+        std::fs::write(&a, "other words, and more of them than before").unwrap();
+        model.update(cx, AppState::refresh);
+        cx.run_until_parked();
+        assert!(!has_strip(cx), "the text changed");
+    }
+
+    #[gpui_kit::test]
+    fn a_file_still_loading_is_let_go(cx: &mut TestAppContext) {
+        let files = Indexed::new(&[("a.txt", along(0, 1, 1.0)), ("b.txt", along(0, 1, 1.0))]);
+        let (_, view) = files.open(cx, FolderLayout::default());
+        let model = view.read_with(cx, |view, _| view.state().clone());
+        let stage = view.read_with(cx, |view, _| view.stage().clone());
+        let (a, b) = (files.root.join("a.txt"), files.root.join("b.txt"));
+        let open = |cx: &mut TestAppContext, path: &std::path::Path| {
+            model.update(cx, |state, cx| {
+                let node = state.node_on_disk(path).unwrap();
+                state.show(node, cx);
+            });
+        };
+        open(cx, &a);
+        cx.run_until_parked();
+        open(cx, &b);
+        stage.update(cx, |stage, cx| {
+            assert!(stage.load.is_some());
+            stage.release_handles_for(std::slice::from_ref(&a), cx);
+            assert!(stage.load.is_some(), "another file's");
+            stage.release_handles_for(&[b], cx);
+            assert!(stage.load.is_none());
+        });
     }
 }

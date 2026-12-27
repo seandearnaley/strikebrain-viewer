@@ -61,6 +61,12 @@ pub(super) enum Reveal {
     Done,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NextChange {
+    Rescans,
+    WaitsForSizes,
+}
+
 /// One folder asked for, or a file opened on its own: where it is, its
 /// latest scan, its watcher, and the saved view waiting for it.
 pub(super) struct Folder {
@@ -98,6 +104,7 @@ pub(super) struct Folder {
     /// Something changed on disk while a scan was running: rescan once it
     /// lands.
     pub(super) rescan_pending: bool,
+    pub(super) next_change: NextChange,
     /// Folders asked for inside this one while its first scan ran, with
     /// their saved views: shown in its tree when it lands if it lists
     /// them, else added as folders of their own.
@@ -213,6 +220,7 @@ impl Folder {
             watch_task: None,
             watch_error: None,
             rescan_pending: false,
+            next_change: NextChange::Rescans,
             asked_inside: Vec::new(),
             place,
             file: false,
@@ -875,6 +883,7 @@ impl AppState {
         fragment: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.forget_pending_jump();
         self.pending_link = Some(PendingLink {
             path: path.clone(),
             file,
@@ -1195,8 +1204,10 @@ impl AppState {
             self.forget_listing(path.clone(), cx);
         }
         let mut removed_batches = Vec::new();
+        let mut asked_inside = Vec::new();
         self.folders.retain_mut(|folder| {
             if folder.path == path {
+                asked_inside.append(&mut folder.asked_inside);
                 if let Some(pending) = folder.pending_resolve.take() {
                     removed_batches.push(pending.batch);
                 }
@@ -1245,6 +1256,7 @@ impl AppState {
         }
         self.selection_changed();
         self.landed_keeping(before, &map, cx);
+        self.settle_asked_inside(asked_inside, cx);
         // Files asked for together with one the row held may wait no more.
         self.settle_asked_files(cx);
     }
@@ -1883,6 +1895,30 @@ mod tests {
             assert!(state.folders[0].error.is_none());
             let id = state.listed(&file).expect("c.txt listed");
             assert_eq!(state.current(), Some(id));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_alias_that_works_again_opens_as_the_folder_it_names(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        state.update(cx, |state, cx| {
+            state.folders[0].scan_task = None;
+            let generation = state.folders[0].generation;
+            let kind = super::ResolvedKind::BrokenAlias;
+            state.reconcile_resolved_path(0, generation, root.clone(), kind, cx);
+            let gone = std::io::Error::other("The original item cannot be found");
+            state.finish_scan(0, generation, Err(ScanError::Root(gone)), cx);
+            assert!(state.folders[0].file);
+            state.refresh(cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |state, _| {
+            assert!(!state.folders[0].file);
+            let saved = state.take_snapshot().named();
+            assert_eq!(saved.folders.len(), 1);
         });
     }
 }

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -28,11 +28,31 @@ impl Audition {
         }
     }
 
+    pub(crate) fn path(&self) -> Option<Arc<Path>> {
+        self.current
+            .as_ref()
+            .map(|current| Arc::clone(&current.path))
+    }
+
     pub(crate) fn stop(&mut self) {
         if let Some(current) = self.current.take() {
             current.cancel.store(true, Ordering::Relaxed);
             self.engine.unload(&current.path);
         }
+    }
+
+    pub(crate) fn stop_unless(&mut self, kept: impl FnOnce(&Path) -> bool) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|playing| !kept(&playing.path))
+        {
+            self.stop();
+        }
+    }
+
+    pub(crate) fn release(&mut self, paths: &[PathBuf]) {
+        self.stop_unless(|playing| !paths.iter().any(|path| playing.starts_with(path)));
     }
 
     pub(crate) fn toggle<V: 'static>(
@@ -176,6 +196,21 @@ mod tests {
         shelf.update(cx, |shelf, _| shelf.audition.stop());
         assert!(second.load(Ordering::Relaxed));
         assert_eq!(engine.snapshot().path, None);
+    }
+
+    #[gpui_kit::test]
+    fn a_file_let_go_while_it_decodes_never_plays(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let kick = sound(dir.path(), "kick.wav");
+        let (shelf, engine) = shelf(cx);
+        play(cx, &shelf, &kick, 0);
+        shelf.update(cx, |shelf, _| {
+            shelf.audition.release(&[dir.path().join("snare.wav")]);
+            assert!(shelf.audition.current.is_some());
+            shelf.audition.release(&[dir.path().to_owned()]);
+        });
+        cx.run_until_parked();
+        assert!(!engine.is_playing());
     }
 
     #[gpui_kit::test]

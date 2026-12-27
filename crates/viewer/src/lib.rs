@@ -50,14 +50,15 @@ pub use state::{
 pub use theme::Appearance;
 pub use update::{Owner, UpdateOptions, UpdateSettings};
 
-use gpui_kit::App;
+use gpui_kit::{App, QuitMode};
 
 /// Sets the app up: key bindings, the Quit and About actions, the menu bar
 /// and brainstrike's theme. Call once, after `gpui_kit::init` and before
 /// opening a window.
 pub fn init(cx: &mut App) {
+    cx.set_quit_mode(QuitMode::Explicit);
     cx.bind_keys(keys::bindings());
-    cx.on_action(|_: &keys::Quit, cx| cx.quit());
+    cx.on_action(|_: &keys::Quit, cx| app::file_ops::leave::quit(cx));
     cx.on_action(menus::about);
     cx.on_action(|_: &keys::Hide, cx| cx.hide());
     cx.on_action(|_: &keys::HideOthers, cx| cx.hide_other_apps());

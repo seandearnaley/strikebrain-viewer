@@ -16,7 +16,7 @@
 //! rescans that folder alone, as Refresh does, and its new tree carries
 //! checks, open folders, the stage and focus across by path.
 //!
-//! Changes that arrive while a folder's first scan runs wait for its tree
+//! Changes that arrive while a folder's scan runs wait for its tree
 //! and are judged against it, so a busy ignored folder never forces a
 //! second scan. A change while a scan runs asks for one more scan of that
 //! folder once it lands, never more. A watcher error, or a watcher that
@@ -35,6 +35,7 @@ use gpui_kit::{AppContext as _, AsyncApp, Context, Result, SharedString, WeakEnt
 use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use super::AppState;
+use super::folders::NextChange;
 use super::scan::os_message;
 
 /// How long changes gather after the first before they are looked at, at least.
@@ -63,8 +64,8 @@ enum Watched {
     /// The tree on screen, the folder's node in it, and the rules it was
     /// scanned with.
     Tree(Arc<Tree>, HeldNode, ScanOptions),
-    /// No tree of it yet: its first scan runs, and its tree will judge.
-    FirstScan,
+    /// A scan runs, whose tree will judge.
+    Scanning,
     /// No tree of it that can judge: only a scan can tell.
     Nothing,
     /// The folder was removed.
@@ -122,13 +123,19 @@ impl AppState {
     /// Something under the folder `key` changed on disk: rescan it,
     /// keeping its tree on screen. If its scan is running, rescan once more
     /// when it lands, however many changes arrive meanwhile.
-    fn folder_changed(&mut self, key: u64, cx: &mut Context<Self>) {
+    pub(super) fn folder_changed(&mut self, key: u64, cx: &mut Context<Self>) {
         let Some(folder) = self.folder_mut(key) else {
             return;
         };
-        if folder.awaits_tree() {
+        let measuring = folder.activity.is_some();
+        if folder.awaits_tree() || (measuring && folder.next_change == NextChange::WaitsForSizes) {
             folder.rescan_pending = true;
         } else {
+            folder.next_change = if measuring {
+                NextChange::WaitsForSizes
+            } else {
+                NextChange::Rescans
+            };
             self.refresh_folder(key, cx);
         }
     }
@@ -166,8 +173,8 @@ impl AppState {
         let Some(folder) = self.folder(key) else {
             return Watched::Gone;
         };
-        if !folder.shown && folder.awaits_tree() {
-            return Watched::FirstScan;
+        if folder.awaits_tree() {
+            return Watched::Scanning;
         }
         let top = self.folder_node(&folder.path);
         match (&self.explorer, top) {
@@ -256,9 +263,9 @@ async fn follow_changes(
                         })
                         .await;
                 }
-                // The first scan runs: the batch waits for its tree, which
+                // The batch waits for the tree of the scan that runs, which
                 // may well show these changes already.
-                Watched::FirstScan => {}
+                Watched::Scanning => {}
                 Watched::Nothing => break true,
                 Watched::Gone => return Ok(()),
             }
@@ -623,5 +630,76 @@ mod tests {
         cx.executor().advance_clock(WINDOW);
         cx.run_until_parked();
         assert_eq!(scans(cx), baseline + 3);
+    }
+
+    fn land(
+        state: &Entity<AppState>,
+        tree: explorer::Tree,
+        cx: &mut TestAppContext,
+    ) -> Option<std::sync::Arc<explorer::Tree>> {
+        state.update(cx, |state, cx| {
+            let generation = state.folders[0].generation;
+            state.finish_scan(0, generation, Ok(std::sync::Arc::new(tree)), cx)
+        })
+    }
+
+    fn scan_of(root: &std::path::Path) -> explorer::Tree {
+        explorer::scan(
+            root,
+            explorer::ScanOptions::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_file_gone_before_the_rescan_that_lists_it_lands_leaves_no_row(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let (state, sender) = first_scan_running(cx, &root);
+        land(&state, scan_of(&root), cx);
+        state.update(cx, |state, cx| {
+            state.refresh(cx);
+            state.folders[0].scan_task = None;
+        });
+        let brief = root.join("brief.tmp");
+        std::fs::write(&brief, "x").unwrap();
+        let listed = scan_of(&root);
+        std::fs::remove_file(&brief).unwrap();
+        sender
+            .unbounded_send(Change::Paths(vec![brief.clone()]))
+            .unwrap();
+        cx.executor().advance_clock(WINDOW);
+        cx.run_until_parked();
+        land(&state, listed, cx);
+        cx.executor().advance_clock(MAX_WINDOW);
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            let tree = state.explorer().unwrap().tree();
+            assert!(tree.find_abs(&brief).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_that_keeps_changing_still_gets_its_first_sizes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let (state, _sender) = first_scan_running(cx, &root);
+        assert!(land(&state, scan_of(&root), cx).is_some());
+        state.update(cx, |state, cx| {
+            state.folder_changed(0, cx);
+            state.folders[0].scan_task = None;
+        });
+        let measuring = state.read_with(cx, |state, _| state.scans());
+        assert!(land(&state, scan_of(&root), cx).is_some());
+        state.update(cx, |state, cx| {
+            state.folder_changed(0, cx);
+            assert_eq!(state.scans(), measuring);
+            let generation = state.folders[0].generation;
+            state.finish_sizes(0, generation, cx);
+            assert_eq!(state.scans(), measuring + 1);
+        });
     }
 }

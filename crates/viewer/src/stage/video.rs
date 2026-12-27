@@ -15,10 +15,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, PaintQuad, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
-    TestSupportExt as _, Window, canvas, div, img, point, prelude::*, px, size,
+    App, Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, PaintQuad, ParentElement as _, Pixels, Render, RenderImage, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
+    Task, TestSupportExt as _, Window, canvas, div, img, point, prelude::*, px, size,
 };
 
 use crate::audio::{AudioEngine, DecodedAudio, format_duration_ms};
@@ -94,10 +94,10 @@ impl VideoView {
             }
         });
         cx.on_release(|this, cx| {
-            if let Some(frame) = this.current_frame.take() {
-                cx.drop_image(frame.image, None);
+            if let Some(path) = &this.path {
+                this.engine.unload(path);
             }
-            this.playback = None;
+            this.release_frames(cx);
         })
         .detach();
         Self {
@@ -221,11 +221,20 @@ impl VideoView {
         Some((Arc::clone(path), self.current_position_ms()))
     }
 
-    fn release_frames(&mut self, cx: &mut Context<Self>) {
+    fn release_frames(&mut self, cx: &mut App) {
         if let Some(old) = self.current_frame.take() {
             cx.drop_image(old.image, None);
         }
         self.playback = None;
+    }
+
+    fn playback_error(&self) -> Option<SharedString> {
+        let of_the_sound = || {
+            let sound = self.engine.snapshot();
+            let ours = sound.path == self.path;
+            sound.error.filter(|_| ours).map(SharedString::from)
+        };
+        self.stream_error.clone().or_else(of_the_sound)
     }
 
     fn fail_stream(&mut self, msg: String) {
@@ -905,7 +914,7 @@ impl Render for VideoView {
                 )
             });
 
-        let playback_error = self.stream_error.clone().map(|label| {
+        let playback_error = self.playback_error().map(|label| {
             h_flex()
                 .id("video-playback-error")
                 .test_support()
@@ -1201,6 +1210,52 @@ mod tests {
         playback.stream.close_and_join();
     }
 
+    fn soundtrack(cx: &mut gpui_kit::TestAppContext, engine: AudioEngine) -> Entity<VideoView> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let frames = [
+            (0, image::RgbImage::new(32, 32)),
+            (900, image::RgbImage::new(32, 32)),
+        ];
+        crate::video::decode::write_test_mkv(&path, &frames, Some(&vec![0; 16_000])).unwrap();
+        let playback = crate::video::open_video_playback(&path, &false.into()).unwrap();
+        cx.update(|cx| {
+            let state = cx.new(|cx| AppState::new(crate::Launch::Empty, cx));
+            let volume = cx.new(|_| SliderState::new());
+            cx.new(|cx| {
+                let mut view = VideoView::new(state, engine, volume, false, cx);
+                view.show(path.into(), "clip.mkv".into(), 0, playback, None, cx);
+                view.toggle_play(cx);
+                view
+            })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_soundtrack_ends_with_its_view(cx: &mut gpui_kit::TestAppContext) {
+        let engine = AudioEngine::new(crate::audio::AudioOutput::Silent, cx.executor());
+        let view = soundtrack(cx, engine.clone());
+        assert!(engine.is_playing());
+        cx.update(|_| drop(view));
+        cx.run_until_parked();
+        assert!(!engine.is_playing());
+        assert_eq!(engine.snapshot().path, None);
+    }
+
+    #[gpui_kit::test]
+    fn a_video_says_when_its_sound_has_no_device(cx: &mut gpui_kit::TestAppContext) {
+        let engine = AudioEngine::without_output(cx.executor());
+        let view = soundtrack(cx, engine.clone());
+        let said = |cx: &mut gpui_kit::TestAppContext| {
+            view.read_with(cx, |view, _| view.playback_error().map(String::from))
+        };
+        assert_eq!(said(cx).as_deref(), Some("No audio output device"));
+        let other = engine.snapshot().path.unwrap();
+        engine.unload(&other);
+        assert_eq!(said(cx), None, "it plays another file, or none");
+        view.update(cx, VideoView::clear);
+    }
+
     #[gpui_kit::test]
     fn pausing_mid_seek_keeps_seek_waiter_alive_until_frame_lands(
         cx: &mut gpui_kit::TestAppContext,
@@ -1293,8 +1348,9 @@ mod tests {
         ];
         let audio_samples = vec![0i16; 16_000];
         crate::video::decode::write_test_mkv(&path, &frames, Some(&audio_samples)).unwrap();
-        let playback = crate::video::open_video_playback(&path, &false.into()).unwrap();
-        let stream = Arc::clone(&playback.stream);
+        let mut playback = crate::video::open_video_playback(&path, &false.into()).unwrap();
+        let stream = Arc::new(VideoStream::from_test_frames(&[0, 40], false));
+        playback.stream = Arc::clone(&stream);
 
         let video = cx.update(|cx| {
             let state = cx.new(|cx| {
@@ -1327,6 +1383,13 @@ mod tests {
         stream.inject_error_for_test("Video decoding timed out");
         cx.executor().advance_clock(PLAYHEAD_TICK);
         cx.run_until_parked();
+        cx.read_entity(&video, |view, _| {
+            assert!(view.is_playing(), "a frame it has is still to be shown");
+        });
+        for _ in 0..4 {
+            cx.executor().advance_clock(PLAYHEAD_TICK);
+            cx.run_until_parked();
+        }
 
         cx.read_entity(&video, |view, _| {
             assert!(

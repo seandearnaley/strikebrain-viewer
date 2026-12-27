@@ -1751,6 +1751,7 @@ impl ExplorerPanel {
                 }
             }
             Remove::Model => {
+                self.content.checks.forget(false);
                 self.content.installed = false;
                 library.session = None;
                 for source in &mut library.sources {
@@ -1761,6 +1762,7 @@ impl ExplorerPanel {
                 }
             }
             Remove::Media => {
+                self.content.checks.forget(true);
                 self.content.media_installed = false;
                 for source in &mut library.sources {
                     source.invalidate_estimate();
@@ -1787,7 +1789,7 @@ mod tests {
     use gpui_kit::TestAppContext;
     use gpui_kit::test::TestWindowExt as _;
 
-    use super::super::tests::{Opened, REPAIR, download_nothing};
+    use super::super::tests::{MEDIA, Opened, REPAIR, download_nothing};
     use super::*;
 
     /// The panel of an app with one folder open, its model said to be
@@ -1918,6 +1920,26 @@ mod tests {
             panel.download_event(generation, Ok(None), cx);
             let source = panel.content.library.source(root).unwrap();
             assert_eq!(source.error, None);
+            assert!(source.queue == QueueState::Pending);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_download_paused_as_its_last_file_landed_is_indexed_with(cx: &mut TestAppContext) {
+        let app = Opened::downloading(cx, MEDIA);
+        app.install_model();
+        app.panel.update(cx, |panel, cx| {
+            panel.content.library.paused = true;
+            let generation = panel.content.download_generation;
+            panel.cancel_model_download(cx);
+            app.install_media_encoder();
+            let source = &mut panel.content.library.sources[0];
+            source.queue = QueueState::Current;
+            source.error = Some("Search runtime unloading".into());
+            panel.download_event(generation, Ok(None), cx);
+            assert!(panel.content.media_installed);
+            let source = &panel.content.library.sources[0];
+            assert_eq!(source.error, None, "its encoder was let go of");
             assert!(source.queue == QueueState::Pending);
         });
     }

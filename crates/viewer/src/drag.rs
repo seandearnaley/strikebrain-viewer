@@ -6,8 +6,9 @@
 //! tiles performs zero path allocations or gallery scans.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use explorer::{Check, Explorer, HeldNode, NodeId};
+use explorer::{Check, Explorer, HeldNode, NodeId, Tree};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, ThemeStyled as _, h_flex};
 use gpui_kit::{
@@ -40,6 +41,7 @@ impl ExternalDragProbe {
 pub(crate) struct DraggedItems {
     state: Entity<AppState>,
     node: Option<HeldNode>,
+    picked_from: Option<Arc<Tree>>,
     fallback_path: Option<PathBuf>,
     top_level_folder: bool,
 }
@@ -49,19 +51,29 @@ impl DraggedItems {
     #[must_use]
     pub(crate) fn for_node(
         state: Entity<AppState>,
+        tree: &Arc<Tree>,
         node: HeldNode,
         top_level_folder: bool,
     ) -> Self {
         Self {
             state,
             node: Some(node),
+            picked_from: Some(Arc::clone(tree)),
             fallback_path: None,
             top_level_folder,
         }
     }
 
-    pub(crate) fn reordered_folder(&self) -> Option<HeldNode> {
-        self.node.filter(|_| self.top_level_folder)
+    pub(crate) fn reordered_folder(&self, state: &AppState) -> Option<HeldNode> {
+        if !self.top_level_folder {
+            return None;
+        }
+        let (explorer, id) = self.shown(state)?;
+        Some(explorer.tree().hold(id))
+    }
+
+    pub(crate) const fn reorders(&self) -> bool {
+        self.top_level_folder
     }
 
     pub(crate) const fn node(&self) -> Option<HeldNode> {
@@ -126,14 +138,20 @@ impl DraggedItems {
         Self {
             state,
             node,
+            picked_from: None,
             fallback_path: Some(path),
             top_level_folder: false,
         }
     }
 
     fn shown<'a>(&self, state: &'a AppState) -> Option<(&'a Explorer, NodeId<'a>)> {
-        let explorer = state.explorer()?;
-        Some((explorer, explorer.tree().node(self.node?)?))
+        let (explorer, node) = (state.explorer()?, self.node?);
+        let tree = explorer.tree();
+        let id = tree.node(node).or_else(|| {
+            let picked_from = self.picked_from.as_deref()?;
+            tree.find_abs(&picked_from.abs_path(picked_from.node(node)?))
+        })?;
+        Some((explorer, id))
     }
 
     /// The `(path, is_dir)` list a drag out of the window carries.
@@ -300,7 +318,10 @@ mod tests {
         };
         let [first, second, third] = ["a.txt", "b.txt", "c.txt"].map(|name| node(name, cx));
         let carried = |dragged, cx: &mut TestAppContext| {
-            let drag = DraggedItems::for_node(state.clone(), dragged, false);
+            let drag = state.read_with(cx, |shown, _| {
+                let tree = shown.explorer().unwrap().tree();
+                DraggedItems::for_node(state.clone(), tree, dragged, false)
+            });
             cx.read(|cx| {
                 let files = drag.entries(cx).into_iter();
                 let names: Vec<_> = files
@@ -321,7 +342,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_folder_dragged_while_its_tree_is_replaced_moves_nothing(cx: &mut TestAppContext) {
+    fn a_folder_dragged_while_its_tree_is_replaced_is_the_one_that_moves(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let roots = ["a", "b", "c"].map(|name| dir.path().join(name));
         for root in &roots {
@@ -332,14 +353,17 @@ mod tests {
         let drag = state.read_with(cx, |shown, _| {
             let tree = shown.explorer().unwrap().tree();
             let first = tree.hold(tree.folders().next().unwrap());
-            DraggedItems::for_node(state.clone(), first, true)
+            DraggedItems::for_node(state.clone(), tree, first, true)
         });
-        let drop_last = |state: &mut AppState, cx: &mut Context<AppState>| {
-            state.move_folder(drag.reordered_folder().unwrap(), 3, cx)
+        let drop_at = |slot: usize, state: &mut AppState, cx: &mut Context<AppState>| {
+            state.move_folder(drag.reordered_folder(state).unwrap(), slot, cx)
         };
-        assert!(state.update(cx, drop_last));
+        assert!(state.update(cx, |state, cx| drop_at(3, state, cx)));
         assert_eq!(state.read_with(cx, |s, _| folders(s)), ["b", "c", "a"]);
-        assert!(!state.update(cx, drop_last), "b now has the id a had");
+        let again = state.update(cx, |state, cx| drop_at(3, state, cx));
+        assert!(!again, "b now has the id a had");
         assert_eq!(state.read_with(cx, |s, _| folders(s)), ["b", "c", "a"]);
+        assert!(state.update(cx, |state, cx| drop_at(0, state, cx)));
+        assert_eq!(state.read_with(cx, |s, _| folders(s)), ["a", "b", "c"]);
     }
 }

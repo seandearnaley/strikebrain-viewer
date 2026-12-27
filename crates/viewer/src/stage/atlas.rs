@@ -34,7 +34,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, BoxShadow, Context, Entity, FocusHandle,
+    AnyElement, App, AppContext as _, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, SvgRenderer, Task,
     TestSupportExt as _, Window, div, point, px,
@@ -563,7 +563,7 @@ impl AtlasView {
         self.lasso_draft.clear();
         self.hovered = None;
         self.last_hover_node = None;
-        if self.loading {
+        if self.loading || self.load_error.is_some() {
             self.loading = false;
             self.loaded_key = None;
         }
@@ -1044,6 +1044,10 @@ impl AtlasView {
         self.compass.atlas_positions = now.iter().map(|node| node.pos).collect();
     }
 
+    pub(crate) fn release_audition(&mut self, paths: &[PathBuf]) {
+        self.audition.release(paths);
+    }
+
     pub(super) fn stop_audition(&mut self) {
         self.audition.stop();
     }
@@ -1064,6 +1068,12 @@ impl AtlasView {
             load.stop.store(true, Ordering::Relaxed);
         }
         self.thumb_loads.clear();
+    }
+
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        self.loaded_key = None;
+        self.ensure_loaded(cx);
+        cx.notify();
     }
 
     fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
@@ -1342,7 +1352,7 @@ impl Render for AtlasView {
         let body: AnyElement = if self.loading && self.layout.nodes.is_empty() {
             render_loading(self.progress, cx)
         } else if self.load_error.is_some() {
-            render_error(cx)
+            render_error(cx.listener(|this, _, _, cx| this.retry(cx)), cx)
         } else if self.layout.nodes.is_empty() {
             render_empty(cx)
         } else {
@@ -1418,7 +1428,10 @@ fn render_loading(progress: Option<(usize, usize)>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_error(cx: &App) -> AnyElement {
+fn render_error(
+    retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     div()
         .id("atlas-error")
@@ -1442,18 +1455,26 @@ fn render_error(cx: &App) -> AnyElement {
                         .title(EmptyTitle::new().child("Couldn't read search index")),
                 )
                 .content(
-                    EmptyContent::new().child(
-                        Button::new("atlas-open-indexing")
-                            .outline()
-                            .small()
-                            .label("Index Settings…")
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(crate::keys::ManageContentSearch),
-                                    cx,
-                                );
-                            }),
-                    ),
+                    EmptyContent::new()
+                        .child(
+                            Button::new("atlas-retry")
+                                .outline()
+                                .small()
+                                .label("Retry")
+                                .on_click(retry),
+                        )
+                        .child(
+                            Button::new("atlas-open-indexing")
+                                .outline()
+                                .small()
+                                .label("Index Settings…")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::keys::ManageContentSearch),
+                                        cx,
+                                    );
+                                }),
+                        ),
                 ),
         )
         .into_any_element()
@@ -2071,6 +2092,53 @@ mod tests {
             handle,
             bounds,
             nodes,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_atlas_that_could_not_be_read_is_read_again(cx: &mut TestAppContext) {
+        for by_retry in [false, true] {
+            let (dir, store, view, handle) = setup_seeded_atlas_window(cx, FolderLayout::Gallery);
+            let root = explorer::canonical(dir.path()).unwrap();
+            let profile = crate::ModelProfile::default();
+            let index = crate::search::index_path(store.path(), profile, &root);
+            let aside = index.with_extension("aside");
+            fs::rename(&index, &aside).unwrap();
+            fs::create_dir(&index).unwrap();
+            let state = cx.read_entity(&view, |view, _| view.state().clone());
+            let show = |cx: &mut TestAppContext, layout| {
+                state.update(cx, |state, cx| state.set_folder_layout(layout, cx));
+                cx.run_until_parked();
+                cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+                    .unwrap();
+            };
+            let row = cx.read_entity(&state, |s, _| s.explorer().unwrap().rows()[0].index());
+            cx.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.click(("row", row), cx);
+            })
+            .unwrap();
+            show(cx, FolderLayout::Atlas);
+            let atlas = cx.read_entity(&view, |v, cx| v.stage().read(cx).atlas().clone());
+            assert!(cx.read_entity(&atlas, |atlas, _| atlas.load_error.is_some()));
+
+            fs::remove_dir(&index).unwrap();
+            fs::rename(&aside, &index).unwrap();
+            if by_retry {
+                cx.update_window(handle, |_, w, cx| {
+                    w.render_frame(cx);
+                    w.click("atlas-retry", cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            } else {
+                show(cx, FolderLayout::Gallery);
+                show(cx, FolderLayout::Atlas);
+            }
+            cx.read_entity(&atlas, |atlas, _| {
+                assert!(atlas.load_error.is_none(), "retry: {by_retry}");
+                assert_eq!(atlas.layout.nodes.len(), 4);
+            });
         }
     }
 

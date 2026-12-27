@@ -86,7 +86,12 @@ fn tile(id: HeldNode) -> (&'static str, usize) {
 }
 
 /// Clicks the checkbox of the row of `path`.
-fn check(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<AppView>, path: &str) {
+pub(crate) fn check(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<AppView>,
+    path: &str,
+) {
     let id = node(cx, view, path);
     cx.update_window(handle, |_, window, cx| {
         window.within(row(id)).click("check", cx);

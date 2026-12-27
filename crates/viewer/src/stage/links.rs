@@ -146,9 +146,14 @@ impl Stage {
         });
     }
 
-    pub(super) fn drop_link_if_its_document_was_left(&mut self, cx: &Context<Self>) {
+    pub(super) fn drop_link_if_its_document_was_left(
+        &mut self,
+        asked: super::Asked,
+        cx: &Context<Self>,
+    ) {
         if let Some(link) = &self.link
-            && self.asked_file_path(cx).as_ref() != Some(&link.source)
+            && (asked.mode != super::StageMode::File
+                || self.asked_file_path(cx).as_ref() != Some(&link.source))
         {
             self.link = None;
         }
@@ -285,12 +290,15 @@ mod tests {
         TheFolderIsRefreshed,
         AnotherDocumentIsOpened,
         TheDocumentIsOpenedAgain,
+        SearchIsOpened,
     }
 
     const LONGEST_ORDER: usize = 3;
 
     fn every_order() -> Vec<Vec<Meanwhile>> {
-        use Meanwhile::{AnotherDocumentIsOpened, TheDocumentIsOpenedAgain, TheFolderIsRefreshed};
+        use Meanwhile::{
+            AnotherDocumentIsOpened, SearchIsOpened, TheDocumentIsOpenedAgain, TheFolderIsRefreshed,
+        };
         let mut orders = vec![vec![]];
         let mut from = 0;
         for _ in 0..LONGEST_ORDER {
@@ -301,8 +309,12 @@ mod tests {
                     TheFolderIsRefreshed,
                     AnotherDocumentIsOpened,
                     TheDocumentIsOpenedAgain,
+                    SearchIsOpened,
                 ] {
-                    orders.push([&*order, &[next]].concat());
+                    let longer = [&*order, &[next]].concat();
+                    if longer.len() < LONGEST_ORDER || !longer.contains(&SearchIsOpened) {
+                        orders.push(longer);
+                    }
                 }
             }
         }
@@ -312,7 +324,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_clicked_link_opens_unless_its_document_was_left_first(cx: &mut TestAppContext) {
         let orders = every_order();
-        assert_eq!(orders.len(), 1 + 3 + 9 + 27);
+        assert_eq!(orders.len(), 1 + 4 + 16 + 27);
         for order in orders {
             let files = tempfile::tempdir().unwrap();
             let root = explorer::canonical(files.path()).unwrap();
@@ -339,7 +351,7 @@ mod tests {
                 });
             })
             .unwrap();
-            let mut on_stage = &target;
+            let mut on_stage = Some(&target);
             for (step, event) in order.iter().enumerate() {
                 match event {
                     Meanwhile::TheFolderIsRefreshed => {
@@ -348,19 +360,25 @@ mod tests {
                     }
                     Meanwhile::AnotherDocumentIsOpened => {
                         open(&another, cx);
-                        on_stage = &another;
+                        on_stage = Some(&another);
                     }
                     Meanwhile::TheDocumentIsOpenedAgain => {
                         open(&clicked, cx);
-                        if on_stage != &target {
-                            on_stage = &clicked;
+                        if on_stage != Some(&target) {
+                            on_stage = Some(&clicked);
                         }
+                    }
+                    Meanwhile::SearchIsOpened => {
+                        app.update(cx, AppState::open_search);
+                        on_stage = None;
                     }
                 }
             }
             cx.run_until_parked();
+            let searching = app.read_with(cx, |state, _| state.shows_search());
             let asked = stage.update(cx, |stage, cx| stage.asked_file_path(cx));
-            assert_eq!(asked.as_ref(), Some(on_stage), "{order:?}");
+            let asked = asked.as_ref().filter(|_| !searching);
+            assert_eq!(asked, on_stage, "{order:?}");
         }
     }
 

@@ -67,18 +67,6 @@ pub(super) enum Settings {
     Error(String),
 }
 
-impl Settings {
-    pub(super) fn forget_verifying(&mut self) {
-        if let Self::Storage(storage) = self {
-            for state in [&mut storage.model_verify, &mut storage.media_verify] {
-                if *state == VerifyState::Verifying {
-                    *state = VerifyState::Idle;
-                }
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum VerifyState {
     #[default]
@@ -89,13 +77,58 @@ enum VerifyState {
     Error(String),
 }
 
+#[derive(Default)]
+pub(super) struct FileChecks {
+    model: VerifyState,
+    media: VerifyState,
+    running: Option<Arc<AtomicBool>>,
+}
+
+impl FileChecks {
+    const fn of(&mut self, is_media: bool) -> &mut VerifyState {
+        if is_media {
+            &mut self.media
+        } else {
+            &mut self.model
+        }
+    }
+
+    fn start(&mut self, is_media: bool) -> Arc<AtomicBool> {
+        self.stop();
+        *self.of(is_media) = VerifyState::Verifying;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running = Some(Arc::clone(&cancel));
+        cancel
+    }
+
+    fn stop(&mut self) {
+        if let Some(cancel) = self.running.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        for state in [&mut self.model, &mut self.media] {
+            if *state == VerifyState::Verifying {
+                *state = VerifyState::Idle;
+            }
+        }
+    }
+
+    fn let_go_of(&mut self, is_media: bool) {
+        if *self.of(is_media) == VerifyState::Verifying {
+            self.stop();
+        }
+    }
+
+    pub(super) fn forget(&mut self, is_media: bool) {
+        self.let_go_of(is_media);
+        *self.of(is_media) = VerifyState::Idle;
+    }
+}
+
 pub(super) struct Storage {
     settings: SearchSettings,
     model: ModelStatus,
-    model_verify: VerifyState,
     partial: u64,
     media: ModelStatus,
-    media_verify: VerifyState,
     media_partial: u64,
     indexes: Vec<search::StoredIndex>,
     pub(super) issues: Vec<search::issues::IndexIssue>,
@@ -116,10 +149,8 @@ impl Storage {
                 .try_exists()?
                 .then(|| search::diagnostics_path(dir)),
             model: search::model_status(dir, profile),
-            model_verify: VerifyState::Idle,
             partial: search::partial_bytes(dir, profile)?,
             media: search::media_status(dir, profile),
-            media_verify: VerifyState::Idle,
             media_partial: search::media_partial_bytes(dir, profile)?,
             indexes: search::catalog(dir, profile)?,
             issues: search::read_all_issues(dir, profile).unwrap_or_default(),
@@ -310,7 +341,8 @@ impl ExplorerPanel {
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
-        self.content.stop_verify();
+        self.content.checks.stop();
+        self.content.checks = FileChecks::default();
         self.content.settings = None;
         self.content.settings_tab = None;
         self.content.initial_settings_tab = None;
@@ -320,9 +352,9 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    fn default_tab_for(storage: &Storage) -> SettingsTab {
-        if storage.model == ModelStatus::Installed && storage.model_verify != VerifyState::Corrupted
-        {
+    fn default_tab_for(&self, storage: &Storage) -> SettingsTab {
+        let corrupted = self.content.checks.model == VerifyState::Corrupted;
+        if storage.model == ModelStatus::Installed && !corrupted {
             SettingsTab::Folders
         } else {
             SettingsTab::Model
@@ -333,12 +365,12 @@ impl ExplorerPanel {
         if let Some(tab) = self.content.settings_tab {
             return tab;
         }
-        if storage.model_verify == VerifyState::Corrupted {
+        if self.content.checks.model == VerifyState::Corrupted {
             return SettingsTab::Model;
         }
         self.content
             .initial_settings_tab
-            .unwrap_or_else(|| Self::default_tab_for(storage))
+            .unwrap_or_else(|| self.default_tab_for(storage))
     }
 
     fn apply_loaded_storage(&mut self, storage: Storage, cx: &mut Context<Self>) {
@@ -346,7 +378,7 @@ impl ExplorerPanel {
         self.content.media_installed =
             self.content.installed && storage.media == ModelStatus::Installed;
         if self.content.initial_settings_tab.is_none() {
-            self.content.initial_settings_tab = Some(Self::default_tab_for(&storage));
+            self.content.initial_settings_tab = Some(self.default_tab_for(&storage));
         }
         self.emit_model_state(cx);
         self.content.settings = Some(Settings::Storage(storage));
@@ -357,17 +389,7 @@ impl ExplorerPanel {
             return;
         };
         let profile = self.content.search_settings.profile;
-        self.content.stop_verify();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.content.verify_cancel = Some(Arc::clone(&cancel));
-        let generation = self.content.settings_generation;
-        if let Some(Settings::Storage(storage)) = self.content.settings.as_mut() {
-            if is_media {
-                storage.media_verify = VerifyState::Verifying;
-            } else {
-                storage.model_verify = VerifyState::Verifying;
-            }
-        }
+        let cancel = self.content.checks.start(is_media);
         cx.notify();
         let bg_cancel = Arc::clone(&cancel);
         let task = cx.background_spawn(async move {
@@ -380,23 +402,15 @@ impl ExplorerPanel {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _alive = this.update(cx, |this, cx| {
-                if cancel.load(Ordering::Relaxed) || this.content.settings_generation != generation
-                {
+                if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                this.content.verify_cancel = None;
-                let state = match outcome {
+                this.content.checks.running = None;
+                *this.content.checks.of(is_media) = match outcome {
                     Ok(true) => VerifyState::Verified,
                     Ok(false) => VerifyState::Corrupted,
                     Err(err) => VerifyState::Error(format!("{err:#}")),
                 };
-                if let Some(Settings::Storage(storage)) = this.content.settings.as_mut() {
-                    if is_media {
-                        storage.media_verify = state;
-                    } else {
-                        storage.model_verify = state;
-                    }
-                }
                 cx.notify();
             });
         })
@@ -412,6 +426,9 @@ impl ExplorerPanel {
         self.content.stop_download();
         let barrier = Self::stop_search(cx);
         self.reset_library_for_profile_switch();
+        for is_media in [false, true] {
+            self.content.checks.forget(is_media);
+        }
         self.content.search_settings.profile = profile;
         self.content.configured_profile = Some(profile);
         self.content.read_installed();
@@ -474,10 +491,11 @@ impl ExplorerPanel {
             cx.notify();
             return;
         };
-        self.content.stop_verify();
         self.content.library.begin_reload();
         let settings = self.content.search_settings;
         let thumb_dir = self.content.thumbnail_cache_dir.clone();
+        let changes = Arc::clone(&self.content.settings_changes);
+        let change = changes.fetch_add(1, Ordering::Relaxed) + 1;
         self.content.settings_generation += 1;
         let generation = self.content.settings_generation;
         if self.content.settings.is_some() {
@@ -487,7 +505,9 @@ impl ExplorerPanel {
 
         let task = cx.background_spawn(async move {
             barrier.wait_all();
-            search::unload_replaced(&dir, settings);
+            if changes.load(Ordering::Relaxed) == change {
+                search::unload_replaced(&dir, settings);
+            }
             Storage::read(&dir, settings, thumb_dir.as_deref())
         });
         cx.spawn(async move |this, cx| {
@@ -553,7 +573,11 @@ impl ExplorerPanel {
             cx.notify();
             return;
         }
-        self.content.stop_verify();
+        match &remove {
+            Some(Remove::Model) => self.content.checks.let_go_of(false),
+            Some(Remove::Media) => self.content.checks.let_go_of(true),
+            _ => {}
+        }
         let settings = self.content.search_settings;
         let profile = settings.profile;
         let thumb_dir = self.content.thumbnail_cache_dir.clone();
@@ -567,6 +591,11 @@ impl ExplorerPanel {
             }
             if matches!(action, Remove::Model | Remove::Media | Remove::Index(_)) {
                 barrier = Self::stop_search(cx);
+            }
+            if !matches!(action, Remove::Index(_)) {
+                for done in self.content.downloads_in_the_way_of(None) {
+                    barrier.register(done);
+                }
             }
             if self.suspend_for_removal(action) {
                 self.content.settings = Some(Settings::Reading);
@@ -1019,7 +1048,7 @@ impl ExplorerPanel {
             (err.to_owned(), theme.danger)
         } else {
             match storage.model {
-                ModelStatus::Installed => match &storage.model_verify {
+                ModelStatus::Installed => match &self.content.checks.model {
                     VerifyState::Corrupted => (
                         "Checksum mismatch — repair required".to_owned(),
                         theme.warning,
@@ -1160,7 +1189,11 @@ impl ExplorerPanel {
         match storage.model {
             ModelStatus::Installed => {
                 actions = actions
-                    .children(self.verify_or_repair_button(panel, &storage.model_verify, false))
+                    .children(self.verify_or_repair_button(
+                        panel,
+                        &self.content.checks.model,
+                        false,
+                    ))
                     .child(Self::confirm_remove(
                         panel,
                         Remove::Model,
@@ -1222,7 +1255,7 @@ impl ExplorerPanel {
         match storage.media {
             ModelStatus::Installed => {
                 actions = actions
-                    .children(self.verify_or_repair_button(panel, &storage.media_verify, true))
+                    .children(self.verify_or_repair_button(panel, &self.content.checks.media, true))
                     .child(Self::confirm_remove(
                         panel,
                         Remove::Media,
@@ -1280,7 +1313,7 @@ impl ExplorerPanel {
             (err.to_owned(), theme.danger)
         } else {
             match storage.media {
-                ModelStatus::Installed => match &storage.media_verify {
+                ModelStatus::Installed => match &self.content.checks.media {
                     VerifyState::Corrupted => (
                         "Checksum mismatch — repair required".to_owned(),
                         theme.warning,
@@ -1379,8 +1412,10 @@ mod tests {
     use gpui_kit::TestAppContext;
     use gpui_kit::test::TestWindowExt as _;
 
-    use super::super::tests::{MEDIA, MODEL_AND_MEDIA, Opened, download_nothing};
+    use super::super::tests::{MEDIA, MODEL_AND_MEDIA, Opened, REPAIR, download_nothing};
     use super::*;
+
+    type Cause = fn(&mut ExplorerPanel, &Path, &mut Context<ExplorerPanel>);
 
     fn shown(panel: &mut ExplorerPanel) -> &mut Storage {
         match &mut panel.content.settings {
@@ -1482,15 +1517,150 @@ mod tests {
         open_settings(&app, cx);
         app.panel.update(cx, |panel, cx| {
             panel.verify_installed_asset(false, cx);
-            assert_eq!(shown(panel).model_verify, VerifyState::Verifying);
+            assert_eq!(*check_of(panel, false), VerifyState::Verifying);
             panel.verify_installed_asset(true, cx);
-            assert_eq!(shown(panel).model_verify, VerifyState::Idle);
-            assert_eq!(shown(panel).media_verify, VerifyState::Verifying);
+            assert_eq!(*check_of(panel, false), VerifyState::Idle);
+            assert_eq!(*check_of(panel, true), VerifyState::Verifying);
 
-            let hashing = panel.content.verify_cancel.clone().unwrap();
+            let hashing = panel.content.checks.running.clone().unwrap();
             panel.storage_operation(Some(Remove::Media), cx);
             assert!(hashing.load(Ordering::Relaxed), "its file is going");
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_check_of_a_file_outlives_the_end_of_an_indexing_pass(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.install_model();
+        open_settings(&app, cx);
+        app.panel.update(cx, |panel, cx| {
+            *check_of(panel, false) = VerifyState::Corrupted;
+            panel.verify_installed_asset(true, cx);
+            panel.refresh_storage_quiet(cx);
+        });
+        cx.run_until_parked();
+        app.panel.update(cx, |panel, _| {
+            assert_eq!(*check_of(panel, false), VerifyState::Corrupted);
+            assert_eq!(*check_of(panel, true), VerifyState::Corrupted);
+        });
+    }
+
+    const fn check_of(panel: &mut ExplorerPanel, media: bool) -> &mut VerifyState {
+        panel.content.checks.of(media)
+    }
+
+    #[gpui_kit::test]
+    fn a_file_found_corrupted_stays_so_until_it_is_replaced(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.install_model();
+        app.install_media_encoder();
+        app.panel.update(cx, |panel, _| {
+            panel.content.library.paused = true;
+        });
+        open_settings(&app, cx);
+        app.panel.update(cx, |panel, _| {
+            for media in [false, true] {
+                *check_of(panel, media) = VerifyState::Corrupted;
+            }
+        });
+        let index = app.store.path().join("gone.sqlite");
+        let causes: [(&str, Cause); 7] = [
+            ("thumbnails cleared", |panel, _, cx| {
+                panel.storage_operation(Some(Remove::Thumbnails), cx);
+            }),
+            ("an index deleted", |panel, index, cx| {
+                panel.storage_operation(Some(Remove::Index(index.to_owned())), cx);
+            }),
+            ("a partial download discarded", |panel, _, cx| {
+                panel.storage_operation(Some(Remove::Partial), cx);
+            }),
+            ("opened again", |panel, _, cx| {
+                panel.storage_operation(None, cx);
+            }),
+            ("another setting", |panel, _, cx| {
+                panel.select_compute_mode(ComputeMode::Cpu, cx);
+            }),
+            ("a repair that failed", |panel, _, cx| {
+                download_nothing(panel, REPAIR);
+                let generation = panel.content.download_generation;
+                panel.download_event(generation, Err("offline".into()), cx);
+            }),
+            ("a repair paused", |panel, _, cx| {
+                download_nothing(panel, REPAIR);
+                panel.cancel_model_download(cx);
+            }),
+        ];
+        for (cause, act) in causes {
+            app.panel.update(cx, |panel, cx| act(panel, &index, cx));
+            cx.run_until_parked();
+            app.panel.update(cx, |panel, _| {
+                for media in [false, true] {
+                    let found = check_of(panel, media);
+                    assert_eq!(*found, VerifyState::Corrupted, "{cause}, media: {media}");
+                }
+            });
+        }
+
+        app.panel.update(cx, |panel, cx| {
+            download_nothing(panel, REPAIR);
+            let generation = panel.content.download_generation;
+            panel.download_event(generation, Ok(None), cx);
+        });
+        cx.run_until_parked();
+        app.panel.update(cx, |panel, cx| {
+            assert_eq!(*check_of(panel, false), VerifyState::Idle, "repaired");
+            assert_eq!(*check_of(panel, true), VerifyState::Corrupted);
+            panel.storage_operation(Some(Remove::Media), cx);
+        });
+        cx.run_until_parked();
+        app.panel.update(cx, |panel, _| {
+            assert_eq!(*check_of(panel, true), VerifyState::Idle, "removed");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_setting_changed_and_changed_back_keeps_its_encoder(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        let settings = app.panel.read_with(cx, |panel, _| panel.search_settings());
+        search::pretend_loaded(app.store.path(), settings);
+        app.panel.update(cx, |panel, cx| {
+            panel.select_compute_mode(ComputeMode::Cpu, cx);
+            panel.select_compute_mode(settings.compute, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(search::unloads(app.store.path(), settings), 0);
+        app.panel.update(cx, |panel, cx| {
+            panel.select_compute_mode(ComputeMode::Cpu, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(search::unloads(app.store.path(), settings), 1);
+    }
+
+    #[gpui_kit::test]
+    fn discarding_waits_for_the_download_it_cancels(cx: &mut TestAppContext) {
+        for (kind, remove) in [
+            (MODEL_AND_MEDIA, Remove::Partial),
+            (MEDIA, Remove::MediaPartial),
+            (MEDIA, Remove::Model),
+        ] {
+            let app = Opened::new(cx);
+            app.stalled_download(cx, kind);
+            app.panel.update(cx, |panel, cx| {
+                panel.content.settings = Some(Settings::Reading);
+                panel.storage_operation(Some(remove), cx);
+            });
+            cx.run_until_parked();
+            app.panel.update(cx, |panel, _| {
+                assert!(
+                    matches!(panel.content.settings, Some(Settings::Storage(_))),
+                    "{:?}",
+                    match &panel.content.settings {
+                        Some(Settings::Error(error)) => error,
+                        _ => "still reading",
+                    }
+                );
+            });
+        }
     }
 
     #[gpui_kit::test]
@@ -1500,7 +1670,7 @@ mod tests {
         open_settings(&app, cx);
         let repairable = |app: &Opened, cx: &mut TestAppContext| {
             app.panel.update(cx, |panel, cx| {
-                shown(panel).model_verify = VerifyState::Corrupted;
+                *check_of(panel, false) = VerifyState::Corrupted;
                 cx.notify();
             });
             cx.update_window(app.handle, |_, window, cx| {

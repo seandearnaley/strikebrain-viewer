@@ -458,6 +458,7 @@ pub struct TopFile {
 struct GroupData {
     kinds: KindBuckets,
     extensions: Vec<ExtensionStat>,
+    ignored: Vec<Arc<str>>,
 }
 
 /// Complete or partial disk usage snapshot of one root directory (or single file).
@@ -566,6 +567,31 @@ impl StorageReport {
             })?;
         }
         Some(node)
+    }
+
+    /// The bucket of the file at `abs`, if the report has it, folded away or not.
+    #[must_use]
+    pub fn file_bucket(&self, abs: &Path) -> Option<HiddenBucket> {
+        if let Some(id) = self.node_for_abs(abs) {
+            return Some(self.node(id).flags.bucket());
+        }
+        let folder = self.node_for_abs(abs.parent()?)?;
+        let name = abs.file_name()?.to_string_lossy();
+        let mut children = self.children(folder).iter();
+        let group = children.find(|&&child| self.node(child).kind == StorageKind::FileGroup)?;
+        let at = self
+            .groups
+            .binary_search_by_key(group, |(id, _)| *id)
+            .ok()?;
+        let mut flags = self.node(folder).flags.with(name_flags(&name));
+        let ignored = &self.groups[at].1.ignored;
+        if ignored
+            .binary_search_by(|held| (**held).cmp(&*name))
+            .is_ok()
+        {
+            flags = flags.with(HiddenFlags::IGNORED);
+        }
+        Some(flags.bucket())
     }
 
     /// Returns the absolute path of `id` on disk. For [`StorageKind::FileGroup`],
@@ -1471,6 +1497,7 @@ struct Remainder {
     buckets: StorageBuckets,
     kinds: Box<KindBuckets>,
     extensions: HashMap<Arc<str>, ExtensionStat>,
+    ignored: Vec<Arc<str>>,
 }
 
 impl DirData {
@@ -2026,7 +2053,10 @@ fn scan_dir(
     let mut rel_buf = parent_rel_os.to_path_buf();
     let mut own_buckets = StorageBuckets::default();
     let mut own_files = 0_u64;
-    let mut direct_files = DirectTracker::default();
+    let mut direct_files = DirectTracker {
+        in_ignored: parent_flags.is_ignored(),
+        ..DirectTracker::default()
+    };
     let mut subdirs = Vec::new();
 
     for (ix, entry) in listing.entries.into_iter().enumerate() {
@@ -2095,6 +2125,7 @@ fn classify_entry(
 
 #[derive(Default)]
 struct DirectTracker {
+    in_ignored: bool,
     top: Vec<DirectFile>,
     remainder: Option<Remainder>,
 }
@@ -2123,6 +2154,9 @@ impl DirectTracker {
         remainder.count += 1;
         remainder.buckets.add(bucket, file.size);
         remainder.kinds.add(file.kind_slot, bucket, file.size);
+        if file.flags.is_ignored() && !self.in_ignored {
+            remainder.ignored.push(Arc::clone(&file.name));
+        }
         let ext = ext_of(&file.name);
         if let Some(stat) = remainder.extensions.get_mut(&ext) {
             stat.size.add_assign(file.size);
@@ -2398,7 +2432,8 @@ fn emit_direct_files(
         let id = out.push(node)?;
         out.child_ids.push(id);
     }
-    if let Some(rest) = dir.remainder.take() {
+    if let Some(mut rest) = dir.remainder.take() {
+        rest.ignored.sort_unstable();
         let name = match rest.count {
             1 => Arc::from("[1 File]"),
             count => Arc::from(format!("[{count} Files]")),
@@ -2422,6 +2457,7 @@ fn emit_direct_files(
             Box::new(GroupData {
                 kinds: *rest.kinds,
                 extensions: rest.extensions.into_values().collect(),
+                ignored: rest.ignored,
             }),
         ));
     }
@@ -2570,6 +2606,36 @@ mod tests {
         assert_eq!(top[0].name.as_ref(), "out.bin");
         assert_eq!(top[0].size.logical, 500);
         assert!(top[0].flags.is_ignored());
+    }
+
+    #[test]
+    fn a_file_its_folder_folds_away_keeps_its_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::canonical(dir.path()).unwrap();
+        let small = ["a.txt", "b.log", ".c", ".d.log"];
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        for ix in 0..MAX_DIRECT_FILES {
+            fs::write(root.join(format!("large_{ix}.bin")), [0; 256]).unwrap();
+        }
+        for name in small {
+            fs::write(root.join(name), "x").unwrap();
+        }
+        let report = scan_storage(&root, &AtomicBool::new(false), None).unwrap();
+        let buckets = small.map(|name| {
+            let path = root.join(name);
+            assert_eq!(report.node_for_abs(&path), None, "{name} has its own node");
+            report.file_bucket(&path)
+        });
+        let expected = [
+            HiddenBucket::Visible,
+            HiddenBucket::Ignored,
+            HiddenBucket::Dotfile,
+            HiddenBucket::Ignored,
+        ];
+        assert_eq!(buckets, expected.map(Some));
+        let large = report.file_bucket(&root.join("large_0.bin"));
+        assert_eq!(large, Some(HiddenBucket::Visible));
+        assert_eq!(report.file_bucket(&root.join("none/a.txt")), None);
     }
 
     #[test]

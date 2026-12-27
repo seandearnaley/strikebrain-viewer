@@ -10,7 +10,7 @@
 
 mod render;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,12 +21,13 @@ use futures::StreamExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, ClipboardEntry, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, ScrollStrategy, Subscription, SvgRenderer, Task, UniformListScrollHandle, Window,
+    KeyDownEvent, ScrollStrategy, SharedString, Subscription, SvgRenderer, Task,
+    UniformListScrollHandle, Window,
 };
 
 use super::Load;
 use crate::audio::{AudioEngine, Audition};
-use crate::explorer_panel::{DoneGuard, IndexEvent, ModelDownloadState, WorkerDone};
+use crate::explorer_panel::{DoneGuard, IndexEvent, ModelDownloadState, SearchHold, WorkerDone};
 use crate::keys::{
     CancelFilter, FocusFirstTile, FocusLastTile, FocusNextTile, FocusPreviousTile, FocusTileAbove,
     FocusTileBelow, FocusTilePageDown, FocusTilePageUp, OpenTile, Present,
@@ -42,7 +43,7 @@ use crate::stage::gallery::grid::Grid;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
 use crate::stage::gallery::thumbs::{Reading, THUMBNAIL_BYTES, Thumbs};
 use crate::stage::grouping::{Arrangement, Groups, ResultGrouping};
-use crate::state::{AppState, TileMotion, tile_after};
+use crate::state::{AppState, SearchRecipe, TileMotion, tile_after};
 
 /// Maximum concurrent thumbnail reads for search cards/rows.
 const LOADS: usize = 4;
@@ -62,6 +63,7 @@ const MAX_RECENT_QUERIES: usize = 6;
 const MAX_SEEDS: usize = 8;
 
 const NOT_INDEXED: &str = "Index example files before training a concept";
+const LAST_EXAMPLE: &str = "Add another example to this concept before excluding its last one";
 const MISSING_EXAMPLES: &str =
     "Open all folders containing this concept's examples before refining";
 
@@ -75,7 +77,7 @@ pub(crate) enum StageSearchEvent {
 
 struct ThumbWant {
     path: Arc<Path>,
-    name: gpui_kit::SharedString,
+    name: SharedString,
     held: Option<crate::stage::load::Stamp>,
     fit: (u32, u32),
     tree: u64,
@@ -169,6 +171,27 @@ enum Freshness {
     Fresh,
     Refreshing,
     Stale,
+    Held,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Lesson {
+    New {
+        name: String,
+        positives: Vec<PathBuf>,
+        negatives: Vec<PathBuf>,
+    },
+    Example {
+        concept: String,
+        path: PathBuf,
+        polarity: SeedPolarity,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Searched {
+    Concept(String),
+    Terms { text: String, seeds: Vec<SeedTerm> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,6 +281,10 @@ pub(crate) struct StageSearch {
     phase1_cancel: Arc<AtomicBool>,
     memory_fts: Arc<Mutex<search::fts::MemoryFts>>,
     freshness: Freshness,
+    hold: SearchHold,
+    training: Option<Task<()>>,
+    to_learn: VecDeque<(Searched, Lesson)>,
+    unlearned: Option<(Searched, SharedString)>,
     search_generation: u64,
     last_tree_generation: u64,
     last_deleted_rev: u64,
@@ -285,6 +312,18 @@ impl std::fmt::Debug for StageSearch {
 }
 
 impl StageSearch {
+    fn drop_images(&mut self, cx: &mut App) {
+        self.hover_strip_load = None;
+        let frames = self
+            .hover_strip
+            .take()
+            .into_iter()
+            .flat_map(|(_, frames)| frames);
+        for image in frames.chain(self.thumbs.drain()) {
+            cx.drop_image(image, None);
+        }
+    }
+
     pub(crate) fn new(
         state: Entity<AppState>,
         session: &crate::Session,
@@ -324,18 +363,7 @@ impl StageSearch {
                     this.state_changed(cx);
                 }),
             ];
-        cx.on_release(|this, cx| {
-            this.hover_strip_load = None;
-            if let Some((_, frames)) = this.hover_strip.take() {
-                for image in frames {
-                    cx.drop_image(image, None);
-                }
-            }
-            for image in this.thumbs.drain() {
-                cx.drop_image(image, None);
-            }
-        })
-        .detach();
+        cx.on_release(Self::drop_images).detach();
         let (last_tree_generation, last_deleted_rev, last_roots) = {
             let model = state.read(cx);
             (model.staged().0, model.deleted_rev(), model.root_folders())
@@ -385,6 +413,10 @@ impl StageSearch {
             phase1_cancel: Arc::new(AtomicBool::new(false)),
             memory_fts: Arc::new(Mutex::new(search::fts::MemoryFts::new())),
             freshness: Freshness::default(),
+            hold: SearchHold::default(),
+            training: None,
+            to_learn: VecDeque::new(),
+            unlearned: None,
             search_generation: 0,
             last_tree_generation,
             last_deleted_rev,
@@ -442,16 +474,47 @@ impl StageSearch {
         cx.notify();
     }
 
-    /// Synchronizes active similarity seeds when Back/Forward history jumps
-    /// between different `Step::Search` entries.
-    pub(crate) fn sync_seeds_from_history(&mut self, seeds: Vec<SeedTerm>, cx: &mut Context<Self>) {
-        let left_concept = self.active_concept_id.take().is_some();
-        if left_concept || self.seeds != seeds {
-            self.seeds = seeds;
-            self.scroll_to_top();
-            self.run_search_with(true, true, cx);
-            cx.notify();
+    fn recipe(&self, cx: &App) -> SearchRecipe {
+        SearchRecipe {
+            text: self.query_text(cx),
+            seeds: self.seeds.clone(),
+            kind: self.kind,
+            scope: self.scope.clone(),
+            options: self.options,
+            order: self.order,
+            concept: self.active_concept_id.clone(),
         }
+    }
+
+    fn keep_recipe(&self, cx: &mut Context<Self>) {
+        let recipe = self.recipe(cx);
+        self.state
+            .update(cx, |state, cx| state.keep_search_recipe(recipe, cx));
+    }
+
+    /// Searches again for what a step of Back/Forward history searched for.
+    pub(crate) fn restore(
+        &mut self,
+        recipe: SearchRecipe,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input
+            .update(cx, |input, cx| input.set_value(recipe.text, window, cx));
+        self.seeds = recipe.seeds;
+        self.kind = recipe.kind;
+        self.scope = recipe.scope;
+        self.options = recipe.options;
+        self.sort_by(recipe.order, cx);
+        self.active_concept_id = recipe.concept;
+        let concept = self.active_concept(cx);
+        if let Some(concept) = &concept {
+            self.seeds = examples_as_seeds(concept);
+        }
+        self.active_concept_id = concept.map(|concept| concept.id);
+        self.scroll_to_top();
+        self.run_search_with(true, true, cx);
+        cx.notify();
     }
 
     /// Adds a positive (`+`) or negative (`−`) file seed to the active query,
@@ -541,6 +604,7 @@ impl StageSearch {
             }
         }
         if added {
+            self.active_concept_id = None;
             self.input.update(cx, |input, cx| input.focus(window, cx));
             self.sync_seeds_and_rerun(cx);
         }
@@ -563,9 +627,6 @@ impl StageSearch {
     }
 
     fn sync_seeds_and_rerun(&mut self, cx: &mut Context<Self>) {
-        let synced = self.seeds.clone();
-        self.state
-            .update(cx, |state, cx| state.sync_search_seeds(synced, cx));
         self.scroll_to_top();
         self.run_search_with(true, true, cx);
         cx.notify();
@@ -588,12 +649,10 @@ impl StageSearch {
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        if !self.seeds.is_empty() {
-            self.seeds.clear();
-            self.state
-                .update(cx, |state, cx| state.sync_search_seeds(Vec::new(), cx));
-        }
+        self.seeds.clear();
         self.active_concept_id = None;
+        self.audition.stop();
+        self.keep_recipe(cx);
         self.cancel_active_search();
         self.error = None;
         self.results = Results::default();
@@ -740,37 +799,15 @@ impl StageSearch {
     /// immediately executes it (`STR-69`).
     pub(crate) fn apply_smart_view(
         &mut self,
-        view: crate::persist::SavedSmartView,
+        view: &crate::persist::SavedSmartView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_concept_id = None;
-        self.input.update(cx, |input, cx| {
-            input.set_value(view.query.clone(), window, cx);
-        });
-        self.seeds = view
-            .seeds
-            .into_iter()
-            .map(|seed| SeedTerm {
-                target: search::SeedTarget::File(seed.path),
-                polarity: seed.polarity,
-            })
-            .collect();
-        let synced = self.seeds.clone();
-        self.state
-            .update(cx, |state, cx| state.sync_search_seeds(synced, cx));
-        self.kind = view.kind;
-        self.scope = view
-            .scope
-            .map_or(SearchScope::AllFolders, SearchScope::Folder);
-        self.options.mode = view.mode;
-        self.options.sensitivity = view.sensitivity;
-        self.options.size = SizeFilter::Any;
-        self.options.modified = ModifiedFilter::Any;
-        self.options.limit = ResultLimit::default();
-        self.scroll_to_top();
-        self.run_search_with(true, true, cx);
-        cx.notify();
+        let recipe = SearchRecipe {
+            order: self.order,
+            ..SearchRecipe::from(view)
+        };
+        self.restore(recipe, window, cx);
     }
 
     fn record_recent(&mut self, text: &str) {
@@ -808,19 +845,18 @@ impl StageSearch {
             .cloned()
     }
 
+    fn example_files(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let of = |polarity| {
+            let seeds = self.seeds.iter().filter(|seed| seed.polarity == polarity);
+            let files = seeds.filter_map(|seed| seed.target.file_path());
+            let absolute = files.filter(|path| path.is_absolute());
+            absolute.map(Path::to_path_buf).collect()
+        };
+        (of(SeedPolarity::Positive), of(SeedPolarity::Negative))
+    }
+
     pub(super) fn save_current_concept(&mut self, cx: &mut Context<Self>) {
-        let mut positives = Vec::new();
-        let mut negatives = Vec::new();
-        for term in &self.seeds {
-            if let search::SeedTarget::File(path) = &term.target
-                && path.is_absolute()
-            {
-                match term.polarity {
-                    SeedPolarity::Positive => positives.push(path.clone()),
-                    SeedPolarity::Negative => negatives.push(path.clone()),
-                }
-            }
-        }
+        let (positives, negatives) = self.example_files();
         if positives.is_empty() {
             return;
         }
@@ -834,67 +870,162 @@ impl StageSearch {
         } else {
             query
         };
-        let Some(store) = self.store.clone() else {
+        let lesson = Lesson::New {
+            name,
+            positives,
+            negatives,
+        };
+        self.learn(lesson, cx);
+    }
+
+    fn searched(&self, cx: &App) -> Searched {
+        self.active_concept_id.clone().map_or_else(
+            || Searched::Terms {
+                text: self.query_text(cx),
+                seeds: self.seeds.clone(),
+            },
+            Searched::Concept,
+        )
+    }
+
+    fn learn(&mut self, lesson: Lesson, cx: &mut Context<Self>) {
+        if self.training.is_none() && self.to_learn.is_empty() {
+            self.unlearned = None;
+        }
+        self.to_learn.push_back((self.searched(cx), lesson));
+        self.learn_next(cx);
+    }
+
+    fn not_learned(&mut self, why: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.unlearned = Some((self.searched(cx), why.into()));
+        cx.notify();
+    }
+
+    fn lesson_as_saved_now(&self, lesson: Lesson, cx: &App) -> Option<SavedConcept> {
+        match lesson {
+            Lesson::New {
+                name,
+                positives,
+                negatives,
+            } => Some(SavedConcept {
+                name,
+                positives,
+                negatives,
+                ..SavedConcept::default()
+            }),
+            Lesson::Example {
+                concept,
+                path,
+                polarity,
+            } => {
+                let concepts = self.state.read(cx).concepts();
+                let mut concept = concepts.iter().find(|c| c.id == concept)?.clone();
+                concept.positives.retain(|p| p != &path);
+                concept.negatives.retain(|p| p != &path);
+                match polarity {
+                    SeedPolarity::Positive => concept.positives.push(path),
+                    SeedPolarity::Negative => concept.negatives.push(path),
+                }
+                Some(concept)
+            }
+        }
+    }
+
+    fn learn_next(&mut self, cx: &mut Context<Self>) {
+        if self.training.is_some() || self.hold == SearchHold::Stopped {
             return;
+        }
+        let Some(store) = self.store.clone() else {
+            self.to_learn.clear();
+            return;
+        };
+        let (example, concept, about) = loop {
+            let Some((about, lesson)) = self.to_learn.pop_front() else {
+                return;
+            };
+            let example = match &lesson {
+                Lesson::New { .. } => None,
+                Lesson::Example { path, .. } => Some(path.clone()),
+            };
+            match self.lesson_as_saved_now(lesson, cx) {
+                Some(concept) if concept.positives.is_empty() => {
+                    self.not_learned(LAST_EXAMPLE, cx);
+                }
+                Some(concept) => break (example, concept, about),
+                None => {}
+            }
         };
         let profile = self.settings.profile;
         let roots = self.state.read(cx).root_folders();
-
-        self.stop_job();
-        let generation = self.search_generation;
-        self.phase1_task = Some(cx.spawn(async move |this, cx| {
-            let trained = cx
+        self.training = Some(cx.spawn(async move |this, cx| {
+            let (outcome, concept) = cx
                 .background_spawn(async move {
-                    let cached = std::collections::BTreeMap::new();
-                    search::concepts::train_concept_from_roots(
-                        &store, profile, &roots, &positives, &negatives, &cached, false,
-                    )
-                    .map(|outcome| (outcome, positives, negatives))
+                    let train = || {
+                        if let Some(path) = &example
+                            && !has_vector(&store, profile, &roots, path)?
+                        {
+                            return Ok(search::concepts::TrainOutcome::NotIndexed);
+                        }
+                        search::concepts::train_concept_from_roots(
+                            &store,
+                            profile,
+                            &roots,
+                            &concept.positives,
+                            &concept.negatives,
+                            &concept.example_vectors,
+                            example.is_some(),
+                        )
+                    };
+                    (train(), concept)
                 })
                 .await;
             drop(this.update(cx, |this, cx| {
-                if this.search_generation != generation {
-                    return;
-                }
-                this.phase1_task = None;
-                match trained {
-                    Ok((
-                        search::concepts::TrainOutcome::Trained(trained),
-                        positives,
-                        negatives,
-                    )) => {
-                        let concept = SavedConcept {
-                            id: String::new(),
-                            name,
-                            positives,
-                            negatives,
-                            weights: trained.weights,
-                            bias: trained.bias,
-                            example_vectors: trained.example_vectors,
-                        };
-                        let saved_id = this
-                            .state
-                            .update(cx, |state, cx| state.save_concept(concept, cx));
-                        if let Some(id) = saved_id {
-                            this.active_concept_id = Some(id);
-                            this.run_concept_search(cx);
-                        }
-                    }
-                    Ok((search::concepts::TrainOutcome::MissingExamples, _, _)) => {
-                        this.error = Some(MISSING_EXAMPLES.into());
-                        cx.notify();
-                    }
-                    Ok((search::concepts::TrainOutcome::NotIndexed, _, _)) => {
-                        this.error = Some(NOT_INDEXED.into());
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        this.error = Some(err.to_string());
-                        cx.notify();
-                    }
-                }
+                this.training = None;
+                this.learned(outcome, concept, &about, cx);
+                this.learn_next(cx);
+                cx.notify();
             }));
         }));
+        cx.notify();
+    }
+
+    fn learned(
+        &mut self,
+        outcome: anyhow::Result<search::concepts::TrainOutcome>,
+        concept: SavedConcept,
+        about: &Searched,
+        cx: &mut Context<Self>,
+    ) {
+        let trained = match outcome {
+            Ok(search::concepts::TrainOutcome::Trained(trained)) => trained,
+            Ok(search::concepts::TrainOutcome::MissingExamples) => {
+                return self.not_learned(MISSING_EXAMPLES, cx);
+            }
+            Ok(search::concepts::TrainOutcome::NotIndexed) => {
+                return self.not_learned(NOT_INDEXED, cx);
+            }
+            Err(error) => return self.not_learned(error.to_string(), cx),
+        };
+        let seeds = examples_as_seeds(&concept);
+        let still_shown = self.searched(cx) == *about;
+        let concept = SavedConcept {
+            weights: trained.weights,
+            bias: trained.bias,
+            example_vectors: trained.example_vectors,
+            ..concept
+        };
+        let saved = self
+            .state
+            .update(cx, |state, cx| state.save_concept(concept, cx));
+        if saved.is_some() && still_shown {
+            self.active_concept_id = saved;
+            self.seeds = seeds;
+            if self.state.read(cx).shows_search() {
+                self.run_concept_search(cx);
+            } else {
+                self.freshness = Freshness::Stale;
+            }
+        }
     }
 
     pub(crate) fn apply_concept(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -922,8 +1053,6 @@ impl StageSearch {
     pub(super) fn clear_active_concept(&mut self, cx: &mut Context<Self>) {
         if self.active_concept_id.take().is_some() {
             self.seeds.clear();
-            self.state
-                .update(cx, |state, cx| state.sync_search_seeds(Vec::new(), cx));
             self.run_search_with(true, true, cx);
             cx.notify();
         }
@@ -935,77 +1064,14 @@ impl StageSearch {
         polarity: SeedPolarity,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut concept) = self.active_concept(cx) else {
-            self.active_concept_id = None;
-            return;
-        };
-        concept.positives.retain(|p| p != &path);
-        concept.negatives.retain(|p| p != &path);
-        match polarity {
-            SeedPolarity::Positive => concept.positives.push(path.clone()),
-            SeedPolarity::Negative => concept.negatives.push(path.clone()),
+        if let Some(concept) = self.active_concept_id.clone() {
+            let lesson = Lesson::Example {
+                concept,
+                path,
+                polarity,
+            };
+            self.learn(lesson, cx);
         }
-        if concept.positives.is_empty() {
-            return;
-        }
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        let profile = self.settings.profile;
-        let roots = self.state.read(cx).root_folders();
-        self.stop_job();
-        let generation = self.search_generation;
-        self.phase1_task = Some(cx.spawn(async move |this, cx| {
-            let trained = cx
-                .background_spawn(async move {
-                    if !has_vector(&store, profile, &roots, &path)? {
-                        return Ok((search::concepts::TrainOutcome::NotIndexed, concept));
-                    }
-                    let outcome = search::concepts::train_concept_from_roots(
-                        &store,
-                        profile,
-                        &roots,
-                        &concept.positives,
-                        &concept.negatives,
-                        &concept.example_vectors,
-                        true,
-                    )?;
-                    anyhow::Ok((outcome, concept))
-                })
-                .await;
-            drop(this.update(cx, |this, cx| {
-                if this.search_generation != generation {
-                    return;
-                }
-                this.phase1_task = None;
-                match trained {
-                    Ok((search::concepts::TrainOutcome::Trained(trained), concept)) => {
-                        let updated = SavedConcept {
-                            weights: trained.weights,
-                            bias: trained.bias,
-                            example_vectors: trained.example_vectors,
-                            ..concept
-                        };
-                        this.seeds = examples_as_seeds(&updated);
-                        this.state
-                            .update(cx, |state, cx| state.save_concept(updated, cx));
-                        this.run_concept_search(cx);
-                    }
-                    Ok((search::concepts::TrainOutcome::MissingExamples, _)) => {
-                        this.error = Some(MISSING_EXAMPLES.into());
-                        cx.notify();
-                    }
-                    Ok((search::concepts::TrainOutcome::NotIndexed, _)) => {
-                        this.error = Some(NOT_INDEXED.into());
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        this.error = Some(err.to_string());
-                        cx.notify();
-                    }
-                }
-            }));
-        }));
     }
 
     fn run_concept_search(&mut self, cx: &mut Context<Self>) {
@@ -1013,9 +1079,13 @@ impl StageSearch {
             self.active_concept_id = None;
             return;
         };
+        self.keep_recipe(cx);
         let Some(store) = self.store.clone() else {
             return;
         };
+        if self.waits_for_the_index(cx) {
+            return;
+        }
         let roots = self.state.read(cx).root_folders();
         self.reconcile_scope(&roots);
         self.stop_job();
@@ -1073,6 +1143,8 @@ impl StageSearch {
 
     pub(super) fn is_searching(&self) -> bool {
         (self.phase1_task.is_some() && self.freshness != Freshness::Refreshing)
+            || self.training.is_some()
+            || self.freshness == Freshness::Held
             || self.results.semantic_pending
             || self
                 .job
@@ -1082,6 +1154,10 @@ impl StageSearch {
 
     /// Stops background thumbnail reads and any inline hover audition when
     /// leaving Stage Search while keeping the query, results, and scroll warm.
+    pub(crate) fn release_audition(&mut self, paths: &[PathBuf]) {
+        self.audition.release(paths);
+    }
+
     pub(crate) fn on_hidden(&mut self, cx: &mut Context<Self>) {
         self.stop_thumbs();
         self.clear_hover_strip(None, cx);
@@ -1098,6 +1174,18 @@ impl StageSearch {
             .toggle(path, start_ms, |this| &mut this.audition, cx);
     }
 
+    fn hold_search(&mut self, cx: &mut Context<Self>) {
+        self.stop_job();
+        self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
+        self.hold = SearchHold::Stopped;
+        self.freshness = if self.has_active_query(cx) {
+            Freshness::Held
+        } else {
+            Freshness::Stale
+        };
+        cx.notify();
+    }
+
     /// Handles indexing and model lifecycle events forwarded from [`crate::explorer_panel::ExplorerPanel`].
     pub(crate) fn handle_index_event(&mut self, event: &IndexEvent, cx: &mut Context<Self>) {
         match event {
@@ -1111,6 +1199,7 @@ impl StageSearch {
             IndexEvent::IndexMoved => {
                 self.read_vectors(cx);
                 if self.job.is_none()
+                    && self.hold != SearchHold::Stopped
                     && (self.active_concept_id.is_some() || !self.seeds.is_empty())
                 {
                     self.freshness = Freshness::Stale;
@@ -1133,13 +1222,10 @@ impl StageSearch {
                 }
             }
             IndexEvent::StopSearch(barrier) => {
-                self.stop_job();
-                self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
+                self.hold_search(cx);
                 for done in &self.stopping_workers {
                     barrier.register(Arc::clone(done));
                 }
-                self.freshness = Freshness::Stale;
-                cx.notify();
             }
             IndexEvent::ModelState {
                 settings,
@@ -1147,6 +1233,7 @@ impl StageSearch {
                 media_installed,
                 downloading_media,
                 downloading,
+                hold,
             } => {
                 let settings_changed = self.settings != *settings;
                 let profile_changed = self.settings.profile != settings.profile;
@@ -1178,7 +1265,13 @@ impl StageSearch {
                     self.memory_fts = Arc::new(Mutex::new(search::fts::MemoryFts::new()));
                     self.read_vectors(cx);
                 }
-                if settings_changed || became_installed || removed || media_changed {
+                let held = std::mem::replace(&mut self.hold, *hold);
+                let repaired = held == SearchHold::WithoutModel && *hold == SearchHold::Free;
+                let waited = *hold != SearchHold::Stopped
+                    && self.phase1_task.is_none()
+                    && matches!(self.freshness, Freshness::Stale | Freshness::Held);
+                let changed = settings_changed || became_installed || removed || media_changed;
+                if changed || repaired || waited {
                     self.stop_job();
                     if self.state.read(cx).shows_search() && self.has_active_query(cx) {
                         self.run_search(cx);
@@ -1186,6 +1279,7 @@ impl StageSearch {
                         self.freshness = Freshness::Stale;
                     }
                 }
+                self.learn_next(cx);
                 cx.notify();
             }
         }
@@ -1198,6 +1292,15 @@ impl StageSearch {
         if let Some(job) = &mut self.job {
             job.cancel_active();
         }
+    }
+
+    fn waits_for_the_index(&mut self, cx: &mut Context<Self>) -> bool {
+        let waits = self.hold == SearchHold::Stopped;
+        if waits {
+            self.freshness = Freshness::Held;
+            cx.notify();
+        }
+        waits
     }
 
     fn stop_phase1(&mut self) {
@@ -1275,6 +1378,7 @@ impl StageSearch {
                 self.freshness = Freshness::Fresh;
                 self.results = Results::default();
                 self.visible.clear();
+                self.audition.stop();
                 self.selected = None;
                 cx.notify();
             }
@@ -1348,6 +1452,7 @@ impl StageSearch {
             self.run_concept_search(cx);
             return;
         }
+        self.keep_recipe(cx);
         let text = self.query_text(cx);
         let seeds = self.seeds.clone();
         self.error = None;
@@ -1368,10 +1473,19 @@ impl StageSearch {
             self.selected = None;
             self.hovered = None;
             self.scrub = None;
+            self.audition.stop();
             self.clear_hover_strip(None, cx);
             self.scroll_to_top();
             self.stop_thumbs();
             cx.notify();
+            return;
+        }
+        if self.waits_for_the_index(cx) {
+            if clear_stale {
+                self.visible.clear();
+                self.groups.set_found(None);
+                self.selected = None;
+            }
             return;
         }
         let (roots, tree, tree_generation) = {
@@ -1385,6 +1499,7 @@ impl StageSearch {
         self.reconcile_scope(&roots);
 
         let on_demand = self.banner.core != BannerState::Installed
+            || self.hold == SearchHold::WithoutModel
             || (query.options.mode == SearchMode::Exact
                 && !query.has_seeds()
                 && self.job.is_none());
@@ -1602,6 +1717,13 @@ impl StageSearch {
         let mut sorted = self.order.sorted(&self.results.hits);
         sorted.retain(|hit| !state.is_path_deleted(&hit.path));
         self.visible = sorted;
+        self.stop_a_sound_left_behind();
+    }
+
+    fn stop_a_sound_left_behind(&mut self) {
+        let visible = &self.visible;
+        self.audition
+            .stop_unless(|playing| visible.iter().any(|hit| hit.path == playing));
     }
 
     fn apply_outcome(&mut self, outcome: Result<Results, String>, cx: &mut Context<Self>) {
@@ -1624,6 +1746,7 @@ impl StageSearch {
                     self.error = Some(error);
                 }
                 self.results.semantic_pending = false;
+                self.stop_a_sound_left_behind();
             }
         }
         cx.notify();
@@ -1700,14 +1823,22 @@ impl StageSearch {
     }
 
     fn set_order(&mut self, order: Order, cx: &mut Context<Self>) {
-        if self.order != order {
-            self.order = order;
-            self.rebuild_visible_hits(cx);
-            self.select_chosen_or_best();
-            self.scroll_to_top();
-            self.find_groups();
+        if self.sort_by(order, cx) {
+            self.keep_recipe(cx);
             cx.notify();
         }
+    }
+
+    fn sort_by(&mut self, order: Order, cx: &mut Context<Self>) -> bool {
+        if self.order == order {
+            return false;
+        }
+        self.order = order;
+        self.rebuild_visible_hits(cx);
+        self.select_chosen_or_best();
+        self.scroll_to_top();
+        self.find_groups();
+        true
     }
 
     pub(super) fn set_grouping(&mut self, grouping: ResultGrouping, cx: &mut Context<Self>) {
@@ -3162,6 +3293,212 @@ mod tests {
         assert_eq!(trained.label(cx, "search-pin-view"), None);
     }
 
+    fn go_back(trained: &Trained, cx: &mut TestAppContext) {
+        cx.update_window(trained.handle, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::keys::GoBack), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn back_brings_back_the_whole_search_that_was_left(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        let text = |cx: &mut TestAppContext| {
+            cx.read_entity(&trained.search, |s, cx| (s.query_text(cx), s.kind))
+        };
+        cx.update_window(trained.handle, |_, w, cx| {
+            trained.search.update(cx, |s, cx| {
+                s.clear_search(w, cx);
+                s.set_query_for_test("cand", w, cx);
+                s.set_kind(super::KindFilter::Text, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        trained.similar_to(cx, &["pos_a.txt"]);
+        assert_eq!(text(cx), (String::new(), super::KindFilter::All));
+        go_back(&trained, cx);
+        assert_eq!(text(cx), ("cand".to_owned(), super::KindFilter::Text));
+        assert_eq!(trained.label(cx, "search-seed-chip"), None);
+        assert_eq!(trained.names(cx), ["cand.txt"]);
+
+        for (query, kind) in [
+            ("pos", super::KindFilter::Text),
+            ("neg", super::KindFilter::All),
+        ] {
+            let view = crate::persist::SavedSmartView {
+                name: query.to_owned(),
+                query: query.to_owned(),
+                kind,
+                ..Default::default()
+            };
+            trained.state(cx, |s, cx| {
+                s.pin_smart_view(view, cx);
+                let id = s.smart_views().last().unwrap().id.clone();
+                s.open_smart_view(&id, cx);
+            });
+        }
+        go_back(&trained, cx);
+        assert_eq!(text(cx), ("pos".to_owned(), super::KindFilter::Text));
+
+        trained.open_concept(cx);
+        trained.similar_to(cx, &["cand.txt"]);
+        go_back(&trained, cx);
+        assert!(trained.label(cx, "search-concept-chip").is_some());
+    }
+
+    impl Trained {
+        fn refine(&self, cx: &mut TestAppContext, name: &str, polarity: super::SeedPolarity) {
+            let path = self.files.root.join(name);
+            self.search
+                .update(cx, |s, cx| s.steer_file_seed(path, polarity, cx));
+        }
+
+        fn said(&self, cx: &mut TestAppContext) -> Option<String> {
+            let said = self.search.read_with(cx, super::StageSearch::search_error);
+            said.as_ref().map(ToString::to_string)
+        }
+
+        fn saved(&self, cx: &mut TestAppContext) -> Vec<crate::persist::SavedConcept> {
+            let state = cx.read_entity(&self.view, |v, _| v.state().clone());
+            cx.read_entity(&state, |s, _| s.concepts().to_vec())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_concept_learns_every_example_whatever_happens_meanwhile(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        let state = cx.read_entity(&trained.view, |v, _| v.state().clone());
+        trained.open_concept(cx);
+        trained.refine(cx, "cand.txt", super::SeedPolarity::Positive);
+        trained.refine(cx, "neg.txt", super::SeedPolarity::Negative);
+        state.update(cx, |s, cx| s.rename_concept(&trained.concept, "Kept", cx));
+        let ended = crate::search::library::ReconcileDelta::Pruned(Vec::new());
+        trained.index_event(cx, &super::IndexEvent::Reconciled(ended));
+        cx.run_until_parked();
+        let saved = trained.saved(cx);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "Kept");
+        assert_eq!(
+            saved[0].positives,
+            ["pos_a.txt", "pos_b.txt", "cand.txt"].map(|name| trained.files.root.join(name))
+        );
+        assert_eq!(saved[0].negatives, [trained.files.root.join("neg.txt")]);
+    }
+
+    #[gpui_kit::test]
+    fn a_concept_deleted_while_it_learns_stays_deleted(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.open_concept(cx);
+        trained.refine(cx, "neg.txt", super::SeedPolarity::Negative);
+        trained.state(cx, |s, cx| {
+            s.close_search(cx);
+            s.delete_concept(&trained.concept, cx);
+        });
+        assert_eq!(trained.saved(cx), []);
+    }
+
+    #[gpui_kit::test]
+    fn pasting_an_example_leaves_the_concept_as_typing_does(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.open_concept(cx);
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                [trained.files.root.join("neg.txt")].into_iter().collect(),
+            ))],
+        });
+        cx.update_window(trained.handle, |_, w, cx| {
+            trained
+                .search
+                .update(cx, |s, cx| assert!(s.paste_clipboard_seed(w, cx)));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(trained.label(cx, "search-concept-chip"), None);
+        assert!(trained.label(cx, "search-seed-chip").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn a_result_heard_is_stopped_when_it_leaves_the_results(cx: &mut TestAppContext) {
+        let (_dir, _store, handle, view) = open_seeded_similar_workspace(cx);
+        let search = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
+        for cleared in [false, true] {
+            trigger_find_similar_from_audio_stage(cx, handle, &view);
+            let sound = search.update(cx, |s, cx| {
+                let sound: super::Arc<std::path::Path> = s.visible[0].path.as_path().into();
+                s.toggle_audition(super::Arc::clone(&sound), 0, cx);
+                sound
+            });
+            cx.executor().advance_clock(std::time::Duration::ZERO);
+            cx.run_until_parked();
+            let heard = |cx: &mut TestAppContext| {
+                cx.read_entity(&search, |s, _| s.audio_engine.is_playing_path(&sound))
+            };
+            assert!(heard(cx));
+            cx.update_window(handle, |_, w, cx| {
+                search.update(cx, |s, cx| {
+                    if cleared {
+                        s.clear_search(w, cx);
+                    } else {
+                        s.set_kind(super::KindFilter::Images, cx);
+                    }
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(!heard(cx), "cleared: {cleared}");
+        }
+    }
+
+    fn model_state(hold: super::SearchHold) -> super::IndexEvent {
+        super::IndexEvent::ModelState {
+            settings: crate::search::SearchSettings::default(),
+            installed: true,
+            media_installed: false,
+            downloading_media: false,
+            downloading: None,
+            hold,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_search_keeps_off_the_model_until_it_is_repaired(cx: &mut TestAppContext) {
+        use super::SearchHold;
+
+        let (_dirs, _handle, search) = beach_search(cx);
+        let state = cx.read_entity(&search, |s, _| s.state.clone());
+        let stop =
+            || super::IndexEvent::StopSearch(crate::explorer_panel::WorkerBarrier::default());
+        search.update(cx, |s, cx| {
+            s.banner.core = super::BannerState::Installed;
+            s.settings = crate::search::SearchSettings::default();
+            s.handle_index_event(&stop(), cx);
+            assert!(s.is_searching(), "it says that there is more to come");
+        });
+        state.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.read_entity(&search, |s, _| {
+            assert!(s.job.is_none(), "a removal waits for the model to be free");
+            assert!(s.is_searching());
+        });
+        search.update(cx, |s, cx| {
+            s.handle_index_event(&model_state(SearchHold::WithoutModel), cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.read_entity(&search, |s, _| {
+            assert!(s.job.is_none(), "names and words are found meanwhile");
+            assert!(!s.visible.is_empty() && !s.is_searching());
+        });
+        search.update(cx, |s, cx| {
+            s.handle_index_event(&model_state(SearchHold::Free), cx);
+            assert!(s.job.is_some(), "then the meaning too");
+            s.stop_job();
+        });
+    }
+
     fn silent_worker(
         search: &super::StageSearch,
         cx: &App,
@@ -3189,18 +3526,90 @@ mod tests {
         let trained = Trained::open(cx);
         std::fs::write(trained.files.root.join("unindexed.txt"), "x").unwrap();
         trained.similar_to(cx, &["unindexed.txt"]);
-        let _asked = trained.search.update(cx, |s, cx| {
+        let (_asked, asked_by) = trained.search.update(cx, |s, cx| {
             let (job, asked) = silent_worker(s, cx);
             s.job = Some(job);
+            let asked_by = s.search_generation;
             s.save_current_concept(cx);
-            asked
+            (asked, asked_by)
         });
         cx.run_until_parked();
         cx.read_entity(&trained.search, |s, _| {
-            assert!(s.job.is_none(), "a worker whose answers nobody takes");
-            assert!(s.error.is_some());
+            assert!(s.job.is_some(), "the search goes on");
+            assert_eq!(s.search_generation, asked_by, "and its answers are taken");
             assert!(!s.is_searching());
         });
+        assert_eq!(trained.said(cx).as_deref(), Some(super::NOT_INDEXED));
+        trained.search.update(cx, |s, cx| {
+            let answer = s.results.clone();
+            s.apply_outcome(Ok(answer), cx);
+        });
+        assert_eq!(trained.said(cx).as_deref(), Some(super::NOT_INDEXED));
+        trained.similar_to(cx, &["cand.txt"]);
+        assert_eq!(trained.said(cx), None, "another search");
+    }
+
+    #[gpui_kit::test]
+    fn an_example_that_cannot_be_learned_is_told_of_whatever_the_next_does(
+        cx: &mut TestAppContext,
+    ) {
+        let trained = Trained::open(cx);
+        std::fs::write(trained.files.root.join("unindexed.txt"), "x").unwrap();
+        trained.open_concept(cx);
+        trained.refine(cx, "unindexed.txt", super::SeedPolarity::Positive);
+        trained.refine(cx, "neg.txt", super::SeedPolarity::Negative);
+        cx.run_until_parked();
+        let neg = trained.files.root.join("neg.txt");
+        assert_eq!(trained.saved(cx)[0].negatives, [neg]);
+        assert_eq!(trained.said(cx).as_deref(), Some(super::NOT_INDEXED));
+
+        trained.refine(cx, "pos_b.txt", super::SeedPolarity::Negative);
+        cx.run_until_parked();
+        assert_eq!(trained.said(cx), None, "asked again");
+        let saved = trained.saved(cx);
+        trained.refine(cx, "pos_a.txt", super::SeedPolarity::Negative);
+        cx.run_until_parked();
+        assert_eq!(trained.saved(cx), saved, "it needs one to look for");
+        assert!(trained.said(cx).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn a_concept_learned_after_the_person_typed_on_does_not_take_over(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.similar_to(cx, &["cand.txt"]);
+        cx.update_window(trained.handle, |_, w, cx| {
+            trained.search.update(cx, |s, cx| {
+                s.save_current_concept(cx);
+                s.set_query_for_test("neg", w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(trained.saved(cx).len(), 2);
+        assert_eq!(trained.label(cx, "search-concept-chip"), None);
+        let shown = trained.search.read_with(cx, |s, _| s.results.query.clone());
+        assert_eq!(shown.text, "neg");
+    }
+
+    #[gpui_kit::test]
+    fn back_sorts_the_rows_as_its_order_says(cx: &mut TestAppContext) {
+        let trained = Trained::open(cx);
+        trained.similar_to(cx, &["pos_a.txt"]);
+        let by_relevance = trained.names(cx);
+        cx.update_window(trained.handle, |_, w, cx| {
+            trained.search.update(cx, |s, cx| {
+                let (job, _asked) = silent_worker(s, cx);
+                s.job = Some(job);
+                s.banner.core = super::BannerState::Installed;
+                let left = s.recipe(cx);
+                s.set_order(super::Order::Name, cx);
+                assert_ne!(names_of(s), by_relevance);
+                s.restore(left, w, cx);
+                assert_eq!(names_of(s), by_relevance);
+                s.stop_job();
+            });
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

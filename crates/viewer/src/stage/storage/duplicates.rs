@@ -273,25 +273,32 @@ impl DuplicatesState {
         self.key = None;
     }
 
-    pub(super) fn prune_paths(&mut self, removed: &[PathBuf]) -> (bool, bool) {
+    pub(super) fn prune_paths(&mut self, removed: &[PathBuf], focused: Option<&mut usize>) -> bool {
         if removed.is_empty() || self.groups.is_empty() {
-            return (false, false);
+            return false;
         }
-        let matches = |path: &Path| removed.iter().any(|r| path == r || path.starts_with(r));
-        let mut changed = false;
+        let is_removed =
+            |member: &DuplicateMember| removed.iter().any(|path| member.path.starts_with(path));
+        if let Some(group) = self.groups.get(self.selected_group) {
+            let before = group.members.iter().take(self.selected_candidate);
+            self.selected_candidate -= before.filter(|member| is_removed(member)).count();
+        }
+        let mut gone = Vec::new();
         let mut keeper_removed = false;
+        let mut next = 0;
         self.groups.retain_mut(|group| {
+            let ix = next;
+            next += 1;
             let before = group.members.len();
-            group.members.retain(|member| !matches(&member.path));
+            group.members.retain(|member| !is_removed(member));
             if group.members.len() == before {
                 return true;
             }
-            changed = true;
-            if group.members.len() < 2 {
-                return false;
-            }
-            if !group.members.iter().any(|member| member.is_keeper) {
-                keeper_removed = true;
+            let compares = group.members.len() > 1;
+            let has_keeper = group.members.iter().any(|member| member.is_keeper);
+            keeper_removed |= compares && !has_keeper;
+            if !compares || !has_keeper {
+                gone.push(ix);
                 return false;
             }
             group.reclaimable_bytes = group
@@ -299,21 +306,16 @@ impl DuplicatesState {
                 .fold(0_u64, |acc, member| acc.saturating_add(member.size));
             true
         });
-        if changed {
-            if self.groups.is_empty() {
-                self.selected_group = 0;
-                self.selected_candidate = 1;
-            } else {
-                self.selected_group = self.selected_group.min(self.groups.len() - 1);
-                let max_cand = self.groups[self.selected_group]
-                    .members
-                    .len()
-                    .saturating_sub(1)
-                    .max(1);
-                self.selected_candidate = self.selected_candidate.clamp(1, max_cand);
-            }
+        let last = self.groups.len().saturating_sub(1);
+        let now = |was: usize| (was - gone.iter().filter(|&&ix| ix < was).count()).min(last);
+        self.selected_group = now(self.selected_group);
+        if let Some(focused) = focused {
+            *focused = now(*focused);
         }
-        (changed, keeper_removed)
+        let reviewed = self.groups.get(self.selected_group);
+        let copies = reviewed.map_or(1, |group| group.members.len() - 1);
+        self.selected_candidate = self.selected_candidate.clamp(1, copies);
+        keeper_removed
     }
 
     #[cfg(test)]
@@ -352,15 +354,16 @@ impl StorageView {
         }
         // Groups of other files, or by another measure, are not this tab's:
         // "Check All Redundant" acts on what it holds.
-        if !was.is_some_and(|was| {
-            was.sensitivity == sensitivity
-                && was.excluded == key.excluded
-                && key.files.is_newer(&was.files)
-        }) {
+        if !was.is_some_and(|was| was.sensitivity == sensitivity && key.files.is_newer(&was.files))
+        {
             self.duplicates.groups.clear();
             self.duplicates.no_files = None;
+            self.duplicates.invalidate();
             self.focused_index = None;
         } else if self.duplicates.search.is_some() {
+            return;
+        }
+        if self.waits_to_sort() {
             return;
         }
         let report = self.report().cloned();
@@ -406,19 +409,19 @@ impl StorageView {
             let keeper = &was.keeper.path;
             groups.iter().position(|group| group.keeper.path == *keeper)
         });
+        let copy = was.zip(found).and_then(|(was, ix)| {
+            let copy = &was.members.get(duplicates.selected_candidate)?.path;
+            let mut members = groups[ix].members.iter();
+            members.position(|member| member.path == *copy)
+        });
         duplicates.groups = groups;
         duplicates.modified_when_compared = Arc::new(modified);
         duplicates.allocated_bytes = allocated;
         duplicates.hardlink_redundant = hardlinks;
-        if found.is_none() {
-            duplicates.selected_candidate = 1;
-        }
+        duplicates.selected_candidate = copy.unwrap_or(1);
         duplicates.selected_group = found.unwrap_or_default();
-        if !self.applied_deleted.is_empty() {
-            let (_, keeper_removed) = duplicates.prune_paths(&self.applied_deleted);
-            if keeper_removed {
-                duplicates.key = None;
-            }
+        if duplicates.prune_paths(&self.applied_deleted, None) {
+            duplicates.key = None;
         }
         if self.tab == StorageTab::Duplicates {
             self.focused_index = self
@@ -461,9 +464,9 @@ impl StorageView {
                     let Some(tree) = state.explorer().map(explorer::Explorer::tree) else {
                         return;
                     };
-                    let listed = kept
-                        .into_iter()
-                        .filter(|(keeper, _)| tree.find_abs(keeper).is_some());
+                    let listed = kept.into_iter().filter(|(keeper, _)| {
+                        tree.find_abs(keeper).is_some() && !state.is_path_deleted(keeper)
+                    });
                     let redundant: Vec<PathBuf> = listed.flat_map(|(_, files)| files).collect();
                     state.check_paths_in_folder(&redundant, cx);
                 });
@@ -522,9 +525,9 @@ impl StorageView {
                     let Some(tree) = state.explorer().map(explorer::Explorer::tree) else {
                         return;
                     };
-                    let listed = kept
-                        .into_iter()
-                        .filter(|(keeper, _)| tree.find_abs(keeper).is_some());
+                    let listed = kept.into_iter().filter(|(keeper, _)| {
+                        tree.find_abs(keeper).is_some() && !state.is_path_deleted(keeper)
+                    });
                     let redundant: Vec<PathBuf> = listed.flat_map(|(_, files)| files).collect();
                     if !redundant.is_empty() {
                         crate::state::AppState::request_file_op(
@@ -582,11 +585,13 @@ impl StorageView {
         if let Some(why) = self.duplicates.no_files {
             return render_no_files(why, "No indexed files in this folder", on_clear_filter, cx);
         }
-        if self.duplicates.search.is_some() && self.duplicates.groups.is_empty() {
-            return render_duplicates_loading(cx);
-        }
         if self.duplicates.groups.is_empty() {
-            return render_duplicates_empty(cx);
+            let searches = self.duplicates.search.is_some() || self.waits_to_sort();
+            return if searches {
+                render_duplicates_loading(cx)
+            } else {
+                render_duplicates_empty(cx)
+            };
         }
 
         let (group_count, redundant_count, reclaimable) = self.duplicates.summary(self.metric);
@@ -1313,6 +1318,7 @@ mod tests {
     use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 
     use crate::stage::storage::tests::Dashboard;
+    use crate::state::{DeleteVerb, FileOpRequest};
     use crate::testing::{Indexed, along, node_at, picture_larger_as_png_than_as_jpeg};
     use crate::{FolderLayout, Session, StageView};
 
@@ -1345,6 +1351,209 @@ mod tests {
             assert_eq!(storage.duplicates.groups.len(), 1, "one pair is left");
         });
         assert_eq!(check_all(&dashboard, cx), [false, true]);
+    }
+
+    #[gpui_kit::test]
+    fn no_copy_is_trashed_once_its_keeper_is_on_its_way_out(cx: &mut TestAppContext) {
+        let dashboard = two_pairs(cx);
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let state = cx.read_entity(&dashboard.view, |view, _| view.state().clone());
+        let seen = std::rc::Rc::clone(&asked);
+        cx.update(|cx| {
+            cx.subscribe(&state, move |_, request: &FileOpRequest, _| {
+                if let FileOpRequest::Trash(paths) = request {
+                    seen.borrow_mut().extend(paths.iter().cloned());
+                }
+            })
+            .detach();
+        });
+        dashboard.update(cx, |storage, cx| {
+            storage.trash_redundant(storage.duplicates.groups.clone(), cx);
+        });
+        let keeper = dashboard.files.root.join("shot_0.png");
+        dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![keeper], DeleteVerb::Trash, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            asked.borrow().as_slice(),
+            [dashboard.files.root.join("wave_1.jpg")]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn trashing_copies_one_by_one_keeps_the_place_in_the_review(cx: &mut TestAppContext) {
+        let names: Vec<[String; 2]> = (0..4)
+            .map(|pair| [format!("pair_{pair}_a.png"), format!("pair_{pair}_b.jpg")])
+            .collect();
+        let files: Vec<_> = names
+            .iter()
+            .enumerate()
+            .flat_map(|(pair, [keeper, copy])| {
+                [(keeper, 1.0), (copy, 0.99)]
+                    .map(|(name, share)| (name.as_str(), along(2 * pair, 2 * pair + 1, share)))
+            })
+            .collect();
+        let dashboard = Dashboard::open(cx, &files);
+        dashboard.click_tab(cx, 3);
+        let reviewed = |cx: &mut TestAppContext| {
+            dashboard.update(cx, |storage, _| {
+                let duplicates = &storage.duplicates;
+                let group = duplicates.groups.get(duplicates.selected_group)?;
+                Some(group.keeper.path.clone())
+            })
+        };
+        let (copy, next) = dashboard.update(cx, |storage, _| {
+            storage.duplicates.selected_group = 1;
+            let groups = &storage.duplicates.groups;
+            assert_eq!(groups.len(), 4);
+            let copy = groups[1].redundant().next().unwrap().path.clone();
+            (copy, groups[2].keeper.path.clone())
+        });
+        let op = dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![copy.clone()], DeleteVerb::Trash, cx)
+        });
+        dashboard.draw(cx);
+        assert_eq!(reviewed(cx).as_ref(), Some(&next), "as the delete begins");
+        dashboard.settle(cx);
+        assert_eq!(reviewed(cx).as_ref(), Some(&next), "searched again");
+
+        std::fs::remove_file(&copy).unwrap();
+        dashboard.state(cx, |state, cx| {
+            state.commit_optimistic_delete(op, &[], &[], cx);
+            state.refresh(cx);
+        });
+        for _ in 0..3 {
+            dashboard.settle(cx);
+            assert_eq!(reviewed(cx).as_ref(), Some(&next), "once it is gone");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_group_that_goes_leaves_the_one_under_review(cx: &mut TestAppContext) {
+        let files: Vec<_> = (0..4)
+            .flat_map(|pair| {
+                [("a.png", 1.0), ("b.jpg", 0.99)].map(|(name, share)| {
+                    let vector = along(2 * pair, 2 * pair + 1, share);
+                    (format!("pair_{pair}_{name}"), vector)
+                })
+            })
+            .collect();
+        let files: Vec<_> = files.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        let dashboard = Dashboard::open(cx, &files);
+        dashboard.click_tab(cx, 3);
+        let (copy, reviewed) = dashboard.update(cx, |storage, _| {
+            storage.duplicates.selected_group = 2;
+            storage.focused_index = Some(2);
+            let groups = &storage.duplicates.groups;
+            let copy = groups[0].redundant().next().unwrap().path.clone();
+            (copy, groups[2].keeper.path.clone())
+        });
+        dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![copy], DeleteVerb::Trash, cx)
+        });
+        for when in ["as the delete begins", "searched again"] {
+            dashboard.update(cx, |storage, _| {
+                let duplicates = &storage.duplicates;
+                assert_eq!(duplicates.groups.len(), 3);
+                let group = &duplicates.groups[duplicates.selected_group];
+                assert_eq!(group.keeper.path, reviewed, "{when}");
+                assert_eq!(storage.focused_index, Some(1), "{when}");
+            });
+            dashboard.settle(cx);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_copy_that_goes_leaves_the_one_under_review(cx: &mut TestAppContext) {
+        let files = ["a.png", "b.jpg", "c.jpg", "d.jpg", "e.jpg"];
+        let files = files.map(|name| (name, along(0, 1, if name == "a.png" { 1.0 } else { 0.99 })));
+        let dashboard = Dashboard::open(cx, &files);
+        dashboard.click_tab(cx, 3);
+        let (first, reviewed) = dashboard.update(cx, |storage, _| {
+            storage.duplicates.selected_candidate = 2;
+            let members = &storage.duplicates.groups[0].members;
+            assert_eq!(members.len(), 5);
+            (members[1].path.clone(), members[2].path.clone())
+        });
+        dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![first], DeleteVerb::Trash, cx)
+        });
+        for when in ["as the delete begins", "searched again"] {
+            dashboard.update(cx, |storage, _| {
+                let duplicates = &storage.duplicates;
+                let copy = &duplicates.groups[0].members[duplicates.selected_candidate];
+                assert_eq!(copy.path, reviewed, "{when}");
+            });
+            dashboard.settle(cx);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn nothing_is_sorted_into_buckets_by_a_partial_report(cx: &mut TestAppContext) {
+        let files = Indexed::new(&[
+            ("out/shot_0.png", along(0, 1, 1.0)),
+            ("out/shot_1.jpg", along(0, 1, 0.99)),
+        ]);
+        std::fs::create_dir(files.root.join(".git")).unwrap();
+        std::fs::write(files.root.join(".gitignore"), "out/\n").unwrap();
+        let scan = || {
+            let running = std::sync::atomic::AtomicBool::new(false);
+            let report = explorer::scan_storage(&files.root, &running, None).unwrap();
+            std::sync::Arc::new(report)
+        };
+        let whole = scan();
+        let (out, aside) = (files.root.join("out"), files.store.path().join("aside"));
+        std::fs::rename(&out, &aside).unwrap();
+        let partial = scan();
+        std::fs::rename(&aside, &out).unwrap();
+        let dashboard = Dashboard::open_on(cx, files);
+        dashboard.update(cx, |storage, cx| {
+            storage.toggle_bucket_filter(explorer::HiddenBucket::Visible, cx);
+            storage.report_arrived(partial, false, cx);
+        });
+        dashboard.click_tab(cx, 3);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 0);
+            assert_eq!(storage.duplicates.no_files, None, "it waits");
+        });
+        assert!(!dashboard.shows(cx, "duplicates-empty"));
+        dashboard.update(cx, |storage, cx| storage.report_arrived(whole, true, cx));
+        dashboard.settle(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.no_files, Some(super::NoFiles::NoneMatch));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn copies_are_sorted_into_buckets_by_the_whole_report(cx: &mut TestAppContext) {
+        let files = Indexed::new(&[
+            ("out/shot_0.png", along(0, 1, 1.0)),
+            ("out/shot_1.jpg", along(0, 1, 0.99)),
+        ]);
+        std::fs::create_dir(files.root.join(".git")).unwrap();
+        std::fs::write(files.root.join(".gitignore"), "out/\n").unwrap();
+        let scan = || {
+            let running = std::sync::atomic::AtomicBool::new(false);
+            let report = explorer::scan_storage(&files.root, &running, None).unwrap();
+            std::sync::Arc::new(report)
+        };
+        let whole = scan();
+        let (out, aside) = (files.root.join("out"), files.store.path().join("aside"));
+        std::fs::rename(&out, &aside).unwrap();
+        let partial = scan();
+        std::fs::rename(&aside, &out).unwrap();
+        let dashboard = Dashboard::open_on(cx, files);
+        dashboard.update(cx, |storage, cx| {
+            storage.toggle_bucket_filter(explorer::HiddenBucket::Ignored, cx);
+            storage.report_arrived(partial, false, cx);
+        });
+        dashboard.click_tab(cx, 3);
+        dashboard.update(cx, |storage, cx| storage.report_arrived(whole, true, cx));
+        dashboard.settle(cx);
+        dashboard.update(cx, |storage, _| {
+            assert_eq!(storage.duplicates.groups.len(), 1);
+        });
     }
 
     #[gpui_kit::test]
@@ -1656,7 +1865,7 @@ mod tests {
         );
         let shot_1 = dashboard.files.root.join("shot_1.jpg");
         let _op_id = dashboard.state(cx, |state, cx| {
-            state.begin_optimistic_delete(vec![shot_1.clone()], crate::state::DeleteVerb::Trash, cx)
+            state.begin_optimistic_delete(vec![shot_1.clone()], DeleteVerb::Trash, cx)
         });
         dashboard.click_tab(cx, 3);
         dashboard.update(cx, |storage, _| {
@@ -1693,7 +1902,7 @@ mod tests {
         });
 
         let _op = dashboard.state(cx, |state, cx| {
-            state.begin_optimistic_delete(vec![keeper.clone()], crate::state::DeleteVerb::Trash, cx)
+            state.begin_optimistic_delete(vec![keeper.clone()], DeleteVerb::Trash, cx)
         });
         dashboard.settle(cx);
         dashboard.update(cx, |storage, _| {

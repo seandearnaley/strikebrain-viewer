@@ -8,7 +8,7 @@ use std::time::Duration;
 use explorer::KindFilter;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, InputEvent as _, TestAppContext};
-use viewer::keys::{FocusNext, ToggleAudioLoop, ToggleAudioMute};
+use viewer::keys::{FocusNext, FocusPrevious, ToggleAudioLoop, ToggleAudioMute};
 use viewer::{AppState, FolderLayout, Launch, Session};
 
 use crate::{click, dispatch, node, open_app_with_session, press, read, refresh, row, walk_files};
@@ -18,7 +18,7 @@ use crate::{click, dispatch, node, open_app_with_session, press, read, refresh, 
     clippy::cast_precision_loss,
     reason = "synthetic test WAV generation"
 )]
-fn write_sample_wav(
+pub(crate) fn write_sample_wav(
     path: &Path,
     sample_rate: u32,
     duration_ms: u32,
@@ -183,6 +183,65 @@ fn audio_file_opens_stage_waveform_player_with_specs_metadata_and_transport_cont
 }
 
 #[gpui_kit::test]
+fn stepping_on_and_straight_back_plays_the_sample_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a_kick.wav", "b_snare.wav"] {
+        write_sample_wav(&dir.path().join(name), 48_000, 800, 62.0, None, None);
+    }
+    let folders = Launch::Folders(vec![dir.path().to_path_buf()]);
+    let (handle, view) = open_app_with_session(cx, folders, Session::default());
+    let kick = node(cx, &view, "a_kick.wav");
+    click(cx, handle, row(kick));
+    cx.run_until_parked();
+    let playing = |cx: &mut TestAppContext| {
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_playing()
+    };
+    assert!(playing(cx));
+    let on_and_back = |cx: &mut TestAppContext| {
+        let keys: [Box<dyn gpui_kit::Action>; 2] = [Box::new(FocusNext), Box::new(FocusPrevious)];
+        for key in keys {
+            cx.update_window(handle, |_, window, cx| window.dispatch_action(key, cx))
+                .unwrap();
+        }
+        cx.run_until_parked();
+    };
+    on_and_back(cx);
+    assert!(playing(cx));
+
+    click(cx, handle, "audio-auto-audition");
+    on_and_back(cx);
+    assert!(!playing(cx));
+}
+
+#[gpui_kit::test]
+fn stepping_back_to_a_sample_that_changed_on_disk_plays_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kick = dir.path().join("a_kick.wav");
+    for name in ["a_kick.wav", "b_snare.wav"] {
+        write_sample_wav(&dir.path().join(name), 48_000, 800, 62.0, None, None);
+    }
+    let folders = Launch::Folders(vec![dir.path().to_path_buf()]);
+    let (handle, view) = open_app_with_session(cx, folders, Session::default());
+    let id = node(cx, &view, "a_kick.wav");
+    click(cx, handle, row(id));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(FocusNext), cx);
+    })
+    .unwrap();
+    write_sample_wav(&kick, 48_000, 600, 62.0, None, None);
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(FocusPrevious), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let probe = cx.read_entity(&view, viewer::AppView::stage_probe);
+    assert_eq!(probe.audio_duration_ms(), 600, "it was read again");
+    assert!(probe.audio_playing());
+}
+
+#[gpui_kit::test]
 fn stepping_through_samples_auto_auditions_and_audio_kind_filter_narrows_tree(
     cx: &mut TestAppContext,
 ) {
@@ -319,6 +378,69 @@ fn audio_folder_gallery_renders_cached_waveform_tiles_and_inline_audition(cx: &m
         .read_entity(&view, viewer::AppView::stage_probe)
         .audio_duration_ms();
     assert_eq!(loaded_ms, 0, "the file is let go");
+}
+
+#[gpui_kit::test]
+fn a_tile_heard_is_stopped_when_it_leaves_the_gallery(cx: &mut TestAppContext) {
+    type View = gpui_kit::Entity<viewer::AppView>;
+    type Leave = fn(&mut TestAppContext, AnyWindowHandle, &View, &Path);
+
+    let names = ["a_kick.wav", "b_snare.wav", "c_hat.wav"];
+    let filtered: Leave = |cx, _, view, _| {
+        let state = cx.read_entity(view, |view, _| view.state().clone());
+        state.update(cx, |state, cx| state.set_query("snare", cx));
+    };
+    let deleted: Leave = |cx, _, view, kick| {
+        std::fs::remove_file(kick).unwrap();
+        refresh(cx, view);
+    };
+    let unchecked: Leave = |cx, handle, view, _| {
+        let id = node(cx, view, "a_kick.wav");
+        cx.update_window(handle, |_, w, cx| w.within(row(id)).click("check", cx))
+            .unwrap();
+    };
+    for (way, checks, leave) in [
+        ("filtered out of its folder", false, filtered),
+        ("deleted from its folder", false, deleted),
+        ("unchecked", true, unchecked),
+        ("deleted while checked", true, deleted),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            write_sample_wav(&dir.path().join(name), 48_000, 5_000, 58.0, None, None);
+        }
+        let folders = Launch::Folders(vec![dir.path().to_path_buf()]);
+        let (handle, view) = open_app_with_session(cx, folders, Session::default());
+        let kick = node(cx, &view, "a_kick.wav");
+        if checks {
+            for name in names {
+                let id = node(cx, &view, name);
+                cx.update_window(handle, |_, w, cx| w.within(row(id)).click("check", cx))
+                    .unwrap();
+            }
+            cx.run_until_parked();
+        } else {
+            let root = read(cx, &view, |s| s.explorer().unwrap().rows()[0].index());
+            click(cx, handle, ("row", root));
+        }
+        click(cx, handle, "stage");
+        press(cx, handle, "right");
+        press(cx, handle, "home");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("tile-audition", kick.index()), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let plays = |cx: &mut TestAppContext| {
+            cx.read_entity(&view, viewer::AppView::stage_probe)
+                .audio_engine_playing()
+        };
+        assert!(plays(cx), "{way}: the button plays the file");
+        leave(cx, handle, &view, &dir.path().join("a_kick.wav"));
+        cx.run_until_parked();
+        assert!(!plays(cx), "{way}");
+    }
 }
 
 fn a_finished_audition_can_be_heard_again(cx: &mut TestAppContext, handle: AnyWindowHandle) {

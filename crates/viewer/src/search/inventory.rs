@@ -47,7 +47,7 @@ pub(super) struct Inventory<'t> {
     text: Group<'t>,
     excluded_count: usize,
     priority_range: Option<Range<usize>>,
-    pub(super) unreadable: bool,
+    pub(super) unreadable: Vec<String>,
 }
 
 impl<'t> Inventory<'t> {
@@ -101,7 +101,7 @@ impl<'t> Inventory<'t> {
                 continue;
             }
             let kind = tree.kind(id);
-            if kind == Kind::Dir && id != top {
+            if kind != Kind::File && id != top {
                 let rel = tree.path_from(top, id);
                 if is_bundle_dir_name(tree.name(id)) || policy.is_excluded_rel(&rel) {
                     skip_until = skip_until.max(tree.subtree(id).end);
@@ -109,7 +109,9 @@ impl<'t> Inventory<'t> {
                 }
             }
             if kind != Kind::File {
-                inventory.unreadable |= kind == Kind::Unreadable;
+                if kind == Kind::Unreadable {
+                    inventory.unreadable.push(tree.path_from(top, id));
+                }
                 continue;
             }
             let ext = tree.extension(id);

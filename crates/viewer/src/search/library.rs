@@ -18,7 +18,9 @@ use super::encoder::{
     self, BatchEncoded, BatchInput, BatchStage, DecodedImageBatch, StageTiming, Undecodable,
 };
 use super::hybrid::{self, HybridRequest};
-use super::index::{self, CheckPolicy, Index, PreparedFile, ProbeOutcome, WarmSnapshot};
+use super::index::{
+    self, CheckPolicy, FileVersion, Index, PreparedFile, ProbeOutcome, WarmSnapshot,
+};
 use super::pack::{self, ComputeMode, SearchSettings};
 use super::policy::FolderIndexPolicy;
 use super::results::MediaKind;
@@ -261,6 +263,7 @@ impl<'a> BuildCtx<'a> {
         inventory: &mut Inventory<'a>,
         id: NodeId<'a>,
         media: MediaKind,
+        read: Option<FileVersion>,
         outcome: Result<T>,
     ) -> Result<Option<T>> {
         let abs = self.tree.abs_path(id);
@@ -274,8 +277,9 @@ impl<'a> BuildCtx<'a> {
             inventory.record_file(media, outcome, || self.tree.path_from(self.top, id))?;
         if failed {
             db.keep_unread(&abs)?;
-            if let Some(reason) = undecodable {
-                let _cached = db.record_failure(&abs, media, &reason, self.policy.ffmpeg_stamp);
+            if let Some((read, reason)) = read.zip(undecodable) {
+                let ffmpeg = self.policy.ffmpeg_stamp;
+                let _cached = db.record_failure_of(&abs, read, media, &reason, ffmpeg);
             }
         }
         Ok(recorded)
@@ -321,6 +325,7 @@ impl<'a> BuildCtx<'a> {
         let profile_label = self.settings.profile.label();
         let file_name = self.tree.name(id);
         let single_started = Instant::now();
+        let read = FileVersion::of(&path);
         let outcome = log.processing(relative, || {
             db.checkpoint(&path, media, self.policy, |file| {
                 let use_gpu = self.use_gpu();
@@ -378,7 +383,7 @@ impl<'a> BuildCtx<'a> {
         {
             return Err(anyhow::anyhow!("{error:#}"));
         }
-        if let Some(Some(entry)) = self.record(db, inventory, id, media, outcome)? {
+        if let Some(Some(entry)) = self.record(db, inventory, id, media, read, outcome)? {
             self.encoded_since_publish += 1;
             let elapsed = u64::try_from(single_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.record_timing(BatchTiming {
@@ -409,10 +414,11 @@ impl<'a> BuildCtx<'a> {
                 ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
                 let path = self.tree.abs_path(id);
                 let relative = path.strip_prefix(self.root)?;
+                let read = FileVersion::of(&path);
                 let outcome = self
                     .log
                     .processing(relative, || db.index_media_metadata_only(&path, media))?;
-                self.record(db, inventory, id, media, outcome)?;
+                self.record(db, inventory, id, media, read, outcome)?;
                 self.pending_writes += 1;
             }
             return Ok(());
@@ -431,7 +437,7 @@ impl<'a> BuildCtx<'a> {
                 .processing(relative, || db.probe_file(&path, media, self.policy, warm))?;
             match probe {
                 Ok(ProbeOutcome::CachedHit) => {
-                    self.record(db, inventory, id, media, Ok(()))?;
+                    self.record(db, inventory, id, media, None, Ok(()))?;
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::CachedFailure(reason)) => {
@@ -441,7 +447,7 @@ impl<'a> BuildCtx<'a> {
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::ReusedRelated(entry)) => {
-                    self.record(db, inventory, id, media, Ok(()))?;
+                    self.record(db, inventory, id, media, None, Ok(()))?;
                     self.record_entry(entry);
                     self.pending_writes += 1;
                 }
@@ -470,7 +476,7 @@ impl<'a> BuildCtx<'a> {
                     }
                 }
                 Err(error) => {
-                    self.record::<()>(db, inventory, id, media, Err(error))?;
+                    self.record::<()>(db, inventory, id, media, None, Err(error))?;
                 }
             }
         }
@@ -649,7 +655,8 @@ impl<'a> BuildCtx<'a> {
                     self.policy,
                 )
             })?;
-            if let Some(entry) = self.record(db, inventory, id, media, outcome)? {
+            let read = Some(prepared.version());
+            if let Some(entry) = self.record(db, inventory, id, media, read, outcome)? {
                 self.encoded_since_publish += 1;
                 committed += 1;
                 self.record_entry(entry);
@@ -683,7 +690,7 @@ impl<'a> BuildCtx<'a> {
             })?;
             match probe {
                 Ok(ProbeOutcome::CachedHit) => {
-                    self.record(db, inventory, id, MediaKind::Image, Ok(()))?;
+                    self.record(db, inventory, id, MediaKind::Image, None, Ok(()))?;
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::CachedFailure(reason)) => {
@@ -695,7 +702,7 @@ impl<'a> BuildCtx<'a> {
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::ReusedRelated(entry)) => {
-                    self.record(db, inventory, id, MediaKind::Image, Ok(()))?;
+                    self.record(db, inventory, id, MediaKind::Image, None, Ok(()))?;
                     self.record_entry(entry);
                     self.pending_writes += 1;
                 }
@@ -709,7 +716,7 @@ impl<'a> BuildCtx<'a> {
                     }
                 }
                 Err(error) => {
-                    self.record::<()>(db, inventory, id, MediaKind::Image, Err(error))?;
+                    self.record::<()>(db, inventory, id, MediaKind::Image, None, Err(error))?;
                 }
             }
         }
@@ -990,17 +997,16 @@ fn finalize_build(
         finalizing.complete = false;
         ctx.emit_phase(IndexPhase::Finalizing, finalizing, publish);
     }
-    let removed = if inventory.unreadable {
-        Vec::new()
-    } else {
-        db.reconcile()?
-    };
+    for folder in &inventory.unreadable {
+        db.keep_folder(folder)?;
+    }
+    let removed = db.reconcile()?;
     drop(db);
     super::slab_cache::record_pruned(store, ctx.settings.profile, root, &removed);
     let counts = inventory.results();
     ctx.log.event(
         "index_summary",
-        json!({"indexed":counts.indexed,"ignored":counts.ignored,"excluded":counts.excluded,"skipped":counts.failed,"total":counts.total,"unreadable_directories":inventory.unreadable}),
+        json!({"indexed":counts.indexed,"ignored":counts.ignored,"excluded":counts.excluded,"skipped":counts.failed,"total":counts.total,"unreadable_directories":!inventory.unreadable.is_empty()}),
     )?;
     let slab_changed = ctx.slab_changed_since_publish || !removed.is_empty();
     publish(Progress {
@@ -1389,5 +1395,201 @@ mod tests {
         assert_eq!(entries[0].hit.path, kept_img);
         assert!(pruned.contains(&excluded_txt));
         assert!(pruned.contains(&excluded_dir_img));
+    }
+
+    struct Pass {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        store: PathBuf,
+        settings: SearchSettings,
+        policy: CheckPolicy,
+    }
+
+    impl Pass {
+        fn of(files: &[&str]) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let top = explorer::canonical(tmp.path()).unwrap();
+            let (root, store) = (top.join("library"), top.join("store"));
+            let settings = SearchSettings::default();
+            pack::create_sparse_installed(&store);
+            pack::create_sparse_media_for(&store, settings.profile);
+            let policy = CheckPolicy::from_settings(settings, true);
+            for file in files {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, file).unwrap();
+            }
+            Self {
+                _tmp: tmp,
+                root,
+                store,
+                settings,
+                policy,
+            }
+        }
+
+        fn index(&self) -> Index {
+            Index::open(&self.store, self.settings.profile, &self.root).unwrap()
+        }
+
+        fn with_context(
+            &self,
+            tree: &Tree,
+            cancel: &Arc<AtomicBool>,
+            act: impl for<'a> FnOnce(&mut BuildCtx<'a>, &mut Inventory<'a>),
+        ) {
+            Journal::run(&self.store, "test", Some(&self.root), cancel, |log| {
+                let mut ctx = BuildCtx {
+                    store: &self.store,
+                    tree,
+                    top: tree.find_abs(&self.root).unwrap(),
+                    root: &self.root,
+                    settings: self.settings,
+                    policy: self.policy,
+                    actor: actor::for_store(&self.store, self.settings),
+                    cancel,
+                    listening: &false.into(),
+                    priority: None,
+                    last_priority_dir: None,
+                    log,
+                    encoded_since_publish: 0,
+                    slab_changed_since_publish: false,
+                    pending_timing: None,
+                    last_phase: IndexPhase::Checking,
+                    changes: Vec::new(),
+                    pending_changes: Vec::new(),
+                    slab_batch: Vec::new(),
+                    pending_writes: 0,
+                    last_commit: Instant::now(),
+                    last_publish: Instant::now(),
+                };
+                let policy = FolderIndexPolicy::default();
+                let mut inventory = Inventory::for_source(
+                    tree,
+                    ctx.top,
+                    &self.store,
+                    &policy,
+                    log,
+                    cancel,
+                    |_, _| {},
+                )?;
+                act(&mut ctx, &mut inventory);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Pass {
+        fn store_all(&self, files: &[&str]) {
+            let mut db = self.index();
+            for file in files {
+                let path = self.root.join(file);
+                let kind = MediaKind::from_path(&path);
+                db.checkpoint(&path, kind, self.policy, |_| {
+                    Ok(encoder::EncodedFile::vectors_only(vec![0.5; WIDTH]))
+                })
+                .unwrap();
+            }
+        }
+
+        fn run(&self, folder_policy: &FolderIndexPolicy) {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let options = explorer::ScanOptions::default();
+            let tree = explorer::scan(&self.root, options, &cancel).unwrap();
+            build(
+                &self.store,
+                self.settings,
+                folder_policy,
+                &tree,
+                &self.root,
+                &cancel,
+                &false.into(),
+                None,
+                |_| {},
+            )
+            .unwrap();
+        }
+
+        fn stored(&self) -> Vec<String> {
+            let profile = self.settings.profile;
+            let entries =
+                index::library_entries(&self.store, profile, &self.root, &self.root).unwrap();
+            let mut names: Vec<String> = entries
+                .iter()
+                .map(|entry| {
+                    let inside = entry.hit.path.strip_prefix(&self.root).unwrap();
+                    inside.to_string_lossy().replace('\\', "/")
+                })
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_keeps_what_it_holds_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let files = ["a.png", "gone.png", "drafts/b.png", "locked/c.png"];
+        let pass = Pass::of(&files);
+        pass.store_all(&files);
+        std::fs::remove_file(pass.root.join("gone.png")).unwrap();
+        let mut folder_policy = FolderIndexPolicy::default();
+        assert!(folder_policy.exclude_subfolder("drafts"));
+
+        let locked = pass.root.join("locked");
+        let allow = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o000);
+        pass.run(&folder_policy);
+        allow(0o755);
+        assert_eq!(pass.stored(), ["a.png", "locked/c.png"]);
+
+        allow(0o000);
+        assert!(folder_policy.exclude_subfolder("locked"));
+        pass.run(&folder_policy);
+        allow(0o755);
+        assert_eq!(pass.stored(), ["a.png"]);
+    }
+
+    #[test]
+    fn a_file_still_being_copied_is_read_again_once_it_is_whole() {
+        let pass = Pass::of(&["shot.png"]);
+        let shot = pass.root.join("shot.png");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let options = explorer::ScanOptions::default();
+        let tree = explorer::scan(&pass.root, options, &cancel).unwrap();
+        let mut db = pass.index();
+        let warm = db.preload_warm(pass.policy.ffmpeg_stamp).unwrap();
+        let read = db
+            .probe_file(&shot, MediaKind::Image, pass.policy, &warm)
+            .unwrap();
+        let ProbeOutcome::NeedsEncode(half) = read else {
+            panic!("it has not been read");
+        };
+        image::RgbImage::new(8, 8).save(&shot).unwrap();
+
+        pass.with_context(&tree, &cancel, |ctx, inventory| {
+            let id = ctx.tree.find_abs(&shot).unwrap();
+            assert_eq!(inventory.next_batch(1), [(id, MediaKind::Image)]);
+            let cut_short = Undecodable::because("cut short");
+            ctx.commit_encoded_items(
+                &mut db,
+                inventory,
+                MediaKind::Image,
+                vec![(id, half)],
+                vec![Err(cut_short)],
+            )
+            .unwrap();
+        });
+        let warm = db.preload_warm(pass.policy.ffmpeg_stamp).unwrap();
+        let again = db
+            .probe_file(&shot, MediaKind::Image, pass.policy, &warm)
+            .unwrap();
+        assert!(matches!(again, ProbeOutcome::NeedsEncode(_)));
     }
 }

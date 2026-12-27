@@ -686,6 +686,20 @@ pub(super) fn unload_store(store: &Path, spared: Option<SearchSettings>) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn pretend_loaded(store: &Path, settings: SearchSettings) {
+    let actor = for_store(store, settings);
+    let mut state = actor.inner.0.lock().unwrap();
+    actor.ensure_worker(&mut state).unwrap();
+    state.loaded = true;
+}
+
+#[cfg(test)]
+pub(crate) fn unloads(store: &Path, settings: SearchSettings) -> u64 {
+    let actor = for_store(store, settings);
+    actor.inner.0.lock().unwrap().unload_ack
+}
+
 pub(super) fn unload_all() {
     backend::llama::terminate_all_processes();
     let actors: Vec<_> = {
@@ -831,12 +845,39 @@ mod tests {
         let (lock, _) = &*actor.inner;
         let never = AtomicBool::new(false);
         let paused =
-            super::super::with_encoder_unloaded(store.path(), "model_install", &never, |_| {
+            super::super::unloading_encoders_after(store.path(), "model_install", &never, |_| {
                 lock.lock().unwrap().loaded = true;
                 Err(anyhow!("Paused"))
             });
         assert_eq!(paused.unwrap_err().to_string(), "Paused");
         assert!(!lock.lock().unwrap().unload_requested);
+    }
+
+    #[test]
+    fn a_download_leaves_alone_the_indexing_under_way() {
+        let store = tempfile::tempdir().unwrap();
+        let store = store.path();
+        let settings = SearchSettings::default();
+        let install = |paused: bool| {
+            super::super::install_media(store, settings.profile, &AtomicBool::new(paused), |_| {})
+        };
+        pretend_loaded(store, settings);
+        assert_eq!(install(true).unwrap_err().to_string(), "Paused");
+        let (profile, paused) = (settings.profile, AtomicBool::new(true));
+        let model = super::super::repair_model(store, profile, false, &paused, |_| {});
+        let media = super::super::repair_media(store, profile, &paused, |_| {});
+        for repair in [model, media] {
+            assert_eq!(repair.unwrap_err().to_string(), "Paused");
+        }
+        assert_eq!(unloads(store, settings), 0);
+
+        pack::create_sparse_media_for(store, settings.profile);
+        install(false).unwrap();
+        assert_eq!(
+            unloads(store, settings),
+            1,
+            "it did not know of the encoder"
+        );
     }
 
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));

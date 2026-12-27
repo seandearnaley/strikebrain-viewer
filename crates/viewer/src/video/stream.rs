@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{BufRead as _, BufReader, Read as _};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -388,7 +389,19 @@ impl VideoStream {
         let worker_path = path.to_path_buf();
         let handle = std::thread::Builder::new()
             .name("video-stream".to_owned())
-            .spawn(move || worker_loop(&worker_path, &meta, rotation, &worker_feed))
+            .spawn(move || {
+                worker_loop(&worker_feed, |target_ms, prefer_ffmpeg, work_gen| {
+                    DecodeBackend::open_initial(
+                        &worker_path,
+                        &meta,
+                        rotation,
+                        target_ms,
+                        prefer_ffmpeg,
+                        work_gen,
+                        &worker_feed,
+                    )
+                });
+            })
             .context("spawn video stream worker")?;
         let stream = Self {
             feed,
@@ -583,10 +596,15 @@ impl VideoStream {
         if ring.sought.is_some() {
             return FrameLookup::Pending;
         }
-        if let Some(err) = ring.error.as_ref() {
+        let generation = ring.generation;
+        let last = ring.frames.back().map(|frame| frame.timestamp_ms);
+        if let Some(err) = ring.error.as_ref()
+            && last.is_none_or(|last| {
+                position_ms >= last && current_gen == generation && current_ts == Some(last)
+            })
+        {
             return FrameLookup::Failed(err.clone());
         }
-        let generation = ring.generation;
         if ring.frames.is_empty() {
             return if ring.ended {
                 FrameLookup::Unchanged
@@ -731,7 +749,12 @@ fn stream_error_message(err: &anyhow::Error) -> String {
     }
 }
 
-fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<VideoFeed>) {
+fn or_its_panic<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(decode))
+        .unwrap_or_else(|_| Err(anyhow!("The decoder failed on this file")))
+}
+
+fn worker_loop(feed: &VideoFeed, open: impl Fn(u64, bool, u64) -> Result<DecodeBackend>) {
     let mut backend: Option<DecodeBackend> = None;
     let mut prefer_ffmpeg = false;
     let mut ever_emitted = false;
@@ -745,15 +768,7 @@ fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<Vide
             if feed.is_stopped() {
                 return;
             }
-            let opened = DecodeBackend::open_initial(
-                path,
-                meta,
-                rotation,
-                target_ms,
-                prefer_ffmpeg,
-                work_gen,
-                feed,
-            );
+            let opened = or_its_panic(|| open(target_ms, prefer_ffmpeg, work_gen));
             let mut ring = feed.lock();
             if ring.generation != work_gen {
                 drop(ring);
@@ -773,7 +788,7 @@ fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<Vide
         }
 
         let next = match backend.as_mut() {
-            Some(src) => src.next_frame(feed, work_gen),
+            Some(src) => or_its_panic(|| src.next_frame(feed, work_gen)),
             None => Err(anyhow!("decoder not initialized")),
         };
         if feed.is_stopped() {
@@ -791,15 +806,7 @@ fn worker_loop(path: &Path, meta: &VideoMetadata, rotation: u16, feed: &Arc<Vide
             backend = None;
             feed.reap_active_child();
             prefer_ffmpeg = true;
-            if let Ok(src) = DecodeBackend::open_initial(
-                path,
-                meta,
-                rotation,
-                last_seek_ms,
-                true,
-                work_gen,
-                feed,
-            ) {
+            if let Ok(src) = or_its_panic(|| open(last_seek_ms, true, work_gen)) {
                 backend = Some(src);
                 continue;
             }
@@ -1870,6 +1877,53 @@ mod tests {
 
     use super::*;
     use crate::video::decode::write_test_mkv;
+
+    #[test]
+    fn a_decoder_that_panics_fails_the_stream_and_can_be_tried_again() {
+        let stream = VideoStream::from_test_frames(&[], false);
+        let feed = Arc::clone(&stream.feed);
+        let (asked, tries) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            worker_loop(&feed, |target_ms, _, _| -> Result<DecodeBackend> {
+                asked.send(target_ms).unwrap();
+                panic!("a damaged file")
+            });
+        });
+        let soon = Duration::from_secs(5);
+        for target_ms in [40, 80] {
+            assert!(stream.seek(target_ms, None));
+            assert_eq!(tries.recv_timeout(soon), Ok(target_ms));
+            let changed = &stream.feed.changed;
+            let (ring, waited) = changed
+                .wait_timeout_while(stream.feed.lock(), soon, |ring| ring.sought.is_some())
+                .unwrap();
+            assert!(!waited.timed_out(), "it waits for ever");
+            assert!(ring.error.is_some());
+        }
+        drop(stream);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn frames_decoded_before_an_error_are_shown_first() {
+        let stream = VideoStream::from_test_frames(&[0, 40, 80], false);
+        stream.inject_error_for_test("Video playback interrupted");
+        let mut shown = Vec::new();
+        let (mut current, mut seen) = (None, u64::MAX);
+        for position in (0..=120).step_by(20) {
+            match stream.frame_for(position, current, seen) {
+                FrameLookup::Ready { frame, generation } => {
+                    shown.push(frame.timestamp_ms);
+                    (current, seen) = (Some(frame.timestamp_ms), generation);
+                }
+                FrameLookup::Failed(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(shown, [0, 40, 80]);
+        let after = stream.frame_for(140, current, seen);
+        assert!(matches!(after, FrameLookup::Failed(_)));
+    }
 
     #[test]
     fn streams_more_than_96_frames_at_full_resolution_with_bounded_memory() {

@@ -160,6 +160,32 @@ pub(super) struct PreparedFile {
     pub stamp: i64,
 }
 
+impl PreparedFile {
+    pub(super) const fn version(&self) -> FileVersion {
+        FileVersion {
+            size: self.size,
+            stamp: self.stamp,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileVersion {
+    size: i64,
+    stamp: i64,
+}
+
+impl FileVersion {
+    pub(super) fn of(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        meta.is_file().then_some(())?;
+        Some(Self {
+            size: i64::try_from(meta.len()).ok()?,
+            stamp: stamp(&meta).ok()?,
+        })
+    }
+}
+
 /// Outcome of probing a file against the current index and related ancestor indexes.
 pub(super) enum ProbeOutcome {
     CachedHit,
@@ -687,6 +713,25 @@ impl Index {
     /// Evicts the rows of files this session has not seen, once the inventory
     /// is finished. Returns the absolute paths pruned from the index so readers
     /// can reconcile incrementally without reloading SQLite.
+    pub(super) fn keep_folder(&self, folder: &str) -> Result<()> {
+        let inside = keys_inside(folder, std::path::MAIN_SEPARATOR);
+        for table in [
+            "files",
+            "failed_files",
+            "text_docs",
+            "media_metadata_checked",
+        ] {
+            self.db.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO seen(path)
+                     SELECT path FROM {table} WHERE substr(path, 1, length(?1)) = ?1"
+                ),
+                [&inside],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn reconcile(&mut self) -> Result<Vec<PathBuf>> {
         self.commit_batch()?;
         let tx = self.db.transaction()?;
@@ -998,6 +1043,7 @@ impl Index {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn record_failure(
         &self,
         path: &Path,
@@ -1005,18 +1051,25 @@ impl Index {
         reason: &str,
         ffmpeg_stamp: Option<(u64, i64)>,
     ) -> Result<()> {
+        let read = FileVersion::of(path).unwrap();
+        self.record_failure_of(path, read, kind, reason, ffmpeg_stamp)
+    }
+
+    pub(super) fn record_failure_of(
+        &self,
+        path: &Path,
+        read: FileVersion,
+        kind: MediaKind,
+        reason: &str,
+        ffmpeg_stamp: Option<(u64, i64)>,
+    ) -> Result<()> {
         let Some(key) = path.strip_prefix(&self.root)?.to_str() else {
             return Ok(());
         };
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return Ok(());
-        };
-        if !meta.is_file() {
+        if FileVersion::of(path) != Some(read) {
             return Ok(());
         }
-        let (Ok(size), Ok(stamp)) = (i64::try_from(meta.len()), stamp(&meta)) else {
-            return Ok(());
-        };
+        let FileVersion { size, stamp } = read;
         let has_vectors: i64 = self
             .db
             .prepare_cached(
@@ -2016,11 +2069,17 @@ pub(crate) fn write_atlas_coords(
         return Ok(());
     }
     let scope_key = atlas_scope_key(root, scope);
+    let path = index_path(store, profile, root);
+    let lock = index_lock(&path)?;
+    lock.lock_shared()?;
+    if !path.try_exists()? {
+        return Ok(());
+    }
     let mut index = Index::open(store, profile, root)?;
     let tx = index
         .db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let writing = KeepingVectors::begin(&index_path(store, profile, root));
+    let writing = KeepingVectors::begin(&path);
     for item in coords {
         let Ok(rel) = item.path.strip_prefix(root) else {
             continue;
@@ -2246,9 +2305,30 @@ pub(super) fn stamp(meta: &Metadata) -> Result<i64> {
     Ok(i64::try_from(nanos)?)
 }
 
+fn keys_inside(folder: &str, separator: char) -> String {
+    if folder.is_empty() {
+        String::new()
+    } else {
+        let folder = folder.replace('/', &separator.to_string());
+        format!("{folder}{separator}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_keys_inside_a_folder_are_written_as_the_platform_writes_them() {
+        for (folder, separator, inside) in [
+            ("", '\\', ""),
+            ("photos", '\\', "photos\\"),
+            ("photos/2024/june", '\\', "photos\\2024\\june\\"),
+            ("photos/2024/june", '/', "photos/2024/june/"),
+        ] {
+            assert_eq!(keys_inside(folder, separator), inside);
+        }
+    }
+
     #[test]
     fn an_interrupted_document_reuses_completed_passages_and_only_publishes_a_complete_file() {
         let tmp = tempfile::tempdir().unwrap();

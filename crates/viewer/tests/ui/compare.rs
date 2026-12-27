@@ -224,6 +224,54 @@ fn audio_compare_switches_ab_playback_with_number_keys_and_exits_on_escape(
 }
 
 #[gpui_kit::test]
+fn a_sound_stops_when_its_pane_goes(cx: &mut TestAppContext) {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let roots = [&dir, &other].map(|dir| explorer::canonical(dir.path()).unwrap());
+    let paths = [
+        roots[0].join("kick_a.wav"),
+        roots[0].join("kick_b.wav"),
+        roots[1].join("kick_c.wav"),
+    ];
+    for path in &paths {
+        write_wav(path, 110.0);
+    }
+    let folders = Launch::Folders(roots.to_vec());
+    let (window, view) = open_app_with_session(cx, folders, Session::default());
+    dispatch(cx, window, ExpandAll);
+    for path in &paths {
+        let id = node_at(cx, &view, path);
+        cx.update_window(window, |_, w, cx| {
+            w.within(row(id)).click("check", cx);
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+    dispatch(cx, window, CompareSelected);
+    cx.run_until_parked();
+    let playing = |cx: &mut TestAppContext| {
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_engine_playing()
+    };
+    click(cx, window, ("compare-play", 2usize));
+    cx.run_until_parked();
+    assert!(playing(cx));
+    let gone = node_at(cx, &view, &roots[1]);
+    cx.update_window(window, |_, _, cx| {
+        let state = view.read(cx).state().clone();
+        state.update(cx, |state, cx| state.remove_folder(gone, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find(("compare-play", 1usize)).is_some());
+        assert!(w.try_find(("compare-play", 2usize)).is_none());
+    })
+    .unwrap();
+    assert!(!playing(cx));
+}
+
+#[gpui_kit::test]
 fn compare_selected_leaves_search_view_and_displays_compare(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let root = explorer::canonical(dir.path()).unwrap();

@@ -333,10 +333,15 @@ impl StorageView {
         }
         if !was.is_some_and(|was| key.is_newer(was)) {
             self.topics.forget_tiles();
+            self.topics.search = None;
+            self.topics.key = None;
             self.topics.indexed = None;
             self.topics.selected_topic = 0;
             self.topics.hovered_topic = None;
         } else if self.topics.search.is_some() {
+            return;
+        }
+        if self.waits_to_sort() {
             return;
         }
         let report = self.report().cloned();
@@ -859,9 +864,10 @@ const fn topic_color(tile: &TopicTile, ix: usize, palette: &StoragePalette) -> H
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use explorer::{SizeMetric, StorageFilter, StorageId, scan_storage};
+    use explorer::{HiddenBucket, SizeMetric, StorageFilter, StorageId, scan_storage};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -872,7 +878,7 @@ mod tests {
     use crate::search::backend::WIDTH;
     use crate::search::slab::CentroidItem;
     use crate::state::LibraryChange;
-    use crate::testing::along;
+    use crate::testing::{Indexed, along};
     use crate::{FolderLayout, Session, StageView};
 
     fn axis_vec(axis: usize) -> [f32; WIDTH] {
@@ -983,6 +989,40 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn topics_are_sorted_into_buckets_by_the_whole_report(cx: &mut TestAppContext) {
+        let files = Indexed::new(&[
+            ("out/a.txt", along(0, 1, 1.0)),
+            ("out/b.txt", along(0, 1, 0.99)),
+        ]);
+        fs::create_dir(files.root.join(".git")).unwrap();
+        fs::write(files.root.join(".gitignore"), "out/\n").unwrap();
+        let scan = || Arc::new(scan_storage(&files.root, &AtomicBool::new(false), None).unwrap());
+        let whole = scan();
+        let (out, aside) = (files.root.join("out"), files.store.path().join("aside"));
+        fs::rename(&out, &aside).unwrap();
+        let partial = scan();
+        fs::rename(&aside, &out).unwrap();
+        let dashboard = Dashboard::open_on(cx, files);
+        dashboard.click(cx, "treemap-by-topic");
+        dashboard.settle(cx);
+        let indexed = |cx: &mut TestAppContext| {
+            dashboard.settle(cx);
+            dashboard.update(cx, |storage, _| {
+                let read = storage.topics.indexed.as_ref();
+                read.map(|read| read.as_ref().unwrap().len())
+            })
+        };
+        assert_eq!(indexed(cx), Some(2));
+        dashboard.update(cx, |storage, cx| {
+            storage.toggle_bucket_filter(HiddenBucket::Ignored, cx);
+            storage.report_arrived(partial, false, cx);
+        });
+        assert_eq!(indexed(cx), None, "it waits");
+        dashboard.update(cx, |storage, cx| storage.report_arrived(whole, true, cx));
+        assert_eq!(indexed(cx), Some(2));
+    }
+
+    #[gpui_kit::test]
     fn storage_treemap_by_topic_conserves_bytes_and_opens_file(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = explorer::canonical(dir.path()).unwrap();
@@ -1028,7 +1068,6 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
 
-        // Switch treemap from By Folder to By Topic.
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.find("storage-treemap").visible());

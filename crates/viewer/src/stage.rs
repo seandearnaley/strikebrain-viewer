@@ -305,6 +305,7 @@ struct Showing {
     viewer: Viewer,
     /// `None` when the file could not be read.
     stamp: Option<Stamp>,
+    sound_left: bool,
 }
 
 impl Showing {
@@ -313,6 +314,7 @@ impl Showing {
             path: Arc::clone(&file.path),
             viewer,
             stamp,
+            sound_left: false,
         }
     }
 
@@ -868,15 +870,16 @@ impl Stage {
                         });
                     }
                 }
-                StateEvent::SearchSeedSynced => {
-                    let seeds = state.read(cx).search_seeds().to_vec();
-                    this.search
-                        .update(cx, |search, cx| search.sync_seeds_from_history(seeds, cx));
+                StateEvent::SearchRestored => {
+                    if let Some(recipe) = state.update(cx, |s, _| s.take_pending_recipe()) {
+                        this.search
+                            .update(cx, |search, cx| search.restore(recipe, window, cx));
+                    }
                 }
                 StateEvent::SmartViewRequested => {
                     if let Some(view) = state.update(cx, |s, _| s.take_pending_smart_view()) {
                         this.search.update(cx, |search, cx| {
-                            search.apply_smart_view(view, window, cx);
+                            search.apply_smart_view(&view, window, cx);
                         });
                     }
                 }
@@ -1126,6 +1129,9 @@ impl Stage {
                 MermaidMode::Diagram
             };
             self.focus_from_view(window, cx);
+            if !as_mermaid {
+                self.close_find(false, window, cx);
+            }
             self.content = self.show_text(file, stamp, &text, window, cx);
             self.apply_find(true, cx);
             cx.notify();
@@ -1281,8 +1287,17 @@ impl Stage {
         cx: &mut Context<Self>,
     ) -> Option<Arc<crate::video::VideoStream>> {
         self.compare
-            .update(cx, |compare, _| compare.release_handles_for(paths));
-        let touches = |target: &Path| paths.iter().any(|p| target == p || target.starts_with(p));
+            .update(cx, |compare, _| compare.release_audition(paths));
+        self.gallery
+            .update(cx, |gallery, _| gallery.release_audition(paths));
+        self.search
+            .update(cx, |search, _| search.release_audition(paths));
+        self.atlas
+            .update(cx, |atlas, _| atlas.release_audition(paths));
+        let touches = |target: &Path| paths.iter().any(|p| target.starts_with(p));
+        if self.asked_file(cx).is_some_and(|file| touches(&file.path)) {
+            self.load = None;
+        }
         if let Some(playing) = self.audio_engine.snapshot().path
             && touches(&playing)
         {
