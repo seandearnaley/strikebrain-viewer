@@ -14,7 +14,7 @@ Chrome exists to frame the user's files and get out of the way.
 ### 2. No taglines, no helper text, no marketing copy
 Never add explanatory subtitles, onboarding tips, coaching empty states, or tooltips that lecture the user on how a feature works. If a screen or control is confusing without helper text, fix the layout, hierarchy, or label.
 
-- Empty states hold at most a concise title and the direct action (for example, one **Add Folder** button when nothing is open, or **No matches** with **Clear filter**).
+- Empty states hold at most a concise title and, where no persistent control already sits on screen, the direct action (for example, **No Folders** above the sidebar footer's persistent **Add Folder** button, or **No matches** with **Clear filter**).
 - Tooltips name the action (and shortcut when standard) or state factual identity/errors (a top-level row's full path, an OS error message, an update version). They never explain concepts.
 
 ### 3. One vocabulary, one formatter

@@ -1,14 +1,14 @@
 //! Several folders: each a top-level row, its remove button and ⌘⌫, the
-//! filter over them, and the bar's Add Folder.
+//! filter over them, and the sidebar footer's Add Folder button.
 
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use viewer::keys::{Refresh, ToggleShowIgnored};
-use viewer::{AppState, AppView, Launch};
+use viewer::{AppState, AppView, EXPLORER_MIN_WIDTH, Launch};
 
 use crate::{
-    current, folder, labels, name_of, node, node_at, not_found, open_app, press, read, refresh,
-    row, rows_now, type_query, under,
+    current, drag_divider, folder, labels, name_of, node, node_at, not_found, open_app, press,
+    read, refresh, row, rows_now, type_query, under,
 };
 
 /// Two folders: `one` holding a.txt and docs/, `two` holding b.md.
@@ -170,7 +170,22 @@ fn removing_the_last_folder_shows_the_empty_state(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("tree").is_none());
-        assert_eq!(window.find("add-folder").label(), Some("Add Folder"));
+        assert!(
+            window
+                .within("empty-folders")
+                .try_find("add-folder")
+                .is_none()
+        );
+        assert!(
+            window
+                .within("bar-explorer")
+                .try_find("add-folder")
+                .is_none()
+        );
+        assert_eq!(
+            window.within("sidebar-footer").find("add-folder").label(),
+            Some("Add Folder")
+        );
     })
     .unwrap();
     let title = cx.update(|cx| view.read(cx).title().cloned());
@@ -214,20 +229,54 @@ fn a_folder_with_no_match_hides_and_its_rows_sit_a_level_down(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn the_bar_adds_a_folder_left_of_more(cx: &mut TestAppContext) {
+fn add_folder_stays_in_the_sidebar_footer_when_empty_populated_and_narrow(cx: &mut TestAppContext) {
+    let assert_footer_layout = |window: &mut gpui_kit::Window| {
+        assert!(
+            window
+                .within("bar-explorer")
+                .try_find("add-folder")
+                .is_none()
+        );
+        let footer = window.find("sidebar-footer").bounds();
+        let add = window.within("sidebar-footer").find("add-folder");
+        let settings = window.within("sidebar-footer").find("index-settings");
+        assert_eq!(add.label(), Some("Add Folder"));
+        assert!(add.visible() && settings.visible());
+        assert!(add.bounds().left() >= footer.left());
+        assert!(add.bounds().right() <= settings.bounds().left());
+        assert!(settings.bounds().right() <= footer.right());
+    };
+
+    let (empty_handle, _) = open_app(cx, Launch::Empty);
+    cx.update_window(empty_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("empty-folders")
+                .try_find("add-folder")
+                .is_none()
+        );
+        assert_footer_layout(window);
+    })
+    .unwrap();
+
     let (_one, _two, handle, _view) = two_folders(cx);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let add = window.find("add-folder");
-        let more = window.find("more");
-        assert_eq!(add.label(), Some("Add Folder"));
-        assert!(add.bounds().right() <= more.bounds().left());
+        assert_footer_layout(window);
         assert_eq!(labels(window).len(), 5);
         window.click("add-folder", cx);
     })
     .unwrap();
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|_| None);
+
+    drag_divider(cx, handle, EXPLORER_MIN_WIDTH);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_footer_layout(window);
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

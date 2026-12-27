@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use explorer::{Check, HeldNode, Kind};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{App, ClipboardEntry, ClipboardItem, Entity};
 
 use crate::explorer_panel::grouped;
@@ -20,6 +21,43 @@ pub(crate) type MenuHandler = Rc<dyn Fn(&mut App)>;
 pub(crate) struct IndexMenuActions {
     pub(crate) reindex: Option<MenuHandler>,
     pub(crate) toggle_exclude: Option<(String, MenuHandler)>,
+}
+
+pub(crate) fn build_explorer_menu(
+    menu: PopupMenu,
+    state: &Entity<AppState>,
+    cx: &App,
+) -> PopupMenu {
+    let model = state.read(cx);
+    let open = !model.is_empty();
+    let has_tree = model.explorer().is_some();
+    let partial = model
+        .explorer()
+        .is_some_and(|e| e.tree().folders().any(|top| e.tree().is_partial(top)));
+    let expand = if partial {
+        "Expand Listed Folders"
+    } else {
+        "Expand All"
+    };
+    let shows_ignored = model.shows_ignored();
+
+    menu.menu("Add Folder…", Box::new(crate::keys::AddFolder))
+        .when(open, |menu| {
+            menu.separator()
+                .menu_with_disabled(expand, Box::new(crate::keys::ExpandAll), !has_tree)
+                .menu_with_disabled(
+                    "Collapse All",
+                    Box::new(crate::keys::CollapseAll),
+                    !has_tree,
+                )
+                .separator()
+                .menu_with_check(
+                    "Show Ignored",
+                    shows_ignored,
+                    Box::new(crate::keys::ToggleShowIgnored),
+                )
+                .menu("Refresh", Box::new(crate::keys::Refresh))
+        })
 }
 
 /// Builds the context menu for a tree node (file, subfolder, or top-level

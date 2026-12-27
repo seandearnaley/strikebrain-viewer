@@ -64,9 +64,14 @@ fn every_bar_button_is_a_labelled_icon(cx: &mut TestAppContext) {
     let (handle, _) = open_app(cx, tree(PROJECT));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        assert!(
+            window
+                .within("bar-explorer")
+                .try_find("add-folder")
+                .is_none()
+        );
         for (id, label) in [
             ("sidebar", "Hide Sidebar"),
-            ("add-folder", "Add Folder"),
             ("more", "More"),
             ("back", "Back"),
             ("forward", "Forward"),

@@ -133,7 +133,7 @@ fn add_folder_and_command_o_show_the_picker_which_adds_several(cx: &mut TestAppC
     cx.simulate_path_prompt_response(|_| None);
     cx.run_until_parked();
     assert_eq!(rows_now(cx, handle).len(), 6);
-    // The bar's button does the same.
+    // The sidebar footer's button does the same.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find("add-folder").label(), Some("Add Folder"));
