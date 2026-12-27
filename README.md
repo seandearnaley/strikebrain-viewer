@@ -10,7 +10,7 @@
 [![CI](https://github.com/seandearnaley/strikebrain-viewer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/seandearnaley/strikebrain-viewer/actions/workflows/ci.yml)
 [![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT_or_Apache--2.0-FF2E93)](#license)
 
-[Install](#install) · [What it does](#what-it-does) · [Performance](#performance) · [Limits](#what-it-does-not-do-yet) · [Guide](docs/GUIDE.md) · [Releases](#releases)
+[Website](https://strikebrain.brainstrike.ai) · [Install](#install) · [What it does](#what-it-does) · [Performance](#performance) · [Limits](#what-it-does-not-do-yet) · [Guide](docs/GUIDE.md) · [Releases](#releases)
 
 </div>
 

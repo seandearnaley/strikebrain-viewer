@@ -1,0 +1,39 @@
+{
+  "name": "strikebrain-viewer-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1 --port 4617",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "next typegen && tsc --noEmit",
+    "lint": "next typegen && ultracite check",
+    "format": "ultracite fix",
+    "prepare": "effect-tsgo patch --typescript --oxlint --skip-missing",
+    "test": "node --test tests/*.test.ts",
+    "test:e2e": "playwright test",
+    "tour": "npm --prefix tour run dev -- --no-open"
+  },
+  "dependencies": {
+    "effect": "4.2.2",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "0.80.0",
+    "@playwright/test": "1.66.1",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "axe-core": "4.14.1",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "typescript": "7.1.2",
+    "ultracite": "8.4.2"
+  },
+  "engines": {
+    "node": "26.x"
+  }
+}
