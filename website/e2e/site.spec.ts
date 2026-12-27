@@ -38,16 +38,26 @@ const accessibility = async (page: Page) => {
   expect(violations).toEqual([]);
 };
 const playing = async (page: Page, time: number) => {
-  await page.waitForFunction((start) => {
-    const v = document.querySelector("video");
-    return (
-      v &&
-      v.videoWidth === 1920 &&
-      v.currentTime > start + 0.07 &&
-      v.currentTime < start + 5 &&
-      !v.paused
-    );
-  }, time);
+  await expect(page.locator("#player")).toBeVisible();
+  await expect
+    .poll(
+      async () =>
+        await page.locator("video").evaluate((v, start) => {
+          if (!(v instanceof HTMLVideoElement)) {
+            throw new TypeError("Missing video");
+          }
+          return {
+            width: v.videoWidth,
+            playing: !v.paused,
+            time:
+              v.currentTime > start + 0.07 && v.currentTime < start + 5
+                ? "in chapter"
+                : v.currentTime,
+            error: v.error?.message ?? null,
+          };
+        }, time)
+    )
+    .toEqual({ width: 1920, playing: true, time: "in chapter", error: null });
 };
 
 test("Loads the film on demand and seeks by chapter", async ({ page }) => {
@@ -73,6 +83,7 @@ test("Loads the film on demand and seeks by chapter", async ({ page }) => {
   await page.keyboard.press("Escape");
   await expect(page.locator("#player")).toBeHidden();
   await expect(page.locator("video")).toHaveJSProperty("paused", true);
+  await expect(page.locator("video")).not.toHaveAttribute("src");
   await page.locator(".time[data-time='46']").click();
   await playing(page, 46);
   await page.getByRole("combobox").selectOption("61");
@@ -201,7 +212,17 @@ const changes = async (page: Page) =>
     if (!before.some((v) => v > 0)) {
       throw new Error("Empty field");
     }
-    await canvas.animate([{ opacity: 1 }, { opacity: 1 }], 200).finished;
+    const { promise, resolve } = Promise.withResolvers<number>();
+    const start = performance.now();
+    const frame = (now: number) => {
+      if (now - start >= 200) {
+        resolve(now);
+      } else {
+        requestAnimationFrame(frame);
+      }
+    };
+    requestAnimationFrame(frame);
+    await promise;
     return strip().some((value, i) => value !== before[i]);
   });
 
@@ -210,18 +231,18 @@ test("Motion can be paused and follows changes to reduced motion", async ({
 }) => {
   await landing(page);
   const control = page.locator(".motion");
-  expect(await changes(page)).toBe(true);
+  await expect.poll(async () => await changes(page)).toBe(true);
   await control.click();
   await expect(control).toHaveAccessibleName("Play background animation");
   expect(await changes(page)).toBe(false);
   await control.click();
-  expect(await changes(page)).toBe(true);
+  await expect.poll(async () => await changes(page)).toBe(true);
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(control).toBeHidden();
   expect(await changes(page)).toBe(false);
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await expect(control).toBeVisible();
-  expect(await changes(page)).toBe(true);
+  await expect.poll(async () => await changes(page)).toBe(true);
 });
 
 test("Reduced-motion layouts fit across phone, tablet and desktop sizes", async ({

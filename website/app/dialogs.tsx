@@ -7,14 +7,18 @@ import { media } from "../lib/media.ts";
 import { Icon } from "./glyph.tsx";
 
 const play = (video: HTMLVideoElement, time: number) => {
-  if (!video.src) {
+  if (video.hasAttribute("src")) {
+    video.currentTime = time;
+  } else {
     video.poster = "/media/poster.webp";
-    video.src = "/media/tour.mp4";
+    video.src = time === 0 ? media("tour.mp4") : media(`tour.mp4#t=${time}`);
   }
-  video.currentTime = time;
-  video.play().catch(() => {
-    video.pause();
-  });
+  const blocked = (error: unknown) => {
+    if (error instanceof DOMException && error.name === "NotAllowedError") {
+      video.focus();
+    }
+  };
+  video.play().catch(blocked);
 };
 const chapterAt = (time: number) =>
   Math.max(
@@ -54,6 +58,7 @@ export const Dialogs = () => {
       ) {
         event.preventDefault();
         const start = Number(link.dataset.time);
+        setFailure(false);
         player.current.showModal();
         setCurrent(chapterAt(start));
         play(movie.current, start);
@@ -100,7 +105,14 @@ export const Dialogs = () => {
         id="player"
         aria-labelledby="movie-title"
         ref={player}
-        onClose={() => movie.current?.pause()}
+        onClose={() => {
+          const video = movie.current;
+          if (video && player.current?.open === false) {
+            video.pause();
+            video.removeAttribute("src");
+            video.load();
+          }
+        }}
         closedby="any"
       >
         <div className="bar">

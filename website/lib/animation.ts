@@ -30,6 +30,9 @@ export const mountFields = (control: HTMLButtonElement) => {
     }
   };
   const tick = (now: number) => {
+    if (reduce.matches) {
+      return;
+    }
     if (now - last >= 32 || !last) {
       if (last) {
         clock += Math.min(70, now - last) / 1000;
@@ -40,7 +43,7 @@ export const mountFields = (control: HTMLButtonElement) => {
     request = requestAnimationFrame(tick);
   };
   const update = () => {
-    control.hidden = reduce.matches;
+    control.hidden = false;
     const active =
       !paused &&
       !reduce.matches &&

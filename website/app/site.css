@@ -1200,6 +1200,9 @@ video {
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .motion:not([hidden]) {
+    display: none;
+  }
   *,
   *:before,
   *:after {
