@@ -11,9 +11,14 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 [advisories]
 # Defaults kept: any vulnerability fails; unmaintained or unsound fails for direct dependencies.
 yanked = "deny"
-# One exception. Remove it when GPUI's Linux crates no longer pull in zbus 5.
+# One exception, for the crates under GPUI that already use an affected zbus; a
+# new one still fails. Drop the zbus 6 line once 6.9.0 leaves the cooldown on
+# 2027-01-02, and the rest when GPUI's Linux crates no longer pull in zbus 5.
 ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "Linux only, denial of service only: a local D-Bus peer can cut the app off from the bus. zbus 5 has no fixed release, and gpui_platform_linux 0.3.0 requires it" },
+    { id = "RUSTSEC-2026-0724", reason = "Linux only, denial of service only: a local D-Bus peer can cut the app off from the bus. zbus 5 has no fixed release and gpui_platform_linux 0.3.0 requires it; the fix for zbus 6 is inside the 7-day cooldown", allow = [
+        "accesskit_unix@0.22.1", "ashpd@0.13.13", "atspi-common@0.13.0", "atspi-proxies@0.13.0",
+        "ashpd@0.14.3", "notify-rust@4.19.0", "oo7@0.7.3",
+    ] },
 ]
 
 [bans]
