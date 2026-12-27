@@ -11,6 +11,10 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 [advisories]
 # Defaults kept: any vulnerability fails; unmaintained or unsound fails for direct dependencies.
 yanked = "deny"
+# One exception. Remove it when GPUI's Linux crates no longer pull in zbus 5.
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "Linux only, denial of service only: a local D-Bus peer can cut the app off from the bus. zbus 5 has no fixed release, and gpui_platform_linux 0.3.0 requires it" },
+]
 
 [bans]
 # The GPUI graph carries several duplicate versions we cannot remove.
