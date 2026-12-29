@@ -29,7 +29,7 @@ use crate::search::{
     ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode, SeedPolarity,
     Sensitivity, VisionDetail,
 };
-use crate::state::{Launch, StageView};
+use crate::state::{Launch, StageView, WelcomeTips};
 use crate::theme::Appearance;
 
 /// The bundle identifier. It also names the config folder on macOS.
@@ -202,6 +202,7 @@ pub struct Saved {
     /// Saved Personal Concepts (`STR-106`).
     pub concepts: Vec<SavedConcept>,
     pub folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
+    pub welcome_tips: WelcomeTips,
 }
 
 impl Default for Saved {
@@ -222,6 +223,7 @@ impl Default for Saved {
             smart_views: Vec::new(),
             concepts: Vec::new(),
             folder_index_policies: BTreeMap::new(),
+            welcome_tips: WelcomeTips::Show,
         }
     }
 }
@@ -268,6 +270,7 @@ pub struct Plan {
     /// Saved Personal Concepts restored into the sidebar.
     pub concepts: Vec<SavedConcept>,
     pub folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
+    pub welcome_tips: WelcomeTips,
 }
 
 /// Decides what a launch opens. Folders from the command line open, or
@@ -358,6 +361,7 @@ pub(crate) fn plan_launch_resolved(
         smart_views: saved.smart_views,
         concepts: saved.concepts,
         folder_index_policies: saved.folder_index_policies,
+        welcome_tips: saved.welcome_tips,
     };
     (plan, resolved_open)
 }
@@ -475,6 +479,7 @@ pub(crate) struct Snapshot {
     pub(crate) smart_views: Vec<SavedSmartView>,
     pub(crate) concepts: Vec<SavedConcept>,
     pub(crate) folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
+    pub(crate) welcome_tips: WelcomeTips,
 }
 
 /// The view in a [`Snapshot`].
@@ -546,6 +551,7 @@ impl Snapshot {
             smart_views: self.smart_views,
             concepts: self.concepts,
             folder_index_policies: self.folder_index_policies,
+            welcome_tips: self.welcome_tips,
         }
     }
 }
@@ -901,6 +907,7 @@ impl Versions<'_, Saved> {
                 TakenOut::StaysOut,
             ),
             folder_index_policies: merge_policy_maps(self.part(|s| &s.folder_index_policies)),
+            welcome_tips: self.pick(|s| s.welcome_tips),
         }
     }
 }

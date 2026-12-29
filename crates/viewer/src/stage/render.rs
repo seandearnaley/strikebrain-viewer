@@ -141,7 +141,7 @@ pub(super) fn following_button(cx: &App) -> impl IntoElement + use<> {
 impl Stage {
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         Some(match &self.content {
-            Content::Blank => return None,
+            Content::Blank => return super::empty::render_empty_stage(self.asked.empty),
             Content::Image(file, len) => self.render_image(file, *len, window, cx),
             Content::Audio(_) => self.audio.clone().into_any_element(),
             Content::Video(_) => self.video.clone().into_any_element(),

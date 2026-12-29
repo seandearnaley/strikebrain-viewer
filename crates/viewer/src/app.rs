@@ -47,7 +47,7 @@ use crate::keys::{
     GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane, OpenSearch,
     PreviousPane, Refresh, Reveal, SelectAllFiles, SelectFile, ShowUpdate, StartPresenting,
     ToggleCheckAutomatically, ToggleFollowFolder, ToggleFullScreen, ToggleInspector, ToggleRelated,
-    ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    ToggleShowIgnored, ToggleSidebar, ToggleWelcomeTips, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -114,6 +114,7 @@ pub struct Session {
     /// Saved Personal Concepts shown in the sidebar (`STR-106`).
     pub concepts: Vec<crate::persist::SavedConcept>,
     pub folder_index_policies: std::collections::BTreeMap<PathBuf, crate::FolderIndexPolicy>,
+    pub welcome_tips: crate::WelcomeTips,
     /// Where to save. `None` saves nothing.
     pub store: Option<StateStore>,
     /// Rescan a folder when it changes on disk.
@@ -146,6 +147,7 @@ impl Session {
             concepts: std::mem::take(&mut self.concepts),
             trash_backend: self.trash_backend.clone(),
             clipboard_backend: self.clipboard_backend,
+            welcome_tips: self.welcome_tips,
             quiet: self
                 .store
                 .as_ref()
@@ -853,6 +855,7 @@ impl AppView {
             smart_views: self.state.read(cx).smart_views().to_vec(),
             concepts: self.state.read(cx).concepts().to_vec(),
             folder_index_policies: self.explorer.read(cx).folder_index_policies(),
+            welcome_tips: self.state.read(cx).welcome_tips(),
         };
         let ticket = store.ticket();
         Some(cx.background_spawn(async move {
@@ -1221,10 +1224,20 @@ impl AppView {
         self.state.update(cx, AppState::toggle_inspector);
     }
 
+    fn toggle_welcome_tips(
+        &mut self,
+        _: &ToggleWelcomeTips,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, AppState::toggle_welcome_tips);
+    }
+
     fn view_actions(&self, cx: &Context<Self>) -> gpui_kit::Div {
         let can_follow = self.state.read(cx).can_follow_folder();
         let root = v_flex()
             .size_full()
+            .on_action(cx.listener(Self::toggle_welcome_tips))
             .when(self.menu_bar.staged_check.is_some(), |root| {
                 root.on_action(cx.listener(Self::select_file))
             })

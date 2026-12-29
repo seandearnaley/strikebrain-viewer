@@ -112,6 +112,7 @@ impl Stage {
                 asked.related,
                 asked.inspector,
                 asked.back,
+                asked.empty,
             )
         };
         self.sync_related(false, window, cx);

@@ -51,6 +51,34 @@ use history::{Record, Step};
 use restore::Pending;
 use watch::Watching;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WelcomeTips {
+    #[default]
+    Show,
+    Hidden,
+}
+
+impl WelcomeTips {
+    #[must_use]
+    pub const fn is_shown(self) -> bool {
+        matches!(self, Self::Show)
+    }
+
+    #[must_use]
+    pub const fn is_hidden(self) -> bool {
+        matches!(self, Self::Hidden)
+    }
+
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Show => Self::Hidden,
+            Self::Hidden => Self::Show,
+        }
+    }
+}
+
 /// What the app shows when it starts.
 #[derive(Debug)]
 pub enum Launch {
@@ -92,6 +120,7 @@ pub struct StateOptions {
     pub concepts: Vec<SavedConcept>,
     pub trash_backend: TrashBackend,
     pub clipboard_backend: ClipboardBackend,
+    pub welcome_tips: WelcomeTips,
 }
 
 /// Where the folders' scans stand.
@@ -338,6 +367,7 @@ pub struct AppState {
     deleted_rev: u64,
     mutation_rev: u64,
     last_listed_mutation: HashMap<PathBuf, u64>,
+    welcome_tips: WelcomeTips,
 }
 
 /// See [`AppState::probe_top_row`].
@@ -457,6 +487,11 @@ impl AppState {
             deleted_rev: 0,
             mutation_rev: 0,
             last_listed_mutation: HashMap::new(),
+            welcome_tips: if matches!(launch, Launch::Empty) {
+                options.welcome_tips
+            } else {
+                WelcomeTips::Hidden
+            },
         };
         // The filter and the rules apply to the first scans already.
         let waiting = options.view.map(|view| state.take_view(view));
@@ -509,6 +544,23 @@ impl AppState {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.folders.is_empty() && self.explorer.is_none() && !self.has_pending_opens()
+    }
+
+    #[must_use]
+    pub fn welcome_tips(&self) -> WelcomeTips {
+        self.welcome_tips
+    }
+
+    pub fn set_welcome_tips(&mut self, tips: WelcomeTips, cx: &mut Context<Self>) {
+        if self.welcome_tips != tips {
+            self.welcome_tips = tips;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_welcome_tips(&mut self, cx: &mut Context<Self>) {
+        self.welcome_tips = self.welcome_tips.toggled();
+        cx.notify();
     }
 
     /// The file on the stage.

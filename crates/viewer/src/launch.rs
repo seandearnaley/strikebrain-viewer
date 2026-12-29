@@ -173,6 +173,7 @@ pub fn open_main_window(
         smart_views: saved.smart_views,
         concepts: saved.concepts,
         folder_index_policies: saved.folder_index_policies,
+        welcome_tips: saved.welcome_tips,
         store,
         watch,
         audio_output: AudioOutput::System,
