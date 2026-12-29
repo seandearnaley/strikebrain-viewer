@@ -88,10 +88,13 @@ just check    # every gate, in the order CI runs them
 
 ```
 crates/explorer   the engine: scan, tree, filter, sort, checks, rows; no UI
+crates/mermaid    headless pure-Rust Mermaid diagram renderer built on Merman; no UI
 crates/viewer     the app: GPUI views, state, saved state, live refresh, menus, updates
   bundle/         Info.plist, Linux desktop entry, and Windows installer script and resources
   tests/ui/       headless UI tests on the real views
-docs/             the principles above, the user guide, research, and the design spec
+docs/             the principles above, the user guide, state machines, research, and the design spec
+packaging/        Homebrew cask renderer and WinGet manifest generator
+website/          the Next.js site and Remotion interactive tour
 ```
 
 The [design spec](docs/superpowers/specs/2026-11-22-strikebrain-viewer-design.md) records how each part was designed and measured. Read the section on whatever you are changing.

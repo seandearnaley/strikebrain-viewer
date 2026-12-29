@@ -160,7 +160,8 @@ def main() -> int:
         f"{PACKAGE_ID}.locale.en-US.yaml": render_locale_manifest(args.version),
     }
     for name, content in files.items():
-        (target / name).write_text(content, encoding="utf-8", newline="\n")
+        with (target / name).open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
         print(f"wrote {target / name}")
     return 0
 

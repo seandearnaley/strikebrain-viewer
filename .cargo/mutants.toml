@@ -4,6 +4,7 @@
 test_tool = "nextest"
 examine_globs = [
     "crates/explorer/src/**/*.rs",
+    "crates/mermaid/src/**/*.rs",
     "crates/viewer/src/audio.rs",
     "crates/viewer/src/audio/**/*.rs",
     "crates/viewer/src/file_ops.rs",

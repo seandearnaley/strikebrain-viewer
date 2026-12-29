@@ -14,8 +14,8 @@ check: lint && cov deps
     cargo test --workspace --doc
     cargo doc --workspace --no-deps
 
-# Format, spelling, workflows and lints. The pre-commit hook runs this. On a Mac it
-# also lints what `shot` runs, which `--all-targets` leaves out (`test = false`).
+# On a Mac it also lints what `shot` runs, which `--all-targets` leaves out (`test = false`).
+# Format, spelling, workflows and lints. The pre-commit hook runs this.
 [env("CARGO_BUILD_WARNINGS", "deny")]
 lint: comments
     cargo fmt --all --check
@@ -41,20 +41,20 @@ comments:
 cov:
     cargo llvm-cov nextest -p explorer --fail-under-lines 90 --show-missing-lines
 
-# Line coverage report for viewer's non-UI logic (audio, file_ops, metadata, persist, search, update, video);
-# informational, not part of `check`.
+# Informational, not part of `check`.
+# Line coverage report for viewer's non-UI logic (audio, file_ops, metadata, persist, search, update, video).
 [env("CARGO_BUILD_WARNINGS", "deny")]
 cov-viewer:
     cargo llvm-cov nextest -p viewer --lib --ignore-filename-regex 'crates[\\/]viewer[\\/]src[\\/]((app|assets|columns|context_menu|drag|explorer_panel|keys|launch|lib|main|menus|row|stage|state|testing|theme|title_bar)(\.rs|[\\/])|search[\\/]parity_bench\.rs|update[\\/]test_server\.rs|.*[\\/]tests(\.rs|[\\/].*))'
 
-# Mutation testing over pure engine and non-UI viewer logic (`.cargo/mutants.toml`);
-# not part of `check`. Pass flags such as `-p explorer` or `--in-diff <file>`.
+# Not part of `check`. Pass flags such as `-p explorer` or `--in-diff <file>`.
+# Mutation testing over pure engine, mermaid, and non-UI viewer logic (`.cargo/mutants.toml`).
 mutants *args:
     cargo mutants {{args}}
 
-# Engine benchmarks against the design's budgets; not part of `check`. Pass a
-# filter such as `filter` to run one group. Set EXPLORER_SCAN_ROOT to a large
-# folder (a brainstrike checkout) to bench real scans.
+# Not part of `check`. Pass a filter such as `filter` to run one group, or set
+# EXPLORER_SCAN_ROOT to a large folder (a brainstrike checkout) to bench real scans.
+# Engine benchmarks against the design's budgets.
 bench *args:
     cargo bench -p explorer --bench engine -- {{args}}
 
@@ -108,8 +108,7 @@ fix:
 run:
     cargo run -p viewer
 
-# Render key states of the app offscreen (GPUI's Metal renderer, no window)
-# to target/shots/*.png.
+# Render key states of the app offscreen (GPUI's Metal renderer, no window) to target/shots/*.png.
 shot:
     cargo test -p viewer --test shots
 
@@ -121,8 +120,7 @@ shot:
 brand:
     brand/build.sh
 
-# Fetch and SHA-256-verify the pinned official `llama.cpp` server runtime
-# (`b13591`) into `target/llama/b13591/` for Metal/Vulkan/CPU multimodal search.
+# Fetch and SHA-256-verify pinned `llama-server` (`b13591`) into `target/llama/b13591/`.
 [macos]
 fetch-llama:
     #!/usr/bin/env bash

@@ -9,7 +9,7 @@ import { chapters, timestamp } from "../lib/chapters.ts";
 import { fallbackVersion, packages } from "../lib/downloads.ts";
 import { downloadVersion } from "../server/release.ts";
 
-const example = (version = "0.18.0") => ({
+const example = (version = "0.19.0") => ({
   draft: false,
   prerelease: false,
   tag_name: `v${version}`,
@@ -34,7 +34,7 @@ const readVersion = async (payload: unknown, status = 200) =>
     )
   );
 await test("The newest complete release wins, including a new major version", async () => {
-  assert.equal(await readVersion(example()), "0.18.0");
+  assert.equal(await readVersion(example()), "0.19.0");
   assert.equal(await readVersion(example("1.0.0")), "1.0.0");
 });
 await test("Invalid, incomplete, unpublished or older releases keep the known packages", async () => {
@@ -63,15 +63,15 @@ await test("Invalid, incomplete, unpublished or older releases keep the known pa
 });
 await test("The fallback matches the signed package naming contract", () => {
   const base =
-    "https://github.com/seandearnaley/strikebrain-viewer/releases/download/v0.17.0/";
+    "https://github.com/seandearnaley/strikebrain-viewer/releases/download/v0.18.0/";
   assert.deepEqual(
     Object.values(packages(fallbackVersion)),
     [
-      "Strikebrain-Viewer-0.17.0-macos-arm64.dmg",
-      "Strikebrain-Viewer-0.17.0-windows-x64-setup.exe",
-      "strikebrain-viewer-0.17.0-windows-x64.zip",
-      "strikebrain-viewer_0.17.0_amd64.deb",
-      "strikebrain-viewer-0.17.0-linux-x86_64.tar.gz",
+      "Strikebrain-Viewer-0.18.0-macos-arm64.dmg",
+      "Strikebrain-Viewer-0.18.0-windows-x64-setup.exe",
+      "strikebrain-viewer-0.18.0-windows-x64.zip",
+      "strikebrain-viewer_0.18.0_amd64.deb",
+      "strikebrain-viewer-0.18.0-linux-x86_64.tar.gz",
       "SHA256SUMS",
     ].map((name) => base + name)
   );

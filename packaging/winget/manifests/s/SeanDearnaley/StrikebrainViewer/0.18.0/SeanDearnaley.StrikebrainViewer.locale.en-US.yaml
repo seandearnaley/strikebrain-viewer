@@ -2,7 +2,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
 
 PackageIdentifier: SeanDearnaley.StrikebrainViewer
-PackageVersion: 0.15.0
+PackageVersion: 0.18.0
 PackageLocale: en-US
 Publisher: Sean Dearnaley
 PublisherUrl: https://github.com/seandearnaley/strikebrain-viewer
@@ -31,7 +31,7 @@ Tags:
 - mermaid
 - semantic-search
 - rust
-ReleaseNotesUrl: https://github.com/seandearnaley/strikebrain-viewer/releases/tag/v0.15.0
+ReleaseNotesUrl: https://github.com/seandearnaley/strikebrain-viewer/releases/tag/v0.18.0
 Documentations:
 - DocumentLabel: User Guide
   DocumentUrl: https://github.com/seandearnaley/strikebrain-viewer/blob/main/docs/GUIDE.md
