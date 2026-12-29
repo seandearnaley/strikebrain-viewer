@@ -113,6 +113,8 @@ Written in Rust (`#![forbid(unsafe_code)]`) and drawn directly on the GPU throug
 
 | Version | Highlights |
 | --- | --- |
+| **0.18** | State-machine audit (71 fault fixes), consolidated Add Folder footer, explorer context menu and website |
+| **0.17** | Compare zoom/pan & media heatmap polish, View menu parity, platform Reveal/Show labels and locked PDF state |
 | **0.16** | Multi-folder indexing progress, continuous elapsed time, modality-weighted ETA, Homebrew tap & WinGet manifests |
 | **0.15** | Native Rust Mermaid rendering in Markdown and standalone `.mmd`/`.mermaid` files |
 | **0.14** | In-app release notes in the Update Available sheet |

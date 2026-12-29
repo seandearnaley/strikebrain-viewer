@@ -1,6 +1,6 @@
 export const repository = "https://github.com/seandearnaley/strikebrain-viewer";
 export const guide = `${repository}/blob/main/docs/GUIDE.md`;
-export const fallbackVersion = "0.17.0";
+export const fallbackVersion = "0.18.0";
 
 export const packages = (version: string) => {
   const base = `${repository}/releases/download/v${version}`;
