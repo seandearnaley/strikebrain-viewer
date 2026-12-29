@@ -1754,6 +1754,16 @@ fn build_specs() -> Vec<CommandSpec> {
             &[Bind::any("escape", Ctx::Atlas)],
         ),
         param_spec(
+            "atlas.open_compass",
+            "Atlas: Open Concept Compass",
+            Cat::Atlas,
+            "Switch the Semantic Atlas into Concept Compass mode and focus the axis controls.",
+            &["compass", "axes", "poles", "controls", "semantic map"],
+            UiNavigation,
+            Visible,
+            None,
+        ),
+        param_spec(
             "atlas.set_compass_axes",
             "Atlas: Set Compass Axes…",
             Cat::Atlas,

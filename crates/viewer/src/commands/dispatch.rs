@@ -1945,6 +1945,19 @@ pub(crate) fn execute(
                 json!({ "deleted_concept": id_found })
             }
         }
+        "atlas.open_compass" => {
+            if dry_run {
+                json!({ "would_open_compass": true })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Atlas, cx));
+                let atlas = app.stage_entity().read(cx).atlas().clone();
+                atlas.update(cx, |atlas, cx| {
+                    atlas.open_compass_controls(window, cx);
+                });
+                json!({ "compass_opened": true })
+            }
+        }
         "atlas.set_compass_axes" => {
             let arg: CompassAxesParam = parse_params(params)?;
             if dry_run {

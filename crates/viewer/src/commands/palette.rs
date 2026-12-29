@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use super::frecency::FrecencyState;
 use super::keymap::KeymapState;
 use super::matcher::{SearchQuery, fuzzy_match, rank_commands};
-use super::registry::{CommandCategory, CommandRegistry, CommandSpec};
+use super::registry::{CommandCategory, CommandPaletteVisibility, CommandRegistry, CommandSpec};
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
 
@@ -123,7 +123,7 @@ impl InvocationContextSnapshot {
             "view.set_folder_layout" | "filter.set_query" | "filter.set_kind" | "sort.set" => {
                 self.has_folders
             }
-            "atlas.set_compass_axes" | "atlas.clear_compass" => {
+            "atlas.open_compass" | "atlas.set_compass_axes" | "atlas.clear_compass" => {
                 self.active_folder_layout == Some(crate::FolderLayout::Atlas)
             }
             "storage.switch_tab" | "storage.set_chart_type" => {
@@ -140,6 +140,30 @@ struct SubChoice {
     label: String,
     detail: Option<String>,
     params: Value,
+    command_override: Option<&'static str>,
+}
+
+impl SubChoice {
+    fn new(label: impl Into<String>, detail: Option<String>, params: Value) -> Self {
+        Self {
+            label: label.into(),
+            detail,
+            params,
+            command_override: None,
+        }
+    }
+
+    fn with_command(mut self, command_id: &'static str) -> Self {
+        self.command_override = Some(command_id);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubPromptInput {
+    ChoicesOnly,
+    FreeText(&'static str),
+    CompassAxes,
 }
 
 #[derive(Clone, Debug)]
@@ -148,7 +172,7 @@ struct SubPrompt {
     title: &'static str,
     placeholder: &'static str,
     choices: Vec<SubChoice>,
-    free_text_key: Option<&'static str>,
+    input_mode: SubPromptInput,
 }
 
 #[derive(Clone, Debug)]
@@ -285,11 +309,40 @@ impl CommandPaletteView {
                 }
             }
             scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut out: Vec<PaletteEntry> = scored
-                .into_iter()
-                .map(|(_, _, choice)| PaletteEntry::SubChoice(choice))
-                .collect();
-            if let Some(key) = sub.free_text_key
+            let mut out: Vec<PaletteEntry> = Vec::with_capacity(scored.len() + 1);
+            if sub.input_mode == SubPromptInput::CompassAxes
+                && let Some((x_neg, x_pos, y_neg, y_pos)) = parse_compass_axes_input(query)
+            {
+                let (label, params) = match (&y_neg, &y_pos) {
+                    (Some(yn), Some(yp)) => (
+                        format!("Project \"{x_neg}\" ↔ \"{x_pos}\" · \"{yn}\" ↔ \"{yp}\""),
+                        json!({
+                            "x_neg": x_neg,
+                            "x_pos": x_pos,
+                            "y_neg": yn,
+                            "y_pos": yp,
+                        }),
+                    ),
+                    _ => (
+                        format!("Project \"{x_neg}\" ↔ \"{x_pos}\""),
+                        json!({
+                            "x_neg": x_neg,
+                            "x_pos": x_pos,
+                        }),
+                    ),
+                };
+                out.push(PaletteEntry::SubChoice(SubChoice::new(
+                    label,
+                    Some("Custom Compass Axes".to_owned()),
+                    params,
+                )));
+            }
+            out.extend(
+                scored
+                    .into_iter()
+                    .map(|(_, _, choice)| PaletteEntry::SubChoice(choice)),
+            );
+            if let SubPromptInput::FreeText(key) = sub.input_mode
                 && !query.is_empty()
             {
                 out.push(PaletteEntry::SubFreeText {
@@ -329,14 +382,17 @@ impl CommandPaletteView {
         );
         self.entries = ranked
             .into_iter()
-            .map(|hit| {
+            .filter_map(|hit| {
                 let spec = &reg.all()[hit.command_index];
-                PaletteEntry::Command {
+                if !is_palette_executable(spec) {
+                    return None;
+                }
+                Some(PaletteEntry::Command {
                     spec_ix: hit.command_index,
                     available: self.snapshot.is_command_available(spec),
                     has_sub_prompt: supports_sub_prompt(spec.id),
                     title_indices: hit.title_indices,
-                }
+                })
             })
             .collect();
     }
@@ -558,12 +614,13 @@ impl CommandPaletteView {
                 let Some(sub) = self.sub_prompt.take() else {
                     return;
                 };
-                FrecencyState::record_global(sub.command_id, cx);
+                let target_command = choice.command_override.unwrap_or(sub.command_id);
+                FrecencyState::record_global(target_command, cx);
                 window.close_dialog(cx);
                 if let Some(focus) = origin_focus {
                     window.focus(&focus, cx);
                 }
-                (self.execute)(sub.command_id, choice.params, window, cx);
+                (self.execute)(target_command, choice.params, window, cx);
             }
             PaletteEntry::SubFreeText {
                 command_id,
@@ -1077,6 +1134,10 @@ fn category_icon(cat: CommandCategory) -> Icons {
     }
 }
 
+fn is_palette_executable(spec: &CommandSpec) -> bool {
+    !(spec.palette == CommandPaletteVisibility::HiddenInternal && spec.gpui_action.is_none())
+}
+
 fn supports_sub_prompt(command_id: &str) -> bool {
     matches!(
         command_id,
@@ -1087,11 +1148,53 @@ fn supports_sub_prompt(command_id: &str) -> bool {
             | "filter.set_query"
             | "view.set_tile_crop"
             | "view.set_tile_size"
+            | "atlas.set_compass_axes"
             | "storage.switch_tab"
             | "storage.set_chart_type"
             | "search.open_smart_view"
             | "search.open_concept"
     )
+}
+
+fn parse_compass_axes_input(
+    query: &str,
+) -> Option<(String, String, Option<String>, Option<String>)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed
+        .replace("<->", ",")
+        .replace("->", ",")
+        .replace(['↔', ';', '/', '|'], ",");
+    let mut parts: Vec<String> = Vec::new();
+    for segment in normalized.split(',') {
+        let mut rest = segment.trim();
+        while !rest.is_empty() {
+            let lower = rest.to_ascii_lowercase();
+            if let Some(pos) = lower.find(" vs ")
+                && let Some(left) = rest.get(..pos).map(str::trim)
+                && let Some(after) = rest.get(pos + 4..).map(str::trim)
+            {
+                if !left.is_empty() {
+                    parts.push(left.to_owned());
+                }
+                rest = after;
+            } else {
+                parts.push(rest.to_owned());
+                break;
+            }
+        }
+    }
+    if parts.len() == 2 && parts.iter().all(|p| !p.is_empty()) {
+        let mut iter = parts.into_iter();
+        return Some((iter.next()?, iter.next()?, None, None));
+    }
+    if parts.len() == 4 && parts.iter().all(|p| !p.is_empty()) {
+        let mut iter = parts.into_iter();
+        return Some((iter.next()?, iter.next()?, iter.next(), iter.next()));
+    }
+    None
 }
 
 #[expect(
@@ -1104,58 +1207,50 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
             command_id,
             title: "Switch Folder Layout",
             placeholder: "Choose folder layout…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: vec![
-                SubChoice {
-                    label: "Gallery".to_owned(),
-                    detail: Some("Thumbnails and previews".to_owned()),
-                    params: json!({ "layout": "gallery" }),
-                },
-                SubChoice {
-                    label: "List".to_owned(),
-                    detail: Some("Sortable columns".to_owned()),
-                    params: json!({ "layout": "list" }),
-                },
-                SubChoice {
-                    label: "Storage".to_owned(),
-                    detail: Some("Disk usage and duplicates".to_owned()),
-                    params: json!({ "layout": "storage" }),
-                },
-                SubChoice {
-                    label: "Semantic Atlas".to_owned(),
-                    detail: Some("2D embedding map & Compass".to_owned()),
-                    params: json!({ "layout": "atlas" }),
-                },
+                SubChoice::new(
+                    "Gallery",
+                    Some("Thumbnails and previews".to_owned()),
+                    json!({ "layout": "gallery" }),
+                ),
+                SubChoice::new(
+                    "List",
+                    Some("Sortable columns".to_owned()),
+                    json!({ "layout": "list" }),
+                ),
+                SubChoice::new(
+                    "Storage",
+                    Some("Disk usage and duplicates".to_owned()),
+                    json!({ "layout": "storage" }),
+                ),
+                SubChoice::new(
+                    "Semantic Atlas",
+                    Some("2D embedding map & Compass".to_owned()),
+                    json!({ "layout": "atlas" }),
+                ),
             ],
         },
         "view.set_appearance" => SubPrompt {
             command_id,
             title: "Switch Appearance Theme",
             placeholder: "Choose appearance…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: vec![
-                SubChoice {
-                    label: "System".to_owned(),
-                    detail: Some("Follow OS light/dark".to_owned()),
-                    params: json!({ "appearance": "system" }),
-                },
-                SubChoice {
-                    label: "Light".to_owned(),
-                    detail: None,
-                    params: json!({ "appearance": "light" }),
-                },
-                SubChoice {
-                    label: "Dark".to_owned(),
-                    detail: None,
-                    params: json!({ "appearance": "dark" }),
-                },
+                SubChoice::new(
+                    "System",
+                    Some("Follow OS light/dark".to_owned()),
+                    json!({ "appearance": "system" }),
+                ),
+                SubChoice::new("Light", None, json!({ "appearance": "light" })),
+                SubChoice::new("Dark", None, json!({ "appearance": "dark" })),
             ],
         },
         "sort.set" => SubPrompt {
             command_id,
             title: "Sort Files",
             placeholder: "Choose sort key and order…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: vec![
                 sort_choice("Name (A → Z)", SortKey::Name, Direction::Ascending),
                 sort_choice("Name (Z → A)", SortKey::Name, Direction::Descending),
@@ -1169,7 +1264,7 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
             command_id,
             title: "Filter by File Kind",
             placeholder: "Choose kind filter…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: [
                 ("All Files", "all", KindFilter::All),
                 ("Images", "images", KindFilter::Images),
@@ -1178,10 +1273,12 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
                 ("Text", "text", KindFilter::Text),
             ]
             .into_iter()
-            .map(|(label, arg, kind)| SubChoice {
-                label: label.to_owned(),
-                detail: (state.kind() == kind).then(|| "Active".to_owned()),
-                params: json!({ "kind": arg }),
+            .map(|(label, arg, kind)| {
+                SubChoice::new(
+                    label,
+                    (state.kind() == kind).then(|| "Active".to_owned()),
+                    json!({ "kind": arg }),
+                )
             })
             .collect(),
         },
@@ -1189,36 +1286,32 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
             command_id,
             title: "Set Sidebar Filter Query",
             placeholder: "Type filter terms (-exclude)…",
-            free_text_key: Some("query"),
-            choices: vec![SubChoice {
-                label: "Clear Filter".to_owned(),
-                detail: None,
-                params: json!({ "query": "" }),
-            }],
+            input_mode: SubPromptInput::FreeText("query"),
+            choices: vec![SubChoice::new("Clear Filter", None, json!({ "query": "" }))],
         },
         "view.set_tile_crop" => SubPrompt {
             command_id,
             title: "Gallery Tile Crop",
             placeholder: "Choose tile crop mode…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: vec![
-                SubChoice {
-                    label: "Fit".to_owned(),
-                    detail: Some("Show full uncropped frame".to_owned()),
-                    params: json!({ "crop": "fit" }),
-                },
-                SubChoice {
-                    label: "Fill".to_owned(),
-                    detail: Some("Fill tile edge-to-edge".to_owned()),
-                    params: json!({ "crop": "fill" }),
-                },
+                SubChoice::new(
+                    "Fit",
+                    Some("Show full uncropped frame".to_owned()),
+                    json!({ "crop": "fit" }),
+                ),
+                SubChoice::new(
+                    "Fill",
+                    Some("Fill tile edge-to-edge".to_owned()),
+                    json!({ "crop": "fill" }),
+                ),
             ],
         },
         "view.set_tile_size" => SubPrompt {
             command_id,
             title: "Gallery Tile Size",
             placeholder: "Choose tile width…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: [
                 ("Compact", 140.0),
                 ("Default", 180.0),
@@ -1226,18 +1319,64 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
                 ("Large", 300.0),
             ]
             .into_iter()
-            .map(|(label, px_val)| SubChoice {
-                label: format!("{label} ({px_val:.0} px)"),
-                detail: None,
-                params: json!({ "pixels": px_val }),
+            .map(|(label, px_val)| {
+                SubChoice::new(
+                    format!("{label} ({px_val:.0} px)"),
+                    None,
+                    json!({ "pixels": px_val }),
+                )
             })
             .collect(),
+        },
+        "atlas.set_compass_axes" => SubPrompt {
+            command_id,
+            title: "Atlas: Set Compass Axes",
+            placeholder: "Choose preset or type X−, X+ (optional Y−, Y+)…",
+            input_mode: SubPromptInput::CompassAxes,
+            choices: vec![
+                SubChoice::new(
+                    "Mood",
+                    Some("Calm ↔ Energetic · Dark ↔ Bright".to_owned()),
+                    json!({
+                        "x_neg": "Calm",
+                        "x_pos": "Energetic",
+                        "y_neg": "Dark",
+                        "y_pos": "Bright",
+                    }),
+                ),
+                SubChoice::new(
+                    "Texture",
+                    Some("Organic ↔ Technical · Minimal ↔ Detailed".to_owned()),
+                    json!({
+                        "x_neg": "Organic",
+                        "x_pos": "Technical",
+                        "y_neg": "Minimal",
+                        "y_pos": "Detailed",
+                    }),
+                ),
+                SubChoice::new(
+                    "Atmosphere",
+                    Some("Quiet ↔ Intense · Cool ↔ Warm".to_owned()),
+                    json!({
+                        "x_neg": "Quiet",
+                        "x_pos": "Intense",
+                        "y_neg": "Cool",
+                        "y_pos": "Warm",
+                    }),
+                ),
+                SubChoice::new(
+                    "Open Compass Controls",
+                    Some("Edit custom poles on Atlas".to_owned()),
+                    json!({}),
+                )
+                .with_command("atlas.open_compass"),
+            ],
         },
         "storage.switch_tab" => SubPrompt {
             command_id,
             title: "Storage Tab",
             placeholder: "Choose Storage tab…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: [
                 ("Charts", "charts"),
                 ("Extensions", "extensions"),
@@ -1246,39 +1385,33 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
                 ("Compare", "compare"),
             ]
             .into_iter()
-            .map(|(label, arg)| SubChoice {
-                label: label.to_owned(),
-                detail: None,
-                params: json!({ "tab": arg }),
-            })
+            .map(|(label, arg)| SubChoice::new(label, None, json!({ "tab": arg })))
             .collect(),
         },
         "storage.set_chart_type" => SubPrompt {
             command_id,
             title: "Storage Chart Type",
             placeholder: "Choose chart type…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: [("Treemap", "treemap"), ("Pie", "pie"), ("Bar", "bar")]
                 .into_iter()
-                .map(|(label, arg)| SubChoice {
-                    label: label.to_owned(),
-                    detail: None,
-                    params: json!({ "chart": arg }),
-                })
+                .map(|(label, arg)| SubChoice::new(label, None, json!({ "chart": arg })))
                 .collect(),
         },
         "search.open_smart_view" => SubPrompt {
             command_id,
             title: "Open Smart View",
             placeholder: "Filter pinned Smart Views…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: state
                 .smart_views()
                 .iter()
-                .map(|sv| SubChoice {
-                    label: sv.name.clone(),
-                    detail: Some(sv.query.clone()),
-                    params: json!({ "id_or_name": sv.id }),
+                .map(|sv| {
+                    SubChoice::new(
+                        sv.name.clone(),
+                        Some(sv.query.clone()),
+                        json!({ "id_or_name": sv.id }),
+                    )
                 })
                 .collect(),
         },
@@ -1286,14 +1419,16 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
             command_id,
             title: "Open Personal Concept",
             placeholder: "Filter saved Concepts…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: state
                 .concepts()
                 .iter()
-                .map(|c| SubChoice {
-                    label: c.name.clone(),
-                    detail: Some(format!("{} examples", c.positives.len())),
-                    params: json!({ "id_or_name": c.id }),
+                .map(|c| {
+                    SubChoice::new(
+                        c.name.clone(),
+                        Some(format!("{} examples", c.positives.len())),
+                        json!({ "id_or_name": c.id }),
+                    )
                 })
                 .collect(),
         },
@@ -1301,7 +1436,7 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
             command_id,
             title: command_id,
             placeholder: "Select option…",
-            free_text_key: None,
+            input_mode: SubPromptInput::ChoicesOnly,
             choices: Vec::new(),
         },
     }
@@ -1318,11 +1453,7 @@ fn sort_choice(label: &str, key: SortKey, direction: Direction) -> SubChoice {
         Direction::Ascending => "ascending",
         Direction::Descending => "descending",
     };
-    SubChoice {
-        label: label.to_owned(),
-        detail: None,
-        params: json!({ "key": key_str, "direction": dir_str }),
-    }
+    SubChoice::new(label, None, json!({ "key": key_str, "direction": dir_str }))
 }
 
 fn search_tree_quick_open(
@@ -1456,10 +1587,152 @@ pub(crate) fn open(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     use explorer::Tree;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext};
 
-    use super::{PaletteEntry, search_tree_quick_open};
+    use super::{
+        PaletteEntry, is_palette_executable, parse_compass_axes_input, search_tree_quick_open,
+        supports_sub_prompt,
+    };
+    use crate::FolderLayout;
+    use crate::commands::registry::CommandRegistry;
+    use crate::keys::OpenCommandPalette;
+    use crate::testing::{Indexed, along};
+
+    fn type_and_confirm(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, text: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+        })
+        .expect("type palette text");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .expect("confirm palette entry");
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn atlas_compass_palette_sub_prompt_projects_axes_and_opens_controls(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[
+            ("ocean.txt", along(0, 1, 0.99)),
+            ("synth.txt", along(1, 0, 0.99)),
+            ("dawn.txt", along(2, 3, 0.99)),
+            ("lead.txt", along(3, 2, 0.99)),
+        ]);
+        let (handle, _view) = indexed.open(cx, FolderLayout::Atlas);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("compass-controls").is_none());
+            window.dispatch_action(Box::new(OpenCommandPalette), cx);
+        })
+        .expect("open palette");
+        cx.run_until_parked();
+
+        type_and_confirm(cx, handle, "Atlas: Set Compass Axes");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("palette-sub-prompt").is_some());
+        })
+        .expect("sub-prompt open");
+
+        type_and_confirm(cx, handle, "ocean, synth");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("command-palette").is_none());
+            assert!(window.find("compass-controls").visible());
+            assert_eq!(window.find("compass-pole-x-neg").label(), Some("← ocean"));
+            assert_eq!(window.find("compass-pole-x-pos").label(), Some("synth →"));
+            window.dispatch_action(Box::new(OpenCommandPalette), cx);
+        })
+        .expect("verify projected poles and reopen palette");
+        cx.run_until_parked();
+
+        type_and_confirm(cx, handle, "Atlas: Clear Compass Axes");
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("compass-controls").is_none());
+            window.dispatch_action(Box::new(OpenCommandPalette), cx);
+        })
+        .expect("reopen palette for open compass controls");
+        cx.run_until_parked();
+
+        type_and_confirm(cx, handle, "Atlas: Set Compass Axes");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("palette-sub-prompt").is_some());
+        })
+        .expect("sub-prompt open again");
+
+        type_and_confirm(cx, handle, "Open Compass Controls");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("command-palette").is_none());
+            assert!(window.find("compass-controls").visible());
+        })
+        .expect("verify compass controls opened");
+    }
+
+    #[test]
+    fn parse_compass_axes_input_handles_two_and_four_poles() {
+        assert_eq!(
+            parse_compass_axes_input("ocean, synth"),
+            Some(("ocean".to_owned(), "synth".to_owned(), None, None))
+        );
+        assert_eq!(
+            parse_compass_axes_input("Calm vs Energetic"),
+            Some(("Calm".to_owned(), "Energetic".to_owned(), None, None))
+        );
+        assert_eq!(
+            parse_compass_axes_input("organic / technical ; minimal / detailed"),
+            Some((
+                "organic".to_owned(),
+                "technical".to_owned(),
+                Some("minimal".to_owned()),
+                Some("detailed".to_owned()),
+            ))
+        );
+        assert_eq!(parse_compass_axes_input("Mood"), None);
+        assert_eq!(parse_compass_axes_input("ocean, "), None);
+        assert_eq!(parse_compass_axes_input("a, b, c"), None);
+    }
+
+    #[test]
+    fn every_palette_reachable_command_has_an_execution_path() {
+        for spec in CommandRegistry::global().all() {
+            if !is_palette_executable(spec) {
+                continue;
+            }
+            if spec.gpui_action.is_some()
+                || supports_sub_prompt(spec.id)
+                || spec.id == "search.find_similar"
+            {
+                continue;
+            }
+            let Some(schema_fn) = spec.params_schema else {
+                continue;
+            };
+            let schema = schema_fn();
+            let required = schema
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            assert_eq!(
+                required, 0,
+                "palette-reachable command '{}' requires parameters without a sub-prompt",
+                spec.id
+            );
+        }
+    }
 
     #[test]
     fn quick_open_searches_complete_tree_past_25000_entries() {

@@ -294,16 +294,7 @@ impl ShortcutsDialogView {
             KeymapState::format_for_platform(&rec.strokes.join(" "))
         };
         let has_conflicts = !rec.conflicts.is_empty();
-        let conflict_text = if has_conflicts {
-            let names: Vec<&str> = rec
-                .conflicts
-                .iter()
-                .map(|c| c.command_title.as_str())
-                .collect();
-            Some(format!("Conflicts with: {}", names.join(", ")))
-        } else {
-            None
-        };
+        let conflict_text = format_conflict_summary(&rec.conflicts);
         v_flex()
             .id("shortcut-recorder")
             .test_support()
@@ -597,6 +588,19 @@ impl Render for ShortcutsDialogView {
                     .vertical_scrollbar(&scroll),
             )
     }
+}
+
+fn format_conflict_summary(conflicts: &[ShortcutConflict]) -> Option<String> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(conflicts.len());
+    for conflict in conflicts {
+        if !names.contains(&conflict.command_title.as_str()) {
+            names.push(conflict.command_title.as_str());
+        }
+    }
+    Some(format!("Conflicts with: {}", names.join(", ")))
 }
 
 pub(crate) fn open(on_changed: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut App) {

@@ -148,7 +148,12 @@ impl std::fmt::Display for RebindError {
             Self::InvalidContext(ctx) => write!(f, "Unknown key context: {ctx}"),
             Self::UnsafeBinding(msg) => write!(f, "{msg}"),
             Self::Conflicts(list) => {
-                let names: Vec<&str> = list.iter().map(|c| c.command_title.as_str()).collect();
+                let mut names: Vec<&str> = Vec::with_capacity(list.len());
+                for conflict in list {
+                    if !names.contains(&conflict.command_title.as_str()) {
+                        names.push(conflict.command_title.as_str());
+                    }
+                }
                 write!(f, "Shortcut conflicts with: {}", names.join(", "))
             }
         }
@@ -260,6 +265,13 @@ impl KeymapState {
             let matched_override = override_map
                 .get(&(spec.id, default_ctx))
                 .copied()
+                .filter(|o| o.keys.is_some())
+                .or_else(|| {
+                    self.overrides
+                        .iter()
+                        .find(|o| o.command == spec.id && o.keys.is_some())
+                })
+                .or_else(|| override_map.get(&(spec.id, default_ctx)).copied())
                 .or_else(|| self.overrides.iter().find(|o| o.command == spec.id));
 
             let (keys, context, customized) = if let Some(ov) = matched_override {
@@ -290,6 +302,16 @@ impl KeymapState {
         rows
     }
 
+    fn active_bindings(&self) -> Vec<ActiveBinding> {
+        let reg = CommandRegistry::global();
+        let overridden_commands: HashSet<&str> =
+            self.overrides.iter().map(|o| o.command.as_str()).collect();
+        let mut active = Vec::new();
+        push_default_key_bindings(reg, &overridden_commands, &mut active);
+        push_override_bindings(reg, &self.overrides, &mut active);
+        active
+    }
+
     pub(crate) fn detect_conflicts(
         &self,
         command_id: &str,
@@ -302,39 +324,31 @@ impl KeymapState {
             .ok_or_else(|| RebindError::InvalidContext(context.unwrap_or_default().to_owned()))?;
 
         let mut conflicts = Vec::new();
-        for row in self.effective_shortcuts() {
-            if row.command_id == command_id {
+        for binding in self.active_bindings() {
+            if binding.command_id == command_id {
                 continue;
             }
-            let Some(existing_keys) = row.keys.as_deref() else {
-                continue;
-            };
-            let Ok(existing_strokes) = Self::parse_keystrokes(existing_keys) else {
-                continue;
-            };
-            let existing_scope = ContextScope::parse_gpui_context(row.context.as_deref())
-                .unwrap_or(ContextScope::Global);
-            if !proposed_scope.overlaps(existing_scope) {
+            if !proposed_scope.overlaps(binding.scope) {
                 continue;
             }
 
-            if keystrokes_equal(&proposed_strokes, &existing_strokes) {
+            if keystrokes_equal(&proposed_strokes, &binding.strokes) {
                 conflicts.push(ShortcutConflict {
                     kind: ConflictKind::Exact,
-                    command_id: row.command_id,
-                    command_title: row.title,
-                    keys: existing_keys.to_owned(),
-                    context: row.context,
+                    command_id: binding.command_id,
+                    command_title: binding.command_title,
+                    keys: binding.keys,
+                    context: binding.context,
                 });
-            } else if is_strict_prefix(&proposed_strokes, &existing_strokes)
-                || is_strict_prefix(&existing_strokes, &proposed_strokes)
+            } else if is_strict_prefix(&proposed_strokes, &binding.strokes)
+                || is_strict_prefix(&binding.strokes, &proposed_strokes)
             {
                 conflicts.push(ShortcutConflict {
                     kind: ConflictKind::ChordPrefix,
-                    command_id: row.command_id,
-                    command_title: row.title,
-                    keys: existing_keys.to_owned(),
-                    context: row.context,
+                    command_id: binding.command_id,
+                    command_title: binding.command_title,
+                    keys: binding.keys,
+                    context: binding.context,
                 });
             }
         }
@@ -394,16 +408,14 @@ impl KeymapState {
         let store_copy =
             cx.update_global::<Self, Option<(KeymapStore, Vec<KeymapOverride>)>>(|state, _| {
                 for conflict in &replaced {
-                    if conflict.kind == ConflictKind::Exact {
-                        upsert_override(
-                            &mut state.overrides,
-                            KeymapOverride {
-                                command: conflict.command_id.clone(),
-                                keys: None,
-                                context: conflict.context.clone(),
-                            },
-                        );
-                    }
+                    upsert_override(
+                        &mut state.overrides,
+                        KeymapOverride {
+                            command: conflict.command_id.clone(),
+                            keys: None,
+                            context: conflict.context.clone(),
+                        },
+                    );
                 }
                 upsert_override(
                     &mut state.overrides,
@@ -457,6 +469,162 @@ impl KeymapState {
         cx.clear_key_bindings();
         cx.bind_keys(compiled);
     }
+}
+
+struct ActiveBinding {
+    command_id: String,
+    command_title: String,
+    keys: String,
+    strokes: Vec<Keystroke>,
+    context: Option<String>,
+    scope: ContextScope,
+}
+
+fn push_default_key_bindings(
+    reg: &CommandRegistry,
+    overridden_commands: &HashSet<&str>,
+    active: &mut Vec<ActiveBinding>,
+) {
+    let action_to_spec: HashMap<&'static str, _> = reg
+        .all()
+        .iter()
+        .filter_map(|spec| Some((spec.gpui_action_name?, spec)))
+        .collect();
+
+    for binding in keys::bindings() {
+        if is_no_action(binding.action()) || is_unbind(binding.action()) {
+            continue;
+        }
+        let Some(&spec) = action_to_spec.get(binding.action().name()) else {
+            continue;
+        };
+        if overridden_commands.contains(spec.id) {
+            continue;
+        }
+        let strokes: Vec<Keystroke> = binding
+            .keystrokes()
+            .iter()
+            .map(|k| Keystroke {
+                modifiers: *k.modifiers(),
+                key: k.key().into(),
+                key_char: None,
+            })
+            .collect();
+        if strokes.is_empty() {
+            continue;
+        }
+        let raw_ctx = binding.predicate().map(|p| p.to_string());
+        let Some((scope, context)) = scope_and_context_for_predicate(raw_ctx.as_deref()) else {
+            continue;
+        };
+        if has_redundant_binding(active, spec.id, &strokes, scope) {
+            continue;
+        }
+        let keys = strokes
+            .iter()
+            .map(|s| s.unparse(host_os()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        active.push(ActiveBinding {
+            command_id: spec.id.to_owned(),
+            command_title: spec.title.to_owned(),
+            keys,
+            strokes,
+            context,
+            scope,
+        });
+    }
+
+    for spec in reg.all() {
+        if spec.gpui_action.is_none() || overridden_commands.contains(spec.id) {
+            continue;
+        }
+        for default_binding in spec.active_default_bindings() {
+            let resolved = resolve_secondary_sequence(default_binding.keys);
+            let Ok(strokes) = KeymapState::parse_keystrokes(&resolved) else {
+                continue;
+            };
+            let scope = default_binding.context;
+            if has_redundant_binding(active, spec.id, &strokes, scope) {
+                continue;
+            }
+            active.push(ActiveBinding {
+                command_id: spec.id.to_owned(),
+                command_title: spec.title.to_owned(),
+                keys: resolved,
+                strokes,
+                context: scope.gpui_context().map(str::to_owned),
+                scope,
+            });
+        }
+    }
+}
+
+fn push_override_bindings(
+    reg: &CommandRegistry,
+    overrides: &[KeymapOverride],
+    active: &mut Vec<ActiveBinding>,
+) {
+    for ov in overrides {
+        let Some(spec) = reg.get(&ov.command) else {
+            continue;
+        };
+        if spec.gpui_action.is_none() {
+            continue;
+        }
+        let Some(keys_str) = ov.keys.as_deref() else {
+            continue;
+        };
+        let resolved = resolve_secondary_sequence(keys_str);
+        let Ok(strokes) = KeymapState::parse_keystrokes(&resolved) else {
+            continue;
+        };
+        let Some((scope, context)) = scope_and_context_for_predicate(ov.context.as_deref()) else {
+            continue;
+        };
+        if has_redundant_binding(active, spec.id, &strokes, scope) {
+            continue;
+        }
+        active.push(ActiveBinding {
+            command_id: spec.id.to_owned(),
+            command_title: spec.title.to_owned(),
+            keys: resolved,
+            strokes,
+            context,
+            scope,
+        });
+    }
+}
+
+fn scope_and_context_for_predicate(raw: Option<&str>) -> Option<(ContextScope, Option<String>)> {
+    match raw.map(str::trim) {
+        None | Some("" | "Global" | "global") => Some((ContextScope::Global, None)),
+        Some(PRESENTATION | PRESENTATION_EDITOR | PRESENTATION_TABLE) => {
+            Some((ContextScope::Presentation, Some(PRESENTATION.to_owned())))
+        }
+        Some(keys::QUICK_STAGE | keys::QUICK_STAGE_EDITOR | keys::QUICK_STAGE_TABLE) => {
+            Some((ContextScope::QuickStage, Some(keys::QUICK_STAGE.to_owned())))
+        }
+        other => ContextScope::parse_gpui_context(other)
+            .map(|scope| (scope, scope.gpui_context().map(str::to_owned))),
+    }
+}
+
+fn has_redundant_binding(
+    existing: &[ActiveBinding],
+    command_id: &str,
+    strokes: &[Keystroke],
+    scope: ContextScope,
+) -> bool {
+    existing.iter().any(|entry| {
+        if entry.command_id != command_id || !keystrokes_equal(&entry.strokes, strokes) {
+            return false;
+        }
+        entry.scope == scope
+            || (entry.scope == ContextScope::Stage
+                && matches!(scope, ContextScope::StageEditor | ContextScope::StageTable))
+            || (entry.scope == ContextScope::StageFind && scope == ContextScope::StageFindInput)
+    })
 }
 
 fn upsert_override(overrides: &mut Vec<KeymapOverride>, entry: KeymapOverride) {
@@ -684,5 +852,122 @@ mod tests {
         let reloaded = store.load();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].command, "palette.open");
+    }
+
+    #[gpui_kit::test]
+    fn detects_conflicts_against_secondary_and_alternate_context_defaults(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            KeymapState::init(None, cx);
+
+            let err = KeymapState::rebind_global(
+                "view.toggle_sidebar",
+                Some("secondary-shift-f"),
+                None,
+                false,
+                cx,
+            )
+            .unwrap_err();
+            let RebindError::Conflicts(conflicts) = err else {
+                panic!("expected secondary default conflict with search.open, got {err:?}");
+            };
+            assert!(
+                conflicts
+                    .iter()
+                    .any(|c| c.command_id == "search.open" && c.kind == ConflictKind::Exact)
+            );
+
+            let f1_err =
+                KeymapState::rebind_global("view.toggle_sidebar", Some("f1"), None, false, cx)
+                    .unwrap_err();
+            let RebindError::Conflicts(f1_conflicts) = f1_err else {
+                panic!("expected secondary default conflict with palette.open, got {f1_err:?}");
+            };
+            assert!(
+                f1_conflicts
+                    .iter()
+                    .any(|c| c.command_id == "palette.open" && c.kind == ConflictKind::Exact)
+            );
+
+            let alt_ctx_err = KeymapState::rebind_global(
+                "doc.toggle_table_or_source",
+                Some("x"),
+                Some("Stage"),
+                false,
+                cx,
+            )
+            .unwrap_err();
+            let RebindError::Conflicts(alt_conflicts) = alt_ctx_err else {
+                panic!(
+                    "expected alternate-context default conflict with selection.toggle_check, got {alt_ctx_err:?}"
+                );
+            };
+            assert!(alt_conflicts.iter().any(|c| {
+                c.command_id == "selection.toggle_check"
+                    && c.context.as_deref() == Some("Stage")
+                    && c.kind == ConflictKind::Exact
+            }));
+
+            let replaced = KeymapState::rebind_global(
+                "view.toggle_sidebar",
+                Some("secondary-shift-f"),
+                None,
+                true,
+                cx,
+            )
+            .unwrap();
+            assert!(replaced.iter().any(|c| c.command_id == "search.open"));
+            assert_eq!(
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_action(&crate::keys::OpenSearch)
+                    .count(),
+                0
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn detects_conflicts_against_multiple_context_overrides(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            KeymapState::init(None, cx);
+
+            KeymapState::rebind_global(
+                "view.toggle_sidebar",
+                Some("secondary-j"),
+                Some("Explorer"),
+                false,
+                cx,
+            )
+            .unwrap();
+            KeymapState::rebind_global(
+                "view.toggle_sidebar",
+                Some("secondary-u"),
+                Some("Stage"),
+                false,
+                cx,
+            )
+            .unwrap();
+
+            let multi_ov_err = KeymapState::rebind_global(
+                "nav.go_back",
+                Some("secondary-u"),
+                Some("Stage"),
+                false,
+                cx,
+            )
+            .unwrap_err();
+            let RebindError::Conflicts(multi_ov_conflicts) = multi_ov_err else {
+                panic!(
+                    "expected conflict against second context override on view.toggle_sidebar, got {multi_ov_err:?}"
+                );
+            };
+            assert!(multi_ov_conflicts.iter().any(|c| {
+                c.command_id == "view.toggle_sidebar"
+                    && c.context.as_deref() == Some("Stage")
+                    && c.kind == ConflictKind::Exact
+            }));
+        });
     }
 }

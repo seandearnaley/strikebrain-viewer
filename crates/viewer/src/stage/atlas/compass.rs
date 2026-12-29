@@ -299,6 +299,11 @@ impl AtlasView {
         self.project_from_fit(cx);
     }
 
+    pub(crate) fn open_compass_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_atlas_mode(AtlasMode::Compass, cx);
+        self.compass.inputs[0].update(cx, |input, cx| input.focus(window, cx));
+    }
+
     pub(crate) fn clear_compass(&mut self, cx: &mut Context<Self>) {
         self.set_atlas_mode(AtlasMode::Atlas, cx);
     }
