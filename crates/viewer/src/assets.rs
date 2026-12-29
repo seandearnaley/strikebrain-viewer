@@ -42,6 +42,7 @@ icon_assets!(
         Clipboard,
         BrainCircuit,
         Crop,
+        ScanText,
         Scissors,
         Route,
         GitCompareArrows,

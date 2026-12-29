@@ -16,11 +16,13 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Copy, SelectAll},
+    menu::{ContextMenuExt as _, PopupMenuItem},
 };
 use gpui_kit::{
-    AnyElement, Bounds, Context, DevicePixels, Entity, IntoElement, MouseButton, ObjectFit, Pixels,
-    Point, PromptLevel, Role, ScrollEvent, SharedString, Size, StyledImage as _, Task,
-    TestSupportExt as _, Window, container_query, div, img, point, prelude::*, px,
+    AnyElement, Bounds, ClipboardItem, Context, DevicePixels, Entity, IntoElement, MouseButton,
+    ObjectFit, Pixels, Point, PromptLevel, Role, ScrollEvent, SharedString, Size, StyledImage as _,
+    Task, TestSupportExt as _, Window, container_query, div, img, point, prelude::*, px,
 };
 
 use crate::VisionDetail;
@@ -30,6 +32,7 @@ use crate::theme::TABULAR_FIGURES;
 use super::{
     Content, File, Stage,
     load::read_whole_picture,
+    ocr::{ImageText, TextPos, TextSelection},
     picture::{Picture, STAGE_PIXEL_BYTES, decode_whole},
     render::{following_button, path_key, select_file, unsupported},
 };
@@ -38,6 +41,14 @@ use super::{
 const ZOOM_STEP: f32 = 1.25;
 
 const FITTED_WITHIN: f32 = 0.005;
+const TEXT_HIT_PAD_PX: f32 = 4.0;
+
+#[derive(Default)]
+pub(super) struct TextOverlayState {
+    pub(super) selection: Option<TextSelection>,
+    pub(super) dragging: bool,
+    show_boxes: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Zoom {
@@ -49,6 +60,7 @@ pub(super) struct Zoom {
     crop_mode: bool,
     crop_drag: Option<(Point<Pixels>, Point<Pixels>)>,
     crop_task: Option<Task<()>>,
+    pub(super) text: TextOverlayState,
     frame: Rc<Cell<Option<Frame>>>,
 }
 
@@ -150,6 +162,16 @@ impl Zoom {
         self.crop_task = None;
     }
 
+    pub(super) fn clear_text_selection(&mut self) -> bool {
+        let had = self
+            .text
+            .selection
+            .take()
+            .is_some_and(|sel| !sel.is_empty());
+        self.text.dragging = false;
+        had
+    }
+
     fn is_fitted(&self, frame: Frame) -> bool {
         self.scale
             .is_none_or(|s| (s - frame.fit).abs() < FITTED_WITHIN)
@@ -170,6 +192,13 @@ impl Zoom {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveTextHud {
+    Unavailable,
+    Hidden,
+    Highlighted,
+}
+
 #[derive(Clone)]
 struct HudContext {
     path: Arc<Path>,
@@ -178,6 +207,7 @@ struct HudContext {
     back: Option<crate::StageView>,
     check: Option<bool>,
     following: bool,
+    live_text: LiveTextHud,
     meta: SharedString,
 }
 
@@ -298,7 +328,13 @@ impl Stage {
         file: &File,
         known_dimensions: Option<Size<DevicePixels>>,
         len: u64,
+        has_text: bool,
     ) -> HudContext {
+        let live_text = match (has_text, self.zoom.text.show_boxes) {
+            (false, _) => LiveTextHud::Unavailable,
+            (true, false) => LiveTextHud::Hidden,
+            (true, true) => LiveTextHud::Highlighted,
+        };
         HudContext {
             path: Arc::clone(&file.path),
             quick_view: self.quick_view,
@@ -306,6 +342,7 @@ impl Stage {
             back: self.asked.back,
             check: self.asked.check,
             following: self.asked.following && !self.asked.presenting,
+            live_text,
             meta: format_image_meta(known_dimensions, &file.name, len),
         }
     }
@@ -372,11 +409,13 @@ impl Stage {
         let entity = cx.entity();
         let (zoom_scale, zoom_pan, crop_drag) =
             (self.zoom.scale, self.zoom.pan, self.zoom.crop_drag);
+        let text_snap = TextRenderSnapshot::of(self);
         let frame_slot = Rc::clone(&self.zoom.frame);
         let controls = !self.asked.presenting;
         let label = file.name.clone();
         let (crop_path, crop_name) = (Arc::clone(&file.path), file.name.clone());
-        let hud_context = self.image_hud_context(file, known_dimensions, len);
+        let hud_context =
+            self.image_hud_context(file, known_dimensions, len, text_snap.text.is_some());
         viewport
             .child(container_query(move |size, window, cx| {
                 let fit = (size.width / native.width)
@@ -400,6 +439,7 @@ impl Stage {
                         dimensions,
                         viewport_bounds: Rc::clone(&viewport_bounds),
                         crop,
+                        text_cursor: text_snap.cursor,
                         path: Arc::clone(&crop_path),
                         name: crop_name.clone(),
                     },
@@ -408,8 +448,9 @@ impl Stage {
                 );
                 let marquee = crop_drag
                     .and_then(|(a, b)| render_crop_marquee(a, b, viewport_bounds.get(), cx));
+                let text_overlays = text_snap.overlays(drawn, crop != Crop::Active, cx);
                 surface
-                    .child(picture_at(origin, drawn, label, picture))
+                    .child(picture_at(origin, drawn, label, picture, text_overlays))
                     .children(marquee)
                     .when(controls && fit > 0., |el| {
                         el.child(image_hud(
@@ -431,12 +472,15 @@ impl Stage {
         geom: &SurfaceGeometry,
         window: &Window,
         entity: &Entity<Self>,
-    ) -> gpui_kit::Div {
+    ) -> impl ParentElement + Styled + IntoElement + use<> {
         let (frame, crop) = (geom.frame, geom.crop);
         let fit = frame.fit;
         let can_pan =
             geom.drawn.width > frame.viewport.width || geom.drawn.height > frame.viewport.height;
-        let down_bounds = Rc::clone(&geom.viewport_bounds);
+        let (down_bounds, down_origin, down_drawn) =
+            (Rc::clone(&geom.viewport_bounds), geom.origin, geom.drawn);
+        let (move_bounds, move_origin, move_drawn) =
+            (Rc::clone(&geom.viewport_bounds), geom.origin, geom.drawn);
         let scroll_bounds = Rc::clone(&geom.viewport_bounds);
         let up_geom = CropCommitContext {
             bounds: Rc::clone(&geom.viewport_bounds),
@@ -447,37 +491,38 @@ impl Stage {
             dimensions: geom.dimensions,
         };
         let up_out_geom = up_geom.clone();
+        let menu_stage = entity.clone();
         div()
+            .id("stage-image-surface")
             .relative()
             .size_full()
             .overflow_hidden()
             .when(crop == Crop::Active, |el| {
                 el.cursor(gpui_kit::CursorStyle::Crosshair)
             })
-            .when(crop != Crop::Active && can_pan, |el| {
+            .when(crop != Crop::Active && geom.text_cursor, |el| {
+                el.cursor(gpui_kit::CursorStyle::IBeam)
+            })
+            .when(crop != Crop::Active && !geom.text_cursor && can_pan, |el| {
                 el.cursor(gpui_kit::CursorStyle::OpenHand)
             })
             .on_mouse_down(
                 MouseButton::Left,
                 window.listener_for(
                     entity,
-                    move |stage, event: &gpui_kit::MouseDownEvent, _, cx| {
-                        let crops = stage.zoom.crop_mode || event.modifiers.shift;
-                        if crops && crop != Crop::Unavailable {
-                            stage.zoom.drag = None;
-                            stage.zoom.crop_drag = Some((event.position, event.position));
-                            cx.notify();
-                            return;
-                        }
-                        if event.click_count == 2 && fit > 0. {
-                            stage.zoom.toggle_fit_actual(
-                                frame,
-                                event.position - down_bounds.get().center(),
-                            );
-                            cx.notify();
-                            return;
-                        }
-                        stage.zoom.drag = can_pan.then_some(event.position);
+                    move |stage, event: &gpui_kit::MouseDownEvent, window, cx| {
+                        let vp = down_bounds.get();
+                        let img_bounds = Bounds::new(vp.origin + down_origin, down_drawn);
+                        stage.handle_image_mouse_down(
+                            event,
+                            frame,
+                            crop,
+                            can_pan,
+                            vp.center(),
+                            img_bounds,
+                            window,
+                            cx,
+                        );
                     },
                 ),
             )
@@ -500,13 +545,16 @@ impl Stage {
             .on_mouse_move(window.listener_for(
                 entity,
                 move |stage, event: &gpui_kit::MouseMoveEvent, _, cx| {
-                    stage.handle_image_mouse_move(event, frame, fit, cx);
+                    let img_bounds =
+                        Bounds::new(move_bounds.get().origin + move_origin, move_drawn);
+                    stage.handle_image_mouse_move(event, frame, fit, img_bounds, cx);
                 },
             ))
             .on_mouse_up(
                 MouseButton::Left,
                 window.listener_for(entity, move |stage, _, window, cx| {
                     stage.zoom.drag = None;
+                    stage.finish_text_drag(cx);
                     stage.finish_image_crop(&up_geom, window, cx);
                 }),
             )
@@ -514,9 +562,88 @@ impl Stage {
                 MouseButton::Left,
                 window.listener_for(entity, move |stage, _, window, cx| {
                     stage.zoom.drag = None;
+                    stage.finish_text_drag(cx);
                     stage.finish_image_crop(&up_out_geom, window, cx);
                 }),
             )
+            .context_menu(move |menu, _, cx| build_image_context_menu(menu, &menu_stage, cx))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pointer dispatch combines zoom frame, crop state, viewport center, and image bounds"
+    )]
+    fn handle_image_mouse_down(
+        &mut self,
+        event: &gpui_kit::MouseDownEvent,
+        frame: Frame,
+        crop: Crop,
+        can_pan: bool,
+        viewport_center: Point<Pixels>,
+        img_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let crops = self.zoom.crop_mode || event.modifiers.shift;
+        if crops && crop != Crop::Unavailable {
+            self.zoom.drag = None;
+            self.zoom.text.dragging = false;
+            self.zoom.crop_drag = Some((event.position, event.position));
+            cx.notify();
+            return;
+        }
+        if let Some(text) = self.current_image_text()
+            && let Some(pos) = hit_test_screen(&text, event.position, img_bounds)
+        {
+            window.focus(&self.focus_handle, cx);
+            self.zoom.drag = None;
+            match event.click_count {
+                1 => {
+                    self.zoom.text.selection = Some(TextSelection {
+                        anchor: pos,
+                        focus: pos,
+                    });
+                    self.zoom.text.dragging = true;
+                }
+                2 => {
+                    self.zoom.text.selection = text.word_selection(pos);
+                    self.zoom.text.dragging = false;
+                }
+                _ => {
+                    self.zoom.text.selection = text.line_selection(pos.line);
+                    self.zoom.text.dragging = false;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let cleared = self.zoom.clear_text_selection();
+        if event.click_count == 2 && frame.fit > 0. {
+            self.zoom
+                .toggle_fit_actual(frame, event.position - viewport_center);
+            cx.notify();
+            return;
+        }
+        self.zoom.drag = can_pan.then_some(event.position);
+        if cleared {
+            cx.notify();
+        }
+    }
+
+    fn finish_text_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.zoom.text.dragging {
+            return;
+        }
+        self.zoom.text.dragging = false;
+        if self
+            .zoom
+            .text
+            .selection
+            .is_some_and(TextSelection::is_empty)
+        {
+            self.zoom.text.selection = None;
+        }
+        cx.notify();
     }
 
     fn handle_image_mouse_move(
@@ -524,11 +651,25 @@ impl Stage {
         event: &gpui_kit::MouseMoveEvent,
         frame: Frame,
         fit: f32,
+        img_bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
         if event.pressed_button != Some(MouseButton::Left) {
             self.zoom.drag = None;
+            self.zoom.text.dragging = false;
             if self.zoom.crop_drag.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if self.zoom.text.dragging {
+            if let Some(text) = self.current_image_text()
+                && let Some((nx, ny)) = screen_to_norm(event.position, img_bounds)
+                && let Some(pos) = text.nearest_pos(nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0))
+                && let Some(sel) = &mut self.zoom.text.selection
+                && sel.focus != pos
+            {
+                sel.focus = pos;
                 cx.notify();
             }
             return;
@@ -605,6 +746,44 @@ struct CropCommitContext {
     dimensions: Size<DevicePixels>,
 }
 
+struct TextRenderSnapshot {
+    text: Option<Arc<ImageText>>,
+    selection: Option<TextSelection>,
+    show_boxes: bool,
+    cursor: bool,
+}
+
+impl TextRenderSnapshot {
+    fn of(stage: &Stage) -> Self {
+        let text = stage.current_image_text();
+        let cursor = text.is_some() && stage.zoom.text.dragging;
+        Self {
+            text,
+            selection: stage.zoom.text.selection,
+            show_boxes: stage.zoom.text.show_boxes,
+            cursor,
+        }
+    }
+
+    fn overlays(
+        &self,
+        drawn: Size<Pixels>,
+        interactive_cursor: bool,
+        cx: &gpui_kit::App,
+    ) -> Vec<AnyElement> {
+        self.text.as_deref().map_or_else(Vec::new, |text| {
+            render_text_overlays(
+                text,
+                drawn,
+                self.show_boxes,
+                interactive_cursor,
+                self.selection,
+                cx,
+            )
+        })
+    }
+}
+
 struct SurfaceGeometry {
     frame: Frame,
     origin: Point<Pixels>,
@@ -612,8 +791,116 @@ struct SurfaceGeometry {
     dimensions: Size<DevicePixels>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     crop: Crop,
+    text_cursor: bool,
     path: Arc<Path>,
     name: SharedString,
+}
+
+fn build_image_context_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    stage: &Entity<Stage>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::component::menu::PopupMenu {
+    let stage = stage.read(cx);
+    let Some(text) = stage.current_image_text() else {
+        return menu;
+    };
+    let has_selection = stage.selected_image_text().is_some();
+    let all_text = text.full_text();
+    menu.when(has_selection, |menu| menu.menu("Copy Text", Box::new(Copy)))
+        .menu("Select All Text", Box::new(SelectAll))
+        .item(
+            PopupMenuItem::new("Copy All Text").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(all_text.clone()));
+            }),
+        )
+}
+
+fn screen_to_norm(pos: Point<Pixels>, img_bounds: Bounds<Pixels>) -> Option<(f32, f32)> {
+    let w = img_bounds.size.width.as_f32();
+    let h = img_bounds.size.height.as_f32();
+    if w <= 1.0 || h <= 1.0 {
+        return None;
+    }
+    Some((
+        (pos.x - img_bounds.origin.x).as_f32() / w,
+        (pos.y - img_bounds.origin.y).as_f32() / h,
+    ))
+}
+
+fn hit_test_screen(
+    text: &ImageText,
+    pos: Point<Pixels>,
+    img_bounds: Bounds<Pixels>,
+) -> Option<TextPos> {
+    let (nx, ny) = screen_to_norm(pos, img_bounds)?;
+    let pad_x = (TEXT_HIT_PAD_PX / img_bounds.size.width.as_f32()).min(0.05);
+    let pad_y = (TEXT_HIT_PAD_PX / img_bounds.size.height.as_f32()).min(0.05);
+    text.hit_test(nx, ny, pad_x, pad_y)
+}
+
+fn render_text_overlays(
+    text: &ImageText,
+    drawn: Size<Pixels>,
+    show_boxes: bool,
+    interactive_cursor: bool,
+    selection: Option<TextSelection>,
+    cx: &gpui_kit::App,
+) -> Vec<AnyElement> {
+    let theme = cx.theme();
+    let primary = theme.primary;
+    let dark = theme.is_dark();
+    let mut overlays = Vec::new();
+    for (ix, line) in text.lines.iter().enumerate() {
+        if interactive_cursor {
+            let pad = px(TEXT_HIT_PAD_PX);
+            overlays.push(
+                div()
+                    .absolute()
+                    .left(drawn.width * line.rect.left - pad)
+                    .top(drawn.height * line.rect.top - pad)
+                    .w((drawn.width * line.rect.width).max(px(2.)) + pad * 2.)
+                    .h((drawn.height * line.rect.height).max(px(2.)) + pad * 2.)
+                    .cursor(gpui_kit::CursorStyle::IBeam)
+                    .into_any_element(),
+            );
+        }
+        if show_boxes {
+            overlays.push(
+                div()
+                    .id(("ocr-line", ix))
+                    .test_support()
+                    .absolute()
+                    .left(drawn.width * line.rect.left)
+                    .top(drawn.height * line.rect.top)
+                    .w((drawn.width * line.rect.width).max(px(2.)))
+                    .h((drawn.height * line.rect.height).max(px(2.)))
+                    .rounded(px(2.))
+                    .bg(primary.opacity(if dark { 0.14 } else { 0.10 }))
+                    .border_1()
+                    .border_color(primary.opacity(if dark { 0.55 } else { 0.45 }))
+                    .into_any_element(),
+            );
+        }
+    }
+    if let Some(sel) = selection.filter(|sel| !sel.is_empty()) {
+        for (ix, rect) in text.selection_rects(sel).into_iter().enumerate() {
+            overlays.push(
+                div()
+                    .id(("ocr-selection", ix))
+                    .test_support()
+                    .absolute()
+                    .left(drawn.width * rect.left)
+                    .top(drawn.height * rect.top)
+                    .w((drawn.width * rect.width).max(px(2.)))
+                    .h((drawn.height * rect.height).max(px(2.)))
+                    .rounded(px(2.))
+                    .bg(primary.opacity(if dark { 0.38 } else { 0.30 }))
+                    .into_any_element(),
+            );
+        }
+    }
+    overlays
 }
 
 fn render_crop_marquee(
@@ -712,6 +999,7 @@ fn picture_at(
     drawn: Size<Pixels>,
     label: SharedString,
     picture: impl IntoElement,
+    text_overlays: Vec<AnyElement>,
 ) -> impl IntoElement {
     div()
         .id("zoom-picture")
@@ -725,6 +1013,7 @@ fn picture_at(
         .w(drawn.width)
         .h(drawn.height)
         .child(picture)
+        .children(text_overlays)
 }
 
 fn hud_zoom_buttons(
@@ -854,15 +1143,19 @@ fn image_hud(
             .child(text)
     });
 
-    let search_btns = if info.quick_view {
+    let mut tool_btns = if info.quick_view {
         Vec::new()
     } else {
         hud_search_buttons(stage, &info.path, crop, window, cx)
     };
+    if let Some(btn) = hud_live_text_button(stage, info.live_text, window, cx) {
+        tool_btns.push(btn);
+    }
 
     let pill = h_flex()
         .id("image-hud")
         .test_support()
+        .cursor_default()
         .items_center()
         .gap_0p5()
         .px_2()
@@ -875,6 +1168,7 @@ fn image_hud(
         .border_color(theme.border)
         .shadow_md()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .children(back)
         .children(position)
         .children(
@@ -884,8 +1178,8 @@ fn image_hud(
         .when(info.following, |row| row.child(following_button(cx)))
         .when(has_nav, |row| row.child(divider()))
         .children(hud_zoom_buttons(stage, frame, scale, is_fitted, window))
-        .when(!search_btns.is_empty(), |row| {
-            row.child(divider()).children(search_btns)
+        .when(!tool_btns.is_empty(), |row| {
+            row.child(divider()).children(tool_btns)
         })
         .when(show_meta, |row| {
             row.child(divider()).child(
@@ -955,10 +1249,48 @@ fn hud_search_buttons(
             .on_click(window.listener_for(stage, move |this, _, _, cx| {
                 this.zoom.crop_mode = !this.zoom.crop_mode;
                 this.zoom.crop_drag = None;
+                this.zoom.text.dragging = false;
                 cx.notify();
             }))
     });
     std::iter::once(find_similar).chain(crop_region).collect()
+}
+
+fn hud_live_text_button(
+    stage: &Entity<Stage>,
+    mode: LiveTextHud,
+    window: &Window,
+    cx: &gpui_kit::App,
+) -> Option<Button> {
+    if mode == LiveTextHud::Unavailable {
+        return None;
+    }
+    let active = mode == LiveTextHud::Highlighted;
+    let theme = cx.theme();
+    let tip = if active {
+        "Hide Text Highlights"
+    } else {
+        "Highlight Text"
+    };
+    Some(
+        Button::new("stage-live-text")
+            .icon(Icon::new(AssetIcon::ScanText).text_color(if active {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            }))
+            .ghost()
+            .compact()
+            .small()
+            .selected(active)
+            .tooltip(tip)
+            .accessibility_label("Highlight Text")
+            .on_click(window.listener_for(stage, |this, _, window, cx| {
+                this.zoom.text.show_boxes = !this.zoom.text.show_boxes;
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            })),
+    )
 }
 
 /// Formats crisp image metadata (`3840 × 2160 · PNG · 4.2 MB`).

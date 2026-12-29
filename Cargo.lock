@@ -1195,6 +1195,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cidre"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a31df9862aee137e845dbf34e8313fa6e21924c7ce0f5ad3f5c1ae0ebb1df1a"
+dependencies = [
+ "cc",
+ "cidre-macros",
+]
+
+[[package]]
+name = "cidre-macros"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56b92320953196d3eb4f45718f278b002dc40e12bcb85604d74291e6b4fc157d"
+
+[[package]]
 name = "cipher"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2093,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "explorer"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "criterion",
  "dfdu-sys",
@@ -8487,7 +8503,7 @@ dependencies = [
 
 [[package]]
 name = "strikebrain-mermaid"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "merman",
  "roxmltree",
@@ -9692,9 +9708,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
+ "cidre",
  "cpal",
  "data-url",
  "directories",
@@ -9736,6 +9753,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "url",
+ "windows 0.62.2",
 ]
 
 [[package]]

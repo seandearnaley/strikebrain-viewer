@@ -26,6 +26,7 @@ mod inspector;
 mod keyboard;
 mod launch;
 mod layout;
+mod live_text;
 mod menus;
 mod mermaid;
 mod move_to;

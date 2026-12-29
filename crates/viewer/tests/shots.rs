@@ -25,7 +25,7 @@ use viewer::keys::{
     CheckForUpdates, MoveToTrash, RenameItem, SelectAllFiles, ToggleShowIgnored, ToggleSidebar,
 };
 use viewer::{
-    AppAssets, AppView, Launch, Owner, ScanStatus, Session, TrashBackend, UpdateOptions,
+    AppAssets, AppView, ImageOcr, Launch, Owner, ScanStatus, Session, TrashBackend, UpdateOptions,
     UpdateSettings,
 };
 
@@ -1040,6 +1040,49 @@ fn main() {
             cx.update_window(handle, |_, window, cx| window.press("right", cx))
                 .expect("next file");
         }
+
+        let live_text_dir = tempfile::tempdir().expect("live text fixture dir");
+        let live_text_root = live_text_dir.path().join("notes");
+        std::fs::create_dir_all(&live_text_root).expect("create live text folder");
+        write_live_text_poster(&live_text_root.join("poster.png"));
+        let mut cx = context();
+        let (handle, view) = open_with(
+            &mut cx,
+            Launch::Folders(vec![live_text_root]),
+            size(px(1200.), px(760.)),
+            Session {
+                image_ocr: ImageOcr::System,
+                ..Session::default()
+            },
+        );
+        let poster_row = node(&mut cx, &view, "poster.png");
+        cx.update_window(handle, |_, window, cx| window.click(poster_row, cx))
+            .expect("open live text poster");
+        cx.run_until_parked();
+        click(&mut cx, handle, "stage-live-text");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let pic = window.find("zoom-picture").bounds();
+            window.drag(
+                point(
+                    pic.origin.x + pic.size.width * 0.13,
+                    pic.origin.y + pic.size.height * 0.34,
+                ),
+                point(
+                    pic.origin.x + pic.size.width * 0.45,
+                    pic.origin.y + pic.size.height * 0.34,
+                ),
+                cx,
+            );
+        })
+        .expect("select live text");
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("stage-live-text-{suffix}"),
+        ));
 
         // The presentation: the stage alone, from the first file.
         let mut cx = context();
@@ -2442,6 +2485,68 @@ fn stage_inspector_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mu
         dir,
         &format!("stage-inspector-{suffix}"),
     ));
+}
+
+fn write_live_text_poster(path: &Path) {
+    let (w, h) = (960_u32, 600_u32);
+    let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([248, 247, 244]));
+    let ink = image::Rgb([24, 24, 27]);
+    let mut fill = |x: u32, y: u32, rw: u32, rh: u32| {
+        for dy in 0..rh {
+            for dx in 0..rw {
+                img.put_pixel(x + dx, y + dy, ink);
+            }
+        }
+    };
+    let draw_line = |text: &str, top: u32, fill: &mut dyn FnMut(u32, u32, u32, u32)| {
+        let (gh, gw, s) = (84_u32, 50_u32, 10_u32);
+        let mut x = 120_u32;
+        for ch in text.chars() {
+            match ch {
+                ' ' => {
+                    x += 38;
+                    continue;
+                }
+                'H' => {
+                    fill(x, top, s, gh);
+                    fill(x + gw - s, top, s, gh);
+                    fill(x, top + (gh - s) / 2, gw, s);
+                }
+                'E' => {
+                    fill(x, top, s, gh);
+                    fill(x, top, gw, s);
+                    fill(x, top + (gh - s) / 2, gw - 8, s);
+                    fill(x, top + gh - s, gw, s);
+                }
+                'L' => {
+                    fill(x, top, s, gh);
+                    fill(x, top + gh - s, gw, s);
+                }
+                'O' => {
+                    fill(x, top, s, gh);
+                    fill(x + gw - s, top, s, gh);
+                    fill(x, top, gw, s);
+                    fill(x, top + gh - s, gw, s);
+                }
+                'T' => {
+                    fill(x, top, gw, s);
+                    fill(x + (gw - s) / 2, top, s, gh);
+                }
+                'S' => {
+                    fill(x, top, gw, s);
+                    fill(x, top, s, gh / 2);
+                    fill(x, top + (gh - s) / 2, gw, s);
+                    fill(x + gw - s, top + gh / 2, s, gh / 2);
+                    fill(x, top + gh - s, gw, s);
+                }
+                _ => {}
+            }
+            x += gw + 16;
+        }
+    };
+    draw_line("HELLO TEST", 160, &mut fill);
+    draw_line("TEST HELLO", 320, &mut fill);
+    img.save(path).expect("write live text poster");
 }
 
 #[expect(

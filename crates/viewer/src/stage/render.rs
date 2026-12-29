@@ -656,7 +656,18 @@ impl Stage {
     }
 
     fn bind_stage_actions<E: InteractiveElement>(el: E, cx: &Context<Self>) -> E {
-        el.on_action(cx.listener(Self::next_file))
+        el.on_action(cx.listener(Self::copy_image_text))
+            .on_action(cx.listener(Self::select_all_image_text))
+            .on_action(
+                cx.listener(|this, _: &crate::keys::DismissQuickView, _, cx| {
+                    if this.quick_view && this.zoom.clear_text_selection() {
+                        cx.notify();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(cx.listener(Self::next_file))
             .on_action(cx.listener(Self::previous_file))
             .on_action(cx.listener(Self::present))
             .on_action(cx.listener(Self::leave_presentation))

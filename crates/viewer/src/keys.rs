@@ -26,7 +26,7 @@
 //! elsewhere: ⌘O, ⌘F, the sidebar's key, Back, Forward, Tab and Enter do
 //! nothing until Esc. ⌘Q still quits.
 
-use gpui_kit::component::input::{Copy, Cut, Paste, Undo};
+use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll, Undo};
 use gpui_kit::{KeyBinding, NoAction, actions};
 
 /// A key with the platform's command modifier: `secondary!("o")` is
@@ -178,6 +178,7 @@ actions!(
         /// Closes the window, which quits.
         CloseWindow,
         CloseQuickView,
+        DismissQuickView,
         OpenInFullWindow,
         /// Makes the window fullscreen, or windowed again.
         ToggleFullScreen,
@@ -504,6 +505,7 @@ fn stage_bindings() -> Vec<KeyBinding> {
     bindings.extend([
         KeyBinding::new("l", ToggleAudioLoop, Some(STAGE)),
         KeyBinding::new("m", ToggleAudioMute, Some(STAGE)),
+        KeyBinding::new(secondary!("a"), SelectAll, Some(STAGE)),
     ]);
     for find in [Some(STAGE_FIND), Some(STAGE_FIND_INPUT)] {
         bindings.extend([
@@ -564,6 +566,10 @@ fn presentation_bindings() -> Vec<KeyBinding> {
             bindings.push(KeyBinding::new("alt-cmd-v", NoAction, presentation));
         }
     }
+    bindings.extend([
+        KeyBinding::new(secondary!("c"), Copy, Some(PRESENTATION)),
+        KeyBinding::new(secondary!("a"), SelectAll, Some(PRESENTATION)),
+    ]);
     bindings
 }
 
@@ -702,7 +708,7 @@ fn quick_stage_bindings() -> Vec<KeyBinding> {
     ] {
         bindings.extend([
             KeyBinding::new("space", CloseQuickView, quick),
-            KeyBinding::new("escape", CloseQuickView, quick),
+            KeyBinding::new("escape", DismissQuickView, quick),
             KeyBinding::new("enter", OpenInFullWindow, quick),
             KeyBinding::new("up", ScrollUp, quick),
             KeyBinding::new("down", ScrollDown, quick),
@@ -717,6 +723,8 @@ fn quick_stage_bindings() -> Vec<KeyBinding> {
     bindings.extend([
         KeyBinding::new("l", ToggleAudioLoop, Some(QUICK_STAGE)),
         KeyBinding::new("m", ToggleAudioMute, Some(QUICK_STAGE)),
+        KeyBinding::new(secondary!("c"), Copy, Some(QUICK_STAGE)),
+        KeyBinding::new(secondary!("a"), SelectAll, Some(QUICK_STAGE)),
     ]);
     bindings
 }
@@ -821,7 +829,7 @@ mod tests {
     fn the_quick_window_closes_on_space_or_escape_and_opens_full_on_enter() {
         for context in [QUICK_STAGE, QUICK_STAGE_EDITOR, QUICK_STAGE_TABLE] {
             assert_bound("space", Some(context), &CloseQuickView);
-            assert_bound("escape", Some(context), &CloseQuickView);
+            assert_bound("escape", Some(context), &DismissQuickView);
             assert_bound("enter", Some(context), &OpenInFullWindow);
             assert_bound("up", Some(context), &ScrollUp);
             assert_bound("down", Some(context), &ScrollDown);
@@ -830,6 +838,9 @@ mod tests {
         }
         assert_bound("l", Some(QUICK_STAGE), &ToggleAudioLoop);
         assert_bound("m", Some(QUICK_STAGE), &ToggleAudioMute);
+        assert_bound(secondary!("c"), Some(QUICK_STAGE), &Copy);
+        assert_bound(secondary!("a"), Some(QUICK_STAGE), &SelectAll);
+        assert_bound(secondary!("a"), Some(STAGE), &SelectAll);
     }
 
     #[test]
@@ -848,6 +859,8 @@ mod tests {
             assert_bound("end", Some(context), &ScrollToBottom);
             assert_bound("escape", Some(context), &LeavePresentation);
         }
+        assert_bound(secondary!("c"), Some(PRESENTATION), &Copy);
+        assert_bound(secondary!("a"), Some(PRESENTATION), &SelectAll);
     }
 
     #[test]
