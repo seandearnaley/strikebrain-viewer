@@ -155,40 +155,85 @@ impl OcrLine {
         self.text.chars().count()
     }
 
+    fn is_rtl(&self) -> bool {
+        if let (Some(first), Some(last)) = (self.words.first(), self.words.last())
+            && self.words.len() >= 2
+        {
+            let first_cx = first.rect.left + first.rect.width * 0.5;
+            let last_cx = last.rect.left + last.rect.width * 0.5;
+            if (first_cx - last_cx).abs() > 1e-4 {
+                return first_cx > last_cx;
+            }
+        }
+        has_rtl_chars(&self.text)
+    }
+
     fn char_index_at_x(&self, x: f32) -> usize {
         let total = self.char_len();
         if total == 0 {
             return 0;
         }
+        let line_rtl = self.is_rtl();
         if self.words.is_empty() {
-            let frac = if self.rect.width > 0.0 {
+            let raw = if self.rect.width > 0.0 {
                 ((x - self.rect.left) / self.rect.width).clamp(0.0, 1.0)
             } else {
                 0.0
             };
+            let frac = if line_rtl { 1.0 - raw } else { raw };
             return round_char_offset(frac, total);
         }
-        if x <= self.words[0].rect.left {
-            return self.words[0].start;
+        if let Some(word) = self
+            .words
+            .iter()
+            .filter(|w| x >= w.rect.left && x <= w.rect.right())
+            .min_by(|a, b| {
+                let da = (a.rect.left + a.rect.width * 0.5 - x).abs();
+                let db = (b.rect.left + b.rect.width * 0.5 - x).abs();
+                da.total_cmp(&db)
+            })
+        {
+            let len = word.end.saturating_sub(word.start);
+            let raw = if word.rect.width > 0.0 {
+                ((x - word.rect.left) / word.rect.width).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let frac = if word_is_rtl(word, line_rtl) {
+                1.0 - raw
+            } else {
+                raw
+            };
+            return word.start + round_char_offset(frac, len);
         }
-        for (ix, word) in self.words.iter().enumerate() {
-            if x <= word.rect.right() {
-                let len = word.end.saturating_sub(word.start);
-                let frac = if word.rect.width > 0.0 {
-                    ((x - word.rect.left) / word.rect.width).clamp(0.0, 1.0)
+        let mut visual: Vec<&OcrWord> = self.words.iter().collect();
+        visual.sort_by(|a, b| {
+            a.rect
+                .left
+                .total_cmp(&b.rect.left)
+                .then_with(|| a.rect.right().total_cmp(&b.rect.right()))
+        });
+        if x < visual[0].rect.left {
+            return if line_rtl { total } else { 0 };
+        }
+        for pair in visual.windows(2) {
+            let (left_w, right_w) = (pair[0], pair[1]);
+            if x < right_w.rect.left {
+                let mid = f32::midpoint(left_w.rect.right(), right_w.rect.left);
+                return if x < mid {
+                    if word_is_rtl(left_w, line_rtl) {
+                        left_w.start
+                    } else {
+                        left_w.end
+                    }
+                } else if word_is_rtl(right_w, line_rtl) {
+                    right_w.end
                 } else {
-                    0.0
+                    right_w.start
                 };
-                return word.start + round_char_offset(frac, len);
-            }
-            if let Some(next) = self.words.get(ix + 1)
-                && x < next.rect.left
-            {
-                let mid = f32::midpoint(word.rect.right(), next.rect.left);
-                return if x < mid { word.end } else { next.start };
             }
         }
-        total
+        if line_rtl { 0 } else { total }
     }
 
     #[expect(
@@ -202,12 +247,22 @@ impl OcrLine {
         if start >= end {
             return None;
         }
+        let line_rtl = self.is_rtl();
+        let slice_for = |rect: NormRect, f0: f32, f1: f32, rtl: bool| {
+            if rtl {
+                rect.slice_horizontal(1.0 - f1, 1.0 - f0)
+            } else {
+                rect.slice_horizontal(f0, f1)
+            }
+        };
         if self.words.is_empty() {
             let denom = total as f32;
-            return Some(
-                self.rect
-                    .slice_horizontal(start as f32 / denom, end as f32 / denom),
-            );
+            return Some(slice_for(
+                self.rect,
+                start as f32 / denom,
+                end as f32 / denom,
+                line_rtl,
+            ));
         }
         let mut covered: Option<NormRect> = None;
         for word in &self.words {
@@ -219,17 +274,38 @@ impl OcrLine {
             let len = word.end.saturating_sub(word.start).max(1) as f32;
             let f0 = (seg_start - word.start) as f32 / len;
             let f1 = (seg_end - word.start) as f32 / len;
-            let slice = word.rect.slice_horizontal(f0, f1);
+            let slice = slice_for(word.rect, f0, f1, word_is_rtl(word, line_rtl));
             covered = Some(covered.map_or(slice, |acc| acc.union(slice)));
         }
         if covered.is_some() {
             return covered;
         }
         let denom = total.max(1) as f32;
-        Some(
-            self.rect
-                .slice_horizontal(start as f32 / denom, end as f32 / denom),
+        Some(slice_for(
+            self.rect,
+            start as f32 / denom,
+            end as f32 / denom,
+            line_rtl,
+        ))
+    }
+}
+
+fn has_rtl_chars(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
         )
+    })
+}
+
+fn word_is_rtl(word: &OcrWord, line_rtl: bool) -> bool {
+    if has_rtl_chars(&word.text) {
+        true
+    } else if word.text.chars().any(|ch| ch.is_ascii_alphabetic()) {
+        false
+    } else {
+        line_rtl
     }
 }
 
@@ -1222,5 +1298,38 @@ mod tests {
             cfg!(any(target_os = "macos", windows))
         );
         assert!(ImageOcr::Custom(Arc::new(|_| ImageText::default())).is_enabled());
+    }
+
+    #[test]
+    fn rtl_lines_hit_test_select_and_highlight_in_reading_order() {
+        let line = OcrLine::from_words(vec![
+            ("שלום".into(), NormRect::from_bounds(0.60, 0.20, 0.90, 0.30)),
+            ("עולם".into(), NormRect::from_bounds(0.10, 0.20, 0.40, 0.30)),
+        ])
+        .unwrap();
+        let text = ImageText::new(vec![line]);
+
+        let second_hit = text.hit_test(0.25, 0.25, 0.01, 0.01).unwrap();
+        let second_word = text.word_selection(second_hit).unwrap();
+        assert_eq!(text.extract_text(second_word), "עולם");
+
+        let first_hit = text.hit_test(0.75, 0.25, 0.01, 0.01).unwrap();
+        let first_word = text.word_selection(first_hit).unwrap();
+        assert_eq!(text.extract_text(first_word), "שלום");
+
+        let start = text.hit_test(0.89, 0.25, 0.01, 0.01).unwrap();
+        let mid_second = text.hit_test(0.25, 0.25, 0.01, 0.01).unwrap();
+        let partial = TextSelection {
+            anchor: start,
+            focus: mid_second,
+        };
+        assert_eq!(text.extract_text(partial), "שלום עו");
+        let rects = text.selection_rects(partial);
+        assert_eq!(rects.len(), 1);
+        assert!((rects[0].left - 0.25).abs() < 1e-4, "{:?}", rects[0]);
+        assert!((rects[0].right() - 0.90).abs() < 1e-4, "{:?}", rects[0]);
+
+        assert_eq!(text.lines[0].char_index_at_x(0.95), 0);
+        assert_eq!(text.lines[0].char_index_at_x(0.05), 9);
     }
 }
