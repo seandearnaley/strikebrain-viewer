@@ -1182,3 +1182,64 @@ Invariants: a map of another folder never shows; index changes cannot starve a b
 ### Compass
 
 Where: `stage/atlas/compass.rs`. The Atlas mode, or the Compass, Settled, Projecting or Failed. Each projection cancels the one before and lands only in its own mode and map. `stage/atlas/compass/orders.rs` walks 1,372 orders of three events from each of two starts. It leaves out the encoder, a switch of profile, another folder, real builds, and text typed in a pole. No fault was found.
+
+## Command Control Center, Keymap and MCP
+
+Code: `crates/viewer/src/commands/`, `crates/viewer/src/mcp/`.
+
+### Command Palette
+
+Where: `commands/palette.rs`, `commands/frecency.rs`, `commands/dispatch.rs`.
+
+| State | Held as |
+| --- | --- |
+| Closed | no palette dialog open |
+| Commands / QuickOpen / Shortcuts | `CommandPaletteView` with `InvocationContextSnapshot` captured before opening |
+| SubPrompt | `sub_prompt: Some(SubPrompt)` for a parameterized command |
+
+| From | Event | To |
+| --- | --- | --- |
+| Closed | `OpenCommandPalette` (`⇧⌘P` / `F1`) or `OpenQuickOpen` (`⌘P`), not presenting | Open in that mode; `needs_focus` defers focus to the search input after `Command` mounts |
+| Open | query typed or prefix (`>`, `?`, `@`, `#`) | re-ranked list via `matcher::rank_commands` + `FrecencyState` |
+| Open | `Enter` on direct command | closes dialog, restores `origin_focus`, records frecency, dispatches GPUI action or `commands::dispatch::execute` |
+| Open | `Enter` on parameterized command | SubPrompt; `needs_focus` re-focuses input |
+| SubPrompt | `Esc` with non-empty query | SubPrompt with empty query |
+| SubPrompt | `Esc` with empty query | Open (root palette); `Cancel` is intercepted before reaching `Dialog` |
+| Open | `Esc` with empty query | Closed; `origin_focus` restored |
+| any | presenting (`AppState::is_presenting`) | blocked; palette never opens over a presentation |
+
+Invariants: availability and shortcut badges reflect the pre-open `InvocationContextSnapshot` rather than the dialog's own focus path; sub-prompt choices rank by fuzzy label match before detail match; `AppView::new` never reads or writes `command-frecency.json`.
+
+### Keymap and Shortcut Recorder
+
+Where: `commands/keymap.rs`, `commands/shortcuts_dialog.rs`.
+
+| From | Event | To |
+| --- | --- | --- |
+| Default | `KeymapState::init` after `gpui_kit::init` | snapshotted `kit_base` bindings preserved (`META_KIT_BASE = 3`), viewer defaults (`2`), user overrides (`1`), presentation guards (`0`) |
+| Idle | `Rebind` / `Reset` via UI or `shortcuts.*` command | validates keystrokes/chords, checks exact and chord-prefix conflicts and `FILE-1` bare-Enter guard, updates `keymap.json` atomically, recompiles GPUI keymap, reinstalls system menus |
+| Shortcuts dialog: Browsing | click Rebind on a row | Recording (`recorder_focus` focused, capturing up to 2-keystroke chords) |
+| Recording | `Esc` or Cancel | Browsing |
+| Recording | Save / Replace | commits override, reloads rows, returns to Browsing |
+
+Invariants: calling `cx.clear_key_bindings()` during reload always replays the snapshotted GPUI Kit base bindings first so built-in `Input`, `Dialog`, and `Command` keys never vanish; newly rebound global user keys automatically receive `NoAction` shields in Presentation contexts; unreadable `keymap.json` is moved aside to `keymap.json.bak`.
+
+### Local MCP Server and Stdio Bridge
+
+Where: `mcp/http.rs`, `mcp/bridge.rs`, `mcp/processor.rs`, `mcp/stdio.rs`, `mcp/dialog.rs`.
+
+| State | Held as |
+| --- | --- |
+| Off | `McpAccessMode::Off`; no listening socket, no `mcp-instance.json`, zero title-bar pixels |
+| Live (`ReadOnly` / `UiControl` / `Full`) | `LoopbackMcpServer` bound to `127.0.0.1:0`, `0o600` `mcp-instance.json` written, bounded GPUI `pump_task` draining RPC requests onto the main thread |
+| Offline stdio (`strikebrain-viewer mcp`) | GUI closed, `--offline`, or instance unreachable; read-only queries over saved workspace roots and existing indexes |
+
+| From | Event | To |
+| --- | --- | --- |
+| Off | user enables mode in MCP Server dialog or `STRIKEBRAIN_VIEWER_MCP` | Live; title-bar `MCP` pill appears |
+| Live | mode switched between `ReadOnly`, `UiControl`, `Full` | Live; policy updates immediately and `mcp-instance.json` updates |
+| Live | mode set to `Off`, window closes, or app quits (`leave_now` / `on_app_quit`) | Off; accept loop wakes and joins, `mcp-instance.json` deleted |
+| Stdio request | valid live `mcp-instance.json` reachable | proxied to `http://127.0.0.1:<port>/mcp` with `proxy(None)` and Bearer token (re-reading instance once on 401) |
+| Stdio request | GUI closed or connection refused | handled in `offline_read_only` mode (GUI-only commands return `gui_not_running`) |
+
+Invariants: every `127.0.0.1` request rejects any `Origin` header (`403`), non-loopback `Host` (`403`), invalid/missing constant-time Bearer token (`401`), and bodies over 1 MiB (`413`); every MCP command enforces `SafetyTier` ceilings, refuses `InteractiveOnly` commands, and confines file reads and mutations strictly inside currently open workspace roots (and never trashes a top-level root).

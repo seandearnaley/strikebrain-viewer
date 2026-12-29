@@ -96,6 +96,18 @@ pub(crate) struct UndoFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct UndoId(u64);
 
+impl UndoId {
+    #[must_use]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UndoStack {
     entries: VecDeque<(UndoId, UndoEntry)>,

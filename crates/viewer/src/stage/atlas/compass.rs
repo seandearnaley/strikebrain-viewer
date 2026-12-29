@@ -272,6 +272,37 @@ impl AtlasView {
         self.project_from_fit(cx);
     }
 
+    pub(crate) fn set_compass_axes(
+        &mut self,
+        x_neg: &str,
+        x_pos: &str,
+        y_neg: Option<&str>,
+        y_pos: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compass.active_preset = None;
+        self.compass.pinned_vectors = [None, None, None, None];
+        let values = [
+            x_neg,
+            x_pos,
+            y_neg.unwrap_or("minimal"),
+            y_pos.unwrap_or("detailed"),
+        ];
+        for (ix, val) in values.into_iter().enumerate() {
+            self.compass.labels[ix] = val.to_owned().into();
+            self.compass.inputs[ix].update(cx, |input, cx| {
+                input.set_value(val.to_owned(), window, cx);
+            });
+        }
+        self.compass.mode = AtlasMode::Compass;
+        self.project_from_fit(cx);
+    }
+
+    pub(crate) fn clear_compass(&mut self, cx: &mut Context<Self>) {
+        self.set_atlas_mode(AtlasMode::Atlas, cx);
+    }
+
     /// Projects on new axes, with the whole map in view: where the camera
     /// was looking means nothing on them.
     fn project_from_fit(&mut self, cx: &mut Context<Self>) {

@@ -109,6 +109,7 @@ impl AppView {
     fn leave_now(&mut self, exit: Exit, cx: &mut Context<Self>) {
         self.leaving = match exit {
             Exit::Quit => {
+                self.stop_mcp();
                 cx.quit();
                 Leaving::Quitting
             }

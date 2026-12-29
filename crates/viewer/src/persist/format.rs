@@ -51,6 +51,14 @@ fn checks_updates() -> bool {
     true
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes a reference to the field"
+)]
+const fn is_mcp_off(mode: &crate::McpAccessMode) -> bool {
+    mode.is_off()
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct StateFile {
@@ -98,6 +106,11 @@ struct StateFile {
     concepts: Vec<ConceptFile>,
     #[serde(deserialize_with = "enum_or_default")]
     welcome_tips: WelcomeTips,
+    #[serde(
+        deserialize_with = "enum_or_default",
+        skip_serializing_if = "is_mcp_off"
+    )]
+    mcp_mode: crate::McpAccessMode,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -301,6 +314,7 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         smart_views: encode_smart_views(&saved.smart_views),
         concepts: encode_concepts(&saved.concepts),
         welcome_tips: saved.welcome_tips,
+        mcp_mode: saved.mcp_mode,
     };
     serde_json::to_vec_pretty(&file).map_err(io::Error::other)
 }
@@ -474,6 +488,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         concepts: decode_concepts(file.concepts),
         folder_index_policies,
         welcome_tips: file.welcome_tips,
+        mcp_mode: file.mcp_mode,
     })
 }
 

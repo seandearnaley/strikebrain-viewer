@@ -9715,6 +9715,7 @@ dependencies = [
  "rusqlite",
  "rust_h264",
  "rustls",
+ "schemars",
  "semver",
  "serde",
  "serde_json",

@@ -817,14 +817,27 @@ fn more_is_on_the_bar_with_nothing_open_where_there_is_no_menu_bar(cx: &mut Test
         })
         .unwrap();
     if cfg!(target_os = "macos") {
-        assert_eq!(names, ["Search…", "Index Settings…", "Appearance"]);
+        assert_eq!(
+            names,
+            [
+                "Command Palette…",
+                "Search…",
+                "Index Settings…",
+                "Appearance",
+                "Keyboard Shortcuts…",
+                "MCP Server…"
+            ]
+        );
     } else {
         assert_eq!(
             names,
             [
+                "Command Palette…",
                 "Search…",
                 "Index Settings…",
                 "Appearance",
+                "Keyboard Shortcuts…",
+                "MCP Server…",
                 "Check for Updates…",
                 "Check Automatically"
             ]
@@ -1063,6 +1076,7 @@ fn more_ends_with_the_update_commands_where_there_is_no_menu_bar(cx: &mut TestAp
         .filter_map(|(label, _)| label.as_deref())
         .collect();
     let explorers = [
+        "Command Palette…",
         "Search…",
         "Index Settings…",
         "Expand All",
@@ -1072,6 +1086,8 @@ fn more_ends_with_the_update_commands_where_there_is_no_menu_bar(cx: &mut TestAp
         "Select All",
         "Deselect All",
         "Appearance",
+        "Keyboard Shortcuts…",
+        "MCP Server…",
     ];
     if cfg!(target_os = "macos") {
         // The app menu has them.

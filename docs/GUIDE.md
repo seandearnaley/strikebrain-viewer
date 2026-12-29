@@ -10,6 +10,7 @@ How Strikebrain Viewer works, in detail. The [README](../README.md) says what it
 - [Storage](#storage)
 - [Organize](#organize)
 - [Inspect and compare](#inspect-and-compare)
+- [Command Palette, shortcuts and MCP](#command-palette-shortcuts-and-mcp)
 - [File formats](#file-formats)
 - [Keys](#keys)
 - [Where the app keeps its data](#where-the-app-keeps-its-data)
@@ -129,6 +130,13 @@ The app never edits what is inside your files, and never writes its own files in
 
 **Compare Selected** (⇧⌘D) puts two to four checked files side by side. Images zoom and pan together; audio switches between takes.
 
+## Command Palette, shortcuts and MCP
+
+- **Command Palette** (⇧⌘P or F1): fuzzy-search and run any command, with in-place sub-prompts for layout, appearance, sort, filter, Smart Views and Concepts. Type `?` to search by shortcut, or `>` to return to commands.
+- **Quick Open** (⌘P): jump straight to any file in your open folders, or prefix `@` for Smart Views and `#` for Personal Concepts.
+- **Keyboard Shortcuts** (⌘/, or View > Keyboard Shortcuts…): inspect, filter, record (including two-key chords), unbind or reset shortcuts with live conflict checks. Overrides save to `keymap.json` in your settings folder (`STRIKEBRAIN_VIEWER_KEYMAP=<file>` overrides it).
+- **MCP Server** (View > MCP Server…, off by default): expose Strikebrain Viewer's indexes and controls to local AI agents over the Model Context Protocol. Choose **Read-Only**, **UI Control**, or **UI + Organize** (reversible file operations with dry-run and Undo), then copy the stdio client configuration (`strikebrain-viewer mcp`). When the window is closed, `strikebrain-viewer mcp` degrades to offline read-only index mode.
+
 ## File formats
 
 **Audio** (WAV, AIFF, FLAC, MP3, Ogg Vorbis and Opus, M4A with AAC or ALAC) shows as waveforms you can audition by pointing at them, and opens in a player with scrubbing, looping, and any tempo, key and loop markers the file carries.
@@ -155,6 +163,9 @@ On Windows and Linux, read Ctrl for ⌘ and Alt for ⌥, except where a row says
 
 | Key | Does | Windows and Linux |
 | --- | --- | --- |
+| ⇧⌘P or F1 | Command Palette | Ctrl+Shift+P or F1 |
+| ⌘P | Quick Open (files, Smart Views, Concepts) | Ctrl+P |
+| ⌘/ | Keyboard Shortcuts | Ctrl+/ |
 | ⌘K or ⇧⌘F | Search | |
 | ⌘F | Find in the open text file or table, otherwise filter the sidebar | |
 | ⌥⌘F | Filter the sidebar | |
@@ -206,4 +217,4 @@ In the player, **L** loops and **M** mutes. In Storage, Backspace or ⌘↑ (Alt
 
 The app remembers your folders and what was open and checked in them, the filter, sort and scroll, the file or view on the stage, and the window. On macOS that is in `~/Library/Application Support/ai.brainstrike.viewer/state.json`; elsewhere it is in the system's folder for application settings. Set `STRIKEBRAIN_VIEWER_STATE=<file>` to keep a trial run's state apart from yours.
 
-The search index and the models stay in the app's local data folder. Index Settings shows them and can remove them.
+The search index and the models stay in the app's local data folder. Index Settings shows them and can remove them. Custom keyboard shortcuts live beside `state.json` in `keymap.json` (`STRIKEBRAIN_VIEWER_KEYMAP=<file>`), command palette frecency lives in `command-frecency.json`, and an active local MCP server writes its ephemeral `0o600` loopback port and token to `mcp-instance.json` (`STRIKEBRAIN_VIEWER_MCP` and `STRIKEBRAIN_VIEWER_MCP_INSTANCE` override policy and path).

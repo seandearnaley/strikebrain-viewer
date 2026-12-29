@@ -146,6 +146,68 @@ impl Render for RenameDialogView {
 }
 
 impl AppView {
+    pub(crate) fn enqueue_programmatic_trash(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_trash(paths, window, cx);
+    }
+
+    pub(crate) fn enqueue_programmatic_transfer(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        policy: ConflictPolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_file_op(
+            QueuedFileOp::Transfer {
+                sources,
+                dest_dir,
+                is_move,
+                policy,
+                clear_clipboard: None,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn enqueue_programmatic_rename(
+        &mut self,
+        path: PathBuf,
+        new_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.execute_rename(path, new_name, window, cx);
+    }
+
+    pub(crate) fn enqueue_programmatic_undo(
+        &mut self,
+        id: Option<UndoId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_file_undo(id, window, cx);
+    }
+
+    pub(crate) fn push_agent_notice(message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let note = Notification::new()
+            .id::<FileOpToast>()
+            .placement(Anchor::BottomRight)
+            .ml_auto()
+            .w(px(300.))
+            .py_2()
+            .px_3()
+            .message(message);
+        window.push_notification(note, cx);
+    }
+
     pub(super) fn bind_file_op_actions<E: InteractiveElement>(el: E, cx: &Context<Self>) -> E {
         el.on_action(cx.listener(Self::action_file_copy))
             .on_action(cx.listener(Self::action_file_cut))

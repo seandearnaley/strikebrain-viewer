@@ -174,6 +174,10 @@ pub fn open_main_window(
         concepts: saved.concepts,
         folder_index_policies: saved.folder_index_policies,
         welcome_tips: saved.welcome_tips,
+        mcp_mode: crate::McpAccessMode::from_env().unwrap_or(saved.mcp_mode),
+        mcp_instance_path: store
+            .as_ref()
+            .and_then(|_| crate::mcp::http::default_instance_path()),
         store,
         watch,
         audio_output: AudioOutput::System,

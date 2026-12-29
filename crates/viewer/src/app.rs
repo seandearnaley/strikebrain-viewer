@@ -44,10 +44,11 @@ use crate::keys::{
     AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
     CompareSelected, CopyPath, DeselectAll, ExpandAll, FindInFile, FocusExplorer, FocusFilter,
     FocusSidebarFilter, FolderAtlasView, FolderGalleryView, FolderListView, FolderStorageView,
-    GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane, OpenSearch,
-    PreviousPane, Refresh, Reveal, SelectAllFiles, SelectFile, ShowUpdate, StartPresenting,
-    ToggleCheckAutomatically, ToggleFollowFolder, ToggleFullScreen, ToggleInspector, ToggleRelated,
-    ToggleShowIgnored, ToggleSidebar, ToggleWelcomeTips, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    GoBack, GoForward, InstallUpdate, ManageContentSearch, Minimize, NextPane, OpenCommandPalette,
+    OpenKeyboardShortcuts, OpenMcpControlCenter, OpenQuickOpen, OpenSearch, PreviousPane, Refresh,
+    Reveal, SelectAllFiles, SelectFile, ShowUpdate, StartPresenting, ToggleCheckAutomatically,
+    ToggleFollowFolder, ToggleFullScreen, ToggleInspector, ToggleRelated, ToggleShowIgnored,
+    ToggleSidebar, ToggleWelcomeTips, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::menus::{self, MenuBar};
 use crate::persist::{SavedView, SavedWindow, Snapshot, StateStore};
@@ -115,6 +116,8 @@ pub struct Session {
     pub concepts: Vec<crate::persist::SavedConcept>,
     pub folder_index_policies: std::collections::BTreeMap<PathBuf, crate::FolderIndexPolicy>,
     pub welcome_tips: crate::WelcomeTips,
+    pub mcp_mode: crate::McpAccessMode,
+    pub mcp_instance_path: Option<PathBuf>,
     /// Where to save. `None` saves nothing.
     pub store: Option<StateStore>,
     /// Rescan a folder when it changes on disk.
@@ -237,6 +240,7 @@ pub struct AppView {
     file_op_running: bool,
     pending_file_ops: std::collections::VecDeque<file_ops::QueuedFileOp>,
     leaving: file_ops::leave::Leaving,
+    mcp: crate::mcp::McpHost,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -322,6 +326,8 @@ impl AppView {
             window.focus(&explorer.focus_handle(cx), cx);
         }
 
+        let mcp_mode = session.mcp_mode;
+        let mcp_instance_path = session.mcp_instance_path.take();
         let mut view = Self {
             state: app_state,
             explorer,
@@ -351,8 +357,12 @@ impl AppView {
             file_op_running: false,
             pending_file_ops: std::collections::VecDeque::new(),
             leaving: file_ops::leave::Leaving::default(),
+            mcp: crate::mcp::McpHost::new(mcp_instance_path),
             _subscriptions: subscriptions,
         };
+        if mcp_mode != crate::McpAccessMode::Off {
+            view.mcp.set_mode(mcp_mode, window, cx);
+        }
         view.window = Some(view.place(window, cx));
         view.sync_title(window, cx);
         view.sync_menus(cx);
@@ -442,6 +452,7 @@ impl AppView {
             }),
             cx.on_focus_lost(window, Self::recover_focus),
             cx.on_app_quit(|this, cx| {
+                this.mcp.stop();
                 let saved = this.save(cx);
                 async move {
                     if let Some(saved) = saved {
@@ -502,6 +513,149 @@ impl AppView {
     #[cfg(test)]
     pub(crate) fn stage(&self) -> &Entity<Stage> {
         &self.stage
+    }
+
+    pub(crate) fn explorer_entity(&self) -> &Entity<ExplorerPanel> {
+        &self.explorer
+    }
+
+    pub(crate) fn stage_entity(&self) -> &Entity<Stage> {
+        &self.stage
+    }
+
+    #[must_use]
+    pub fn mcp_mode(&self) -> crate::McpAccessMode {
+        self.mcp.mode()
+    }
+
+    #[must_use]
+    pub fn mcp_port(&self) -> Option<u16> {
+        self.mcp.port()
+    }
+
+    pub(crate) fn mcp_host(&self) -> &crate::mcp::McpHost {
+        &self.mcp
+    }
+
+    pub fn set_mcp_mode(
+        &mut self,
+        mode: crate::McpAccessMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp.set_mode(mode, window, cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn stop_mcp(&mut self) {
+        self.mcp.stop();
+    }
+
+    pub(crate) fn mcp_status_json(&self, _cx: &App) -> serde_json::Value {
+        self.mcp.status_json()
+    }
+
+    pub(crate) fn record_mcp_audit(
+        &mut self,
+        method: &str,
+        target: &str,
+        ok: bool,
+        detail: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp.record_audit(method, target, ok, detail);
+        cx.notify();
+    }
+
+    pub(crate) fn set_appearance_pref(
+        &mut self,
+        appearance: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_appearance(appearance, window, cx);
+    }
+
+    pub(crate) fn focus_pane_by_arg(
+        &mut self,
+        pane: crate::commands::params::PaneArg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::commands::params::PaneArg;
+        match pane {
+            PaneArg::Filter => {
+                self.show_explorer(window, cx);
+                self.focus_pane(Pane::Filter, window, cx);
+            }
+            PaneArg::Tree => {
+                self.show_explorer(window, cx);
+                self.focus_pane(Pane::Tree, window, cx);
+            }
+            PaneArg::Stage => self.focus_pane(Pane::Stage, window, cx),
+        }
+    }
+
+    pub(crate) fn sync_menus_now(&mut self, cx: &mut Context<Self>) {
+        menus::install(self.menu_bar, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_command_palette(
+        &mut self,
+        mode: crate::commands::palette::PaletteMode,
+        initial_query: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.presenting {
+            return;
+        }
+        let app_weak = cx.weak_entity();
+        let exec_app = app_weak.clone();
+        let state = self.state.clone();
+        crate::commands::palette::open(
+            app_weak,
+            state,
+            mode,
+            initial_query,
+            move |cmd_id, params, window, cx| {
+                let _alive = exec_app.update(cx, |app, cx| {
+                    let _res = crate::commands::dispatch::execute(
+                        app,
+                        cmd_id,
+                        params,
+                        crate::commands::dispatch::CommandCaller::Ui,
+                        window,
+                        cx,
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_shortcuts_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.presenting {
+            return;
+        }
+        let app_weak = cx.weak_entity();
+        crate::commands::shortcuts_dialog::open(
+            move |cx| {
+                let _alive = app_weak.update(cx, Self::sync_menus_now);
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_mcp_control_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.presenting {
+            return;
+        }
+        crate::mcp::dialog::open(cx.weak_entity(), window, cx);
     }
 
     /// What the stage holds and how often it has rendered: a probe that
@@ -856,6 +1010,7 @@ impl AppView {
             concepts: self.state.read(cx).concepts().to_vec(),
             folder_index_policies: self.explorer.read(cx).folder_index_policies(),
             welcome_tips: self.state.read(cx).welcome_tips(),
+            mcp_mode: self.mcp.mode(),
         };
         let ticket = store.ticket();
         Some(cx.background_spawn(async move {
@@ -1282,6 +1437,48 @@ impl AppView {
             }
         }
     }
+    fn bind_workspace_actions(root: gpui_kit::Div, cx: &Context<Self>) -> gpui_kit::Div {
+        root.on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::focus_sidebar_filter))
+            .on_action(cx.listener(Self::find_in_file))
+            .on_action(cx.listener(Self::open_search))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_command_palette(
+                    crate::commands::palette::PaletteMode::Commands,
+                    None,
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuickOpen, window, cx| {
+                this.open_command_palette(
+                    crate::commands::palette::PaletteMode::QuickOpen,
+                    None,
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &OpenKeyboardShortcuts, window, cx| {
+                this.open_shortcuts_manager(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenMcpControlCenter, window, cx| {
+                this.open_mcp_control_center(window, cx);
+            }))
+            .on_action(cx.listener(Self::manage_search))
+            .on_action(cx.listener(Self::add_folder_picker))
+            .on_action(cx.listener(Self::expand_all))
+            .on_action(cx.listener(Self::collapse_all))
+            .on_action(cx.listener(Self::select_all_files))
+            .on_action(cx.listener(Self::deselect_all))
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::toggle_related))
+            .on_action(cx.listener(Self::toggle_inspector))
+            .on_action(cx.listener(Self::compare_selected))
+            .on_action(cx.listener(Self::go_back))
+            .on_action(cx.listener(Self::go_forward))
+            .map(|el| Self::bind_file_op_actions(el, cx))
+    }
+
     fn render_panes(&self) -> gpui_kit::Div {
         if self.explorer_hidden {
             // The stage alone below the bar, as the presentation lays it
@@ -1396,6 +1593,7 @@ impl Render for AppView {
             (!self.explorer_hidden).then(|| px(self.explorer_width(cx))),
             self.appearance,
             self.updater.as_ref().map(|updater| updater.read(cx)),
+            self.mcp.mode(),
             window,
             cx,
         );
@@ -1404,7 +1602,8 @@ impl Render for AppView {
         // the Dock icon do, even after a key press (`STR-56`) or over the
         // selection bar (`STR-61`).
         let drop_overlay = self.render_drop_overlay(cx);
-        root.on_drag_move::<ExternalPaths>(cx.listener(Self::external_drag_move))
+        let root = root
+            .on_drag_move::<ExternalPaths>(cx.listener(Self::external_drag_move))
             .on_file_drop_exit(cx.listener(Self::external_drag_exit))
             .capture_any_mouse_up(cx.listener(Self::external_drag_drop))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::external_drag_drop))
@@ -1412,24 +1611,8 @@ impl Render for AppView {
                 this.external_drag = None;
                 this.explorer.update(cx, ExplorerPanel::clear_external_drop);
                 this.open_paths(dropped.paths().to_vec(), cx);
-            }))
-            .on_action(cx.listener(Self::focus_filter))
-            .on_action(cx.listener(Self::focus_sidebar_filter))
-            .on_action(cx.listener(Self::find_in_file))
-            .on_action(cx.listener(Self::open_search))
-            .on_action(cx.listener(Self::manage_search))
-            .on_action(cx.listener(Self::add_folder_picker))
-            .on_action(cx.listener(Self::expand_all))
-            .on_action(cx.listener(Self::collapse_all))
-            .on_action(cx.listener(Self::select_all_files))
-            .on_action(cx.listener(Self::deselect_all))
-            .on_action(cx.listener(Self::toggle_sidebar))
-            .on_action(cx.listener(Self::toggle_related))
-            .on_action(cx.listener(Self::toggle_inspector))
-            .on_action(cx.listener(Self::compare_selected))
-            .on_action(cx.listener(Self::go_back))
-            .on_action(cx.listener(Self::go_forward))
-            .map(|el| Self::bind_file_op_actions(el, cx))
+            }));
+        Self::bind_workspace_actions(root, cx)
             // The mouse's back and forward buttons, anywhere over the window.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),

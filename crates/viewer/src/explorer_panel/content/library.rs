@@ -1326,11 +1326,7 @@ impl ExplorerPanel {
     }
 
     /// Queues the owning root folder of `path` for an immediate re-index pass.
-    pub(in crate::explorer_panel) fn reindex_folder(
-        &mut self,
-        path: &Path,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn reindex_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(root) = self.index_owner(path, cx) else {
             return;
         };
@@ -1781,6 +1777,12 @@ impl ExplorerPanel {
         }
         self.state.update(cx, |_, cx| cx.notify()); // Persist the preference with the existing session.
         cx.notify();
+    }
+
+    pub(crate) fn toggle_automatic_indexing(&mut self, cx: &mut Context<Self>) -> bool {
+        let next_automatic = self.indexing_paused();
+        self.set_automatic(next_automatic, cx);
+        next_automatic
     }
 }
 

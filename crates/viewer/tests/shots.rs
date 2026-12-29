@@ -1934,6 +1934,7 @@ fn main() {
         move_to_shots(&dir, mode, suffix, &mut written);
         stage_compare_shots(&dir, mode, suffix, &mut written);
         stage_inspector_shots(&dir, mode, suffix, &mut written);
+        command_center_shots(&dir, mode, suffix, &mut written);
     }
 
     for path in written {
@@ -2441,6 +2442,87 @@ fn stage_inspector_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mu
         mode,
         dir,
         &format!("stage-inspector-{suffix}"),
+    ));
+}
+
+fn command_center_shots(dir: &Path, mode: ThemeMode, suffix: &str, written: &mut Vec<PathBuf>) {
+    use gpui_kit::Action as _;
+    let (_tmp, root) = folder(
+        "studio",
+        &[("notes.md", "# Notes"), ("main.rs", "fn main() {}")],
+    );
+    let root = explorer::canonical(&root).expect("studio exists");
+    let inst_dir = tempfile::tempdir().expect("temp dir");
+
+    let mut cx = context();
+    let (handle, _) = open_with(
+        &mut cx,
+        Launch::Folders(vec![root.clone()]),
+        size(px(1100.), px(720.)),
+        Session {
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::OpenCommandPalette.boxed_clone(), cx);
+    })
+    .expect("open command palette");
+    cx.run_until_parked();
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("command-palette-{suffix}"),
+    ));
+
+    let mut cx = context();
+    let (handle, _) = open_with(
+        &mut cx,
+        Launch::Folders(vec![root.clone()]),
+        size(px(1100.), px(720.)),
+        Session {
+            indexing_paused: true,
+            ..Session::default()
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::OpenKeyboardShortcuts.boxed_clone(), cx);
+    })
+    .expect("open keyboard shortcuts");
+    cx.run_until_parked();
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("keyboard-shortcuts-{suffix}"),
+    ));
+
+    let mut cx = context();
+    let (handle, _) = open_with(
+        &mut cx,
+        Launch::Folders(vec![root]),
+        size(px(1100.), px(720.)),
+        Session {
+            indexing_paused: true,
+            mcp_mode: viewer::McpAccessMode::UiControl,
+            mcp_instance_path: Some(inst_dir.path().join("mcp-instance.json")),
+            ..Session::default()
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(viewer::keys::OpenMcpControlCenter.boxed_clone(), cx);
+    })
+    .expect("open mcp server");
+    cx.run_until_parked();
+    written.push(save(
+        &mut cx,
+        handle,
+        mode,
+        dir,
+        &format!("mcp-server-{suffix}"),
     ));
 }
 

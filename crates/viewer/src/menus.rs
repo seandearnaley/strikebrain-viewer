@@ -18,10 +18,10 @@ use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
     CloseWindow, CompareSelected, CopyPath, FindInFile, FocusSidebarFilter, FolderAtlasView,
     FolderGalleryView, FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers,
-    Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, Quit, Refresh, RenameItem, Reveal,
-    SelectFile, ShowAll, StartPresenting, ToggleCheckAutomatically, ToggleFollowFolder,
-    ToggleInspector, ToggleRelated, ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut,
-    ZoomReset,
+    Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, OpenCommandPalette, OpenKeyboardShortcuts,
+    OpenMcpControlCenter, Quit, Refresh, RenameItem, Reveal, SelectFile, ShowAll, StartPresenting,
+    ToggleCheckAutomatically, ToggleFollowFolder, ToggleInspector, ToggleRelated,
+    ToggleShowIgnored, ToggleSidebar, Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::Appearance;
 use crate::update::UpdateEvent;
@@ -127,53 +127,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::action("Find in File…", FindInFile),
             MenuItem::action("Filter Sidebar…", FocusSidebarFilter),
         ]),
-        Menu::new("View").items([
-            MenuItem::action(
-                if bar.explorer_hidden {
-                    "Show Sidebar"
-                } else {
-                    "Hide Sidebar"
-                },
-                ToggleSidebar,
-            ),
-            MenuItem::separator(),
-            MenuItem::action("Search…", crate::keys::OpenSearch),
-            MenuItem::action("Index Settings…", crate::keys::ManageContentSearch),
-            MenuItem::separator(),
-            MenuItem::action("Present", StartPresenting),
-            MenuItem::action("Compare Selected", CompareSelected),
-            MenuItem::action("Inspector", ToggleInspector).checked(bar.panels.inspector),
-            MenuItem::action("Related", ToggleRelated).checked(bar.panels.related),
-            MenuItem::separator(),
-            MenuItem::action("Zoom In", ZoomIn),
-            MenuItem::action("Zoom Out", ZoomOut),
-            MenuItem::action("Zoom to Fit", ZoomReset),
-            MenuItem::separator(),
-            MenuItem::action("Show Ignored", ToggleShowIgnored).checked(bar.shows_ignored),
-            MenuItem::action("Follow Folder", ToggleFollowFolder)
-                .checked(bar.following_folder == FollowMenu::Active),
-            MenuItem::action("Refresh", Refresh),
-            MenuItem::separator(),
-            MenuItem::action("As Gallery", FolderGalleryView)
-                .checked(bar.folder_layout == crate::FolderLayout::Gallery),
-            MenuItem::action("As List", FolderListView)
-                .checked(bar.folder_layout == crate::FolderLayout::List),
-            MenuItem::action("As Storage", FolderStorageView)
-                .checked(bar.folder_layout == crate::FolderLayout::Storage),
-            MenuItem::action("As Atlas", FolderAtlasView)
-                .checked(bar.folder_layout == crate::FolderLayout::Atlas),
-            MenuItem::separator(),
-            MenuItem::submenu(
-                Menu::new("Appearance").items([
-                    MenuItem::action("System", AppearanceSystem)
-                        .checked(bar.appearance == Appearance::System),
-                    MenuItem::action("Light", AppearanceLight)
-                        .checked(bar.appearance == Appearance::Light),
-                    MenuItem::action("Dark", AppearanceDark)
-                        .checked(bar.appearance == Appearance::Dark),
-                ]),
-            ),
-        ]),
+        view_menu(bar),
         Menu::new("Go").items([
             MenuItem::action("Back", GoBack),
             MenuItem::action("Forward", GoForward),
@@ -183,6 +137,60 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::action("Zoom", Zoom),
         ]),
     ]);
+}
+
+fn view_menu(bar: MenuBar) -> Menu {
+    Menu::new("View").items([
+        MenuItem::action(
+            if bar.explorer_hidden {
+                "Show Sidebar"
+            } else {
+                "Hide Sidebar"
+            },
+            ToggleSidebar,
+        ),
+        MenuItem::separator(),
+        MenuItem::action("Command Palette…", OpenCommandPalette),
+        MenuItem::action("Search…", crate::keys::OpenSearch),
+        MenuItem::action("Index Settings…", crate::keys::ManageContentSearch),
+        MenuItem::separator(),
+        MenuItem::action("Present", StartPresenting),
+        MenuItem::action("Compare Selected", CompareSelected),
+        MenuItem::action("Inspector", ToggleInspector).checked(bar.panels.inspector),
+        MenuItem::action("Related", ToggleRelated).checked(bar.panels.related),
+        MenuItem::separator(),
+        MenuItem::action("Zoom In", ZoomIn),
+        MenuItem::action("Zoom Out", ZoomOut),
+        MenuItem::action("Zoom to Fit", ZoomReset),
+        MenuItem::separator(),
+        MenuItem::action("Show Ignored", ToggleShowIgnored).checked(bar.shows_ignored),
+        MenuItem::action("Follow Folder", ToggleFollowFolder)
+            .checked(bar.following_folder == FollowMenu::Active),
+        MenuItem::action("Refresh", Refresh),
+        MenuItem::separator(),
+        MenuItem::action("As Gallery", FolderGalleryView)
+            .checked(bar.folder_layout == crate::FolderLayout::Gallery),
+        MenuItem::action("As List", FolderListView)
+            .checked(bar.folder_layout == crate::FolderLayout::List),
+        MenuItem::action("As Storage", FolderStorageView)
+            .checked(bar.folder_layout == crate::FolderLayout::Storage),
+        MenuItem::action("As Atlas", FolderAtlasView)
+            .checked(bar.folder_layout == crate::FolderLayout::Atlas),
+        MenuItem::separator(),
+        MenuItem::submenu(
+            Menu::new("Appearance").items([
+                MenuItem::action("System", AppearanceSystem)
+                    .checked(bar.appearance == Appearance::System),
+                MenuItem::action("Light", AppearanceLight)
+                    .checked(bar.appearance == Appearance::Light),
+                MenuItem::action("Dark", AppearanceDark)
+                    .checked(bar.appearance == Appearance::Dark),
+            ]),
+        ),
+        MenuItem::separator(),
+        MenuItem::action("Keyboard Shortcuts…", OpenKeyboardShortcuts),
+        MenuItem::action("MCP Server…", OpenMcpControlCenter),
+    ])
 }
 
 /// About: the application's name and version, in the system's alert.
@@ -330,6 +338,7 @@ mod tests {
             [
                 "Hide Sidebar",
                 "-",
+                "Command Palette…",
                 "Search…",
                 "Index Settings…",
                 "-",
@@ -351,7 +360,10 @@ mod tests {
                 "As Storage",
                 "As Atlas",
                 "-",
-                "Appearance"
+                "Appearance",
+                "-",
+                "Keyboard Shortcuts…",
+                "MCP Server…"
             ]
         );
         assert_eq!(items(4), ["Back", "Forward"]);

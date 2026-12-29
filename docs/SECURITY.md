@@ -52,6 +52,12 @@ Minimize external binaries (see [PRODUCT.md](PRODUCT.md)). Every subprocess the 
   - Bind strictly to `127.0.0.1` on an ephemeral port — never `0.0.0.0` or a LAN interface.
   - Authenticate every request with a per-process ephemeral key written via `create_new(true)` with `0o600` permissions on Unix (never passed as a CLI argument visible to `ps`).
   - Disable HTTP proxies (`proxy(None)`) on loopback clients so environment proxies can never divert local embeddings traffic.
+- **Authenticated loopback for the local MCP server:**
+  - Off by default; opt-in via the MCP Server dialog or `STRIKEBRAIN_VIEWER_MCP` with four explicit tiers (`Off`, `Read-Only`, `UI Control`, `UI + Organize`).
+  - Bind strictly to `127.0.0.1` on an ephemeral port and write the 256-bit bearer token to `mcp-instance.json` using `create_new(true)` with `0o600` permissions on Unix; remove the file cleanly on shutdown or app quit.
+  - Reject any request carrying a browser `Origin` header (`403`) or a non-loopback `Host` header (`403`) to prevent DNS rebinding and cross-site request forgery from web pages; verify Bearer tokens in constant time (`401` on mismatch) and cap request bodies at 1 MiB (`413`).
+  - Disable HTTP proxies (`proxy(None)`) in the `strikebrain-viewer mcp` stdio bridge so local proxy variables cannot intercept loopback traffic.
+  - Enforce workspace containment on every read and mutation (`validate_workspace_path` confined to currently open/indexed roots), reject `InteractiveOnly` commands (such as opening arbitrary host folders or installing updates) via MCP, refuse trashing or moving top-level workspace roots, and surface visible notifications for agent file operations.
 
 - **PDF pages are drawn in a separate process:** The app starts its own program (`--draw-pdf-pages`) and never decodes a PDF in its own process.
   - Run the program that is already running, never one found by name or through `PATH`.
