@@ -207,6 +207,7 @@ mod tests {
                 QueuedFileOp::Rename {
                     path: path.clone(),
                     new_name: "b.txt".to_owned(),
+                    enforce_workspace: false,
                 },
             ),
             (
@@ -214,6 +215,7 @@ mod tests {
                 QueuedFileOp::Trash {
                     op_id: 0,
                     paths: vec![path.clone()],
+                    enforce_workspace: false,
                 },
             ),
         ] {

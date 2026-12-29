@@ -817,14 +817,8 @@ pub(crate) fn try_prepare_background_command(
         }
         "search.get_related" => {
             let arg: RelatedParam = parse_params(params)?;
-            let target = match arg.path {
-                Some(p) => {
-                    if enforce_workspace_bounds {
-                        validate_workspace_path(&p, &open_roots, false)?
-                    } else {
-                        explorer::canonical(&p).unwrap_or(p)
-                    }
-                }
+            let raw_target = match arg.path {
+                Some(p) => p,
                 None => app
                     .state()
                     .read(cx)
@@ -833,6 +827,11 @@ pub(crate) fn try_prepare_background_command(
                     .ok_or_else(|| {
                         CommandError::Unavailable("No file is currently staged".to_owned())
                     })?,
+            };
+            let target = if enforce_workspace_bounds {
+                validate_workspace_path(&raw_target, &open_roots, false)?
+            } else {
+                explorer::canonical(&raw_target).unwrap_or(raw_target)
             };
             let panel = app.explorer_entity().read(cx);
             let Some(store_dir) = panel.search_store() else {
@@ -852,14 +851,8 @@ pub(crate) fn try_prepare_background_command(
         }
         "inspector.get_metadata" => {
             let arg: OptionalPathParam = parse_params(params)?;
-            let target = match arg.path {
-                Some(p) => {
-                    if enforce_workspace_bounds {
-                        validate_workspace_path(&p, &open_roots, false)?
-                    } else {
-                        explorer::canonical(&p).unwrap_or(p)
-                    }
-                }
+            let raw_target = match arg.path {
+                Some(p) => p,
                 None => app
                     .state()
                     .read(cx)
@@ -868,6 +861,11 @@ pub(crate) fn try_prepare_background_command(
                     .ok_or_else(|| {
                         CommandError::Unavailable("No file is currently staged".to_owned())
                     })?,
+            };
+            let target = if enforce_workspace_bounds {
+                validate_workspace_path(&raw_target, &open_roots, false)?
+            } else {
+                explorer::canonical(&raw_target).unwrap_or(raw_target)
             };
             BackgroundCommandJob::InspectMetadata { target }
         }
@@ -1564,7 +1562,12 @@ pub(crate) fn execute(
                         "reversible": true,
                     })
                 } else {
-                    app.enqueue_programmatic_trash(validated.clone(), window, cx);
+                    app.enqueue_programmatic_trash(
+                        validated.clone(),
+                        enforce_workspace_bounds,
+                        window,
+                        cx,
+                    );
                     if enforce_workspace_bounds {
                         AppView::push_agent_notice(
                             format!("Agent moved {} item(s) to Trash", validated.len()),
@@ -1574,7 +1577,7 @@ pub(crate) fn execute(
                     }
                     json!({ "queued_trash": validated })
                 }
-            } else if let Some(action) = spec.build_gpui_action() {
+            } else if !enforce_workspace_bounds && let Some(action) = spec.build_gpui_action() {
                 if dry_run {
                     json!({ "would_dispatch": spec.id })
                 } else {
@@ -1647,6 +1650,7 @@ pub(crate) fn execute(
                     dest.clone(),
                     is_move,
                     policy,
+                    enforce_workspace_bounds,
                     window,
                     cx,
                 );
@@ -1700,7 +1704,13 @@ pub(crate) fn execute(
                         dest.display()
                     )));
                 }
-                app.enqueue_programmatic_rename(target.clone(), valid_name.clone(), window, cx);
+                app.enqueue_programmatic_rename(
+                    target.clone(),
+                    valid_name.clone(),
+                    enforce_workspace_bounds,
+                    window,
+                    cx,
+                );
                 json!({ "queued_rename": target, "new_name": valid_name })
             }
         }
@@ -1739,7 +1749,13 @@ pub(crate) fn execute(
                         created_path.display()
                     )));
                 }
-                app.enqueue_programmatic_new_folder(parent, folder_name, window, cx);
+                app.enqueue_programmatic_new_folder(
+                    parent,
+                    folder_name,
+                    enforce_workspace_bounds,
+                    window,
+                    cx,
+                );
                 json!({ "queued_create": created_path, "created": created_path })
             }
         }
@@ -2615,5 +2631,152 @@ mod tests {
         ));
         assert!(renamed.exists());
         assert!(!original.exists());
+    }
+
+    #[gpui_kit::test]
+    fn implicit_staged_standalone_file_is_blocked_for_mcp_metadata_and_related(
+        cx: &mut TestAppContext,
+    ) {
+        use futures::FutureExt as _;
+        use gpui_kit::{Bounds, WindowBounds, WindowOptions, point, px, size};
+
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(root_dir.path()).unwrap();
+        let standalone = explorer::canonical(outside_dir.path())
+            .unwrap()
+            .join("private.txt");
+        std::fs::write(&standalone, "top secret").unwrap();
+
+        let launch = crate::Launch::Folders(vec![root, standalone.clone()]);
+        let opening = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1100.), px(720.)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::AppView::with_session(launch, crate::Session::default(), window, cx)
+                })
+            })
+        });
+        cx.run_until_parked();
+        let (handle, view) = opening.now_or_never().unwrap().unwrap();
+
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |app, cx| {
+                app.state().update(cx, |s, cx| {
+                    let node = s.node_on_disk(&standalone).expect("standalone node");
+                    s.navigate(node, cx);
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let ro = CommandCaller::Mcp {
+            max_tier: SafetyTier::ReadOnly,
+            dry_run: false,
+        };
+        let meta_denied = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(app, "inspector.get_metadata", json!({}), ro, window, cx)
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            meta_denied,
+            Err(CommandError::SecurityViolation(_))
+        ));
+
+        let related_denied = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(app, "search.get_related", json!({}), ro, window, cx)
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            related_denied,
+            Err(CommandError::SecurityViolation(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn queued_mcp_batch_revalidates_symlink_swap_before_creating_folder(cx: &mut TestAppContext) {
+        use std::os::unix::fs::symlink;
+
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(root_dir.path()).unwrap();
+        let outside = explorer::canonical(outside_dir.path()).unwrap();
+
+        let target_dir = root.join("d");
+        let stage_dir = root.join("stage");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::create_dir(&stage_dir).unwrap();
+        let swap_link = stage_dir.join("d");
+        symlink(&outside, &swap_link).unwrap();
+
+        let (handle, view) = crate::testing::open_app(cx, root.clone(), crate::Session::default());
+        let full = CommandCaller::Mcp {
+            max_tier: SafetyTier::ReversibleFilesystem,
+            dry_run: false,
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                let _r1 = execute(
+                    app,
+                    "file.rename_path",
+                    json!({ "path": target_dir.clone(), "new_name": "old" }),
+                    full,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                let _r2 = execute(
+                    app,
+                    "file.copy_paths",
+                    json!({
+                        "sources": [swap_link.clone()],
+                        "destination": root.clone(),
+                        "overwrite_policy": "replace"
+                    }),
+                    full,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                let _r3 = execute(
+                    app,
+                    "file.create_folder",
+                    json!({ "parent": target_dir.clone(), "name": "escaped" }),
+                    full,
+                    window,
+                    cx,
+                )
+                .unwrap();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert!(root.join("old").is_dir());
+        assert!(
+            std::fs::symlink_metadata(&target_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            !outside.join("escaped").exists(),
+            "queued create_folder must not escape through a symlink swapped in by an earlier step"
+        );
     }
 }
