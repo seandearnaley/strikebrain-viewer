@@ -135,7 +135,7 @@ struct BatchAsyncRequest {
 
 enum BackgroundRpcJob {
     QueryLibrary {
-        args: QueryLibraryArgs,
+        args: Box<QueryLibraryArgs>,
         roots: Vec<PathBuf>,
         store_dir: Option<PathBuf>,
         saved: Box<Saved>,
@@ -896,7 +896,7 @@ fn handle_live_tool_call(
                 let store_dir = app.explorer_entity().read(cx).search_store();
                 let saved = Box::new(snapshot_live_saved(app, cx));
                 ToolCallOutcome::Background(Box::new(BackgroundRpcJob::QueryLibrary {
-                    args,
+                    args: Box::new(args),
                     roots,
                     store_dir,
                     saved,

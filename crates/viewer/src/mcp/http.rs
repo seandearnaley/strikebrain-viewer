@@ -200,6 +200,37 @@ fn accept_loop(
     }
 }
 
+enum LineReadError {
+    TooLarge,
+    Io,
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    remaining: &mut usize,
+) -> Result<Option<String>, LineReadError> {
+    if *remaining == 0 {
+        return Err(LineReadError::TooLarge);
+    }
+    let cap = (*remaining).saturating_add(1);
+    let mut raw = Vec::new();
+    let n = reader
+        .by_ref()
+        .take(u64::try_from(cap).unwrap_or(u64::MAX))
+        .read_until(b'\n', &mut raw)
+        .map_err(|_| LineReadError::Io)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > *remaining || (!raw.ends_with(b"\n") && n == cap) {
+        return Err(LineReadError::TooLarge);
+    }
+    *remaining -= n;
+    String::from_utf8(raw)
+        .map(Some)
+        .map_err(|_| LineReadError::Io)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "handles HTTP framing, loopback Host/Origin/Bearer security checks, and JSON-RPC dispatch"
@@ -213,10 +244,20 @@ fn handle_connection(mut stream: TcpStream, port: u16, expected_token: &str, han
         return;
     };
     let mut reader = BufReader::new(cloned);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-        return;
-    }
+    let mut remaining_header_bytes = MAX_HEADER_BYTES;
+    let req_line = match read_bounded_line(&mut reader, &mut remaining_header_bytes) {
+        Ok(Some(line)) => line,
+        Ok(None) | Err(LineReadError::Io) => return,
+        Err(LineReadError::TooLarge) => {
+            write_http(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                r#"{"error":"headers too large"}"#,
+            );
+            return;
+        }
+    };
     let mut parts = req_line.split_whitespace();
     let Some(method) = parts.next() else {
         write_http(
@@ -238,22 +279,23 @@ fn handle_connection(mut stream: TcpStream, port: u16, expected_token: &str, han
     };
 
     let mut headers: HashMap<String, String> = HashMap::new();
-    let mut header_bytes = req_line.len();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).unwrap_or(0);
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_bounded_line(&mut reader, &mut remaining_header_bytes) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(LineReadError::TooLarge) => {
+                write_http(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    r#"{"error":"headers too large"}"#,
+                );
+                return;
+            }
+            Err(LineReadError::Io) => return,
+        };
+        if line == "\r\n" || line == "\n" {
             break;
-        }
-        header_bytes += n;
-        if header_bytes > MAX_HEADER_BYTES {
-            write_http(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                r#"{"error":"headers too large"}"#,
-            );
-            return;
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
@@ -511,5 +553,41 @@ mod tests {
 
         drop(server);
         assert!(!inst_path.exists());
+    }
+
+    #[test]
+    fn oversized_request_line_and_header_without_newline_rejected_with_431() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let inst_path = dir.path().join("mcp-instance.json");
+        let server =
+            LoopbackMcpServer::start(Some(inst_path), "read_only".to_owned(), Arc::new(|_| None))
+                .unwrap();
+
+        let mut s1 = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        let giant_req_line = "A".repeat(super::MAX_HEADER_BYTES + 128);
+        let _written = s1.write_all(giant_req_line.as_bytes());
+        let mut resp1 = String::new();
+        let _read = s1.read_to_string(&mut resp1);
+        assert!(
+            resp1.starts_with("HTTP/1.1 431"),
+            "expected 431 for oversized request line, got: {resp1}"
+        );
+
+        let mut s2 = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        let prefix = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Pad: ",
+            server.port()
+        );
+        let giant_header = format!("{prefix}{}", "B".repeat(super::MAX_HEADER_BYTES + 128));
+        let _written = s2.write_all(giant_header.as_bytes());
+        let mut resp2 = String::new();
+        let _read = s2.read_to_string(&mut resp2);
+        assert!(
+            resp2.starts_with("HTTP/1.1 431"),
+            "expected 431 for oversized header without newline, got: {resp2}"
+        );
     }
 }

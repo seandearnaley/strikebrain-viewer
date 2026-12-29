@@ -836,6 +836,133 @@ pub(crate) fn find_similar_cached(
     })
 }
 
+fn collect_seed_vectors(
+    store: &Path,
+    profile: ModelProfile,
+    roots: &[PathBuf],
+    vec_store: &MultiRootVectors,
+    seeds: &[super::results::SeedTerm],
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let mut positives = Vec::new();
+    let mut negatives = Vec::new();
+    for seed in seeds {
+        let Some(seed_path) = seed.target.file_path() else {
+            continue;
+        };
+        let vecs = vec_store.vectors_for(seed_path).or_else(|| {
+            roots.iter().find_map(|root| {
+                index::read_file_vectors(store, profile, root, seed_path)
+                    .ok()
+                    .flatten()
+            })
+        });
+        if let Some(v) = vecs {
+            match seed.polarity {
+                SeedPolarity::Positive => positives.push(v),
+                SeedPolarity::Negative => negatives.push(v),
+            }
+        }
+    }
+    (positives, negatives)
+}
+
+pub(crate) fn find_similar_with_steering(
+    store: Option<&Path>,
+    settings: SearchSettings,
+    roots: &[PathBuf],
+    tree: Option<&Tree>,
+    query: &Query,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<Hit>> {
+    if limit == 0 || roots.is_empty() || cancel.load(AtomicOrdering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let excluded = query.excluded_paths();
+    let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
+    let scope = SearchScope::AllFolders;
+    let scopes = resolve_scopes(roots, &scope);
+    let mut memory_fts = fts::MemoryFts::new();
+    let has_text = !query.text.trim().is_empty();
+    let (filenames, fts_hits) = if has_text && query.options.mode.includes_lexical() {
+        let mut filenames = tree.map_or_default(|t| {
+            rank_filenames(
+                t,
+                &scope,
+                query,
+                signal_depth,
+                store,
+                &mut memory_fts,
+                cancel,
+            )
+        });
+        filenames.retain(|item| !excluded.contains(&item.hit.path));
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let mut fts_hits = query_fts_with_memory(
+            store,
+            settings.profile,
+            &scopes,
+            tree,
+            query,
+            signal_depth,
+            Some(&mut memory_fts),
+            cancel,
+        )?;
+        fts_hits.retain(|item| !excluded.contains(&item.hit.path));
+        (filenames, fts_hits)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let (similar, text_semantic) = if let Some(store) = store {
+        let vec_store = MultiRootVectors::load(store, settings.profile, scopes)?;
+        let (positives, negatives) =
+            collect_seed_vectors(store, settings.profile, roots, &vec_store, &query.seeds);
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let text_anchor = if has_text {
+            super::backend::encode_query_read_only(store, settings, query.text.trim()).ok()
+        } else {
+            None
+        };
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let filter = FileFilter::new(query.kind, query.options);
+        let similar_hits = score_seed_algebra(
+            &vec_store,
+            &positives,
+            &negatives,
+            text_anchor.as_deref(),
+            &excluded,
+            filter,
+            query.options.sensitivity.similar_min_score(),
+            signal_depth,
+        );
+        let mut text_sem = Vec::new();
+        if let Some(vector) = text_anchor.as_deref().filter(|_| !positives.is_empty()) {
+            text_sem = vec_store.rank_semantic(
+                vector,
+                filter,
+                query.options.sensitivity.semantic_min_score(),
+                signal_depth,
+            );
+            text_sem.retain(|hit| !excluded.contains(&hit.path));
+        }
+        (similar_hits, text_sem)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (fused, _) =
+        fuse_rrf_with_similar_capped(&filenames, &fts_hits, &text_semantic, &similar, limit);
+    Ok(fused)
+}
+
 /// Fast zero-inference nearest-neighbor lookup for the Stage Related rail
 /// (`STR-65`, `STR-103`): scores directly off the shared resident `VectorSlab`
 /// cache across single- and multi-root workspaces in sub-millisecond time.

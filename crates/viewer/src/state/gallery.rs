@@ -220,23 +220,70 @@ impl AppState {
         seeds: Vec<crate::search::SeedTerm>,
         cx: &mut Context<Self>,
     ) {
+        self.open_similar_query(String::new(), seeds, explorer::KindFilter::All, cx);
+    }
+
+    pub(crate) fn open_similar_query(
+        &mut self,
+        query: String,
+        seeds: Vec<crate::search::SeedTerm>,
+        kind: explorer::KindFilter,
+        cx: &mut Context<Self>,
+    ) {
         if self.presenting {
             self.presenting = false;
         }
         self.clear_follow();
         self.clear_compare_silently();
         self.forget_pending_jump();
-        self.search_recipe = SearchRecipe {
-            seeds: seeds.clone(),
-            scope: self.search_recipe.scope.clone(),
-            options: self.search_recipe.options,
-            ..SearchRecipe::default()
-        };
-        self.pending_similar = Some(seeds);
-        self.view = StageView::Search;
-        self.record(Record::Add);
-        cx.emit(StateEvent::FindSimilarRequested);
-        cx.notify();
+        if query.trim().is_empty() && kind == explorer::KindFilter::All {
+            self.search_recipe = SearchRecipe {
+                seeds: seeds.clone(),
+                scope: self.search_recipe.scope.clone(),
+                options: self.search_recipe.options,
+                ..SearchRecipe::default()
+            };
+            self.pending_similar = Some(seeds);
+            self.view = StageView::Search;
+            self.record(Record::Add);
+            cx.emit(StateEvent::FindSimilarRequested);
+            cx.notify();
+        } else {
+            let saved_seeds = seeds
+                .iter()
+                .filter_map(|seed| {
+                    seed.target
+                        .file_path()
+                        .map(|path| crate::persist::SavedSeed {
+                            path: path.to_path_buf(),
+                            polarity: seed.polarity,
+                        })
+                })
+                .collect();
+            let scope = match &self.search_recipe.scope {
+                crate::search::SearchScope::AllFolders => None,
+                crate::search::SearchScope::Folder(path) => Some(path.clone()),
+            };
+            let view = crate::persist::SavedSmartView {
+                id: String::new(),
+                name: String::new(),
+                query,
+                seeds: saved_seeds,
+                kind,
+                scope,
+                mode: self.search_recipe.options.mode,
+                sensitivity: self.search_recipe.options.sensitivity,
+            };
+            self.search_recipe = SearchRecipe {
+                order: self.search_recipe.order,
+                ..SearchRecipe::from(&view)
+            };
+            self.pending_smart_view = Some(view);
+            self.view = StageView::Search;
+            self.record(Record::Add);
+            cx.emit(StateEvent::SmartViewRequested);
+            cx.notify();
+        }
     }
 
     pub(crate) fn take_pending_similar(&mut self) -> Option<Vec<crate::search::SeedTerm>> {

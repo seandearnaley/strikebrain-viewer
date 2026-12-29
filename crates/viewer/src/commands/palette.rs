@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use explorer::{Direction, HeldNode, Kind, KindFilter, NodeId, Sort, SortKey};
+use explorer::{Direction, HeldNode, Kind, KindFilter, NodeId, Sort, SortKey, Tree};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,7 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, TestSupportExt as _,
     WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use serde_json::{Value, json};
@@ -28,6 +30,7 @@ use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
 
 const MAX_QUICK_OPEN_FILES: usize = 80;
+const SYNC_QUICK_OPEN_LIMIT: usize = 25_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PaletteMode {
@@ -194,6 +197,17 @@ struct CommandPaletteView {
     entries: Vec<PaletteEntry>,
     execute: ExecuteFn,
     needs_focus: bool,
+    quick_open_gen: u64,
+    quick_open_cancel: Option<Arc<AtomicBool>>,
+    quick_open_task: Option<Task<()>>,
+}
+
+impl Drop for CommandPaletteView {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.quick_open_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 struct PaletteLaunch {
@@ -227,9 +241,20 @@ impl CommandPaletteView {
             entries: Vec::new(),
             execute,
             needs_focus: true,
+            quick_open_gen: 0,
+            quick_open_cancel: None,
+            quick_open_task: None,
         };
         view.rebuild_entries(cx);
         view
+    }
+
+    fn cancel_quick_open(&mut self) {
+        self.quick_open_gen = self.quick_open_gen.wrapping_add(1);
+        if let Some(cancel) = self.quick_open_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.quick_open_task = None;
     }
 
     fn effective_mode_and_query<'a>(&self, raw: &'a str) -> (PaletteMode, &'a str) {
@@ -245,7 +270,8 @@ impl CommandPaletteView {
         (self.mode, raw.trim())
     }
 
-    fn rebuild_entries(&mut self, cx: &App) {
+    fn rebuild_entries(&mut self, cx: &mut Context<Self>) {
+        self.cancel_quick_open();
         let raw_query = self.command_state.read(cx).query(cx);
         let (mode, query) = self.effective_mode_and_query(&raw_query);
 
@@ -354,11 +380,7 @@ impl CommandPaletteView {
         self.entries = out;
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "collects and ranks Smart Views, Concepts, and open workspace files in one Quick Open pass"
-    )]
-    fn rebuild_quick_open(&mut self, query: &str, cx: &App) {
+    fn rebuild_quick_open(&mut self, query: &str, cx: &mut Context<Self>) {
         let model = self.state.read(cx);
         let mut out = Vec::new();
         let trimmed = query.trim();
@@ -395,85 +417,44 @@ impl CommandPaletteView {
                 }
             }
         }
-        if !only_smart
-            && !only_concepts
-            && let Some(explorer) = model.explorer()
-        {
-            let tree = explorer.tree();
-            let mut scored_files: Vec<(i64, HeldNode, String, String, bool, Vec<usize>)> =
-                Vec::new();
-            let mut stack = vec![(NodeId::ROOT, String::new())];
-            let mut visited = 0_usize;
-            while let Some((dir_id, prefix)) = stack.pop() {
-                if visited >= 25_000 {
-                    break;
+        let shared_tree = (!only_smart && !only_concepts)
+            .then(|| model.explorer().map(|e| Arc::clone(e.tree())))
+            .flatten();
+        if let Some(tree) = shared_tree {
+            if needle.is_empty() || tree.node_count() <= SYNC_QUICK_OPEN_LIMIT {
+                let stop = AtomicBool::new(false);
+                if let Some(files) = search_tree_quick_open(&tree, needle, &stop) {
+                    out.extend(files);
                 }
-                for &child in tree.children(dir_id) {
-                    visited += 1;
-                    let kind = tree.kind(child);
-                    let name = tree.name(child);
-                    let is_dir = kind == Kind::Dir;
-                    let parent_disp = if prefix.is_empty() {
-                        tree.abs_path(child)
-                            .parent()
-                            .map_or_default(|p| p.display().to_string())
-                    } else {
-                        prefix.clone()
-                    };
-                    if needle.is_empty() {
-                        if scored_files.len() < MAX_QUICK_OPEN_FILES {
-                            scored_files.push((
-                                1,
-                                tree.hold(child),
-                                name.to_owned(),
-                                parent_disp,
-                                is_dir,
-                                Vec::new(),
-                            ));
+                self.entries = out;
+                return;
+            }
+            let prefix_entries = out.clone();
+            self.entries = out;
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.quick_open_cancel = Some(Arc::clone(&cancel));
+            let gen_id = self.quick_open_gen;
+            let needle_owned = needle.to_owned();
+            self.quick_open_task = Some(cx.spawn(async move |this, cx| {
+                let found = cx
+                    .background_spawn(async move {
+                        search_tree_quick_open(&tree, &needle_owned, &cancel)
+                    })
+                    .await;
+                if let Some(files) = found {
+                    let _alive = this.update(cx, |this, cx| {
+                        if this.quick_open_gen == gen_id {
+                            let mut combined = prefix_entries;
+                            combined.extend(files);
+                            this.entries = combined;
+                            this.quick_open_task = None;
+                            this.quick_open_cancel = None;
+                            cx.notify();
                         }
-                    } else if let Some(hit) = fuzzy_match(needle, name) {
-                        scored_files.push((
-                            hit.score + 40,
-                            tree.hold(child),
-                            name.to_owned(),
-                            parent_disp,
-                            is_dir,
-                            hit.indices,
-                        ));
-                    } else {
-                        let combined = format!("{prefix}/{name}");
-                        if let Some(hit) = fuzzy_match(needle, &combined) {
-                            scored_files.push((
-                                hit.score,
-                                tree.hold(child),
-                                name.to_owned(),
-                                parent_disp,
-                                is_dir,
-                                Vec::new(),
-                            ));
-                        }
-                    }
-                    if is_dir {
-                        let next_prefix = if prefix.is_empty() {
-                            name.to_owned()
-                        } else {
-                            format!("{prefix}/{name}")
-                        };
-                        stack.push((child, next_prefix));
-                    }
+                    });
                 }
-            }
-            scored_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
-            scored_files.truncate(MAX_QUICK_OPEN_FILES);
-            for (_, node, name, parent, is_dir, title_indices) in scored_files {
-                out.push(PaletteEntry::QuickFile {
-                    node,
-                    name,
-                    parent,
-                    is_dir,
-                    title_indices,
-                });
-            }
+            }));
+            return;
         }
         self.entries = out;
     }
@@ -1335,6 +1316,95 @@ fn sort_choice(label: &str, key: SortKey, direction: Direction) -> SubChoice {
     }
 }
 
+fn search_tree_quick_open(
+    tree: &Tree,
+    needle: &str,
+    cancel: &AtomicBool,
+) -> Option<Vec<PaletteEntry>> {
+    let mut scored: Vec<(i64, NodeId<'_>, Vec<usize>)> = Vec::new();
+    let mut min_kept_score: Option<i64> = None;
+    let mut stack = vec![(NodeId::ROOT, String::new())];
+    let mut combined = String::new();
+    let mut visited = 0_usize;
+
+    while let Some((dir_id, prefix)) = stack.pop() {
+        for &child in tree.children(dir_id) {
+            visited += 1;
+            if visited.is_multiple_of(2048) && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let is_dir = tree.kind(child) == Kind::Dir;
+            let name = tree.name(child);
+            if needle.is_empty() {
+                if scored.len() < MAX_QUICK_OPEN_FILES {
+                    scored.push((1, child, Vec::new()));
+                }
+                if scored.len() >= MAX_QUICK_OPEN_FILES {
+                    stack.clear();
+                    break;
+                }
+            } else if let Some(hit) = fuzzy_match(needle, name) {
+                let score = hit.score + 40;
+                if min_kept_score.is_none_or(|floor| score >= floor) {
+                    scored.push((score, child, hit.indices));
+                }
+            } else if !prefix.is_empty() {
+                combined.clear();
+                combined.push_str(&prefix);
+                combined.push('/');
+                combined.push_str(name);
+                if let Some(hit) = fuzzy_match(needle, &combined)
+                    && min_kept_score.is_none_or(|floor| hit.score >= floor)
+                {
+                    scored.push((hit.score, child, Vec::new()));
+                }
+            }
+            if scored.len() >= MAX_QUICK_OPEN_FILES * 16 {
+                scored.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| tree.name(a.1).cmp(tree.name(b.1)))
+                });
+                scored.truncate(MAX_QUICK_OPEN_FILES);
+                min_kept_score = scored.last().map(|item| item.0);
+            }
+            if is_dir {
+                let next_prefix = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                stack.push((child, next_prefix));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| tree.name(a.1).cmp(tree.name(b.1)))
+    });
+    scored.truncate(MAX_QUICK_OPEN_FILES);
+
+    let out = scored
+        .into_iter()
+        .map(|(_, id, title_indices)| {
+            let name = tree.name(id).to_owned();
+            let parent = tree
+                .abs_path(id)
+                .parent()
+                .map_or_default(|p| p.display().to_string());
+            let is_dir = tree.kind(id) == Kind::Dir;
+            PaletteEntry::QuickFile {
+                node: tree.hold(id),
+                name,
+                parent,
+                is_dir,
+                title_indices,
+            }
+        })
+        .collect();
+    Some(out)
+}
+
 pub(crate) fn open(
     app: WeakEntity<AppView>,
     state: Entity<AppState>,
@@ -1374,4 +1444,34 @@ pub(crate) fn open(
             .p_0()
             .child(body)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use explorer::Tree;
+
+    use super::{PaletteEntry, search_tree_quick_open};
+
+    #[test]
+    fn quick_open_searches_complete_tree_past_25000_entries() {
+        let mut owned = Vec::with_capacity(26_005);
+        for bucket in 0..260_u32 {
+            for item in 0..100_u32 {
+                owned.push(format!("dir_{bucket:03}/file_{item:03}.txt"));
+            }
+        }
+        owned.push("zzz_final_bucket/needle_at_26000.txt".to_owned());
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let tree = Tree::from_paths(&refs).unwrap();
+        assert!(tree.node_count() > 26_000);
+
+        let stop = AtomicBool::new(false);
+        let hits = search_tree_quick_open(&tree, "needle_at_26000", &stop).unwrap();
+        assert!(hits.iter().any(|entry| matches!(
+            entry,
+            PaletteEntry::QuickFile { name, .. } if name == "needle_at_26000.txt"
+        )));
+    }
 }

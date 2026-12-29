@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use explorer::{Direction, KindFilter, SizeMetric, Sort, SortKey, StorageFilter, scan_storage};
+use explorer::{
+    Direction, KindFilter, SizeMetric, Sort, SortKey, StorageFilter, Tree, scan_storage,
+};
 use gpui_kit::{App, Context, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -470,6 +473,16 @@ pub(crate) struct PreparedBackgroundCommand {
     job: BackgroundCommandJob,
 }
 
+struct FindSimilarJob {
+    query: search::Query,
+    open_roots: Vec<PathBuf>,
+    tree: Option<Arc<Tree>>,
+    store_dir: Option<PathBuf>,
+    settings: search::SearchSettings,
+    limit: usize,
+    open_in_stage: bool,
+}
+
 enum BackgroundCommandJob {
     StorageAnalyze {
         target: PathBuf,
@@ -487,15 +500,7 @@ enum BackgroundCommandJob {
         saved: Box<Saved>,
         open_in_stage: bool,
     },
-    SearchFindSimilar {
-        seeds: Vec<SeedTerm>,
-        first_pos: Option<PathBuf>,
-        open_roots: Vec<PathBuf>,
-        store_dir: Option<PathBuf>,
-        profile: search::ModelProfile,
-        limit: usize,
-        open_in_stage: bool,
-    },
+    SearchFindSimilar(Box<FindSimilarJob>),
     SearchGetRelated {
         target: PathBuf,
         open_roots: Vec<PathBuf>,
@@ -516,7 +521,11 @@ enum BackgroundCommandJob {
 pub(crate) enum PostUiAction {
     None,
     OpenSearch,
-    FindSimilarWithSeeds(Vec<SeedTerm>),
+    FindSimilar {
+        text: String,
+        seeds: Vec<SeedTerm>,
+        kind: KindFilter,
+    },
 }
 
 pub(crate) struct PreparedBackgroundOutcome {
@@ -623,6 +632,17 @@ pub(crate) fn try_prepare_background_command(
         }
         "search.query" => {
             let arg: SearchQueryParam = parse_params(params)?;
+            if arg.open_in_stage
+                && matches!(
+                    caller,
+                    CommandCaller::Mcp { max_tier, .. } if max_tier < SafetyTier::UiNavigation
+                )
+            {
+                return Err(CommandError::PermissionDenied(
+                    "Setting open_in_stage requires safety tier 'ui_navigation' (current MCP policy allows up to 'read_only')"
+                        .to_owned(),
+                ));
+            }
             let folders = if arg.folders.is_empty() {
                 open_roots
             } else if enforce_workspace_bounds {
@@ -654,22 +674,29 @@ pub(crate) fn try_prepare_background_command(
         }
         "search.find_similar" => {
             let arg: FindSimilarParam = parse_params(params)?;
+            if arg.open_in_stage
+                && matches!(
+                    caller,
+                    CommandCaller::Mcp { max_tier, .. } if max_tier < SafetyTier::UiNavigation
+                )
+            {
+                return Err(CommandError::PermissionDenied(
+                    "Setting open_in_stage requires safety tier 'ui_navigation' (current MCP policy allows up to 'read_only')"
+                        .to_owned(),
+                ));
+            }
             if arg.positive_paths.is_empty() {
                 return Err(CommandError::InvalidParams(
                     "positive_paths must contain at least one file path".to_owned(),
                 ));
             }
             let mut seeds = Vec::new();
-            let mut first_pos = None;
             for p in &arg.positive_paths {
                 let canon = if enforce_workspace_bounds {
                     validate_workspace_path(p, &open_roots, false)?
                 } else {
                     explorer::canonical(p).unwrap_or_else(|_| p.clone())
                 };
-                if first_pos.is_none() {
-                    first_pos = Some(canon.clone());
-                }
                 seeds.push(SeedTerm::positive_file(canon));
             }
             for p in &arg.negative_paths {
@@ -683,21 +710,34 @@ pub(crate) fn try_prepare_background_command(
                     polarity: SeedPolarity::Negative,
                 });
             }
+            let kind = arg.kind.map_or(KindFilter::All, map_kind);
+            let text = arg.text.unwrap_or_default();
+            let limit = arg.limit.unwrap_or(20).clamp(1, 100);
+            let tree = app
+                .state()
+                .read(cx)
+                .explorer()
+                .map(|e| Arc::clone(e.tree()));
             let panel = app.explorer_entity().read(cx);
             let store_dir = panel.search_store();
-            let profile = panel.search_settings().profile;
-            let limit = arg.limit.unwrap_or(20).clamp(1, 100);
+            let settings = panel.search_settings();
             let open_in_stage =
                 !dry_run && (arg.open_in_stage || matches!(caller, CommandCaller::Ui));
-            BackgroundCommandJob::SearchFindSimilar {
+            let query = search::Query {
+                text,
+                kind,
                 seeds,
-                first_pos,
+                options: search::SearchOptions::default(),
+            };
+            BackgroundCommandJob::SearchFindSimilar(Box::new(FindSimilarJob {
+                query,
                 open_roots,
+                tree,
                 store_dir,
-                profile,
+                settings,
                 limit,
                 open_in_stage,
-            }
+            }))
         }
         "search.get_related" => {
             let arg: RelatedParam = parse_params(params)?;
@@ -919,44 +959,48 @@ pub(crate) fn run_prepared_background_command(
             };
             (val, action)
         }
-        BackgroundCommandJob::SearchFindSimilar {
-            seeds,
-            first_pos,
-            open_roots,
-            store_dir,
-            profile,
-            limit,
-            open_in_stage,
-        } => {
-            let mut hits_json = Vec::new();
-            if let Some(store) = store_dir.as_deref()
-                && let Some(first_canon) = first_pos.as_deref()
-            {
-                let related = search::slab_cache::related_hits(
-                    store,
-                    profile,
-                    &open_roots,
-                    first_canon,
-                    Sensitivity::Balanced.similar_min_score(),
-                    limit,
-                )
-                .unwrap_or_default();
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(CommandError::ExecutionFailed(
-                        "Request cancelled".to_owned(),
-                    ));
-                }
-                for hit in related {
-                    hits_json.push(json!({
+        BackgroundCommandJob::SearchFindSimilar(job) => {
+            let FindSimilarJob {
+                query,
+                open_roots,
+                tree,
+                store_dir,
+                settings,
+                limit,
+                open_in_stage,
+            } = *job;
+            let hits = search::hybrid::find_similar_with_steering(
+                store_dir.as_deref(),
+                settings,
+                &open_roots,
+                tree.as_deref(),
+                &query,
+                limit,
+                cancel,
+            )
+            .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CommandError::ExecutionFailed(
+                    "Request cancelled".to_owned(),
+                ));
+            }
+            let hits_json: Vec<Value> = hits
+                .into_iter()
+                .map(|hit| {
+                    json!({
                         "path": hit.path,
                         "kind": format!("{:?}", hit.kind).to_ascii_lowercase(),
                         "similarity_pct": hit.provenance.score_pct,
-                    }));
-                }
-            }
-            let seed_count = seeds.len();
+                    })
+                })
+                .collect();
+            let seed_count = query.seeds.len();
             let action = if open_in_stage {
-                PostUiAction::FindSimilarWithSeeds(seeds)
+                PostUiAction::FindSimilar {
+                    text: query.text,
+                    seeds: query.seeds,
+                    kind: query.kind,
+                }
             } else {
                 PostUiAction::None
             };
@@ -1067,9 +1111,9 @@ pub(crate) fn finalize_background_command(
         PostUiAction::OpenSearch => {
             app.state().update(cx, AppState::open_search);
         }
-        PostUiAction::FindSimilarWithSeeds(seeds) => {
+        PostUiAction::FindSimilar { text, seeds, kind } => {
             app.state()
-                .update(cx, |s, cx| s.find_similar_with_seeds(seeds, cx));
+                .update(cx, |s, cx| s.open_similar_query(text, seeds, kind, cx));
         }
     }
     let delta = state_snapshot(
@@ -2117,14 +2161,23 @@ pub(crate) fn execute(
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use serde_json::json;
 
-    use super::{CommandError, validate_workspace_leaf_path, validate_workspace_path};
+    use super::{CommandCaller, CommandError, execute};
+    use crate::FolderLayout;
+    use crate::commands::registry::SafetyTier;
+    use crate::testing::{Indexed, along};
 
+    #[cfg(unix)]
     #[test]
     fn validate_workspace_leaf_path_preserves_symlink_leaf_and_blocks_parent_escape() {
+        use std::os::unix::fs::symlink;
+
+        use super::{validate_workspace_leaf_path, validate_workspace_path};
+
         let root_dir = tempfile::tempdir().unwrap();
         let outside_dir = tempfile::tempdir().unwrap();
         let root = explorer::canonical(root_dir.path()).unwrap();
@@ -2167,5 +2220,143 @@ mod tests {
             validate_workspace_path(&link_outside, std::slice::from_ref(&root), false),
             Err(CommandError::SecurityViolation(_))
         ));
+    }
+
+    #[gpui_kit::test]
+    fn read_only_mcp_rejects_open_in_stage_for_search_and_find_similar(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[("alpha.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+        let alpha = indexed.root.join("alpha.txt");
+        let ro = CommandCaller::Mcp {
+            max_tier: SafetyTier::ReadOnly,
+            dry_run: false,
+        };
+
+        let query_denied = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(
+                        app,
+                        "search.query",
+                        json!({ "query": "alpha", "open_in_stage": true }),
+                        ro,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            query_denied,
+            Err(CommandError::PermissionDenied(_))
+        ));
+
+        let similar_denied = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(
+                        app,
+                        "search.find_similar",
+                        json!({ "positive_paths": [alpha.clone()], "open_in_stage": true }),
+                        ro,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            similar_denied,
+            Err(CommandError::PermissionDenied(_))
+        ));
+
+        let query_ok = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(
+                        app,
+                        "search.query",
+                        json!({ "query": "alpha", "open_in_stage": false }),
+                        ro,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        let _ok = query_ok.unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn find_similar_applies_multi_seeds_negatives_kind_and_text_steering(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[
+            ("pos_a.txt", along(0, 3, 1.0)),
+            ("pos_b.txt", along(2, 3, 1.0)),
+            ("neg.txt", along(1, 3, 1.0)),
+            ("match_text.txt", along(0, 2, 0.72)),
+            ("match_image.png", along(0, 2, 0.72)),
+            ("mixed_neg.txt", along(0, 1, 0.75)),
+        ]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+        let pos_a = indexed.root.join("pos_a.txt");
+        let pos_b = indexed.root.join("pos_b.txt");
+        let neg = indexed.root.join("neg.txt");
+        let match_text = indexed.root.join("match_text.txt");
+        let match_image = indexed.root.join("match_image.png");
+        let mixed_neg = indexed.root.join("mixed_neg.txt");
+        let caller = CommandCaller::Mcp {
+            max_tier: SafetyTier::ReadOnly,
+            dry_run: false,
+        };
+        let run_similar = |cx: &mut TestAppContext, params: serde_json::Value| -> Vec<String> {
+            let out = cx
+                .update_window(handle, |_, window, cx| {
+                    view.update(cx, |app, cx| {
+                        execute(app, "search.find_similar", params, caller, window, cx)
+                    })
+                })
+                .unwrap()
+                .unwrap();
+            out.result["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["path"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let paths = run_similar(
+            cx,
+            json!({
+                "positive_paths": [pos_a.clone(), pos_b.clone()],
+                "negative_paths": [neg.clone()],
+                "kind": "text",
+                "limit": 10
+            }),
+        );
+        assert_eq!(
+            paths.first().map(String::as_str),
+            Some(match_text.to_str().unwrap())
+        );
+        assert!(!paths.iter().any(|p| p == match_image.to_str().unwrap()));
+        assert!(!paths.iter().any(|p| p == pos_a.to_str().unwrap()));
+        assert!(!paths.iter().any(|p| p == pos_b.to_str().unwrap()));
+        assert!(!paths.iter().any(|p| p == neg.to_str().unwrap()));
+        assert!(!paths.iter().any(|p| p == mixed_neg.to_str().unwrap()));
+
+        let img_paths = run_similar(
+            cx,
+            json!({ "positive_paths": [pos_a.clone()], "kind": "images", "limit": 10 }),
+        );
+        assert_eq!(img_paths, vec![match_image.to_string_lossy().into_owned()]);
+
+        let steered = run_similar(
+            cx,
+            json!({ "positive_paths": [pos_a], "text": "match_text", "limit": 10 }),
+        );
+        assert_eq!(
+            steered.first().map(String::as_str),
+            Some(match_text.to_str().unwrap())
+        );
     }
 }
