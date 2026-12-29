@@ -15,7 +15,8 @@ use super::Journal;
 use super::actor::{self, Actor, LiveBackend, ModelLoadError};
 use super::backend::ComputeDevice;
 use super::encoder::{
-    self, BatchEncoded, BatchInput, BatchStage, DecodedImageBatch, StageTiming, Undecodable,
+    self, BatchEncoded, BatchInput, BatchStage, DecodedAudioBatch, DecodedImageBatch,
+    DecodedTextBatch, DecodedVideoFile, StageTiming, Undecodable,
 };
 use super::hybrid::{self, HybridRequest};
 use super::index::{
@@ -33,12 +34,13 @@ use prefetch::prefetched;
 
 const COMMIT_BATCH_FILES: usize = 16;
 const COMMIT_BATCH_MAX_AGE: Duration = Duration::from_millis(500);
-const TEXT_PULL_BATCH: usize = 16;
-/// Byte cap per cross-file text batch so large 30–64 KB documents commit and
-/// increment progress every ~0.5–1.0 s instead of stalling on 2 MB megabatches.
-const TEXT_BATCH_MAX_BYTES: u64 = 96 * 1024;
+const TEXT_PULL_BATCH: usize = 32;
+const TEXT_BATCH_MAX_BYTES: u64 = 256 * 1024;
+const TEXT_PIPELINE_WINDOW: usize = 64;
 const MEDIA_PULL_BATCH: usize = 8;
-const IMAGE_PIPELINE_WINDOW: usize = 32;
+const AUDIO_PIPELINE_WINDOW: usize = 32;
+const IMAGE_PIPELINE_WINDOW: usize = 64;
+const VIDEO_PIPELINE_WINDOW: usize = 8;
 /// Audio files above this size (~60 s uncompressed WAV or long compressed tracks)
 /// run through single-file checkpointing so partial windows survive pause/resume.
 const AUDIO_RESUMABLE_MIN_BYTES: u64 = 12 * 1024 * 1024;
@@ -131,6 +133,19 @@ pub(crate) enum ReconcileDelta {
     Pruned(Vec<PathBuf>),
     /// Reload vectors from disk (used after deleting an entire folder index).
     ReloadAll,
+}
+
+#[derive(Clone, Copy)]
+struct WindowSpec {
+    media: MediaKind,
+    window: usize,
+    pull_limit: usize,
+    max_bytes: Option<u64>,
+}
+
+struct ProbedWindow<'a> {
+    batches: Vec<Vec<(NodeId<'a>, PreparedFile)>>,
+    singles: Vec<NodeId<'a>>,
 }
 
 struct BuildCtx<'a> {
@@ -670,72 +685,174 @@ impl<'a> BuildCtx<'a> {
         Ok(committed)
     }
 
-    /// Probes up to [`IMAGE_PIPELINE_WINDOW`] pending images against the warm
-    /// SQLite index and groups uncached images into GPU-sized micro-batches.
-    fn probe_image_window(
+    fn probe_batch_window(
         &mut self,
         db: &mut Index,
         warm: &WarmSnapshot,
         inventory: &mut Inventory<'a>,
-    ) -> Result<Vec<Vec<(NodeId<'a>, PreparedFile)>>> {
-        let pulled = inventory.next_batch(IMAGE_PIPELINE_WINDOW);
+        spec: WindowSpec,
+    ) -> Result<ProbedWindow<'a>> {
+        let pulled = inventory.next_batch(spec.window);
         let mut batches: Vec<Vec<(NodeId<'a>, PreparedFile)>> = Vec::new();
-        let mut current: Vec<(NodeId<'a>, PreparedFile)> = Vec::with_capacity(MEDIA_PULL_BATCH);
+        let mut current: Vec<(NodeId<'a>, PreparedFile)> = Vec::with_capacity(spec.pull_limit);
+        let mut current_bytes = 0_u64;
+        let mut singles: Vec<NodeId<'a>> = Vec::new();
+
         for (id, _) in pulled {
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
             let path = self.tree.abs_path(id);
             let relative = path.strip_prefix(self.root)?;
             let probe = self.log.processing(relative, || {
-                db.probe_file(&path, MediaKind::Image, self.policy, warm)
+                db.probe_file(&path, spec.media, self.policy, warm)
             })?;
             match probe {
                 Ok(ProbeOutcome::CachedHit) => {
-                    self.record(db, inventory, id, MediaKind::Image, None, Ok(()))?;
+                    self.record(db, inventory, id, spec.media, None, Ok(()))?;
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::CachedFailure(reason)) => {
                     inventory.record_file::<()>(
-                        MediaKind::Image,
+                        spec.media,
                         Err(anyhow::anyhow!(reason)),
                         || self.tree.path_from(self.top, id),
                     )?;
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::ReusedRelated(entry)) => {
-                    self.record(db, inventory, id, MediaKind::Image, None, Ok(()))?;
+                    self.record(db, inventory, id, spec.media, None, Ok(()))?;
                     self.record_entry(entry);
                     self.pending_writes += 1;
                 }
                 Ok(ProbeOutcome::NeedsEncode(prepared)) => {
-                    current.push((id, prepared));
-                    if current.len() >= MEDIA_PULL_BATCH {
+                    let file_bytes = u64::try_from(prepared.size).unwrap_or(u64::MAX);
+                    let is_resumable = match spec.media {
+                        MediaKind::Video => true,
+                        MediaKind::Text => file_bytes > index::PASSAGE_CACHE_MIN,
+                        MediaKind::Audio => file_bytes > AUDIO_RESUMABLE_MIN_BYTES,
+                        MediaKind::Image => false,
+                    };
+                    if is_resumable {
+                        singles.push(id);
+                        continue;
+                    }
+                    let exceeds_bytes = spec.max_bytes.is_some_and(|cap| {
+                        !current.is_empty() && current_bytes.saturating_add(file_bytes) > cap
+                    });
+                    if exceeds_bytes {
                         batches.push(std::mem::replace(
                             &mut current,
-                            Vec::with_capacity(MEDIA_PULL_BATCH),
+                            Vec::with_capacity(spec.pull_limit),
                         ));
+                        current_bytes = 0;
+                    }
+                    current_bytes = current_bytes.saturating_add(file_bytes);
+                    current.push((id, prepared));
+                    if current.len() >= spec.pull_limit {
+                        batches.push(std::mem::replace(
+                            &mut current,
+                            Vec::with_capacity(spec.pull_limit),
+                        ));
+                        current_bytes = 0;
                     }
                 }
                 Err(error) => {
-                    self.record::<()>(db, inventory, id, MediaKind::Image, None, Err(error))?;
+                    self.record::<()>(db, inventory, id, spec.media, None, Err(error))?;
                 }
             }
         }
         if !current.is_empty() {
             batches.push(current);
         }
-        Ok(batches)
+        Ok(ProbedWindow { batches, singles })
     }
 
-    /// Overlaps SMB/disk image reading and SIMD downscaling on background
-    /// workers ahead of GPU/CPU vision inference through a bounded 2-slot
-    /// channel, eliminating idle GPU gaps between batches.
-    fn run_pipelined_image_batches(
+    fn probe_video_window(
+        &mut self,
+        db: &mut Index,
+        warm: &WarmSnapshot,
+        inventory: &mut Inventory<'a>,
+    ) -> Result<Vec<(NodeId<'a>, PreparedFile)>> {
+        let pulled = inventory.next_batch(VIDEO_PIPELINE_WINDOW);
+        let mut videos = Vec::with_capacity(pulled.len());
+        for (id, _) in pulled {
+            ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+            let path = self.tree.abs_path(id);
+            let relative = path.strip_prefix(self.root)?;
+            let probe = self.log.processing(relative, || {
+                db.probe_file(&path, MediaKind::Video, self.policy, warm)
+            })?;
+            match probe {
+                Ok(ProbeOutcome::CachedHit) => {
+                    self.record(db, inventory, id, MediaKind::Video, None, Ok(()))?;
+                    self.pending_writes += 1;
+                }
+                Ok(ProbeOutcome::CachedFailure(reason)) => {
+                    inventory.record_file::<()>(
+                        MediaKind::Video,
+                        Err(anyhow::anyhow!(reason)),
+                        || self.tree.path_from(self.top, id),
+                    )?;
+                    self.pending_writes += 1;
+                }
+                Ok(ProbeOutcome::ReusedRelated(entry)) => {
+                    self.record(db, inventory, id, MediaKind::Video, None, Ok(()))?;
+                    self.record_entry(entry);
+                    self.pending_writes += 1;
+                }
+                Ok(ProbeOutcome::NeedsEncode(prepared)) => {
+                    videos.push((id, prepared));
+                }
+                Err(error) => {
+                    self.record::<()>(db, inventory, id, MediaKind::Video, None, Err(error))?;
+                }
+            }
+        }
+        Ok(videos)
+    }
+
+    fn run_window_singles(
         &mut self,
         db: &mut Index,
         inventory: &mut Inventory<'a>,
-        batches: Vec<Vec<(NodeId<'a>, PreparedFile)>>,
+        media: MediaKind,
+        singles: &[NodeId<'a>],
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
+        for (idx, &id) in singles.iter().enumerate() {
+            if self.is_priority_stale() {
+                inventory.push_front_batch(media, singles[idx..].iter().copied());
+                break;
+            }
+            self.run_resumable_single(db, inventory, id, media, publish)?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "generic prefetch coordinator spanning all homogeneous batch media kinds"
+    )]
+    fn run_pipelined_window<D: Send>(
+        &mut self,
+        db: &mut Index,
+        inventory: &mut Inventory<'a>,
+        media: MediaKind,
+        mut window: ProbedWindow<'a>,
+        decode: impl Fn(&[BatchInput<'_>]) -> Result<(D, u64)> + Send,
+        embed: impl Fn(
+            &Actor<LiveBackend>,
+            D,
+            &Arc<AtomicBool>,
+            &mut dyn FnMut(BatchStage<'_>),
+        ) -> Result<(Vec<Result<BatchEncoded>>, u64)>,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        if window.batches.len() <= 1 {
+            if let Some(single_batch) = window.batches.pop() {
+                self.encode_and_commit_batch(db, inventory, media, single_batch, publish)?;
+            }
+            return self.run_window_singles(db, inventory, media, &window.singles, publish);
+        }
         ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
         db.commit_batch()?;
         self.flush_slab_batch();
@@ -743,8 +860,7 @@ impl<'a> BuildCtx<'a> {
         self.last_commit = Instant::now();
 
         let cancel = self.cancel;
-        let vision_tokens = self.policy.image_vision_tokens;
-        let decode = |items: &Vec<(NodeId<'a>, PreparedFile)>| {
+        let prepare = move |items: &Vec<(NodeId<'a>, PreparedFile)>| {
             let inputs: Vec<BatchInput<'_>> = items
                 .iter()
                 .map(|(_, prepared)| BatchInput {
@@ -752,39 +868,47 @@ impl<'a> BuildCtx<'a> {
                     relative: Path::new(&prepared.key),
                 })
                 .collect();
-            encoder::decode_image_files_batch(&inputs, vision_tokens, cancel, |_| {})
+            decode(&inputs)
         };
-        let (left, outcome) = prefetched(batches, decode, |items, decoded| {
+        let (left, outcome) = prefetched(window.batches, prepare, |items, decoded| {
             ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            self.consume_prefetched_image_batch(
-                db,
-                inventory,
-                items,
-                decoded,
-                vision_tokens,
-                publish,
-            )?;
+            self.consume_prefetched_batch(db, inventory, media, items, decoded, &embed, publish)?;
             Ok(!self.is_priority_stale())
         });
         outcome?;
-        let left = left.into_iter().flatten().map(|(id, _)| id);
-        inventory.push_front_batch(MediaKind::Image, left.collect::<Vec<_>>().into_iter());
-        db.begin_batch()
+        let mut returned: Vec<NodeId<'a>> = left.into_iter().flatten().map(|(id, _)| id).collect();
+        if !returned.is_empty() || self.is_priority_stale() {
+            returned.extend(window.singles);
+            inventory.push_front_batch(media, returned.into_iter());
+            return db.begin_batch();
+        }
+        db.begin_batch()?;
+        self.run_window_singles(db, inventory, media, &window.singles, publish)
     }
 
-    fn consume_prefetched_image_batch(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared consumer committing any pre-decoded media batch through the inference actor"
+    )]
+    fn consume_prefetched_batch<D>(
         &mut self,
         db: &mut Index,
         inventory: &mut Inventory<'a>,
+        media: MediaKind,
         items: Vec<(NodeId<'a>, PreparedFile)>,
-        decoded_res: Result<(DecodedImageBatch, u64)>,
-        vision_tokens: usize,
+        decoded_res: Result<(D, u64)>,
+        embed: &impl Fn(
+            &Actor<LiveBackend>,
+            D,
+            &Arc<AtomicBool>,
+            &mut dyn FnMut(BatchStage<'_>),
+        ) -> Result<(Vec<Result<BatchEncoded>>, u64)>,
         publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
         for (_, prepared) in &items {
             self.log.event(
                 "encoding",
-                json!({"path": prepared.key, "kind": MediaKind::Image as u8}),
+                json!({"path": prepared.key, "kind": media as u8}),
             )?;
         }
         let first_name = items
@@ -797,20 +921,14 @@ impl<'a> BuildCtx<'a> {
         let mut on_stage = |stage: BatchStage<'_>| {
             self.publish_batch_stage(
                 inventory,
-                MediaKind::Image,
+                media,
                 &first_name,
                 &mut emitted_reading,
                 stage,
                 publish,
             );
         };
-        let (encoded_results, infer_ms) = match encoder::embed_decoded_image_batch(
-            &actor,
-            decoded,
-            vision_tokens,
-            cancel,
-            &mut on_stage,
-        ) {
+        let (encoded_results, infer_ms) = match embed(&actor, decoded, cancel, &mut on_stage) {
             Ok(pair) => pair,
             Err(error) => {
                 if error.downcast_ref::<ModelLoadError>().is_some()
@@ -826,10 +944,9 @@ impl<'a> BuildCtx<'a> {
                 (errs, 0)
             }
         };
-        let committed =
-            self.commit_encoded_items(db, inventory, MediaKind::Image, items, encoded_results)?;
+        let committed = self.commit_encoded_items(db, inventory, media, items, encoded_results)?;
         self.record_timing(BatchTiming {
-            kind: Some(MediaKind::Image),
+            kind: Some(media),
             files: committed,
             io_ms,
             infer_ms,
@@ -839,9 +956,246 @@ impl<'a> BuildCtx<'a> {
         if !first_name.is_empty() {
             counts.active_file = Some(first_name);
         }
-        let phase = self.inference_phase(MediaKind::Image);
+        let phase = self.inference_phase(media);
         self.emit_phase(phase, counts, publish);
         Ok(())
+    }
+
+    fn run_pipelined_video_files(
+        &mut self,
+        db: &mut Index,
+        inventory: &mut Inventory<'a>,
+        videos: Vec<(NodeId<'a>, PreparedFile)>,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
+        db.commit_batch()?;
+        self.flush_slab_batch();
+        self.pending_writes = 0;
+        self.last_commit = Instant::now();
+
+        let cancel = self.cancel;
+        let media_vectors_enabled = self.policy.media_vectors_enabled;
+        let decode = |(_, prepared): &(NodeId<'a>, PreparedFile)| {
+            encoder::decode_video_for_index(
+                &prepared.path,
+                Path::new(&prepared.key),
+                media_vectors_enabled,
+                cancel,
+            )
+        };
+        let (left, outcome) = prefetched(videos, decode, |(id, prepared), decoded| {
+            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+            self.consume_prefetched_video(db, inventory, id, &prepared, decoded, publish)?;
+            Ok(!self.is_priority_stale())
+        });
+        outcome?;
+        let left_ids = left.into_iter().map(|(id, _)| id);
+        inventory.push_front_batch(MediaKind::Video, left_ids.collect::<Vec<_>>().into_iter());
+        db.begin_batch()
+    }
+
+    fn emit_video_progress(
+        &mut self,
+        inventory: &Inventory<'a>,
+        file_name: &str,
+        done: usize,
+        total: usize,
+        publish: &mut impl FnMut(Progress),
+    ) {
+        if total == 0 || self.last_publish.elapsed() >= Duration::from_millis(100) {
+            let phase = self.inference_phase(MediaKind::Video);
+            self.emit_phase(phase, inventory.processing(file_name, done, total), publish);
+        }
+    }
+
+    fn consume_prefetched_video(
+        &mut self,
+        db: &mut Index,
+        inventory: &mut Inventory<'a>,
+        id: NodeId<'a>,
+        prepared: &PreparedFile,
+        decoded_res: Result<(DecodedVideoFile, u64)>,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        let relative = Path::new(&prepared.key);
+        let file_name = self.tree.name(id);
+        let read = Some(prepared.version());
+        self.log.event(
+            "encoding",
+            json!({"path": prepared.key, "kind": MediaKind::Video as u8}),
+        )?;
+
+        let (decoded, io_ms) = match decoded_res {
+            Ok(pair) => pair,
+            Err(error) => {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(error);
+                }
+                let _recorded =
+                    self.record::<()>(db, inventory, id, MediaKind::Video, read, Err(error))?;
+                return Ok(());
+            }
+        };
+
+        let actor = Arc::clone(&self.actor);
+        let log = self.log;
+        let settings = self.settings;
+        let mut infer_ms = 0_u64;
+        let outcome = log.processing(relative, || {
+            db.checkpoint(&prepared.path, MediaKind::Video, self.policy, |source| {
+                let (file, cache) = source.into_parts();
+                let current = file.metadata()?;
+                ensure!(
+                    current.len() == decoded.opened.len()
+                        && current.modified().ok() == decoded.opened.modified().ok(),
+                    "File changed during indexing"
+                );
+                self.emit_video_progress(inventory, file_name, 0, 0, publish);
+                let cancel = self.cancel;
+                let (encoded, elapsed) = encoder::embed_decoded_video_file(
+                    &actor,
+                    &cache,
+                    decoded,
+                    settings,
+                    relative,
+                    cancel,
+                    log,
+                    |d, t| self.emit_video_progress(inventory, file_name, d, t, publish),
+                )?;
+                infer_ms = elapsed;
+                Ok(encoded)
+            })
+        })?;
+        if let Err(error) = &outcome
+            && (error.downcast_ref::<ModelLoadError>().is_some()
+                || self.cancel.load(Ordering::Relaxed))
+        {
+            return Err(anyhow::anyhow!("{error:#}"));
+        }
+        if let Some(Some(entry)) =
+            self.record(db, inventory, id, MediaKind::Video, read, outcome)?
+        {
+            self.encoded_since_publish += 1;
+            self.record_timing(BatchTiming {
+                kind: Some(MediaKind::Video),
+                files: 1,
+                io_ms,
+                infer_ms,
+            });
+            self.record_entry(entry);
+            self.flush_slab_batch();
+        }
+        Ok(())
+    }
+
+    fn drain_pipelined_kind(
+        &mut self,
+        db: &mut Index,
+        warm: &WarmSnapshot,
+        inventory: &mut Inventory<'a>,
+        kind: MediaKind,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<bool> {
+        let cancel = self.cancel;
+        match kind {
+            MediaKind::Image if self.policy.media_vectors_enabled => {
+                let window = self.probe_batch_window(
+                    db,
+                    warm,
+                    inventory,
+                    WindowSpec {
+                        media: MediaKind::Image,
+                        window: IMAGE_PIPELINE_WINDOW,
+                        pull_limit: MEDIA_PULL_BATCH,
+                        max_bytes: None,
+                    },
+                )?;
+                let vision_tokens = self.policy.image_vision_tokens;
+                self.run_pipelined_window::<DecodedImageBatch>(
+                    db,
+                    inventory,
+                    MediaKind::Image,
+                    window,
+                    move |inputs| {
+                        encoder::decode_image_files_batch(inputs, vision_tokens, cancel, |_| {})
+                    },
+                    move |actor, decoded, cancel, on_stage| {
+                        encoder::embed_decoded_image_batch(
+                            actor,
+                            decoded,
+                            vision_tokens,
+                            cancel,
+                            on_stage,
+                        )
+                    },
+                    publish,
+                )?;
+                Ok(true)
+            }
+            MediaKind::Text => {
+                let window = self.probe_batch_window(
+                    db,
+                    warm,
+                    inventory,
+                    WindowSpec {
+                        media: MediaKind::Text,
+                        window: TEXT_PIPELINE_WINDOW,
+                        pull_limit: TEXT_PULL_BATCH,
+                        max_bytes: Some(TEXT_BATCH_MAX_BYTES),
+                    },
+                )?;
+                self.run_pipelined_window::<DecodedTextBatch>(
+                    db,
+                    inventory,
+                    MediaKind::Text,
+                    window,
+                    move |inputs| encoder::decode_text_files_batch(inputs, cancel, |_| {}),
+                    |actor, decoded, cancel, on_stage| {
+                        encoder::embed_decoded_text_batch(actor, decoded, cancel, on_stage)
+                    },
+                    publish,
+                )?;
+                Ok(true)
+            }
+            MediaKind::Audio if self.policy.media_vectors_enabled => {
+                let window = self.probe_batch_window(
+                    db,
+                    warm,
+                    inventory,
+                    WindowSpec {
+                        media: MediaKind::Audio,
+                        window: AUDIO_PIPELINE_WINDOW,
+                        pull_limit: MEDIA_PULL_BATCH,
+                        max_bytes: None,
+                    },
+                )?;
+                self.run_pipelined_window::<DecodedAudioBatch>(
+                    db,
+                    inventory,
+                    MediaKind::Audio,
+                    window,
+                    move |inputs| encoder::decode_audio_files_batch(inputs, cancel, |_| {}),
+                    |actor, decoded, cancel, on_stage| {
+                        encoder::embed_decoded_audio_batch(actor, decoded, cancel, on_stage)
+                    },
+                    publish,
+                )?;
+                Ok(true)
+            }
+            MediaKind::Video if self.policy.media_vectors_enabled => {
+                let mut videos = self.probe_video_window(db, warm, inventory)?;
+                if videos.len() == 1
+                    && let Some((id, _)) = videos.pop()
+                {
+                    self.run_resumable_single(db, inventory, id, MediaKind::Video, publish)?;
+                } else if videos.len() > 1 {
+                    self.run_pipelined_video_files(db, inventory, videos, publish)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn drain_inventory(
@@ -857,26 +1211,15 @@ impl<'a> BuildCtx<'a> {
                 break;
             };
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
-            if next_kind == MediaKind::Image && self.policy.media_vectors_enabled {
-                let mut batches = self.probe_image_window(db, warm, inventory)?;
-                if batches.len() == 1
-                    && let Some(single) = batches.pop()
-                {
-                    self.encode_and_commit_batch(db, inventory, MediaKind::Image, single, publish)?;
-                } else if batches.len() > 1 {
-                    self.run_pipelined_image_batches(db, inventory, batches, publish)?;
-                }
-                self.maybe_commit(db)?;
-                self.maybe_publish(inventory, publish);
-                continue;
+            if !self.drain_pipelined_kind(db, warm, inventory, next_kind, publish)? {
+                let pull_limit = match next_kind {
+                    MediaKind::Text => TEXT_PULL_BATCH,
+                    MediaKind::Image | MediaKind::Audio => MEDIA_PULL_BATCH,
+                    MediaKind::Video => 1,
+                };
+                let batch = inventory.next_batch(pull_limit);
+                self.process_homogeneous_batch(db, warm, inventory, batch, publish)?;
             }
-            let pull_limit = match next_kind {
-                MediaKind::Text => TEXT_PULL_BATCH,
-                MediaKind::Image | MediaKind::Audio => MEDIA_PULL_BATCH,
-                MediaKind::Video => 1,
-            };
-            let batch = inventory.next_batch(pull_limit);
-            self.process_homogeneous_batch(db, warm, inventory, batch, publish)?;
             self.maybe_commit(db)?;
             self.maybe_publish(inventory, publish);
         }
@@ -1591,5 +1934,66 @@ mod tests {
             .probe_file(&shot, MediaKind::Image, pass.policy, &warm)
             .unwrap();
         assert!(matches!(again, ProbeOutcome::NeedsEncode(_)));
+    }
+
+    #[test]
+    fn pipelined_windows_cover_multi_batch_text_audio_and_video_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(tmp.path()).unwrap().join("library");
+        let store = root.with_file_name("store");
+        std::fs::create_dir(&root).unwrap();
+        let settings = SearchSettings::default();
+        pack::create_sparse_installed(&store);
+        pack::create_sparse_media_for(&store, settings.profile);
+
+        let mut names = Vec::new();
+        for i in 0..35 {
+            let name = format!("empty_{i:02}.txt");
+            std::fs::write(root.join(&name), b" ").unwrap();
+            names.push(name);
+        }
+        for i in 0..5 {
+            let name = format!("latin_{i:02}.txt");
+            std::fs::write(root.join(&name), b"\xe9t\xe9").unwrap();
+            names.push(name);
+        }
+        for i in 0..10 {
+            let name = format!("broken_{i:02}.wav");
+            std::fs::write(root.join(&name), b"RIFF\x04\0\0\0WAVE").unwrap();
+            names.push(name);
+        }
+        for i in 0..5 {
+            let name = format!("broken_{i:02}.mkv");
+            std::fs::write(root.join(&name), b"not a film").unwrap();
+            names.push(name);
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tree = explorer::scan(&root, explorer::ScanOptions::default(), &cancel).unwrap();
+        let mut last = None;
+        build(
+            &store,
+            settings,
+            &FolderIndexPolicy::default(),
+            &tree,
+            &root,
+            &cancel,
+            &false.into(),
+            None,
+            |progress| last = Some(progress.counts),
+        )
+        .unwrap();
+        let counts = last.unwrap();
+        assert_eq!((counts.failed, counts.ignored, counts.total), (20, 35, 55));
+
+        let mut db = Index::open(&store, settings.profile, &root).unwrap();
+        let policy = CheckPolicy::from_settings(settings, true);
+        let warm = db.preload_warm(policy.ffmpeg_stamp).unwrap();
+        for name in &names {
+            let path = root.join(name);
+            let kind = MediaKind::from_path(&path);
+            let probe = db.probe_file(&path, kind, policy, &warm).unwrap();
+            assert!(matches!(probe, ProbeOutcome::CachedFailure(_)), "{name}");
+        }
     }
 }

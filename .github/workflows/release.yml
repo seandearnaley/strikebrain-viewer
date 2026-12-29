@@ -272,7 +272,7 @@ jobs:
         shell: pwsh
         run: |
           Remove-Item -Recurse -Force target\llama\signed -ErrorAction Ignore
-          Copy-Item -Recurse target\llama\b13591 target\llama\signed
+          Copy-Item -Recurse target\llama\b13791 target\llama\signed
       - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         if: env.SIGN == 'true'
         with:
