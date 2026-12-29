@@ -601,6 +601,20 @@ Invariants: a load lands only for the file and tree that asked for it (the repla
 
 Where: `stage/images.rs`. Absent, Decoding, Decoded, Failed. One decode runs for each path and stamp; the picture on the stage is never evicted; each evicted picture is released once. No fault was found here, nor in `stage/document_images.rs`, the pictures of a Markdown document (Unread, Reading, Held, NoRoom).
 
+### Image text recognition (Live Text)
+
+Where: `stage/ocr.rs`, `Stage::{image_ocr, ocr_cache, ocr_task}`, `stage/loading.rs` (`ensure_image_ocr`), `stage/zoom.rs` (`TextOverlayState`).
+
+| From | Event | To |
+| --- | --- | --- |
+| Idle | decoded image on stage with OCR enabled and no matching `(path, stamp)` cache entry | Recognizing, on the background executor |
+| Recognizing | finishes for the shown `(path, stamp)` | Cached (up to 16 images); stage notifies if still showing |
+| Recognizing | another file, another stamp, or leaving the file view | Idle (`ocr_task` dropped, selection cleared) |
+| Cached | image changed on disk (`stamp` changed) | Recognizing again once the new pixels decode |
+| Selected | Esc, click outside text, or leaving the image | Unselected; Esc stays on the image while clearing a selection |
+
+Invariants: at most one OCR task runs at a time; recognized text and selection highlights apply only when `(path, stamp)` matches the image currently on stage in file view; when no text is detected the HUD shows no Live Text control and `Copy` propagates to file copy.
+
 ### Text, table and diagram
 
 Where: `show_text`, `tables_as_text`, `mermaid_mode`, `toggle_table`.

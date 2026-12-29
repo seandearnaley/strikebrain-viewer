@@ -9,6 +9,7 @@
 
 mod content;
 mod filter_bar;
+mod scroll;
 mod selection_bar;
 mod smart_views;
 
@@ -31,9 +32,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EventEmitter,
     FocusHandle, Focusable, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window, canvas, container_query, div,
-    point, prelude::*, px, uniform_list,
+    ScrollEvent, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window, canvas,
+    container_query, div, point, prelude::*, px, uniform_list,
 };
 
 use crate::app::AppView;
@@ -107,6 +108,7 @@ pub(crate) struct ExplorerPanel {
     stage_focus: FocusHandle,
     filter: Entity<InputState>,
     scroll: UniformListScrollHandle,
+    scroll_physics: scroll::TreeScrollPhysics,
     /// Rendered bounds of `#tree`, used to map drop coordinates to folder slots (`STR-53`).
     tree_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Active top-level insertion line while dragging a folder or external drop over `#tree`.
@@ -172,14 +174,17 @@ impl ExplorerPanel {
                 window,
                 |this, _, event: &StateEvent, window, cx| match event {
                     StateEvent::RowsReplaced => {
+                        this.scroll_physics.stop_coast();
                         this.reveal_focus(cx);
                         this.sync_priority_focus(cx);
                     }
                     StateEvent::CurrentMoved => {
+                        this.scroll_physics.stop_coast();
                         this.reveal_current(cx);
                         this.sync_priority_focus(cx);
                     }
                     StateEvent::TopRow(row) => {
+                        this.scroll_physics.stop_coast();
                         // Strict: at the top even when it is already on screen.
                         this.scroll.scroll_to_item_strict(*row, ScrollStrategy::Top);
                     }
@@ -187,7 +192,10 @@ impl ExplorerPanel {
                         top,
                         rows_before,
                         focus_before,
-                    } => this.rows_moved(*top, *rows_before, *focus_before, cx),
+                    } => {
+                        this.scroll_physics.stop_coast();
+                        this.rows_moved(*top, *rows_before, *focus_before, cx);
+                    }
                     StateEvent::FilterSynced => {
                         let query = this.state.read(cx).query().to_owned();
                         this.filter.update(cx, |input, cx| {
@@ -232,6 +240,7 @@ impl ExplorerPanel {
             stage_focus,
             filter,
             scroll,
+            scroll_physics: scroll::TreeScrollPhysics::default(),
             tree_bounds: Rc::new(Cell::new(Bounds::default())),
             drop_indicator: None,
             drop_folder: None,
@@ -385,6 +394,7 @@ impl ExplorerPanel {
     }
 
     fn after_key(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        self.scroll_physics.stop_coast();
         if let Some(row) = row {
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
@@ -474,6 +484,7 @@ impl ExplorerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.scroll_physics.stop_coast();
         if self
             .state
             .update(cx, |state, cx| state.row_action(row, action, cx))
@@ -601,6 +612,7 @@ impl ExplorerPanel {
     /// Any pointer press in the pane, or on the window's title bar, hides
     /// the focus ring.
     pub(crate) fn pointer_down(&mut self, cx: &mut Context<Self>) {
+        self.scroll_physics.stop_coast();
         if self.ring {
             self.ring = false;
             cx.notify();
@@ -913,6 +925,7 @@ impl ExplorerPanel {
             .on_action(cx.listener(Self::clear_filter))
             .on_action(cx.listener(Self::cancel_inline_rename))
             .on_action(cx.listener(Self::remove_folder))
+            .on_scroll(cx.listener(Self::handle_tree_scroll))
             .relative()
             .size_full()
             .child(bounds_probe)
@@ -953,6 +966,99 @@ impl ExplorerPanel {
                 area.child(Self::render_selection_bar(selected, can_mutate, cx))
             })
             .into_any_element()
+    }
+
+    fn handle_tree_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows_len = self
+            .state
+            .read(cx)
+            .explorer()
+            .map_or(0, |explorer| explorer.rows().len());
+        let Some(metrics) = self.scroll_metrics(rows_len, window) else {
+            self.scroll_physics.stop_coast();
+            return;
+        };
+        let now = cx.background_executor().now();
+        let outcome = self.scroll_physics.on_scroll(event, metrics, now);
+        let at_wall = if outcome.extra_y.abs() > 0.01 {
+            let (moved, wall) = self.apply_tree_scroll_delta(outcome.extra_y, metrics.max_scroll);
+            if moved {
+                cx.notify();
+            }
+            wall
+        } else {
+            false
+        };
+        if at_wall {
+            self.scroll_physics.stop_coast();
+        } else if outcome.start_coast {
+            self.schedule_scroll_coast(window, cx);
+        }
+    }
+
+    fn scroll_metrics(&self, rows_len: usize, window: &Window) -> Option<scroll::ScrollMetrics> {
+        let state = self.scroll.0.borrow();
+        let max_scroll = state.base_handle.max_offset().y.as_f32();
+        if max_scroll <= 0.0 {
+            return None;
+        }
+        let viewport_height = state.base_handle.bounds().size.height.as_f32();
+        drop(state);
+        let row_height = row_height(&self.scroll, rows_len).map_or(28.0, Pixels::as_f32);
+        Some(scroll::ScrollMetrics {
+            row_height,
+            line_height: window.line_height().as_f32(),
+            viewport_height,
+            max_scroll,
+        })
+    }
+
+    fn apply_tree_scroll_delta(&self, delta_y: f32, max_scroll: f32) -> (bool, bool) {
+        let handle = &self.scroll.0.borrow().base_handle;
+        let offset = handle.offset();
+        let clamped_current = offset.y.clamp(px(-max_scroll), px(0.));
+        let next_y = (offset.y + px(delta_y)).clamp(px(-max_scroll), px(0.));
+        let moved = (next_y - clamped_current).abs() >= px(0.05);
+        if (next_y - offset.y).abs() >= px(0.05) {
+            handle.set_offset(point(offset.x, next_y));
+        }
+        let at_wall = (delta_y < 0.0 && next_y <= px(-max_scroll + 0.05))
+            || (delta_y > 0.0 && next_y >= px(-0.05));
+        (moved, at_wall)
+    }
+
+    fn schedule_scroll_coast(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.scroll_physics.mark_coast_scheduled();
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _alive = weak.update(cx, |this, cx| this.step_scroll_coast(window, cx));
+        });
+    }
+
+    fn step_scroll_coast(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(delta_y) = self.scroll_physics.step_coast(now) else {
+            return;
+        };
+        let max_scroll = self.scroll.0.borrow().base_handle.max_offset().y.as_f32();
+        if max_scroll <= 0.0 {
+            self.scroll_physics.stop_coast();
+            return;
+        }
+        let (moved, at_wall) = self.apply_tree_scroll_delta(delta_y, max_scroll);
+        if moved {
+            cx.notify();
+        }
+        if !moved || at_wall {
+            self.scroll_physics.stop_coast();
+        } else if self.scroll_physics.has_coast() {
+            self.schedule_scroll_coast(window, cx);
+        }
     }
 
     fn handle_tree_drag_move(

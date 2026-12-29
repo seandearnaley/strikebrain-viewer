@@ -58,6 +58,7 @@ mod links;
 pub(crate) mod load;
 mod loading;
 pub(crate) mod mermaid;
+pub(crate) mod ocr;
 mod pdf;
 pub(crate) mod picture;
 pub(crate) mod raw;
@@ -121,6 +122,8 @@ impl Drop for Load {
 
 /// How much loaded text the stage keeps: 32 MB.
 const TEXT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+const IMAGE_OCR_CACHE_SIZE: usize = 16;
 
 /// Whether the Stage collapsible Related neighbor rail is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -332,6 +335,12 @@ struct CachedText {
     table: Option<Arc<Cells>>,
 }
 
+#[derive(Clone, Debug)]
+struct CachedOcr {
+    stamp: Stamp,
+    text: Arc<ocr::ImageText>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioPlayback {
     Idle,
@@ -536,6 +545,9 @@ pub(crate) struct Stage {
     /// Stamps the gallery neighbours to decode ahead. Replaced likewise.
     preload: Option<Task<Result<()>>>,
     images: Entity<StageImages>,
+    image_ocr: ocr::ImageOcr,
+    ocr_cache: Lru<Arc<Path>, CachedOcr>,
+    ocr_task: Option<(Arc<Path>, Stamp, Task<()>)>,
     audio_engine: AudioEngine,
     audio: Entity<AudioView>,
     video: Entity<VideoView>,
@@ -742,7 +754,11 @@ impl Stage {
         );
         let text_views = TextViews::new(window, cx);
         let images = cx.new(StageImages::new);
-        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        cx.observe(&images, |this, _, cx| {
+            this.ensure_image_ocr(cx);
+            cx.notify();
+        })
+        .detach();
         let find = StageFind::new(window, cx);
         let markdown_observer =
             cx.observe_in(&text_views.markdown, window, |this, _, window, cx| {
@@ -768,6 +784,9 @@ impl Stage {
             load: None,
             preload: None,
             images,
+            image_ocr: session.image_ocr.clone(),
+            ocr_cache: Lru::new(IMAGE_OCR_CACHE_SIZE),
+            ocr_task: None,
             audio_engine,
             audio: views.audio,
             video: views.video,
@@ -893,6 +912,75 @@ impl Stage {
                 _ => {}
             },
         )
+    }
+
+    pub(crate) fn set_image_ocr(&mut self, ocr: ocr::ImageOcr, cx: &mut Context<Self>) {
+        self.image_ocr = ocr;
+        self.ocr_cache.drain().for_each(drop);
+        self.ocr_task = None;
+        self.zoom.clear_text_selection();
+        self.ensure_image_ocr(cx);
+        cx.notify();
+    }
+
+    pub(super) fn current_image_text(&self) -> Option<Arc<ocr::ImageText>> {
+        if self.asked.mode != StageMode::File || self.asked.folder.is_some() {
+            return None;
+        }
+        let Content::Image(file, _) = &self.content else {
+            return None;
+        };
+        let stamp = self
+            .showing
+            .as_ref()
+            .filter(|showing| showing.path == file.path)
+            .and_then(|showing| showing.stamp)?;
+        self.ocr_cache
+            .peek(&file.path)
+            .filter(|entry| entry.stamp == stamp && !entry.text.is_empty())
+            .map(|entry| Arc::clone(&entry.text))
+    }
+
+    pub(super) fn selected_image_text(&self) -> Option<String> {
+        let sel = self.zoom.text.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let text = self.current_image_text()?;
+        let extracted = text.extract_text(sel);
+        (!extracted.is_empty()).then_some(extracted)
+    }
+
+    pub(super) fn copy_image_text(
+        &mut self,
+        _: &gpui_kit::component::input::Copy,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(selected) = self.selected_image_text() {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(selected));
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn select_all_image_text(
+        &mut self,
+        _: &gpui_kit::component::input::SelectAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sel) = self
+            .current_image_text()
+            .and_then(|text| text.all_selection())
+        {
+            self.zoom.text.selection = Some(sel);
+            self.zoom.text.dragging = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
     }
 
     pub(crate) fn search(&self) -> &Entity<StageSearch> {
@@ -1174,6 +1262,10 @@ impl Stage {
     /// keyboard focus on the stage, its ring showing after a key; with
     /// fewer than two files checked, Esc goes to the explorer.
     fn show_gallery(&mut self, key: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if key && self.zoom.clear_text_selection() {
+            cx.notify();
+            return;
+        }
         if self.asked.is_compare() {
             self.state.update(cx, AppState::close_compare);
             window.focus(&self.focus_handle, cx);
@@ -1195,6 +1287,10 @@ impl Stage {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.zoom.clear_text_selection() {
+            cx.notify();
+            return;
+        }
         self.state.update(cx, AppState::stop_presenting);
         // Back in the gallery by a key: its focus ring shows.
         if self.state.read(cx).shows_gallery() {

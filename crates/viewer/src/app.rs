@@ -120,6 +120,7 @@ pub struct Session {
     pub watch: bool,
     /// Where playback is heard: nowhere, unless told.
     pub audio_output: crate::AudioOutput,
+    pub image_ocr: crate::ImageOcr,
     pub trash_backend: crate::TrashBackend,
     pub clipboard_backend: crate::ClipboardBackend,
     /// The bounds the window opened with, as [`SavedWindow`] holds them:

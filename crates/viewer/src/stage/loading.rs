@@ -13,7 +13,8 @@ use super::load::{self, Held, Loaded, Stamp};
 use super::raw;
 use super::related::{RelatedQuery, RelatedRail};
 use super::{
-    Asked, AtlasView, AudioView, CachedText, Content, File, Load, Showing, Stage, StorageView,
+    Asked, AtlasView, AudioView, CachedOcr, CachedText, Content, File, Load, Showing, Stage,
+    StorageView,
 };
 use crate::search::slab_cache::MomentQuery;
 
@@ -129,6 +130,8 @@ impl Stage {
     ) {
         if !is_file_view {
             self.images.update(cx, |images, cx| images.leave_stage(cx));
+            self.ocr_task = None;
+            self.zoom.clear_text_selection();
             self.text_views.leave_images(cx);
             self.mermaid_file.update(cx, super::MermaidFileView::rest);
             self.pdf.update(cx, |pdf, cx| pdf.rest(cx));
@@ -268,6 +271,7 @@ impl Stage {
             self.hear_again(&file.path, cx);
         }
         self.refresh_pictures(cx);
+        self.ensure_image_ocr(cx);
         self.reveal_fragment(window, cx);
         self.reveal_match(window, cx);
         self.reveal_seek(cx);
@@ -657,6 +661,7 @@ impl Stage {
         }
         if !matches!(content, Content::Image(..)) {
             self.images.update(cx, |images, cx| images.leave_stage(cx));
+            self.ocr_task = None;
         }
         if !matches!(content, Content::Markdown(_)) {
             self.text_views.leave_images(cx);
@@ -668,6 +673,8 @@ impl Stage {
         let stamp_of = |showing: &Option<Showing>| showing.as_ref().and_then(|now| now.stamp);
         if !same_view || stamp_of(&self.showing) != stamp_of(&showing) {
             self.clear_heatmap(cx);
+            self.ocr_task = None;
+            self.zoom.clear_text_selection();
         }
         if !same_view {
             self.zoom = self
@@ -678,10 +685,79 @@ impl Stage {
         }
         self.content = content;
         self.showing = showing;
+        self.ensure_image_ocr(cx);
         if same_view && self.find.is_open() {
             self.apply_find(false, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn ensure_image_ocr(&mut self, cx: &mut Context<Self>) {
+        if !self.image_ocr.is_enabled()
+            || self.asked.mode != super::StageMode::File
+            || self.asked.folder.is_some()
+        {
+            return;
+        }
+        let Content::Image(file, _) = &self.content else {
+            return;
+        };
+        let Some(stamp) = self
+            .showing
+            .as_ref()
+            .filter(|showing| showing.path == file.path)
+            .and_then(|showing| showing.stamp)
+        else {
+            return;
+        };
+        if self
+            .ocr_cache
+            .peek(&file.path)
+            .is_some_and(|entry| entry.stamp == stamp)
+        {
+            self.ocr_cache.get(&file.path);
+            return;
+        }
+        if self
+            .ocr_task
+            .as_ref()
+            .is_some_and(|(path, task_stamp, _)| *path == file.path && *task_stamp == stamp)
+        {
+            return;
+        }
+        let Some(Ok(picture)) = self.images.read(cx).picture(&file.path) else {
+            return;
+        };
+        let path = Arc::clone(&file.path);
+        let stored_path = Arc::clone(&path);
+        let image = Arc::clone(&picture.image);
+        let ocr = self.image_ocr.clone();
+        let task_path = Arc::clone(&path);
+        let task = cx.spawn(async move |this, cx| {
+            let text = cx
+                .background_spawn(async move { Arc::new(ocr.recognize(&task_path, &image)) })
+                .await;
+            let _alive = this.update(cx, |this, cx| {
+                if this
+                    .ocr_task
+                    .as_ref()
+                    .is_some_and(|(p, s, _)| *p == path && *s == stamp)
+                {
+                    this.ocr_task = None;
+                }
+                this.ocr_cache
+                    .insert(Arc::clone(&path), CachedOcr { stamp, text }, 1);
+                let still_showing = this
+                    .showing
+                    .as_ref()
+                    .is_some_and(|now| now.path == path && now.stamp == Some(stamp))
+                    && matches!(this.content, Content::Image(..));
+                if still_showing {
+                    cx.notify();
+                }
+            });
+        });
+        self.ocr_task = Some((stored_path, stamp, task));
     }
 
     /// Keyboard focus inside the view on the stage, which is going away,

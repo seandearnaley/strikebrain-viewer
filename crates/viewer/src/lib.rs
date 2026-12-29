@@ -42,6 +42,7 @@ pub use search::{
     CLI_SEARCH_SUBCOMMAND, ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode,
     SearchSettings, SeedPolarity, Sensitivity, VisionDetail, run_cli_search,
 };
+pub use stage::ocr::{ImageOcr, ImageText, NormRect, OcrLine, OcrWord};
 pub use stage::{GalleryProbe, StageProbe};
 pub use state::{
     AppState, FOLLOW_SETTLE_DELAY, FolderLayout, Launch, SLOW_DELETE, ScanStatus, StageView,

@@ -63,6 +63,8 @@ Check two or more files in the sidebar and the stage shows them together as a ga
 
 On an open image, scroll to zoom around the pointer and drag to pan. Click the percentage for actual size (100%), or **Fit** to see the whole image. An image you open starts fitted. While one is zoomed in, moving to the previous or next file keeps the zoom and the place.
 
+On macOS and Windows, text inside an open image is recognized locally on your device. Point at text to get a text cursor, drag to select across words and lines (double-click a word, triple-click a line, or press ⌘A to select all), and copy it with ⌘C or the right-click menu. When text is found, a highlight button joins the image's bottom bar to outline every detected line. With nothing selected, ⌘C still copies the file.
+
 The app follows each folder on disk and refreshes it when it changes. A file opened on its own is not followed; Refresh (⌘R), or opening it again, reads it again.
 
 ## Search

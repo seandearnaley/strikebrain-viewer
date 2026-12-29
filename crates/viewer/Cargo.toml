@@ -103,12 +103,18 @@ libc = "0.2.191"
 # Resolves macOS Finder aliases, native APFS file operations, Trash, and NSPasteboard
 # file interop without unsafe code. GPUI's macOS backend already builds these crates.
 [target.'cfg(target_os = "macos")'.dependencies]
+cidre = { version = "0.30.1", default-features = false, features = ["vn", "macos_13_0"] }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL"] }
+
+# Native Windows.Media.Ocr for image text selection without unsafe code.
+# GPUI's Windows backend already locks this crate.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Graphics_Imaging", "Media_Ocr", "Storage_Streams"] }
 
 # The resource compiler, for the executable's icon and version details.
 # GPUI already builds this crate for its own manifest.
