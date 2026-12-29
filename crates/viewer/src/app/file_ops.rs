@@ -57,7 +57,10 @@ pub(super) enum QueuedFileOp {
         name: Option<String>,
         inline_rename: bool,
     },
-    Undo(Option<UndoId>),
+    Undo {
+        id: Option<UndoId>,
+        enforce_workspace: bool,
+    },
 }
 
 struct UndoOffer {
@@ -209,13 +212,25 @@ impl AppView {
         );
     }
 
+    pub(crate) fn has_pending_file_ops(&self) -> bool {
+        self.file_op_running || !self.pending_file_ops.is_empty()
+    }
+
     pub(crate) fn enqueue_programmatic_undo(
         &mut self,
         id: Option<UndoId>,
+        enforce_workspace: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.run_file_undo(id, window, cx);
+        self.enqueue_file_op(
+            QueuedFileOp::Undo {
+                id,
+                enforce_workspace,
+            },
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn push_agent_notice(message: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -875,8 +890,11 @@ impl AppView {
                     Self::run_new_folder_now(parent, name, inline_rename, window, cx);
                     return;
                 }
-                QueuedFileOp::Undo(id) => {
-                    if self.run_undo_now(id, window, cx) {
+                QueuedFileOp::Undo {
+                    id,
+                    enforce_workspace,
+                } => {
+                    if self.run_undo_now(id, enforce_workspace, window, cx) {
                         self.file_op_running = true;
                         return;
                     }
@@ -1368,15 +1386,37 @@ impl AppView {
     }
 
     fn run_file_undo(&mut self, id: Option<UndoId>, window: &mut Window, cx: &mut Context<Self>) {
-        self.enqueue_file_op(QueuedFileOp::Undo(id), window, cx);
+        self.enqueue_file_op(
+            QueuedFileOp::Undo {
+                id,
+                enforce_workspace: false,
+            },
+            window,
+            cx,
+        );
     }
 
     fn run_undo_now(
         &mut self,
         id: Option<UndoId>,
+        enforce_workspace: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if enforce_workspace {
+            let allowed = {
+                let state = self.state.read(cx);
+                let roots = state.open_folder_roots();
+                state.peek_undo_entry(id).is_some_and(|entry| {
+                    let paths = entry.workspace_paths();
+                    crate::commands::dispatch::validate_undo_paths_in_workspace(&paths, &roots)
+                        .is_ok()
+                })
+            };
+            if !allowed {
+                return false;
+            }
+        }
         let taken = self
             .state
             .update(cx, |state, cx| state.take_undo_entry(id, cx));

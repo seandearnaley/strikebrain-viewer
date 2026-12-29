@@ -369,6 +369,9 @@ pub(crate) fn run_library_query(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?
             };
+            if folders.is_empty() {
+                return Err("No workspace folders are currently open".to_owned());
+            }
             let cli_args = CliSearchArgs {
                 folders,
                 kind: parse_kind_opt(args.kind.as_deref())?,
@@ -513,9 +516,19 @@ pub(crate) fn run_library_query(
             let store = store_dir;
             let model_installed = store.is_some_and(|s| search::installed(s, profile));
             let media_installed = store.is_some_and(|s| search::media_installed(s, profile));
-            let stored = store
+            let stored: Vec<_> = store
                 .and_then(|s| search::catalog(s, profile).ok())
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| {
+                    let entry_canon =
+                        explorer::canonical(&entry.path).unwrap_or_else(|_| entry.path.clone());
+                    allowed_roots.iter().any(|root| {
+                        let root_canon = explorer::canonical(root).unwrap_or_else(|_| root.clone());
+                        entry_canon.starts_with(&root_canon)
+                    })
+                })
+                .collect();
             Ok(json!({
                 "server_mode": mode_label,
                 "profile": profile.id(),
@@ -795,5 +808,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(query_cancelled.to_ascii_lowercase().contains("cancel"));
+
+        let empty_search = run_library_query(
+            &QueryLibraryArgs {
+                operation: "hybrid_search".to_owned(),
+                query: Some("anything".to_owned()),
+                path: None,
+                folder_a: None,
+                folder_b: None,
+                folders: Vec::new(),
+                kind: None,
+                mode: None,
+                sensitivity: None,
+                limit: Some(10),
+            },
+            &[],
+            None,
+            None,
+            "live_gui",
+            &stop,
+        )
+        .unwrap_err();
+        assert!(empty_search.contains("No workspace folders"));
     }
 }

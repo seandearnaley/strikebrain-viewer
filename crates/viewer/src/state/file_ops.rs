@@ -358,6 +358,11 @@ impl AppState {
         self.undo_stack.push(entry)
     }
 
+    #[must_use]
+    pub(crate) fn peek_undo_entry(&self, id: Option<UndoId>) -> Option<&UndoEntry> {
+        self.undo_stack.peek(id)
+    }
+
     pub(crate) fn take_undo_entry(
         &mut self,
         id: Option<UndoId>,

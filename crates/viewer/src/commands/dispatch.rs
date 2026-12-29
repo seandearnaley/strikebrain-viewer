@@ -242,6 +242,62 @@ pub(crate) fn validate_workspace_leaf_path(
     }
 }
 
+fn resolve_existing_ancestor_path(path: &Path) -> Result<PathBuf, CommandError> {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+    {
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+    loop {
+        if let Ok(canon) = explorer::canonical(cur) {
+            let mut resolved = canon;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = cur.file_name() else {
+            return Err(CommandError::SecurityViolation(format!(
+                "Could not resolve workspace ancestor for '{}'",
+                path.display()
+            )));
+        };
+        let Some(parent) = cur.parent() else {
+            return Err(CommandError::SecurityViolation(format!(
+                "Could not resolve workspace ancestor for '{}'",
+                path.display()
+            )));
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+}
+
+pub(crate) fn validate_undo_paths_in_workspace(
+    paths: &[&Path],
+    roots: &[PathBuf],
+) -> Result<(), CommandError> {
+    if roots.is_empty() {
+        return Err(CommandError::SecurityViolation(
+            "No workspace folders are currently open".to_owned(),
+        ));
+    }
+    for &path in paths {
+        if !path.is_absolute() {
+            return Err(CommandError::SecurityViolation(format!(
+                "Undo path must be absolute: {}",
+                path.display()
+            )));
+        }
+        let resolved = resolve_existing_ancestor_path(path)?;
+        is_within_workspace(&resolved, roots)?;
+    }
+    Ok(())
+}
+
 #[must_use]
 pub(crate) fn snapshot_live_saved(app: &AppView, cx: &App) -> Saved {
     let state = app.state().read(cx);
@@ -662,6 +718,15 @@ pub(crate) fn try_prepare_background_command(
             } else {
                 arg.folders
             };
+            if folders.is_empty() {
+                return Err(if enforce_workspace_bounds {
+                    CommandError::SecurityViolation(
+                        "No workspace folders are currently open".to_owned(),
+                    )
+                } else {
+                    CommandError::Unavailable("No open folder to search".to_owned())
+                });
+            }
             let stage_scope = explicit_single_folder.then(|| folders[0].clone());
             let cli_args = CliSearchArgs {
                 folders,
@@ -1685,10 +1750,21 @@ pub(crate) fn execute(
             } else {
                 None
             };
+            if enforce_workspace_bounds {
+                let state = app.state().read(cx);
+                if let Some(entry) = state.peek_undo_entry(undo_id) {
+                    let paths = entry.workspace_paths();
+                    validate_undo_paths_in_workspace(&paths, &open_roots)?;
+                } else if dry_run || !app.has_pending_file_ops() {
+                    return Err(CommandError::Unavailable(
+                        "No file operation is available to undo".to_owned(),
+                    ));
+                }
+            }
             if dry_run {
                 json!({ "would_undo": undo_id.map(UndoId::raw) })
             } else {
-                app.enqueue_programmatic_undo(undo_id, window, cx);
+                app.enqueue_programmatic_undo(undo_id, enforce_workspace_bounds, window, cx);
                 json!({ "queued_undo": true })
             }
         }
@@ -2455,5 +2531,89 @@ mod tests {
             crate::search::Sensitivity::Strict
         );
         assert_eq!(recipe.scope, crate::search::SearchScope::Folder(sub));
+    }
+
+    #[gpui_kit::test]
+    fn empty_workspace_mcp_search_and_out_of_workspace_undo_are_blocked(cx: &mut TestAppContext) {
+        let indexed_a = Indexed::new(&[("secret_a.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed_a.open(cx, FolderLayout::Gallery);
+        let original = indexed_a.root.join("secret_a.txt");
+        let renamed = indexed_a.root.join("renamed_a.txt");
+
+        let full = CommandCaller::Mcp {
+            max_tier: SafetyTier::ReversibleFilesystem,
+            dry_run: false,
+        };
+        let _renamed = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(
+                        app,
+                        "file.rename_path",
+                        json!({ "path": original.clone(), "new_name": "renamed_a.txt" }),
+                        full,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .unwrap();
+        cx.run_until_parked();
+        assert!(renamed.exists());
+        assert!(!original.exists());
+
+        let _removed = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(
+                        app,
+                        "workspace.remove_folder_path",
+                        json!({ "path": indexed_a.root.clone() }),
+                        full,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .unwrap();
+        cx.run_until_parked();
+
+        let search_denied = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(
+                        app,
+                        "search.query",
+                        json!({ "query": "secret_a" }),
+                        CommandCaller::Mcp {
+                            max_tier: SafetyTier::ReadOnly,
+                            dry_run: false,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            search_denied,
+            Err(CommandError::SecurityViolation(_))
+        ));
+
+        let undo_denied = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(app, "file.undo", json!({}), full, window, cx)
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            undo_denied,
+            Err(CommandError::SecurityViolation(_))
+        ));
+        assert!(renamed.exists());
+        assert!(!original.exists());
     }
 }
