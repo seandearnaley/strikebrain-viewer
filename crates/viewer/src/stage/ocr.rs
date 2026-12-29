@@ -470,15 +470,44 @@ fn distance_to_span(v: f32, start: f32, end: f32) -> f32 {
     }
 }
 
-fn sort_reading_order(lines: &mut [OcrLine]) {
+fn sort_reading_order(lines: &mut Vec<OcrLine>) {
     lines.sort_by(|a, b| {
-        let same_row_tol = a.rect.height.min(b.rect.height) * 0.5;
-        if (a.rect.center_y() - b.rect.center_y()).abs() <= same_row_tol {
-            a.rect.left.total_cmp(&b.rect.left)
-        } else {
-            a.rect.top.total_cmp(&b.rect.top)
-        }
+        a.rect
+            .center_y()
+            .total_cmp(&b.rect.center_y())
+            .then_with(|| a.rect.left.total_cmp(&b.rect.left))
+            .then_with(|| a.rect.top.total_cmp(&b.rect.top))
     });
+    let mut ordered = Vec::with_capacity(lines.len());
+    let mut row: Vec<OcrLine> = Vec::new();
+    let mut row_y = 0.0_f32;
+    let mut row_h = 0.0_f32;
+    let sort_row = |row: &mut Vec<OcrLine>| {
+        row.sort_by(|a, b| {
+            a.rect
+                .left
+                .total_cmp(&b.rect.left)
+                .then_with(|| a.rect.top.total_cmp(&b.rect.top))
+        });
+    };
+    for line in lines.drain(..) {
+        let same_row = !row.is_empty()
+            && (line.rect.center_y() - row_y).abs() <= row_h.min(line.rect.height) * 0.5;
+        if !same_row && !row.is_empty() {
+            sort_row(&mut row);
+            ordered.append(&mut row);
+        }
+        if row.is_empty() {
+            row_y = line.rect.center_y();
+            row_h = line.rect.height;
+        }
+        row.push(line);
+    }
+    if !row.is_empty() {
+        sort_row(&mut row);
+        ordered.append(&mut row);
+    }
+    *lines = ordered;
 }
 
 type CustomOcrFn = dyn Fn(&Path) -> ImageText + Send + Sync;
@@ -506,12 +535,18 @@ impl ImageOcr {
         !matches!(self, Self::Disabled)
     }
 
-    pub(crate) fn recognize(&self, path: &Path, image: &Arc<RenderImage>) -> ImageText {
+    pub(crate) fn recognize(&self, path: &Path, image: Arc<RenderImage>) -> ImageText {
         match self {
             Self::Disabled => ImageText::default(),
-            Self::Custom(provider) => provider(path),
-            Self::System => encode_render_image_bmp(image)
-                .map_or_else(ImageText::default, |(bmp, w, h)| recognize_bmp(&bmp, w, h)),
+            Self::Custom(provider) => {
+                drop(image);
+                provider(path)
+            }
+            Self::System => {
+                let encoded = encode_render_image_bmp(&image);
+                drop(image);
+                encoded.map_or_else(ImageText::default, |(bmp, w, h)| recognize_bmp(&bmp, w, h))
+            }
         }
     }
 }
@@ -1129,5 +1164,39 @@ mod tests {
         let rgb = composite_bgra_to_rgb(4, 4, &light_on_clear);
         assert_eq!(*rgb.get_pixel(0, 0), Rgb([245, 245, 245]));
         assert_eq!(*rgb.get_pixel(1, 0), Rgb([24, 24, 24]));
+    }
+
+    #[test]
+    fn reading_order_handles_staggered_and_overlapping_boxes_without_panicking() {
+        let make = |label: &str, left: f32, top: f32, height: f32| {
+            OcrLine::from_words(vec![(
+                label.into(),
+                NormRect::from_bounds(left, top, left + 0.15, top + height),
+            )])
+            .unwrap()
+        };
+        let triple = ImageText::new(vec![
+            make("A", 0.70, 0.10, 0.10),
+            make("B", 0.40, 0.14, 0.10),
+            make("C", 0.10, 0.18, 0.10),
+        ]);
+        assert_eq!(triple.full_text(), "B\nA\nC");
+
+        let mut staggered = Vec::new();
+        for i in 0..100_u32 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "small test loop indices convert accurately to f32"
+            )]
+            let top = (i as f32 * 0.008) % 0.85;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "small test loop indices convert accurately to f32"
+            )]
+            let left = ((99 - i) % 10) as f32 * 0.08;
+            staggered.push(make(&format!("L{i}"), left, top, 0.10));
+        }
+        let sorted = ImageText::new(staggered);
+        assert_eq!(sorted.lines.len(), 100);
     }
 }

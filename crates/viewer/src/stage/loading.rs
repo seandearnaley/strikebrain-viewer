@@ -130,7 +130,6 @@ impl Stage {
     ) {
         if !is_file_view {
             self.images.update(cx, |images, cx| images.leave_stage(cx));
-            self.ocr_task = None;
             self.zoom.clear_text_selection();
             self.text_views.leave_images(cx);
             self.mermaid_file.update(cx, super::MermaidFileView::rest);
@@ -661,7 +660,6 @@ impl Stage {
         }
         if !matches!(content, Content::Image(..)) {
             self.images.update(cx, |images, cx| images.leave_stage(cx));
-            self.ocr_task = None;
         }
         if !matches!(content, Content::Markdown(_)) {
             self.text_views.leave_images(cx);
@@ -673,7 +671,6 @@ impl Stage {
         let stamp_of = |showing: &Option<Showing>| showing.as_ref().and_then(|now| now.stamp);
         if !same_view || stamp_of(&self.showing) != stamp_of(&showing) {
             self.clear_heatmap(cx);
-            self.ocr_task = None;
             self.zoom.clear_text_selection();
         }
         if !same_view {
@@ -718,46 +715,39 @@ impl Stage {
             self.ocr_cache.get(&file.path);
             return;
         }
-        if self
-            .ocr_task
-            .as_ref()
-            .is_some_and(|(path, task_stamp, _)| *path == file.path && *task_stamp == stamp)
-        {
+        if self.ocr_worker.in_flight.is_some() {
             return;
         }
         let Some(Ok(picture)) = self.images.read(cx).picture(&file.path) else {
             return;
         };
         let path = Arc::clone(&file.path);
-        let stored_path = Arc::clone(&path);
         let image = Arc::clone(&picture.image);
         let ocr = self.image_ocr.clone();
         let task_path = Arc::clone(&path);
+        let provider_gen = self.ocr_worker.provider_generation;
         let task = cx.spawn(async move |this, cx| {
             let text = cx
-                .background_spawn(async move { Arc::new(ocr.recognize(&task_path, &image)) })
+                .background_spawn(async move { Arc::new(ocr.recognize(&task_path, image)) })
                 .await;
             let _alive = this.update(cx, |this, cx| {
-                if this
-                    .ocr_task
-                    .as_ref()
-                    .is_some_and(|(p, s, _)| *p == path && *s == stamp)
-                {
-                    this.ocr_task = None;
+                this.ocr_worker.in_flight = None;
+                if provider_gen == this.ocr_worker.provider_generation {
+                    this.ocr_cache
+                        .insert(Arc::clone(&path), CachedOcr { stamp, text }, 1);
+                    let still_showing = this
+                        .showing
+                        .as_ref()
+                        .is_some_and(|now| now.path == path && now.stamp == Some(stamp))
+                        && matches!(this.content, Content::Image(..));
+                    if still_showing {
+                        cx.notify();
+                    }
                 }
-                this.ocr_cache
-                    .insert(Arc::clone(&path), CachedOcr { stamp, text }, 1);
-                let still_showing = this
-                    .showing
-                    .as_ref()
-                    .is_some_and(|now| now.path == path && now.stamp == Some(stamp))
-                    && matches!(this.content, Content::Image(..));
-                if still_showing {
-                    cx.notify();
-                }
+                this.ensure_image_ocr(cx);
             });
         });
-        self.ocr_task = Some((stored_path, stamp, task));
+        self.ocr_worker.in_flight = Some(task);
     }
 
     /// Keyboard focus inside the view on the stage, which is going away,

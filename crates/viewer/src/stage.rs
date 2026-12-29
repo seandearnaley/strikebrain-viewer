@@ -341,6 +341,12 @@ struct CachedOcr {
     text: Arc<ocr::ImageText>,
 }
 
+#[derive(Default)]
+struct OcrWorker {
+    in_flight: Option<Task<()>>,
+    provider_generation: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioPlayback {
     Idle,
@@ -547,7 +553,7 @@ pub(crate) struct Stage {
     images: Entity<StageImages>,
     image_ocr: ocr::ImageOcr,
     ocr_cache: Lru<Arc<Path>, CachedOcr>,
-    ocr_task: Option<(Arc<Path>, Stamp, Task<()>)>,
+    ocr_worker: OcrWorker,
     audio_engine: AudioEngine,
     audio: Entity<AudioView>,
     video: Entity<VideoView>,
@@ -786,7 +792,7 @@ impl Stage {
             images,
             image_ocr: session.image_ocr.clone(),
             ocr_cache: Lru::new(IMAGE_OCR_CACHE_SIZE),
-            ocr_task: None,
+            ocr_worker: OcrWorker::default(),
             audio_engine,
             audio: views.audio,
             video: views.video,
@@ -917,7 +923,7 @@ impl Stage {
     pub(crate) fn set_image_ocr(&mut self, ocr: ocr::ImageOcr, cx: &mut Context<Self>) {
         self.image_ocr = ocr;
         self.ocr_cache.drain().for_each(drop);
-        self.ocr_task = None;
+        self.ocr_worker.provider_generation = self.ocr_worker.provider_generation.wrapping_add(1);
         self.zoom.clear_text_selection();
         self.ensure_image_ocr(cx);
         cx.notify();
@@ -1523,5 +1529,109 @@ impl Stage {
             | Content::Mermaid(_)
             | Content::Unsupported { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::TestAppContext;
+
+    use super::ocr::{ImageOcr, ImageText, NormRect, OcrLine};
+    use super::{Content, File, Showing, Stage};
+    use crate::Session;
+    use crate::testing::{click_row, open_app};
+
+    fn write_png(dir: &Path, name: &str, tone: u8) {
+        let img = image::RgbImage::from_pixel(64, 64, image::Rgb([tone, tone, tone]));
+        img.save(dir.join(name)).expect("write test png");
+    }
+
+    #[gpui_kit::test]
+    fn rapid_image_switches_serialize_ocr_and_skip_intermediate_images(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        write_png(&root, "a.png", 40);
+        write_png(&root, "b.png", 80);
+        write_png(&root, "c.png", 120);
+
+        let (handle, view) = open_app(cx, root.clone(), Session::default());
+        let stage = view.read_with(cx, |v, _| v.stage().clone());
+        let show_file = |cx: &mut TestAppContext, name: &str| {
+            click_row(cx, handle, &view, &root.join(name));
+            cx.run_until_parked();
+        };
+
+        show_file(cx, "b.png");
+        let (showing_b, content_b) = stage.read_with(cx, |s, _| {
+            let Content::Image(file, size) = &s.content else {
+                panic!("expected image b");
+            };
+            (s.showing.clone(), (file.clone(), *size))
+        });
+        show_file(cx, "c.png");
+        let (showing_c, content_c) = stage.read_with(cx, |s, _| {
+            let Content::Image(file, size) = &s.content else {
+                panic!("expected image c");
+            };
+            (s.showing.clone(), (file.clone(), *size))
+        });
+        show_file(cx, "a.png");
+
+        let visited: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let visited_cb = Arc::clone(&visited);
+        let active_cb = Arc::clone(&active);
+        let max_cb = Arc::clone(&max_active);
+        let provider = ImageOcr::Custom(Arc::new(move |path| {
+            let now = active_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            max_cb.fetch_max(now, Ordering::SeqCst);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            visited_cb.lock().expect("lock visited").push(name.clone());
+            active_cb.fetch_sub(1, Ordering::SeqCst);
+            ImageText::new(vec![
+                OcrLine::from_words(vec![(name, NormRect::from_bounds(0.1, 0.2, 0.5, 0.3))])
+                    .unwrap(),
+            ])
+        }));
+
+        let set_stage_image = |stage: &mut Stage,
+                               showing: Option<Showing>,
+                               pair: (File, u64),
+                               cx: &mut gpui_kit::Context<Stage>| {
+            stage.showing = showing;
+            stage.content = Content::Image(pair.0, pair.1);
+            stage.ensure_image_ocr(cx);
+        };
+
+        stage.update(cx, |s, cx| {
+            s.set_image_ocr(provider, cx);
+            assert!(s.ocr_worker.in_flight.is_some());
+            set_stage_image(s, showing_b, content_b, cx);
+            set_stage_image(s, showing_c, content_c, cx);
+            assert!(s.ocr_worker.in_flight.is_some());
+        });
+        cx.run_until_parked();
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *visited.lock().expect("lock visited"),
+            vec!["a.png".to_owned(), "c.png".to_owned()]
+        );
+        stage.read_with(cx, |s, _| {
+            assert!(s.ocr_worker.in_flight.is_none());
+            assert_eq!(
+                s.current_image_text().map(|t| t.full_text()),
+                Some("c.png".to_owned())
+            );
+        });
     }
 }

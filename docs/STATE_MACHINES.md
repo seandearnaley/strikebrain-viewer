@@ -603,17 +603,17 @@ Where: `stage/images.rs`. Absent, Decoding, Decoded, Failed. One decode runs for
 
 ### Image text recognition (Live Text)
 
-Where: `stage/ocr.rs`, `Stage::{image_ocr, ocr_cache, ocr_task}`, `stage/loading.rs` (`ensure_image_ocr`), `stage/zoom.rs` (`TextOverlayState`).
+Where: `stage/ocr.rs`, `Stage::{image_ocr, ocr_cache, ocr_worker}`, `stage/loading.rs` (`ensure_image_ocr`), `stage/zoom.rs` (`TextOverlayState`).
 
 | From | Event | To |
 | --- | --- | --- |
-| Idle | decoded image on stage with OCR enabled and no matching `(path, stamp)` cache entry | Recognizing, on the background executor |
-| Recognizing | finishes for the shown `(path, stamp)` | Cached (up to 16 images); stage notifies if still showing |
-| Recognizing | another file, another stamp, or leaving the file view | Idle (`ocr_task` dropped, selection cleared) |
+| Idle | decoded image on stage with OCR enabled and no matching `(path, stamp)` cache entry | Recognizing, on the background executor (encoded BMP sent to native OCR; `RenderImage` dropped before recognition runs) |
+| Recognizing | another file, another stamp, or leaving the file view | Recognizing stays serialized until the native call returns; selection clears immediately and intermediate images are skipped |
+| Recognizing | finishes for `(path, stamp)` | Idle (cached up to 16 images if provider unchanged; stage notifies if still showing), then immediately checks the currently shown image |
 | Cached | image changed on disk (`stamp` changed) | Recognizing again once the new pixels decode |
 | Selected | Esc, click outside text, or leaving the image | Unselected; Esc stays on the image while clearing a selection |
 
-Invariants: at most one OCR task runs at a time; recognized text and selection highlights apply only when `(path, stamp)` matches the image currently on stage in file view; when no text is detected the HUD shows no Live Text control and `Copy` propagates to file copy.
+Invariants: at most one native OCR call runs at a time (`ocr_worker.in_flight` stays held until the call returns, so rapid navigation never stacks background workers or retains evicted decoded images); recognized text and selection highlights apply only when `(path, stamp)` matches the image currently on stage in file view; when no text is detected the HUD shows no Live Text control and `Copy` propagates to file copy.
 
 ### Text, table and diagram
 
