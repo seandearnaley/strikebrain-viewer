@@ -240,12 +240,12 @@ impl OcrLine {
         clippy::cast_precision_loss,
         reason = "line character counts are small UI metrics"
     )]
-    fn highlight_rect(&self, start: usize, end: usize) -> Option<NormRect> {
+    fn highlight_rects(&self, start: usize, end: usize) -> Vec<NormRect> {
         let total = self.char_len();
         let start = start.min(total);
         let end = end.min(total);
         if start >= end {
-            return None;
+            return Vec::new();
         }
         let line_rtl = self.is_rtl();
         let slice_for = |rect: NormRect, f0: f32, f1: f32, rtl: bool| {
@@ -257,52 +257,74 @@ impl OcrLine {
         };
         if self.words.is_empty() {
             let denom = total as f32;
-            return Some(slice_for(
+            return vec![slice_for(
                 self.rect,
                 start as f32 / denom,
                 end as f32 / denom,
                 line_rtl,
-            ));
+            )];
         }
-        let mut covered: Option<NormRect> = None;
+        let mut selected = Vec::new();
+        let mut unselected = Vec::new();
         for word in &self.words {
             let seg_start = start.max(word.start);
             let seg_end = end.min(word.end);
             if seg_start >= seg_end {
+                unselected.push(word.rect);
                 continue;
             }
+            let rtl = word_is_rtl(word, line_rtl);
             let len = word.end.saturating_sub(word.start).max(1) as f32;
             let f0 = (seg_start - word.start) as f32 / len;
             let f1 = (seg_end - word.start) as f32 / len;
-            let slice = slice_for(word.rect, f0, f1, word_is_rtl(word, line_rtl));
-            covered = Some(covered.map_or(slice, |acc| acc.union(slice)));
+            selected.push(slice_for(word.rect, f0, f1, rtl));
+            if seg_start > word.start {
+                unselected.push(slice_for(word.rect, 0.0, f0, rtl));
+            }
+            if seg_end < word.end {
+                unselected.push(slice_for(word.rect, f1, 1.0, rtl));
+            }
         }
-        if covered.is_some() {
-            return covered;
+        if selected.is_empty() {
+            let denom = total.max(1) as f32;
+            return vec![slice_for(
+                self.rect,
+                start as f32 / denom,
+                end as f32 / denom,
+                line_rtl,
+            )];
         }
-        let denom = total.max(1) as f32;
-        Some(slice_for(
-            self.rect,
-            start as f32 / denom,
-            end as f32 / denom,
-            line_rtl,
-        ))
+        selected.sort_by(|a, b| a.left.total_cmp(&b.left));
+        let mut merged: Vec<NormRect> = Vec::with_capacity(selected.len());
+        for rect in selected {
+            if let Some(prev) = merged.last_mut()
+                && !unselected
+                    .iter()
+                    .any(|u| u.right() > prev.right() + 1e-4 && u.left < rect.left - 1e-4)
+            {
+                *prev = prev.union(rect);
+            } else {
+                merged.push(rect);
+            }
+        }
+        merged
     }
 }
 
 fn has_rtl_chars(text: &str) -> bool {
     text.chars().any(|ch| {
-        matches!(
-            ch as u32,
-            0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
-        )
+        !ch.is_numeric()
+            && matches!(
+                ch as u32,
+                0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+            )
     })
 }
 
 fn word_is_rtl(word: &OcrWord, line_rtl: bool) -> bool {
     if has_rtl_chars(&word.text) {
         true
-    } else if word.text.chars().any(|ch| ch.is_ascii_alphabetic()) {
+    } else if word.text.chars().any(char::is_alphanumeric) {
         false
     } else {
         line_rtl
@@ -534,9 +556,7 @@ impl ImageText {
             } else {
                 len
             };
-            if let Some(rect) = line.highlight_rect(from, to) {
-                rects.push(rect);
-            }
+            rects.extend(line.highlight_rects(from, to));
         }
         rects
     }
@@ -1331,5 +1351,60 @@ mod tests {
 
         assert_eq!(text.lines[0].char_index_at_x(0.95), 0);
         assert_eq!(text.lines[0].char_index_at_x(0.05), 9);
+    }
+
+    #[test]
+    fn mixed_rtl_and_numeric_runs_hit_test_and_highlight_digits_left_to_right() {
+        let line = OcrLine::from_words(vec![
+            ("שנה".into(), NormRect::from_bounds(0.60, 0.20, 0.90, 0.30)),
+            ("2026".into(), NormRect::from_bounds(0.10, 0.20, 0.40, 0.30)),
+        ])
+        .unwrap();
+        let text = ImageText::new(vec![line]);
+
+        assert_eq!(text.lines[0].char_index_at_x(0.11), 4);
+        assert_eq!(text.lines[0].char_index_at_x(0.39), 8);
+
+        let first_digit = TextSelection {
+            anchor: TextPos {
+                line: 0,
+                char_ix: 4,
+            },
+            focus: TextPos {
+                line: 0,
+                char_ix: 5,
+            },
+        };
+        assert_eq!(text.extract_text(first_digit), "2");
+        let digit_rects = text.selection_rects(first_digit);
+        assert_eq!(digit_rects.len(), 1);
+        assert!(
+            (digit_rects[0].left - 0.10).abs() < 1e-4,
+            "{:?}",
+            digit_rects[0]
+        );
+        assert!(
+            (digit_rects[0].right() - 0.175).abs() < 1e-4,
+            "{:?}",
+            digit_rects[0]
+        );
+
+        let mixed = TextSelection {
+            anchor: TextPos {
+                line: 0,
+                char_ix: 0,
+            },
+            focus: TextPos {
+                line: 0,
+                char_ix: 6,
+            },
+        };
+        assert_eq!(text.extract_text(mixed), "שנה 20");
+        let mixed_rects = text.selection_rects(mixed);
+        assert_eq!(mixed_rects.len(), 2);
+        assert!((mixed_rects[0].left - 0.10).abs() < 1e-4);
+        assert!((mixed_rects[0].right() - 0.25).abs() < 1e-4);
+        assert!((mixed_rects[1].left - 0.60).abs() < 1e-4);
+        assert!((mixed_rects[1].right() - 0.90).abs() < 1e-4);
     }
 }
