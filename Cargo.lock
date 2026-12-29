@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "explorer"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "criterion",
  "dfdu-sys",
@@ -8503,7 +8503,7 @@ dependencies = [
 
 [[package]]
 name = "strikebrain-mermaid"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "merman",
  "roxmltree",
@@ -9708,7 +9708,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "anyhow",
  "cidre",
