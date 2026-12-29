@@ -1800,16 +1800,25 @@ pub(crate) fn execute(
         }
         "search.open_smart_view" => {
             let arg: IdOrNameParam = parse_params(params)?;
-            let id_found = app
+            let view = app
                 .state()
                 .read(cx)
                 .smart_views()
                 .iter()
                 .find(|sv| sv.id == arg.id_or_name || sv.name.eq_ignore_ascii_case(&arg.id_or_name))
-                .map(|sv| sv.id.clone())
+                .cloned()
                 .ok_or_else(|| {
                     CommandError::NotFound(format!("Smart View not found: {}", arg.id_or_name))
                 })?;
+            if enforce_workspace_bounds {
+                for seed in &view.seeds {
+                    validate_workspace_path(&seed.path, &open_roots, false)?;
+                }
+                if let Some(ref scope) = view.scope {
+                    validate_workspace_path(scope, &open_roots, false)?;
+                }
+            }
+            let id_found = view.id;
             if dry_run {
                 json!({ "would_open_smart_view": id_found })
             } else {
@@ -1907,16 +1916,22 @@ pub(crate) fn execute(
         }
         "search.open_concept" => {
             let arg: IdOrNameParam = parse_params(params)?;
-            let id_found = app
+            let concept = app
                 .state()
                 .read(cx)
                 .concepts()
                 .iter()
                 .find(|c| c.id == arg.id_or_name || c.name.eq_ignore_ascii_case(&arg.id_or_name))
-                .map(|c| c.id.clone())
+                .cloned()
                 .ok_or_else(|| {
                     CommandError::NotFound(format!("Concept not found: {}", arg.id_or_name))
                 })?;
+            if enforce_workspace_bounds {
+                for path in concept.positives.iter().chain(&concept.negatives) {
+                    validate_workspace_path(path, &open_roots, false)?;
+                }
+            }
+            let id_found = concept.id;
             if dry_run {
                 json!({ "would_open_concept": id_found })
             } else {
@@ -2791,5 +2806,197 @@ mod tests {
             !outside.join("escaped").exists(),
             "queued create_folder must not escape through a symlink swapped in by an earlier step"
         );
+    }
+
+    fn open_launch_window(
+        cx: &mut TestAppContext,
+        launch: crate::Launch,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<crate::AppView>) {
+        use futures::FutureExt as _;
+        use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, point, px, size};
+
+        let opening = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1100.), px(720.)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::AppView::with_session(launch, crate::Session::default(), window, cx)
+                })
+            })
+        });
+        cx.run_until_parked();
+        opening.now_or_never().unwrap().unwrap()
+    }
+
+    fn setup_saved_views_then_remove_first_folder(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        view: &gpui_kit::Entity<crate::AppView>,
+        root_removed: &std::path::Path,
+        seed_removed: std::path::PathBuf,
+        seed_kept: &std::path::Path,
+    ) -> (String, String, String) {
+        let ui_mcp = CommandCaller::Mcp {
+            max_tier: SafetyTier::UiNavigation,
+            dry_run: false,
+        };
+        let ids = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    let _ = execute(
+                        app,
+                        "search.save_smart_view",
+                        json!({ "name": "View Removed", "positive_paths": [seed_removed.clone()] }),
+                        ui_mcp,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                    let _ = execute(
+                        app,
+                        "search.save_smart_view",
+                        json!({ "name": "View Kept", "positive_paths": [seed_kept] }),
+                        ui_mcp,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                    let concept_id = app.state().update(cx, |s, cx| {
+                        s.save_concept(
+                            crate::persist::SavedConcept {
+                                id: String::new(),
+                                name: "Concept Removed".to_owned(),
+                                positives: vec![seed_removed],
+                                ..crate::persist::SavedConcept::default()
+                            },
+                            cx,
+                        )
+                        .expect("saved concept")
+                    });
+                    let _ = execute(
+                        app,
+                        "workspace.remove_folder_path",
+                        json!({ "path": root_removed }),
+                        ui_mcp,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                    let state = app.state().read(cx);
+                    let removed_view = state
+                        .smart_views()
+                        .iter()
+                        .find(|v| v.name == "View Removed")
+                        .unwrap()
+                        .id
+                        .clone();
+                    let kept_view = state
+                        .smart_views()
+                        .iter()
+                        .find(|v| v.name == "View Kept")
+                        .unwrap()
+                        .id
+                        .clone();
+                    (removed_view, kept_view, concept_id)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        ids
+    }
+
+    #[gpui_kit::test]
+    fn mcp_open_smart_view_and_concept_reject_removed_folder_seeds(cx: &mut TestAppContext) {
+        let dir_removed = tempfile::tempdir().unwrap();
+        let dir_kept = tempfile::tempdir().unwrap();
+        let root_removed = explorer::canonical(dir_removed.path()).unwrap();
+        let root_kept = explorer::canonical(dir_kept.path()).unwrap();
+        let seed_removed = root_removed.join("secret.txt");
+        let seed_kept = root_kept.join("open.txt");
+        std::fs::write(&seed_removed, "folder a").unwrap();
+        std::fs::write(&seed_kept, "folder b").unwrap();
+
+        let (handle, view) = open_launch_window(
+            cx,
+            crate::Launch::Folders(vec![root_removed.clone(), root_kept]),
+        );
+        let (removed_view_id, kept_view_id, removed_concept_id) =
+            setup_saved_views_then_remove_first_folder(
+                cx,
+                handle,
+                &view,
+                &root_removed,
+                seed_removed,
+                &seed_kept,
+            );
+        let ui_mcp = CommandCaller::Mcp {
+            max_tier: SafetyTier::UiNavigation,
+            dry_run: false,
+        };
+        let ui_mcp_dry = CommandCaller::Mcp {
+            max_tier: SafetyTier::UiNavigation,
+            dry_run: true,
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                for caller in [ui_mcp_dry, ui_mcp] {
+                    let sv_err = execute(
+                        app,
+                        "search.open_smart_view",
+                        json!({ "id_or_name": removed_view_id.clone() }),
+                        caller,
+                        window,
+                        cx,
+                    );
+                    assert!(matches!(sv_err, Err(CommandError::SecurityViolation(_))));
+                    let c_err = execute(
+                        app,
+                        "search.open_concept",
+                        json!({ "id_or_name": removed_concept_id.clone() }),
+                        caller,
+                        window,
+                        cx,
+                    );
+                    assert!(matches!(c_err, Err(CommandError::SecurityViolation(_))));
+                }
+                assert_ne!(app.state().read(cx).stage_view(), crate::StageView::Search);
+
+                execute(
+                    app,
+                    "search.open_smart_view",
+                    json!({ "id_or_name": kept_view_id }),
+                    ui_mcp,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                assert_eq!(app.state().read(cx).stage_view(), crate::StageView::Search);
+                execute(
+                    app,
+                    "search.open_smart_view",
+                    json!({ "id_or_name": removed_view_id }),
+                    CommandCaller::Ui,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                execute(
+                    app,
+                    "search.open_concept",
+                    json!({ "id_or_name": removed_concept_id }),
+                    CommandCaller::Ui,
+                    window,
+                    cx,
+                )
+                .unwrap();
+            });
+        })
+        .unwrap();
     }
 }
