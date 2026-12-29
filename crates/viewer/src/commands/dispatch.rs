@@ -29,7 +29,7 @@ use crate::metadata::{self, FileMetadata, MediaDetail};
 use crate::persist::{Saved, SavedSeed, SavedSmartView};
 use crate::search::cli::{CliSearchArgs, execute_cli_search};
 use crate::search::{self, MediaKind, SearchMode, SeedPolarity, SeedTerm, Sensitivity};
-use crate::state::{AppState, FolderLayout, TileCrop};
+use crate::state::{FolderLayout, TileCrop};
 use crate::theme::Appearance;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,6 +498,7 @@ enum BackgroundCommandJob {
         cli_args: CliSearchArgs,
         store_dir: Option<PathBuf>,
         saved: Box<Saved>,
+        stage_scope: Option<PathBuf>,
         open_in_stage: bool,
     },
     SearchFindSimilar(Box<FindSimilarJob>),
@@ -520,7 +521,7 @@ enum BackgroundCommandJob {
 
 pub(crate) enum PostUiAction {
     None,
-    OpenSearch,
+    OpenSearch(Box<SavedSmartView>),
     FindSimilar {
         text: String,
         seeds: Vec<SeedTerm>,
@@ -643,6 +644,7 @@ pub(crate) fn try_prepare_background_command(
                         .to_owned(),
                 ));
             }
+            let explicit_single_folder = arg.folders.len() == 1;
             let folders = if arg.folders.is_empty() {
                 open_roots
             } else if enforce_workspace_bounds {
@@ -653,6 +655,7 @@ pub(crate) fn try_prepare_background_command(
             } else {
                 arg.folders
             };
+            let stage_scope = explicit_single_folder.then(|| folders[0].clone());
             let cli_args = CliSearchArgs {
                 folders,
                 kind: arg.kind.map_or(KindFilter::All, map_kind),
@@ -669,6 +672,7 @@ pub(crate) fn try_prepare_background_command(
                 cli_args,
                 store_dir,
                 saved,
+                stage_scope,
                 open_in_stage: arg.open_in_stage && !dry_run,
             }
         }
@@ -937,6 +941,7 @@ pub(crate) fn run_prepared_background_command(
             cli_args,
             store_dir,
             saved,
+            stage_scope,
             open_in_stage,
         } => {
             let (output, _) = execute_cli_search(
@@ -953,7 +958,16 @@ pub(crate) fn run_prepared_background_command(
             let val = serde_json::to_value(output)
                 .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
             let action = if open_in_stage {
-                PostUiAction::OpenSearch
+                PostUiAction::OpenSearch(Box::new(SavedSmartView {
+                    id: String::new(),
+                    name: String::new(),
+                    query: cli_args.query,
+                    seeds: Vec::new(),
+                    kind: cli_args.kind,
+                    scope: stage_scope,
+                    mode: cli_args.mode,
+                    sensitivity: cli_args.sensitivity,
+                }))
             } else {
                 PostUiAction::None
             };
@@ -1108,8 +1122,9 @@ pub(crate) fn finalize_background_command(
 ) -> CommandOutcome {
     match outcome.post_ui_action {
         PostUiAction::None => {}
-        PostUiAction::OpenSearch => {
-            app.state().update(cx, AppState::open_search);
+        PostUiAction::OpenSearch(view) => {
+            app.state()
+                .update(cx, |s, cx| s.open_search_with_view(*view, cx));
         }
         PostUiAction::FindSimilar { text, seeds, kind } => {
             app.state()
@@ -2358,5 +2373,80 @@ mod tests {
             steered.first().map(String::as_str),
             Some(match_text.to_str().unwrap())
         );
+    }
+
+    #[gpui_kit::test]
+    fn search_query_open_in_stage_carries_criteria_and_clipboard_actions_are_denied_for_mcp(
+        cx: &mut TestAppContext,
+    ) {
+        let indexed = Indexed::new(&[("sub/target.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+        let sub = indexed.root.join("sub");
+        let full = CommandCaller::Mcp {
+            max_tier: SafetyTier::ReversibleFilesystem,
+            dry_run: false,
+        };
+
+        let paste_denied = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(app, "file.paste", json!({}), full, window, cx)
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            paste_denied,
+            Err(CommandError::PermissionDenied(_))
+        ));
+
+        let move_here_denied = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(app, "file.move_here", json!({}), full, window, cx)
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            move_here_denied,
+            Err(CommandError::PermissionDenied(_))
+        ));
+
+        let _opened = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(
+                        app,
+                        "search.query",
+                        json!({
+                            "query": "target",
+                            "folders": [sub.clone()],
+                            "kind": "text",
+                            "mode": "exact",
+                            "sensitivity": "strict",
+                            "open_in_stage": true
+                        }),
+                        full,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .unwrap();
+        cx.run_until_parked();
+
+        let (stage_view, recipe) = cx.read_entity(&view, |app, cx| {
+            let state = app.state().read(cx);
+            (state.stage_view(), state.search_recipe().clone())
+        });
+        assert_eq!(stage_view, crate::StageView::Search);
+        assert_eq!(recipe.text, "target");
+        assert_eq!(recipe.kind, explorer::KindFilter::Text);
+        assert_eq!(recipe.options.mode, crate::search::SearchMode::Exact);
+        assert_eq!(
+            recipe.options.sensitivity,
+            crate::search::Sensitivity::Strict
+        );
+        assert_eq!(recipe.scope, crate::search::SearchScope::Folder(sub));
     }
 }

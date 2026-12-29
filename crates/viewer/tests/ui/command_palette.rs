@@ -3,7 +3,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
 use viewer::keys::{
     OpenCommandPalette, OpenKeyboardShortcuts, OpenMcpControlCenter, OpenQuickOpen, StartPresenting,
 };
-use viewer::{AppState, Appearance, Launch};
+use viewer::{AppState, Appearance, Launch, SavedConcept, SavedSmartView, StageView};
 
 use crate::{click, current, dispatch, folder, node, open_app, press, read, row};
 
@@ -114,4 +114,63 @@ fn palette_shortcuts_and_mcp_dialogs_are_blocked_while_presenting(cx: &mut TestA
     assert!(!has_element(cx, handle, "shortcuts-dialog"));
     dispatch(cx, handle, OpenMcpControlCenter);
     assert!(!has_element(cx, handle, "mcp-dialog"));
+}
+
+#[gpui_kit::test]
+fn quick_open_confirms_smart_view_and_concept_and_palette_runs_find_similar(
+    cx: &mut TestAppContext,
+) {
+    let dir = folder(&[("photo.txt", "hello world")]);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let photo = node(cx, &view, "photo.txt");
+    let photo_path = explorer::canonical(dir.path()).unwrap().join("photo.txt");
+
+    cx.update(|cx| {
+        let state = view.read(cx).state().clone();
+        state.update(cx, |s, cx| {
+            s.pin_smart_view(
+                SavedSmartView {
+                    id: String::new(),
+                    name: "My Pinned View".to_owned(),
+                    query: "hello".to_owned(),
+                    ..SavedSmartView::default()
+                },
+                cx,
+            );
+            s.save_concept(
+                SavedConcept {
+                    id: String::new(),
+                    name: "My Concept".to_owned(),
+                    positives: vec![photo_path.clone()],
+                    ..SavedConcept::default()
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    dispatch(cx, handle, OpenQuickOpen);
+    type_in_window(cx, handle, "@My Pinned View");
+    press(cx, handle, "enter");
+    assert!(!has_element(cx, handle, "command-palette"));
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::Search);
+
+    click(cx, handle, row(photo));
+    assert_eq!(current(cx, &view), Some(photo));
+
+    dispatch(cx, handle, OpenQuickOpen);
+    type_in_window(cx, handle, "#My Concept");
+    press(cx, handle, "enter");
+    assert!(!has_element(cx, handle, "command-palette"));
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::Search);
+
+    click(cx, handle, row(photo));
+    assert_eq!(current(cx, &view), Some(photo));
+
+    dispatch(cx, handle, OpenCommandPalette);
+    type_in_window(cx, handle, "Find Similar Files");
+    press(cx, handle, "enter");
+    assert!(!has_element(cx, handle, "command-palette"));
+    assert_eq!(read(cx, &view, AppState::stage_view), StageView::Search);
 }

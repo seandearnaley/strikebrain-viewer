@@ -1404,7 +1404,7 @@ fn build_specs() -> Vec<CommandSpec> {
                 Cat::Organize,
                 "Copy the focused or checked files to the file clipboard.",
                 &["clipboard", "duplicate"],
-                UiNavigation,
+                InteractiveOnly,
                 ContextualOnly,
                 &[
                     Bind::any("secondary-c", Ctx::Explorer),
@@ -1441,7 +1441,7 @@ fn build_specs() -> Vec<CommandSpec> {
                 Cat::Organize,
                 "Mark the focused or checked files as pending cut for move-on-paste.",
                 &["move", "clipboard"],
-                UiNavigation,
+                InteractiveOnly,
                 ContextualOnly,
                 &[
                     Bind::any("secondary-x", Ctx::Explorer),
@@ -1458,7 +1458,7 @@ fn build_specs() -> Vec<CommandSpec> {
                 Cat::Organize,
                 "Copy or move clipboard items into the focused folder.",
                 &["transfer", "clipboard"],
-                ReversibleFilesystem,
+                InteractiveOnly,
                 ContextualOnly,
                 &[
                     Bind::any("secondary-v", Ctx::Explorer),
@@ -1476,7 +1476,7 @@ fn build_specs() -> Vec<CommandSpec> {
                 Cat::Organize,
                 "Move copied clipboard files into the focused folder (macOS Finder idiom).",
                 &["paste move", "transfer"],
-                ReversibleFilesystem,
+                InteractiveOnly,
                 ContextualOnly,
                 &[Bind::mac("alt-cmd-v", Ctx::Explorer)],
             );
@@ -1542,7 +1542,7 @@ fn build_specs() -> Vec<CommandSpec> {
                 Cat::Organize,
                 "Create a new folder inside the active directory and start inline rename.",
                 &["mkdir", "create directory"],
-                ReversibleFilesystem,
+                InteractiveOnly,
                 Visible,
                 &[
                     Bind::any("secondary-shift-n", Ctx::Explorer),
@@ -2524,6 +2524,17 @@ mod tests {
                     spec.id
                 );
             }
+        }
+        for id in [
+            "file.copy",
+            "file.cut",
+            "file.paste",
+            "file.move_here",
+            "file.new_folder_interactive",
+        ] {
+            let spec = CommandRegistry::global().get(id).expect("registered");
+            assert_eq!(spec.safety_tier, SafetyTier::InteractiveOnly);
+            assert!(!spec.mcp_exposed);
         }
     }
 }

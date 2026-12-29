@@ -274,16 +274,30 @@ impl AppState {
                 mode: self.search_recipe.options.mode,
                 sensitivity: self.search_recipe.options.sensitivity,
             };
-            self.search_recipe = SearchRecipe {
-                order: self.search_recipe.order,
-                ..SearchRecipe::from(&view)
-            };
-            self.pending_smart_view = Some(view);
-            self.view = StageView::Search;
-            self.record(Record::Add);
-            cx.emit(StateEvent::SmartViewRequested);
-            cx.notify();
+            self.open_search_with_view(view, cx);
         }
+    }
+
+    pub(crate) fn open_search_with_view(
+        &mut self,
+        view: crate::persist::SavedSmartView,
+        cx: &mut Context<Self>,
+    ) {
+        if self.presenting {
+            self.presenting = false;
+        }
+        self.clear_follow();
+        self.clear_compare_silently();
+        self.forget_pending_jump();
+        self.search_recipe = SearchRecipe {
+            order: self.search_recipe.order,
+            ..SearchRecipe::from(&view)
+        };
+        self.pending_smart_view = Some(view);
+        self.view = StageView::Search;
+        self.record(Record::Add);
+        cx.emit(StateEvent::SmartViewRequested);
+        cx.notify();
     }
 
     pub(crate) fn take_pending_similar(&mut self) -> Option<Vec<crate::search::SeedTerm>> {
@@ -359,6 +373,11 @@ impl AppState {
 
     pub(crate) fn take_pending_smart_view(&mut self) -> Option<crate::persist::SavedSmartView> {
         self.pending_smart_view.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn search_recipe(&self) -> &SearchRecipe {
+        &self.search_recipe
     }
 
     /// Saved Personal Concepts trained by the user (`STR-106`).

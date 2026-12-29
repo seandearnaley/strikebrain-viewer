@@ -5,9 +5,9 @@ use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -19,7 +19,10 @@ pub const MCP_INSTANCE_VAR: &str = "STRIKEBRAIN_VIEWER_MCP_INSTANCE";
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+const HEADER_READ_DEADLINE: Duration = Duration::from_secs(5);
+const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const ACCEPT_POLL_MS: Duration = Duration::from_millis(80);
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -169,6 +172,23 @@ impl Drop for LoopbackMcpServer {
     }
 }
 
+struct ConnSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn try_acquire_conn_slot(counter: &Arc<AtomicUsize>) -> Option<ConnSlotGuard> {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < MAX_CONCURRENT_CONNECTIONS).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| ConnSlotGuard(Arc::clone(counter)))
+}
+
 fn accept_loop(
     listener: &TcpListener,
     port: u16,
@@ -178,17 +198,32 @@ fn accept_loop(
 ) {
     let waiter = std::sync::Mutex::new(());
     let cond = std::sync::Condvar::new();
+    let active_conns = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((mut stream, _peer)) => {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                let Some(slot) = try_acquire_conn_slot(&active_conns) else {
+                    let _nb = stream.set_nonblocking(false);
+                    let _wt = stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT));
+                    write_http(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        r#"{"error":"too many concurrent connections"}"#,
+                    );
+                    continue;
+                };
                 let token = expected_token.to_owned();
                 let handler = Arc::clone(handler);
                 let _spawned = thread::Builder::new()
                     .name("strikebrain-mcp-conn".to_owned())
-                    .spawn(move || handle_connection(stream, port, &token, &handler));
+                    .spawn(move || {
+                        let _slot = slot;
+                        handle_connection(stream, port, &token, &handler);
+                    });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 if let Ok(guard) = waiter.lock() {
@@ -202,23 +237,38 @@ fn accept_loop(
 
 enum LineReadError {
     TooLarge,
+    Timeout,
     Io,
 }
 
 fn read_bounded_line(
     reader: &mut BufReader<TcpStream>,
     remaining: &mut usize,
+    deadline: Instant,
 ) -> Result<Option<String>, LineReadError> {
     if *remaining == 0 {
         return Err(LineReadError::TooLarge);
     }
+    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(LineReadError::Timeout);
+    };
+    let _rt = reader.get_ref().set_read_timeout(Some(left));
     let cap = (*remaining).saturating_add(1);
     let mut raw = Vec::new();
     let n = reader
         .by_ref()
         .take(u64::try_from(cap).unwrap_or(u64::MAX))
         .read_until(b'\n', &mut raw)
-        .map_err(|_| LineReadError::Io)?;
+        .map_err(|err| {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                LineReadError::Timeout
+            } else {
+                LineReadError::Io
+            }
+        })?;
     if n == 0 {
         return Ok(None);
     }
@@ -237,27 +287,38 @@ fn read_bounded_line(
 )]
 fn handle_connection(mut stream: TcpStream, port: u16, expected_token: &str, handler: &RpcHandler) {
     let _nb = stream.set_nonblocking(false);
-    let _rt = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let _rt = stream.set_read_timeout(Some(HEADER_READ_DEADLINE));
     let _wt = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
 
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(cloned);
+    let header_deadline = Instant::now() + HEADER_READ_DEADLINE;
     let mut remaining_header_bytes = MAX_HEADER_BYTES;
-    let req_line = match read_bounded_line(&mut reader, &mut remaining_header_bytes) {
-        Ok(Some(line)) => line,
-        Ok(None) | Err(LineReadError::Io) => return,
-        Err(LineReadError::TooLarge) => {
-            write_http(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                r#"{"error":"headers too large"}"#,
-            );
-            return;
-        }
-    };
+    let req_line =
+        match read_bounded_line(&mut reader, &mut remaining_header_bytes, header_deadline) {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(LineReadError::Io) => return,
+            Err(LineReadError::Timeout) => {
+                write_http(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    r#"{"error":"header read timed out"}"#,
+                );
+                return;
+            }
+            Err(LineReadError::TooLarge) => {
+                write_http(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    r#"{"error":"headers too large"}"#,
+                );
+                return;
+            }
+        };
     let mut parts = req_line.split_whitespace();
     let Some(method) = parts.next() else {
         write_http(
@@ -280,20 +341,30 @@ fn handle_connection(mut stream: TcpStream, port: u16, expected_token: &str, han
 
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
-        let line = match read_bounded_line(&mut reader, &mut remaining_header_bytes) {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(LineReadError::TooLarge) => {
-                write_http(
-                    &mut stream,
-                    431,
-                    "Request Header Fields Too Large",
-                    r#"{"error":"headers too large"}"#,
-                );
-                return;
-            }
-            Err(LineReadError::Io) => return,
-        };
+        let line =
+            match read_bounded_line(&mut reader, &mut remaining_header_bytes, header_deadline) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(LineReadError::Timeout) => {
+                    write_http(
+                        &mut stream,
+                        408,
+                        "Request Timeout",
+                        r#"{"error":"header read timed out"}"#,
+                    );
+                    return;
+                }
+                Err(LineReadError::TooLarge) => {
+                    write_http(
+                        &mut stream,
+                        431,
+                        "Request Header Fields Too Large",
+                        r#"{"error":"headers too large"}"#,
+                    );
+                    return;
+                }
+                Err(LineReadError::Io) => return,
+            };
         if line == "\r\n" || line == "\n" {
             break;
         }
@@ -301,6 +372,7 @@ fn handle_connection(mut stream: TcpStream, port: u16, expected_token: &str, han
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
+    let _rt = reader.get_ref().set_read_timeout(Some(SOCKET_TIMEOUT));
 
     if headers.contains_key("origin") {
         write_http(
@@ -588,6 +660,45 @@ mod tests {
         assert!(
             resp2.starts_with("HTTP/1.1 431"),
             "expected 431 for oversized header without newline, got: {resp2}"
+        );
+    }
+
+    #[test]
+    fn excess_concurrent_connections_rejected_with_503() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let inst_path = dir.path().join("mcp-instance.json");
+        let server =
+            LoopbackMcpServer::start(Some(inst_path), "read_only".to_owned(), Arc::new(|_| None))
+                .unwrap();
+
+        let mut held = Vec::with_capacity(super::MAX_CONCURRENT_CONNECTIONS);
+        for _ in 0..super::MAX_CONCURRENT_CONNECTIONS {
+            let mut s = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            let _w = s.write_all(b"POST /mcp ");
+            held.push(s);
+        }
+
+        let mut overflow = None;
+        for _ in 0..40 {
+            let mut probe = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            let _rt = probe.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut resp = String::new();
+            let _r = probe.read_to_string(&mut resp);
+            if resp.starts_with("HTTP/1.1 503") {
+                overflow = Some(resp);
+                break;
+            }
+            drop(probe);
+        }
+        drop(held);
+        assert!(
+            overflow
+                .as_deref()
+                .is_some_and(|r| r.starts_with("HTTP/1.1 503")),
+            "expected 503 once connection cap is reached, got: {overflow:?}"
         );
     }
 }

@@ -613,11 +613,9 @@ impl AppView {
         if self.presenting {
             return;
         }
-        let app_weak = cx.weak_entity();
-        let exec_app = app_weak.clone();
+        let exec_app = cx.weak_entity();
         let state = self.state.clone();
         crate::commands::palette::open(
-            app_weak,
             state,
             mode,
             initial_query,

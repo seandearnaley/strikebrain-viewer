@@ -17,7 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, TestSupportExt as _,
-    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use serde_json::{Value, json};
 
@@ -25,7 +25,6 @@ use super::frecency::FrecencyState;
 use super::keymap::KeymapState;
 use super::matcher::{SearchQuery, fuzzy_match, rank_commands};
 use super::registry::{CommandCategory, CommandRegistry, CommandSpec};
-use crate::app::AppView;
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
 
@@ -188,7 +187,6 @@ enum PaletteEntry {
 type ExecuteFn = Rc<dyn Fn(&'static str, Value, &mut Window, &mut App)>;
 
 struct CommandPaletteView {
-    app: WeakEntity<AppView>,
     state: Entity<AppState>,
     command_state: Entity<CommandState>,
     mode: PaletteMode,
@@ -217,7 +215,6 @@ struct PaletteLaunch {
 
 impl CommandPaletteView {
     fn new(
-        app: WeakEntity<AppView>,
         state: Entity<AppState>,
         launch: PaletteLaunch,
         snapshot: InvocationContextSnapshot,
@@ -232,7 +229,6 @@ impl CommandPaletteView {
             command_state.update(cx, |cs, cx| cs.set_query(q, window, cx));
         }
         let mut view = Self {
-            app,
             state,
             command_state,
             mode: launch.mode,
@@ -511,6 +507,23 @@ impl CommandPaletteView {
                 }
                 if let Some(action) = spec.build_gpui_action() {
                     window.dispatch_action(action, cx);
+                } else if spec.id == "search.find_similar" {
+                    let staged = self
+                        .state
+                        .read(cx)
+                        .current_node()
+                        .map(|(e, id)| e.tree().abs_path(id));
+                    if let Some(path) = staged {
+                        (self.execute)(
+                            spec.id,
+                            json!({
+                                "positive_paths": [path],
+                                "open_in_stage": true,
+                            }),
+                            window,
+                            cx,
+                        );
+                    }
                 } else {
                     (self.execute)(spec.id, json!({}), window, cx);
                 }
@@ -525,25 +538,21 @@ impl CommandPaletteView {
             }
             PaletteEntry::QuickSmartView { id, .. } => {
                 window.close_dialog(cx);
-                let _alive = self.app.update(cx, |_, cx| {
-                    (self.execute)(
-                        "search.open_smart_view",
-                        json!({ "id_or_name": id }),
-                        window,
-                        cx,
-                    );
-                });
+                (self.execute)(
+                    "search.open_smart_view",
+                    json!({ "id_or_name": id }),
+                    window,
+                    cx,
+                );
             }
             PaletteEntry::QuickConcept { id, .. } => {
                 window.close_dialog(cx);
-                let _alive = self.app.update(cx, |_, cx| {
-                    (self.execute)(
-                        "search.open_concept",
-                        json!({ "id_or_name": id }),
-                        window,
-                        cx,
-                    );
-                });
+                (self.execute)(
+                    "search.open_concept",
+                    json!({ "id_or_name": id }),
+                    window,
+                    cx,
+                );
             }
             PaletteEntry::SubChoice(choice) => {
                 let Some(sub) = self.sub_prompt.take() else {
@@ -1406,7 +1415,6 @@ fn search_tree_quick_open(
 }
 
 pub(crate) fn open(
-    app: WeakEntity<AppView>,
     state: Entity<AppState>,
     mode: PaletteMode,
     initial_query: Option<String>,
@@ -1421,7 +1429,6 @@ pub(crate) fn open(
     let execute: ExecuteFn = Rc::new(execute);
     let body = cx.new(|cx| {
         CommandPaletteView::new(
-            app,
             state,
             PaletteLaunch {
                 mode,
