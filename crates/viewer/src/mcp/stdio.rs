@@ -251,7 +251,8 @@ fn handle_offline_resource(
                 folder_a: None,
                 folder_b: None,
             };
-            run_library_query(&args, roots, store_dir, saved, "offline_read_only")
+            let cancel = AtomicBool::new(false);
+            run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel)
                 .map_err(|e| (-32000, e))?
         }
         "strikebrain://smart-views" => {
@@ -340,7 +341,15 @@ fn handle_offline_tool_call(
         "get_app_state" => tool_success(&offline_state_snapshot(saved, store_dir, roots)),
         "query_library" => match serde_json::from_value::<QueryLibraryArgs>(arguments) {
             Ok(args) => {
-                match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+                let cancel = AtomicBool::new(false);
+                match run_library_query(
+                    &args,
+                    roots,
+                    store_dir,
+                    saved,
+                    "offline_read_only",
+                    &cancel,
+                ) {
                     Ok(val) => tool_success(&val),
                     Err(err) => tool_error("query_failed", err),
                 }
@@ -348,10 +357,13 @@ fn handle_offline_tool_call(
             Err(err) => tool_error("invalid_params", err.to_string()),
         },
         "read_file_preview" => match serde_json::from_value::<ReadPreviewArgs>(arguments) {
-            Ok(args) => match handle_read_file_preview(&args, roots) {
-                Ok(val) => tool_success(&val),
-                Err(err) => tool_error("preview_failed", err),
-            },
+            Ok(args) => {
+                let cancel = AtomicBool::new(false);
+                match handle_read_file_preview(&args, roots, &cancel) {
+                    Ok(val) => tool_success(&val),
+                    Err(err) => tool_error("preview_failed", err),
+                }
+            }
             Err(err) => tool_error("invalid_params", err.to_string()),
         },
         "execute_command" => {
@@ -405,6 +417,7 @@ fn execute_offline_command(
             ),
         );
     }
+    let cancel = AtomicBool::new(false);
     match id {
         "workspace.get_snapshot" => tool_success(&offline_state_snapshot(saved, store_dir, roots)),
         "workspace.list_folders" => tool_success(&json!({
@@ -424,7 +437,7 @@ fn execute_offline_command(
                 folder_a: None,
                 folder_b: None,
             };
-            match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+            match run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel) {
                 Ok(v) => tool_success(&v),
                 Err(e) => tool_error("execution_failed", e),
             }
@@ -446,7 +459,7 @@ fn execute_offline_command(
                 folder_a: None,
                 folder_b: None,
             };
-            match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+            match run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel) {
                 Ok(v) => tool_success(&v),
                 Err(e) => tool_error("execution_failed", e),
             }
@@ -464,7 +477,7 @@ fn execute_offline_command(
                 folder_a: None,
                 folder_b: None,
             };
-            match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+            match run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel) {
                 Ok(v) => tool_success(&v),
                 Err(e) => tool_error("execution_failed", e),
             }
@@ -482,7 +495,7 @@ fn execute_offline_command(
                 folder_a: None,
                 folder_b: None,
             };
-            match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+            match run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel) {
                 Ok(v) => tool_success(&v),
                 Err(e) => tool_error("execution_failed", e),
             }
@@ -498,8 +511,7 @@ fn execute_offline_command(
                 Ok(p) => p,
                 Err(e) => return tool_error(e.code(), e.to_string()),
             };
-            let stop = AtomicBool::new(false);
-            match metadata::inspect_file(&target, &stop) {
+            match metadata::inspect_file(&target, &cancel) {
                 Some(meta) => tool_success(&metadata_to_json(&meta)),
                 None => tool_error("unavailable", "Could not read file metadata"),
             }
@@ -513,7 +525,7 @@ fn execute_offline_command(
                 return tool_error("invalid_params", "search.query requires `query`");
             };
             let args = QueryLibraryArgs {
-                operation: "search".to_owned(),
+                operation: "hybrid_search".to_owned(),
                 query: Some(query),
                 folders: params
                     .get("folders")
@@ -539,7 +551,7 @@ fn execute_offline_command(
                 folder_a: None,
                 folder_b: None,
             };
-            match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+            match run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel) {
                 Ok(v) => tool_success(&v),
                 Err(e) => tool_error("execution_failed", e),
             }
@@ -566,7 +578,7 @@ fn execute_offline_command(
                 folder_a: None,
                 folder_b: None,
             };
-            match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+            match run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel) {
                 Ok(v) => tool_success(&v),
                 Err(e) => tool_error("execution_failed", e),
             }
@@ -588,7 +600,7 @@ fn execute_offline_command(
                 folder_a: None,
                 folder_b: None,
             };
-            match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+            match run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel) {
                 Ok(v) => tool_success(&v),
                 Err(e) => tool_error("execution_failed", e),
             }
@@ -614,7 +626,7 @@ fn execute_offline_command(
                 folder_a,
                 folder_b,
             };
-            match run_library_query(&args, roots, store_dir, saved, "offline_read_only") {
+            match run_library_query(&args, roots, store_dir, saved, "offline_read_only", &cancel) {
                 Ok(v) => tool_success(&v),
                 Err(e) => tool_error("execution_failed", e),
             }

@@ -524,3 +524,226 @@ async fn live_shortcut_rebind_fires_new_key_persists_and_resets(cx: &mut TestApp
     .unwrap();
     cx.run_until_parked();
 }
+
+#[gpui_kit::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies symlink leaf safety, folder creation undo, dry-run non-mutation, and off-thread MCP queries in one window"
+)]
+async fn live_mcp_preserves_symlink_targets_undoes_created_folders_honors_dry_run_and_runs_queries_off_thread(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let dir = folder(&[("important.txt", "keep this content")]);
+    let trash_dir = tempfile::tempdir().unwrap();
+    let inst_dir = tempfile::tempdir().unwrap();
+    let inst_path = inst_dir.path().join("mcp-instance.json");
+
+    let session = Session {
+        trash_backend: TrashBackend::Directory(trash_dir.path().to_path_buf()),
+        mcp_mode: McpAccessMode::Full,
+        mcp_instance_path: Some(inst_path.clone()),
+        ..Session::default()
+    };
+    let (handle, view) =
+        open_app_with_session(cx, Launch::Folders(vec![dir.path().to_owned()]), session);
+
+    let inst: Value = serde_json::from_str(&std::fs::read_to_string(&inst_path).unwrap()).unwrap();
+    let port = u16::try_from(inst["port"].as_u64().unwrap()).unwrap();
+    let token = inst["token"].as_str().unwrap().to_owned();
+    let canon_root = explorer::canonical(dir.path()).unwrap();
+
+    let initial_layout = read(cx, &view, AppState::folder_layout);
+    let dry_layout = rpc_call(
+        cx,
+        port,
+        &token,
+        "tools/call",
+        json!({
+            "name": "execute_command",
+            "arguments": {
+                "id": "view.set_folder_layout",
+                "params": { "layout": "atlas" },
+                "dry_run": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(dry_layout["result"]["isError"], false);
+    assert_eq!(read(cx, &view, AppState::folder_layout), initial_layout);
+
+    let dry_remove = rpc_call(
+        cx,
+        port,
+        &token,
+        "tools/call",
+        json!({
+            "name": "execute_command",
+            "arguments": {
+                "id": "workspace.remove_folder_path",
+                "params": { "path": canon_root },
+                "dry_run": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(dry_remove["result"]["isError"], false);
+    let folders_after_dry = rpc_call(
+        cx,
+        port,
+        &token,
+        "tools/call",
+        json!({
+            "name": "execute_command",
+            "arguments": { "id": "workspace.list_folders" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        folders_after_dry["result"]["structuredContent"]["result"]["folders"],
+        json!([canon_root])
+    );
+
+    let dry_batch = rpc_call(
+        cx,
+        port,
+        &token,
+        "tools/call",
+        json!({
+            "name": "batch_commands",
+            "arguments": {
+                "dry_run": true,
+                "steps": [
+                    { "id": "filter.set_query", "params": { "query": "never_applied" } },
+                    { "id": "view.set_folder_layout", "params": { "layout": "storage" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(dry_batch["result"]["structuredContent"]["ok"], true);
+    assert_eq!(read(cx, &view, |s| s.query().to_owned()), "");
+    assert_eq!(read(cx, &view, AppState::folder_layout), initial_layout);
+
+    let storage_query = rpc_call(
+        cx,
+        port,
+        &token,
+        "tools/call",
+        json!({
+            "name": "query_library",
+            "arguments": {
+                "operation": "storage_summary",
+                "path": canon_root
+            }
+        }),
+    )
+    .await;
+    assert_eq!(storage_query["result"]["isError"], false);
+    assert_eq!(
+        storage_query["result"]["structuredContent"]["server_mode"],
+        "live_gui"
+    );
+    assert!(
+        storage_query["result"]["structuredContent"]["file_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    let bg_batch = rpc_call(
+        cx,
+        port,
+        &token,
+        "tools/call",
+        json!({
+            "name": "batch_commands",
+            "arguments": {
+                "steps": [
+                    { "id": "storage.analyze_folder", "params": { "path": canon_root } },
+                    { "id": "filter.set_query", "params": { "query": "after_bg" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bg_batch["result"]["structuredContent"]["ok"], true);
+    assert_eq!(read(cx, &view, |s| s.query().to_owned()), "after_bg");
+
+    let created_dir = canon_root.join("agent_created");
+    let create_resp = rpc_call(
+        cx,
+        port,
+        &token,
+        "tools/call",
+        json!({
+            "name": "execute_command",
+            "arguments": {
+                "id": "file.create_folder",
+                "params": { "parent": canon_root, "name": "agent_created" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(create_resp["result"]["isError"], false);
+    until(cx, "folder created", |_| created_dir.is_dir()).await;
+
+    let undo_resp = rpc_call(
+        cx,
+        port,
+        &token,
+        "tools/call",
+        json!({
+            "name": "execute_command",
+            "arguments": { "id": "file.undo", "params": {} }
+        }),
+    )
+    .await;
+    assert_eq!(undo_resp["result"]["isError"], false);
+    until(cx, "created folder undone", |_| !created_dir.exists()).await;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let important = canon_root.join("important.txt");
+        let alias = canon_root.join("alias.txt");
+        symlink(&important, &alias).unwrap();
+
+        let trash_link = rpc_call(
+            cx,
+            port,
+            &token,
+            "tools/call",
+            json!({
+                "name": "execute_command",
+                "arguments": {
+                    "id": "file.move_to_trash",
+                    "params": { "paths": [alias] }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(trash_link["result"]["isError"], false);
+        until(cx, "symlink trashed", |_| {
+            std::fs::symlink_metadata(&alias).is_err()
+        })
+        .await;
+        assert!(
+            important.exists(),
+            "trashing a symlink must leave its target intact"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&important).unwrap(),
+            "keep this content"
+        );
+    }
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |app, cx| {
+            app.set_mcp_mode(McpAccessMode::Off, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+}

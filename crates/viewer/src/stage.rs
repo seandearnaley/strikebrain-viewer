@@ -1491,6 +1491,10 @@ impl Stage {
         }
     }
 
+    pub(crate) const fn has_active_media(&self) -> bool {
+        matches!(self.content, Content::Audio(_) | Content::Video(_))
+    }
+
     pub(crate) fn seek_active_media_ms(&mut self, ms: u64, cx: &mut Context<Self>) -> bool {
         match self.content {
             Content::Audio(_) => {

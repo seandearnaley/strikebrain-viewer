@@ -52,7 +52,11 @@ pub(super) enum QueuedFileOp {
         path: PathBuf,
         new_name: String,
     },
-    NewFolder(PathBuf),
+    NewFolder {
+        parent: PathBuf,
+        name: Option<String>,
+        inline_rename: bool,
+    },
     Undo(Option<UndoId>),
 }
 
@@ -185,6 +189,24 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.execute_rename(path, new_name, window, cx);
+    }
+
+    pub(crate) fn enqueue_programmatic_new_folder(
+        &mut self,
+        parent: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_file_op(
+            QueuedFileOp::NewFolder {
+                parent,
+                name: Some(name),
+                inline_rename: false,
+            },
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn enqueue_programmatic_undo(
@@ -844,9 +866,13 @@ impl AppView {
                     self.run_rename_now(path, new_name, window, cx);
                     return;
                 }
-                QueuedFileOp::NewFolder(parent) => {
+                QueuedFileOp::NewFolder {
+                    parent,
+                    name,
+                    inline_rename,
+                } => {
                     self.file_op_running = true;
-                    Self::run_new_folder_now(parent, window, cx);
+                    Self::run_new_folder_now(parent, name, inline_rename, window, cx);
                     return;
                 }
                 QueuedFileOp::Undo(id) => {
@@ -1279,15 +1305,31 @@ impl AppView {
     }
 
     fn create_new_folder(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.enqueue_file_op(QueuedFileOp::NewFolder(parent), window, cx);
+        self.enqueue_file_op(
+            QueuedFileOp::NewFolder {
+                parent,
+                name: None,
+                inline_rename: true,
+            },
+            window,
+            cx,
+        );
     }
 
-    fn run_new_folder_now(parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_new_folder_now(
+        parent: PathBuf,
+        name: Option<String>,
+        inline_rename: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let name = file_ops::unique_new_folder_name(&parent, "Untitled Folder");
-                    file_ops::create_folder(&parent, &name)
+                    let folder_name = name.unwrap_or_else(|| {
+                        file_ops::unique_new_folder_name(&parent, "Untitled Folder")
+                    });
+                    file_ops::create_folder(&parent, &folder_name)
                 })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
@@ -1296,7 +1338,7 @@ impl AppView {
                         let name = display_name(&created);
                         let affected = vec![created.clone()];
                         let offer = this.remember_undo(Some(undo), cx);
-                        if !this.explorer_hidden {
+                        if inline_rename && !this.explorer_hidden {
                             this.state.update(cx, |state, _| {
                                 state.set_pending_inline_rename(created.clone());
                             });

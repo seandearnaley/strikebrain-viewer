@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use explorer::{KindFilter, SizeMetric, StorageFilter, scan_storage};
 use serde::Deserialize;
@@ -262,7 +262,11 @@ pub(crate) fn catalog_resource(gui_attached: bool, allowed_tier: SafetyTier) -> 
 pub(crate) fn handle_read_file_preview(
     args: &ReadPreviewArgs,
     allowed_roots: &[PathBuf],
+    cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Request cancelled".to_owned());
+    }
     let target =
         validate_workspace_path(&args.path, allowed_roots, false).map_err(|e| e.to_string())?;
 
@@ -275,8 +279,10 @@ pub(crate) fn handle_read_file_preview(
         ));
     }
 
-    let stop = AtomicBool::new(false);
-    let inspected = metadata::inspect_file(&target, &stop).map(|m| metadata_to_json(&m));
+    let inspected = metadata::inspect_file(&target, cancel).map(|m| metadata_to_json(&m));
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Request cancelled".to_owned());
+    }
 
     let max_bytes = args
         .max_bytes
@@ -297,6 +303,9 @@ pub(crate) fn handle_read_file_preview(
         let mut buf = vec![0_u8; max_bytes.saturating_add(1)];
         let mut total_read = 0_usize;
         while total_read < buf.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Request cancelled".to_owned());
+            }
             match file.read(&mut buf[total_read..]) {
                 Ok(0) => break,
                 Ok(n) => total_read += n,
@@ -335,12 +344,16 @@ pub(crate) fn run_library_query(
     store_dir: Option<&Path>,
     saved: Option<&Saved>,
     mode_label: &str,
+    cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Request cancelled".to_owned());
+    }
     let profile = search::resolve_profile(store_dir, saved.and_then(|s| s.model_profile));
     let limit = args.limit.unwrap_or(20).clamp(1, 200);
 
     match args.operation.as_str() {
-        "hybrid_search" => {
+        "hybrid_search" | "search" => {
             let query = args
                 .query
                 .as_deref()
@@ -364,12 +377,18 @@ pub(crate) fn run_library_query(
                 limit,
                 query: query.to_owned(),
             };
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Request cancelled".to_owned());
+            }
             let (output, _) = execute_cli_search(
                 &cli_args,
                 store_dir,
                 saved,
                 search::backend::encode_query_read_only,
             );
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Request cancelled".to_owned());
+            }
             let mut val = serde_json::to_value(output).map_err(|e| e.to_string())?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("server_mode".to_owned(), json!(mode_label));
@@ -384,6 +403,9 @@ pub(crate) fn run_library_query(
             let target =
                 validate_workspace_path(raw, allowed_roots, false).map_err(|e| e.to_string())?;
             let store = store_dir.ok_or_else(|| "No search index store configured".to_owned())?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Request cancelled".to_owned());
+            }
             let hits = search::slab_cache::related_hits(
                 store,
                 profile,
@@ -393,6 +415,9 @@ pub(crate) fn run_library_query(
                 limit,
             )
             .unwrap_or_default();
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Request cancelled".to_owned());
+            }
             Ok(json!({
                 "server_mode": mode_label,
                 "target": target,
@@ -413,8 +438,7 @@ pub(crate) fn run_library_query(
                     "No workspace folder available for storage analysis".to_owned()
                 })?,
             };
-            let stop = AtomicBool::new(false);
-            let report = scan_storage(&target, &stop, None).map_err(|e| e.to_string())?;
+            let report = scan_storage(&target, cancel, None).map_err(|e| e.to_string())?;
             let root = report.node(explorer::StorageId::ROOT);
             let exts = report.extensions_filtered(SizeMetric::Allocated, &StorageFilter::default());
             Ok(json!({
@@ -452,23 +476,28 @@ pub(crate) fn run_library_query(
             let b =
                 validate_workspace_path(raw_b, allowed_roots, false).map_err(|e| e.to_string())?;
             let store = store_dir.ok_or_else(|| "No search index store configured".to_owned())?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Request cancelled".to_owned());
+            }
             let items_a =
                 search::slab_cache::centroids_for_scope(store, profile, allowed_roots, &a)
                     .map_err(|e| e.to_string())?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Request cancelled".to_owned());
+            }
             let items_b =
                 search::slab_cache::centroids_for_scope(store, profile, allowed_roots, &b)
                     .map_err(|e| e.to_string())?;
             if items_a.is_empty() || items_b.is_empty() {
                 return Err("Both folders must be semantically indexed to compare".to_owned());
             }
-            let stop = AtomicBool::new(false);
             let diff = search::diff::compare_folder_centroids(
                 a,
                 &items_a,
                 b,
                 &items_b,
                 limit.min(25),
-                &stop,
+                cancel,
             )
             .ok_or_else(|| "Comparison cancelled".to_owned())?;
             Ok(json!({
@@ -652,9 +681,11 @@ fn parse_sensitivity_opt(raw: Option<&str>) -> Result<Sensitivity, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::{
-        ReadPreviewArgs, SearchCommandsArgs, handle_describe_command, handle_read_file_preview,
-        handle_search_commands,
+        QueryLibraryArgs, ReadPreviewArgs, SearchCommandsArgs, handle_describe_command,
+        handle_read_file_preview, handle_search_commands, run_library_query,
     };
     use crate::commands::registry::SafetyTier;
 
@@ -702,14 +733,16 @@ mod tests {
         std::fs::write(&inside, "line 1\nline 2\nline 3\n").unwrap();
         std::fs::write(&outside, "secret").unwrap();
 
+        let stop = AtomicBool::new(false);
         let ok = handle_read_file_preview(
             &ReadPreviewArgs {
-                path: inside,
+                path: inside.clone(),
                 include_text: true,
                 max_bytes: Some(4096),
                 start_line: Some(2),
             },
             std::slice::from_ref(&root),
+            &stop,
         )
         .unwrap();
         assert_eq!(ok["text"]["content"], "line 2\nline 3");
@@ -721,9 +754,46 @@ mod tests {
                 max_bytes: Some(4096),
                 start_line: Some(1),
             },
-            &[root],
+            std::slice::from_ref(&root),
+            &stop,
         )
         .unwrap_err();
         assert!(denied.contains("outside currently open workspace folders"));
+
+        let cancelled = AtomicBool::new(true);
+        let preview_cancelled = handle_read_file_preview(
+            &ReadPreviewArgs {
+                path: inside,
+                include_text: true,
+                max_bytes: Some(4096),
+                start_line: Some(1),
+            },
+            std::slice::from_ref(&root),
+            &cancelled,
+        )
+        .unwrap_err();
+        assert!(preview_cancelled.contains("cancelled"));
+
+        let query_cancelled = run_library_query(
+            &QueryLibraryArgs {
+                operation: "storage_summary".to_owned(),
+                query: None,
+                path: Some(root.clone()),
+                folder_a: None,
+                folder_b: None,
+                folders: Vec::new(),
+                kind: None,
+                mode: None,
+                sensitivity: None,
+                limit: Some(10),
+            },
+            &[root],
+            None,
+            None,
+            "live_gui",
+            &cancelled,
+        )
+        .unwrap_err();
+        assert!(query_cancelled.to_ascii_lowercase().contains("cancel"));
     }
 }

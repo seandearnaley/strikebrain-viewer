@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use explorer::{Direction, KindFilter, SizeMetric, Sort, SortKey, StorageFilter, scan_storage};
 use gpui_kit::{App, Context, Window};
@@ -19,11 +19,11 @@ use super::params::{
     SortDirectionArg, SortKeyArg, SortParam, StorageChartParam, StorageTabParam,
     SubfolderPolicyParam, TileCropArg, TileCropParam, TileSizeParam, TransferParam, UndoParam,
 };
-use super::registry::{CommandRegistry, SafetyTier};
+use super::registry::{CommandRegistry, CommandSpec, SafetyTier};
 use crate::app::AppView;
 use crate::file_ops::{self, ConflictPolicy, UndoId};
 use crate::metadata::{self, FileMetadata, MediaDetail};
-use crate::persist::{SavedSeed, SavedSmartView};
+use crate::persist::{Saved, SavedSeed, SavedSmartView};
 use crate::search::cli::{CliSearchArgs, execute_cli_search};
 use crate::search::{self, MediaKind, SearchMode, SeedPolarity, SeedTerm, Sensitivity};
 use crate::state::{AppState, FolderLayout, TileCrop};
@@ -123,6 +123,25 @@ const fn map_conflict_policy(arg: ConflictPolicyArg) -> ConflictPolicy {
     }
 }
 
+fn is_within_workspace(resolved: &Path, roots: &[PathBuf]) -> Result<(), CommandError> {
+    if roots.is_empty() {
+        return Err(CommandError::SecurityViolation(
+            "No workspace folders are currently open".to_owned(),
+        ));
+    }
+    let allowed = roots.iter().any(|root| {
+        let canon_root = explorer::canonical(root).unwrap_or_else(|_| root.clone());
+        resolved.starts_with(&canon_root)
+    });
+    if !allowed {
+        return Err(CommandError::SecurityViolation(format!(
+            "Path '{}' is outside currently open workspace folders",
+            resolved.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_workspace_path(
     path: &Path,
     roots: &[PathBuf],
@@ -158,22 +177,89 @@ pub(crate) fn validate_workspace_path(
         )));
     };
 
-    if roots.is_empty() {
-        return Err(CommandError::SecurityViolation(
-            "No workspace folders are currently open".to_owned(),
-        ));
+    is_within_workspace(&resolved, roots)?;
+    Ok(resolved)
+}
+
+fn resolve_leaf_path(path: &Path) -> Result<PathBuf, CommandError> {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let canon_parent = explorer::canonical(parent).map_err(|err| {
+            CommandError::Unavailable(format!("Parent directory does not exist: {err}"))
+        })?;
+        let candidate = canon_parent.join(name);
+        let meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+            CommandError::Unavailable(format!("Path does not exist: {}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Ok(candidate);
+        }
+        explorer::canonical(&candidate).map_err(|_| {
+            CommandError::Unavailable(format!("Path does not exist: {}", path.display()))
+        })
+    } else {
+        explorer::canonical(path).map_err(|_| {
+            CommandError::Unavailable(format!("Path does not exist: {}", path.display()))
+        })
     }
-    let allowed = roots.iter().any(|root| {
-        let canon_root = explorer::canonical(root).unwrap_or_else(|_| root.clone());
-        resolved.starts_with(&canon_root)
-    });
-    if !allowed {
+}
+
+pub(crate) fn validate_workspace_leaf_path(
+    path: &Path,
+    roots: &[PathBuf],
+) -> Result<PathBuf, CommandError> {
+    if !path.is_absolute() {
         return Err(CommandError::SecurityViolation(format!(
-            "Path '{}' is outside currently open workspace folders",
-            resolved.display()
+            "Path must be absolute: {}",
+            path.display()
         )));
     }
-    Ok(resolved)
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let canon_parent = explorer::canonical(parent).map_err(|err| {
+            CommandError::Unavailable(format!("Parent directory does not exist: {err}"))
+        })?;
+        let candidate = canon_parent.join(name);
+        is_within_workspace(&candidate, roots)?;
+        let meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+            CommandError::Unavailable(format!("Path does not exist: {}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Ok(candidate);
+        }
+        let resolved = explorer::canonical(&candidate).map_err(|_| {
+            CommandError::Unavailable(format!("Path does not exist: {}", path.display()))
+        })?;
+        is_within_workspace(&resolved, roots)?;
+        Ok(resolved)
+    } else {
+        let resolved = explorer::canonical(path).map_err(|_| {
+            CommandError::Unavailable(format!("Path does not exist: {}", path.display()))
+        })?;
+        is_within_workspace(&resolved, roots)?;
+        Ok(resolved)
+    }
+}
+
+#[must_use]
+pub(crate) fn snapshot_live_saved(app: &AppView, cx: &App) -> Saved {
+    let state = app.state().read(cx);
+    let panel = app.explorer_entity().read(cx);
+    let settings = panel.search_settings();
+    let mut saved = Saved {
+        model_profile: Some(settings.profile),
+        compute_mode: settings.compute,
+        media_indexing: if settings.media_enabled {
+            search::MediaIndexing::Enabled
+        } else {
+            search::MediaIndexing::Disabled
+        },
+        vision_detail: settings.vision_detail,
+        smart_views: state.smart_views().to_vec(),
+        concepts: state.concepts().to_vec(),
+        folder_index_policies: panel.folder_index_policies().clone(),
+        ..Saved::default()
+    };
+    saved.view.show_ignored = state.shows_ignored();
+    saved
 }
 
 #[must_use]
@@ -364,18 +450,86 @@ pub(crate) fn state_snapshot(app: &AppView, cx: &App, sections: Option<&[String]
     Value::Object(map)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "central command dispatcher routes every registered command through one policy-enforced entry point"
-)]
-pub(crate) fn execute(
-    app: &mut AppView,
+#[must_use]
+pub(crate) fn is_background_command(id: &str) -> bool {
+    matches!(
+        id,
+        "storage.analyze_folder"
+            | "storage.compare_folders"
+            | "search.query"
+            | "search.find_similar"
+            | "search.get_related"
+            | "inspector.get_metadata"
+            | "index.list_issues"
+    )
+}
+
+pub(crate) struct PreparedBackgroundCommand {
+    command_id: String,
+    dry_run: bool,
+    job: BackgroundCommandJob,
+}
+
+enum BackgroundCommandJob {
+    StorageAnalyze {
+        target: PathBuf,
+    },
+    StorageCompare {
+        folder_a: PathBuf,
+        folder_b: PathBuf,
+        store_dir: PathBuf,
+        profile: search::ModelProfile,
+        open_roots: Vec<PathBuf>,
+    },
+    SearchQuery {
+        cli_args: CliSearchArgs,
+        store_dir: Option<PathBuf>,
+        saved: Box<Saved>,
+        open_in_stage: bool,
+    },
+    SearchFindSimilar {
+        seeds: Vec<SeedTerm>,
+        first_pos: Option<PathBuf>,
+        open_roots: Vec<PathBuf>,
+        store_dir: Option<PathBuf>,
+        profile: search::ModelProfile,
+        limit: usize,
+        open_in_stage: bool,
+    },
+    SearchGetRelated {
+        target: PathBuf,
+        open_roots: Vec<PathBuf>,
+        store_dir: PathBuf,
+        profile: search::ModelProfile,
+        limit: usize,
+    },
+    InspectMetadata {
+        target: PathBuf,
+    },
+    IndexListIssues {
+        store_dir: PathBuf,
+        profile: search::ModelProfile,
+        targets: Vec<PathBuf>,
+    },
+}
+
+pub(crate) enum PostUiAction {
+    None,
+    OpenSearch,
+    FindSimilarWithSeeds(Vec<SeedTerm>),
+}
+
+pub(crate) struct PreparedBackgroundOutcome {
+    command_id: String,
+    dry_run: bool,
+    result: Value,
+    post_ui_action: PostUiAction,
+}
+
+fn validate_caller(
     id: &str,
-    params: Value,
     caller: CommandCaller,
-    window: &mut Window,
-    cx: &mut Context<AppView>,
-) -> Result<CommandOutcome, CommandError> {
+) -> Result<(&'static CommandSpec, bool), CommandError> {
     let reg = CommandRegistry::global();
     let spec = reg
         .get(id)
@@ -399,6 +553,563 @@ pub(crate) fn execute(
             dry_run
         }
     };
+    Ok((spec, dry_run))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates parameters and snapshots workspace/index context for every off-thread command"
+)]
+pub(crate) fn try_prepare_background_command(
+    app: &AppView,
+    id: &str,
+    params: Value,
+    caller: CommandCaller,
+    cx: &mut Context<AppView>,
+) -> Result<Option<PreparedBackgroundCommand>, CommandError> {
+    let (spec, dry_run) = validate_caller(id, caller)?;
+    if !is_background_command(id) {
+        return Ok(None);
+    }
+    if matches!(caller, CommandCaller::Ui) {
+        FrecencyState::record_global(spec.id, cx);
+    }
+    let enforce_workspace_bounds = matches!(caller, CommandCaller::Mcp { .. });
+    let open_roots = app.state().read(cx).open_folder_roots();
+
+    let job = match id {
+        "storage.analyze_folder" => {
+            let arg: OptionalPathParam = parse_params(params)?;
+            let target = match arg.path {
+                Some(p) => {
+                    if enforce_workspace_bounds {
+                        validate_workspace_path(&p, &open_roots, false)?
+                    } else {
+                        explorer::canonical(&p).unwrap_or(p)
+                    }
+                }
+                None => open_roots.first().cloned().ok_or_else(|| {
+                    CommandError::Unavailable("No open folder to analyze".to_owned())
+                })?,
+            };
+            BackgroundCommandJob::StorageAnalyze { target }
+        }
+        "storage.compare_folders" => {
+            let arg: CompareFoldersParam = parse_params(params)?;
+            let folder_a = if enforce_workspace_bounds {
+                validate_workspace_path(&arg.folder_a, &open_roots, false)?
+            } else {
+                explorer::canonical(&arg.folder_a).unwrap_or(arg.folder_a)
+            };
+            let folder_b = if enforce_workspace_bounds {
+                validate_workspace_path(&arg.folder_b, &open_roots, false)?
+            } else {
+                explorer::canonical(&arg.folder_b).unwrap_or(arg.folder_b)
+            };
+            let panel = app.explorer_entity().read(cx);
+            let Some(store_dir) = panel.search_store() else {
+                return Err(CommandError::Unavailable(
+                    "Search index store is not configured".to_owned(),
+                ));
+            };
+            let profile = panel.search_settings().profile;
+            BackgroundCommandJob::StorageCompare {
+                folder_a,
+                folder_b,
+                store_dir,
+                profile,
+                open_roots,
+            }
+        }
+        "search.query" => {
+            let arg: SearchQueryParam = parse_params(params)?;
+            let folders = if arg.folders.is_empty() {
+                open_roots
+            } else if enforce_workspace_bounds {
+                arg.folders
+                    .iter()
+                    .map(|p| validate_workspace_path(p, &open_roots, false))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                arg.folders
+            };
+            let cli_args = CliSearchArgs {
+                folders,
+                kind: arg.kind.map_or(KindFilter::All, map_kind),
+                mode: arg.mode.map_or(SearchMode::Hybrid, map_search_mode),
+                sensitivity: arg
+                    .sensitivity
+                    .map_or(Sensitivity::Balanced, map_sensitivity),
+                limit: arg.limit.unwrap_or(20).clamp(1, 200),
+                query: arg.query,
+            };
+            let store_dir = app.explorer_entity().read(cx).search_store();
+            let saved = Box::new(snapshot_live_saved(app, cx));
+            BackgroundCommandJob::SearchQuery {
+                cli_args,
+                store_dir,
+                saved,
+                open_in_stage: arg.open_in_stage && !dry_run,
+            }
+        }
+        "search.find_similar" => {
+            let arg: FindSimilarParam = parse_params(params)?;
+            if arg.positive_paths.is_empty() {
+                return Err(CommandError::InvalidParams(
+                    "positive_paths must contain at least one file path".to_owned(),
+                ));
+            }
+            let mut seeds = Vec::new();
+            let mut first_pos = None;
+            for p in &arg.positive_paths {
+                let canon = if enforce_workspace_bounds {
+                    validate_workspace_path(p, &open_roots, false)?
+                } else {
+                    explorer::canonical(p).unwrap_or_else(|_| p.clone())
+                };
+                if first_pos.is_none() {
+                    first_pos = Some(canon.clone());
+                }
+                seeds.push(SeedTerm::positive_file(canon));
+            }
+            for p in &arg.negative_paths {
+                let canon = if enforce_workspace_bounds {
+                    validate_workspace_path(p, &open_roots, false)?
+                } else {
+                    explorer::canonical(p).unwrap_or_else(|_| p.clone())
+                };
+                seeds.push(SeedTerm {
+                    target: search::SeedTarget::File(canon),
+                    polarity: SeedPolarity::Negative,
+                });
+            }
+            let panel = app.explorer_entity().read(cx);
+            let store_dir = panel.search_store();
+            let profile = panel.search_settings().profile;
+            let limit = arg.limit.unwrap_or(20).clamp(1, 100);
+            let open_in_stage =
+                !dry_run && (arg.open_in_stage || matches!(caller, CommandCaller::Ui));
+            BackgroundCommandJob::SearchFindSimilar {
+                seeds,
+                first_pos,
+                open_roots,
+                store_dir,
+                profile,
+                limit,
+                open_in_stage,
+            }
+        }
+        "search.get_related" => {
+            let arg: RelatedParam = parse_params(params)?;
+            let target = match arg.path {
+                Some(p) => {
+                    if enforce_workspace_bounds {
+                        validate_workspace_path(&p, &open_roots, false)?
+                    } else {
+                        explorer::canonical(&p).unwrap_or(p)
+                    }
+                }
+                None => app
+                    .state()
+                    .read(cx)
+                    .current_node()
+                    .map(|(e, id)| e.tree().abs_path(id))
+                    .ok_or_else(|| {
+                        CommandError::Unavailable("No file is currently staged".to_owned())
+                    })?,
+            };
+            let panel = app.explorer_entity().read(cx);
+            let Some(store_dir) = panel.search_store() else {
+                return Err(CommandError::Unavailable(
+                    "Search index store is not configured".to_owned(),
+                ));
+            };
+            let profile = panel.search_settings().profile;
+            let limit = arg.limit.unwrap_or(12).clamp(1, 50);
+            BackgroundCommandJob::SearchGetRelated {
+                target,
+                open_roots,
+                store_dir,
+                profile,
+                limit,
+            }
+        }
+        "inspector.get_metadata" => {
+            let arg: OptionalPathParam = parse_params(params)?;
+            let target = match arg.path {
+                Some(p) => {
+                    if enforce_workspace_bounds {
+                        validate_workspace_path(&p, &open_roots, false)?
+                    } else {
+                        explorer::canonical(&p).unwrap_or(p)
+                    }
+                }
+                None => app
+                    .state()
+                    .read(cx)
+                    .current_node()
+                    .map(|(e, id)| e.tree().abs_path(id))
+                    .ok_or_else(|| {
+                        CommandError::Unavailable("No file is currently staged".to_owned())
+                    })?,
+            };
+            BackgroundCommandJob::InspectMetadata { target }
+        }
+        "index.list_issues" => {
+            let arg: OptionalPathParam = parse_params(params)?;
+            let panel = app.explorer_entity().read(cx);
+            let Some(store_dir) = panel.search_store() else {
+                return Err(CommandError::Unavailable(
+                    "Search index store is not configured".to_owned(),
+                ));
+            };
+            let profile = panel.search_settings().profile;
+            let targets: Vec<PathBuf> = match arg.path {
+                Some(p) => vec![if enforce_workspace_bounds {
+                    validate_workspace_path(&p, &open_roots, false)?
+                } else {
+                    explorer::canonical(&p).unwrap_or(p)
+                }],
+                None => open_roots,
+            };
+            BackgroundCommandJob::IndexListIssues {
+                store_dir,
+                profile,
+                targets,
+            }
+        }
+        _ => return Ok(None),
+    };
+
+    Ok(Some(PreparedBackgroundCommand {
+        command_id: id.to_owned(),
+        dry_run,
+        job,
+    }))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "executes prepared I/O and index commands off the GPUI UI thread with cancellation checks"
+)]
+pub(crate) fn run_prepared_background_command(
+    prepared: PreparedBackgroundCommand,
+    cancel: &AtomicBool,
+) -> Result<PreparedBackgroundOutcome, CommandError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CommandError::ExecutionFailed(
+            "Request cancelled".to_owned(),
+        ));
+    }
+    let (result, post_ui_action) = match prepared.job {
+        BackgroundCommandJob::StorageAnalyze { target } => {
+            let report = scan_storage(&target, cancel, None)
+                .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
+            let root = report.node(explorer::StorageId::ROOT);
+            let exts = report.extensions_filtered(SizeMetric::Allocated, &StorageFilter::default());
+            let top_extensions: Vec<Value> = exts
+                .into_iter()
+                .take(15)
+                .map(|(e, sz)| {
+                    json!({
+                        "extension": e.ext,
+                        "files": e.files,
+                        "logical_bytes": sz.logical,
+                        "allocated_bytes": sz.allocated,
+                    })
+                })
+                .collect();
+            let top_files: Vec<Value> = report
+                .top_files(SizeMetric::Allocated)
+                .iter()
+                .take(15)
+                .map(|f| {
+                    json!({
+                        "path": report.top_file_path(f),
+                        "logical_bytes": f.size.logical,
+                        "allocated_bytes": f.size.allocated,
+                    })
+                })
+                .collect();
+            (
+                json!({
+                    "folder": target,
+                    "logical_bytes": root.size.logical,
+                    "allocated_bytes": root.size.allocated,
+                    "file_count": root.files,
+                    "dir_count": root.folders,
+                    "unreadable_entries": report.unreadable_count(),
+                    "top_extensions": top_extensions,
+                    "top_files": top_files,
+                }),
+                PostUiAction::None,
+            )
+        }
+        BackgroundCommandJob::StorageCompare {
+            folder_a,
+            folder_b,
+            store_dir,
+            profile,
+            open_roots,
+        } => {
+            let items_a = search::slab_cache::centroids_for_scope(
+                &store_dir,
+                profile,
+                &open_roots,
+                &folder_a,
+            )
+            .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CommandError::ExecutionFailed(
+                    "Comparison cancelled".to_owned(),
+                ));
+            }
+            let items_b = search::slab_cache::centroids_for_scope(
+                &store_dir,
+                profile,
+                &open_roots,
+                &folder_b,
+            )
+            .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
+            if items_a.is_empty() || items_b.is_empty() {
+                return Err(CommandError::Unavailable(
+                    "Both folders must have indexed embeddings to compare semantically".to_owned(),
+                ));
+            }
+            let diff = search::diff::compare_folder_centroids(
+                folder_a, &items_a, folder_b, &items_b, 10, cancel,
+            )
+            .ok_or_else(|| CommandError::ExecutionFailed("Comparison cancelled".to_owned()))?;
+            (
+                json!({
+                    "folder_a": diff.folder_a,
+                    "folder_b": diff.folder_b,
+                    "overlap_pct": diff.overlap_pct,
+                    "gaps_in_b_total": diff.gaps_in_b.total,
+                    "gaps_in_a_total": diff.gaps_in_a.total,
+                    "least_like_in_b": diff.gaps_in_b.least_like.iter().map(|i| json!({"path": i.path, "score": i.score})).collect::<Vec<_>>(),
+                    "least_like_in_a": diff.gaps_in_a.least_like.iter().map(|i| json!({"path": i.path, "score": i.score})).collect::<Vec<_>>(),
+                }),
+                PostUiAction::None,
+            )
+        }
+        BackgroundCommandJob::SearchQuery {
+            cli_args,
+            store_dir,
+            saved,
+            open_in_stage,
+        } => {
+            let (output, _) = execute_cli_search(
+                &cli_args,
+                store_dir.as_deref(),
+                Some(&saved),
+                search::backend::encode_query_read_only,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CommandError::ExecutionFailed(
+                    "Request cancelled".to_owned(),
+                ));
+            }
+            let val = serde_json::to_value(output)
+                .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
+            let action = if open_in_stage {
+                PostUiAction::OpenSearch
+            } else {
+                PostUiAction::None
+            };
+            (val, action)
+        }
+        BackgroundCommandJob::SearchFindSimilar {
+            seeds,
+            first_pos,
+            open_roots,
+            store_dir,
+            profile,
+            limit,
+            open_in_stage,
+        } => {
+            let mut hits_json = Vec::new();
+            if let Some(store) = store_dir.as_deref()
+                && let Some(first_canon) = first_pos.as_deref()
+            {
+                let related = search::slab_cache::related_hits(
+                    store,
+                    profile,
+                    &open_roots,
+                    first_canon,
+                    Sensitivity::Balanced.similar_min_score(),
+                    limit,
+                )
+                .unwrap_or_default();
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CommandError::ExecutionFailed(
+                        "Request cancelled".to_owned(),
+                    ));
+                }
+                for hit in related {
+                    hits_json.push(json!({
+                        "path": hit.path,
+                        "kind": format!("{:?}", hit.kind).to_ascii_lowercase(),
+                        "similarity_pct": hit.provenance.score_pct,
+                    }));
+                }
+            }
+            let seed_count = seeds.len();
+            let action = if open_in_stage {
+                PostUiAction::FindSimilarWithSeeds(seeds)
+            } else {
+                PostUiAction::None
+            };
+            (
+                json!({
+                    "opened_in_stage": open_in_stage,
+                    "seed_count": seed_count,
+                    "results": hits_json,
+                }),
+                action,
+            )
+        }
+        BackgroundCommandJob::SearchGetRelated {
+            target,
+            open_roots,
+            store_dir,
+            profile,
+            limit,
+        } => {
+            let hits = search::slab_cache::related_hits(
+                &store_dir,
+                profile,
+                &open_roots,
+                &target,
+                Sensitivity::Balanced.similar_min_score(),
+                limit,
+            )
+            .unwrap_or_default();
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CommandError::ExecutionFailed(
+                    "Request cancelled".to_owned(),
+                ));
+            }
+            (
+                json!({
+                    "target": target,
+                    "neighbors": hits.into_iter().map(|h| json!({
+                        "path": h.path,
+                        "kind": format!("{:?}", h.kind).to_ascii_lowercase(),
+                        "similarity_pct": h.provenance.score_pct,
+                    })).collect::<Vec<_>>(),
+                }),
+                PostUiAction::None,
+            )
+        }
+        BackgroundCommandJob::InspectMetadata { target } => {
+            let meta = metadata::inspect_file(&target, cancel).ok_or_else(|| {
+                if cancel.load(Ordering::Relaxed) {
+                    CommandError::ExecutionFailed("Request cancelled".to_owned())
+                } else {
+                    CommandError::Unavailable(format!(
+                        "Could not inspect metadata for '{}'",
+                        target.display()
+                    ))
+                }
+            })?;
+            (metadata_to_json(&meta), PostUiAction::None)
+        }
+        BackgroundCommandJob::IndexListIssues {
+            store_dir,
+            profile,
+            targets,
+        } => {
+            let mut all_issues = Vec::new();
+            if let Ok(issues) = search::read_all_issues(&store_dir, profile) {
+                for issue in issues
+                    .into_iter()
+                    .filter(|i| targets.contains(&i.root))
+                    .take(100)
+                {
+                    all_issues.push(json!({
+                        "root": issue.root,
+                        "path": issue.rel_path,
+                        "severity": issue.severity.label().to_ascii_lowercase(),
+                        "category": issue.category.label(),
+                        "summary": issue.summary,
+                        "detail": issue.detail,
+                    }));
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CommandError::ExecutionFailed(
+                    "Request cancelled".to_owned(),
+                ));
+            }
+            (
+                json!({ "count": all_issues.len(), "issues": all_issues }),
+                PostUiAction::None,
+            )
+        }
+    };
+
+    Ok(PreparedBackgroundOutcome {
+        command_id: prepared.command_id,
+        dry_run: prepared.dry_run,
+        result,
+        post_ui_action,
+    })
+}
+
+pub(crate) fn finalize_background_command(
+    app: &mut AppView,
+    outcome: PreparedBackgroundOutcome,
+    cx: &mut Context<AppView>,
+) -> CommandOutcome {
+    match outcome.post_ui_action {
+        PostUiAction::None => {}
+        PostUiAction::OpenSearch => {
+            app.state().update(cx, AppState::open_search);
+        }
+        PostUiAction::FindSimilarWithSeeds(seeds) => {
+            app.state()
+                .update(cx, |s, cx| s.find_similar_with_seeds(seeds, cx));
+        }
+    }
+    let delta = state_snapshot(
+        app,
+        cx,
+        Some(&[
+            "stage".to_owned(),
+            "filter".to_owned(),
+            "selection".to_owned(),
+        ]),
+    );
+    CommandOutcome {
+        ok: true,
+        command_id: outcome.command_id,
+        dry_run: outcome.dry_run,
+        result: outcome.result,
+        state_delta: delta,
+        warnings: Vec::new(),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "central command dispatcher routes every registered command through one policy-enforced entry point"
+)]
+pub(crate) fn execute(
+    app: &mut AppView,
+    id: &str,
+    params: Value,
+    caller: CommandCaller,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> Result<CommandOutcome, CommandError> {
+    if let Some(prepared) = try_prepare_background_command(app, id, params.clone(), caller, cx)? {
+        let stop = AtomicBool::new(false);
+        let out = run_prepared_background_command(prepared, &stop)?;
+        return Ok(finalize_background_command(app, out, cx));
+    }
+
+    let (spec, dry_run) = validate_caller(id, caller)?;
 
     if matches!(caller, CommandCaller::Ui) {
         FrecencyState::record_global(spec.id, cx);
@@ -418,23 +1129,28 @@ pub(crate) fn execute(
             } else {
                 explorer::canonical(&arg.path).unwrap_or(arg.path)
             };
-            let removed = app.state().update(cx, |s, cx| {
-                if let Some(node) = s.node_on_disk(&target)
-                    && s.is_folder_row(node)
-                {
-                    s.remove_folder(node, cx);
-                    true
-                } else {
-                    false
-                }
-            });
-            if !removed {
+            let is_root = {
+                let s = app.state().read(cx);
+                s.node_on_disk(&target).is_some_and(|n| s.is_folder_row(n))
+            };
+            if !is_root {
                 return Err(CommandError::Unavailable(format!(
                     "Folder '{}' is not a top-level sidebar root",
                     target.display()
                 )));
             }
-            json!({ "removed": target })
+            if dry_run {
+                json!({ "would_remove": target })
+            } else {
+                app.state().update(cx, |s, cx| {
+                    if let Some(node) = s.node_on_disk(&target)
+                        && s.is_folder_row(node)
+                    {
+                        s.remove_folder(node, cx);
+                    }
+                });
+                json!({ "removed": target })
+            }
         }
         "nav.open_path" => {
             let arg: PathParam = parse_params(params)?;
@@ -443,26 +1159,32 @@ pub(crate) fn execute(
             } else {
                 explorer::canonical(&arg.path).unwrap_or(arg.path)
             };
-            let found = app.state().update(cx, |s, cx| {
-                if let Some(node) = s.node_on_disk(&target) {
-                    s.navigate(node, cx);
-                    true
-                } else {
-                    false
-                }
-            });
-            if !found {
+            let exists = app.state().read(cx).node_on_disk(&target).is_some();
+            if !exists {
                 return Err(CommandError::Unavailable(format!(
                     "Path '{}' is not listed in the active workspace tree",
                     target.display()
                 )));
             }
-            json!({ "opened": target })
+            if dry_run {
+                json!({ "would_open": target })
+            } else {
+                app.state().update(cx, |s, cx| {
+                    if let Some(node) = s.node_on_disk(&target) {
+                        s.navigate(node, cx);
+                    }
+                });
+                json!({ "opened": target })
+            }
         }
         "nav.focus_pane" => {
             let arg: FocusPaneParam = parse_params(params)?;
-            app.focus_pane_by_arg(arg.pane, window, cx);
-            json!({ "focused": arg.pane })
+            if dry_run {
+                json!({ "would_focus": arg.pane })
+            } else {
+                app.focus_pane_by_arg(arg.pane, window, cx);
+                json!({ "focused": arg.pane })
+            }
         }
         "nav.expand_subtree" | "nav.collapse_subtree" => {
             let arg: PathParam = parse_params(params)?;
@@ -472,25 +1194,27 @@ pub(crate) fn execute(
                 explorer::canonical(&arg.path).unwrap_or(arg.path)
             };
             let expand = id == "nav.expand_subtree";
-            let ok = app.state().update(cx, |s, cx| {
-                if let Some(node) = s.node_on_disk(&target) {
-                    if expand {
-                        s.expand_subtree(node, cx);
-                    } else {
-                        s.collapse_subtree(node, cx);
-                    }
-                    true
-                } else {
-                    false
-                }
-            });
-            if !ok {
+            let exists = app.state().read(cx).node_on_disk(&target).is_some();
+            if !exists {
                 return Err(CommandError::Unavailable(format!(
                     "Directory '{}' is not in the workspace tree",
                     target.display()
                 )));
             }
-            json!({ "path": target, "expanded": expand })
+            if dry_run {
+                json!({ "path": target, "would_expand": expand })
+            } else {
+                app.state().update(cx, |s, cx| {
+                    if let Some(node) = s.node_on_disk(&target) {
+                        if expand {
+                            s.expand_subtree(node, cx);
+                        } else {
+                            s.collapse_subtree(node, cx);
+                        }
+                    }
+                });
+                json!({ "path": target, "expanded": expand })
+            }
         }
         "view.set_folder_layout" => {
             let arg: FolderLayoutParam = parse_params(params)?;
@@ -500,9 +1224,13 @@ pub(crate) fn execute(
                 FolderLayoutArg::Storage => FolderLayout::Storage,
                 FolderLayoutArg::Atlas => FolderLayout::Atlas,
             };
-            app.state()
-                .update(cx, |s, cx| s.set_folder_layout(layout, cx));
-            json!({ "folder_layout": layout })
+            if dry_run {
+                json!({ "would_set_folder_layout": layout })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.set_folder_layout(layout, cx));
+                json!({ "folder_layout": layout })
+            }
         }
         "view.set_appearance" => {
             let arg: AppearanceParam = parse_params(params)?;
@@ -511,15 +1239,23 @@ pub(crate) fn execute(
                 AppearanceArg::Light => Appearance::Light,
                 AppearanceArg::Dark => Appearance::Dark,
             };
-            app.set_appearance_pref(appearance, window, cx);
-            json!({ "appearance": arg.appearance })
+            if dry_run {
+                json!({ "would_set_appearance": arg.appearance })
+            } else {
+                app.set_appearance_pref(appearance, window, cx);
+                json!({ "appearance": arg.appearance })
+            }
         }
         "view.set_tile_size" => {
             let arg: TileSizeParam = parse_params(params)?;
-            app.state()
-                .update(cx, |s, cx| s.set_tile_size(arg.pixels, cx));
-            let actual = app.state().read(cx).tile_size();
-            json!({ "tile_size": actual })
+            if dry_run {
+                json!({ "would_set_tile_size": arg.pixels })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.set_tile_size(arg.pixels, cx));
+                let actual = app.state().read(cx).tile_size();
+                json!({ "tile_size": actual })
+            }
         }
         "view.set_tile_crop" => {
             let arg: TileCropParam = parse_params(params)?;
@@ -527,24 +1263,36 @@ pub(crate) fn execute(
                 TileCropArg::Fit => TileCrop::Fit,
                 TileCropArg::Fill => TileCrop::Fill,
             };
-            app.state().update(cx, |s, cx| {
-                if s.tile_crop() != wanted {
-                    s.toggle_tile_crop(cx);
-                }
-            });
-            json!({ "tile_crop": wanted })
+            if dry_run {
+                json!({ "would_set_tile_crop": wanted })
+            } else {
+                app.state().update(cx, |s, cx| {
+                    if s.tile_crop() != wanted {
+                        s.toggle_tile_crop(cx);
+                    }
+                });
+                json!({ "tile_crop": wanted })
+            }
         }
         "filter.set_query" => {
             let arg: FilterQueryParam = parse_params(params)?;
-            app.state()
-                .update(cx, |s, cx| s.set_query_external(&arg.query, cx));
-            json!({ "query": arg.query })
+            if dry_run {
+                json!({ "would_set_query": arg.query })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.set_query_external(&arg.query, cx));
+                json!({ "query": arg.query })
+            }
         }
         "filter.set_kind" => {
             let arg: FilterKindParam = parse_params(params)?;
-            app.state()
-                .update(cx, |s, cx| s.set_kind(map_kind(arg.kind), cx));
-            json!({ "kind": arg.kind })
+            if dry_run {
+                json!({ "would_set_kind": arg.kind })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.set_kind(map_kind(arg.kind), cx));
+                json!({ "kind": arg.kind })
+            }
         }
         "sort.set" => {
             let arg: SortParam = parse_params(params)?;
@@ -560,11 +1308,18 @@ pub(crate) fn execute(
                 None => current.direction,
             };
             let next = Sort { key, direction };
-            app.state().update(cx, |s, cx| s.set_sort(next, cx));
-            json!({
-                "key": arg.key,
-                "direction": format!("{:?}", next.direction).to_ascii_lowercase(),
-            })
+            if dry_run {
+                json!({
+                    "would_set_key": arg.key,
+                    "would_set_direction": format!("{:?}", next.direction).to_ascii_lowercase(),
+                })
+            } else {
+                app.state().update(cx, |s, cx| s.set_sort(next, cx));
+                json!({
+                    "key": arg.key,
+                    "direction": format!("{:?}", next.direction).to_ascii_lowercase(),
+                })
+            }
         }
         "selection.get_checked" => {
             let paths = app.state().read(cx).selected_paths();
@@ -581,31 +1336,44 @@ pub(crate) fn execute(
                 };
                 resolved.push(valid);
             }
-            let updated = app.state().update(cx, |s, cx| {
-                if arg.replace {
-                    s.clear_selection(cx);
-                }
-                let mut changed = 0_usize;
-                for path in &resolved {
-                    if let Some(node) = s.node_on_disk(path) {
-                        let currently_on = s
-                            .explorer()
-                            .and_then(|e| {
-                                Some(e.check(e.tree().node(node)?) == explorer::Check::On)
-                            })
-                            .unwrap_or(false);
-                        if currently_on != arg.checked {
-                            s.toggle_check(node, cx);
-                            changed += 1;
+            if dry_run {
+                let state = app.state().read(cx);
+                let matching = resolved
+                    .iter()
+                    .filter(|path| state.node_on_disk(path).is_some())
+                    .count();
+                json!({
+                    "would_update": matching,
+                    "checked": arg.checked,
+                    "replace": arg.replace,
+                })
+            } else {
+                let updated = app.state().update(cx, |s, cx| {
+                    if arg.replace {
+                        s.clear_selection(cx);
+                    }
+                    let mut changed = 0_usize;
+                    for path in &resolved {
+                        if let Some(node) = s.node_on_disk(path) {
+                            let currently_on = s
+                                .explorer()
+                                .and_then(|e| {
+                                    Some(e.check(e.tree().node(node)?) == explorer::Check::On)
+                                })
+                                .unwrap_or(false);
+                            if currently_on != arg.checked {
+                                s.toggle_check(node, cx);
+                                changed += 1;
+                            }
                         }
                     }
-                }
-                changed
-            });
-            json!({
-                "changed": updated,
-                "selected_count": app.state().read(cx).selected_count(),
-            })
+                    changed
+                });
+                json!({
+                    "changed": updated,
+                    "selected_count": app.state().read(cx).selected_count(),
+                })
+            }
         }
         "compare.open_files" => {
             let arg: PathsParam = parse_params(params)?;
@@ -622,33 +1390,37 @@ pub(crate) fn execute(
                     explorer::canonical(p).unwrap_or_else(|_| p.clone())
                 });
             }
-            let opened = app
-                .state()
-                .update(cx, |s, cx| s.open_compare(resolved.clone(), cx));
-            if !opened {
-                return Err(CommandError::Unavailable(
-                    "Could not open Compare view for the supplied paths".to_owned(),
-                ));
+            if dry_run {
+                json!({ "would_compare": resolved })
+            } else {
+                let opened = app
+                    .state()
+                    .update(cx, |s, cx| s.open_compare(resolved.clone(), cx));
+                if !opened {
+                    return Err(CommandError::Unavailable(
+                        "Could not open Compare view for the supplied paths".to_owned(),
+                    ));
+                }
+                json!({ "comparing": resolved })
             }
-            json!({ "comparing": resolved })
         }
         "file.move_to_trash" => {
             if params.is_object() && params.get("paths").is_some() {
                 let arg: PathsParam = parse_params(params)?;
                 let mut validated = Vec::with_capacity(arg.paths.len());
                 for p in &arg.paths {
-                    let canon = if enforce_workspace_bounds {
-                        validate_workspace_path(p, &open_roots, false)?
+                    let target = if enforce_workspace_bounds {
+                        validate_workspace_leaf_path(p, &open_roots)?
                     } else {
-                        explorer::canonical(p).unwrap_or_else(|_| p.clone())
+                        resolve_leaf_path(p)?
                     };
-                    if app.state().read(cx).is_top_level_path(&canon) {
+                    if app.state().read(cx).is_top_level_path(&target) {
                         return Err(CommandError::SecurityViolation(format!(
                             "Refusing to trash top-level workspace root: {}",
-                            canon.display()
+                            target.display()
                         )));
                     }
-                    validated.push(canon);
+                    validated.push(target);
                 }
                 if validated.is_empty() {
                     return Err(CommandError::InvalidParams(
@@ -700,24 +1472,24 @@ pub(crate) fn execute(
             }
             let mut sources = Vec::with_capacity(arg.sources.len());
             for p in &arg.sources {
-                let canon = if enforce_workspace_bounds {
-                    validate_workspace_path(p, &open_roots, false)?
+                let target = if enforce_workspace_bounds {
+                    validate_workspace_leaf_path(p, &open_roots)?
                 } else {
-                    explorer::canonical(p).unwrap_or_else(|_| p.clone())
+                    resolve_leaf_path(p)?
                 };
-                if is_move && app.state().read(cx).is_top_level_path(&canon) {
+                if is_move && app.state().read(cx).is_top_level_path(&target) {
                     return Err(CommandError::SecurityViolation(format!(
                         "Refusing to move top-level workspace root: {}",
-                        canon.display()
+                        target.display()
                     )));
                 }
-                if file_ops::is_same_or_descendant(&canon, &dest) {
+                if file_ops::is_same_or_descendant(&target, &dest) {
                     return Err(CommandError::InvalidParams(format!(
                         "Cannot transfer '{}' into itself or a descendant",
-                        canon.display()
+                        target.display()
                     )));
                 }
-                sources.push(canon);
+                sources.push(target);
             }
             let conflicts = file_ops::detect_conflicts(&sources, &dest, is_move);
             let policy = arg
@@ -766,9 +1538,9 @@ pub(crate) fn execute(
         "file.rename_path" => {
             let arg: RenameParam = parse_params(params)?;
             let target = if enforce_workspace_bounds {
-                validate_workspace_path(&arg.path, &open_roots, false)?
+                validate_workspace_leaf_path(&arg.path, &open_roots)?
             } else {
-                explorer::canonical(&arg.path).unwrap_or(arg.path)
+                resolve_leaf_path(&arg.path)?
             };
             if app.state().read(cx).is_top_level_path(&target) {
                 return Err(CommandError::SecurityViolation(
@@ -821,24 +1593,23 @@ pub(crate) fn execute(
                 None => file_ops::unique_new_folder_name(&parent, "Untitled Folder"),
             };
             let created_path = parent.join(&folder_name);
+            let exists = file_ops::path_exists_no_follow(&created_path);
             if dry_run {
                 json!({
                     "parent": parent,
                     "name": folder_name,
                     "would_create": created_path,
-                    "exists": file_ops::path_exists_no_follow(&created_path),
+                    "exists": exists,
                 })
             } else {
-                let (created_path, _) = file_ops::create_folder(&parent, &folder_name)
-                    .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
-                app.state().update(cx, |s, cx| {
-                    s.refresh_affected_paths(
-                        std::slice::from_ref(&parent),
-                        Some(created_path.clone()),
-                        cx,
-                    );
-                });
-                json!({ "created": created_path })
+                if exists {
+                    return Err(CommandError::ExecutionFailed(format!(
+                        "Destination already exists: {}",
+                        created_path.display()
+                    )));
+                }
+                app.enqueue_programmatic_new_folder(parent, folder_name, window, cx);
+                json!({ "queued_create": created_path, "created": created_path })
             }
         }
         "file.undo" => {
@@ -854,150 +1625,6 @@ pub(crate) fn execute(
                 app.enqueue_programmatic_undo(undo_id, window, cx);
                 json!({ "queued_undo": true })
             }
-        }
-        "search.query" => {
-            let arg: SearchQueryParam = parse_params(params)?;
-            let folders = if arg.folders.is_empty() {
-                open_roots.clone()
-            } else if enforce_workspace_bounds {
-                arg.folders
-                    .iter()
-                    .map(|p| validate_workspace_path(p, &open_roots, false))
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                arg.folders.clone()
-            };
-            let cli_args = CliSearchArgs {
-                folders,
-                kind: arg.kind.map_or(KindFilter::All, map_kind),
-                mode: arg.mode.map_or(SearchMode::Hybrid, map_search_mode),
-                sensitivity: arg
-                    .sensitivity
-                    .map_or(Sensitivity::Balanced, map_sensitivity),
-                limit: arg.limit.unwrap_or(20).clamp(1, 200),
-                query: arg.query.clone(),
-            };
-            let store_dir = app.explorer_entity().read(cx).search_store();
-            let (output, _) = execute_cli_search(
-                &cli_args,
-                store_dir.as_deref(),
-                None,
-                search::backend::encode_query_read_only,
-            );
-            if arg.open_in_stage {
-                app.state().update(cx, AppState::open_search);
-            }
-            serde_json::to_value(output)
-                .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?
-        }
-        "search.find_similar" => {
-            let arg: FindSimilarParam = parse_params(params)?;
-            if arg.positive_paths.is_empty() {
-                return Err(CommandError::InvalidParams(
-                    "positive_paths must contain at least one file path".to_owned(),
-                ));
-            }
-            let mut seeds = Vec::new();
-            for p in &arg.positive_paths {
-                let canon = if enforce_workspace_bounds {
-                    validate_workspace_path(p, &open_roots, false)?
-                } else {
-                    explorer::canonical(p).unwrap_or_else(|_| p.clone())
-                };
-                seeds.push(SeedTerm::positive_file(canon));
-            }
-            for p in &arg.negative_paths {
-                let canon = if enforce_workspace_bounds {
-                    validate_workspace_path(p, &open_roots, false)?
-                } else {
-                    explorer::canonical(p).unwrap_or_else(|_| p.clone())
-                };
-                seeds.push(SeedTerm {
-                    target: search::SeedTarget::File(canon),
-                    polarity: SeedPolarity::Negative,
-                });
-            }
-            if arg.open_in_stage || matches!(caller, CommandCaller::Ui) {
-                app.state()
-                    .update(cx, |s, cx| s.find_similar_with_seeds(seeds.clone(), cx));
-            }
-            let panel = app.explorer_entity().read(cx);
-            let store = panel.search_store();
-            let profile = panel.search_settings().profile;
-            let limit = arg.limit.unwrap_or(20).clamp(1, 100);
-            let mut hits_json = Vec::new();
-            if let Some(store_dir) = store.as_deref()
-                && let Some(first_pos) = arg.positive_paths.first()
-            {
-                let first_canon =
-                    explorer::canonical(first_pos).unwrap_or_else(|_| first_pos.clone());
-                let related = search::slab_cache::related_hits(
-                    store_dir,
-                    profile,
-                    &open_roots,
-                    &first_canon,
-                    Sensitivity::Balanced.similar_min_score(),
-                    limit,
-                )
-                .unwrap_or_default();
-                for hit in related {
-                    hits_json.push(json!({
-                        "path": hit.path,
-                        "kind": format!("{:?}", hit.kind).to_ascii_lowercase(),
-                        "similarity_pct": hit.provenance.score_pct,
-                    }));
-                }
-            }
-            json!({
-                "opened_in_stage": arg.open_in_stage || matches!(caller, CommandCaller::Ui),
-                "seed_count": seeds.len(),
-                "results": hits_json,
-            })
-        }
-        "search.get_related" => {
-            let arg: RelatedParam = parse_params(params)?;
-            let target = match arg.path {
-                Some(p) => {
-                    if enforce_workspace_bounds {
-                        validate_workspace_path(&p, &open_roots, false)?
-                    } else {
-                        explorer::canonical(&p).unwrap_or(p)
-                    }
-                }
-                None => app
-                    .state()
-                    .read(cx)
-                    .current_node()
-                    .map(|(e, id)| e.tree().abs_path(id))
-                    .ok_or_else(|| {
-                        CommandError::Unavailable("No file is currently staged".to_owned())
-                    })?,
-            };
-            let panel = app.explorer_entity().read(cx);
-            let Some(store_dir) = panel.search_store() else {
-                return Err(CommandError::Unavailable(
-                    "Search index store is not configured".to_owned(),
-                ));
-            };
-            let profile = panel.search_settings().profile;
-            let limit = arg.limit.unwrap_or(12).clamp(1, 50);
-            let hits = search::slab_cache::related_hits(
-                &store_dir,
-                profile,
-                &open_roots,
-                &target,
-                Sensitivity::Balanced.similar_min_score(),
-                limit,
-            )
-            .unwrap_or_default();
-            json!({
-                "target": target,
-                "neighbors": hits.into_iter().map(|h| json!({
-                    "path": h.path,
-                    "kind": format!("{:?}", h.kind).to_ascii_lowercase(),
-                    "similarity_pct": h.provenance.score_pct,
-                })).collect::<Vec<_>>(),
-            })
         }
         "search.list_smart_views" => {
             let views = app.state().read(cx).smart_views().to_vec();
@@ -1025,9 +1652,13 @@ pub(crate) fn execute(
                 .ok_or_else(|| {
                     CommandError::NotFound(format!("Smart View not found: {}", arg.id_or_name))
                 })?;
-            app.state()
-                .update(cx, |s, cx| s.open_smart_view(&id_found, cx));
-            json!({ "opened_smart_view": id_found })
+            if dry_run {
+                json!({ "would_open_smart_view": id_found })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.open_smart_view(&id_found, cx));
+                json!({ "opened_smart_view": id_found })
+            }
         }
         "search.save_smart_view" => {
             let arg: SaveSmartViewParam = parse_params(params)?;
@@ -1077,8 +1708,12 @@ pub(crate) fn execute(
                     "Smart View requires non-empty query or at least one seed path".to_owned(),
                 ));
             }
-            app.state().update(cx, |s, cx| s.pin_smart_view(view, cx));
-            json!({ "saved": arg.name })
+            if dry_run {
+                json!({ "would_save": arg.name })
+            } else {
+                app.state().update(cx, |s, cx| s.pin_smart_view(view, cx));
+                json!({ "saved": arg.name })
+            }
         }
         "search.delete_smart_view" => {
             let arg: IdOrNameParam = parse_params(params)?;
@@ -1092,9 +1727,13 @@ pub(crate) fn execute(
                 .ok_or_else(|| {
                     CommandError::NotFound(format!("Smart View not found: {}", arg.id_or_name))
                 })?;
-            app.state()
-                .update(cx, |s, cx| s.unpin_smart_view(&id_found, cx));
-            json!({ "deleted_smart_view": id_found })
+            if dry_run {
+                json!({ "would_delete_smart_view": id_found })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.unpin_smart_view(&id_found, cx));
+                json!({ "deleted_smart_view": id_found })
+            }
         }
         "search.list_concepts" => {
             let concepts = app.state().read(cx).concepts().to_vec();
@@ -1120,9 +1759,13 @@ pub(crate) fn execute(
                 .ok_or_else(|| {
                     CommandError::NotFound(format!("Concept not found: {}", arg.id_or_name))
                 })?;
-            app.state()
-                .update(cx, |s, cx| s.open_concept(&id_found, cx));
-            json!({ "opened_concept": id_found })
+            if dry_run {
+                json!({ "would_open_concept": id_found })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.open_concept(&id_found, cx));
+                json!({ "opened_concept": id_found })
+            }
         }
         "search.delete_concept" => {
             let arg: IdOrNameParam = parse_params(params)?;
@@ -1136,220 +1779,152 @@ pub(crate) fn execute(
                 .ok_or_else(|| {
                     CommandError::NotFound(format!("Concept not found: {}", arg.id_or_name))
                 })?;
-            app.state()
-                .update(cx, |s, cx| s.delete_concept(&id_found, cx));
-            json!({ "deleted_concept": id_found })
+            if dry_run {
+                json!({ "would_delete_concept": id_found })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.delete_concept(&id_found, cx));
+                json!({ "deleted_concept": id_found })
+            }
         }
         "atlas.set_compass_axes" => {
             let arg: CompassAxesParam = parse_params(params)?;
-            app.state()
-                .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Atlas, cx));
-            let atlas = app.stage_entity().read(cx).atlas().clone();
-            atlas.update(cx, |atlas, cx| {
-                atlas.set_compass_axes(
-                    &arg.x_neg,
-                    &arg.x_pos,
-                    arg.y_neg.as_deref(),
-                    arg.y_pos.as_deref(),
-                    window,
-                    cx,
-                );
-            });
-            json!({
-                "x_neg": arg.x_neg,
-                "x_pos": arg.x_pos,
-                "y_neg": arg.y_neg,
-                "y_pos": arg.y_pos,
-            })
+            if dry_run {
+                json!({
+                    "would_set_compass": true,
+                    "x_neg": arg.x_neg,
+                    "x_pos": arg.x_pos,
+                    "y_neg": arg.y_neg,
+                    "y_pos": arg.y_pos,
+                })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Atlas, cx));
+                let atlas = app.stage_entity().read(cx).atlas().clone();
+                atlas.update(cx, |atlas, cx| {
+                    atlas.set_compass_axes(
+                        &arg.x_neg,
+                        &arg.x_pos,
+                        arg.y_neg.as_deref(),
+                        arg.y_pos.as_deref(),
+                        window,
+                        cx,
+                    );
+                });
+                json!({
+                    "x_neg": arg.x_neg,
+                    "x_pos": arg.x_pos,
+                    "y_neg": arg.y_neg,
+                    "y_pos": arg.y_pos,
+                })
+            }
         }
         "atlas.clear_compass" => {
-            let atlas = app.stage_entity().read(cx).atlas().clone();
-            atlas.update(cx, crate::stage::AtlasView::clear_compass);
-            json!({ "compass_cleared": true })
+            if dry_run {
+                json!({ "would_clear_compass": true })
+            } else {
+                let atlas = app.stage_entity().read(cx).atlas().clone();
+                atlas.update(cx, crate::stage::AtlasView::clear_compass);
+                json!({ "compass_cleared": true })
+            }
         }
         "storage.switch_tab" => {
             let arg: StorageTabParam = parse_params(params)?;
-            app.state()
-                .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Storage, cx));
-            let storage = app.stage_entity().read(cx).storage().clone();
-            storage.update(cx, |st, cx| st.set_tab_from_arg(arg.tab, cx));
-            json!({ "tab": arg.tab })
+            if dry_run {
+                json!({ "would_switch_tab": arg.tab })
+            } else {
+                app.state()
+                    .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Storage, cx));
+                let storage = app.stage_entity().read(cx).storage().clone();
+                storage.update(cx, |st, cx| st.set_tab_from_arg(arg.tab, cx));
+                json!({ "tab": arg.tab })
+            }
         }
         "storage.set_chart_type" => {
             let arg: StorageChartParam = parse_params(params)?;
-            app.state()
-                .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Storage, cx));
-            let storage = app.stage_entity().read(cx).storage().clone();
-            storage.update(cx, |st, cx| st.set_chart_from_arg(arg.chart, cx));
-            json!({ "chart": arg.chart })
-        }
-        "storage.analyze_folder" => {
-            let arg: OptionalPathParam = parse_params(params)?;
-            let target = match arg.path {
-                Some(p) => {
-                    if enforce_workspace_bounds {
-                        validate_workspace_path(&p, &open_roots, false)?
-                    } else {
-                        explorer::canonical(&p).unwrap_or(p)
-                    }
-                }
-                None => open_roots.first().cloned().ok_or_else(|| {
-                    CommandError::Unavailable("No open folder to analyze".to_owned())
-                })?,
-            };
-            let stop = AtomicBool::new(false);
-            let report = scan_storage(&target, &stop, None)
-                .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
-            let root = report.node(explorer::StorageId::ROOT);
-            let exts = report.extensions_filtered(SizeMetric::Allocated, &StorageFilter::default());
-            let top_extensions: Vec<Value> = exts
-                .into_iter()
-                .take(15)
-                .map(|(e, sz)| {
-                    json!({
-                        "extension": e.ext,
-                        "files": e.files,
-                        "logical_bytes": sz.logical,
-                        "allocated_bytes": sz.allocated,
-                    })
-                })
-                .collect();
-            let top_files: Vec<Value> = report
-                .top_files(SizeMetric::Allocated)
-                .iter()
-                .take(15)
-                .map(|f| {
-                    json!({
-                        "path": report.top_file_path(f),
-                        "logical_bytes": f.size.logical,
-                        "allocated_bytes": f.size.allocated,
-                    })
-                })
-                .collect();
-            json!({
-                "folder": target,
-                "logical_bytes": root.size.logical,
-                "allocated_bytes": root.size.allocated,
-                "file_count": root.files,
-                "dir_count": root.folders,
-                "unreadable_entries": report.unreadable_count(),
-                "top_extensions": top_extensions,
-                "top_files": top_files,
-            })
-        }
-        "storage.compare_folders" => {
-            let arg: CompareFoldersParam = parse_params(params)?;
-            let a = if enforce_workspace_bounds {
-                validate_workspace_path(&arg.folder_a, &open_roots, false)?
+            if dry_run {
+                json!({ "would_set_chart": arg.chart })
             } else {
-                explorer::canonical(&arg.folder_a).unwrap_or(arg.folder_a)
-            };
-            let b = if enforce_workspace_bounds {
-                validate_workspace_path(&arg.folder_b, &open_roots, false)?
-            } else {
-                explorer::canonical(&arg.folder_b).unwrap_or(arg.folder_b)
-            };
-            let panel = app.explorer_entity().read(cx);
-            let Some(store_dir) = panel.search_store() else {
-                return Err(CommandError::Unavailable(
-                    "Search index store is not configured".to_owned(),
-                ));
-            };
-            let profile = panel.search_settings().profile;
-            let items_a =
-                search::slab_cache::centroids_for_scope(&store_dir, profile, &open_roots, &a)
-                    .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
-            let items_b =
-                search::slab_cache::centroids_for_scope(&store_dir, profile, &open_roots, &b)
-                    .map_err(|err| CommandError::ExecutionFailed(err.to_string()))?;
-            if items_a.is_empty() || items_b.is_empty() {
-                return Err(CommandError::Unavailable(
-                    "Both folders must have indexed embeddings to compare semantically".to_owned(),
-                ));
+                app.state()
+                    .update(cx, |s, cx| s.set_folder_layout(FolderLayout::Storage, cx));
+                let storage = app.stage_entity().read(cx).storage().clone();
+                storage.update(cx, |st, cx| st.set_chart_from_arg(arg.chart, cx));
+                json!({ "chart": arg.chart })
             }
-            let stop = AtomicBool::new(false);
-            let diff = search::diff::compare_folder_centroids(a, &items_a, b, &items_b, 10, &stop)
-                .ok_or_else(|| CommandError::ExecutionFailed("Comparison cancelled".to_owned()))?;
-            json!({
-                "folder_a": diff.folder_a,
-                "folder_b": diff.folder_b,
-                "overlap_pct": diff.overlap_pct,
-                "gaps_in_b_total": diff.gaps_in_b.total,
-                "gaps_in_a_total": diff.gaps_in_a.total,
-                "least_like_in_b": diff.gaps_in_b.least_like.iter().map(|i| json!({"path": i.path, "score": i.score})).collect::<Vec<_>>(),
-                "least_like_in_a": diff.gaps_in_a.least_like.iter().map(|i| json!({"path": i.path, "score": i.score})).collect::<Vec<_>>(),
-            })
         }
         "media.seek" => {
             let arg: SeekParam = parse_params(params)?;
-            let sought = app.stage_entity().update(cx, |stage, cx| {
-                stage.seek_active_media_ms(arg.timestamp_ms, cx)
-            });
-            if !sought {
-                return Err(CommandError::Unavailable(
-                    "No audio or video file is currently playing on the stage".to_owned(),
-                ));
+            if dry_run {
+                if !app.stage_entity().read(cx).has_active_media() {
+                    return Err(CommandError::Unavailable(
+                        "No audio or video file is currently playing on the stage".to_owned(),
+                    ));
+                }
+                json!({ "would_seek_ms": arg.timestamp_ms })
+            } else {
+                let sought = app.stage_entity().update(cx, |stage, cx| {
+                    stage.seek_active_media_ms(arg.timestamp_ms, cx)
+                });
+                if !sought {
+                    return Err(CommandError::Unavailable(
+                        "No audio or video file is currently playing on the stage".to_owned(),
+                    ));
+                }
+                json!({ "seek_ms": arg.timestamp_ms })
             }
-            json!({ "seek_ms": arg.timestamp_ms })
         }
         "media.stop" => {
-            let stopped = app
-                .stage_entity()
-                .update(cx, crate::stage::Stage::stop_active_media);
-            json!({ "stopped": stopped })
+            if dry_run {
+                json!({ "would_stop": app.stage_entity().read(cx).has_active_media() })
+            } else {
+                let stopped = app
+                    .stage_entity()
+                    .update(cx, crate::stage::Stage::stop_active_media);
+                json!({ "stopped": stopped })
+            }
         }
         "media.toggle_auto_audition" => {
-            app.stage_entity()
-                .update(cx, crate::stage::Stage::toggle_auto_audition);
-            json!({ "toggled_auto_audition": true })
+            if dry_run {
+                json!({ "would_toggle_auto_audition": true })
+            } else {
+                app.stage_entity()
+                    .update(cx, crate::stage::Stage::toggle_auto_audition);
+                json!({ "toggled_auto_audition": true })
+            }
         }
         "doc.find_text" => {
             let arg: FindTextParam = parse_params(params)?;
-            let opened = app.stage_entity().update(cx, |stage, cx| {
-                stage.open_find_with_query(&arg.query, arg.case_sensitive, window, cx)
-            });
-            if !opened {
-                return Err(CommandError::Unavailable(
-                    "Active stage view does not support in-file text find".to_owned(),
-                ));
-            }
-            json!({ "query": arg.query, "case_sensitive": arg.case_sensitive })
-        }
-        "inspector.get_metadata" => {
-            let arg: OptionalPathParam = parse_params(params)?;
-            let target = match arg.path {
-                Some(p) => {
-                    if enforce_workspace_bounds {
-                        validate_workspace_path(&p, &open_roots, false)?
-                    } else {
-                        explorer::canonical(&p).unwrap_or(p)
-                    }
+            if dry_run {
+                if !app.stage_entity().read(cx).can_find_in_file() {
+                    return Err(CommandError::Unavailable(
+                        "Active stage view does not support in-file text find".to_owned(),
+                    ));
                 }
-                None => app
-                    .state()
-                    .read(cx)
-                    .current_node()
-                    .map(|(e, id)| e.tree().abs_path(id))
-                    .ok_or_else(|| {
-                        CommandError::Unavailable("No file is currently staged".to_owned())
-                    })?,
-            };
-            let stop = AtomicBool::new(false);
-            let meta = metadata::inspect_file(&target, &stop).ok_or_else(|| {
-                CommandError::Unavailable(format!(
-                    "Could not inspect metadata for '{}'",
-                    target.display()
-                ))
-            })?;
-            metadata_to_json(&meta)
+                json!({ "would_find_query": arg.query, "case_sensitive": arg.case_sensitive })
+            } else {
+                let opened = app.stage_entity().update(cx, |stage, cx| {
+                    stage.open_find_with_query(&arg.query, arg.case_sensitive, window, cx)
+                });
+                if !opened {
+                    return Err(CommandError::Unavailable(
+                        "Active stage view does not support in-file text find".to_owned(),
+                    ));
+                }
+                json!({ "query": arg.query, "case_sensitive": arg.case_sensitive })
+            }
         }
         "index.get_status" => state_snapshot(app, cx, Some(&["indexes".to_owned()])),
         "index.toggle_pause" => {
-            let automatic = app.explorer_entity().update(
-                cx,
-                crate::explorer_panel::ExplorerPanel::toggle_automatic_indexing,
-            );
-            json!({ "automatic_indexing": automatic })
+            if dry_run {
+                let currently_paused = app.explorer_entity().read(cx).indexing_paused();
+                json!({ "would_set_automatic_indexing": currently_paused })
+            } else {
+                let automatic = app.explorer_entity().update(
+                    cx,
+                    crate::explorer_panel::ExplorerPanel::toggle_automatic_indexing,
+                );
+                json!({ "automatic_indexing": automatic })
+            }
         }
         "index.reindex_folder" => {
             let arg: PathParam = parse_params(params)?;
@@ -1358,9 +1933,13 @@ pub(crate) fn execute(
             } else {
                 explorer::canonical(&arg.path).unwrap_or(arg.path)
             };
-            app.explorer_entity()
-                .update(cx, |panel, cx| panel.reindex_folder(&target, cx));
-            json!({ "queued_reindex": target })
+            if dry_run {
+                json!({ "would_reindex": target })
+            } else {
+                app.explorer_entity()
+                    .update(cx, |panel, cx| panel.reindex_folder(&target, cx));
+                json!({ "queued_reindex": target })
+            }
         }
         "index.set_folder_policy" => {
             let arg: FolderPolicyParam = parse_params(params)?;
@@ -1369,25 +1948,29 @@ pub(crate) fn execute(
             } else {
                 explorer::canonical(&arg.root).unwrap_or(arg.root)
             };
-            app.explorer_entity().update(cx, |panel, cx| {
-                if let Some(enabled) = arg.enabled {
-                    panel.set_folder_enabled(&root, enabled, cx);
-                }
-                if let Some(v) = arg.images {
-                    panel.set_folder_kind(&root, MediaKind::Image, v, cx);
-                }
-                if let Some(v) = arg.audio {
-                    panel.set_folder_kind(&root, MediaKind::Audio, v, cx);
-                }
-                if let Some(v) = arg.video {
-                    panel.set_folder_kind(&root, MediaKind::Video, v, cx);
-                }
-                if let Some(v) = arg.text {
-                    panel.set_folder_kind(&root, MediaKind::Text, v, cx);
-                }
-            });
-            let updated = app.explorer_entity().read(cx).folder_policy(&root);
-            json!({ "root": root, "policy": updated })
+            if dry_run {
+                json!({ "would_update_root": root })
+            } else {
+                app.explorer_entity().update(cx, |panel, cx| {
+                    if let Some(enabled) = arg.enabled {
+                        panel.set_folder_enabled(&root, enabled, cx);
+                    }
+                    if let Some(v) = arg.images {
+                        panel.set_folder_kind(&root, MediaKind::Image, v, cx);
+                    }
+                    if let Some(v) = arg.audio {
+                        panel.set_folder_kind(&root, MediaKind::Audio, v, cx);
+                    }
+                    if let Some(v) = arg.video {
+                        panel.set_folder_kind(&root, MediaKind::Video, v, cx);
+                    }
+                    if let Some(v) = arg.text {
+                        panel.set_folder_kind(&root, MediaKind::Text, v, cx);
+                    }
+                });
+                let updated = app.explorer_entity().read(cx).folder_policy(&root);
+                json!({ "root": root, "policy": updated })
+            }
         }
         "index.set_subfolder_excluded" => {
             let arg: SubfolderPolicyParam = parse_params(params)?;
@@ -1396,54 +1979,26 @@ pub(crate) fn execute(
             } else {
                 explorer::canonical(&arg.root).unwrap_or(arg.root)
             };
-            app.explorer_entity().update(cx, |panel, cx| {
-                if arg.excluded {
-                    panel.exclude_subfolder_from_index(&root, &arg.relative_path, cx);
-                } else {
-                    panel.include_subfolder_in_index(&root, &arg.relative_path, cx);
-                }
-            });
-            json!({
-                "root": root,
-                "relative_path": arg.relative_path,
-                "excluded": arg.excluded,
-            })
-        }
-        "index.list_issues" => {
-            let arg: OptionalPathParam = parse_params(params)?;
-            let panel = app.explorer_entity().read(cx);
-            let Some(store_dir) = panel.search_store() else {
-                return Err(CommandError::Unavailable(
-                    "Search index store is not configured".to_owned(),
-                ));
-            };
-            let profile = panel.search_settings().profile;
-            let targets: Vec<PathBuf> = match arg.path {
-                Some(p) => vec![if enforce_workspace_bounds {
-                    validate_workspace_path(&p, &open_roots, false)?
-                } else {
-                    explorer::canonical(&p).unwrap_or(p)
-                }],
-                None => open_roots.clone(),
-            };
-            let mut all_issues = Vec::new();
-            if let Ok(issues) = search::read_all_issues(&store_dir, profile) {
-                for issue in issues
-                    .into_iter()
-                    .filter(|i| targets.contains(&i.root))
-                    .take(100)
-                {
-                    all_issues.push(json!({
-                        "root": issue.root,
-                        "path": issue.rel_path,
-                        "severity": issue.severity.label().to_ascii_lowercase(),
-                        "category": issue.category.label(),
-                        "summary": issue.summary,
-                        "detail": issue.detail,
-                    }));
-                }
+            if dry_run {
+                json!({
+                    "root": root,
+                    "relative_path": arg.relative_path,
+                    "would_exclude": arg.excluded,
+                })
+            } else {
+                app.explorer_entity().update(cx, |panel, cx| {
+                    if arg.excluded {
+                        panel.exclude_subfolder_from_index(&root, &arg.relative_path, cx);
+                    } else {
+                        panel.include_subfolder_in_index(&root, &arg.relative_path, cx);
+                    }
+                });
+                json!({
+                    "root": root,
+                    "relative_path": arg.relative_path,
+                    "excluded": arg.excluded,
+                })
             }
-            json!({ "count": all_issues.len(), "issues": all_issues })
         }
         "index.retry_issues" => {
             let arg: PathParam = parse_params(params)?;
@@ -1452,9 +2007,13 @@ pub(crate) fn execute(
             } else {
                 explorer::canonical(&arg.path).unwrap_or(arg.path)
             };
-            app.explorer_entity()
-                .update(cx, |panel, cx| panel.retry_folder_issues(&root, cx));
-            json!({ "retrying": root })
+            if dry_run {
+                json!({ "would_retry": root })
+            } else {
+                app.explorer_entity()
+                    .update(cx, |panel, cx| panel.retry_folder_issues(&root, cx));
+                json!({ "retrying": root })
+            }
         }
         "shortcuts.list" => {
             let shortcuts = if cx.has_global::<KeymapState>() {
@@ -1505,13 +2064,17 @@ pub(crate) fn execute(
                 mode: None,
                 initial_query: None,
             });
-            let mode = match arg.mode {
-                Some(PaletteModeArg::Files) => PaletteMode::QuickOpen,
-                Some(PaletteModeArg::Shortcuts) => PaletteMode::Shortcuts,
-                Some(PaletteModeArg::Commands) | None => PaletteMode::Commands,
-            };
-            app.open_command_palette(mode, arg.initial_query, window, cx);
-            json!({ "opened": true })
+            if dry_run {
+                json!({ "would_open": true })
+            } else {
+                let mode = match arg.mode {
+                    Some(PaletteModeArg::Files) => PaletteMode::QuickOpen,
+                    Some(PaletteModeArg::Shortcuts) => PaletteMode::Shortcuts,
+                    Some(PaletteModeArg::Commands) | None => PaletteMode::Commands,
+                };
+                app.open_command_palette(mode, arg.initial_query, window, cx);
+                json!({ "opened": true })
+            }
         }
         "mcp.get_status" => app.mcp_status_json(cx),
         _ => {
@@ -1552,4 +2115,57 @@ pub(crate) fn execute(
         state_delta: delta,
         warnings,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::{CommandError, validate_workspace_leaf_path, validate_workspace_path};
+
+    #[test]
+    fn validate_workspace_leaf_path_preserves_symlink_leaf_and_blocks_parent_escape() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(root_dir.path()).unwrap();
+        let outside = explorer::canonical(outside_dir.path()).unwrap();
+
+        let important = root.join("important.txt");
+        let secret = outside.join("secret.txt");
+        std::fs::write(&important, "keep me").unwrap();
+        std::fs::write(&secret, "outside").unwrap();
+
+        let link_inside = root.join("link_inside.txt");
+        let link_outside = root.join("link_outside.txt");
+        let dangling = root.join("dangling.txt");
+        let escape_dir = root.join("escape_dir");
+        symlink(&important, &link_inside).unwrap();
+        symlink(&secret, &link_outside).unwrap();
+        symlink(root.join("missing.txt"), &dangling).unwrap();
+        symlink(&outside, &escape_dir).unwrap();
+
+        assert_eq!(
+            validate_workspace_leaf_path(&link_inside, std::slice::from_ref(&root)).unwrap(),
+            link_inside
+        );
+        assert_eq!(
+            validate_workspace_leaf_path(&dangling, std::slice::from_ref(&root)).unwrap(),
+            dangling
+        );
+        assert_eq!(
+            validate_workspace_leaf_path(&link_outside, std::slice::from_ref(&root)).unwrap(),
+            link_outside
+        );
+        assert!(matches!(
+            validate_workspace_leaf_path(
+                &escape_dir.join("secret.txt"),
+                std::slice::from_ref(&root)
+            ),
+            Err(CommandError::SecurityViolation(_))
+        ));
+        assert!(matches!(
+            validate_workspace_path(&link_outside, std::slice::from_ref(&root), false),
+            Err(CommandError::SecurityViolation(_))
+        ));
+    }
 }
