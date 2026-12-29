@@ -921,62 +921,18 @@ fn decode_h264_sampled(
     collector.finish()
 }
 
-/// Frames from all over the clip, each reached by a seek of its own.
-fn h264_by_seeking(
-    format: &mut dyn FormatReader,
-    track_id: u32,
-    avcc_bytes: Option<&[u8]>,
-    time_base: Option<TimeBase>,
-    request: Sampling<'_>,
-    duration_ms: u64,
-) -> Vec<DecodedVideoFrame> {
-    let Sampling {
-        max_frames,
-        max_dim,
-        cancel,
-        ..
-    } = request;
-    let mut collector = BoundedCollector::new(max_frames, MAX_PREVIEW_BYTES);
-    let mut last_ts = None;
-    for ts_ms in seek_targets_for_request(duration_ms, max_frames) {
-        if cancel.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        if let Some(frame) =
-            decode_h264_at_seek(format, track_id, avcc_bytes, time_base, ts_ms, max_dim)
-        {
-            if last_ts == Some(frame.timestamp_ms) {
-                continue;
-            }
-            last_ts = Some(frame.timestamp_ms);
-            collector.push(frame);
-        }
-    }
-    collector.finish()
+struct H264SeekSample {
+    idr_ts: u64,
+    packets: Vec<(u64, Box<[u8]>)>,
 }
 
-pub(super) fn make_h264_decoder(avcc_bytes: Option<&[u8]>) -> (H264Decoder, Option<usize>) {
-    let mut decoder = H264Decoder::new();
-    let mut length_size = None;
-    if let Some(raw) = avcc_bytes
-        && let Ok(cfg) = parse_avcc_config(raw)
-    {
-        length_size = Some(cfg.length_size);
-        for nal in cfg.sps_nals.iter().chain(cfg.pps_nals.iter()) {
-            let _ok = decoder.decode_nal(nal);
-        }
-    }
-    (decoder, length_size)
-}
-
-fn decode_h264_at_seek(
+fn collect_h264_seek_sample(
     format: &mut dyn FormatReader,
     track_id: u32,
-    avcc_bytes: Option<&[u8]>,
+    length_size: Option<usize>,
     time_base: Option<TimeBase>,
     target_ms: u64,
-    max_dim: u32,
-) -> Option<DecodedVideoFrame> {
+) -> Option<H264SeekSample> {
     format
         .seek(
             SeekMode::Coarse,
@@ -986,9 +942,8 @@ fn decode_h264_at_seek(
             },
         )
         .ok()?;
-    let (mut decoder, length_size) = make_h264_decoder(avcc_bytes);
-    let mut seen_idr = false;
-    let mut last_ts = target_ms;
+    let mut packets = Vec::new();
+    let mut idr_ts = None;
 
     for _ in 0..MAX_PACKETS_PER_SEEK {
         let Ok(Some(packet)) = format.next_packet() else {
@@ -1000,14 +955,57 @@ fn decode_h264_at_seek(
         let ts_ms = time_base.map_or(target_ms, |tb| {
             time_to_ms(tb.calc_time_saturating(packet.pts))
         });
+        if let Some(first_idr_ts) = idr_ts {
+            if ts_ms != first_idr_ts {
+                break;
+            }
+            packets.push((ts_ms, packet.data));
+            continue;
+        }
         let nals = if let Some(ls) = length_size {
             parse_avcc(&packet.data, ls)
         } else {
             parse_annex_b(&packet.data)
         };
+        let has_idr = nals
+            .iter()
+            .any(|nal| nal.nal_unit_type == NalUnitType::SliceIdr);
+        let has_meta = nals.iter().any(|nal| {
+            matches!(
+                nal.nal_unit_type,
+                NalUnitType::Sps | NalUnitType::Pps | NalUnitType::Sei
+            )
+        });
+        if has_idr {
+            idr_ts = Some(ts_ms);
+            packets.push((ts_ms, packet.data));
+        } else if has_meta {
+            packets.push((ts_ms, packet.data));
+        }
+    }
+    let idr_ts = idr_ts?;
+    Some(H264SeekSample { idr_ts, packets })
+}
+
+fn decode_h264_seek_sample(
+    sample: &H264SeekSample,
+    avcc_bytes: Option<&[u8]>,
+    max_dim: u32,
+) -> Option<DecodedVideoFrame> {
+    let (mut decoder, length_size) = make_h264_decoder(avcc_bytes);
+    let mut seen_idr = false;
+    let mut last_ts = sample.idr_ts;
+
+    for (ts_ms, data) in &sample.packets {
+        let nals = if let Some(ls) = length_size {
+            parse_avcc(data, ls)
+        } else {
+            parse_annex_b(data)
+        };
         for nal in &nals {
             if nal.nal_unit_type == NalUnitType::SliceIdr {
                 seen_idr = true;
+                last_ts = *ts_ms;
             }
             if !seen_idr
                 && !matches!(
@@ -1024,20 +1022,121 @@ fn decode_h264_at_seek(
                 });
             }
         }
-        if seen_idr {
-            last_ts = ts_ms;
-            if let Some(frame) = decoder.flush() {
-                return Some(DecodedVideoFrame {
-                    timestamp_ms: ts_ms,
-                    image: yuv_frame_to_rgb_scaled(&frame, max_dim),
-                });
+    }
+    seen_idr
+        .then(|| decoder.flush())
+        .flatten()
+        .map(|frame| DecodedVideoFrame {
+            timestamp_ms: last_ts,
+            image: yuv_frame_to_rgb_scaled(&frame, max_dim),
+        })
+}
+
+/// Frames from all over the clip, each reached by a seek of its own.
+fn h264_by_seeking(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    avcc_bytes: Option<&[u8]>,
+    time_base: Option<TimeBase>,
+    request: Sampling<'_>,
+    duration_ms: u64,
+) -> Vec<DecodedVideoFrame> {
+    let Sampling {
+        max_frames,
+        max_dim,
+        cancel,
+        ..
+    } = request;
+    let length_size = avcc_bytes
+        .and_then(|raw| parse_avcc_config(raw).ok())
+        .map(|cfg| cfg.length_size);
+    let mut samples = Vec::new();
+    let mut last_idr_ts = None;
+    for ts_ms in seek_targets_for_request(duration_ms, max_frames) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if let Some(sample) =
+            collect_h264_seek_sample(format, track_id, length_size, time_base, ts_ms)
+        {
+            if last_idr_ts == Some(sample.idr_ts) {
+                continue;
             }
+            last_idr_ts = Some(sample.idr_ts);
+            samples.push(sample);
         }
     }
-    decoder.flush().map(|frame| DecodedVideoFrame {
-        timestamp_ms: last_ts,
-        image: yuv_frame_to_rgb_scaled(&frame, max_dim),
-    })
+    if samples.is_empty() || cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let workers = cores.saturating_sub(2).clamp(1, 4).min(samples.len());
+    let decoded: Vec<Option<DecodedVideoFrame>> = if workers <= 1 {
+        samples
+            .iter()
+            .map(|sample| {
+                (!cancel.load(Ordering::Relaxed))
+                    .then(|| decode_h264_seek_sample(sample, avcc_bytes, max_dim))
+                    .flatten()
+            })
+            .collect()
+    } else {
+        let chunk_len = samples.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = samples
+                .chunks(chunk_len)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut part = Vec::with_capacity(chunk.len());
+                        for sample in chunk {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            part.push(decode_h264_seek_sample(sample, avcc_bytes, max_dim));
+                        }
+                        part
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(samples.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(part) => all.extend(part),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            all
+        })
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let mut collector = BoundedCollector::new(max_frames, MAX_PREVIEW_BYTES);
+    let mut last_ts = None;
+    for frame in decoded.into_iter().flatten() {
+        if last_ts == Some(frame.timestamp_ms) {
+            continue;
+        }
+        last_ts = Some(frame.timestamp_ms);
+        collector.push(frame);
+    }
+    collector.finish()
+}
+
+pub(super) fn make_h264_decoder(avcc_bytes: Option<&[u8]>) -> (H264Decoder, Option<usize>) {
+    let mut decoder = H264Decoder::new();
+    let mut length_size = None;
+    if let Some(raw) = avcc_bytes
+        && let Ok(cfg) = parse_avcc_config(raw)
+    {
+        length_size = Some(cfg.length_size);
+        for nal in cfg.sps_nals.iter().chain(cfg.pps_nals.iter()) {
+            let _ok = decoder.decode_nal(nal);
+        }
+    }
+    (decoder, length_size)
 }
 
 /// Frames from the start on, as far as [`MAX_SEQUENTIAL_PACKETS`] go, and
@@ -2123,6 +2222,31 @@ mod tests {
             p_end[2] > 180 && p_end[0] < 80,
             "end should be blue: {p_end:?}"
         );
+        assert!(
+            frames
+                .windows(2)
+                .all(|pair| pair[0].timestamp_ms < pair[1].timestamp_ms),
+            "parallel H.264 seek decode must keep strictly increasing timestamps"
+        );
+
+        let mut format =
+            open_container(&mp4, open_video(&mp4).unwrap()).expect("reopen long H.264 MP4");
+        let (mut meta, track_id, params, time_base) =
+            read_container_info(format.as_mut()).expect("reread long H.264 metadata");
+        let cancelled = decode_h264_sampled(
+            format.as_mut(),
+            track_id,
+            &params,
+            time_base,
+            Sampling {
+                path: &mp4,
+                max_frames: MAX_STAGE_FRAMES,
+                max_dim: MAX_STAGE_DIM,
+                cancel: &AtomicBool::new(true),
+            },
+            &mut meta,
+        );
+        assert!(cancelled.is_empty());
     }
 
     fn turned_movie(quarter_turns: usize) -> Vec<u8> {

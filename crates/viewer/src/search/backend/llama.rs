@@ -39,7 +39,7 @@ use crate::search::diagnostics::Journal;
 use crate::search::pack::{self, ComputeMode, SearchSettings};
 
 /// Bundled `llama.cpp` release tag directory used in dev and cache lookups.
-pub(crate) const LLAMA_VERSION_DIR: &str = "b13591";
+pub(crate) const LLAMA_VERSION_DIR: &str = "b13791";
 
 #[cfg(windows)]
 const LLAMA_SERVER_BIN: &str = "llama-server.exe";

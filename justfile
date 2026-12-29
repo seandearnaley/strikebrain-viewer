@@ -25,7 +25,7 @@ lint: comments
     {{ if os() == "macos" { "cargo clippy -p viewer --test shots" } else { "" } }}
 
 # Lines of Rust that hold a comment. It only goes down.
-comment_budget := "8197"
+comment_budget := "8178"
 
 # Fails when the Rust sources hold more comments than `comment_budget`, or fewer until it is lowered.
 comments:
@@ -120,30 +120,30 @@ shot:
 brand:
     brand/build.sh
 
-# Fetch and SHA-256-verify pinned `llama-server` (`b13591`) into `target/llama/b13591/`.
+# Fetch and SHA-256-verify pinned `llama-server` (`b13791`) into `target/llama/b13791/`.
 [macos]
 fetch-llama:
     #!/usr/bin/env bash
     set -euo pipefail
-    out="target/llama/b13591"
-    manifest="target/llama/b13591.sha256"
+    out="target/llama/b13791"
+    manifest="target/llama/b13791.sha256"
     if [ -f "$manifest" ] \
         && [ -x "$out/llama-server" ] \
         && [ -e "$out/libggml-metal.1.dylib" ] \
         && grep -q '  llama-server$' "$manifest" \
         && grep -q '  libggml-metal\.1\.dylib$' "$manifest" \
         && grep -q '  LICENSE$' "$manifest" \
-        && (cd "$out" && shasum -a 256 -c ../b13591.sha256 > /dev/null 2>&1); then
+        && (cd "$out" && shasum -a 256 -c ../b13791.sha256 > /dev/null 2>&1); then
         exit 0
     fi
-    url="https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-macos-arm64.tar.gz"
-    sha="a601cdc1a29b63eb321b0fe9dc24ea736e42a80c1e891141defb6865ddf1e9aa"
+    url="https://github.com/ggml-org/llama.cpp/releases/download/b13791/llama-b13791-bin-macos-arm64.tar.gz"
+    sha="c9f4df19633a383999d9821a9293bfccdfee9f6465f95b92e5dd751756788621"
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
     curl -fsSL "$url" -o "$work/llama.tgz"
     echo "$sha  $work/llama.tgz" | shasum -a 256 -c -
     tar -xzf "$work/llama.tgz" -C "$work"
-    src="$work/llama-b13591"
+    src="$work/llama-b13791"
     rm -rf "$out" "$manifest"
     mkdir -p "$out"
     cp -a \
@@ -155,32 +155,32 @@ fetch-llama:
         "$src"/libggml*.dylib \
         "$src/LICENSE" \
         "$out/"
-    (cd "$out" && LC_ALL=C shasum -a 256 -- *) > "$work/b13591.sha256"
-    mv "$work/b13591.sha256" "$manifest"
+    (cd "$out" && LC_ALL=C shasum -a 256 -- *) > "$work/b13791.sha256"
+    mv "$work/b13791.sha256" "$manifest"
 
 [linux]
 fetch-llama:
     #!/usr/bin/env bash
     set -euo pipefail
-    out="target/llama/b13591"
-    manifest="target/llama/b13591.sha256"
+    out="target/llama/b13791"
+    manifest="target/llama/b13791.sha256"
     if [ -f "$manifest" ] \
         && [ -x "$out/llama-server" ] \
         && [ -e "$out/libggml-vulkan.so" ] \
         && grep -q '  llama-server$' "$manifest" \
         && grep -q '  libggml-vulkan\.so$' "$manifest" \
         && grep -q '  LICENSE$' "$manifest" \
-        && (cd "$out" && sha256sum -c ../b13591.sha256 > /dev/null 2>&1); then
+        && (cd "$out" && sha256sum -c ../b13791.sha256 > /dev/null 2>&1); then
         exit 0
     fi
-    url="https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-ubuntu-vulkan-x64.tar.gz"
-    sha="84394a60a65caa1761ef53f328adc457a116b7f5a259d8f42150e57ee7b68306"
+    url="https://github.com/ggml-org/llama.cpp/releases/download/b13791/llama-b13791-bin-ubuntu-vulkan-x64.tar.gz"
+    sha="06ce554a55d7920ec8d408d67de4ab4691d44a8d8c75cc4f09cb32ea3cc3adfa"
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
     curl -fsSL "$url" -o "$work/llama.tgz"
     echo "$sha  $work/llama.tgz" | sha256sum -c -
     tar -xzf "$work/llama.tgz" -C "$work"
-    src="$work/llama-b13591"
+    src="$work/llama-b13791"
     rm -rf "$out" "$manifest"
     mkdir -p "$out"
     cp -a \
@@ -192,8 +192,8 @@ fetch-llama:
         "$src"/libggml*.so* \
         "$src/LICENSE" \
         "$out/"
-    (cd "$out" && LC_ALL=C sha256sum -- *) > "$work/b13591.sha256"
-    mv "$work/b13591.sha256" "$manifest"
+    (cd "$out" && LC_ALL=C sha256sum -- *) > "$work/b13791.sha256"
+    mv "$work/b13791.sha256" "$manifest"
 
 [windows]
 [extension(".ps1")]
@@ -201,8 +201,8 @@ fetch-llama:
     #!pwsh
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $true
-    $out = Join-Path (Get-Location) 'target\llama\b13591'
-    $manifest = Join-Path (Get-Location) 'target\llama\b13591.sha256'
+    $out = Join-Path (Get-Location) 'target\llama\b13791'
+    $manifest = Join-Path (Get-Location) 'target\llama\b13791.sha256'
     if ((Test-Path $manifest) -and (Test-Path (Join-Path $out 'llama-server.exe')) -and (Test-Path (Join-Path $out 'ggml-vulkan.dll'))) {
         $lines = Get-Content $manifest | Where-Object { $_.Trim() -ne '' }
         $valid = ($lines.Count -ge 4)
@@ -226,8 +226,8 @@ fetch-llama:
         }
         if ($valid -and $hasServer -and $hasVulkan) { exit 0 }
     }
-    $url = 'https://github.com/ggml-org/llama.cpp/releases/download/b13591/llama-b13591-bin-win-vulkan-x64.zip'
-    $expected = 'ee319ee4347f85de82fd573bd95b830d840bad110103da71d184f7e4807e0440'
+    $url = 'https://github.com/ggml-org/llama.cpp/releases/download/b13791/llama-b13791-bin-win-vulkan-x64.zip'
+    $expected = '8b8e6a763365fbc0a1cbe3d782defa2e6dcc46b00cc744d49846df38b7ef238f'
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ("llama-" + [System.Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force $work | Out-Null
     try {
@@ -254,7 +254,7 @@ fetch-llama:
         $sums = Get-ChildItem -Path $out -File | Sort-Object Name | ForEach-Object {
             "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
         }
-        $tmpManifest = Join-Path $work 'b13591.sha256'
+        $tmpManifest = Join-Path $work 'b13791.sha256'
         Set-Content -Path $tmpManifest -Value $sums -Encoding utf8NoBOM
         Move-Item -Path $tmpManifest -Destination $manifest -Force
     } finally {
@@ -281,11 +281,11 @@ bundle: fetch-llama
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
     cp target/release/strikebrain-viewer "$app/Contents/MacOS/"
-    install -m755 target/llama/b13591/llama-server "$app/Contents/MacOS/llama-server"
+    install -m755 target/llama/b13791/llama-server "$app/Contents/MacOS/llama-server"
     install_name_tool -add_rpath @loader_path/../Frameworks "$app/Contents/MacOS/llama-server"
-    cp -a target/llama/b13591/*.dylib "$app/Contents/Frameworks/"
+    cp -a target/llama/b13791/*.dylib "$app/Contents/Frameworks/"
     cp LICENSE-MIT LICENSE-APACHE "$app/Contents/Resources/"
-    cp target/llama/b13591/LICENSE "$app/Contents/Resources/LICENSE-llama.cpp"
+    cp target/llama/b13791/LICENSE "$app/Contents/Resources/LICENSE-llama.cpp"
     cp crates/viewer/bundle/LICENSE-pdf-resources "$app/Contents/Resources/"
     sed "s/@VERSION@/$version/g" crates/viewer/bundle/Info.plist > "$app/Contents/Info.plist"
     plutil -lint -s "$app/Contents/Info.plist"
@@ -371,12 +371,12 @@ linux-packages: fetch-llama
     stage() {
         install -Dm755 target/release/strikebrain-viewer "$1/bin/strikebrain-viewer"
         mkdir -p "$1/lib/strikebrain-viewer/llama"
-        cp -a target/llama/b13591/. "$1/lib/strikebrain-viewer/llama/"
+        cp -a target/llama/b13791/. "$1/lib/strikebrain-viewer/llama/"
         install -Dm644 "crates/viewer/bundle/$id.desktop" "$1/share/applications/$id.desktop"
         mkdir -p "$1/share/icons"
         cp -R brand/Strikebrain-Production-Pack/platform/linux/hicolor "$1/share/icons/"
         install -Dm644 LICENSE-MIT LICENSE-APACHE crates/viewer/bundle/LICENSE-pdf-resources -t "$1/share/doc/strikebrain-viewer"
-        install -Dm644 target/llama/b13591/LICENSE "$1/share/doc/strikebrain-viewer/LICENSE-llama.cpp"
+        install -Dm644 target/llama/b13791/LICENSE "$1/share/doc/strikebrain-viewer/LICENSE-llama.cpp"
     }
     name="strikebrain-viewer-$version-linux-$(uname -m)"
     rm -rf "$out/$name" "$out/deb"
@@ -441,7 +441,7 @@ windows-packages: fetch-llama
     Remove-Item -Recurse -Force $stage -ErrorAction Ignore
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item target\release\strikebrain-viewer.exe, LICENSE-MIT, LICENSE-APACHE, crates\viewer\bundle\LICENSE-pdf-resources $stage
-    $llama = if ($env:LLAMA_DIR) { $env:LLAMA_DIR } else { 'target\llama\b13591' }
+    $llama = if ($env:LLAMA_DIR) { $env:LLAMA_DIR } else { 'target\llama\b13791' }
     Copy-Item -Recurse $llama (Join-Path $stage 'llama')
     $sign = @()
     if ($env:SIGNTOOL) {
