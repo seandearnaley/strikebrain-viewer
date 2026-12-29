@@ -536,6 +536,13 @@ pub(crate) struct PreparedBackgroundOutcome {
     post_ui_action: PostUiAction,
 }
 
+impl PreparedBackgroundOutcome {
+    #[must_use]
+    pub(crate) const fn requires_ui_navigation(&self) -> bool {
+        !matches!(self.post_ui_action, PostUiAction::None)
+    }
+}
+
 fn validate_caller(
     id: &str,
     caller: CommandCaller,

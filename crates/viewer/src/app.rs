@@ -242,6 +242,8 @@ pub struct AppView {
     pending_file_ops: std::collections::VecDeque<file_ops::QueuedFileOp>,
     leaving: file_ops::leave::Leaving,
     mcp: crate::mcp::McpHost,
+    palette_command_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    palette_command_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -359,6 +361,8 @@ impl AppView {
             pending_file_ops: std::collections::VecDeque::new(),
             leaving: file_ops::leave::Leaving::default(),
             mcp: crate::mcp::McpHost::new(mcp_instance_path),
+            palette_command_cancel: None,
+            palette_command_task: None,
             _subscriptions: subscriptions,
         };
         if mcp_mode != crate::McpAccessMode::Off {
@@ -453,6 +457,7 @@ impl AppView {
             }),
             cx.on_focus_lost(window, Self::recover_focus),
             cx.on_app_quit(|this, cx| {
+                this.cancel_palette_command();
                 this.mcp.stop();
                 let saved = this.save(cx);
                 async move {
@@ -550,6 +555,7 @@ impl AppView {
     }
 
     pub(crate) fn stop_mcp(&mut self) {
+        self.cancel_palette_command();
         self.mcp.stop();
     }
 
@@ -603,6 +609,66 @@ impl AppView {
         cx.notify();
     }
 
+    fn cancel_palette_command(&mut self) {
+        if let Some(cancel) = self.palette_command_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.palette_command_task = None;
+    }
+
+    fn execute_palette_command(
+        &mut self,
+        cmd_id: &str,
+        params: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::commands::dispatch::is_background_command(cmd_id) {
+            if let Ok(Some(prepared)) = crate::commands::dispatch::try_prepare_background_command(
+                self,
+                cmd_id,
+                params,
+                crate::commands::dispatch::CommandCaller::Ui,
+                cx,
+            ) {
+                self.cancel_palette_command();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel_bg = std::sync::Arc::clone(&cancel);
+                self.palette_command_cancel = Some(std::sync::Arc::clone(&cancel));
+                self.palette_command_task = Some(cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move {
+                            crate::commands::dispatch::run_prepared_background_command(
+                                prepared, &cancel_bg,
+                            )
+                        })
+                        .await;
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let _alive = this.update(cx, |app, cx| {
+                        app.palette_command_task = None;
+                        app.palette_command_cancel = None;
+                        if let Ok(out) = result {
+                            let _outcome = crate::commands::dispatch::finalize_background_command(
+                                app, out, cx,
+                            );
+                        }
+                    });
+                }));
+            }
+            return;
+        }
+        let _res = crate::commands::dispatch::execute(
+            self,
+            cmd_id,
+            params,
+            crate::commands::dispatch::CommandCaller::Ui,
+            window,
+            cx,
+        );
+    }
+
     pub(crate) fn open_command_palette(
         &mut self,
         mode: crate::commands::palette::PaletteMode,
@@ -621,14 +687,7 @@ impl AppView {
             initial_query,
             move |cmd_id, params, window, cx| {
                 let _alive = exec_app.update(cx, |app, cx| {
-                    let _res = crate::commands::dispatch::execute(
-                        app,
-                        cmd_id,
-                        params,
-                        crate::commands::dispatch::CommandCaller::Ui,
-                        window,
-                        cx,
-                    );
+                    app.execute_palette_command(cmd_id, params, window, cx);
                 });
             },
             window,

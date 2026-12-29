@@ -529,6 +529,18 @@ fn finish_background_rpc_job(
             result,
         } => match result {
             Ok(out) => {
+                let Some(current_tier) = app.mcp_mode().max_tier() else {
+                    let msg = "MCP server is disabled".to_owned();
+                    app.record_mcp_audit("execute_command", &command_id, false, msg.clone(), cx);
+                    return JsonRpcResponse::ok(id, tool_error("permission_denied", msg));
+                };
+                if out.requires_ui_navigation() && current_tier < SafetyTier::UiNavigation {
+                    let msg =
+                        "Access tier downgraded below 'ui_navigation' before applying stage update"
+                            .to_owned();
+                    app.record_mcp_audit("execute_command", &command_id, false, msg.clone(), cx);
+                    return JsonRpcResponse::ok(id, tool_error("permission_denied", msg));
+                }
                 let outcome = finalize_background_command(app, out, cx);
                 app.record_mcp_audit(
                     "execute_command",
@@ -571,10 +583,6 @@ async fn run_async_batch(
 ) -> Option<JsonRpcResponse> {
     let mut results = Vec::with_capacity(batch.steps.len());
     let mut all_ok = true;
-    let caller = CommandCaller::Mcp {
-        max_tier: batch.allowed_tier,
-        dry_run: batch.dry_run,
-    };
 
     for (ix, step) in batch.steps.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -590,6 +598,16 @@ async fn run_async_batch(
         };
         let cmd_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
         let Ok(step_dispatch) = this.update_in(cx, |app, window, cx| {
+            let Some(current_tier) = app.mcp_mode().max_tier() else {
+                return BatchStepDispatch::Failed {
+                    code: "permission_denied",
+                    message: "MCP server is disabled".to_owned(),
+                };
+            };
+            let caller = CommandCaller::Mcp {
+                max_tier: current_tier.min(batch.allowed_tier),
+                dry_run: batch.dry_run,
+            };
             if is_background_command(cmd_id) {
                 match try_prepare_background_command(app, cmd_id, cmd_params, caller, cx) {
                     Ok(Some(prepared)) => BatchStepDispatch::Background(Box::new(prepared)),
@@ -648,17 +666,48 @@ async fn run_async_batch(
                 }
                 match bg_result {
                     Ok(out) => {
-                        let Ok(outcome) = this.update_in(cx, |app, _window, cx| {
-                            finalize_background_command(app, out, cx)
+                        let Ok(step_outcome) = this.update_in(cx, |app, _window, cx| {
+                            let Some(current_tier) = app.mcp_mode().max_tier() else {
+                                return Err((
+                                    "permission_denied",
+                                    "MCP server is disabled".to_owned(),
+                                ));
+                            };
+                            if out.requires_ui_navigation()
+                                && current_tier < SafetyTier::UiNavigation
+                            {
+                                return Err((
+                                    "permission_denied",
+                                    "Access tier downgraded below 'ui_navigation' before applying stage update"
+                                        .to_owned(),
+                                ));
+                            }
+                            Ok(finalize_background_command(app, out, cx))
                         }) else {
                             return None;
                         };
-                        results.push(json!({
-                            "step": ix,
-                            "id": cmd_id,
-                            "ok": true,
-                            "result": outcome.result,
-                        }));
+                        match step_outcome {
+                            Ok(outcome) => {
+                                results.push(json!({
+                                    "step": ix,
+                                    "id": cmd_id,
+                                    "ok": true,
+                                    "result": outcome.result,
+                                }));
+                            }
+                            Err((code, message)) => {
+                                all_ok = false;
+                                results.push(json!({
+                                    "step": ix,
+                                    "id": cmd_id,
+                                    "ok": false,
+                                    "error": { "code": code, "message": message },
+                                }));
+                                if batch.stop_on_error {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     Err(err) => {
                         all_ok = false;
@@ -1090,4 +1139,97 @@ fn handle_live_tool_call(
     };
 
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use serde_json::json;
+
+    use super::{BackgroundRpcWork, McpAccessMode, finish_background_rpc_job};
+    use crate::commands::dispatch::{
+        CommandCaller, run_prepared_background_command, try_prepare_background_command,
+    };
+    use crate::commands::registry::SafetyTier;
+    use crate::testing::{Indexed, along};
+    use crate::{FolderLayout, StageView};
+
+    #[gpui_kit::test]
+    fn background_command_finalization_respects_live_tier_downgrade(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[("note.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.set_mcp_mode(McpAccessMode::UiControl, window, cx);
+            });
+        })
+        .unwrap();
+
+        let prepared = cx
+            .update_window(handle, |_, _, cx| {
+                view.update(cx, |app, cx| {
+                    try_prepare_background_command(
+                        app,
+                        "search.query",
+                        json!({ "query": "note", "open_in_stage": true }),
+                        CommandCaller::Mcp {
+                            max_tier: SafetyTier::UiNavigation,
+                            dry_run: false,
+                        },
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .unwrap()
+            .expect("search.query prepares background work");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let out = run_prepared_background_command(prepared, &stop).unwrap();
+        assert!(out.requires_ui_navigation());
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.set_mcp_mode(McpAccessMode::ReadOnly, window, cx);
+            });
+        })
+        .unwrap();
+
+        let resp = cx
+            .update_window(handle, |_, _, cx| {
+                view.update(cx, |app, cx| {
+                    finish_background_rpc_job(
+                        app,
+                        json!(1),
+                        BackgroundRpcWork::Command {
+                            command_id: "search.query".to_owned(),
+                            dry_run: false,
+                            result: Ok(out),
+                        },
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+
+        let payload = resp.result.expect("JSON-RPC tool error result");
+        assert_eq!(payload["isError"], true);
+        assert_eq!(
+            payload["structuredContent"]["error"]["code"],
+            "permission_denied"
+        );
+        let stage_view = cx.read_entity(&view, |app, cx| app.state().read(cx).stage_view());
+        assert_ne!(stage_view, StageView::Search);
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.set_mcp_mode(McpAccessMode::Off, window, cx);
+            });
+        })
+        .unwrap();
+    }
 }
