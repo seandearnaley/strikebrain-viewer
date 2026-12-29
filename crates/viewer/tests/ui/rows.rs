@@ -1,8 +1,10 @@
 //! Rows: order, indent, semantics, and opening folders.
 
+use std::time::Duration;
+
 use gpui_kit::AppContext as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{Role, TestAppContext, px};
+use gpui_kit::{Role, ScrollDelta, TestAppContext, point, px};
 use viewer::Launch;
 
 use crate::{
@@ -187,4 +189,79 @@ fn a_symlink_is_a_file_row_that_never_opens(cx: &mut TestAppContext) {
     assert_eq!(rows_now(cx, handle), rows);
     press(cx, handle, "space");
     assert_eq!(crate::read(cx, &view, viewer::AppState::selected_count), 1);
+}
+
+fn first_visible_row_number(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> usize {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let label = window
+            .find_all_by_role(Role::TreeItem)
+            .into_iter()
+            .find(gpui_kit::test::ElementSnapshot::visible)
+            .and_then(|item| item.label().map(str::to_owned))
+            .expect("a visible tree row");
+        label
+            .strip_prefix('f')
+            .and_then(|rest| rest.strip_suffix(".txt"))
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .expect("numbered fixture row")
+    })
+    .expect("read top row")
+}
+
+#[gpui_kit::test]
+fn mouse_wheel_scrolling_accelerates_and_coasts_on_large_lists(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..1_000).map(|i| format!("f{i:04}.txt")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (handle, _) = open_app(cx, tree(&refs));
+    assert_eq!(first_visible_row_number(cx, handle), 0);
+
+    for _ in 0..6 {
+        cx.executor().advance_clock(Duration::from_millis(45));
+        cx.update_window(handle, |_, window, cx| {
+            window.scroll("tree", ScrollDelta::Lines(point(0.0, -1.0)), cx);
+        })
+        .unwrap();
+    }
+    let after_wheel = first_visible_row_number(cx, handle);
+    assert!(
+        after_wheel >= 25,
+        "expected accelerated mouse-wheel jump, landed on row {after_wheel}"
+    );
+
+    for _ in 0..80 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    let after_coast = first_visible_row_number(cx, handle);
+    assert!(
+        after_coast >= after_wheel + 30,
+        "expected long inertial throw past row {after_wheel}, landed on row {after_coast}"
+    );
+
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(45));
+        cx.update_window(handle, |_, window, cx| {
+            window.scroll("tree", ScrollDelta::Lines(point(0.0, -1.0)), cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.click("tree", cx);
+    })
+    .unwrap();
+    let stopped_at = first_visible_row_number(cx, handle);
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    assert_eq!(first_visible_row_number(cx, handle), stopped_at);
 }

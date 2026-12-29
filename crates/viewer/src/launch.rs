@@ -181,6 +181,7 @@ pub fn open_main_window(
         store,
         watch,
         audio_output: AudioOutput::System,
+        image_ocr: crate::ImageOcr::System,
         trash_backend: crate::TrashBackend::System,
         clipboard_backend: crate::ClipboardBackend::System,
         opened_at: window_bounds.map(|bounds| bounds.get_bounds()),

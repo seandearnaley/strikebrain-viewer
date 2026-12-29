@@ -17,8 +17,8 @@ use crate::app::Session;
 use crate::audio::AudioOutput;
 use crate::keys::{
     AppearanceDark, AppearanceLight, AppearanceSystem, CloseQuickView, CloseWindow, CopyPath,
-    FindInFile, Minimize, OpenInFullWindow, Refresh, Reveal, ToggleFullScreen, Zoom, ZoomIn,
-    ZoomOut, ZoomReset,
+    DismissQuickView, FindInFile, Minimize, OpenInFullWindow, Refresh, Reveal, ToggleFullScreen,
+    Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::stage::{PromotePath, Stage, StageProbe};
 use crate::state::AppState;
@@ -99,6 +99,10 @@ impl QuickView {
         let session = Session {
             appearance,
             audio_output,
+            image_ocr: match audio_output {
+                AudioOutput::System => crate::ImageOcr::System,
+                AudioOutput::Silent => crate::ImageOcr::Disabled,
+            },
             ..Session::default()
         };
         let stage = cx.new(|cx| Stage::new_quick(app_state.clone(), &session, window, cx));
@@ -146,6 +150,11 @@ impl QuickView {
     #[must_use]
     pub fn stage_probe(&self, cx: &App) -> StageProbe {
         self.stage.read(cx).probe(cx)
+    }
+
+    pub fn set_image_ocr(&mut self, ocr: crate::ImageOcr, cx: &mut Context<Self>) {
+        self.stage
+            .update(cx, |stage, cx| stage.set_image_ocr(ocr, cx));
     }
 
     fn recover_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -224,6 +233,9 @@ impl Render for QuickView {
             .test_support()
             .size_full()
             .on_action(cx.listener(|this, _: &CloseQuickView, window, cx| {
+                this.close(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DismissQuickView, window, cx| {
                 this.close(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {

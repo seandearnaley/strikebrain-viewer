@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use gpui_kit::Action;
-use gpui_kit::component::input::{Copy, Cut, Paste, Undo};
+use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll, Undo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -18,22 +18,23 @@ use super::params::{
 use crate::keys::{
     self, About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, AtlasDismiss,
     CancelFilter, CancelRename, CheckForUpdates, ClearFilter, CloseFind, CloseQuickView,
-    CloseWindow, Collapse, CollapseAll, CompareSelected, CopyPath, DeselectAll, Expand, ExpandAll,
-    FindInFile, FindNext, FindPrevious, FocusExplorer, FocusFilter, FocusFirst, FocusFirstTile,
-    FocusLast, FocusLastTile, FocusNext, FocusNextPage, FocusNextTile, FocusPrevious,
-    FocusPreviousPage, FocusPreviousTile, FocusSidebarFilter, FocusTileAbove, FocusTileBelow,
-    FocusTilePageDown, FocusTilePageUp, FolderAtlasView, FolderGalleryView, FolderListView,
-    FolderStorageView, GoBack, GoForward, Hide, HideOthers, InstallUpdate, LeavePresentation,
-    ManageContentSearch, Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder, NextFile, NextPane,
-    OpenCommandPalette, OpenInFullWindow, OpenKeyboardShortcuts, OpenMcpControlCenter,
-    OpenQuickOpen, OpenSearch, OpenTile, Present, PreviousFile, PreviousPane, Quit, Refresh,
-    RemoveFolder, RenameItem, Reveal, ScrollDown, ScrollPageDown, ScrollPageUp, ScrollToBottom,
-    ScrollToTop, ScrollUp, SelectAllFiles, SelectFile, ShowAll, ShowFile, ShowGallery, ShowUpdate,
-    StartPresenting, StorageFocusFirst, StorageFocusLast, StorageFocusNext, StorageFocusPageDown,
-    StorageFocusPageUp, StorageFocusPrevious, StorageOpenFocused, StorageParentFolder,
-    ToggleAudioLoop, ToggleAudioMute, ToggleCheck, ToggleCheckAutomatically, ToggleFollowFolder,
-    ToggleFullScreen, ToggleInspector, ToggleRelated, ToggleShowIgnored, ToggleSidebar,
-    ToggleTable, ToggleWelcomeTips, Zoom, ZoomIn, ZoomOut, ZoomReset,
+    CloseWindow, Collapse, CollapseAll, CompareSelected, CopyPath, DeselectAll, DismissQuickView,
+    Expand, ExpandAll, FindInFile, FindNext, FindPrevious, FocusExplorer, FocusFilter, FocusFirst,
+    FocusFirstTile, FocusLast, FocusLastTile, FocusNext, FocusNextPage, FocusNextTile,
+    FocusPrevious, FocusPreviousPage, FocusPreviousTile, FocusSidebarFilter, FocusTileAbove,
+    FocusTileBelow, FocusTilePageDown, FocusTilePageUp, FolderAtlasView, FolderGalleryView,
+    FolderListView, FolderStorageView, GoBack, GoForward, Hide, HideOthers, InstallUpdate,
+    LeavePresentation, ManageContentSearch, Minimize, MoveHere, MoveTo, MoveToTrash, NewFolder,
+    NextFile, NextPane, OpenCommandPalette, OpenInFullWindow, OpenKeyboardShortcuts,
+    OpenMcpControlCenter, OpenQuickOpen, OpenSearch, OpenTile, Present, PreviousFile, PreviousPane,
+    Quit, Refresh, RemoveFolder, RenameItem, Reveal, ScrollDown, ScrollPageDown, ScrollPageUp,
+    ScrollToBottom, ScrollToTop, ScrollUp, SelectAllFiles, SelectFile, ShowAll, ShowFile,
+    ShowGallery, ShowUpdate, StartPresenting, StorageFocusFirst, StorageFocusLast,
+    StorageFocusNext, StorageFocusPageDown, StorageFocusPageUp, StorageFocusPrevious,
+    StorageOpenFocused, StorageParentFolder, ToggleAudioLoop, ToggleAudioMute, ToggleCheck,
+    ToggleCheckAutomatically, ToggleFollowFolder, ToggleFullScreen, ToggleInspector, ToggleRelated,
+    ToggleShowIgnored, ToggleSidebar, ToggleTable, ToggleWelcomeTips, Zoom, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1408,6 +1409,26 @@ fn build_specs() -> Vec<CommandSpec> {
                 &[
                     Bind::any("secondary-c", Ctx::Explorer),
                     Bind::any("secondary-c", Ctx::Stage),
+                    Bind::any("secondary-c", Ctx::Presentation),
+                    Bind::any("secondary-c", Ctx::QuickStage),
+                ],
+            );
+            s.rebindable = false;
+            s
+        },
+        {
+            let mut s = action_spec::<SelectAll>(
+                "doc.select_all",
+                "Select All Text",
+                Cat::MediaAndDoc,
+                "Select all text in the active input, document, or image Live Text overlay.",
+                &["select", "ocr", "live text", "highlight"],
+                UiNavigation,
+                HiddenInternal,
+                &[
+                    Bind::any("secondary-a", Ctx::Stage),
+                    Bind::any("secondary-a", Ctx::Presentation),
+                    Bind::any("secondary-a", Ctx::QuickStage),
                 ],
             );
             s.rebindable = false;
@@ -2386,13 +2407,20 @@ fn build_specs() -> Vec<CommandSpec> {
             "Close Quick View",
             Cat::System,
             "Close a compact single-file Quick View window.",
-            &["escape", "space"],
+            &["space"],
             UiNavigation,
             HiddenInternal,
-            &[
-                Bind::any("space", Ctx::QuickStage),
-                Bind::any("escape", Ctx::QuickStage),
-            ],
+            &[Bind::any("space", Ctx::QuickStage)],
+        ),
+        action_spec::<DismissQuickView>(
+            "quick.dismiss",
+            "Dismiss Quick View or Clear Selection",
+            Cat::System,
+            "Clear an active Live Text selection in Quick View, or close the Quick View window.",
+            &["escape", "close"],
+            UiNavigation,
+            HiddenInternal,
+            &[Bind::any("escape", Ctx::QuickStage)],
         ),
         action_spec::<OpenInFullWindow>(
             "quick.open_in_full_window",
