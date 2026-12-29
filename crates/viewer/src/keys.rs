@@ -243,6 +243,7 @@ actions!(
         AppearanceLight,
         /// Always use the dark appearance.
         AppearanceDark,
+        ToggleWelcomeTips,
     ]
 );
 

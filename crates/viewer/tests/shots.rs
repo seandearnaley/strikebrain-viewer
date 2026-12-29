@@ -669,6 +669,24 @@ fn main() {
         ));
 
         let mut cx = context();
+        let (handle, _) = open_with(
+            &mut cx,
+            Launch::Empty,
+            size(px(900.), px(560.)),
+            Session {
+                welcome_tips: viewer::WelcomeTips::Hidden,
+                ..Session::default()
+            },
+        );
+        written.push(save(
+            &mut cx,
+            handle,
+            mode,
+            &dir,
+            &format!("empty-quiet-{suffix}"),
+        ));
+
+        let mut cx = context();
         let (handle, _) = open(&mut cx, fixture());
         written.push(save(&mut cx, handle, mode, &dir, &format!("tree-{suffix}")));
         exercise(&mut cx, handle);

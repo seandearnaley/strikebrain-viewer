@@ -581,6 +581,26 @@ When several hold, Search comes first, then Compare, Gallery and File. The Inspe
 
 Invariants: Presenting excludes Search, Gallery's tiles and Compare; Search excludes Compare. `open_search`, `open_compare` and `start_presenting` keep that, and a failed deletion puts a view back only where nothing else was opened (STAGE-3). Commands act on the pane that shows (`pointed`).
 
+### Empty stage and welcome tips
+
+Where: `AppState::welcome_tips` (`WelcomeTips`), `Asked::empty` (`EmptyStage`), `stage/empty.rs`, `persist::Saved::welcome_tips`.
+
+| State | Held as |
+| --- | --- |
+| Welcome | no folders open (`is_empty`), not scanning, `WelcomeTips::Show` |
+| QuietEmpty | no folders open (`is_empty`), not scanning, `WelcomeTips::Hidden` |
+| NoSelection | folders open (`explorer` on screen), nothing selected on the stage |
+| None | a file, folder, gallery, search, compare, presentation, quick window, or first scan in flight |
+
+| From | Event | To |
+| --- | --- | --- |
+| Welcome | Hide (`ToggleWelcomeTips`) | QuietEmpty; saved as `Hidden` |
+| QuietEmpty | Show quick tips (`ToggleWelcomeTips`) | Welcome; saved as `Show` |
+| Welcome | any folder or file opens | `WelcomeTips::Hidden`, then None while scanning, then NoSelection or the opened item |
+| any | last folder removed | QuietEmpty (since `WelcomeTips` became `Hidden` when a folder opened, unless re-shown) |
+
+Invariants: a quick window never alters `welcome_tips`; opening any folder automatically graduates from `Welcome` without requiring dismissal; `WelcomeTips` merges across copies in `persist::Versions`.
+
 ### File load
 
 Where: `Stage::{load, showing, content, asked}`, `start_load`, `finish_load`, `show`.

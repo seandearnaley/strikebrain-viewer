@@ -11,6 +11,7 @@ mod commands;
 mod compare;
 mod context_menu;
 mod drag_drop;
+mod empty;
 mod file_ops;
 mod files;
 mod filter;

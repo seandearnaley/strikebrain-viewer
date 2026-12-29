@@ -21,7 +21,7 @@ use explorer::{Explorer, HeldNode, Kind, NodeId};
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{
-    Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -1136,7 +1136,10 @@ impl ExplorerPanel {
                                             .text_color(theme.info),
                                     ),
                             )
-                            .title(EmptyTitle::new().child("No Folders")),
+                            .title(EmptyTitle::new().child("No Folders"))
+                            .description(
+                                EmptyDescription::new().text_xs().child("Drop folders here"),
+                            ),
                     ),
             )
             .into_any_element()

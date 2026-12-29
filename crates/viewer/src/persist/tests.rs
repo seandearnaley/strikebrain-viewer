@@ -131,6 +131,7 @@ fn full(root: &Path) -> Saved {
                 excluded_subfolders: vec!["SteamLibrary".into()],
             },
         )]),
+        welcome_tips: crate::WelcomeTips::Hidden,
     }
 }
 
@@ -167,6 +168,7 @@ fn a_state_survives_the_trip_through_json() {
     assert!(text.contains("\"vision_detail\": \"detailed\""), "{text}");
     assert!(text.contains("\"excluded_subfolders\""), "{text}");
     assert!(text.contains("\"SteamLibrary\""), "{text}");
+    assert!(text.contains("\"welcome_tips\": \"hidden\""), "{text}");
 }
 
 #[test]
@@ -757,6 +759,7 @@ fn a_snapshot_names_each_folder_in_order() {
         smart_views: Vec::new(),
         concepts: Vec::new(),
         folder_index_policies: std::collections::BTreeMap::new(),
+        welcome_tips: crate::WelcomeTips::Hidden,
     }
     .saved();
     assert_eq!(
@@ -782,6 +785,7 @@ fn a_snapshot_names_each_folder_in_order() {
     assert!(saved.explorer_hidden);
     assert!(!saved.check_updates);
     assert_eq!(saved.last_update_check, Some(7));
+    assert_eq!(saved.welcome_tips, crate::WelcomeTips::Hidden);
 }
 
 /// Saving 100,000 checked files. Run in release:
@@ -839,6 +843,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             smart_views: Vec::new(),
             concepts: Vec::new(),
             folder_index_policies: std::collections::BTreeMap::new(),
+            welcome_tips: crate::WelcomeTips::Show,
         };
         let ui = started.elapsed();
         let saved = snapshot.saved();

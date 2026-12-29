@@ -11,10 +11,12 @@ Chrome exists to frame the user's files and get out of the way.
 - Presentation mode removes every piece of chrome and frames images and PDF pages on pure black in both light and dark appearance.
 - Prefer quiet restraint over decoration: no drop-shadow clutter, no glowing gradients, no ornamental badges, and no gratuitous animation. Sidebar toggles and view switches are instant; continuous motion is reserved for direct manipulation (zoom, pan, scrubbing, playback).
 
-### 2. No taglines, no helper text, no marketing copy
-Never add explanatory subtitles, onboarding tips, coaching empty states, or tooltips that lecture the user on how a feature works. If a screen or control is confusing without helper text, fix the layout, hierarchy, or label.
+### 2. No taglines, no marketing copy, quiet onboarding
+Never add marketing copy, feature lectures, modal tours, or explanatory tooltips inside working views. If a control or view is confusing without helper text, fix the layout, hierarchy, or label.
 
-- Empty states hold at most a concise title and, where no persistent control already sits on screen, the direct action (for example, **No Folders** above the sidebar footer's persistent **Add Folder** button, or **No matches** with **Clear filter**).
+- **Empty workspace and first launch:** When no folders are open, the sidebar dropzone stays concise (**No Folders** / **Drop folders here** above the footer's persistent **Add Folder** button) while the stage offers a calm starting point with a direct **Add Folder** button, keyboard shortcut (`⌘O` / `Ctrl+O`), and drag-and-drop cue. For first-time users who have not yet opened a folder or dismissed them, the empty stage includes a brief one-sentence orientation and a quiet, dismissible **Quick tips** card (`welcome_tips` in saved state). Opening any folder or clicking **Hide** graduates to the minimal empty stage, with a quiet **Show quick tips** toggle to revisit them.
+- **No selection with folders open:** When folders are open and nothing is selected on the stage, the stage shows only a quiet centered cue (**Select a file or folder to preview**) with three inline keyboard hints (`↑↓`, `Space`, `⌘K` / `Ctrl+K`), disappearing the instant an item is selected.
+- **Other empty states** hold at most a concise title and, where no persistent control already sits on screen, the direct action (for example, **No matches** with **Clear filter**).
 - Tooltips name the action (and shortcut when standard) or state factual identity/errors (a top-level row's full path, an OS error message, an update version). They never explain concepts.
 
 ### 3. One vocabulary, one formatter

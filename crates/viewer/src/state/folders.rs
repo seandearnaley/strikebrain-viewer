@@ -374,6 +374,7 @@ impl AppState {
         if !had_cli && !pre_applied {
             return;
         }
+        self.welcome_tips = crate::WelcomeTips::Hidden;
         if had_cli && let Some(saved) = saved.as_ref() {
             // Until the plan is made nothing of the saved view shows, and
             // a save would write an empty one over it.
@@ -532,6 +533,7 @@ impl AppState {
         if asked.is_empty() {
             return;
         }
+        self.welcome_tips = crate::WelcomeTips::Hidden;
         let mode = self
             .pending_opens
             .cache_mode
@@ -825,6 +827,9 @@ impl AppState {
         mut waiting: Vec<SavedFolder>,
         cx: &mut Context<Self>,
     ) {
+        if !resolved.is_empty() {
+            self.welcome_tips = crate::WelcomeTips::Hidden;
+        }
         let mode = self
             .pending_opens
             .cache_mode

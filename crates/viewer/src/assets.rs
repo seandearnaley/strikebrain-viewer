@@ -55,12 +55,21 @@ icon_assets!(
     ]
 );
 
+pub(crate) const BRAND_MARK_PATH: &str = "brand/strikebrain-mark.svg";
+
+const BRAND_MARK_SVG: &[u8] = include_bytes!(
+    "../../../brand/Strikebrain-Production-Pack/vectors/Strikebrain-Monochrome-Dark.svg"
+);
+
 /// The app's asset source: pass it to `Application::with_assets`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == BRAND_MARK_PATH {
+            return Ok(Some(Cow::Borrowed(BRAND_MARK_SVG)));
+        }
         match ExtraIcons.load(path)? {
             Some(svg) => Ok(Some(svg)),
             None => Assets.load(path),
@@ -70,6 +79,9 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
+        if path.is_empty() || BRAND_MARK_PATH.starts_with(path) {
+            paths.push(BRAND_MARK_PATH.into());
+        }
         Ok(paths)
     }
 }
@@ -134,5 +146,12 @@ mod tests {
         for icon in [IconName::FileSymlink, IconName::Folder] {
             assert!(paths.contains(&icon.path()));
         }
+        assert!(AppAssets.load(BRAND_MARK_PATH).unwrap().is_some());
+        assert!(
+            AppAssets
+                .list("brand/")
+                .unwrap()
+                .contains(&BRAND_MARK_PATH.into())
+        );
     }
 }

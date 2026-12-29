@@ -395,3 +395,26 @@ fn a_copy_started_on_another_folder_keeps_existing_folders() {
     let paths: Vec<_> = after_second_save.iter().map(|f| f.path.clone()).collect();
     assert_eq!(paths, [at("/first"), at("/second")]);
 }
+
+#[test]
+fn welcome_tips_preference_merges_between_two_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let (mut a, mut b) = (RunningCopy::launch(&path), RunningCopy::launch(&path));
+    b.saved.welcome_tips = crate::WelcomeTips::Hidden;
+    b.save();
+    a.saved.appearance = crate::Appearance::Dark;
+    a.save();
+    let merged = RunningCopy::launch(&path).saved;
+    assert_eq!(merged.welcome_tips, crate::WelcomeTips::Hidden);
+    assert_eq!(merged.appearance, crate::Appearance::Dark);
+
+    let (mut c, mut d) = (RunningCopy::launch(&path), RunningCopy::launch(&path));
+    c.saved.welcome_tips = crate::WelcomeTips::Show;
+    c.save();
+    d.saved.view.query = "logs".into();
+    d.save();
+    let merged = RunningCopy::launch(&path).saved;
+    assert_eq!(merged.welcome_tips, crate::WelcomeTips::Show);
+    assert_eq!(merged.view.query, "logs");
+}

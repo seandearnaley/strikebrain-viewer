@@ -45,7 +45,7 @@ pub use search::{
 pub use stage::{GalleryProbe, StageProbe};
 pub use state::{
     AppState, FOLLOW_SETTLE_DELAY, FolderLayout, Launch, SLOW_DELETE, ScanStatus, StageView,
-    StateOptions, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop,
+    StateOptions, TILE_SIZE_DEFAULT, TILE_SIZE_MAX, TILE_SIZE_MIN, TileCrop, WelcomeTips,
 };
 pub use theme::Appearance;
 pub use update::{Owner, UpdateOptions, UpdateSettings};

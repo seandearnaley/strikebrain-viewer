@@ -14,7 +14,7 @@ use crate::search::{
     ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode, SeedPolarity,
     Sensitivity, VisionDetail,
 };
-use crate::state::StageView;
+use crate::state::{StageView, WelcomeTips};
 use crate::theme::Appearance;
 
 const VERSION: u32 = 3;
@@ -96,6 +96,8 @@ struct StateFile {
     smart_views: Vec<SmartViewFile>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     concepts: Vec<ConceptFile>,
+    #[serde(deserialize_with = "enum_or_default")]
+    welcome_tips: WelcomeTips,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -298,6 +300,7 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         appearance: saved.appearance,
         smart_views: encode_smart_views(&saved.smart_views),
         concepts: encode_concepts(&saved.concepts),
+        welcome_tips: saved.welcome_tips,
     };
     serde_json::to_vec_pretty(&file).map_err(io::Error::other)
 }
@@ -470,6 +473,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         smart_views: decode_smart_views(file.smart_views),
         concepts: decode_concepts(file.concepts),
         folder_index_policies,
+        welcome_tips: file.welcome_tips,
     })
 }
 

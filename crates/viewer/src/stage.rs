@@ -47,6 +47,7 @@ mod cache;
 pub(crate) mod color;
 pub(crate) mod compare;
 mod document_images;
+mod empty;
 mod find;
 mod folder;
 pub(crate) mod gallery;
@@ -148,6 +149,15 @@ enum StageMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EmptyStage {
+    #[default]
+    None,
+    Welcome,
+    QuietEmpty,
+    NoSelection,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum InspectorVisibility {
     #[default]
     Hidden,
@@ -180,6 +190,7 @@ struct Asked {
     /// The file view offers the way back to the gallery: two or more
     /// files are checked.
     back: Option<crate::StageView>,
+    empty: EmptyStage,
 }
 
 impl Asked {
@@ -223,6 +234,19 @@ impl Asked {
             .filter(|_| mode == StageMode::File && state.stage_view() == crate::StageView::Folder)
             .map(|(e, id)| folder::Options::new(e, id));
         let file_view = !presenting && mode == StageMode::File && folder.is_none();
+        let empty = if !file_view || state.current().is_some() {
+            EmptyStage::None
+        } else if state.is_empty() {
+            if state.welcome_tips().is_hidden() {
+                EmptyStage::QuietEmpty
+            } else {
+                EmptyStage::Welcome
+            }
+        } else if state.explorer().is_some() {
+            EmptyStage::NoSelection
+        } else {
+            EmptyStage::None
+        };
         Self {
             staged: state.staged(),
             position: state.position().filter(|_| file_view),
@@ -252,6 +276,7 @@ impl Asked {
                 }
                 _ => None,
             },
+            empty,
         }
     }
 }
