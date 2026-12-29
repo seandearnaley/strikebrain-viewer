@@ -17,8 +17,8 @@ use crate::app::Session;
 use crate::audio::AudioOutput;
 use crate::keys::{
     AppearanceDark, AppearanceLight, AppearanceSystem, CloseQuickView, CloseWindow, CopyPath,
-    FindInFile, Minimize, OpenInFullWindow, Refresh, Reveal, ToggleFullScreen, Zoom, ZoomIn,
-    ZoomOut, ZoomReset,
+    DismissQuickView, FindInFile, Minimize, OpenInFullWindow, Refresh, Reveal, ToggleFullScreen,
+    Zoom, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::stage::{PromotePath, Stage, StageProbe};
 use crate::state::AppState;
@@ -233,6 +233,9 @@ impl Render for QuickView {
             .test_support()
             .size_full()
             .on_action(cx.listener(|this, _: &CloseQuickView, window, cx| {
+                this.close(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DismissQuickView, window, cx| {
                 this.close(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {

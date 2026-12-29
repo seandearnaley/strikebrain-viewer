@@ -435,7 +435,7 @@ fn quick_view_live_text_hud_copy_and_escape(cx: &mut TestAppContext) {
         viewer::init(cx);
     });
     let opening =
-        cx.update(|cx| open_quick_window(path, None, AudioOutput::Silent, false, None, cx));
+        cx.update(|cx| open_quick_window(path.clone(), None, AudioOutput::Silent, false, None, cx));
     let (handle, quick) = finish_open(cx, opening).expect("open quick window");
     cx.run_until_parked();
     quick.update(cx, |q, cx| q.set_image_ocr(ocr_provider(), cx));
@@ -467,6 +467,23 @@ fn quick_view_live_text_hud_copy_and_escape(cx: &mut TestAppContext) {
     .unwrap();
 
     press(cx, handle, "escape");
+    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+
+    let reopen =
+        cx.update(|cx| open_quick_window(path, None, AudioOutput::Silent, false, None, cx));
+    let (handle, quick) = finish_open(cx, reopen).expect("reopen quick window");
+    cx.run_until_parked();
+    quick.update(cx, |q, cx| q.set_image_ocr(ocr_provider(), cx));
+    cx.run_until_parked();
+
+    press(cx, handle, "secondary-a");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find(("ocr-selection", 0_usize)).visible());
+    })
+    .unwrap();
+
+    press(cx, handle, "space");
     assert_eq!(cx.update(|cx| cx.windows().len()), 0);
 }
 

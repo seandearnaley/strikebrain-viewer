@@ -178,6 +178,7 @@ actions!(
         /// Closes the window, which quits.
         CloseWindow,
         CloseQuickView,
+        DismissQuickView,
         OpenInFullWindow,
         /// Makes the window fullscreen, or windowed again.
         ToggleFullScreen,
@@ -706,7 +707,7 @@ fn quick_stage_bindings() -> Vec<KeyBinding> {
     ] {
         bindings.extend([
             KeyBinding::new("space", CloseQuickView, quick),
-            KeyBinding::new("escape", CloseQuickView, quick),
+            KeyBinding::new("escape", DismissQuickView, quick),
             KeyBinding::new("enter", OpenInFullWindow, quick),
             KeyBinding::new("up", ScrollUp, quick),
             KeyBinding::new("down", ScrollDown, quick),
@@ -827,7 +828,7 @@ mod tests {
     fn the_quick_window_closes_on_space_or_escape_and_opens_full_on_enter() {
         for context in [QUICK_STAGE, QUICK_STAGE_EDITOR, QUICK_STAGE_TABLE] {
             assert_bound("space", Some(context), &CloseQuickView);
-            assert_bound("escape", Some(context), &CloseQuickView);
+            assert_bound("escape", Some(context), &DismissQuickView);
             assert_bound("enter", Some(context), &OpenInFullWindow);
             assert_bound("up", Some(context), &ScrollUp);
             assert_bound("down", Some(context), &ScrollDown);
