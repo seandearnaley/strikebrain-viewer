@@ -20,7 +20,7 @@ Historical and milestone-level feature design lives in `docs/superpowers/specs/2
 - Sources, in order: the vendored source under `~/.cargo/registry/src/*/` (`gpui-kit-1.0.0`, which holds `open_window`, `init`, `driver` and the `test` module; `gpui-0.3.0`; `gpui-base-1.0.0`; `gpui-component-1.0.0`), then `https://gpui-kit.com/llms.txt` (append `.md` to any page).
 - Where the installed skills under `.claude/skills` or gpui-kit.com disagree with these Rules or with the vendored 1.0.0 source, the Rules and the source win. The website describes the Kit's main branch, not 1.0.0.
 - The toolchain and gpui-kit are pinned exactly; upgrading either is its own change. Other crates use caret requirements, with Cargo.lock committed.
-- No taglines or helper text in the interface. If a screen needs them, fix the layout (see `docs/DESIGN.md`).
+- No taglines, marketing copy, or helper text in working views. If a control or view needs them, fix the layout; only the dismissible first-launch and empty-stage onboarding surfaces carry brief orientation copy (see `docs/DESIGN.md`).
 - Prefer the framework's primitive over a custom one. Add a crate only when the standard library and current dependencies do not cover the need.
 - `just check` must pass before every commit. The pre-commit hook runs `just lint`; never bypass it with `--no-verify`.
 - Never weaken a lint, a `deny.toml` policy, a test timeout or the coverage threshold, or raise `comment_budget`, to make a check pass. Fix the code.
