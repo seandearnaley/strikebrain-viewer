@@ -69,9 +69,12 @@ const STRUCTURED_DUMP_MIN_BYTES: usize = 24 * 1024;
 /// large dense structured dump.
 pub(super) const STRUCTURED_MAX_PASSAGES: usize = 12;
 
-/// Maximum estimated tokens submitted per single `flush_passage_batch` call so
-/// intra-file progress updates smoothly every ~0.5–1.0 s.
-const FLUSH_BATCH_MAX_TOKENS: usize = 3_072;
+const fn flush_batch_max_tokens(settings: SearchSettings) -> usize {
+    match settings.compute {
+        ComputeMode::Auto => 12_288,
+        ComputeMode::Cpu => 4_096,
+    }
+}
 
 const MAX_DECODE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
@@ -104,10 +107,7 @@ fn is_fatal_batch_error(error: &anyhow::Error, cancel: &AtomicBool) -> bool {
 
 fn decode_worker_count(item_count: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(2, NonZeroUsize::get);
-    // Use up to 4 parallel decode workers on 6+ core machines so SMB reads and
-    // large PNG decodes stay well ahead of Metal/Vulkan inference while leaving
-    // ample headroom for the UI thread and WindowServer.
-    let workers = cores.saturating_sub(2).clamp(1, 4);
+    let workers = cores.saturating_sub(2).clamp(1, 6);
     item_count.min(workers)
 }
 
@@ -808,17 +808,17 @@ fn encode_text_chunk(
     }
 }
 
-/// Cross-file length-bucketed batch encoder for normal text files (`<= 64 KB`).
-///
-/// Reads UTF-8 files in parallel, sorts all passages across the batch by byte
-/// length to minimize padding inside `llama-server`, encodes in chunks of
-/// `passage_batch_size`, and reassembles per-file vectors in original order.
-pub(super) fn encode_text_files_batch(
-    actor: &Actor<LiveBackend>,
+pub(super) struct DecodedTextBatch {
+    work: Vec<(usize, usize, String)>,
+    file_slots: Vec<Option<TextSlot>>,
+    out: Vec<Option<Result<BatchEncoded>>>,
+}
+
+pub(super) fn decode_text_files_batch(
     inputs: &[BatchInput<'_>],
     cancel: &Arc<AtomicBool>,
-    mut on_stage: impl FnMut(BatchStage<'_>),
-) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
+    mut on_reading: impl FnMut(&str),
+) -> Result<(DecodedTextBatch, u64)> {
     struct ReadText {
         opened: Metadata,
         text: String,
@@ -830,7 +830,7 @@ pub(super) fn encode_text_files_batch(
         inputs,
         cancel,
         batch_input_name,
-        |name| on_stage(BatchStage::Reading(name)),
+        |name| on_reading(name),
         |input| {
             let (mut file, opened) =
                 open_regular(&input.prepared.path)?.context("File is no longer readable")?;
@@ -853,7 +853,6 @@ pub(super) fn encode_text_files_batch(
     ensure!(!cancel.load(Ordering::Relaxed), "Paused");
     let io_ms = elapsed_ms(io_started);
 
-    // Flatten `(file_idx, passage_idx, formatted_text)` and sort by length.
     let mut work: Vec<(usize, usize, String)> = Vec::new();
     let mut file_slots: Vec<Option<TextSlot>> = Vec::with_capacity(inputs.len());
     let mut out: Vec<Option<Result<BatchEncoded>>> = (0..inputs.len()).map(|_| None).collect();
@@ -879,26 +878,50 @@ pub(super) fn encode_text_files_batch(
     }
 
     work.sort_by_key(|(_, _, formatted)| formatted.len());
-    let total_passages = work.len();
+    Ok((
+        DecodedTextBatch {
+            work,
+            file_slots,
+            out,
+        },
+        io_ms,
+    ))
+}
+
+pub(super) fn embed_decoded_text_batch(
+    actor: &Actor<LiveBackend>,
+    mut decoded: DecodedTextBatch,
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<(Vec<Result<BatchEncoded>>, u64)> {
+    let total_passages = decoded.work.len();
     let infer_started = Instant::now();
     if total_passages > 0 {
         on_stage(BatchStage::Embedding);
     }
-    let batch_size = passage_batch_size(actor.settings());
+    let settings = actor.settings();
+    let batch_size = passage_batch_size(settings);
+    let max_tokens = flush_batch_max_tokens(settings);
     let mut done_passages = 0usize;
     let mut start = 0usize;
     while start < total_passages {
         let mut end = start;
         let mut est_tokens = 0usize;
         while end < total_passages && (end - start) < batch_size {
-            let tok = estimate_text_tokens(&work[end].2);
-            if end > start && est_tokens.saturating_add(tok) > FLUSH_BATCH_MAX_TOKENS {
+            let tok = estimate_text_tokens(&decoded.work[end].2);
+            if end > start && est_tokens.saturating_add(tok) > max_tokens {
                 break;
             }
             est_tokens = est_tokens.saturating_add(tok);
             end += 1;
         }
-        encode_text_chunk(actor, &work[start..end], &mut file_slots, &mut out, cancel)?;
+        encode_text_chunk(
+            actor,
+            &decoded.work[start..end],
+            &mut decoded.file_slots,
+            &mut decoded.out,
+            cancel,
+        )?;
         done_passages += end - start;
         if done_passages < total_passages {
             on_stage(BatchStage::EmbeddingProgress {
@@ -914,7 +937,21 @@ pub(super) fn encode_text_files_batch(
         0
     };
 
-    let encoded = assemble_text_batch(out, file_slots);
+    let encoded = assemble_text_batch(decoded.out, decoded.file_slots);
+    Ok((encoded, infer_ms))
+}
+
+/// Cross-file length-bucketed batch encoder for normal text files (`<= 64 KB`).
+pub(super) fn encode_text_files_batch(
+    actor: &Actor<LiveBackend>,
+    inputs: &[BatchInput<'_>],
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
+    let (decoded, io_ms) = decode_text_files_batch(inputs, cancel, |name| {
+        on_stage(BatchStage::Reading(name));
+    })?;
+    let (encoded, infer_ms) = embed_decoded_text_batch(actor, decoded, cancel, on_stage)?;
     Ok((encoded, StageTiming { io_ms, infer_ms }))
 }
 
@@ -1071,7 +1108,22 @@ pub(super) fn decode_image_files_batch(
     ))
 }
 
-/// Runs batched vision inference over a pre-decoded [`DecodedImageBatch`].
+fn bucket_images_by_dimensions(images: Vec<RgbImage>) -> (Vec<usize>, Vec<RgbImage>) {
+    let mut indexed: Vec<(usize, RgbImage)> = images.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(_, img)| (img.width(), img.height()));
+    let order = indexed.iter().map(|(orig_idx, _)| *orig_idx).collect();
+    let sorted = indexed.into_iter().map(|(_, img)| img).collect();
+    (order, sorted)
+}
+
+fn restore_by_order<T>(order: Vec<usize>, sorted: Vec<T>) -> Vec<Option<T>> {
+    let mut restored: Vec<Option<T>> = (0..order.len()).map(|_| None).collect();
+    for (orig_idx, value) in order.into_iter().zip(sorted) {
+        restored[orig_idx] = Some(value);
+    }
+    restored
+}
+
 pub(super) fn embed_decoded_image_batch(
     actor: &Actor<LiveBackend>,
     decoded: DecodedImageBatch,
@@ -1080,22 +1132,24 @@ pub(super) fn embed_decoded_image_batch(
     mut on_stage: impl FnMut(BatchStage<'_>),
 ) -> Result<(Vec<Result<BatchEncoded>>, u64)> {
     let unique_total = decoded.unique_images.len();
-    let mut unique_vectors: Vec<Result<Vec<f32>>> = Vec::with_capacity(unique_total);
+    let (order, sorted_images) = bucket_images_by_dimensions(decoded.unique_images);
+
+    let mut sorted_vectors: Vec<Result<Vec<f32>>> = Vec::with_capacity(unique_total);
     let infer_started = Instant::now();
     if unique_total > 0 {
         on_stage(BatchStage::Embedding);
     }
     let batch_size = media_batch_size(actor.settings());
-    let mut iter = decoded.unique_images.into_iter();
+    let mut iter = sorted_images.into_iter();
     loop {
         let chunk: Vec<RgbImage> = iter.by_ref().take(batch_size).collect();
         if chunk.is_empty() {
             break;
         }
-        encode_image_chunk(actor, chunk, max_soft_tokens, cancel, &mut unique_vectors)?;
-        if unique_vectors.len() < unique_total {
+        encode_image_chunk(actor, chunk, max_soft_tokens, cancel, &mut sorted_vectors)?;
+        if sorted_vectors.len() < unique_total {
             on_stage(BatchStage::EmbeddingProgress {
-                done: unique_vectors.len(),
+                done: sorted_vectors.len(),
                 total: unique_total,
             });
         }
@@ -1106,12 +1160,14 @@ pub(super) fn embed_decoded_image_batch(
         0
     };
 
+    let unique_vectors = restore_by_order(order, sorted_vectors);
+
     let results = decoded
         .file_map
         .into_iter()
         .map(|entry| {
             let (opened, idx, fts_text) = entry?;
-            let vec = match unique_vectors.get(idx) {
+            let vec = match unique_vectors.get(idx).and_then(Option::as_ref) {
                 Some(Ok(v)) => v.clone(),
                 Some(Err(err)) => return Err(anyhow::anyhow!("{err:#}")),
                 None => anyhow::bail!("Missing image vector"),
@@ -1243,20 +1299,23 @@ fn encode_audio_chunk(
     }
 }
 
-/// Cross-file parallel audio decoder/resampler + batched 16 kHz audio inference
-/// for short audio clips (such as sample library one-shots and loops).
-pub(super) fn encode_audio_files_batch(
-    actor: &Actor<LiveBackend>,
+pub(super) struct DecodedAudioBatch {
+    work: Vec<(usize, usize, Vec<f32>)>,
+    file_slots: Vec<Option<AudioSlot>>,
+    out: Vec<Option<Result<BatchEncoded>>>,
+}
+
+pub(super) fn decode_audio_files_batch(
     inputs: &[BatchInput<'_>],
     cancel: &Arc<AtomicBool>,
-    mut on_stage: impl FnMut(BatchStage<'_>),
-) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
+    mut on_reading: impl FnMut(&str),
+) -> Result<(DecodedAudioBatch, u64)> {
     let io_started = Instant::now();
     let decoded_results: Vec<Option<Result<DecodedAudioFile>>> = parallel_map_streaming(
         inputs,
         cancel,
         batch_input_name,
-        |name| on_stage(BatchStage::Reading(name)),
+        |name| on_reading(name),
         decode_audio_input,
     );
     ensure!(!cancel.load(Ordering::Relaxed), "Paused");
@@ -1292,21 +1351,43 @@ pub(super) fn encode_audio_files_batch(
         }
     }
 
-    let total_windows = work.len();
+    Ok((
+        DecodedAudioBatch {
+            work,
+            file_slots,
+            out,
+        },
+        io_ms,
+    ))
+}
+
+pub(super) fn embed_decoded_audio_batch(
+    actor: &Actor<LiveBackend>,
+    mut decoded: DecodedAudioBatch,
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<(Vec<Result<BatchEncoded>>, u64)> {
+    let total_windows = decoded.work.len();
     let infer_started = Instant::now();
     if total_windows > 0 {
         on_stage(BatchStage::Embedding);
     }
     let batch_size = media_batch_size(actor.settings());
     let mut done_windows = 0usize;
-    let mut iter = work.into_iter();
+    let mut iter = decoded.work.into_iter();
     loop {
         let chunk: Vec<(usize, usize, Vec<f32>)> = iter.by_ref().take(batch_size).collect();
         if chunk.is_empty() {
             break;
         }
         let count = chunk.len();
-        encode_audio_chunk(actor, chunk, &mut file_slots, &mut out, cancel)?;
+        encode_audio_chunk(
+            actor,
+            chunk,
+            &mut decoded.file_slots,
+            &mut decoded.out,
+            cancel,
+        )?;
         done_windows += count;
         if done_windows < total_windows {
             on_stage(BatchStage::EmbeddingProgress {
@@ -1321,9 +1402,10 @@ pub(super) fn encode_audio_files_batch(
         0
     };
 
-    let encoded = out
+    let encoded = decoded
+        .out
         .into_iter()
-        .zip(file_slots)
+        .zip(decoded.file_slots)
         .map(|(err_slot, ok_slot)| {
             if let Some(err) = err_slot {
                 return err;
@@ -1340,6 +1422,20 @@ pub(super) fn encode_audio_files_batch(
             })
         })
         .collect();
+    Ok((encoded, infer_ms))
+}
+
+/// Cross-file parallel audio decoder/resampler + batched 16 kHz audio inference.
+pub(super) fn encode_audio_files_batch(
+    actor: &Actor<LiveBackend>,
+    inputs: &[BatchInput<'_>],
+    cancel: &Arc<AtomicBool>,
+    mut on_stage: impl FnMut(BatchStage<'_>),
+) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
+    let (decoded, io_ms) = decode_audio_files_batch(inputs, cancel, |name| {
+        on_stage(BatchStage::Reading(name));
+    })?;
+    let (encoded, infer_ms) = embed_decoded_audio_batch(actor, decoded, cancel, on_stage)?;
     Ok((encoded, StageTiming { io_ms, infer_ms }))
 }
 
@@ -1481,11 +1577,19 @@ fn encode_text_file(
     let cache_passages = text.len() as u64 > super::index::PASSAGE_CACHE_MIN;
     let mut vectors = Vec::with_capacity(passages.len() * WIDTH);
     let mut reused = 0usize;
-    let mut milestone = 0usize;
-    let mut displayed = None;
-    let total_bytes = passages.last().map_or(text.len(), |&(_, end)| end).max(1);
-
-    let batch_size = passage_batch_size(actor.settings()).min(8);
+    let mut progress_state = TextProgress {
+        total_bytes: passages.last().map_or(text.len(), |&(_, end)| end).max(1),
+        log_milestones: cache_passages,
+        relative_path,
+        log,
+        milestone: 0,
+        displayed: None,
+        progress: &mut progress,
+    };
+    let (batch_size, max_tokens) = (
+        passage_batch_size(actor.settings()),
+        flush_batch_max_tokens(actor.settings()),
+    );
     let mut pending: Vec<(String, usize)> = Vec::with_capacity(batch_size);
     let mut pending_tokens = 0usize;
     for (passage, end_offset) in passages {
@@ -1499,32 +1603,18 @@ fn encode_text_file(
                 cache_passages,
                 cancel,
                 &mut vectors,
-                relative_path,
-                total_bytes,
-                log,
-                &mut milestone,
-                &mut displayed,
-                &mut progress,
+                &mut progress_state,
             )?;
             pending_tokens = 0;
             vectors.extend(cached);
             reused += 1;
-            report_text_progress(
-                end_offset,
-                total_bytes,
-                cache_passages,
-                relative_path,
-                log,
-                &mut milestone,
-                &mut displayed,
-                &mut progress,
-            )?;
+            progress_state.report(end_offset)?;
             continue;
         }
         let est_tokens = estimate_text_tokens(&formatted);
         if !pending.is_empty()
             && (pending.len() >= batch_size
-                || pending_tokens.saturating_add(est_tokens) > FLUSH_BATCH_MAX_TOKENS)
+                || pending_tokens.saturating_add(est_tokens) > max_tokens)
         {
             flush_passage_batch(
                 actor,
@@ -1533,12 +1623,7 @@ fn encode_text_file(
                 cache_passages,
                 cancel,
                 &mut vectors,
-                relative_path,
-                total_bytes,
-                log,
-                &mut milestone,
-                &mut displayed,
-                &mut progress,
+                &mut progress_state,
             )?;
             pending_tokens = 0;
         }
@@ -1552,18 +1637,13 @@ fn encode_text_file(
         cache_passages,
         cancel,
         &mut vectors,
-        relative_path,
-        total_bytes,
-        log,
-        &mut milestone,
-        &mut displayed,
-        &mut progress,
+        &mut progress_state,
     )?;
 
     if cache_passages || minified {
         log.event(
             "document_encoded",
-            serde_json::json!({"path": relative_path.to_string_lossy(), "passages": vectors.len() / WIDTH, "reused": reused, "minified": minified}),
+            json!({"path": relative_path.to_string_lossy(), "passages": vectors.len() / WIDTH, "reused": reused, "minified": minified}),
         )?;
     }
     ensure!(!vectors.is_empty(), "Empty text file");
@@ -1685,41 +1765,71 @@ fn encode_video_frames(
     Ok((flat, frame_spans, reused))
 }
 
-fn encode_video_file(
-    actor: &Actor<LiveBackend>,
-    source: super::index::SourceFile,
-    target: &EncodeTarget<'_>,
-    cancel: &Arc<AtomicBool>,
-    log: &super::Journal,
-    mut progress: impl FnMut(usize, usize),
-) -> Result<EncodedFile> {
-    let (mut file, cache) = source.into_parts();
+pub(super) struct DecodedVideoFile {
+    pub opened: Metadata,
+    meta: crate::video::decode::VideoMetadata,
+    frames: Vec<crate::video::decode::DecodedVideoFrame>,
+    soundtrack: Soundtrack,
+    audio_windows: Vec<AudioWindow>,
+}
+
+pub(super) fn decode_video_for_index(
+    abs_path: &Path,
+    relative_path: &Path,
+    media_vectors_enabled: bool,
+    cancel: &AtomicBool,
+) -> Result<(DecodedVideoFile, u64)> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+    let io_started = Instant::now();
+    let (mut file, opened) = open_regular(abs_path)?.context("File is no longer readable")?;
     fail_if_unreadable(&mut file).context("Read video file")?;
     let (meta, frames) =
-        crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)
+        crate::video::extract_index_frames(abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)
             .map_err(|err| classify_video_decode_error(err, cancel))?;
     ensure!(
         !frames.is_empty(),
         Undecodable::because("No decodable frames in video")
     );
+    let (soundtrack, audio_windows) =
+        video_audio_windows(file, relative_path, meta.has_audio, media_vectors_enabled);
+    Ok((
+        DecodedVideoFile {
+            opened,
+            meta,
+            frames,
+            soundtrack,
+            audio_windows,
+        },
+        elapsed_ms(io_started),
+    ))
+}
 
-    let (soundtrack, audio_windows) = video_audio_windows(
-        file,
-        target.relative_path,
-        meta.has_audio,
-        target.media_vectors_enabled,
-    );
-    let total_segments = frames.len() + audio_windows.len();
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper embedding a pre-decoded video file with resumable segment caching"
+)]
+pub(super) fn embed_decoded_video_file(
+    actor: &Actor<LiveBackend>,
+    cache: &super::index::SegmentCache<'_>,
+    decoded: DecodedVideoFile,
+    settings: SearchSettings,
+    relative_path: &Path,
+    cancel: &Arc<AtomicBool>,
+    log: &super::Journal,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<(EncodedFile, u64)> {
+    let infer_started = Instant::now();
+    let total_segments = decoded.frames.len() + decoded.audio_windows.len();
     let cache_segments = total_segments > 1;
-    let video_tokens = target.settings.vision_detail.video_max_tokens();
-    let batch_size = media_batch_size(target.settings);
+    let video_tokens = settings.vision_detail.video_max_tokens();
+    let batch_size = media_batch_size(settings);
     let mut done = 0usize;
 
     let (mut vectors, mut spans, mut reused) = encode_video_frames(
         actor,
-        &cache,
-        &frames,
-        meta.duration_ms,
+        cache,
+        &decoded.frames,
+        decoded.meta.duration_ms,
         cache_segments,
         video_tokens,
         batch_size,
@@ -1734,8 +1844,8 @@ fn encode_video_file(
 
     let (audio_vecs, audio_spans, audio_reused) = encode_audio_windows(
         actor,
-        &cache,
-        audio_windows,
+        cache,
+        decoded.audio_windows,
         cache_segments,
         batch_size,
         cancel,
@@ -1754,21 +1864,68 @@ fn encode_video_file(
         log.event(
             "video_encoded",
             serde_json::json!({
-                "path": target.relative_path.to_string_lossy(),
-                "frames": frames.len(),
+                "path": relative_path.to_string_lossy(),
+                "frames": decoded.frames.len(),
                 "segments": total_segments,
                 "reused": reused,
             }),
         )?;
     }
 
-    let fts_text = meta.fts_text();
-    Ok(EncodedFile {
-        vectors,
-        text: (!fts_text.trim().is_empty()).then_some(fts_text),
-        spans,
+    let fts_text = decoded.meta.fts_text();
+    Ok((
+        EncodedFile {
+            vectors,
+            text: (!fts_text.trim().is_empty()).then_some(fts_text),
+            spans,
+            soundtrack: decoded.soundtrack,
+        },
+        elapsed_ms(infer_started),
+    ))
+}
+
+fn encode_video_file(
+    actor: &Actor<LiveBackend>,
+    source: super::index::SourceFile,
+    target: &EncodeTarget<'_>,
+    cancel: &Arc<AtomicBool>,
+    log: &super::Journal,
+    progress: impl FnMut(usize, usize),
+) -> Result<EncodedFile> {
+    let (mut file, cache) = source.into_parts();
+    fail_if_unreadable(&mut file).context("Read video file")?;
+    let opened = file.metadata()?;
+    let (meta, frames) =
+        crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)
+            .map_err(|err| classify_video_decode_error(err, cancel))?;
+    ensure!(
+        !frames.is_empty(),
+        Undecodable::because("No decodable frames in video")
+    );
+    let (soundtrack, audio_windows) = video_audio_windows(
+        file,
+        target.relative_path,
+        meta.has_audio,
+        target.media_vectors_enabled,
+    );
+    let decoded = DecodedVideoFile {
+        opened,
+        meta,
+        frames,
         soundtrack,
-    })
+        audio_windows,
+    };
+    let (encoded, _) = embed_decoded_video_file(
+        actor,
+        &cache,
+        decoded,
+        target.settings,
+        target.relative_path,
+        cancel,
+        log,
+        progress,
+    )?;
+    Ok(encoded)
 }
 
 fn audio_window_digest(start_ms: u64, end_ms: u64, samples: &[f32]) -> [u8; 32] {
@@ -1896,23 +2053,47 @@ fn encode_audio_file(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal batch helper keeping encode_file concise and free of duplicate progress logic"
-)]
-fn flush_passage_batch(
+struct TextProgress<'a, F> {
+    total_bytes: usize,
+    log_milestones: bool,
+    relative_path: &'a Path,
+    log: &'a super::Journal,
+    milestone: usize,
+    displayed: Option<usize>,
+    progress: &'a mut F,
+}
+
+impl<F: FnMut(usize, usize)> TextProgress<'_, F> {
+    fn report(&mut self, done: usize) -> Result<()> {
+        let percent = done.saturating_mul(100) / self.total_bytes;
+        if self.displayed != Some(percent) {
+            (self.progress)(done, self.total_bytes);
+            self.displayed = Some(percent);
+        }
+        let part = done.saturating_mul(20) / self.total_bytes;
+        if part > self.milestone && self.log_milestones {
+            self.log.event(
+                "text_progress",
+                serde_json::json!({
+                    "path": self.relative_path.to_string_lossy(),
+                    "bytes": done,
+                    "total_bytes": self.total_bytes,
+                }),
+            )?;
+            self.milestone = part;
+        }
+        Ok(())
+    }
+}
+
+fn flush_passage_batch<F: FnMut(usize, usize)>(
     actor: &Actor<LiveBackend>,
     source: &super::index::SourceFile,
     pending: &mut Vec<(String, usize)>,
     cache_passages: bool,
     cancel: &Arc<AtomicBool>,
     vectors: &mut Vec<f32>,
-    relative_path: &Path,
-    total_bytes: usize,
-    log: &super::Journal,
-    milestone: &mut usize,
-    displayed: &mut Option<usize>,
-    progress: &mut impl FnMut(usize, usize),
+    progress: &mut TextProgress<'_, F>,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
@@ -1938,9 +2119,9 @@ fn flush_passage_batch(
                 })?;
             let missing = single.iter().filter(|vector| vector.is_none()).count();
             if missing > 0 {
-                log.event(
+                progress.log.event(
                     "passages_skipped",
-                    json!({"path": relative_path.to_string_lossy(), "count": missing}),
+                    json!({"path": progress.relative_path.to_string_lossy(), "count": missing}),
                 )?;
             }
             single
@@ -1953,16 +2134,7 @@ fn flush_passage_batch(
             }
             vectors.extend(vector);
         }
-        report_text_progress(
-            end_offset,
-            total_bytes,
-            cache_passages,
-            relative_path,
-            log,
-            milestone,
-            displayed,
-            progress,
-        )?;
+        progress.report(end_offset)?;
     }
     Ok(())
 }
@@ -1992,40 +2164,6 @@ fn encode_one_by_one<'a>(
         return Err(batch_error);
     }
     Ok(vectors)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "progress reporting helper shared between cached and freshly encoded passages"
-)]
-fn report_text_progress(
-    done: usize,
-    total: usize,
-    log_milestones: bool,
-    relative_path: &Path,
-    log: &super::Journal,
-    milestone: &mut usize,
-    displayed: &mut Option<usize>,
-    progress: &mut impl FnMut(usize, usize),
-) -> Result<()> {
-    let percent = done.saturating_mul(100) / total;
-    if *displayed != Some(percent) {
-        progress(done, total);
-        *displayed = Some(percent);
-    }
-    let part = done.saturating_mul(20) / total;
-    if part > *milestone && log_milestones {
-        log.event(
-            "text_progress",
-            serde_json::json!({
-                "path": relative_path.to_string_lossy(),
-                "bytes": done,
-                "total_bytes": total,
-            }),
-        )?;
-        *milestone = part;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2267,5 +2405,45 @@ mod tests {
         };
         let marked = Undecodable::mark(latin());
         assert_eq!(format!("{marked:#}"), format!("{:#}", latin()));
+    }
+
+    #[test]
+    fn image_dimension_bucketing_groups_equal_sizes_and_restores_original_order() {
+        let dims = [(300, 100), (64, 64), (300, 100), (120, 80), (64, 64)];
+        let images: Vec<RgbImage> = dims
+            .iter()
+            .enumerate()
+            .map(|(idx, &(w, h))| {
+                RgbImage::from_pixel(w, h, image::Rgb([u8::try_from(idx).unwrap(), 0, 0]))
+            })
+            .collect();
+        let (order, sorted) = bucket_images_by_dimensions(images);
+        let sorted_dims: Vec<(u32, u32)> = sorted.iter().map(RgbImage::dimensions).collect();
+        assert_eq!(
+            sorted_dims,
+            [(64, 64), (64, 64), (120, 80), (300, 100), (300, 100)]
+        );
+        let encoded_tags: Vec<u8> = sorted.iter().map(|img| img.get_pixel(0, 0)[0]).collect();
+        let restored: Vec<u8> = restore_by_order(order, encoded_tags)
+            .into_iter()
+            .map(Option::unwrap)
+            .collect();
+        assert_eq!(restored, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn text_flush_token_budget_saturates_gpu_slots_and_caps_cpu() {
+        let gpu = SearchSettings {
+            compute: ComputeMode::Auto,
+            ..SearchSettings::default()
+        };
+        let cpu = SearchSettings {
+            compute: ComputeMode::Cpu,
+            ..SearchSettings::default()
+        };
+        assert_eq!(flush_batch_max_tokens(gpu), 12_288);
+        assert_eq!(passage_batch_size(gpu), 32);
+        assert_eq!(flush_batch_max_tokens(cpu), 4_096);
+        assert_eq!(passage_batch_size(cpu), 8);
     }
 }
