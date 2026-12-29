@@ -1,12 +1,18 @@
 use std::fmt;
+#[cfg(any(target_os = "macos", windows))]
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::RenderImage;
-use image::{ImageFormat, Rgb, RgbImage};
+#[cfg(any(target_os = "macos", windows))]
+use image::ImageFormat;
+#[cfg(any(target_os = "macos", windows, test))]
+use image::{Rgb, RgbImage};
 
+#[cfg(any(target_os = "macos", windows))]
 const OCR_MIN_SIDE: u32 = 16;
+#[cfg(any(target_os = "macos", windows))]
 const OCR_MAX_SIDE: u32 = 2560;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -532,7 +538,11 @@ impl fmt::Debug for ImageOcr {
 
 impl ImageOcr {
     pub(crate) const fn is_enabled(&self) -> bool {
-        !matches!(self, Self::Disabled)
+        match self {
+            Self::Disabled => false,
+            Self::System => cfg!(any(target_os = "macos", windows)),
+            Self::Custom(_) => true,
+        }
     }
 
     pub(crate) fn recognize(&self, path: &Path, image: Arc<RenderImage>) -> ImageText {
@@ -542,15 +552,22 @@ impl ImageOcr {
                 drop(image);
                 provider(path)
             }
+            #[cfg(any(target_os = "macos", windows))]
             Self::System => {
                 let encoded = encode_render_image_bmp(&image);
                 drop(image);
                 encoded.map_or_else(ImageText::default, |(bmp, w, h)| recognize_bmp(&bmp, w, h))
             }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            Self::System => {
+                drop(image);
+                ImageText::default()
+            }
         }
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn encode_render_image_bmp(image: &RenderImage) -> Option<(Vec<u8>, u32, u32)> {
     let size = image.size(0);
     let width = u32::try_from(size.width.0).ok()?;
@@ -575,6 +592,7 @@ fn encode_render_image_bmp(image: &RenderImage) -> Option<(Vec<u8>, u32, u32)> {
     Some((bmp, out_w, out_h))
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 fn composite_bgra_to_rgb(width: u32, height: u32, bgra: &[u8]) -> RgbImage {
     let (chunks, _) = bgra.as_chunks::<4>();
     let mut rgb = RgbImage::new(width, height);
@@ -617,6 +635,7 @@ fn composite_bgra_to_rgb(width: u32, height: u32, bgra: &[u8]) -> RgbImage {
     rgb
 }
 
+#[cfg(any(target_os = "macos", windows))]
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -935,11 +954,6 @@ fn recognize_bmp_windows(bmp: &[u8], width: u32, height: u32) -> windows::core::
     Ok(ImageText::new(lines))
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
-fn recognize_bmp(_bmp: &[u8], _width: u32, _height: u32) -> ImageText {
-    ImageText::default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,5 +1212,15 @@ mod tests {
         }
         let sorted = ImageText::new(staggered);
         assert_eq!(sorted.lines.len(), 100);
+    }
+
+    #[test]
+    fn system_ocr_enabled_matches_platform_support() {
+        assert!(!ImageOcr::Disabled.is_enabled());
+        assert_eq!(
+            ImageOcr::System.is_enabled(),
+            cfg!(any(target_os = "macos", windows))
+        );
+        assert!(ImageOcr::Custom(Arc::new(|_| ImageText::default())).is_enabled());
     }
 }
