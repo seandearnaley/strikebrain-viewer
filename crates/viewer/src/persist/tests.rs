@@ -132,6 +132,7 @@ fn full(root: &Path) -> Saved {
             },
         )]),
         welcome_tips: crate::WelcomeTips::Hidden,
+        mcp_mode: crate::McpAccessMode::UiControl,
     }
 }
 
@@ -760,6 +761,7 @@ fn a_snapshot_names_each_folder_in_order() {
         concepts: Vec::new(),
         folder_index_policies: std::collections::BTreeMap::new(),
         welcome_tips: crate::WelcomeTips::Hidden,
+        mcp_mode: crate::McpAccessMode::Off,
     }
     .saved();
     assert_eq!(
@@ -844,6 +846,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             concepts: Vec::new(),
             folder_index_policies: std::collections::BTreeMap::new(),
             welcome_tips: crate::WelcomeTips::Show,
+            mcp_mode: crate::McpAccessMode::Off,
         };
         let ui = started.elapsed();
         let saved = snapshot.saved();

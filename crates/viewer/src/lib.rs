@@ -4,12 +4,14 @@ mod app;
 mod assets;
 pub(crate) mod audio;
 mod columns;
+pub(crate) mod commands;
 mod context_menu;
 mod drag;
 mod explorer_panel;
 pub(crate) mod file_ops;
 pub mod keys;
 mod launch;
+pub(crate) mod mcp;
 mod menus;
 pub(crate) mod metadata;
 mod pdf;
@@ -29,9 +31,11 @@ pub(crate) mod video;
 pub use app::{AppView, EXPLORER_MIN_WIDTH, EXPLORER_WIDTH, SAVE_DELAY, STAGE_MIN_WIDTH, Session};
 pub use assets::AppAssets;
 pub use audio::AudioOutput;
+pub use commands::KEYMAP_FILE_VAR;
 pub use drag::ExternalDragProbe;
 pub use file_ops::{ClipboardBackend, TrashBackend};
 pub use launch::{open_main_window, open_quick_window, path_from_url, single_file_target};
+pub use mcp::{MCP_INSTANCE_VAR, MCP_SUBCOMMAND, McpAccessMode, run_cli_mcp};
 pub use pdf::{DRAW_PDF_PAGES, draw_pdf_pages, draw_pdf_pages_with};
 pub use persist::{
     APP_ID, Plan, STATE_FILE_VAR, Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView,
@@ -51,14 +55,15 @@ pub use state::{
 pub use theme::Appearance;
 pub use update::{Owner, UpdateOptions, UpdateSettings};
 
-use gpui_kit::{App, QuitMode};
+use gpui_kit::{App, BorrowAppContext as _, QuitMode};
 
 /// Sets the app up: key bindings, the Quit and About actions, the menu bar
 /// and brainstrike's theme. Call once, after `gpui_kit::init` and before
 /// opening a window.
 pub fn init(cx: &mut App) {
     cx.set_quit_mode(QuitMode::Explicit);
-    cx.bind_keys(keys::bindings());
+    commands::KeymapState::init(None, cx);
+    commands::FrecencyState::init(None, cx);
     cx.on_action(|_: &keys::Quit, cx| app::file_ops::leave::quit(cx));
     cx.on_action(menus::about);
     cx.on_action(|_: &keys::Hide, cx| cx.hide());
@@ -70,4 +75,28 @@ pub fn init(cx: &mut App) {
     .detach();
     menus::install(menus::MenuBar::default(), cx);
     theme::install(cx);
+}
+
+pub fn load_user_command_stores(cx: &mut App) {
+    if cx.has_global::<commands::KeymapState>() {
+        cx.update_global::<commands::KeymapState, _>(|state, _| {
+            state.set_store(commands::KeymapStore::in_config_dir());
+        });
+        commands::KeymapState::apply_global(cx);
+    }
+    if cx.has_global::<commands::FrecencyState>() {
+        cx.update_global::<commands::FrecencyState, _>(|state, _| {
+            state.set_store(commands::FrecencyStore::in_data_dir());
+        });
+    }
+    menus::install(menus::MenuBar::default(), cx);
+}
+
+pub fn load_keymap_file(path: std::path::PathBuf, cx: &mut App) {
+    if cx.has_global::<commands::KeymapState>() {
+        cx.update_global::<commands::KeymapState, _>(|state, _| {
+            state.set_store(Some(commands::KeymapStore::at(path)));
+        });
+        commands::KeymapState::apply_global(cx);
+    }
 }

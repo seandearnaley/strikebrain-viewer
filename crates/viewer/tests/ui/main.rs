@@ -7,6 +7,7 @@
 mod audio;
 mod bar;
 mod checks;
+mod command_palette;
 mod commands;
 mod compare;
 mod context_menu;
@@ -45,6 +46,7 @@ mod scale;
 mod search;
 #[path = "../support/search.rs"]
 mod search_support;
+mod shortcuts;
 use search_support::{
     click, current, dispatch, finish_open, open_app_with_session, press, read, row,
     type_stage_search,

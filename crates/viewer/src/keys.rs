@@ -157,6 +157,10 @@ actions!(
         OpenSearch,
         /// Opens Index Settings.
         ManageContentSearch,
+        OpenCommandPalette,
+        OpenQuickOpen,
+        OpenKeyboardShortcuts,
+        OpenMcpControlCenter,
         /// Moves keyboard focus to the explorer's tree.
         FocusExplorer,
         /// Shows the application's name and version.
@@ -546,6 +550,10 @@ fn presentation_bindings() -> Vec<KeyBinding> {
             KeyBinding::new(secondary!("alt-f"), NoAction, presentation),
             KeyBinding::new(secondary!("k"), NoAction, presentation),
             KeyBinding::new(secondary!("shift-f"), NoAction, presentation),
+            KeyBinding::new(secondary!("shift-p"), NoAction, presentation),
+            KeyBinding::new(secondary!("p"), NoAction, presentation),
+            KeyBinding::new(secondary!("/"), NoAction, presentation),
+            KeyBinding::new("f1", NoAction, presentation),
             KeyBinding::new(secondary!("o"), NoAction, presentation),
             KeyBinding::new("tab", NoAction, presentation),
             KeyBinding::new("shift-tab", NoAction, presentation),
@@ -644,6 +652,10 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("alt-f"), FocusSidebarFilter, None),
         KeyBinding::new(secondary!("k"), OpenSearch, None),
         KeyBinding::new(secondary!("shift-f"), OpenSearch, None),
+        KeyBinding::new(secondary!("shift-p"), OpenCommandPalette, None),
+        KeyBinding::new("f1", OpenCommandPalette, None),
+        KeyBinding::new(secondary!("p"), OpenQuickOpen, None),
+        KeyBinding::new(secondary!("/"), OpenKeyboardShortcuts, None),
         KeyBinding::new(secondary!("o"), AddFolder, None),
         KeyBinding::new(secondary!("q"), Quit, None),
         KeyBinding::new(secondary!("w"), CloseWindow, None),
@@ -882,6 +894,10 @@ mod tests {
                 secondary!("alt-f"),
                 secondary!("k"),
                 secondary!("shift-f"),
+                secondary!("shift-p"),
+                secondary!("p"),
+                secondary!("/"),
+                "f1",
                 secondary!("o"),
                 "tab",
                 "shift-tab",
@@ -939,6 +955,10 @@ mod tests {
         assert_bound(secondary!("alt-f"), None, &FocusSidebarFilter);
         assert_bound(secondary!("k"), None, &OpenSearch);
         assert_bound(secondary!("shift-f"), None, &OpenSearch);
+        assert_bound(secondary!("shift-p"), None, &OpenCommandPalette);
+        assert_bound("f1", None, &OpenCommandPalette);
+        assert_bound(secondary!("p"), None, &OpenQuickOpen);
+        assert_bound(secondary!("/"), None, &OpenKeyboardShortcuts);
         assert_bound(secondary!("o"), None, &AddFolder);
         assert_bound(secondary!("q"), None, &Quit);
         assert_bound(secondary!("w"), None, &CloseWindow);
@@ -993,7 +1013,7 @@ mod tests {
 
     #[test]
     fn the_menu_only_actions_have_no_key() {
-        let actions: [&dyn Action; 16] = [
+        let actions: [&dyn Action; 17] = [
             &About,
             &StartPresenting,
             &SelectFile,
@@ -1010,6 +1030,7 @@ mod tests {
             &AppearanceSystem,
             &AppearanceLight,
             &AppearanceDark,
+            &OpenMcpControlCenter,
         ];
         for action in actions {
             assert!(

@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "explorer"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "criterion",
  "dfdu-sys",
@@ -8441,7 +8441,7 @@ dependencies = [
 
 [[package]]
 name = "strikebrain-mermaid"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "merman",
  "roxmltree",
@@ -9646,7 +9646,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "cidre",
@@ -9680,6 +9680,7 @@ dependencies = [
  "rusqlite",
  "rust_h264",
  "rustls",
+ "schemars",
  "semver",
  "serde",
  "serde_json",

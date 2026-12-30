@@ -76,6 +76,43 @@ impl UndoEntry {
             }
         }
     }
+
+    #[must_use]
+    pub(crate) fn workspace_paths(&self) -> Vec<&Path> {
+        let mut paths = Vec::new();
+        match self {
+            Self::Moved { pairs, replaced } => {
+                for (from, to) in pairs {
+                    paths.push(from.as_path());
+                    paths.push(to.as_path());
+                }
+                for entry in replaced {
+                    paths.push(entry.original.as_path());
+                }
+            }
+            Self::Renamed { from, to } => {
+                paths.push(from.as_path());
+                paths.push(to.as_path());
+            }
+            Self::Copied { created, replaced } => {
+                for path in created {
+                    paths.push(path.as_path());
+                }
+                for entry in replaced {
+                    paths.push(entry.original.as_path());
+                }
+            }
+            Self::CreatedFolder { path } => {
+                paths.push(path.as_path());
+            }
+            Self::Trashed { items } => {
+                for entry in items {
+                    paths.push(entry.original.as_path());
+                }
+            }
+        }
+        paths
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +133,18 @@ pub(crate) struct UndoFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct UndoId(u64);
 
+impl UndoId {
+    #[must_use]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UndoStack {
     entries: VecDeque<(UndoId, UndoEntry)>,
@@ -108,6 +157,16 @@ impl UndoStack {
         let id = UndoId(self.pushed);
         self.put_back(id, entry);
         id
+    }
+
+    pub(crate) fn peek(&self, id: Option<UndoId>) -> Option<&UndoEntry> {
+        let Some(id) = id else {
+            return self.entries.back().map(|(_, entry)| entry);
+        };
+        self.entries
+            .iter()
+            .find(|(held, _)| *held == id)
+            .map(|(_, entry)| entry)
     }
 
     pub(crate) fn take(&mut self, id: Option<UndoId>) -> Option<(UndoId, UndoEntry)> {

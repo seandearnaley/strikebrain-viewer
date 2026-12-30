@@ -136,6 +136,7 @@ fn more_holds_the_explorers_commands(cx: &mut TestAppContext) {
     assert_eq!(
         items,
         [
+            "Command Palette…",
             "Search…",
             "Index Settings…",
             "Expand All",
@@ -144,7 +145,9 @@ fn more_holds_the_explorers_commands(cx: &mut TestAppContext) {
             "Refresh",
             "Select All",
             "Deselect All",
-            "Appearance"
+            "Appearance",
+            "Keyboard Shortcuts…",
+            "MCP Server…"
         ]
     );
 }

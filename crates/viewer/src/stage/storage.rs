@@ -1410,6 +1410,45 @@ impl StorageView {
         }
     }
 
+    pub(crate) fn set_tab_from_arg(
+        &mut self,
+        tab: crate::commands::params::StorageTabArg,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::commands::params::StorageTabArg;
+        let next = match tab {
+            StorageTabArg::Charts => StorageTab::Charts,
+            StorageTabArg::Extensions => StorageTab::Extensions,
+            StorageTabArg::TopFiles => StorageTab::TopFiles,
+            StorageTabArg::Duplicates => StorageTab::Duplicates,
+            StorageTabArg::Compare => StorageTab::Compare,
+        };
+        if self.tab != next {
+            self.tab = next;
+            self.focused_index = None;
+            self.load_tab(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_chart_from_arg(
+        &mut self,
+        chart: crate::commands::params::StorageChartArg,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::commands::params::StorageChartArg;
+        let next = match chart {
+            StorageChartArg::Treemap => ChartMode::Treemap,
+            StorageChartArg::Pie => ChartMode::Pie,
+            StorageChartArg::Bar => ChartMode::Bar,
+        };
+        self.tab = StorageTab::Charts;
+        if self.chart_mode != next {
+            self.chart_mode = next;
+            cx.notify();
+        }
+    }
+
     fn sync_hover_to_focus(&mut self) {
         if !self.shows_breakdown() {
             return;

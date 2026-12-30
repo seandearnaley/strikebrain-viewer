@@ -39,10 +39,12 @@ pub(super) enum QueuedFileOp {
         is_move: bool,
         policy: ConflictPolicy,
         clear_clipboard: Option<u64>,
+        enforce_workspace: bool,
     },
     Trash {
         op_id: u64,
         paths: Vec<PathBuf>,
+        enforce_workspace: bool,
     },
     PermanentDelete {
         op_id: u64,
@@ -51,9 +53,18 @@ pub(super) enum QueuedFileOp {
     Rename {
         path: PathBuf,
         new_name: String,
+        enforce_workspace: bool,
     },
-    NewFolder(PathBuf),
-    Undo(Option<UndoId>),
+    NewFolder {
+        parent: PathBuf,
+        name: Option<String>,
+        inline_rename: bool,
+        enforce_workspace: bool,
+    },
+    Undo {
+        id: Option<UndoId>,
+        enforce_workspace: bool,
+    },
 }
 
 struct UndoOffer {
@@ -146,6 +157,135 @@ impl Render for RenameDialogView {
 }
 
 impl AppView {
+    pub(crate) fn enqueue_programmatic_trash(
+        &mut self,
+        paths: Vec<PathBuf>,
+        enforce_workspace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.filter_mutable_paths(paths, false, cx);
+        if paths.is_empty() {
+            return;
+        }
+        let op_id = self.state.update(cx, |state, cx| {
+            state.begin_optimistic_delete(paths.clone(), DeleteVerb::Trash, cx)
+        });
+        self.enqueue_file_op(
+            QueuedFileOp::Trash {
+                op_id,
+                paths,
+                enforce_workspace,
+            },
+            window,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "programmatic transfer threads sources, destination, mode, policy, workspace enforcement, window, and context"
+    )]
+    pub(crate) fn enqueue_programmatic_transfer(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        policy: ConflictPolicy,
+        enforce_workspace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_file_op(
+            QueuedFileOp::Transfer {
+                sources,
+                dest_dir,
+                is_move,
+                policy,
+                clear_clipboard: None,
+                enforce_workspace,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn enqueue_programmatic_rename(
+        &mut self,
+        path: PathBuf,
+        new_name: String,
+        enforce_workspace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.read(cx);
+        if !path.is_absolute() || state.is_top_level_path(&path) || state.is_path_deleting(&path) {
+            return;
+        }
+        self.enqueue_file_op(
+            QueuedFileOp::Rename {
+                path,
+                new_name,
+                enforce_workspace,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn enqueue_programmatic_new_folder(
+        &mut self,
+        parent: PathBuf,
+        name: String,
+        enforce_workspace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_file_op(
+            QueuedFileOp::NewFolder {
+                parent,
+                name: Some(name),
+                inline_rename: false,
+                enforce_workspace,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn has_pending_file_ops(&self) -> bool {
+        self.file_op_running || !self.pending_file_ops.is_empty()
+    }
+
+    pub(crate) fn enqueue_programmatic_undo(
+        &mut self,
+        id: Option<UndoId>,
+        enforce_workspace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_file_op(
+            QueuedFileOp::Undo {
+                id,
+                enforce_workspace,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn push_agent_notice(message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let note = Notification::new()
+            .id::<FileOpToast>()
+            .placement(Anchor::BottomRight)
+            .ml_auto()
+            .w(px(300.))
+            .py_2()
+            .px_3()
+            .message(message);
+        window.push_notification(note, cx);
+    }
+
     pub(super) fn bind_file_op_actions<E: InteractiveElement>(el: E, cx: &Context<Self>) -> E {
         el.on_action(cx.listener(Self::action_file_copy))
             .on_action(cx.listener(Self::action_file_cut))
@@ -605,6 +745,7 @@ impl AppView {
                         is_move,
                         policy: ConflictPolicy::Fail,
                         clear_clipboard,
+                        enforce_workspace: false,
                     });
                 } else {
                     this.stay(window, cx);
@@ -725,6 +866,82 @@ impl AppView {
         self.leave_if_idle(window, cx);
     }
 
+    fn revalidate_transfer(
+        &self,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+        is_move: bool,
+        cx: &App,
+    ) -> Option<(Vec<PathBuf>, PathBuf)> {
+        let state = self.state.read(cx);
+        let roots = state.open_folder_roots();
+        let dest =
+            crate::commands::dispatch::validate_workspace_path(dest_dir, &roots, false).ok()?;
+        if !dest.is_dir() {
+            return None;
+        }
+        let mut validated = Vec::with_capacity(sources.len());
+        for src in sources {
+            let valid_src =
+                crate::commands::dispatch::validate_workspace_leaf_path(src, &roots).ok()?;
+            if (is_move && state.is_top_level_path(&valid_src))
+                || file_ops::is_same_or_descendant(&valid_src, &dest)
+            {
+                return None;
+            }
+            validated.push(valid_src);
+        }
+        (!validated.is_empty()).then_some((validated, dest))
+    }
+
+    fn revalidate_trash(&self, paths: &[PathBuf], cx: &App) -> Option<Vec<PathBuf>> {
+        let state = self.state.read(cx);
+        let roots = state.open_folder_roots();
+        let mut validated = Vec::with_capacity(paths.len());
+        for path in paths {
+            let valid =
+                crate::commands::dispatch::validate_workspace_leaf_path(path, &roots).ok()?;
+            if state.is_top_level_path(&valid) {
+                return None;
+            }
+            validated.push(valid);
+        }
+        (!validated.is_empty()).then_some(validated)
+    }
+
+    fn revalidate_rename(&self, path: &Path, new_name: &str, cx: &App) -> Option<PathBuf> {
+        let state = self.state.read(cx);
+        let roots = state.open_folder_roots();
+        let valid = crate::commands::dispatch::validate_workspace_leaf_path(path, &roots).ok()?;
+        if state.is_top_level_path(&valid) {
+            return None;
+        }
+        validate_entry_name(new_name).ok()?;
+        Some(valid)
+    }
+
+    fn revalidate_new_folder(
+        &self,
+        parent: &Path,
+        name: Option<&str>,
+        cx: &App,
+    ) -> Option<PathBuf> {
+        let roots = self.state.read(cx).open_folder_roots();
+        let valid =
+            crate::commands::dispatch::validate_workspace_path(parent, &roots, false).ok()?;
+        if !valid.is_dir() {
+            return None;
+        }
+        if let Some(raw) = name {
+            validate_entry_name(raw).ok()?;
+        }
+        Some(valid)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches each serialized file operation with dequeue-time MCP containment revalidation"
+    )]
     fn drain_file_op_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_op_running {
             return;
@@ -754,7 +971,17 @@ impl AppView {
                     is_move,
                     policy,
                     clear_clipboard,
+                    enforce_workspace,
                 } => {
+                    let (sources, dest_dir) = if enforce_workspace {
+                        let Some(pair) = self.revalidate_transfer(&sources, &dest_dir, is_move, cx)
+                        else {
+                            continue;
+                        };
+                        pair
+                    } else {
+                        (sources, dest_dir)
+                    };
                     self.file_op_running = true;
                     self.run_transfer_now(
                         sources,
@@ -767,7 +994,20 @@ impl AppView {
                     );
                     return;
                 }
-                QueuedFileOp::Trash { op_id, paths } => {
+                QueuedFileOp::Trash {
+                    op_id,
+                    paths,
+                    enforce_workspace,
+                } => {
+                    let paths = if enforce_workspace {
+                        let Some(valid) = self.revalidate_trash(&paths, cx) else {
+                            self.commit_delete_and_refresh(op_id, &[], &paths, cx);
+                            continue;
+                        };
+                        valid
+                    } else {
+                        paths
+                    };
                     self.file_op_running = true;
                     self.run_trash_now(op_id, paths, window, cx);
                     return;
@@ -777,18 +1017,47 @@ impl AppView {
                     self.run_permanent_delete_now(op_id, paths, window, cx);
                     return;
                 }
-                QueuedFileOp::Rename { path, new_name } => {
+                QueuedFileOp::Rename {
+                    path,
+                    new_name,
+                    enforce_workspace,
+                } => {
+                    let path = if enforce_workspace {
+                        let Some(valid) = self.revalidate_rename(&path, &new_name, cx) else {
+                            continue;
+                        };
+                        valid
+                    } else {
+                        path
+                    };
                     self.file_op_running = true;
                     self.run_rename_now(path, new_name, window, cx);
                     return;
                 }
-                QueuedFileOp::NewFolder(parent) => {
+                QueuedFileOp::NewFolder {
+                    parent,
+                    name,
+                    inline_rename,
+                    enforce_workspace,
+                } => {
+                    let parent = if enforce_workspace {
+                        let Some(valid) = self.revalidate_new_folder(&parent, name.as_deref(), cx)
+                        else {
+                            continue;
+                        };
+                        valid
+                    } else {
+                        parent
+                    };
                     self.file_op_running = true;
-                    Self::run_new_folder_now(parent, window, cx);
+                    Self::run_new_folder_now(parent, name, inline_rename, window, cx);
                     return;
                 }
-                QueuedFileOp::Undo(id) => {
-                    if self.run_undo_now(id, window, cx) {
+                QueuedFileOp::Undo {
+                    id,
+                    enforce_workspace,
+                } => {
+                    if self.run_undo_now(id, enforce_workspace, window, cx) {
                         self.file_op_running = true;
                         return;
                     }
@@ -911,7 +1180,15 @@ impl AppView {
         let op_id = self.state.update(cx, |state, cx| {
             state.begin_optimistic_delete(paths.clone(), DeleteVerb::Trash, cx)
         });
-        self.enqueue_file_op(QueuedFileOp::Trash { op_id, paths }, window, cx);
+        self.enqueue_file_op(
+            QueuedFileOp::Trash {
+                op_id,
+                paths,
+                enforce_workspace: false,
+            },
+            window,
+            cx,
+        );
     }
 
     fn run_trash_now(
@@ -1164,7 +1441,15 @@ impl AppView {
         if !path.is_absolute() || state.is_top_level_path(&path) || state.is_path_deleting(&path) {
             return;
         }
-        self.enqueue_file_op(QueuedFileOp::Rename { path, new_name }, window, cx);
+        self.enqueue_file_op(
+            QueuedFileOp::Rename {
+                path,
+                new_name,
+                enforce_workspace: false,
+            },
+            window,
+            cx,
+        );
     }
 
     fn run_rename_now(
@@ -1217,15 +1502,32 @@ impl AppView {
     }
 
     fn create_new_folder(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.enqueue_file_op(QueuedFileOp::NewFolder(parent), window, cx);
+        self.enqueue_file_op(
+            QueuedFileOp::NewFolder {
+                parent,
+                name: None,
+                inline_rename: true,
+                enforce_workspace: false,
+            },
+            window,
+            cx,
+        );
     }
 
-    fn run_new_folder_now(parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_new_folder_now(
+        parent: PathBuf,
+        name: Option<String>,
+        inline_rename: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let name = file_ops::unique_new_folder_name(&parent, "Untitled Folder");
-                    file_ops::create_folder(&parent, &name)
+                    let folder_name = name.unwrap_or_else(|| {
+                        file_ops::unique_new_folder_name(&parent, "Untitled Folder")
+                    });
+                    file_ops::create_folder(&parent, &folder_name)
                 })
                 .await;
             let _alive = this.update_in(cx, |this, window, cx| {
@@ -1234,7 +1536,7 @@ impl AppView {
                         let name = display_name(&created);
                         let affected = vec![created.clone()];
                         let offer = this.remember_undo(Some(undo), cx);
-                        if !this.explorer_hidden {
+                        if inline_rename && !this.explorer_hidden {
                             this.state.update(cx, |state, _| {
                                 state.set_pending_inline_rename(created.clone());
                             });
@@ -1264,15 +1566,37 @@ impl AppView {
     }
 
     fn run_file_undo(&mut self, id: Option<UndoId>, window: &mut Window, cx: &mut Context<Self>) {
-        self.enqueue_file_op(QueuedFileOp::Undo(id), window, cx);
+        self.enqueue_file_op(
+            QueuedFileOp::Undo {
+                id,
+                enforce_workspace: false,
+            },
+            window,
+            cx,
+        );
     }
 
     fn run_undo_now(
         &mut self,
         id: Option<UndoId>,
+        enforce_workspace: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if enforce_workspace {
+            let allowed = {
+                let state = self.state.read(cx);
+                let roots = state.open_folder_roots();
+                state.peek_undo_entry(id).is_some_and(|entry| {
+                    let paths = entry.workspace_paths();
+                    crate::commands::dispatch::validate_undo_paths_in_workspace(&paths, &roots)
+                        .is_ok()
+                })
+            };
+            if !allowed {
+                return false;
+            }
+        }
         let taken = self
             .state
             .update(cx, |state, cx| state.take_undo_entry(id, cx));
@@ -1440,6 +1764,7 @@ fn conflict_action_button(
                         is_move,
                         policy,
                         clear_clipboard,
+                        enforce_workspace: false,
                     },
                     window,
                     cx,

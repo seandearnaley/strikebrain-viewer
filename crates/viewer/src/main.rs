@@ -8,9 +8,9 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{AnyWindowHandle, AppContext as _, AsyncApp, WeakEntity};
 use viewer::{
-    AppAssets, AppView, AudioOutput, CLI_SEARCH_SUBCOMMAND, DRAW_PDF_PAGES, OpenFullCallback,
-    StateStore, draw_pdf_pages, open_main_window, open_quick_window, path_from_url, run_cli_search,
-    single_file_target,
+    AppAssets, AppView, AudioOutput, CLI_SEARCH_SUBCOMMAND, DRAW_PDF_PAGES, MCP_SUBCOMMAND,
+    OpenFullCallback, StateStore, draw_pdf_pages, load_user_command_stores, open_main_window,
+    open_quick_window, path_from_url, run_cli_mcp, run_cli_search, single_file_target,
 };
 
 enum LaunchCommand {
@@ -107,28 +107,37 @@ async fn initial_open_urls(
 const USAGE: &str = "\
 Usage: strikebrain-viewer [FOLDER or FILE]...
        strikebrain-viewer search [OPTIONS] <QUERY>...
+       strikebrain-viewer mcp [OPTIONS]
 
 Opens the folders, or with none the folders open last time, and shows each
 file: in an open folder that holds it, or on its own.
 
   search         Search already-indexed folders and emit JSON (read-only)
+  mcp            Run the local MCP server over stdio (live GUI proxy or offline read-only)
   -h, --help     Print this and exit
   -V, --version  Print the version and exit";
 
 #[expect(clippy::print_stdout, reason = "--help and --version answer on stdout")]
-fn main() -> ExitCode {
+fn handle_cli_flags() -> Option<ExitCode> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == DRAW_PDF_PAGES)
     {
-        return draw_pdf_pages();
+        return Some(draw_pdf_pages());
     }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == CLI_SEARCH_SUBCOMMAND)
     {
         let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
-        return run_cli_search(&rest);
+        return Some(run_cli_search(&rest));
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == MCP_SUBCOMMAND)
+    {
+        let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        return Some(run_cli_mcp(&rest));
     }
     let flag = |short: &str, long: &str| {
         std::env::args_os()
@@ -137,11 +146,18 @@ fn main() -> ExitCode {
     };
     if flag("-V", "--version") {
         println!("strikebrain-viewer {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
+        return Some(ExitCode::SUCCESS);
     }
     if flag("-h", "--help") {
         println!("{USAGE}");
-        return ExitCode::SUCCESS;
+        return Some(ExitCode::SUCCESS);
+    }
+    None
+}
+
+fn main() -> ExitCode {
+    if let Some(code) = handle_cli_flags() {
+        return code;
     }
     // `strikebrain-viewer <folder or file>...` opens those folders, or with
     // none the folders open last time, as they were seen, and shows each
@@ -168,6 +184,7 @@ fn main() -> ExitCode {
     app.run(move |cx| {
         gpui_kit::init(cx);
         viewer::init(cx);
+        load_user_command_stores(cx);
         // Closing the window quits, as ⌘Q does: `open_main_window` makes
         // its close button quit, keeping the window for the quit's save.
         cx.spawn(async move |cx| {

@@ -203,6 +203,7 @@ pub struct Saved {
     pub concepts: Vec<SavedConcept>,
     pub folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
     pub welcome_tips: WelcomeTips,
+    pub mcp_mode: crate::McpAccessMode,
 }
 
 impl Default for Saved {
@@ -224,6 +225,7 @@ impl Default for Saved {
             concepts: Vec::new(),
             folder_index_policies: BTreeMap::new(),
             welcome_tips: WelcomeTips::Show,
+            mcp_mode: crate::McpAccessMode::Off,
         }
     }
 }
@@ -271,6 +273,7 @@ pub struct Plan {
     pub concepts: Vec<SavedConcept>,
     pub folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
     pub welcome_tips: WelcomeTips,
+    pub mcp_mode: crate::McpAccessMode,
 }
 
 /// Decides what a launch opens. Folders from the command line open, or
@@ -362,6 +365,7 @@ pub(crate) fn plan_launch_resolved(
         concepts: saved.concepts,
         folder_index_policies: saved.folder_index_policies,
         welcome_tips: saved.welcome_tips,
+        mcp_mode: saved.mcp_mode,
     };
     (plan, resolved_open)
 }
@@ -480,6 +484,7 @@ pub(crate) struct Snapshot {
     pub(crate) concepts: Vec<SavedConcept>,
     pub(crate) folder_index_policies: BTreeMap<PathBuf, FolderIndexPolicy>,
     pub(crate) welcome_tips: WelcomeTips,
+    pub(crate) mcp_mode: crate::McpAccessMode,
 }
 
 /// The view in a [`Snapshot`].
@@ -552,6 +557,7 @@ impl Snapshot {
             concepts: self.concepts,
             folder_index_policies: self.folder_index_policies,
             welcome_tips: self.welcome_tips,
+            mcp_mode: self.mcp_mode,
         }
     }
 }
@@ -908,6 +914,7 @@ impl Versions<'_, Saved> {
             ),
             folder_index_policies: merge_policy_maps(self.part(|s| &s.folder_index_policies)),
             welcome_tips: self.pick(|s| s.welcome_tips),
+            mcp_mode: self.pick(|s| s.mcp_mode),
         }
     }
 }

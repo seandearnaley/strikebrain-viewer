@@ -11,14 +11,23 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 [advisories]
 # Defaults kept: any vulnerability fails; unmaintained or unsound fails for direct dependencies.
 yanked = "deny"
-# One exception, for the crates under GPUI that already use an affected zbus; a
-# new one still fails. Drop the zbus 6 line once 6.9.0 leaves the cooldown on
-# 2027-01-02, and drop the rest once zbus 5.19.1 leaves the cooldown on
-# 2027-01-04.
+# Temporary exceptions for crates under GPUI that already pull in affected Linux
+# D-Bus crates; any new dependent still fails. Drop the RUSTSEC-2026-0724 zbus 6
+# line once 6.9.0 leaves the cooldown on 2027-01-02 and the rest once zbus 5.19.1
+# leaves on 2027-01-04. Drop RUSTSEC-2026-0740 and RUSTSEC-2026-0741 once zbus
+# 5.19.2, zbus 6.10.0, and zvariant 5.15.2 leave the cooldown on 2027-01-05.
 ignore = [
     { id = "RUSTSEC-2026-0724", reason = "Linux only, denial of service only: a local D-Bus peer can cut the app off from the bus. Both fixes (zbus 6.9.0 and 5.19.1) are inside the 7-day cooldown", allow = [
         "accesskit_unix@0.22.1", "ashpd@0.13.13", "atspi-common@0.13.0", "atspi-proxies@0.13.0",
         "ashpd@0.14.3", "notify-rust@4.19.1", "oo7@0.7.3",
+    ] },
+    { id = "RUSTSEC-2026-0740", reason = "Linux only, denial of service only: a local D-Bus peer can disconnect or allocate memory on the bus. Both fixes (zbus 6.10.0 and 5.19.2) are inside the 7-day cooldown until 2027-01-05", allow = [
+        "accesskit_unix@0.22.1", "ashpd@0.13.13", "atspi-common@0.13.0", "atspi-proxies@0.13.0",
+        "ashpd@0.14.3", "notify-rust@4.19.1", "oo7@0.7.3",
+    ] },
+    { id = "RUSTSEC-2026-0741", reason = "Linux only, denial of service only: untrusted D-Bus container data can allocate memory or panic in zvariant 5.15.1. The fix (zvariant 5.15.2) is inside the 7-day cooldown until 2027-01-05", allow = [
+        "accesskit_atspi_common@0.19.1", "atspi-common@0.13.0", "zbus@5.19.0", "zbus-lockstep@0.5.2",
+        "zbus-lockstep-macros@0.5.2", "zbus_macros@5.19.0", "zbus_names@4.3.5", "zbus_xml@5.2.1",
     ] },
 ]
 

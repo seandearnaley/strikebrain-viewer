@@ -42,9 +42,9 @@ use gpui_kit::{
 
 use crate::keys::{
     AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll, DeselectAll,
-    ExpandAll, GoBack, GoForward, OpenInFullWindow, OpenSearch, Refresh, SelectAllFiles,
-    ShowUpdate, StartPresenting, ToggleCheckAutomatically, ToggleInspector, ToggleRelated,
-    ToggleShowIgnored, ToggleSidebar,
+    ExpandAll, GoBack, GoForward, OpenCommandPalette, OpenInFullWindow, OpenKeyboardShortcuts,
+    OpenMcpControlCenter, OpenSearch, Refresh, SelectAllFiles, ShowUpdate, StartPresenting,
+    ToggleCheckAutomatically, ToggleInspector, ToggleRelated, ToggleShowIgnored, ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
 use crate::theme::Appearance;
@@ -133,6 +133,7 @@ pub(crate) fn window_bar(
     explorer: Option<Pixels>,
     appearance: Appearance,
     updater: Option<&Updater>,
+    mcp_mode: crate::McpAccessMode,
     window: &Window,
     cx: &App,
 ) -> TitleBar {
@@ -171,6 +172,7 @@ pub(crate) fn window_bar(
             explorer.is_some(),
             stage_width,
             updater,
+            mcp_mode,
             cx,
         ))
 }
@@ -283,7 +285,8 @@ fn more(
         .tooltip("More")
         .accessibility_label("More")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-            menu.menu_with_disabled("Search…", Box::new(OpenSearch), !open)
+            menu.menu("Command Palette…", Box::new(OpenCommandPalette))
+                .menu_with_disabled("Search…", Box::new(OpenSearch), !open)
                 .menu(
                     "Index Settings…",
                     Box::new(crate::keys::ManageContentSearch),
@@ -316,6 +319,9 @@ fn more(
                         Box::new(AppearanceDark),
                     )
                 })
+                .separator()
+                .menu("Keyboard Shortcuts…", Box::new(OpenKeyboardShortcuts))
+                .menu("MCP Server…", Box::new(OpenMcpControlCenter))
                 .when_some(automatic, |menu, on| {
                     menu.separator()
                         .menu("Check for Updates…", Box::new(CheckForUpdates))
@@ -336,6 +342,7 @@ fn stage_part(
     beside_explorer: bool,
     stage_width: Pixels,
     updater: Option<&Updater>,
+    mcp_mode: crate::McpAccessMode,
     cx: &App,
 ) -> impl IntoElement {
     let state = app_state.read(cx);
@@ -399,6 +406,9 @@ fn stage_part(
         .when_some(updater.and_then(Updater::offer), |part, offer| {
             part.child(update_button(offer))
         })
+        .when(!mcp_mode.is_off(), |part| {
+            part.child(mcp_status_pill(mcp_mode, cx))
+        })
         .when(!state.is_empty(), |part| {
             part.child(search_pill(state.shows_search(), cx))
         })
@@ -434,6 +444,17 @@ fn stage_part(
             command("present", Icons::Play, "Present", StartPresenting)
                 .disabled(!state.can_present()),
         )
+}
+
+fn mcp_status_pill(mode: crate::McpAccessMode, cx: &App) -> Button {
+    Button::new("mcp-status-pill")
+        .ghost()
+        .small()
+        .icon(Icon::new(Icons::Radio).text_color(cx.theme().primary))
+        .label("MCP")
+        .tooltip(format!("MCP Server ({})", mode.label()))
+        .accessibility_label(format!("MCP Server ({})", mode.label()))
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenMcpControlCenter), cx))
 }
 
 /// Crisp Title Bar search entry pill showing the platform shortcut (`⌘K` / `Ctrl+K`).

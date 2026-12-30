@@ -32,12 +32,13 @@ Unused capabilities take zero pixels in the default layout.
 - Smart Views and Concepts render nothing in the sidebar until at least one item is pinned.
 - The floating selection bar appears only while files are checked, padding the list bottom rather than shifting rows.
 - The update button appears in the title bar only once an update is downloaded, verified, and ready — never while checking or downloading.
+- The local MCP status pill appears in the title bar only while the user has enabled the MCP server; when Off (the default), it takes zero pixels.
 - Folder toolbars and stage rails surface dense controls only inside the view that needs them (Storage, Atlas, Search, Audio/Video).
 
 ## Interaction, Focus, and Keyboard
 
 ### 5. Single-action commands everywhere
-Every command available in the title bar, More menu, system menu bar, context menu, or keyboard shortcut must map to one GPUI action handled in one place. Buttons, menus, keys, and UI tests all execute the exact same code path.
+Every command available in the title bar, More menu, system menu bar, context menu, Command Palette (`⇧⌘P` / `F1`), Quick Open (`⌘P`), Keyboard Shortcuts Manager (`⌘/`), or local MCP server flows through one authoritative command catalog (`crates/viewer/src/commands/registry.rs`) and executes one shared GPUI action or dispatcher path. Buttons, menus, keys, agents, and UI tests all execute the exact same code path.
 
 ### 6. Calm, predictable focus
 - **Keyboard-only focus rings:** Focus rings appear after a keyboard press and clear on pointer down. Clicking chrome or toolbar buttons must never flash focus rings or steal keyboard focus from the active pane.

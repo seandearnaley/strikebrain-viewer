@@ -42,6 +42,7 @@
 //! Esc leaves, shows no position, and gives an image the whole window.
 
 mod atlas;
+pub(crate) use atlas::AtlasView;
 mod audio;
 mod cache;
 pub(crate) mod color;
@@ -90,7 +91,6 @@ use crate::keys::{
 };
 use crate::state::{AppState, StateEvent};
 
-use atlas::AtlasView;
 use audio::AudioView;
 use cache::Lru;
 use compare::CompareView;
@@ -1023,12 +1023,10 @@ impl Stage {
         &self.gallery
     }
 
-    #[cfg(test)]
     pub(crate) fn atlas(&self) -> &Entity<AtlasView> {
         &self.atlas
     }
 
-    #[cfg(test)]
     pub(crate) fn storage(&self) -> &Entity<StorageView> {
         &self.storage
     }
@@ -1491,6 +1489,43 @@ impl Stage {
         } else {
             None
         }
+    }
+
+    pub(crate) const fn has_active_media(&self) -> bool {
+        matches!(self.content, Content::Audio(_) | Content::Video(_))
+    }
+
+    pub(crate) fn seek_active_media_ms(&mut self, ms: u64, cx: &mut Context<Self>) -> bool {
+        match self.content {
+            Content::Audio(_) => {
+                self.audio.update(cx, |audio, cx| audio.seek_ms(ms, cx));
+                true
+            }
+            Content::Video(_) => {
+                self.video.update(cx, |video, cx| video.seek_ms(ms, cx));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn stop_active_media(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.content {
+            Content::Audio(_) => {
+                self.audio.update(cx, AudioView::stop);
+                true
+            }
+            Content::Video(_) => {
+                self.video.update(cx, VideoView::stop);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn toggle_auto_audition(&mut self, cx: &mut Context<Self>) -> bool {
+        self.audio.update(cx, AudioView::toggle_auto_audition);
+        true
     }
 
     /// Tab or shift-Tab brought keyboard focus to the stage: the gallery's

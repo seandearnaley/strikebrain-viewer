@@ -115,7 +115,7 @@ pub(super) fn load_backend(
     )
 }
 
-pub(super) fn encode_query_read_only(
+pub(crate) fn encode_query_read_only(
     store: &Path,
     settings: SearchSettings,
     query: &str,

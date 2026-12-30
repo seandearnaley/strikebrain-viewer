@@ -109,6 +109,26 @@ impl Stage {
         cx.notify();
     }
 
+    pub(crate) fn open_find_with_query(
+        &mut self,
+        query: &str,
+        case_sensitive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_find_in_file() {
+            return false;
+        }
+        self.find.case_sensitive = case_sensitive;
+        self.open_find(window, cx);
+        self.find.input.update(cx, |input, cx| {
+            input.set_value(query.to_owned(), window, cx);
+        });
+        self.apply_find(true, cx);
+        cx.notify();
+        true
+    }
+
     /// Closes the floating in-file Find bar and clears all in-document highlights.
     pub(super) fn close_find(
         &mut self,
