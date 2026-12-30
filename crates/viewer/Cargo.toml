@@ -115,7 +115,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 # Native Windows.Media.Ocr for image text selection without unsafe code.
 # GPUI's Windows backend already locks this crate.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Graphics_Imaging", "Media_Ocr", "Storage_Streams"] }
+windows = { version = "0.101.0", features = ["Graphics_Imaging", "Media_Ocr", "Storage_Streams"] }
 
 # The resource compiler, for the executable's icon and version details.
 # GPUI already builds this crate for its own manifest.
