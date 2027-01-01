@@ -21,7 +21,7 @@ export const mountFields = (control: HTMLButtonElement) => {
       if (!scene.visible || !scene.render) {
         continue;
       }
-      if (pointerX < 0 || reduce.matches) {
+      if (pointerX < 0) {
         scene.render(clock);
       } else {
         const bounds = canvas.getBoundingClientRect();

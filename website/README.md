@@ -30,7 +30,7 @@ npx playwright install chromium webkit
 npm run test:e2e
 ```
 
-Ultracite runs Oxfmt and type-aware Oxlint. The npm prepare step adds Effect diagnostics to TypeScript 7 and Oxlint. Format with `npm run format`. The unit tests exercise the release program with a provided HTTP client, the import boundaries, chapter timings and the movie index. Playwright starts the production server on loopback and checks navigation, downloads, accessibility, responsive layouts, dialogs, motion controls and video seeking. CI uses Chrome for H.264 playback and WebKit with mobile emulation.
+Ultracite runs Oxfmt and type-aware Oxlint. The npm prepare step adds Effect diagnostics to TypeScript 7 and Oxlint. Format with `npm run format`. The unit tests exercise the release program with a provided HTTP client, the import boundaries, chapter timings and the movie index. Playwright starts the production server on loopback and checks navigation, downloads, accessibility, responsive layouts, dialogs, motion controls and video seeking. CI runs on macOS, with Chrome for H.264 playback and WebKit with mobile emulation: on Linux, WebKit plays video through GStreamer, not Apple's media stack.
 
 ## Deployment
 

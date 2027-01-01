@@ -226,6 +226,14 @@ const changes = async (page: Page) =>
     return strip().some((value, i) => value !== before[i]);
   });
 
+const picture = async (page: Page) =>
+  await page.locator(".intro canvas").evaluate((canvas) => {
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      throw new TypeError("Missing field");
+    }
+    return canvas.toDataURL();
+  });
+
 test("Motion can be paused and follows changes to reduced motion", async ({
   page,
 }) => {
@@ -235,6 +243,12 @@ test("Motion can be paused and follows changes to reduced motion", async ({
   await control.click();
   await expect(control).toHaveAccessibleName("Play background animation");
   expect(await changes(page)).toBe(false);
+  const still = await picture(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(control).toBeHidden();
+  expect(await changes(page)).toBe(false);
+  expect((await picture(page)) === still).toBe(true);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await control.click();
   await expect.poll(async () => await changes(page)).toBe(true);
   await page.emulateMedia({ reducedMotion: "reduce" });
