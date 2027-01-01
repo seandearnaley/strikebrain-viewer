@@ -19,6 +19,7 @@ mod persist;
 mod quick;
 mod row;
 mod search;
+mod secret;
 mod stage;
 mod state;
 #[cfg(test)]

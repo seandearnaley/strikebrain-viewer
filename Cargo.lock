@@ -9659,6 +9659,7 @@ dependencies = [
  "fast_image_resize",
  "fs4",
  "futures",
+ "getrandom 0.4.4",
  "gpui-kit",
  "half",
  "hayro",

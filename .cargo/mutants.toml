@@ -24,6 +24,7 @@ examine_globs = [
     "crates/viewer/src/persist/**/*.rs",
     "crates/viewer/src/search.rs",
     "crates/viewer/src/search/**/*.rs",
+    "crates/viewer/src/secret.rs",
     "crates/viewer/src/update.rs",
     "crates/viewer/src/update/**/*.rs",
     "crates/viewer/src/video.rs",

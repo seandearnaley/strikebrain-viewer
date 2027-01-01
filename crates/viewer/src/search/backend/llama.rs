@@ -8,10 +8,8 @@
 //! worker process terminates on idle timeout or quit.
 
 use std::cell::RefCell;
-use std::collections::hash_map::RandomState;
 use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
-use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroUsize;
@@ -20,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
@@ -28,7 +26,6 @@ use fast_image_resize::{FilterType as FirFilter, PixelType, ResizeAlg, ResizeOpt
 use image::RgbImage;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use ureq::Agent;
 
 use super::{
@@ -38,6 +35,7 @@ use crate::search::actor::ModelLoadError;
 use crate::search::diagnostics::Journal;
 use crate::search::index;
 use crate::search::pack::{self, ComputeMode, SearchSettings};
+use crate::secret;
 
 /// Bundled `llama.cpp` release tag directory used in dev and cache lookups.
 pub(crate) const LLAMA_VERSION_DIR: &str = "b13791";
@@ -181,20 +179,6 @@ fn optimal_cpu_threads() -> usize {
     } else {
         cores.clamp(1, 8)
     }
-}
-
-fn generate_api_key() -> String {
-    let mut hasher = Sha256::new();
-    for _ in 0..4 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(KEY_COUNTER.fetch_add(1, Ordering::Relaxed));
-        hasher.update(h.finish().to_le_bytes());
-    }
-    hasher.update(std::process::id().to_le_bytes());
-    if let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) {
-        hasher.update(since.as_nanos().to_le_bytes());
-    }
-    hex::encode(hasher.finalize())
 }
 
 fn write_key_file(dir: &Path, key: &str) -> Result<PathBuf> {
@@ -683,7 +667,7 @@ fn spawn_server(
 ) -> Result<(ManagedProcess, String, String)> {
     refuse_when_quitting(&abort)?;
     let port = pick_ephemeral_port()?;
-    let api_key = generate_api_key();
+    let api_key = secret::generate().context("Make the key for llama-server")?;
     let key_file = write_key_file(&spec.key_dir, &api_key)?;
     let mut cmd = build_server_command(spec, port, &key_file);
 
@@ -2344,6 +2328,24 @@ mod tests {
         assert!(old_server.abort.load(Ordering::Relaxed));
         assert!(!new_server.abort.load(Ordering::Relaxed));
         assert!(new_server.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_server_reads_a_key_of_its_own_from_its_key_file() {
+        let store = tempfile::tempdir().unwrap();
+        let key_of_a_new_server = || {
+            let spec = scripted(store.path(), "exec sleep 60");
+            let (server, _, key) = spawn_server(&spec, Arc::default()).unwrap();
+            assert_eq!(
+                fs::read_to_string(&server.key_file).unwrap(),
+                format!("{key}\n")
+            );
+            key
+        };
+        let key = key_of_a_new_server();
+        assert_eq!(key.len(), 64);
+        assert_ne!(key, key_of_a_new_server());
     }
 
     #[cfg(unix)]

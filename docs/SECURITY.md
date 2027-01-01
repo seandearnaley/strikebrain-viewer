@@ -48,9 +48,10 @@ Minimize external binaries (see [PRODUCT.md](PRODUCT.md)). Every subprocess the 
 - **No shell interpolation:** Always invoke binaries with `Command::new` and explicit argument arrays. Pass untrusted paths safely (using `--` or environment variables where a tool could misinterpret leading flags or quoting).
 - **Clean, controlled environments:** Strip or isolate hostile inherited environment variables where relevant (for example, clearing `PSModulePath` before invoking Windows PowerShell so PowerShell 7 modules cannot break or shadow Windows PowerShell security cmdlets). Suppress console windows on Windows (`CREATE_NO_WINDOW`).
 - **Bounded execution and deterministic teardown:** Enforce explicit deadlines/timeouts, stdout/stderr byte limits, and cancellation. Track spawned children and terminate them cleanly on idle, reset, or app quit so no orphan processes linger. What a killed search leaves is cleared by the next model load or terminal search: only folders with a name the app makes, owned by this user, whose maker is gone, and never through a link; and only a process that is that maker's `llama-server`.
+- **Local secrets come from the system:** `secret::generate` makes the `llama-server` key and the MCP token, 32 bytes from the operating system's secure random source. When that source fails, the server does not start. Never fall back to a weaker one, such as `RandomState`, a process id or the time.
 - **Authenticated loopback for `llama-server`:**
   - Bind strictly to `127.0.0.1` on an ephemeral port — never `0.0.0.0` or a LAN interface.
-  - Authenticate every request with a per-process ephemeral key written via `create_new(true)` with `0o600` permissions on Unix (never passed as a CLI argument visible to `ps`).
+  - Authenticate every request with a 256-bit key, made for that one server process and written via `create_new(true)` with `0o600` permissions on Unix (never passed as a CLI argument visible to `ps`).
   - Disable HTTP proxies (`proxy(None)`) on loopback clients so environment proxies can never divert local embeddings traffic.
 - **Authenticated loopback for the local MCP server:**
   - Off by default; opt-in via the MCP Server dialog or `STRIKEBRAIN_VIEWER_MCP` with four explicit tiers (`Off`, `Read-Only`, `UI Control`, `UI + Organize`).
