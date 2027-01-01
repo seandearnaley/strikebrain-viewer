@@ -3786,8 +3786,9 @@ mod tests {
     }
 
     fn answer(search: &super::StageSearch, names: &[&str]) -> super::Results {
+        let root = std::path::absolute("/found").unwrap();
         let hits = names.iter().map(|name| super::Hit {
-            path: std::path::Path::new("/found").join(name),
+            path: root.join(name),
             ..search.visible[0].clone()
         });
         super::Results {
