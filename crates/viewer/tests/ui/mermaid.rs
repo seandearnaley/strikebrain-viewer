@@ -443,6 +443,34 @@ fn standalone_mermaid_opens_in_quick_view_with_zoom_and_source_toggle(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn a_search_hit_in_the_diagram_on_the_stage_shows_its_source_at_once(cx: &mut TestAppContext) {
+    let dir = folder(&[("pipeline.mmd", FLOWCHART_SOURCE)]);
+    let store = tempfile::tempdir().unwrap();
+    let session = viewer::Session {
+        search_dir: Some(store.path().to_owned()),
+        ..Default::default()
+    };
+    let folders = Launch::Folders(vec![dir.path().to_owned()]);
+    let (handle, view) = crate::open_app_with_session(cx, folders, session);
+    let file = node(cx, &view, "pipeline.mmd");
+    click(cx, handle, row(file));
+    settle(cx, handle);
+    press(cx, handle, "secondary-k");
+    crate::type_stage_search(cx, handle, "Cache");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("search-hit", 0_usize), cx);
+        window.render_frame(cx);
+    })
+    .expect("draw between the click and the read");
+    cx.run_until_parked();
+    let shows_source = cx.update_window(handle, |_, window, _| {
+        window.try_find("stage-code").is_some() && window.try_find("stage-mermaid").is_none()
+    });
+    assert!(shows_source.expect("look without drawing"));
+}
+
+#[gpui_kit::test]
 fn going_back_to_the_diagram_closes_the_find_bar(cx: &mut TestAppContext) {
     let dir = folder(&[("pipeline.mmd", FLOWCHART_SOURCE)]);
     let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));

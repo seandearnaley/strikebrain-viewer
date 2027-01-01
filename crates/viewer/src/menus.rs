@@ -12,7 +12,7 @@
 //! and a menu shortcut of Space would take the key from the filter input.
 
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
-use gpui_kit::{App, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Window};
+use gpui_kit::{App, Global, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Window};
 
 use crate::keys::{
     About, AddFolder, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates,
@@ -73,16 +73,23 @@ pub(crate) struct MenuBar {
     pub(crate) panels: MenuPanels,
     /// Whether Check Automatically is checked.
     pub(crate) check_updates: bool,
-    /// Which appearance option is checked in the Appearance submenu.
-    pub(crate) appearance: Appearance,
     pub(crate) staged_check: Option<bool>,
 }
+
+impl Global for MenuBar {}
 
 /// Sets the menu bar as `bar` says: Show Ignored checked while ignored
 /// files show, Show Sidebar in place of Hide Sidebar while the explorer is
 /// hidden, and Check Automatically checked while updates are checked for
 /// automatically.
-pub(crate) fn install(bar: MenuBar, cx: &App) {
+pub(crate) fn install(bar: MenuBar, cx: &mut App) {
+    cx.set_global(bar);
+    reinstall(cx);
+}
+
+/// Sets the menu bar again, for shortcuts or an appearance that changed.
+pub(crate) fn reinstall(cx: &mut App) {
+    let bar: MenuBar = cx.try_global().copied().unwrap_or_default();
     cx.set_menus([
         Menu::new(APP_NAME).items([
             MenuItem::action(format!("About {APP_NAME}"), About),
@@ -127,7 +134,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
             MenuItem::action("Find in File…", FindInFile),
             MenuItem::action("Filter Sidebar…", FocusSidebarFilter),
         ]),
-        view_menu(bar),
+        view_menu(bar, Appearance::current(cx)),
         Menu::new("Go").items([
             MenuItem::action("Back", GoBack),
             MenuItem::action("Forward", GoForward),
@@ -139,7 +146,7 @@ pub(crate) fn install(bar: MenuBar, cx: &App) {
     ]);
 }
 
-fn view_menu(bar: MenuBar) -> Menu {
+fn view_menu(bar: MenuBar, appearance: Appearance) -> Menu {
     Menu::new("View").items([
         MenuItem::action(
             if bar.explorer_hidden {
@@ -177,16 +184,11 @@ fn view_menu(bar: MenuBar) -> Menu {
         MenuItem::action("As Atlas", FolderAtlasView)
             .checked(bar.folder_layout == crate::FolderLayout::Atlas),
         MenuItem::separator(),
-        MenuItem::submenu(
-            Menu::new("Appearance").items([
-                MenuItem::action("System", AppearanceSystem)
-                    .checked(bar.appearance == Appearance::System),
-                MenuItem::action("Light", AppearanceLight)
-                    .checked(bar.appearance == Appearance::Light),
-                MenuItem::action("Dark", AppearanceDark)
-                    .checked(bar.appearance == Appearance::Dark),
-            ]),
-        ),
+        MenuItem::submenu(Menu::new("Appearance").items([
+            MenuItem::action("System", AppearanceSystem).checked(appearance == Appearance::System),
+            MenuItem::action("Light", AppearanceLight).checked(appearance == Appearance::Light),
+            MenuItem::action("Dark", AppearanceDark).checked(appearance == Appearance::Dark),
+        ])),
         MenuItem::separator(),
         MenuItem::action("Keyboard Shortcuts…", OpenKeyboardShortcuts),
         MenuItem::action("MCP Server…", OpenMcpControlCenter),

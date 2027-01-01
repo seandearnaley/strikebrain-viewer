@@ -67,11 +67,8 @@ fn quick_open_navigates_to_workspace_files_and_switches_modes(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn sub_prompt_changes_appearance_and_escape_unwinds_cleanly(cx: &mut TestAppContext) {
     let dir = folder(&[("a.txt", "a")]);
-    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
-    assert_eq!(
-        cx.update(|cx| view.read(cx).appearance()),
-        Appearance::System
-    );
+    let (handle, _) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    assert_eq!(cx.update(|cx| Appearance::current(cx)), Appearance::System);
 
     dispatch(cx, handle, OpenCommandPalette);
     assert!(has_element(cx, handle, "command-palette"));
@@ -94,7 +91,7 @@ fn sub_prompt_changes_appearance_and_escape_unwinds_cleanly(cx: &mut TestAppCont
     type_in_window(cx, handle, "Dark");
     press(cx, handle, "enter");
     assert!(!has_element(cx, handle, "command-palette"));
-    assert_eq!(cx.update(|cx| view.read(cx).appearance()), Appearance::Dark);
+    assert_eq!(cx.update(|cx| Appearance::current(cx)), Appearance::Dark);
 }
 
 #[gpui_kit::test]

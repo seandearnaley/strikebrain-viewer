@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use crate::explorer_panel::grouped;
 
 use super::{
-    FileOpError, TrashBackend, display_name, is_case_only_same_entry, map_io_error, move_path,
-    path_exists_no_follow, trash_entries,
+    FileOpError, TrashBackend, display_name, map_io_error, move_path, path_exists_no_follow,
+    rename_collides, trash_entries,
 };
 
 const MAX_UNDO_DEPTH: usize = 24;
@@ -295,15 +295,15 @@ pub(super) fn put_back(entry: &TrashedEntry) -> Result<(), FileOpError> {
 }
 
 fn undo_renamed(from: PathBuf, to: PathBuf) -> Result<UndoOutcome, Box<UndoFailure>> {
-    let Ok(to_meta) = fs::symlink_metadata(&to) else {
+    if !path_exists_no_follow(&to) {
         return Err(Box::new(UndoFailure {
             error: FileOpError::NotFound(to),
             affected_paths: Vec::new(),
             focus_path: None,
             remaining: None,
         }));
-    };
-    if path_exists_no_follow(&from) && !is_case_only_same_entry(&to, &to_meta, &from) {
+    }
+    if rename_collides(&to, &from) {
         return Err(Box::new(UndoFailure {
             error: FileOpError::AlreadyExists(from.clone()),
             affected_paths: Vec::new(),

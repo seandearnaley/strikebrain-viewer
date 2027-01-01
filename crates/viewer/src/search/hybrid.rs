@@ -105,7 +105,7 @@ fn match_filename_metadata(
             if size == 0 {
                 size = meta.len();
             }
-            modified = fts::file_stamp(&meta);
+            modified = index::file_stamp(&meta);
         }
         if !options.matches_metadata(size, modified, now) {
             return None;
@@ -131,8 +131,7 @@ fn rank_filenames(
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
-    // Match Tree::lower_name's per-character lowercase mapping.
-    let needle: String = trimmed.chars().flat_map(char::to_lowercase).collect();
+    let needle = explorer::lowercase(trimmed);
     let tokens: Vec<&str> = needle
         .split(|c: char| c.is_whitespace() || c == '/' || c == '\\')
         .filter(|s| !s.is_empty())
@@ -147,8 +146,7 @@ fn rank_filenames(
         (1_u64 << tokens.len()) - 1
     };
 
-    let has_meta_filter = query.options.has_metadata_filters();
-    let now_ns = has_meta_filter.then(unix_now_ns);
+    let now_ns = query.options.has_metadata_filters().then(unix_now_ns);
     let excluded = store.and_then(|dir| explorer::canonical(dir).ok());
     let ranges = scope_ranges(tree, scope);
     let mut hits = Vec::new();
@@ -224,9 +222,6 @@ fn rank_filenames(
 
     trim_candidates(&mut hits, limit);
     hits.sort_unstable_by(filename_order);
-    if !has_meta_filter && hits.len() <= 32 {
-        fill_metadata(&mut hits, cancel);
-    }
     hits
 }
 
@@ -268,16 +263,27 @@ fn trim_candidates(hits: &mut Vec<FilenameHit>, limit: usize) {
     }
 }
 
-fn fill_metadata(hits: &mut [FilenameHit], cancel: &AtomicBool) {
-    for item in hits {
-        if cancel.load(AtomicOrdering::Relaxed) {
+/// Dates the files of `shown` found by name alone, in `filenames` too for the next
+/// ranking. Each is a read from what may be a slow share, so `stopped` is asked first.
+fn date_shown(shown: &mut [Hit], filenames: &mut [FilenameHit], stopped: impl Fn() -> bool) {
+    let mut kept: HashMap<&Path, (&mut u64, &mut i64)> = filenames
+        .iter_mut()
+        .map(|FilenameHit { hit, .. }| (hit.path.as_path(), (&mut hit.size, &mut hit.modified)))
+        .collect();
+    for hit in shown.iter_mut().filter(|hit| hit.modified == 0) {
+        if stopped() {
             return;
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&item.hit.path) {
-            if item.hit.size == 0 {
-                item.hit.size = meta.len();
-            }
-            item.hit.modified = fts::file_stamp(&meta);
+        let Ok(meta) = std::fs::symlink_metadata(&hit.path) else {
+            continue;
+        };
+        if hit.size == 0 {
+            hit.size = meta.len();
+        }
+        hit.modified = index::file_stamp(&meta);
+        if let Some((size, modified)) = kept.get_mut(hit.path.as_path()) {
+            **size = hit.size;
+            **modified = hit.modified;
         }
     }
 }
@@ -587,8 +593,6 @@ pub(crate) fn query_fts_with_memory(
     })
 }
 
-/// Executes Phase 1 lexical search (in-memory filename/path + multi-root FTS5)
-/// fused via RRF. Works immediately even when no semantic model is downloaded.
 #[cfg(test)]
 pub(crate) fn phase1_lexical(
     store: Option<&Path>,
@@ -600,7 +604,7 @@ pub(crate) fn phase1_lexical(
 ) -> Result<(Vec<FilenameHit>, Vec<FtsHit>, Vec<Hit>)> {
     let mut memory = fts::MemoryFts::new();
     let cancel = AtomicBool::new(false);
-    phase1_lexical_live(
+    let mut signals = lexical_signals(
         store,
         profile,
         roots,
@@ -609,20 +613,36 @@ pub(crate) fn phase1_lexical(
         query,
         &mut memory,
         &cancel,
-    )
-    .map(|p| (p.filenames, p.fts_hits, p.hits))
+    )?;
+    let (hits, _) = signals.fuse_dated(query, &cancel);
+    Ok((signals.filenames, signals.fts_hits, hits))
 }
 
 pub(crate) struct Phase1Lexical {
-    pub filenames: Vec<FilenameHit>,
-    pub fts_hits: Vec<FtsHit>,
     pub hits: Vec<Hit>,
     pub capped: bool,
     pub unscanned_images: usize,
 }
 
-/// Executes Phase 1 lexical search using a reusable in-memory FTS5 cache for
-/// roots without an on-disk SQLite FTS5 table yet.
+#[derive(Default)]
+struct LexicalSignals {
+    filenames: Vec<FilenameHit>,
+    fts_hits: Vec<FtsHit>,
+    unscanned_images: usize,
+}
+
+impl LexicalSignals {
+    fn fuse_dated(&mut self, query: &Query, cancel: &AtomicBool) -> (Vec<Hit>, bool) {
+        let limit = query.options.limit.count();
+        let (mut hits, capped) = fuse_rrf_capped(&self.filenames, &self.fts_hits, &[], limit);
+        date_shown(&mut hits, &mut self.filenames, || {
+            cancel.load(AtomicOrdering::Relaxed)
+        });
+        (hits, capped)
+    }
+}
+
+/// Searches by name and text alone, for when there is no model.
 #[expect(
     clippy::too_many_arguments,
     reason = "Phase 1 lexical execution threads store, active model profile, scope, tree, query, and FTS cache"
@@ -637,22 +657,41 @@ pub(crate) fn phase1_lexical_live(
     memory_fts: &mut fts::MemoryFts,
     cancel: &AtomicBool,
 ) -> Result<Phase1Lexical> {
+    let mut signals = lexical_signals(
+        store, profile, roots, scope, tree, query, memory_fts, cancel,
+    )?;
+    let (hits, capped) = signals.fuse_dated(query, cancel);
+    Ok(Phase1Lexical {
+        hits,
+        capped,
+        unscanned_images: signals.unscanned_images,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lexical signals need the store, profile, scope, tree, query, and FTS cache"
+)]
+fn lexical_signals(
+    store: Option<&Path>,
+    profile: ModelProfile,
+    roots: &[PathBuf],
+    scope: &SearchScope,
+    tree: Option<&Tree>,
+    query: &Query,
+    memory_fts: &mut fts::MemoryFts,
+    cancel: &AtomicBool,
+) -> Result<LexicalSignals> {
     if !query.options.mode.includes_lexical() {
-        return Ok(Phase1Lexical {
-            filenames: Vec::new(),
-            fts_hits: Vec::new(),
-            hits: Vec::new(),
-            capped: false,
-            unscanned_images: 0,
-        });
+        return Ok(LexicalSignals::default());
     }
     let limit = query.options.limit.count();
     let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
     let scopes = resolve_scopes(roots, scope);
-    let filenames = tree.map_or_default(|t| {
+    let mut filenames = tree.map_or_default(|t| {
         rank_filenames(t, scope, query, signal_depth, store, memory_fts, cancel)
     });
-    let fts_hits = query_fts_with_memory(
+    let mut fts_hits = query_fts_with_memory(
         store,
         profile,
         &scopes,
@@ -662,17 +701,17 @@ pub(crate) fn phase1_lexical_live(
         Some(memory_fts),
         cancel,
     )?;
+    let excluded = query.excluded_paths();
+    filenames.retain(|item| !excluded.contains(&item.hit.path));
+    fts_hits.retain(|item| !excluded.contains(&item.hit.path));
     let unscanned_images = if MediaKind::Image.matches_filter(query.kind) {
         memory_fts.skipped_images(&scopes)
     } else {
         0
     };
-    let (hits, capped) = fuse_rrf_capped(&filenames, &fts_hits, &[], limit);
-    Ok(Phase1Lexical {
+    Ok(LexicalSignals {
         filenames,
         fts_hits,
-        hits,
-        capped,
         unscanned_images,
     })
 }
@@ -756,56 +795,18 @@ pub(crate) fn find_similar_cached(
     let limit = query.options.limit.count();
     let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
     let scopes = resolve_scopes(roots, scope);
-    let (filenames, fts_hits) = if query.options.mode.includes_lexical() {
-        let mut filenames = tree.map_or_default(|t| {
-            rank_filenames(t, scope, query, signal_depth, store, memory_fts, cancel)
-        });
-        filenames.retain(|item| !excluded.contains(&item.hit.path));
-        let mut fts_hits = query_fts_with_memory(
-            store,
-            profile,
-            &scopes,
-            tree,
-            query,
-            signal_depth,
-            Some(memory_fts),
-            cancel,
-        )?;
-        fts_hits.retain(|item| !excluded.contains(&item.hit.path));
-        (filenames, fts_hits)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-
-    let unscanned_images =
-        if query.options.mode.includes_lexical() && MediaKind::Image.matches_filter(query.kind) {
-            memory_fts.skipped_images(&scopes)
-        } else {
-            0
-        };
+    let LexicalSignals {
+        mut filenames,
+        fts_hits,
+        unscanned_images,
+    } = lexical_signals(
+        store, profile, roots, scope, tree, query, memory_fts, cancel,
+    )?;
     let (similar, indexed, query_vector) = if let Some(store) = store {
         let vec_store = MultiRootVectors::load(store, profile, scopes)?;
         let indexed = vec_store.indexed_count(query.kind);
-        let mut positives = Vec::new();
-        let mut negatives = Vec::new();
-        for seed in &query.seeds {
-            let Some(seed_path) = seed.target.file_path() else {
-                continue;
-            };
-            let vecs = vec_store.vectors_for(seed_path).or_else(|| {
-                roots.iter().find_map(|root| {
-                    index::read_file_vectors(store, profile, root, seed_path)
-                        .ok()
-                        .flatten()
-                })
-            });
-            if let Some(v) = vecs {
-                match seed.polarity {
-                    SeedPolarity::Positive => positives.push(v),
-                    SeedPolarity::Negative => negatives.push(v),
-                }
-            }
-        }
+        let (positives, negatives) =
+            collect_seed_vectors(store, profile, roots, &vec_store, &query.seeds);
         let hits = score_seed_algebra(
             &vec_store,
             &positives,
@@ -821,7 +822,11 @@ pub(crate) fn find_similar_cached(
     } else {
         (Vec::new(), 0, None)
     };
-    let (fused, capped) = fuse_rrf_with_similar_capped(&filenames, &fts_hits, &[], &similar, limit);
+    let (mut fused, capped) =
+        fuse_rrf_with_similar_capped(&filenames, &fts_hits, &[], &similar, limit);
+    date_shown(&mut fused, &mut filenames, || {
+        cancel.load(AtomicOrdering::Relaxed)
+    });
     Ok(Results {
         query: query.clone(),
         hits: fused,
@@ -1544,12 +1549,11 @@ impl HybridSession {
         let excluded = query.excluded_paths();
         let limit = query.options.limit.count();
         let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
-        let Phase1Lexical {
+        let LexicalSignals {
             mut filenames,
-            mut fts_hits,
+            fts_hits,
             unscanned_images,
-            ..
-        } = phase1_lexical_live(
+        } = lexical_signals(
             self.store.as_deref(),
             self.settings.profile,
             &self.roots,
@@ -1562,8 +1566,6 @@ impl HybridSession {
         if self.is_superseded(cancel, started_epoch) {
             return Ok(());
         }
-        filenames.retain(|item| !excluded.contains(&item.hit.path));
-        fts_hits.retain(|item| !excluded.contains(&item.hit.path));
 
         self.ensure_vectors_loaded()?;
         let mut positives = Vec::new();
@@ -1589,13 +1591,16 @@ impl HybridSession {
         let query_vector = algebra_query_vector(&positives, &negatives, self.text_vector(query));
         let (indexed, similar_hits, text_semantic) =
             self.score_similar_signals(query, &positives, &negatives, &excluded, signal_depth);
-        let (fused, capped) = fuse_rrf_with_similar_capped(
+        let (mut fused, capped) = fuse_rrf_with_similar_capped(
             &filenames,
             &fts_hits,
             &text_semantic,
             &similar_hits,
             limit,
         );
+        date_shown(&mut fused, &mut filenames, || {
+            self.is_superseded(cancel, started_epoch)
+        });
         if self.is_superseded(cancel, started_epoch) {
             return Ok(());
         }
@@ -1703,7 +1708,7 @@ impl HybridSession {
             .map_or(0, |v| v.indexed_count(query.kind));
 
         // Phase 1a: Instant in-memory filename/path hits (zero FTS/SMB stall).
-        let filenames = if query.options.mode.includes_lexical() {
+        let mut filenames = if query.options.mode.includes_lexical() {
             self.tree.as_deref().map_or_default(|t| {
                 rank_filenames(
                     t,
@@ -1751,6 +1756,10 @@ impl HybridSession {
         } else {
             Vec::new()
         };
+        let (mut hits, capped) = fuse_rrf_capped(&filenames, &fts_hits, &[], limit);
+        date_shown(&mut hits, &mut filenames, || {
+            self.is_superseded(cancel, started_epoch)
+        });
         if self.is_superseded(cancel, started_epoch) {
             return Ok(false);
         }
@@ -1760,7 +1769,6 @@ impl HybridSession {
         } else {
             0
         };
-        let (hits, capped) = fuse_rrf_capped(&filenames, &fts_hits, &[], limit);
         let phase1_results = Results {
             query: query.clone(),
             hits,
@@ -1812,6 +1820,12 @@ impl HybridSession {
         Ok(None)
     }
 
+    fn date_shown(&mut self, shown: &mut [Hit], stopped: impl Fn(&Self) -> bool) {
+        let mut filenames = std::mem::take(&mut self.last_filenames);
+        date_shown(shown, &mut filenames, || stopped(self));
+        self.last_filenames = filenames;
+    }
+
     fn fuse_with_lexical(&self, query: &Query, mut semantic: Vec<Hit>) -> (Vec<Hit>, bool) {
         let limit = query.options.limit.count();
         if query.options.mode.includes_lexical() {
@@ -1841,13 +1855,7 @@ impl HybridSession {
         if self.lease.is_none() {
             self.lease = Some(pack::lease(&store)?);
         }
-        if self.vectors.is_none() {
-            self.vectors = Some(MultiRootVectors::load(
-                &store,
-                self.settings.profile,
-                self.scopes.clone(),
-            )?);
-        }
+        self.ensure_vectors_loaded()?;
         if self.is_superseded(cancel, started_epoch) {
             return Ok(());
         }
@@ -1859,10 +1867,14 @@ impl HybridSession {
         let text_vector = self.text_vector(query);
         let semantic_hits = text_vector.map_or_default(|vector| vec_store.rank_text(vector, query));
         let semantic = semantic_hits.len();
-        let (fused, capped) = self.fuse_with_lexical(query, semantic_hits);
+        let (mut fused, capped) = self.fuse_with_lexical(query, semantic_hits);
         let indexed = vec_store.indexed_count(query.kind);
         let entries_len = vec_store.len();
         let query_vector = text_vector.map(Arc::from);
+        self.date_shown(&mut fused, |it| it.is_superseded(cancel, started_epoch));
+        if self.is_superseded(cancel, started_epoch) {
+            return Ok(());
+        }
         let unscanned_images = if query.options.mode.includes_lexical()
             && !query.text.trim().is_empty()
             && MediaKind::Image.matches_filter(query.kind)
@@ -1900,7 +1912,12 @@ impl HybridSession {
 
     /// Re-scores the active query silently in RAM after background indexing
     /// commits new vectors, publishing only when ranked hits or index count change.
-    fn refresh_from_committed(&mut self, query: &Query, publish: &mut impl FnMut(Results)) {
+    fn refresh_from_committed(
+        &mut self,
+        query: &Query,
+        cancel: &AtomicBool,
+        publish: &mut impl FnMut(Results),
+    ) {
         self.pending_commit_refresh = false;
         self.last_commit_refresh = Instant::now();
         if query.is_empty() || (!query.options.mode.includes_semantic() && !query.has_seeds()) {
@@ -1912,7 +1929,7 @@ impl HybridSession {
         let limit = query.options.limit.count();
         let signal_depth = limit.saturating_add(1).max(SIGNAL_LIMIT);
         let indexed = vec_store.indexed_count(query.kind);
-        let (fused, capped, query_vector) = if query.has_seeds() {
+        let (mut fused, capped, query_vector) = if query.has_seeds() {
             let (positives, negatives) = self.resolve_cached_seeds(query);
             if positives.is_empty() && negatives.is_empty() {
                 return;
@@ -1938,6 +1955,11 @@ impl HybridSession {
         };
         let signature = (indexed, fused.iter().map(|h| h.path.clone()).collect());
         if signature == self.last_published_signature {
+            return;
+        }
+        let epoch = self.current_epoch();
+        self.date_shown(&mut fused, |it| it.is_superseded(cancel, epoch));
+        if self.is_superseded(cancel, epoch) {
             return;
         }
         let unscanned_images = if query.options.mode.includes_lexical()
@@ -2079,7 +2101,7 @@ impl HybridSession {
                     match commands.recv_timeout(wait) {
                         Ok(command) => command,
                         Err(RecvTimeoutError::Timeout) => {
-                            self.refresh_from_committed(&query, publish);
+                            self.refresh_from_committed(&query, cancel, publish);
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -2093,7 +2115,9 @@ impl HybridSession {
                 match self.apply_commands(command, commands, &mut query)? {
                     CommandOutcome::RunQuery(next) => break next.immediate,
                     _ if self.awaits_encoding(&query) => break true,
-                    CommandOutcome::SilentRefresh => self.refresh_from_committed(&query, publish),
+                    CommandOutcome::SilentRefresh => {
+                        self.refresh_from_committed(&query, cancel, publish);
+                    }
                     CommandOutcome::Flushed | CommandOutcome::Idle => {}
                 }
             };
@@ -2516,51 +2540,138 @@ mod tests {
     }
 
     #[test]
-    fn filename_only_results_carry_modification_times_for_newest_sort() {
+    fn a_filename_is_found_however_its_accents_are_stored() {
+        let names = ["ren\u{e9}.txt", "rene\u{301}.md"];
+        let tree = Tree::from_paths(&names).unwrap();
+        for text in ["ren\u{e9}", "rene\u{301}"] {
+            let query = Query {
+                text: text.into(),
+                ..Query::default()
+            };
+            let hits = rank_filenames(
+                &tree,
+                &SearchScope::AllFolders,
+                &query,
+                LIMIT,
+                None,
+                &mut fts::MemoryFts::new(),
+                &false.into(),
+            );
+            assert_eq!(hits.len(), 2, "{text:?}");
+            assert!(hits.iter().all(|hit| hit.exact_basename), "{text:?}");
+        }
+    }
+
+    fn photos_an_hour_apart(count: usize) -> (tempfile::TempDir, PathBuf, Tree) {
         let tmp = tempfile::tempdir().unwrap();
         let root = explorer::canonical(tmp.path()).unwrap();
-        let older = root.join("photo-alpha.png");
-        let newer = root.join("photo-zeta.png");
-        std::fs::write(&older, b"a").unwrap();
-        std::fs::write(&newer, b"b").unwrap();
-
-        let base = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(&older)
-            .unwrap()
-            .set_modified(base)
-            .unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&newer)
-            .unwrap()
-            .set_modified(base + Duration::from_secs(3600))
-            .unwrap();
-
+        let first = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for ix in 0..count {
+            let file = std::fs::File::create(root.join(format!("photo-{ix:03}.png"))).unwrap();
+            let hours = u32::try_from(ix).unwrap();
+            file.set_modified(first + Duration::from_secs(3600) * hours)
+                .unwrap();
+        }
         let tree = explorer::scan(&root, explorer::ScanOptions::default(), &false.into()).unwrap();
-        let query = Query {
+        (tmp, root, tree)
+    }
+
+    fn photo_query(limit: super::super::results::ResultLimit) -> Query {
+        Query {
             text: "photo".into(),
             kind: KindFilter::Images,
+            options: SearchOptions {
+                limit,
+                ..SearchOptions::default()
+            },
             ..Query::default()
-        };
-        let hits: Vec<Hit> = rank_filenames(
+        }
+    }
+
+    fn assert_newest_first(hits: &[Hit], root: &Path, count: usize) {
+        let sorted = super::super::results::Order::Newest.sorted(hits);
+        let names: Vec<_> = sorted.iter().map(|hit| hit.path.clone()).collect();
+        let newest_first: Vec<_> = (0..count)
+            .rev()
+            .map(|ix| root.join(format!("photo-{ix:03}.png")))
+            .collect();
+        assert_eq!(names, newest_first);
+    }
+
+    #[test]
+    fn files_found_by_name_alone_sort_by_newest_however_many_there_are() {
+        let (_tmp, root, tree) = photos_an_hour_apart(60);
+        let query = photo_query(super::super::results::ResultLimit::Top100);
+        let (_, _, hits) = phase1_lexical(
+            None,
+            ModelProfile::BalancedQ8,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &query,
+        )
+        .unwrap();
+        assert_newest_first(&hits, &root, 60);
+
+        let mut published = Vec::new();
+        let (_, commands) = std::sync::mpsc::channel();
+        run_hybrid(
+            HybridRequest {
+                store: None,
+                settings: SearchSettings::default(),
+                roots: vec![root.clone()],
+                scope: SearchScope::AllFolders,
+                tree: Some(Arc::new(tree)),
+                query,
+                epoch: None,
+            },
+            &Arc::default(),
+            &commands,
+            |results| published.push(results),
+        )
+        .unwrap();
+        assert_newest_first(&published.last().unwrap().hits, &root, 60);
+    }
+
+    #[test]
+    fn a_search_that_is_stopped_reads_no_more_dates() {
+        let (_tmp, root, tree) = photos_an_hour_apart(40);
+        let mut filenames = rank_filenames(
             &tree,
             &SearchScope::AllFolders,
-            &query,
+            &photo_query(super::super::results::ResultLimit::Top50),
             LIMIT,
             None,
             &mut fts::MemoryFts::new(),
             &false.into(),
+        );
+        let (mut hits, _) = fuse_rrf_capped(&filenames, &[], &[], LIMIT);
+        assert_eq!(hits.len(), 40);
+        let asked = std::cell::Cell::new(0);
+        date_shown(&mut hits, &mut filenames, || {
+            asked.replace(asked.get() + 1) == 3
+        });
+        assert_eq!(hits.iter().filter(|hit| hit.modified > 0).count(), 3);
+        assert_eq!(asked.get(), 4);
+        assert_eq!(hits[0].path, root.join("photo-000.png"));
+    }
+
+    #[test]
+    fn only_the_files_shown_are_read_for_their_dates() {
+        let (_tmp, root, tree) = photos_an_hour_apart(60);
+        let (filenames, _, hits) = phase1_lexical(
+            None,
+            ModelProfile::BalancedQ8,
+            std::slice::from_ref(&root),
+            &SearchScope::AllFolders,
+            Some(&tree),
+            &photo_query(super::super::results::ResultLimit::Top50),
         )
-        .into_iter()
-        .map(|h| h.hit)
-        .collect();
-        let sorted = super::super::results::Order::Newest.sorted(&hits);
-        assert_eq!(sorted.len(), 2);
-        assert_eq!(sorted[0].path, newer);
-        assert_eq!(sorted[1].path, older);
-        assert!(sorted[0].modified > sorted[1].modified);
+        .unwrap();
+        assert!(hits.iter().all(|hit| hit.modified > 0));
+        let dated = |item: &&FilenameHit| item.hit.modified > 0;
+        assert_eq!(filenames.iter().filter(dated).count(), 50);
+        assert_eq!(filenames.len(), 60);
     }
 
     #[test]
@@ -2764,7 +2875,7 @@ mod tests {
             for (name, kind, filter, token) in cases {
                 let path = root.join(name);
                 let mut query = |text: &str, kind| {
-                    phase1_lexical_live(
+                    lexical_signals(
                         Some(store.path()),
                         profile,
                         std::slice::from_ref(&root),
@@ -2787,7 +2898,8 @@ mod tests {
                         .any(|n| n.hit.path == path && n.hit.kind == kind),
                     "{name}"
                 );
-                assert!(query(name, KindFilter::Text).hits.is_empty());
+                let as_text = query(name, KindFilter::Text);
+                assert!(as_text.filenames.is_empty() && as_text.fts_hits.is_empty());
                 let unfiltered = query(name, KindFilter::All).filenames;
                 let fused = fuse_rrf(&unfiltered, &[], &vectors, LIMIT);
                 let hit = fused.iter().find(|h| h.path == path).unwrap();

@@ -16,8 +16,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, TestSupportExt as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, KeyBinding, ParentElement as _, Render, SharedString, Styled as _, Task,
+    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use serde_json::{Value, json};
 
@@ -25,6 +25,7 @@ use super::frecency::FrecencyState;
 use super::keymap::KeymapState;
 use super::matcher::{SearchQuery, fuzzy_match, rank_commands};
 use super::registry::{CommandCategory, CommandPaletteVisibility, CommandRegistry, CommandSpec};
+use crate::keys;
 use crate::state::AppState;
 use crate::theme::TABULAR_FIGURES;
 
@@ -46,12 +47,13 @@ pub(crate) struct InvocationContextSnapshot {
     pub(crate) shortcuts_by_action: HashMap<&'static str, String>,
     pub(crate) has_folders: bool,
     pub(crate) has_current: bool,
+    pub(crate) has_media: bool,
     pub(crate) selected_count: usize,
     pub(crate) active_folder_layout: Option<crate::FolderLayout>,
 }
 
 impl InvocationContextSnapshot {
-    pub(crate) fn capture(state: &AppState, window: &Window, cx: &App) -> Self {
+    pub(crate) fn capture(state: &AppState, has_media: bool, window: &Window, cx: &App) -> Self {
         let origin_focus = window.focused(cx);
         let available_actions: HashSet<&'static str> = window
             .available_actions(cx)
@@ -61,26 +63,13 @@ impl InvocationContextSnapshot {
         let mut shortcuts_by_action = HashMap::new();
         for spec in CommandRegistry::global().all() {
             if let Some(action) = spec.build_gpui_action() {
-                let binding = origin_focus
+                let bound = |found: Vec<KeyBinding>| found.first().map(keys::shown);
+                let key = origin_focus
                     .as_ref()
-                    .and_then(|fh| window.highest_precedence_binding_for_action_in(&*action, fh))
-                    .or_else(|| window.highest_precedence_binding_for_action(&*action));
-                if let Some(binding) = binding
-                    && !binding.keystrokes().is_empty()
-                {
-                    let formatted = binding
-                        .keystrokes()
-                        .iter()
-                        .map(|k| {
-                            Kbd::format(&gpui_kit::Keystroke {
-                                modifiers: *k.modifiers(),
-                                key: k.key().into(),
-                                key_char: None,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    shortcuts_by_action.insert(action.name(), formatted);
+                    .and_then(|focus| bound(window.bindings_for_action_in(&*action, focus)))
+                    .or_else(|| bound(window.bindings_for_action(&*action)));
+                if let Some(key) = key {
+                    shortcuts_by_action.insert(action.name(), key);
                 }
             }
         }
@@ -92,6 +81,7 @@ impl InvocationContextSnapshot {
             shortcuts_by_action,
             has_folders: !state.is_empty(),
             has_current: state.current().is_some(),
+            has_media,
             selected_count: state.selected_count(),
             active_folder_layout,
         }
@@ -130,6 +120,7 @@ impl InvocationContextSnapshot {
                 self.active_folder_layout == Some(crate::FolderLayout::Storage)
             }
             "search.find_similar" => self.has_current,
+            "media.seek" | "media.stop" => self.has_media,
             _ => true,
         }
     }
@@ -556,12 +547,12 @@ impl CommandPaletteView {
                     self.open_sub_prompt(spec.id, window, cx);
                     return;
                 }
-                FrecencyState::record_global(spec.id, cx);
                 window.close_dialog(cx);
                 if let Some(focus) = origin_focus {
                     window.focus(&focus, cx);
                 }
                 if let Some(action) = spec.build_gpui_action() {
+                    FrecencyState::record_global(spec.id, cx);
                     window.dispatch_action(action, cx);
                 } else if spec.id == "search.find_similar" {
                     let staged = self
@@ -615,7 +606,6 @@ impl CommandPaletteView {
                     return;
                 };
                 let target_command = choice.command_override.unwrap_or(sub.command_id);
-                FrecencyState::record_global(target_command, cx);
                 window.close_dialog(cx);
                 if let Some(focus) = origin_focus {
                     window.focus(&focus, cx);
@@ -628,7 +618,6 @@ impl CommandPaletteView {
                 text,
             } => {
                 self.sub_prompt = None;
-                FrecencyState::record_global(command_id, cx);
                 window.close_dialog(cx);
                 if let Some(focus) = origin_focus {
                     window.focus(&focus, cx);
@@ -1547,6 +1536,7 @@ fn search_tree_quick_open(
 
 pub(crate) fn open(
     state: Entity<AppState>,
+    has_media: bool,
     mode: PaletteMode,
     initial_query: Option<String>,
     execute: impl Fn(&'static str, Value, &mut Window, &mut App) + 'static,
@@ -1556,7 +1546,7 @@ pub(crate) fn open(
     if window.has_active_dialog(cx) {
         return;
     }
-    let snapshot = InvocationContextSnapshot::capture(state.read(cx), window, cx);
+    let snapshot = InvocationContextSnapshot::capture(state.read(cx), has_media, window, cx);
     let execute: ExecuteFn = Rc::new(execute);
     let body = cx.new(|cx| {
         CommandPaletteView::new(
@@ -1590,17 +1580,105 @@ mod tests {
     use std::time::Duration;
 
     use explorer::Tree;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::{Action as _, AppContext as _, TestAppContext};
+    use serde_json::json;
 
     use super::{
-        PaletteEntry, is_palette_executable, parse_compass_axes_input, search_tree_quick_open,
-        supports_sub_prompt,
+        InvocationContextSnapshot, PaletteEntry, is_palette_executable, parse_compass_axes_input,
+        search_tree_quick_open, supports_sub_prompt,
     };
     use crate::FolderLayout;
+    use crate::commands::frecency::FrecencyState;
+    use crate::commands::keymap::KeymapState;
     use crate::commands::registry::CommandRegistry;
-    use crate::keys::OpenCommandPalette;
+    use crate::keys::{OpenCommandPalette, OpenSearch};
     use crate::testing::{Indexed, along};
+
+    fn open_palette(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(OpenCommandPalette), cx);
+        })
+        .expect("open palette");
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_command_with_two_keys_shows_the_one_the_menu_and_the_shortcuts_show(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let (handle, view) = crate::testing::open_app(cx, root, crate::Session::default());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let state = view.read(cx).state().read(cx);
+            let shown = InvocationContextSnapshot::capture(state, false, window, cx);
+            let search = shown.shortcuts_by_action.get(OpenSearch.name());
+            let first = KeymapState::format_for_platform("secondary-k");
+            assert_eq!(search, Some(&first));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn one_use_from_the_palette_counts_once(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[("alpha.txt", along(0, 1, 1.0))]);
+        let (handle, _view) = indexed.open(cx, FolderLayout::Gallery);
+        for (steps, id) in [
+            (&["Toggle Sidebar"][..], "view.toggle_sidebar"),
+            (
+                &["Pause or Resume Automatic Indexing"],
+                "index.toggle_pause",
+            ),
+            (&["Set Appearance", "Dark"], "view.set_appearance"),
+        ] {
+            open_palette(cx, handle);
+            for step in steps {
+                type_and_confirm(cx, handle, step);
+            }
+            let score = cx.update(|cx| cx.global::<FrecencyState>().scores()[id]);
+            assert!((9.0..=10.0).contains(&score), "{id} scored {score}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_palette_command_that_fails_says_why(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[("alpha.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+        let gone = indexed.root.join("gone.txt");
+        for (id, params) in [
+            ("media.seek", json!({ "timestamp_ms": 5 })),
+            ("search.query", json!({})),
+            ("inspector.get_metadata", json!({ "path": gone })),
+        ] {
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    app.execute_palette_command(id, params, window, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                assert_eq!(window.notifications(cx).len(), 1, "{id}");
+                window.clear_notifications(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stop_playback_is_unavailable_while_nothing_plays(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[("alpha.txt", along(0, 1, 1.0))]);
+        let (handle, _view) = indexed.open(cx, FolderLayout::Gallery);
+        open_palette(cx, handle);
+        type_and_confirm(cx, handle, "Stop Media Playback");
+        let ran = cx.update(|cx| cx.global::<FrecencyState>().scores());
+        assert!(!ran.contains_key("media.stop"), "{ran:?}");
+    }
 
     fn type_and_confirm(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, text: &str) {
         cx.update_window(handle, |_, window, cx| {

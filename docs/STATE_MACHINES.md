@@ -7,7 +7,7 @@ It comes from an audit of the whole app at `5e0b242` (0.17.0), and describes the
 - [What every machine relies on](#what-every-machine-relies-on)
 - [Faults found, by impact](#faults-found-by-impact)
 - [Left open](#left-open)
-- Machines: [App, saved state and updates](#app-saved-state-and-updates), [File operations](#file-operations), [Explorer and live refresh](#explorer-and-live-refresh), [Stage and viewers](#stage-and-viewers), [Audio and video](#audio-and-video), [Storage and the gallery's tiles](#storage-and-the-gallerys-tiles), [Search index and models](#search-index-and-models), [Search page, Index Settings and Atlas](#search-page-index-settings-and-atlas)
+- Machines: [App, saved state and updates](#app-saved-state-and-updates), [File operations](#file-operations), [Explorer and live refresh](#explorer-and-live-refresh), [Stage and viewers](#stage-and-viewers), [Audio and video](#audio-and-video), [Storage and the gallery's tiles](#storage-and-the-gallerys-tiles), [Search index and models](#search-index-and-models), [Search page, Index Settings and Atlas](#search-page-index-settings-and-atlas), [Command Control Center, Keymap and MCP](#command-control-center-keymap-and-mcp)
 
 ## How to read it
 
@@ -167,7 +167,7 @@ Where: `main.rs` (`LaunchCommand`, `MainWindowSlot`), `launch.rs`, `quick.rs`.
 | any | the main window is closed | the app quits, through [Leaving the app](#leaving-the-app) |
 | only quick windows | the last one closes, not on its way to the full window | the app quits |
 
-Invariants: one main window (`MainWindowSlot`); commands are handled in the order they came. A quick window reads the saved state without taking it as its own (`StateStore::peek`; UPDATE-3).
+Invariants: one main window (`MainWindowSlot`); commands are handled in the order they came. A quick window reads the saved state without taking it as its own (`StateStore::peek`; UPDATE-3). The appearance is one value for the whole app (`theme::Appearance`, a global), which either kind of window sets and the menu's tick shows; only a main window saves it.
 
 ### Saved state
 
@@ -239,6 +239,7 @@ Where: `AppView::{file_op_running, pending_file_ops}`, `enqueue_file_op`, `drain
 | Idle | an operation is asked for | Running |
 | Running | another is asked for | Running, first in, first out |
 | Running | the operation lands, well or not | the next one Running, or Idle |
+| Idle | an agent's operation is popped and fails its check | the next one, or Idle; the person is told why |
 | Idle | an Undo with nothing left to undo is popped | the next one, or Idle |
 
 Invariants:
@@ -246,6 +247,7 @@ Invariants:
 - One operation at a time touches the disk (`file_op_running`). Verifying duplicates reads outside the queue.
 - Idle never keeps a backlog: every landing ends in `finish_file_op`.
 - Operations run in the order they were asked for. The conflict check of a paste is itself a queued operation, `CheckTransfer`, which puts its `Transfer` at the front (FILE-4). A transfer that has to ask joins the queue when it is answered.
+- An agent's operation is checked again when its turn comes (`accept_agent_op`). One bad path and nothing in the batch runs; a notice gives the reason, and the MCP activity log holds a failed entry.
 - What was asked for is done, or the person is told: [Leaving the app](#leaving-the-app).
 
 ### Transfer: copy, move and the conflict dialog
@@ -339,14 +341,14 @@ Where: `FileClipboard`, `set_file_clipboard`, `keep_in_file_clipboard`, `resolve
 
 | From | Event | To |
 | --- | --- | --- |
-| any | Copy | Copy, and the system's clipboard holds the files |
+| any | Copy | Copy, and on macOS the system's clipboard holds the files |
 | any | Cut | Cut; the system's clipboard is left alone |
 | Cut | Esc | none |
 | Cut | its paste lands whole | none |
 | Cut | its paste lands in part | Cut, with what is still where it was (FILE-12) |
 | any | the system's clipboard holds other files | those are what a paste takes |
 
-Invariant: a paste that lands changes only the cut it came from (the clipboard's generation; `clipboard_clear_only_clears_matching_generation`).
+Invariants: a paste that lands changes only the cut it came from (the clipboard's generation; `clipboard_clear_only_clears_matching_generation`); in Search, Paste, Move Here and New Folder use the selected result's folder, and do nothing with no result selected (`paste_destination`).
 
 ### Rename and New Folder
 
@@ -373,7 +375,7 @@ Where: `stage/storage/duplicates.rs`: `trash_redundant`, `trash_verified_candida
 
 | From | Event | To |
 | --- | --- | --- |
-| Listed | Trash Redundant | Verifying: each candidate is compared with the copy to keep, byte for byte |
+| Listed | Trash Redundant | Verifying: each candidate and the copy to keep must have the size and time they were indexed with; where either is text, they must also match byte for byte |
 | Verifying | the comparison lands | Trash asked for, for the candidates whose kept copy is still there |
 
 Invariant: a copy goes only while the one to keep is on the disk, unchanged, listed, and not on its way to the Trash itself (`is_path_deleted`; FILE-5).
@@ -480,7 +482,7 @@ Where: `state/restore.rs`, `start_deferred_launch`, `finish_launch_plan`.
 | Restoring | the person uses a row | Settled: their choice wins |
 | any | the last folder is removed | Settled |
 
-Invariants: quitting before the restore settles saves what was still waiting (`take_snapshot`); an unreadable folder keeps its view.
+Invariants: quitting before the restore settles saves what was still waiting (`take_snapshot`); an unreadable folder keeps its view; a saved folder that is opened while the launch is still planning takes its saved view with it.
 
 ### Browsing a folder still being read
 
@@ -501,7 +503,7 @@ Where: `state/watch.rs`; `Folder::{watch_task, watch_error, rescan_pending}`, `f
 | Batching | the window ends, and a scan would show the change | rescan |
 | Batching | the folder itself moved, or events were lost | rescan, and Starting for a new root |
 
-Invariants: one watcher per folder; a batch is judged against the tree that is on screen after it (EXP-1); the wait shrinks again after 4 s of quiet. A change made between the scan's reading and the watcher's start is not covered: see [Left open](#left-open).
+Invariants: one watcher per folder; a batch is judged against the tree that is on screen after it (EXP-1); an ignore file in a listed folder always causes a rescan, since its own rules can hide it; the wait shrinks again after 4 s of quiet. A change made between the scan's reading and the watcher's start is not covered: see [Left open](#left-open).
 
 ### Follow Folder
 
@@ -619,7 +621,7 @@ Invariants: a load lands only for the file and tree that asked for it (the repla
 
 ### Images and preload
 
-Where: `stage/images.rs`. Absent, Decoding, Decoded, Failed. One decode runs for each path and stamp; the picture on the stage is never evicted; each evicted picture is released once. No fault was found here, nor in `stage/document_images.rs`, the pictures of a Markdown document (Unread, Reading, Held, NoRoom).
+Where: `stage/images.rs`. Absent, Decoding, Decoded, Failed. One decode runs for each path and stamp, and a picture that could not be read (an I/O error) is read again the next time it is asked for, as on Refresh; one that decoded as broken stays Failed until its stamp changes. The picture on the stage is never evicted; each evicted picture is released once. A picture with a side over 16,384 px, the largest texture GPUI draws on macOS and Windows, is held scaled down to that, and keeps its file's size for its dimensions, zoom and crop. No fault was found in `stage/document_images.rs`, the pictures of a Markdown document (Unread, Reading, Held, NoRoom).
 
 ### Image text recognition (Live Text)
 
@@ -649,7 +651,7 @@ A source over 256 KB is always text. The choice belongs to the stage, so it hold
 
 ### Find in a file
 
-Where: `stage/find.rs`. Closed, closed with a highlight, Open, Open while Markdown is parsed. It closes with the file or the file view, and finds again in a new version. Invariant: ranges belong to the text that is drawn, and the bar shows only where there is text to find in (STAGE-8).
+Where: `stage/find.rs`. Closed, closed with a highlight, Open, Open while Markdown is parsed. It closes with the file or the file view, and finds again in a new version. In Markdown, as in a table, the current match stays the current one as the text asked for changes, or the next after it where it no longer matches. Invariant: ranges belong to the text that is drawn, and the bar shows only where there is text to find in (STAGE-8).
 
 ### Pending jumps
 
@@ -678,6 +680,7 @@ Where: `compare_items`, `rename_compare_items`; `CompareView`, `ComparePane::{st
 | Shown | the folder is read again | the pane checks its stamp, and loads if it changed (STAGE-2) |
 | Loading | the folder is read again | `check_again`: once more when it lands |
 | any | its file is renamed here | the same pane, the new name (STAGE-4) |
+| any | a pane is made while zoom is synced | the pane starts at the shared zoom and pan |
 | any | its file is gone | the pane goes; one pane left opens as a file |
 
 Invariants: a late load lands in its own pane, which is found by path; the active pane stays on its file when another goes (STAGE-7); a sound belongs to a pane that is there (MEDIA-7); each picture is released once.
@@ -694,9 +697,11 @@ Where: `stage/pdf.rs`, `pdf/document.rs`, `pdf/helper.rs`. The view is Empty, La
 | --- | --- | --- |
 | Drawing | the helper dies or takes too long | opened again once, if the file and its pages are the same |
 | Drawing | stopped | Dead |
+| Drawing | the page cannot be drawn | the page says so; no later layout asks for it |
+| a page that failed | the zoom changes, presenting starts or ends, Refresh, or the view rests | asked for again |
 | any | the view rests or goes | Dead, and reaped |
 
-Invariants: a tile of one document never lands in another; one request at a time (a mutex); a helper never outlives the app (it ends when its input does). No fault was found.
+Invariants: a tile of one document never lands in another; one request at a time (a mutex); a helper never outlives the app (it ends when its input does).
 
 ### Mermaid
 
@@ -708,8 +713,9 @@ Where: `stage/mermaid.rs` for diagrams in Markdown, keyed by source and theme (A
 | In flight | the theme is the drawn one again | Ready; the drawing under way is cancelled (STAGE-10) |
 | Ready | zoomed | a sharper picture is on its way |
 | Ready, zoomed, with none on its way | shown again | a sharper picture is asked for (STAGE-10) |
+| any, in a file | the stage shows something that is not a diagram | Pending, with its pictures released; a drawing under way is cancelled |
 
-Invariants: a drawing shows only for its own source and theme. The renderer in `crates/mermaid` holds no state between calls.
+Invariants: a drawing shows only for its own source and theme. The renderer in `crates/mermaid` holds no state between calls. A drawing that passes its deadline is Failed, and says so; only one the app stopped counts as cancelled.
 
 ### Zoom and crop
 
@@ -771,6 +777,7 @@ Where: `SharedState`, `load_track`, `play`, `pause`, `stop`, `unload`, `seek_ms`
 | Playing | pause, stop | Paused |
 | Playing | the end | Ended, or the start of the loop |
 | Playing, streamed | its decoder failed | stopped at the last good frame |
+| Playing, streamed, of no stated length | its decoder ends | Ended; its length is known from here |
 | any | the file is let go | No track, if it is the one loaded |
 
 Invariants: the mixer never sees half a track (one lock); a loop range belongs to its track; a video's sound does not loop by the audio's switch (`one_shot_track_ignores_audio_loop_toggle_while_preserving_preference`).
@@ -807,7 +814,7 @@ Invariants: one sound at a time; stopping one never stops the track of another v
 
 ### Audio view
 
-Where: `stage/audio.rs`. Empty, Stopped, Playing, Selecting a slice. A new track resets the slice; the same file, changed on disk, goes on from where it was; stepping on and straight back plays it again under Auto-Audition (`audition_again`; MEDIA-5), and so does stepping back to one that changed (`hear_again`). Its sound ends with the view (`on_release`; MEDIA-1).
+Where: `stage/audio.rs`. Empty, Stopped, Playing, Selecting a slice. A slice under 150 ms, and under 0.5% of a shorter track, is a slip of the hand and is dropped (`is_slice`). A new track resets the slice; the same file, changed on disk, goes on from where it was; stepping on and straight back plays it again under Auto-Audition (`audition_again`; MEDIA-5), and so does stepping back to one that changed (`hear_again`). Its sound ends with the view (`on_release`; MEDIA-1).
 
 ### Video view
 
@@ -815,7 +822,7 @@ Where: `stage/video.rs`.
 
 | From | Event | To |
 | --- | --- | --- |
-| Paused | play, where there is sound | Playing, timed by the sound |
+| Paused | play, where there is sound at that time, or sound of no stated length | Playing, timed by the sound |
 | Paused | play, without sound or after its end | Playing, timed by GPUI's clock (`silent_anchor`) |
 | Playing with sound | the sound ends first | Playing without |
 | Playing | the end | Paused at the end, or the start when looping |
@@ -861,7 +868,7 @@ Where: `StorageView::{scan_phase, scan_id, stale, error}`, `start_scan`, `finish
 | scanning | an error | Failed, with Retry |
 | scanning | the view is left | Idle, stale: scanned on the way back |
 
-Invariants: only the newest scan changes the view (`scan_id`); a partial report never replaces a whole one; one change of ours causes one scan. The engine's own scan ends when its queue is empty and no worker is busy, and a cancelled one never returns a report. No fault was found in either.
+Invariants: only the newest scan changes the view (`scan_id`); a partial report never replaces a whole one; one change of ours causes one scan. The engine's own scan ends when its queue is empty and no worker is busy, and a cancelled one never returns a report. A root it cannot read is an error, and leaves the caller's stop flag alone. No fault was found in either.
 
 ### Report, slice and cache
 
@@ -896,13 +903,13 @@ Where: `stage/storage/duplicates.rs`: `DuplicatesKey`, `ensure_duplicates_loaded
 | Found | the copy to keep is deleted | Searching |
 | Found | Check, or Trash Redundant | Verifying ([above](#trash-redundant)) |
 
-Invariants: groups found for other files are never acted on (the key); no file is the one to keep in one group and redundant in another.
+Invariants: groups found for other files are never acted on (the key); no file is the one to keep in one group and redundant in another; four previews are read at most, stopped ones included, and those no longer in view are stopped (`LOUPE_THUMB_LOADS`, `stop_thumbs_except`).
 
 ### By Topic and Compare Folders
 
 Where: `stage/storage/topics.rs` (`TopicsState`, `TilesKey`), `stage/storage/compare.rs` (`CompareState`, `CompareKey`). Both search again when their key differs from what is in view, and keep what they show when only the index moved.
 
-Invariant for these and Duplicates: which files a bucket filter lets in is judged by the whole report, and a folder without one is scanned first (`IndexedFiles::sorted_by`, `cache_report`; STORE-6). Until the whole report of the folder in view is there they wait (`waits_to_sort`), and one read while its folder changed is used but not kept (`folder_rev`). A file without a row of its own is found by its name (`StorageReport::file_bucket`; STORE-7).
+Invariant for these and Duplicates: which files a bucket filter lets in is judged by the whole report, and a folder without one is scanned first (`IndexedFiles::sorted_by`, `cache_report`; STORE-6). Until the whole report of the folder in view is there they wait (`waits_to_sort`), and one read while its folder changed is used but not kept (`folder_rev`). A file without a row of its own is found by its name (`StorageReport::file_bucket`; STORE-7). By Topic and Compare Folders leave out a deleted file at once, before the index forgets it (`is_left`).
 
 ### Thumbnail reads
 
@@ -964,7 +971,7 @@ Invariants: every request that was accepted is answered; a search goes before in
 
 ### llama-server
 
-Where: `search/backend/llama.rs`: `ManagedProcess`, `LiveChildren`, `spawn_server`, `wait_until_ready`, `restart`, `reap_orphaned_servers`.
+Where: `search/backend/llama.rs`: `ManagedProcess`, `LiveChildren`, `spawn_server`, `wait_until_ready`, `restart`, `reap_orphaned_servers`, `sweep_killed_searches`.
 
 | From | Event | To |
 | --- | --- | --- |
@@ -975,7 +982,7 @@ Where: `search/backend/llama.rs`: `ManagedProcess`, `LiveChildren`, `spawn_serve
 | Ready | an error with a reason, for one item | Ready; that item fails |
 | any | killed on purpose, or the app quits | None, and not started again |
 
-Invariants: no server outlives a normal quit; one left by a crash is ended at the next load (its pid file); a pause never starts one.
+Invariants: no server outlives a normal quit; one left by a crash, or by a search from a terminal or over MCP that was killed, is ended at the next load (its pid file), and that search's temporary folders go with it; a process is ended, and a folder removed, only when the process that made it is gone; a pause never starts one.
 
 ### Folder pass
 
@@ -1011,6 +1018,8 @@ Where: `search/index.rs`: `probe_file`, `commit_encoded`, `record_failure_of`, `
 
 Invariant: what is stored, a failure too, is about the file of that size and date (`FileVersion`).
 
+Without the media encoder, an image is opened only for its text. One that holds none is noted (`media_metadata_checked`) and not opened again until its size or date differs, or another version of the app opens the index. One that could not be opened is not noted.
+
 ### Pass inventory
 
 Where: `search/inventory.rs`. A file waits, is in hand, or is done: indexed, ignored or failed. The three add up to the total. `unreadable` names the folders that could not be read (INDEX-3).
@@ -1045,6 +1054,8 @@ Where: `search/hybrid.rs`: `HybridSession`, `run_query`, `apply_commands`, `Mult
 | Answered | the index lost files, and these vectors still hold them | read again, then ranked (INDEX-4) |
 
 Invariants: a query is never ranked with the vector of another; a result is of a file that is still in the index (INDEX-4).
+
+The names come first, without dates. Every later answer reads the dates it lacks (`date_shown`), of the files it shows and no others, and a newer query or a stop ends the reading.
 
 ### Atlas layout
 
@@ -1158,6 +1169,7 @@ Where: `explorer_panel/content/storage.rs`: `Settings`, `FileChecks`, `VerifySta
 | Reading | read, or not | Shown, or Error |
 | Shown | Remove, Discard, another setting | Reading |
 | Shown | an indexing pass ends | Shown, with the result of Verify kept (SEARCH-3) |
+| Reading | an indexing pass ends | Reading, then read once more; the first read still lands, with its error if it failed |
 | Verify: Idle | Verify | Verifying, one at a time |
 | Verify: Verifying | lands | Verified, Corrupted or Error |
 | Verify: any | its file is replaced or removed, or another profile is chosen | Idle |
@@ -1195,7 +1207,7 @@ Invariants: a map of another folder never shows; index changes cannot starve a b
 
 ### Compass
 
-Where: `stage/atlas/compass.rs`. The Atlas mode, or the Compass, Settled, Projecting or Failed. Each projection cancels the one before and lands only in its own mode and map. `stage/atlas/compass/orders.rs` walks 1,372 orders of three events from each of two starts. It leaves out the encoder, a switch of profile, another folder, real builds, and text typed in a pole. No fault was found.
+Where: `stage/atlas/compass.rs`. The Atlas mode, or the Compass, Settled, Projecting or Failed. Each projection cancels the one before and lands only in its own mode and map. A command that gives only some poles leaves the others as they were (`set_compass_axes`). `stage/atlas/compass/orders.rs` walks 1,372 orders of three events from each of two starts. It leaves out the encoder, a switch of profile, another folder, real builds, and text typed in a pole. No fault was found.
 
 ## Command Control Center, Keymap and MCP
 
@@ -1215,14 +1227,14 @@ Where: `commands/palette.rs`, `commands/frecency.rs`, `commands/dispatch.rs`.
 | --- | --- | --- |
 | Closed | `OpenCommandPalette` (`⇧⌘P` / `F1`) or `OpenQuickOpen` (`⌘P`), not presenting | Open in that mode; `needs_focus` defers focus to the search input after `Command` mounts |
 | Open | query typed or prefix (`>`, `?`, `@`, `#`) | re-ranked list via `matcher::rank_commands` + `FrecencyState` |
-| Open | `Enter` on direct command | closes dialog, restores `origin_focus`, records frecency, dispatches GPUI action or `commands::dispatch::execute` |
+| Open | `Enter` on direct command | closes dialog, restores `origin_focus`, dispatches GPUI action or `commands::dispatch::execute`, and records one use; a command that fails says why in a notification |
 | Open | `Enter` on parameterized command | SubPrompt; `needs_focus` re-focuses input |
 | SubPrompt | `Esc` with non-empty query | SubPrompt with empty query |
 | SubPrompt | `Esc` with empty query | Open (root palette); `Cancel` is intercepted before reaching `Dialog` |
 | Open | `Esc` with empty query | Closed; `origin_focus` restored |
 | any | presenting (`AppState::is_presenting`) | blocked; palette never opens over a presentation |
 
-Invariants: availability and shortcut badges reflect the pre-open `InvocationContextSnapshot` rather than the dialog's own focus path; sub-prompt choices rank by fuzzy label match before detail match; Quick Open searches the complete workspace tree (synchronously up to 25,000 nodes and off-thread with generation/cancellation on larger trees) and limits only the returned top 80 matches; `AppView::new` never reads or writes `command-frecency.json`.
+Invariants: availability and shortcut badges reflect the pre-open `InvocationContextSnapshot` rather than the dialog's own focus path; sub-prompt choices rank by fuzzy label match before detail match; Quick Open searches the complete workspace tree (synchronously up to 25,000 nodes and off-thread with generation/cancellation on larger trees) and limits only the returned top 80 matches; a use shows in the ranking at once and is added to `command-frecency.json` in the background, under a file lock, to what other copies of the app saved there; `AppView::new` never reads or writes `command-frecency.json`.
 
 ### Keymap and Shortcut Recorder
 
@@ -1231,12 +1243,15 @@ Where: `commands/keymap.rs`, `commands/shortcuts_dialog.rs`.
 | From | Event | To |
 | --- | --- | --- |
 | Default | `KeymapState::init` after `gpui_kit::init` | snapshotted `kit_base` bindings preserved (`META_KIT_BASE = 3`), viewer defaults (`2`), user overrides (`1`), presentation guards (`0`) |
-| Idle | `Rebind` / `Reset` via UI or `shortcuts.*` command | validates keystrokes/chords, checks exact and chord-prefix conflicts and `FILE-1` bare-Enter guard, updates `keymap.json` atomically, recompiles GPUI keymap, reinstalls system menus |
-| Shortcuts dialog: Browsing | click Rebind on a row | Recording (`recorder_focus` focused, capturing up to 2-keystroke chords) |
-| Recording | `Esc` or Cancel | Browsing |
-| Recording | Save / Replace | commits override, reloads rows, returns to Browsing |
+| Idle | `Rebind` / `Reset` via UI or `shortcuts.*` command | validates keystrokes/chords, checks exact and chord-prefix conflicts and `FILE-1` bare-Enter guard, refuses to replace a command that cannot be rebound, applies the change to what `keymap.json` holds (under a file lock, so copies of the app keep each other's changes), recompiles GPUI keymap, reinstalls system menus |
+| Idle | the change cannot be saved | Idle, with the old shortcuts; the dialog and the command's reply say why |
+| Shortcuts dialog: Browsing | click Edit on a row | Recording (`recorder_focus` focused; `cx.intercept_keystrokes` takes each key before any binding, up to a 2-keystroke chord) |
+| Recording | `Tab` or `⇧Tab` after a first keystroke | Recording; focus moves to Cancel and Save, which get their keys as usual |
+| Recording | `Esc` in the recorder, or Cancel | Browsing |
+| Recording | focus leaves the recorder and its buttons, the window goes inactive, or the dialog closes | Browsing or closed, nothing saved |
+| Recording | Save / Replace | commits override, reloads rows, returns to Browsing; if it cannot be saved, Recording, with the error |
 
-Invariants: calling `cx.clear_key_bindings()` during reload always replays the snapshotted GPUI Kit base bindings first so built-in `Input`, `Dialog`, and `Command` keys never vanish; newly rebound global user keys automatically receive `NoAction` shields in Presentation contexts; unreadable `keymap.json` is moved aside to `keymap.json.bak`.
+Invariants: calling `cx.clear_key_bindings()` during reload always replays the snapshotted GPUI Kit base bindings first so built-in `Input`, `Dialog`, and `Command` keys never vanish; newly rebound global user keys automatically receive `NoAction` shields in Presentation contexts; unreadable `keymap.json` is moved aside to `keymap.json.bak`; the recorder's interceptor lives only while Recording and takes keys only while `recorder_focus` itself has focus.
 
 ### Local MCP Server and Stdio Bridge
 
@@ -1251,9 +1266,12 @@ Where: `mcp/http.rs`, `mcp/bridge.rs`, `mcp/processor.rs`, `mcp/stdio.rs`, `mcp/
 | From | Event | To |
 | --- | --- | --- |
 | Off | user enables mode in MCP Server dialog or `STRIKEBRAIN_VIEWER_MCP` | Live; title-bar `MCP` pill appears |
+| Off | the server cannot start | Off; the dialog shows the error |
+| Live | `accept` fails for 30 s without a break (a failure that clears sooner is tried again every 80 ms) | Off; the dialog says that the server stopped |
 | Live | mode switched between `ReadOnly`, `UiControl`, `Full` | Live; policy updates immediately and `mcp-instance.json` updates |
-| Live | mode set to `Off`, window closes, or app quits (`leave_now` / `on_app_quit`) | Off; accept loop wakes and joins, `mcp-instance.json` deleted |
+| Live | mode set to `Off`, window closes, or app quits (`leave_now` / `on_app_quit`) | Off; accept loop wakes and joins, `mcp-instance.json` deleted if it still holds this server's token |
 | Stdio request | valid live `mcp-instance.json` reachable | proxied to `http://127.0.0.1:<port>/mcp` with `proxy(None)` and Bearer token (re-reading instance once on 401) |
+| Stdio request | the app answers `503` | asked again up to 5 times, 200 ms apart, then a JSON-RPC error; never answered offline |
 | Stdio request | GUI closed or connection refused | handled in `offline_read_only` mode (GUI-only commands return `gui_not_running`) |
 
-Invariants: every `127.0.0.1` request is admitted under a 16-connection cap (`503` without spawning excess threads), bounds request-line and header reads before allocation to 32 KiB (`431`) with a 5 s header deadline (`408`), rejects any `Origin` header (`403`), non-loopback `Host` (`403`), invalid/missing constant-time Bearer token (`401`), and bodies over 1 MiB (`413`); every MCP command enforces `SafetyTier` ceilings (including requiring `ui_navigation` for `open_in_stage: true`), refuses `InteractiveOnly` commands (including clipboard transfers `file.paste` / `file.move_here`), honors `dry_run: true` without mutating state or disk, confines file reads and mutations strictly inside currently open workspace roots (preserving symlink leaves for mutation sources and never trashing a top-level root), and executes `query_library`, `read_file_preview`, and heavy I/O commands (`storage.*`, `search.*`, `inspector.get_metadata`, `index.list_issues`) on background worker tasks with per-request deadline and shutdown cancellation so the GPUI UI thread never blocks.
+Invariants: every `127.0.0.1` request is admitted under a 16-connection cap (`503` without spawning excess threads), bounds request-line and header reads before allocation to 32 KiB (`431`) with a 5 s deadline for all the headers together (`408`), rejects any `Origin` header (`403`), non-loopback `Host` (`403`), invalid/missing constant-time Bearer token (`401`), and bodies over 1 MiB (`413`); every MCP command enforces `SafetyTier` ceilings (including requiring `ui_navigation` for `open_in_stage: true`), refuses `InteractiveOnly` commands (including clipboard transfers `file.paste` / `file.move_here`), honors `dry_run: true` without mutating state or disk, confines file reads and mutations strictly inside currently open workspace roots (preserving symlink leaves for mutation sources and never trashing a top-level root), and executes `query_library`, `read_file_preview`, and heavy I/O commands (`storage.*`, `search.*`, `inspector.get_metadata`, `index.list_issues`) on background worker tasks with per-request deadline and shutdown cancellation so the GPUI UI thread never blocks. Only a choice in the dialog changes the saved mode: `STRIKEBRAIN_VIEWER_MCP` applies to one run, and a server that fails leaves the saved mode as it was. With `STRIKEBRAIN_VIEWER_STATE` set, the app and the stdio bridge both look for `mcp-instance.json` beside that state file.

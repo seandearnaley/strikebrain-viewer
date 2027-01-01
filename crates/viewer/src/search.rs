@@ -285,6 +285,16 @@ pub(crate) fn seed_vectors_for_test(
 }
 
 #[cfg(test)]
+pub(crate) fn seed_failure_for_test(store: &Path, root: &Path, path: &Path) -> Result<()> {
+    index::Index::open(store, resolve_profile(Some(store), None), root)?.record_failure(
+        path,
+        MediaKind::from_path(path),
+        "Identify image format: unknown",
+        None,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

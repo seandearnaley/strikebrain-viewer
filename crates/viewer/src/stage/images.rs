@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::{App, AppContext as _, Context, SvgRenderer, Task};
+use gpui_kit::{App, AppContext as _, Context, ImageCacheError, SvgRenderer, Task};
 
 use super::cache::Lru;
 use super::load::Stamp;
@@ -95,10 +95,10 @@ impl StageImages {
         if on_stage {
             self.on_stage = Some(Arc::clone(path));
         }
-        let current = self
-            .images
-            .get(path)
-            .is_some_and(|entry| entry.stamp == stamp);
+        let current = self.images.get(path).is_some_and(|entry| {
+            let unread = matches!(entry.picture, Some(Err(ImageCacheError::Io(_))));
+            entry.stamp == stamp && !unread
+        });
         if !current {
             let entry = Entry {
                 stamp,
@@ -210,5 +210,33 @@ mod tests {
         // Off the stage, it goes.
         images.update(cx, |images, cx| images.leave_stage(cx));
         assert_eq!(held(cx), (0, 0));
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_read_is_tried_again_and_a_broken_file_is_not(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path: Arc<Path> = png(dir.path(), "a.png", 64).into();
+        let broken: Arc<Path> = dir.path().join("broken.png").into();
+        std::fs::write(&broken, b"\x89PNG\r\n\x1a\nand no more").unwrap();
+        let (stamp, of_broken) = (load::stamp(&path).unwrap(), load::stamp(&broken).unwrap());
+        let away = dir.path().join("away.png");
+        std::fs::rename(&path, &away).unwrap();
+
+        let images: Entity<StageImages> = cx.new(StageImages::new);
+        let prepare = |cx: &mut TestAppContext| {
+            images.update(cx, |images, cx| {
+                images.prepare(&path, stamp, true, cx);
+                images.prepare(&broken, of_broken, false, cx);
+                [&path, &broken].map(|path| images.picture(path).map(Result::is_ok))
+            })
+        };
+        assert_eq!(prepare(cx), [None, None]);
+        cx.run_until_parked();
+        assert_eq!(prepare(cx), [None, Some(false)]);
+        cx.run_until_parked();
+        std::fs::rename(&away, &path).unwrap();
+        prepare(cx);
+        cx.run_until_parked();
+        assert_eq!(prepare(cx), [Some(true), Some(false)]);
     }
 }

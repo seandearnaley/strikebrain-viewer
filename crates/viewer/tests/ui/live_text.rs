@@ -10,7 +10,8 @@ use gpui_kit::{
 };
 use viewer::keys::StartPresenting;
 use viewer::{
-    AudioOutput, ImageOcr, ImageText, Launch, NormRect, OcrLine, Session, open_quick_window,
+    AudioOutput, ImageOcr, ImageText, Launch, NormRect, OcrLine, OcrWord, Session,
+    open_quick_window,
 };
 
 use crate::{
@@ -302,6 +303,40 @@ fn double_click_word_triple_click_line_and_non_text_zoom_toggle(cx: &mut TestApp
     click_at(cx, handle, point_in(fitted, 0.85, 0.85), 2);
     let zoomed = picture_bounds(cx, handle);
     assert!(zoomed.size.width > fitted.size.width + px(10.));
+}
+
+#[gpui_kit::test]
+fn a_double_click_selects_the_word_under_the_pointer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write_png(dir.path(), "poster.png", 1600, 1000, 60);
+    let image_ocr = ImageOcr::Custom(Arc::new(|_| {
+        let word = |text: &str, start, left, right| OcrWord {
+            text: text.into(),
+            rect: NormRect::from_bounds(left, 0.2, right, 0.3),
+            start,
+            end: start + 1,
+        };
+        ImageText::new(vec![OcrLine {
+            text: "世界".into(),
+            rect: NormRect::from_bounds(0.2, 0.2, 0.6, 0.3),
+            words: vec![word("世", 0, 0.2, 0.4), word("界", 1, 0.4, 0.6)],
+        }])
+    }));
+    let session = Session {
+        image_ocr,
+        ..Session::default()
+    };
+    let folders = Launch::Folders(vec![dir.path().to_owned()]);
+    let (handle, view) = open_app_with_session(cx, folders, session);
+    let poster = node(cx, &view, "poster.png");
+    click(cx, handle, row(poster));
+    cx.run_until_parked();
+    let bounds = picture_bounds(cx, handle);
+    for (x, word) in [(0.25, "世"), (0.35, "世"), (0.45, "界"), (0.55, "界")] {
+        click_at(cx, handle, point_in(bounds, x, 0.25), 2);
+        press(cx, handle, "secondary-c");
+        assert_eq!(clipboard(cx).as_deref(), Some(word), "at {x}");
+    }
 }
 
 #[gpui_kit::test]

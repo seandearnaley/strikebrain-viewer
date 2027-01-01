@@ -772,25 +772,11 @@ impl AtlasView {
 }
 
 fn format_date_ns(ns: i64) -> String {
-    if let Ok(ts) = jiff::Timestamp::from_nanosecond(i128::from(ns)) {
-        return ts
-            .to_zoned_datetime(jiff::tz::TimeZone::system())
-            .date()
-            .to_string();
-    }
-    let secs = ns.div_euclid(1_000_000_000);
-    let days = secs.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
+    jiff::Timestamp::from_nanosecond(i128::from(ns))
+        .expect("64-bit nanoseconds span 1677 to 2262, and jiff's years reach 9999")
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .date()
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------

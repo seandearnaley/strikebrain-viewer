@@ -53,7 +53,7 @@ use crate::state::{AppState, DrawnRow, FileOpRequest, Motion, RowAction, StateEv
 pub(crate) use content::WorkerBarrier;
 pub(crate) use content::{DoneGuard, IndexEvent, ModelDownloadState, SearchHold, WorkerDone};
 use selection_bar::SelectionBar;
-pub(crate) use selection_bar::{grouped, grouped_u64};
+pub(crate) use selection_bar::{counted, grouped, grouped_u64};
 
 /// Rows a page key moves when the tree has not been laid out yet.
 const FALLBACK_PAGE: usize = 10;
@@ -540,7 +540,7 @@ impl ExplorerPanel {
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { .. } => this.commit_inline_rename(window, cx),
-                    InputEvent::Blur => this.blur_inline_rename(window, cx),
+                    InputEvent::Blur => this.save_inline_rename(cx),
                     InputEvent::Change | InputEvent::Focus => {}
                 },
             );
@@ -555,27 +555,14 @@ impl ExplorerPanel {
     }
 
     fn commit_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.inline_rename.take() else {
-            return;
-        };
-        let value = active.input.read(cx).value().to_string();
-        window.focus(&self.focus_handle, cx);
-        self.ring = true;
-        cx.notify();
-        if !value.is_empty() && value != active.original_name {
-            self.state.update(cx, |_, cx| {
-                AppState::request_file_op(
-                    FileOpRequest::CommitRename {
-                        path: active.path,
-                        new_name: value,
-                    },
-                    cx,
-                );
-            });
+        if self.inline_rename.is_some() {
+            window.focus(&self.focus_handle, cx);
+            self.ring = true;
+            self.save_inline_rename(cx);
         }
     }
 
-    fn blur_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_inline_rename(&mut self, cx: &mut Context<Self>) {
         let Some(active) = self.inline_rename.take() else {
             return;
         };
@@ -591,8 +578,6 @@ impl ExplorerPanel {
                     cx,
                 );
             });
-        } else {
-            let _ = window;
         }
     }
 
@@ -1013,6 +998,7 @@ impl ExplorerPanel {
         Some(scroll::ScrollMetrics {
             row_height,
             line_height: window.line_height().as_f32(),
+            lines_per_notch: scroll::LINES_PER_NOTCH,
             viewport_height,
             max_scroll,
         })
@@ -1628,7 +1614,7 @@ mod tests {
         }
         let (handle, view) = open_app(cx, root.clone(), Session::default());
         let (panel, state) = view.read_with(cx, |view, _| {
-            (view.explorer().clone(), view.state().clone())
+            (view.explorer_entity().clone(), view.state().clone())
         });
         let landed = |cx: &mut TestAppContext| {
             state.update(cx, |state, cx| {

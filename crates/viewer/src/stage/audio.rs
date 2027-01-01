@@ -35,6 +35,17 @@ const WAVEFORM_PAD_X: f32 = 14.0;
 const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
 
 const MAX_SLICE_MS: u64 = 30_000;
+const MIN_SLICE_MS: f32 = 150.0;
+const MIN_SLICE_SHARE: f32 = 0.005;
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "normalized waveform fraction over track duration"
+)]
+fn is_slice((start, end): (f32, f32), duration_ms: u64) -> bool {
+    let share = end - start;
+    share >= MIN_SLICE_SHARE || share * duration_ms as f32 >= MIN_SLICE_MS
+}
 
 #[expect(
     clippy::cast_precision_loss,
@@ -326,6 +337,15 @@ impl AudioView {
         Some(((pos - (origin + WAVEFORM_PAD_X)) / draw_w).clamp(0.0, 1.0))
     }
 
+    fn end_drag(&mut self, duration_ms: u64, cx: &mut Context<Self>) {
+        self.scrubbing = false;
+        if self.selecting_slice.take().is_some() {
+            self.slice_mode = false;
+            self.slice_range = self.slice_range.filter(|&it| is_slice(it, duration_ms));
+            cx.notify();
+        }
+    }
+
     fn seek_at_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let Some(fraction) = self.fraction_at_x(x) else {
             return;
@@ -477,7 +497,7 @@ impl Render for AudioView {
         let fg = theme.foreground;
         let border = theme.border;
         let heatmap_for_paint = self.heatmap.clone();
-        let slice_for_paint = self.slice_range;
+        let slice = self.slice_range.filter(|&it| is_slice(it, duration_ms));
 
         let waveform_canvas = canvas(
             move |bounds, _, _| {
@@ -491,7 +511,7 @@ impl Render for AudioView {
                     &peaks,
                     progress,
                     loop_range_norm,
-                    slice_for_paint,
+                    slice,
                     heatmap_for_paint.as_ref(),
                     primary,
                     warning,
@@ -568,29 +588,11 @@ impl Render for AudioView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.scrubbing = false;
-                    if this.selecting_slice.take().is_some() {
-                        this.slice_mode = false;
-                        if this.slice_range.is_some_and(|(s, e)| (e - s) < 0.005) {
-                            this.slice_range = None;
-                        }
-                        cx.notify();
-                    }
-                }),
+                cx.listener(move |this, _, _, cx| this.end_drag(duration_ms, cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.scrubbing = false;
-                    if this.selecting_slice.take().is_some() {
-                        this.slice_mode = false;
-                        if this.slice_range.is_some_and(|(s, e)| (e - s) < 0.005) {
-                            this.slice_range = None;
-                        }
-                        cx.notify();
-                    }
-                }),
+                cx.listener(move |this, _, _, cx| this.end_drag(duration_ms, cx)),
             )
             .child(waveform_canvas);
 
@@ -797,31 +799,27 @@ impl Render for AudioView {
                                             .text_color(theme.foreground)
                                             .child(self.name.clone()),
                                     )
-                                    .when_some(
-                                        self.slice_range.filter(|&(s, e)| (e - s) >= 0.005),
-                                        |row, (s, e)| {
-                                            let (start_ms, end_ms) =
-                                                slice_bounds_ms(s, e, duration_ms);
-                                            let slice_label: SharedString = format!(
-                                                "Slice {}–{}",
-                                                format_duration_ms(start_ms, false),
-                                                format_duration_ms(end_ms, false),
-                                            )
-                                            .into();
-                                            row.child(
-                                                Button::new("audio-slice-search")
-                                                    .icon(Icon::new(AssetIcon::Sparkles))
-                                                    .label(slice_label)
-                                                    .font_features(TABULAR_FIGURES.clone())
-                                                    .small()
-                                                    .primary()
-                                                    .tooltip("Find Similar")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.search_selected_slice(cx);
-                                                    })),
-                                            )
-                                        },
-                                    )
+                                    .when_some(slice, |row, (s, e)| {
+                                        let (start_ms, end_ms) = slice_bounds_ms(s, e, duration_ms);
+                                        let slice_label: SharedString = format!(
+                                            "Slice {}–{}",
+                                            format_duration_ms(start_ms, false),
+                                            format_duration_ms(end_ms, false),
+                                        )
+                                        .into();
+                                        row.child(
+                                            Button::new("audio-slice-search")
+                                                .icon(Icon::new(AssetIcon::Sparkles))
+                                                .label(slice_label)
+                                                .font_features(TABULAR_FIGURES.clone())
+                                                .small()
+                                                .primary()
+                                                .tooltip("Find Similar")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.search_selected_slice(cx);
+                                                })),
+                                        )
+                                    })
                                     .when_some(
                                         (!self.quick_view)
                                             .then(|| self.path.as_ref().filter(|p| p.is_absolute()))
@@ -993,7 +991,7 @@ fn paint_waveform(
             None,
         );
     }
-    if let Some((ss, se)) = slice_range.filter(|&(s, e)| (e - s) >= 0.002) {
+    if let Some((ss, se)) = slice_range {
         paint_waveform_band(
             window,
             ox + pad_x,
@@ -1215,6 +1213,18 @@ mod slice_tests {
         assert_eq!(mix_slice_to_mono(&decoded, 0.0, 1.0).len(), 30_000);
         assert_eq!(mix_slice_to_mono(&decoded, 0.5, 0.75).len(), 10_000);
         assert_eq!(mix_slice_to_mono(&decoded, 0.5, 0.5).len(), 0);
+    }
+
+    #[test]
+    fn a_slice_is_too_short_by_its_time_and_not_by_its_share_of_a_long_track() {
+        let hour = 3_600_000;
+        assert!(is_slice((0.5, 0.5 + 15.0 / 3_600.0), hour));
+        assert!(is_slice((0.5, 0.5 + 15.0 / 3_600.0), 4 * hour));
+        assert!(!is_slice((0.5, 0.5 + 0.1 / 3_600.0), hour));
+        assert!(!is_slice((0.5, 0.5), hour));
+        assert!(is_slice((0.5, 0.506), 30_000));
+        assert!(!is_slice((0.5, 0.504), 30_000));
+        assert!(is_slice((0.5, 0.6), 200), "20 ms of a click");
     }
 
     #[test]

@@ -1,14 +1,13 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
-use ignore::{ParallelVisitorBuilder, WalkState};
+use proptest::prelude::*;
 use tempfile::TempDir;
 
-use super::{Collectors, ScanError, ScanOptions, Shared, read_sizes, scan};
+use super::{Batch, Folder, Queue, ROOT_KEY, ScanError, ScanOptions, Shared, read_sizes, scan};
 use crate::{Kind, NodeId, Tree, TreeError};
 
 /// A temporary folder holding `files` (path, contents); a path ending
@@ -278,6 +277,32 @@ fn ignore_files_above_a_folder_inside_the_same_repository_apply() {
 }
 
 #[test]
+fn rules_above_a_nested_repository_stop_at_it() {
+    let dir = folder(&[
+        (".git/modules/module/info/exclude", "own.txt"),
+        (".gitignore", "*.log"),
+        ("plain/a.log", ""),
+        ("git/.git/", ""),
+        ("git/a.log", ""),
+        ("jj/.jj/", ""),
+        ("jj/a.log", ""),
+        ("module/.git", "gitdir: ../.git/modules/module"),
+        ("module/a.log", ""),
+        ("module/own.txt", ""),
+    ]);
+    let tree = scan_default(dir.path());
+    for (path, listed) in [
+        ("plain/a.log", false),
+        ("git/a.log", true),
+        ("jj/a.log", true),
+        ("module/a.log", true),
+        ("module/own.txt", false),
+    ] {
+        assert_eq!(tree.find(path).is_some(), listed, "{path}");
+    }
+}
+
+#[test]
 fn dot_ignore_rules_hide_entries() {
     let dir = folder(&[
         (".ignore", "secret.txt\n"),
@@ -328,23 +353,31 @@ fn a_cancelled_scan_returns_no_tree() {
 }
 
 #[test]
-fn a_visitor_quits_once_cancelled() {
+fn a_scan_thread_stops_once_cancelled() {
+    let dir = folder(&[("a/b.txt", ""), ("c.txt", "")]);
     let cancel = AtomicBool::new(false);
     let shared = Shared {
-        progress: None,
         cancel: &cancel,
-        folders: Mutex::new(HashMap::new()),
-        batches: Mutex::new(Vec::new()),
+        progress: None,
+        next_key: AtomicUsize::new(1),
+        queue: Mutex::new(Queue {
+            folders: Vec::new(),
+            active: 1,
+        }),
+        wake: Condvar::new(),
     };
-    let mut visitor = Collectors(&shared).build();
-    let error = || Err(ignore::Error::Io(io::Error::other("x")));
-    assert_eq!(visitor.visit(error()), WalkState::Continue);
+    let top = || Folder {
+        key: ROOT_KEY,
+        path: dir.path().to_path_buf(),
+        rules: None,
+    };
+    let (mut batch, mut found) = (Batch::default(), Vec::new());
+    shared.list(top(), &mut batch, &mut found).unwrap();
+    assert_eq!((batch.len(), found.len()), (2, 1));
     cancel.store(true, Ordering::Relaxed);
-    assert_eq!(visitor.visit(error()), WalkState::Quit);
-    drop(visitor);
-    let batches = shared.batches.into_inner().unwrap();
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].errors.len(), 1);
+    shared.list(top(), &mut batch, &mut found).unwrap();
+    assert_eq!((batch.len(), found.len()), (2, 1));
+    assert!(shared.next_folder(&mut found).is_none());
 }
 
 #[test]
@@ -369,8 +402,8 @@ mod unix {
     use std::sync::atomic::AtomicBool;
 
     use super::{folder, id, paths, scan_default};
-    use crate::scan::{ScanError, ScanOptions, read_sizes, scan};
-    use crate::{Kind, NodeId};
+    use crate::scan::{DirectoryOutline, ScanError, ScanOptions, changes_matter, read_sizes, scan};
+    use crate::{Kind, NodeId, Tree};
 
     /// Removes all permissions from a folder and restores them on drop,
     /// so the temporary folder can be deleted even if the test fails.
@@ -444,6 +477,10 @@ mod unix {
             matches!(&err, ScanError::Root(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
             "{err:?}"
         );
+        let cancel = AtomicBool::new(false);
+        let err = crate::scan_storage(&root, &cancel, None).unwrap_err();
+        assert!(matches!(err, ScanError::Root(_)), "{err:?}");
+        assert!(!cancel.into_inner(), "the flag is the caller's to set");
     }
 
     #[test]
@@ -491,6 +528,108 @@ mod unix {
         assert_eq!(paths(&tree), ["sub", "sub/also.txt", "keep.txt"]);
         read_sizes(&tree, &AtomicBool::new(false)).unwrap();
         assert_eq!(tree.size(NodeId::ROOT), Some(2));
+    }
+
+    /// Runs `check` on a repository where one rule file, at the root and in
+    /// `sub`, is a pipe, then a link to a device that never ends.
+    fn with_endless_rules(check: impl Fn(&Path)) {
+        let pipe = |path: &Path| {
+            let made = Command::new("mkfifo").arg(path).status().unwrap();
+            assert!(made.success());
+        };
+        let device = |path: &Path| symlink("/dev/zero", path).unwrap();
+        for trap in [&pipe as &dyn Fn(&Path), &device] {
+            for rules in [".gitignore", ".ignore", ".git/info/exclude"] {
+                let dir = folder(&[
+                    ("a.txt", ""),
+                    ("sub/b.txt", ""),
+                    (".git/info/", ""),
+                    ("sub/.git/info/", ""),
+                ]);
+                let root = crate::canonical(dir.path()).unwrap();
+                trap(&root.join(rules));
+                trap(&root.join("sub").join(rules));
+                check(&root);
+            }
+        }
+    }
+
+    fn lists_both(tree: &Tree) {
+        assert!(tree.find("a.txt").is_some());
+        assert!(tree.find("sub/b.txt").is_some());
+    }
+
+    #[test]
+    fn a_scan_never_reads_endless_ignore_files() {
+        with_endless_rules(|root| {
+            lists_both(&scan_default(root));
+            lists_both(&scan_default(&root.join("sub/..")));
+            assert!(scan_default(&root.join("sub")).find("b.txt").is_some());
+        });
+    }
+
+    #[test]
+    fn an_outline_never_reads_endless_ignore_files() {
+        with_endless_rules(|root| {
+            let (options, cancel) = (ScanOptions::default(), AtomicBool::new(false));
+            let (mut outline, _) = DirectoryOutline::open(root, options, None, &cancel).unwrap();
+            lists_both(&outline.read(&root.join("sub"), &cancel).unwrap().unwrap());
+        });
+    }
+
+    #[test]
+    fn a_change_check_never_reads_endless_ignore_files() {
+        with_endless_rules(|root| {
+            let options = ScanOptions::default();
+            let everything = ScanOptions { show_ignored: true };
+            let tree = scan(root, everything, &AtomicBool::new(false)).unwrap();
+            let new = root.join("sub/new.txt");
+            fs::write(&new, "").unwrap();
+            assert!(changes_matter(&tree, NodeId::ROOT, options, &[new]));
+        });
+    }
+
+    #[test]
+    fn a_storage_scan_never_reads_endless_ignore_files() {
+        with_endless_rules(|root| {
+            let report = crate::scan_storage(root, &AtomicBool::new(false), None).unwrap();
+            let node = report.node(report.node_for_abs(&root.join("sub/b.txt")).unwrap());
+            assert_eq!(node.flags.bucket(), crate::HiddenBucket::Visible);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_smb_listing_never_reads_endless_ignore_files() {
+        use crate::scan::{CacheMode, smb};
+        with_endless_rules(|root| {
+            let cache = tempfile::tempdir().unwrap();
+            let (options, cancel) = (ScanOptions::default(), AtomicBool::new(false));
+            let manifest = cache.path().join("index");
+            let indexed = smb::indexed(root, options, &cancel, None, &manifest, CacheMode::Rebuild);
+            lists_both(&indexed.unwrap().0);
+        });
+    }
+
+    #[test]
+    fn an_ignore_file_over_a_mebibyte_has_no_rules() {
+        let (limit, rule) = (1024 * 1024, "hide.txt\n");
+        let padded = |len: usize| format!("{rule}{}", "#".repeat(len - rule.len()));
+        for (rules, hidden) in [(padded(limit), true), (padded(limit + 1), false)] {
+            let dir = folder(&[("hide.txt", ""), (".gitignore", &rules)]);
+            assert_eq!(scan_default(dir.path()).find("hide.txt").is_none(), hidden);
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_regular_ignore_file_applies() {
+        let rules = folder(&[("rules", "hide.txt\n"), ("git/info/exclude", "gone.txt\n")]);
+        for name in [".gitignore", ".ignore"] {
+            let dir = folder(&[("hide.txt", ""), ("gone.txt", ""), ("sub/hide.txt", "")]);
+            symlink(rules.path().join("rules"), dir.path().join(name)).unwrap();
+            symlink(rules.path().join("git"), dir.path().join(".git")).unwrap();
+            assert_eq!(paths(&scan_default(dir.path())), ["sub", name]);
+        }
     }
 }
 
@@ -575,7 +714,7 @@ fn walker_progress_counts_each_listed_entry_once() {
     for n in 0..1100 {
         fs::write(dir.path().join("nested").join(n.to_string()), "").unwrap();
     }
-    let count = std::sync::atomic::AtomicUsize::new(0);
+    let count = AtomicUsize::new(0);
     let tree = super::scan_observed(
         dir.path(),
         ScanOptions::default(),
@@ -800,4 +939,151 @@ fn unix_non_utf8_and_replacement_char_files_scan_size_and_watch_without_collisio
         ScanOptions::default(),
         &[bad],
     ));
+}
+
+const RULE_FOLDERS: [&str; 6] = ["", "x", "x/y", "x/y/z", "w", "w/x"];
+const RULE_LINES: [&str; 14] = [
+    "*.log",
+    "!a.log",
+    "/b.txt",
+    "x/",
+    "x/b.txt",
+    "**/c.tmp",
+    "!x/",
+    "*",
+    "!*.txt",
+    "y",
+    "/x/y/",
+    "y/z/a.log",
+    "# b.txt",
+    "\\#c.tmp",
+];
+
+#[derive(Clone, Copy, Debug)]
+enum Repository {
+    None,
+    Git,
+    Jj,
+    Worktree,
+}
+
+/// A folder's repository mark, then the rules of its `.gitignore`, its
+/// `.ignore` and its repository's `info/exclude`, as places in `RULE_LINES`.
+type FolderRules = (Repository, [Vec<usize>; 3]);
+
+fn folder_rules() -> impl Strategy<Value = FolderRules> {
+    let repository = prop_oneof![
+        6 => Just(Repository::None),
+        2 => Just(Repository::Git),
+        1 => Just(Repository::Jj),
+        1 => Just(Repository::Worktree),
+    ];
+    let lines = || prop::collection::vec(0..RULE_LINES.len(), 0..3);
+    (repository, [lines(), lines(), lines()])
+}
+
+fn write_rules(top: &Path, git_dirs: &Path, rules: &[FolderRules]) {
+    for (ix, (repository, [gitignore, dot_ignore, exclude])) in rules.iter().enumerate() {
+        let dir = top.join(RULE_FOLDERS[ix]);
+        fs::create_dir_all(&dir).unwrap();
+        for file in ["a.log", "b.txt", "c.tmp"] {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        let write = |path: &Path, lines: &[usize]| {
+            if !lines.is_empty() {
+                let lines: Vec<&str> = lines.iter().map(|&line| RULE_LINES[line]).collect();
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, lines.join("\n")).unwrap();
+            }
+        };
+        write(&dir.join(".gitignore"), gitignore);
+        write(&dir.join(".ignore"), dot_ignore);
+        match repository {
+            Repository::None => {}
+            Repository::Git => {
+                fs::create_dir_all(dir.join(".git")).unwrap();
+                write(&dir.join(".git/info/exclude"), exclude);
+            }
+            Repository::Jj => fs::create_dir_all(dir.join(".jj")).unwrap(),
+            Repository::Worktree => {
+                let common = git_dirs.join(ix.to_string());
+                let own = common.join("worktrees/linked");
+                fs::create_dir_all(&own).unwrap();
+                fs::write(own.join("commondir"), "../..\n").unwrap();
+                fs::write(dir.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+                write(&common.join("info/exclude"), exclude);
+            }
+        }
+    }
+}
+
+/// What the `ignore` crate's own walker lists: the reference for the rules.
+fn listed_by_ignore(root: &Path) -> Vec<String> {
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.hidden(false)
+        .filter_entry(|entry| entry.file_name() != ".git");
+    if !super::rules::inside_git_work_tree(root) {
+        walk.parents(false).require_git(false);
+    }
+    let mut listed: Vec<String> = walk
+        .build()
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path != root)
+        .map(|path| slashed(path.strip_prefix(root).unwrap()))
+        .collect();
+    listed.sort();
+    listed
+}
+
+fn slashed(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
+}
+
+fn sorted(tree: &Tree) -> Vec<String> {
+    let mut listed = paths(tree);
+    listed.sort();
+    listed
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn every_listing_follows_the_rules_the_ignore_crate_does(
+        rules in prop::collection::vec(folder_rules(), RULE_FOLDERS.len()),
+        root in prop::sample::select(RULE_FOLDERS.to_vec()),
+    ) {
+        let (top, git_dirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_rules(top.path(), git_dirs.path(), &rules);
+        let root = crate::canonical(&top.path().join(root)).unwrap();
+        let expected = listed_by_ignore(&root);
+        prop_assert_eq!(sorted(&scan_default(&root)), expected.clone());
+
+        let everything = paths(&scan_ignored_too(&root));
+        let (options, cancel) = (ScanOptions::default(), AtomicBool::new(false));
+        let saved = crate::SavedFolder {
+            path: root.clone(),
+            open: everything.clone(),
+            selection: crate::SavedSelection::default(),
+        };
+        let (_, outline) =
+            super::DirectoryOutline::open(&root, options, Some(&saved), &cancel).unwrap();
+        prop_assert_eq!(sorted(&outline), expected.clone());
+
+        #[cfg(target_os = "macos")]
+        {
+            let manifest = git_dirs.path().join("index");
+            let mode = super::CacheMode::Rebuild;
+            let indexed = super::smb::indexed(&root, options, &cancel, None, &manifest, mode);
+            prop_assert_eq!(sorted(&indexed.unwrap().0), expected.clone());
+        }
+
+        let report = crate::scan_storage(&root, &cancel, None).unwrap();
+        for path in everything {
+            let node = report.node_for_abs(&root.join(&path)).unwrap();
+            let shown = !report.node(node).flags.is_ignored();
+            prop_assert_eq!(shown, expected.contains(&path), "{}", path);
+        }
+    }
 }

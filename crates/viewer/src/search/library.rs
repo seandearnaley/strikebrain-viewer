@@ -413,94 +413,22 @@ impl<'a> BuildCtx<'a> {
         Ok(())
     }
 
-    fn process_homogeneous_batch(
+    fn index_metadata_only(
         &mut self,
         db: &mut Index,
-        warm: &WarmSnapshot,
         inventory: &mut Inventory<'a>,
         batch: Vec<(NodeId<'a>, MediaKind)>,
-        publish: &mut impl FnMut(Progress),
     ) -> Result<()> {
-        let Some(&(_, media)) = batch.first() else {
-            return Ok(());
-        };
-        if media != MediaKind::Text && !self.policy.media_vectors_enabled {
-            for (id, _) in batch {
-                ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
-                let path = self.tree.abs_path(id);
-                let relative = path.strip_prefix(self.root)?;
-                let read = FileVersion::of(&path);
-                let outcome = self
-                    .log
-                    .processing(relative, || db.index_media_metadata_only(&path, media))?;
-                self.record(db, inventory, id, media, read, outcome)?;
-                self.pending_writes += 1;
-            }
-            return Ok(());
-        }
-
-        let mut to_batch: Vec<(NodeId<'a>, PreparedFile)> = Vec::new();
-        let mut batch_bytes = 0_u64;
-        let mut singles: Vec<NodeId<'a>> = Vec::new();
-
-        for (id, _) in batch {
+        for (id, media) in batch {
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
             let path = self.tree.abs_path(id);
             let relative = path.strip_prefix(self.root)?;
-            let probe = self
+            let read = FileVersion::of(&path);
+            let outcome = self
                 .log
-                .processing(relative, || db.probe_file(&path, media, self.policy, warm))?;
-            match probe {
-                Ok(ProbeOutcome::CachedHit) => {
-                    self.record(db, inventory, id, media, None, Ok(()))?;
-                    self.pending_writes += 1;
-                }
-                Ok(ProbeOutcome::CachedFailure(reason)) => {
-                    inventory.record_file::<()>(media, Err(anyhow::anyhow!(reason)), || {
-                        self.tree.path_from(self.top, id)
-                    })?;
-                    self.pending_writes += 1;
-                }
-                Ok(ProbeOutcome::ReusedRelated(entry)) => {
-                    self.record(db, inventory, id, media, None, Ok(()))?;
-                    self.record_entry(entry);
-                    self.pending_writes += 1;
-                }
-                Ok(ProbeOutcome::NeedsEncode(prepared)) => {
-                    let file_bytes = u64::try_from(prepared.size).unwrap_or(u64::MAX);
-                    let is_resumable = match media {
-                        MediaKind::Video => true,
-                        MediaKind::Text => file_bytes > index::PASSAGE_CACHE_MIN,
-                        MediaKind::Audio => file_bytes > AUDIO_RESUMABLE_MIN_BYTES,
-                        MediaKind::Image => false,
-                    };
-                    if is_resumable {
-                        singles.push(id);
-                    } else {
-                        if media == MediaKind::Text
-                            && !to_batch.is_empty()
-                            && batch_bytes.saturating_add(file_bytes) > TEXT_BATCH_MAX_BYTES
-                        {
-                            let ready = std::mem::take(&mut to_batch);
-                            batch_bytes = 0;
-                            self.encode_and_commit_batch(db, inventory, media, ready, publish)?;
-                            self.maybe_publish(inventory, publish);
-                        }
-                        batch_bytes = batch_bytes.saturating_add(file_bytes);
-                        to_batch.push((id, prepared));
-                    }
-                }
-                Err(error) => {
-                    self.record::<()>(db, inventory, id, media, None, Err(error))?;
-                }
-            }
-        }
-
-        if !to_batch.is_empty() {
-            self.encode_and_commit_batch(db, inventory, media, to_batch, publish)?;
-        }
-        for id in singles {
-            self.run_resumable_single(db, inventory, id, media, publish)?;
+                .processing(relative, || db.index_media_metadata_only(&path, media))?;
+            self.record(db, inventory, id, media, read, outcome)?;
+            self.pending_writes += 1;
         }
         Ok(())
     }
@@ -1213,12 +1141,11 @@ impl<'a> BuildCtx<'a> {
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
             if !self.drain_pipelined_kind(db, warm, inventory, next_kind, publish)? {
                 let pull_limit = match next_kind {
-                    MediaKind::Text => TEXT_PULL_BATCH,
-                    MediaKind::Image | MediaKind::Audio => MEDIA_PULL_BATCH,
                     MediaKind::Video => 1,
+                    _ => MEDIA_PULL_BATCH,
                 };
                 let batch = inventory.next_batch(pull_limit);
-                self.process_homogeneous_batch(db, warm, inventory, batch, publish)?;
+                self.index_metadata_only(db, inventory, batch)?;
             }
             self.maybe_commit(db)?;
             self.maybe_publish(inventory, publish);

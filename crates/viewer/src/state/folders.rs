@@ -274,6 +274,15 @@ impl PendingOpens {
         self.launch_task.is_some()
     }
 
+    fn take_waiting(&mut self, path: &Path) -> Option<SavedFolder> {
+        [&mut self.pending_waiting, &mut self.launch_waiting]
+            .into_iter()
+            .find_map(|waiting| {
+                let at = waiting.iter().position(|view| view.path == path)?;
+                Some(waiting.remove(at))
+            })
+    }
+
     pub(super) fn waiting_folders(&self) -> impl Iterator<Item = &SavedFolder> {
         self.launch_waiting
             .iter()
@@ -583,12 +592,7 @@ impl AppState {
             }
             let key = self.next_key;
             self.next_key += 1;
-            let saved = self
-                .pending_opens
-                .pending_waiting
-                .iter()
-                .position(|view| view.path == raw_path)
-                .map(|at| self.pending_opens.pending_waiting.swap_remove(at));
+            let saved = self.pending_opens.take_waiting(&raw_path);
             let mut folder = Folder::new(key, raw_path.clone(), saved, place);
             folder.reveal = reveal;
             folder.pending_resolve = Some(PendingResolve {
@@ -708,14 +712,8 @@ impl AppState {
         if pending.announce {
             cx.emit(StateEvent::FolderAdded);
         }
-        if self.folders[pos].waiting.is_none()
-            && let Some(at) = self
-                .pending_opens
-                .pending_waiting
-                .iter()
-                .position(|view| view.path == resolved)
-        {
-            self.folders[pos].waiting = Some(self.pending_opens.pending_waiting.swap_remove(at));
+        if self.folders[pos].waiting.is_none() {
+            self.folders[pos].waiting = self.pending_opens.take_waiting(&resolved);
         }
         let already_open = self
             .folders
@@ -1772,11 +1770,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let named = explorer::canonical(dir.path()).unwrap();
         loose_files(&named, &["a.txt", "saved.txt"]);
-        let view = SavedView {
+        let mut view = SavedView {
             current: Some(named.join("saved.txt")),
             show_ignored: false,
             ..view_of(&named)
         };
+        view.folders[0].selection.files = vec!["saved.txt".to_owned()];
         let state = launching(cx, vec![named.clone()], view.clone());
         state.update(cx, |state, cx| {
             state.open_paths(vec![named.clone()], Vec::new(), cx);
@@ -1789,6 +1788,7 @@ mod tests {
         state.read_with(cx, |state, _| {
             assert!(state.restore.is_none(), "it waits for nothing more");
             assert_eq!(state.current(), state.listed(&named.join("saved.txt")));
+            assert_eq!(state.selected_paths(), [named.join("saved.txt")]);
         });
     }
 

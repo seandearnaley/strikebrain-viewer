@@ -20,9 +20,12 @@ use super::protocol::{
 use crate::commands::dispatch::{metadata_to_json, validate_workspace_path};
 use crate::commands::registry::{CommandRegistry, SafetyTier};
 use crate::metadata;
-use crate::persist::Saved;
+use crate::persist::{Saved, StateStore};
 
 pub const MCP_SUBCOMMAND: &str = "mcp";
+
+const BUSY_RETRIES: u32 = 5;
+const BUSY_RETRY_WAIT: Duration = Duration::from_millis(200);
 
 const MCP_USAGE: &str = "\
 Usage: strikebrain-viewer mcp [OPTIONS]
@@ -68,7 +71,8 @@ pub fn run_cli_mcp(args: &[OsString]) -> ExitCode {
         ix += 1;
     }
 
-    let instance_path = instance_override.or_else(default_instance_path);
+    let instance_path =
+        instance_override.or_else(|| default_instance_path(StateStore::in_config_dir().as_ref()));
     let client = ureq::Agent::config_builder()
         .proxy(None)
         .http_status_as_error(false)
@@ -97,6 +101,7 @@ pub fn run_cli_mcp(args: &[OsString]) -> ExitCode {
             continue;
         }
 
+        let mut busy = false;
         if !offline_only && let Some(ref path) = instance_path {
             match try_proxy_to_live_gui(&client, path, trimmed) {
                 LiveProxy::Replied(body) => {
@@ -109,11 +114,16 @@ pub fn run_cli_mcp(args: &[OsString]) -> ExitCode {
                     continue;
                 }
                 LiveProxy::Accepted => continue,
+                LiveProxy::Busy => busy = true,
                 LiveProxy::Fallback => {}
             }
         }
 
         let response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+            Ok(req) if busy => req.id.map(|id| {
+                let message = "Strikebrain Viewer is busy; retry shortly";
+                JsonRpcResponse::err(id, -32000, message, None)
+            }),
             Ok(req) => handle_offline_rpc(req),
             Err(err) => Some(JsonRpcResponse::err(
                 Value::Null,
@@ -137,28 +147,36 @@ pub fn run_cli_mcp(args: &[OsString]) -> ExitCode {
 enum LiveProxy {
     Replied(String),
     Accepted,
+    Busy,
     Fallback,
 }
 
 fn try_proxy_to_live_gui(client: &ureq::Agent, instance_path: &Path, raw_json: &str) -> LiveProxy {
-    for attempt in 0..2 {
+    let mut refused = false;
+    let mut waits = 0;
+    loop {
         let Some(info) = read_instance_file(instance_path) else {
             return LiveProxy::Fallback;
         };
         match post_live(client, &info, raw_json) {
             ProxyResult::Response(body) => return LiveProxy::Replied(body),
             ProxyResult::Accepted => return LiveProxy::Accepted,
-            ProxyResult::Unauthorized if attempt == 0 => {}
+            ProxyResult::Unauthorized if !refused => refused = true,
+            ProxyResult::Busy if waits < BUSY_RETRIES => {
+                waits += 1;
+                std::thread::park_timeout(BUSY_RETRY_WAIT);
+            }
+            ProxyResult::Busy => return LiveProxy::Busy,
             ProxyResult::Unauthorized | ProxyResult::Unavailable => return LiveProxy::Fallback,
         }
     }
-    LiveProxy::Fallback
 }
 
 enum ProxyResult {
     Response(String),
     Accepted,
     Unauthorized,
+    Busy,
     Unavailable,
 }
 
@@ -179,6 +197,7 @@ fn post_live(client: &ureq::Agent, info: &InstanceInfo, raw_json: &str) -> Proxy
             .map_or(ProxyResult::Unavailable, ProxyResult::Response),
         202 => ProxyResult::Accepted,
         401 | 403 => ProxyResult::Unauthorized,
+        503 => ProxyResult::Busy,
         _ => ProxyResult::Unavailable,
     }
 }

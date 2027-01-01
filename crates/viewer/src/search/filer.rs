@@ -6,7 +6,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use explorer::{Kind, NodeId, Tree};
 
 use super::backend::WIDTH;
-use super::slab::{VectorSlab, centroid_unit_f32};
+use super::slab::{VectorSlab, centroid_unit_f32, dot, similarity_pct};
 use super::{SearchSettings, actor, encoder, pack};
 
 pub(crate) const MAX_SUGGESTIONS: usize = 5;
@@ -109,14 +109,14 @@ fn collect_subtree(
             let parent = abs_path
                 .parent()
                 .map_or_default(|p| p.display().to_string());
-            (parent, name.to_lowercase())
+            (parent, explorer::lowercase(&name))
         } else {
             let rel = tree.path_from(top, node);
             let parent_display = match rel.rsplit_once('/') {
                 Some((prefix, _)) => format!("{root_name} / {}", prefix.replace('/', " / ")),
                 None => root_name.to_owned(),
             };
-            let search = format!("{root_name} {rel}").to_lowercase();
+            let search = explorer::lowercase(&format!("{root_name} {rel}"));
             (parent_display, search)
         };
         let direct_files = tree
@@ -252,7 +252,7 @@ pub(crate) fn rank_from_slabs(
             let Some(&dir_index) = candidate_index.get(parent) else {
                 return;
             };
-            let sim = dot_f32(&query_vec, centroid).clamp(-1.0, 1.0);
+            let sim = dot(&query_vec, centroid).clamp(-1.0, 1.0);
             let file_name = path.file_name().and_then(|n| n.to_str());
             accumulators
                 .entry(dir_index)
@@ -267,7 +267,7 @@ pub(crate) fn rank_from_slabs(
             if acc.count == 0 || !normalize_in_place(&mut acc.sum) {
                 return None;
             }
-            let centroid_sim = dot_f32(&query_vec, &acc.sum).clamp(0.0, 1.0);
+            let centroid_sim = dot(&query_vec, &acc.sum).clamp(0.0, 1.0);
             let top_k = acc.count.min(3);
             let top_sum: f32 = acc.top3[..top_k].iter().map(|&s| s.clamp(0.0, 1.0)).sum();
             #[expect(clippy::cast_precision_loss, reason = "top_k is at most 3")]
@@ -289,7 +289,7 @@ pub(crate) fn rank_from_slabs(
                     dir_index,
                     #[cfg(test)]
                     score,
-                    display_percent: honest_percent(score),
+                    display_percent: similarity_pct(score),
                     indexed_files: acc.count,
                     top_exemplar: acc.best_name,
                 },
@@ -427,7 +427,7 @@ pub(crate) fn fuzzy_filter_dirs(
     candidates: &[CandidateDir],
     semantic_scores: &HashMap<usize, u8>,
 ) -> Vec<usize> {
-    let trimmed = query.trim().to_lowercase();
+    let trimmed = explorer::lowercase(query.trim());
     if trimmed.is_empty() {
         return (0..candidates.len()).collect();
     }
@@ -437,7 +437,7 @@ pub(crate) fn fuzzy_filter_dirs(
         .iter()
         .enumerate()
         .filter_map(|(ix, cand)| {
-            let lower_name = cand.name.to_lowercase();
+            let lower_name = explorer::lowercase(&cand.name);
             let all_in_search = terms
                 .iter()
                 .all(|term| cand.search_text.contains(term) || lower_name.contains(term));
@@ -499,14 +499,6 @@ fn normalize_in_place(vec: &mut [f32; WIDTH]) -> bool {
     true
 }
 
-fn dot_f32(a: &[f32; WIDTH], b: &[f32; WIDTH]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-fn honest_percent(score: f32) -> u8 {
-    super::slab::similarity_pct(score)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +539,19 @@ mod tests {
             parent_display: "root".to_owned(),
             search_text: format!("{name} {rel}").to_lowercase(),
             direct_files: 3,
+        }
+    }
+
+    #[test]
+    fn a_folder_is_found_however_its_accents_are_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("Rene\u{301}/2026")).unwrap();
+        let options = explorer::ScanOptions::default();
+        let tree = explorer::scan(&root, options, &false.into()).unwrap();
+        let found = collect_candidate_dirs(&tree, &[]);
+        for typed in ["ren\u{e9}", "rene\u{301}"] {
+            assert_eq!(fuzzy_filter_dirs(typed, &found, &HashMap::new()).len(), 2);
         }
     }
 

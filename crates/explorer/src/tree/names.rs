@@ -1,5 +1,7 @@
 //! Many short strings in one buffer, and the lowercasing the filter shares.
 
+use icu_normalizer::ComposingNormalizerBorrowed;
+
 use super::TreeError;
 
 /// Many strings in one `String` buffer, with one end offset per entry.
@@ -112,11 +114,18 @@ impl NameArena {
     }
 }
 
-/// Appends `s` to `out` in lowercase, one character at a time.
-///
-/// The filter lowercases its terms with this same function, so a name and a
-/// term always fold the same way. Unlike `str::to_lowercase`, it has no
-/// word-final sigma rule and allocates nothing.
+/// `s` as [`Tree::lower_name`](crate::Tree::lower_name) writes a name, so
+/// text to look for in names folds as they do.
+#[must_use]
+pub fn lowercase(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_lowercase(&mut out, s);
+    out
+}
+
+/// Appends `s` to `out` in lowercase, with accents composed: a name from a
+/// Mac or an archive may hold `é` as `e` and a combining accent. Unlike
+/// `str::to_lowercase`, it has no word-final sigma rule.
 pub(crate) fn push_lowercase(out: &mut String, s: &str) {
     if s.is_ascii() {
         let start = out.len();
@@ -125,9 +134,8 @@ pub(crate) fn push_lowercase(out: &mut String, s: &str) {
             tail.make_ascii_lowercase();
         }
     } else {
-        for c in s.chars() {
-            out.extend(c.to_lowercase());
-        }
+        let lower = s.chars().flat_map(char::to_lowercase);
+        out.extend(ComposingNormalizerBorrowed::new_nfc().normalize_iter(lower));
     }
 }
 

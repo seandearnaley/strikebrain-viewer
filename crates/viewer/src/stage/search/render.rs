@@ -26,16 +26,16 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role,
-    SharedString, StatefulInteractiveElement, Styled as _, StyledImage as _, TestSupportExt as _,
-    Window, canvas, container_query, div, img, prelude::*, px, uniform_list,
+    Anchor, AnyElement, App, Bounds, ClickEvent, Context, FontWeight, IntoElement, MouseButton,
+    MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, Role, SharedString,
+    StatefulInteractiveElement, Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas,
+    container_query, div, img, prelude::*, px, uniform_list,
 };
 
 use super::{
     ActiveDownload, BannerState, ResultVectors, SearchLayout, StageSearch, StageSearchEvent,
 };
-use crate::explorer_panel::{ModelDownloadState, grouped};
+use crate::explorer_panel::{ModelDownloadState, counted, grouped};
 use crate::keys::{SEARCH_INPUT, SEARCH_RESULTS};
 use crate::row::file_icon;
 use crate::search::{
@@ -793,8 +793,8 @@ impl StageSearch {
         }
         if !self.is_searching() && self.results.unscanned_images > 0 {
             label.push_str(" · ");
-            label.push_str(&grouped(self.results.unscanned_images));
-            label.push_str(" images not scanned");
+            label.push_str(&counted(self.results.unscanned_images as u64, "image"));
+            label.push_str(" not scanned");
         }
         let text: SharedString = label.into();
         Some(
@@ -2392,7 +2392,6 @@ fn render_steer_button(
     cx: &Context<StageSearch>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let key_path = path.clone();
     div()
         .id(id)
         .test_support()
@@ -2419,14 +2418,6 @@ fn render_steer_button(
             cx.stop_propagation();
             this.steer_file_seed(path.clone(), polarity, cx);
         }))
-        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if !ev.keystroke.modifiers.modified()
-                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-            {
-                cx.stop_propagation();
-                this.steer_file_seed(key_path.clone(), polarity, cx);
-            }
-        }))
         .child(Icon::new(icon).size_3().text_color(accent))
 }
 
@@ -2436,7 +2427,6 @@ fn render_similar_button(
     cx: &Context<StageSearch>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let key_path = path.clone();
     div()
         .id(("search-similar", ix))
         .test_support()
@@ -2463,14 +2453,6 @@ fn render_similar_button(
             cx.stop_propagation();
             this.pivot_similar(path.clone(), cx);
         }))
-        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if !ev.keystroke.modifiers.modified()
-                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-            {
-                cx.stop_propagation();
-                this.pivot_similar(key_path.clone(), cx);
-            }
-        }))
         .child(
             Icon::new(Icons::Sparkles)
                 .size_3()
@@ -2492,7 +2474,6 @@ fn render_audition_button(
     } else {
         "Audition clip"
     };
-    let key_path = Arc::clone(&path);
     div()
         .id(("search-audition", ix))
         .test_support()
@@ -2521,14 +2502,6 @@ fn render_audition_button(
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.toggle_audition(Arc::clone(&path), start_ms, cx);
-        }))
-        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if !ev.keystroke.modifiers.modified()
-                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-            {
-                cx.stop_propagation();
-                this.toggle_audition(Arc::clone(&key_path), start_ms, cx);
-            }
         }))
         .child(Icon::new(icon).size_3().text_color(if playing {
             theme.primary_foreground
@@ -3033,15 +3006,6 @@ fn render_search_stack_badge(
             cx.stop_propagation();
             this.groups.toggle_stack(stack_id);
             cx.notify();
-        }))
-        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if !ev.keystroke.modifiers.modified()
-                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-            {
-                cx.stop_propagation();
-                this.groups.toggle_stack(stack_id);
-                cx.notify();
-            }
         }))
         .child(Icon::new(Icons::Layers).size_3().text_color(if expanded {
             theme.primary_foreground

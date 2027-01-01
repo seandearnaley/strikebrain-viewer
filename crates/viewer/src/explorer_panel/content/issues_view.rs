@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
@@ -41,32 +42,37 @@ impl ExplorerPanel {
 
         let folders_with_issues =
             collect_issue_folders(pass_errors.iter().chain(storage.issues.iter()));
-        let folder_scoped: Vec<&IndexIssue> = pass_errors
+        let folder_scoped: Vec<(usize, &IndexIssue)> = pass_errors
             .iter()
             .chain(storage.issues.iter())
-            .filter(|issue| folder_filter.is_none_or(|root| issue.root.as_path() == root))
+            .enumerate()
+            .filter(|(_, issue)| folder_filter.is_none_or(|root| issue.root.as_path() == root))
             .collect();
 
         let error_count = folder_scoped
             .iter()
-            .filter(|i| i.severity == IssueSeverity::Error)
+            .filter(|(_, i)| i.severity == IssueSeverity::Error)
             .count();
-        let warning_count = folder_scoped.len().saturating_sub(error_count);
+        let issue_count = folder_scoped.len();
+        let warning_count = issue_count.saturating_sub(error_count);
 
-        let severity_scoped: Vec<&IndexIssue> = folder_scoped
+        let severity_scoped: Vec<(usize, &IndexIssue)> = folder_scoped
             .iter()
             .copied()
-            .filter(|issue| severity_filter.is_none_or(|sev| issue.severity == sev))
+            .filter(|(_, issue)| severity_filter.is_none_or(|sev| issue.severity == sev))
             .collect();
 
         let category_counts = collect_category_counts(&severity_scoped);
-        let filtered: Rc<Vec<IndexIssue>> = Rc::new(
-            severity_scoped
-                .into_iter()
-                .filter(|issue| category_filter.is_none_or(|cat| issue.category == cat))
-                .cloned()
-                .collect(),
-        );
+        let shown = severity_scoped
+            .into_iter()
+            .filter(|(_, issue)| category_filter.is_none_or(|cat| issue.category == cat))
+            .map(|(ix, _)| ix)
+            .collect();
+        let filtered = Rc::new(ShownIssues {
+            stored: Arc::clone(&storage.issues),
+            shown,
+            pass_errors,
+        });
 
         let retry_roots: Vec<PathBuf> = folder_filter
             .map_or_else(
@@ -82,7 +88,7 @@ impl ExplorerPanel {
             &folders_with_issues,
             folder_filter,
             severity_filter,
-            folder_scoped.len(),
+            issue_count,
             error_count,
             warning_count,
             retry_roots,
@@ -94,7 +100,7 @@ impl ExplorerPanel {
             folder_filter.is_some() || severity_filter.is_some() || category_filter.is_some();
         let show_folder_name = folder_filter.is_none() && folders_with_issues.len() > 1;
 
-        let body = if filtered.is_empty() {
+        let body = if filtered.shown.is_empty() {
             empty_issues_state(panel, has_active_filter, cx)
         } else {
             render_virtualized_issues(panel, filtered, show_folder_name, scroll)
@@ -135,6 +141,27 @@ impl ExplorerPanel {
     }
 }
 
+/// `shown` holds places in `pass_errors` followed by `stored`.
+struct ShownIssues {
+    pass_errors: Vec<IndexIssue>,
+    stored: Arc<[IndexIssue]>,
+    shown: Vec<usize>,
+}
+
+impl ShownIssues {
+    fn get(&self, row: usize) -> Option<&IndexIssue> {
+        let place = *self.shown.get(row)?;
+        place.checked_sub(self.pass_errors.len()).map_or_else(
+            || self.pass_errors.get(place),
+            |stored| self.stored.get(stored),
+        )
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &IndexIssue> {
+        (0..self.shown.len()).filter_map(|row| self.get(row))
+    }
+}
+
 fn collect_issue_folders<'a>(issues: impl Iterator<Item = &'a IndexIssue>) -> Vec<PathBuf> {
     let mut seen = Vec::new();
     for issue in issues {
@@ -145,9 +172,9 @@ fn collect_issue_folders<'a>(issues: impl Iterator<Item = &'a IndexIssue>) -> Ve
     seen
 }
 
-fn collect_category_counts(issues: &[&IndexIssue]) -> Vec<(IssueCategory, usize)> {
+fn collect_category_counts(issues: &[(usize, &IndexIssue)]) -> Vec<(IssueCategory, usize)> {
     let mut counts: BTreeMap<IssueCategory, usize> = BTreeMap::new();
-    for issue in issues {
+    for (_, issue) in issues {
         *counts.entry(issue.category).or_insert(0) += 1;
     }
     let mut pairs: Vec<(IssueCategory, usize)> = counts.into_iter().collect();
@@ -168,7 +195,7 @@ fn render_issues_toolbar(
     error_count: usize,
     warning_count: usize,
     retry_roots: Vec<PathBuf>,
-    filtered: Rc<Vec<IndexIssue>>,
+    filtered: Rc<ShownIssues>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -180,7 +207,7 @@ fn render_issues_toolbar(
         warning_count,
     );
 
-    let copy_disabled = filtered.is_empty();
+    let copy_disabled = filtered.shown.is_empty();
     let retry_panel = panel.clone();
     let retry_disabled = retry_roots.is_empty();
 
@@ -213,7 +240,7 @@ fn render_issues_toolbar(
                 .disabled(copy_disabled)
                 .tooltip("Copy filtered issues as tab-separated text")
                 .on_click(move |_, _, cx| {
-                    let report_text = format_issue_report(&filtered);
+                    let report_text = format_issue_report(filtered.iter());
                     cx.write_to_clipboard(ClipboardItem::new_string(report_text));
                 }),
         );
@@ -365,11 +392,11 @@ fn render_category_pills(
 
 fn render_virtualized_issues(
     panel: &Entity<ExplorerPanel>,
-    issues: Rc<Vec<IndexIssue>>,
+    issues: Rc<ShownIssues>,
     show_folder_name: bool,
     scroll: &UniformListScrollHandle,
 ) -> AnyElement {
-    let count = issues.len();
+    let count = issues.shown.len();
     let list_panel = panel.clone();
     div()
         .relative()
@@ -379,7 +406,16 @@ fn render_virtualized_issues(
         .child(
             uniform_list("index-issues-list", count, move |range, _, cx| {
                 range
-                    .map(|ix| render_issue_row(&list_panel, ix, &issues[ix], show_folder_name, cx))
+                    .filter_map(|ix| {
+                        let issue = issues.get(ix)?;
+                        Some(render_issue_row(
+                            &list_panel,
+                            ix,
+                            issue,
+                            show_folder_name,
+                            cx,
+                        ))
+                    })
                     .collect()
             })
             .track_scroll(scroll)

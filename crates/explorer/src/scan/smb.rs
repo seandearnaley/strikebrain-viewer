@@ -10,15 +10,19 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, open, statat, statfs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::{ALWAYS_SKIPPED, CacheMode, ScanError, ScanOptions, matcher, walk_threads};
+use super::rules::IgnoreLayer;
+use super::{ALWAYS_SKIPPED, CacheMode, ScanError, ScanOptions, walk_threads};
 use crate::tree::RawTree;
 use crate::{Kind, Tree};
+
+/// Amortizes progress messages over entries already read by a worker.
+const PROGRESS_BATCH: usize = 1024;
 
 pub(super) fn is_smb(root: &Path) -> Result<bool, ScanError> {
     let mount = statfs(root).map_err(|err| ScanError::Root(err.into()))?;
@@ -210,14 +214,14 @@ fn listing(
             _ => continue,
         };
         entries.push((Name::from_os(name), kind));
-        if entries.len().is_multiple_of(super::PROGRESS_BATCH)
+        if entries.len().is_multiple_of(PROGRESS_BATCH)
             && let Some(counter) = progress
         {
-            counter.fetch_add(super::PROGRESS_BATCH, Ordering::Relaxed);
+            counter.fetch_add(PROGRESS_BATCH, Ordering::Relaxed);
         }
     }
     if let Some(counter) = progress {
-        counter.fetch_add(entries.len() % super::PROGRESS_BATCH, Ordering::Relaxed);
+        counter.fetch_add(entries.len() % PROGRESS_BATCH, Ordering::Relaxed);
     }
     let stable = complete && stamp == Stamp::from(dir.stat()?);
     Ok((
@@ -232,12 +236,13 @@ fn listing(
 struct Job {
     id: u32,
     relative: PathBuf,
+    rules: Option<Arc<IgnoreLayer>>,
     cached: Option<Listing>,
 }
 
 type ResultRow = (Job, io::Result<(Listing, bool)>);
 
-/// One coordinator owns the tree and the live ignore matcher. Workers return
+/// One coordinator owns the tree and reads the live ignore rules. Workers return
 /// one listing at a time, so a large sibling never holds up descent elsewhere.
 pub(super) fn indexed(
     root: &Path,
@@ -326,22 +331,23 @@ fn collect(
 ) -> Result<(RawTree, Manifest, usize), ScanError> {
     let mut current = Vec::with_capacity(previous.len());
     let mut reads = 0;
-    let mut matcher = matcher(root, options);
     let root_name = root
         .file_name()
         .unwrap_or(root.as_os_str())
         .to_string_lossy();
     let mut raw = RawTree::new(&root_name, false)?;
-    let mut enqueue = |id, relative: PathBuf| {
+    let mut enqueue = |id, relative: PathBuf, rules| {
         let cached = previous.remove(relative.as_os_str());
         send.send(Job {
             id,
             relative,
+            rules,
             cached,
         })
         .expect("the worker queue is alive through collection");
     };
-    enqueue(0, PathBuf::new());
+    let above = (!options.show_ignored).then(|| IgnoreLayer::for_root(root, true));
+    enqueue(0, PathBuf::new(), above);
     let mut pending = 1usize;
     while pending > 0 {
         let (job, result) = results
@@ -360,18 +366,28 @@ fn collect(
             }
         };
         reads += usize::from(read);
+        let mut path = root.join(&job.relative);
+        // A listing leaves `.git` out, so the rules ask the disk for it.
+        let names = listing.entries.iter().map(|(name, _)| name.as_os());
+        let names = names.chain([OsStr::new(".git")]);
+        let rules = job.rules.map(|rules| rules.for_dir(&path, names));
         for (i, (name, kind)) in listing.entries.iter().enumerate() {
-            if i.is_multiple_of(super::PROGRESS_BATCH) && cancel.load(Ordering::Relaxed) {
+            if i.is_multiple_of(PROGRESS_BATCH) && cancel.load(Ordering::Relaxed) {
                 return Err(ScanError::Cancelled);
             }
             let name = name.as_os();
-            let relative = job.relative.join(name);
-            if matcher.matched(&relative, *kind == Kind::Dir).is_ignore() {
+            let is_dir = *kind == Kind::Dir;
+            path.push(name);
+            let ignored = rules
+                .as_ref()
+                .is_some_and(|rules| rules.is_ignored(&path, is_dir));
+            path.pop();
+            if ignored {
                 continue;
             }
             let id = raw.push_os(job.id, name, *kind)?;
-            if *kind == Kind::Dir {
-                enqueue(id, relative);
+            if is_dir {
+                enqueue(id, job.relative.join(name), rules.clone());
                 pending += 1;
             }
         }
@@ -399,7 +415,7 @@ struct SizeSnapshot {
 }
 
 impl SizeCache {
-    fn load(&mut self, tree: &Tree) -> Option<std::sync::Arc<[Option<u64>]>> {
+    fn load(&mut self, tree: &Tree) -> Option<Arc<[Option<u64>]>> {
         let mut snapshot: SizeSnapshot =
             match fs::read(&self.path).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
                 Ok(snapshot) => snapshot,

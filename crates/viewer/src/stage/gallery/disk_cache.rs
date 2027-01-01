@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use fast_image_resize::images::Image;
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use fast_image_resize::{FilterType, MulDiv, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use gpui_kit::RenderImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
@@ -81,6 +81,7 @@ pub(crate) struct CachedFrame<'a> {
 pub(crate) enum EntryKind {
     Thumbnail,
     VideoStrip,
+    Waveform,
 }
 
 struct EvictGuard<'a>(&'a AtomicBool);
@@ -308,6 +309,7 @@ impl DiskCache {
             EntryKind::Thumbnail => hasher.update(b"thumb-srgb-v2"),
             // A video named x.png is looked up as a picture first.
             EntryKind::VideoStrip => hasher.update(b"video-strip-v1"),
+            EntryKind::Waveform => hasher.update(b"waveform-v1"),
         }
         let digest = hex::encode(hasher.finalize());
         let shard = digest.get(..2)?;
@@ -634,12 +636,15 @@ pub(crate) fn resize_bgra(
     dst_w: u32,
     dst_h: u32,
 ) -> Option<Vec<u8>> {
-    let src = Image::from_vec_u8(src_w, src_h, src_pixels, PixelType::U8x4).ok()?;
+    let mut src = Image::from_vec_u8(src_w, src_h, src_pixels, PixelType::U8x4).ok()?;
     let mut dst = Image::new(dst_w, dst_h, PixelType::U8x4);
+    let alpha = MulDiv::new();
+    alpha.multiply_alpha_inplace(&mut src).ok()?;
     let options = ResizeOptions::new()
         .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
-        .use_alpha(true);
+        .use_alpha(false);
     Resizer::new().resize(&src, &mut dst, &options).ok()?;
+    alpha.divide_alpha_inplace(&mut dst).ok()?;
     Some(dst.into_vec())
 }
 

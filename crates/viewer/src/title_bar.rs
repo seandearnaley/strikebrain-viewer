@@ -8,12 +8,12 @@
 //! and the scan's progress along its bottom edge. While the explorer is
 //! hidden the part holds only the lights' room and the sidebar button, and
 //! no rule is drawn. Its part over the stage holds Back and Forward, the
-//! stage's title, Search, Related and Present, and an update ready to
-//! install. Its buttons dispatch the window's actions, which the root view
-//! handles, so a button, a menu item and a key run the same code. Windows
-//! and Linux draw no menu bar, so there More ends with the update commands.
-//! More always shows; with nothing open it leaves out the explorer's
-//! commands.
+//! stage's title, an update ready to install, MCP while its server is on,
+//! Search, Inspector, Related and Present. Its buttons dispatch the window's
+//! actions, which the root view handles, so a button, a menu item and a key
+//! run the same code. Windows and Linux draw no menu bar, so there More ends
+//! with the update commands. More always shows; with nothing open it leaves
+//! out the explorer's commands.
 //!
 //! The Kit pads its bar 80 px on macOS (12 px elsewhere) for the traffic
 //! lights; this bar zeroes that padding and keeps the room inside its
@@ -41,10 +41,11 @@ use gpui_kit::{
 };
 
 use crate::keys::{
-    AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll, DeselectAll,
-    ExpandAll, GoBack, GoForward, OpenCommandPalette, OpenInFullWindow, OpenKeyboardShortcuts,
-    OpenMcpControlCenter, OpenSearch, Refresh, SelectAllFiles, ShowUpdate, StartPresenting,
-    ToggleCheckAutomatically, ToggleInspector, ToggleRelated, ToggleShowIgnored, ToggleSidebar,
+    self, AppearanceDark, AppearanceLight, AppearanceSystem, CheckForUpdates, CollapseAll,
+    DeselectAll, ExpandAll, GoBack, GoForward, OpenCommandPalette, OpenInFullWindow,
+    OpenKeyboardShortcuts, OpenMcpControlCenter, OpenSearch, Refresh, SelectAllFiles, ShowUpdate,
+    StartPresenting, ToggleCheckAutomatically, ToggleInspector, ToggleRelated, ToggleShowIgnored,
+    ToggleSidebar,
 };
 use crate::state::{AppState, ScanStatus};
 use crate::theme::Appearance;
@@ -173,6 +174,7 @@ pub(crate) fn window_bar(
             stage_width,
             updater,
             mcp_mode,
+            window,
             cx,
         ))
 }
@@ -287,10 +289,7 @@ fn more(
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
             menu.menu("Command Palette…", Box::new(OpenCommandPalette))
                 .menu_with_disabled("Search…", Box::new(OpenSearch), !open)
-                .menu(
-                    "Index Settings…",
-                    Box::new(crate::keys::ManageContentSearch),
-                )
+                .menu("Index Settings…", Box::new(keys::ManageContentSearch))
                 .when(open, |menu| {
                     menu.menu_with_disabled(expand, Box::new(ExpandAll), !has_tree)
                         .menu_with_disabled("Collapse All", Box::new(CollapseAll), !has_tree)
@@ -334,15 +333,13 @@ fn more(
         })
 }
 
-/// The part over the stage: Back and Forward, its title, the update
-/// `offer` if any, and Present. Beside the explorer its left border is the
-/// rule that continues the split's divider.
 fn stage_part(
     app_state: &gpui_kit::Entity<AppState>,
     beside_explorer: bool,
     stage_width: Pixels,
     updater: Option<&Updater>,
     mcp_mode: crate::McpAccessMode,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let state = app_state.read(cx);
@@ -410,7 +407,7 @@ fn stage_part(
             part.child(mcp_status_pill(mcp_mode, cx))
         })
         .when(!state.is_empty(), |part| {
-            part.child(search_pill(state.shows_search(), cx))
+            part.child(search_pill(state.shows_search(), window, cx))
         })
         .when(!state.is_empty(), |part| {
             let inspector_open = state.shows_inspector();
@@ -457,14 +454,8 @@ fn mcp_status_pill(mode: crate::McpAccessMode, cx: &App) -> Button {
         .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenMcpControlCenter), cx))
 }
 
-/// Crisp Title Bar search entry pill showing the platform shortcut (`⌘K` / `Ctrl+K`).
-fn search_pill(active: bool, cx: &App) -> impl IntoElement + use<> {
+fn search_pill(active: bool, window: &Window, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let shortcut = if cfg!(target_os = "macos") {
-        "⌘K"
-    } else {
-        "Ctrl+K"
-    };
     let bg = if active {
         theme.accent
     } else {
@@ -510,12 +501,17 @@ fn search_pill(active: bool, cx: &App) -> impl IntoElement + use<> {
                 })
                 .child("Search"),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground.opacity(0.8))
-                .child(shortcut),
-        )
+        .when_some(keys::hint(&OpenSearch, None, window), |pill, key| {
+            pill.child(
+                div()
+                    .id("title-search-key")
+                    .test_support()
+                    .aria_label(key.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground.opacity(0.8))
+                    .child(key),
+            )
+        })
 }
 
 pub(crate) fn activity_label(

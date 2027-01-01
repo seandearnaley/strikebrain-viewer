@@ -12,6 +12,7 @@
 //! another, so ids stay pre-order and every subtree stays one range.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::ops::Range;
@@ -36,6 +37,7 @@ pub(crate) mod tests;
 
 pub(crate) use build::{NO_PARENT, RawTree};
 use names::NameArena;
+pub use names::lowercase;
 pub(crate) use names::{extension_of, push_lowercase};
 
 /// What a node is on disk.
@@ -730,6 +732,27 @@ impl Tree {
             }
             Some(node)
         })
+    }
+
+    /// What [`Tree::find_abs`] finds for each of `paths`, in no order,
+    /// looking through the children of each folder on them once.
+    pub(crate) fn find_all_abs(&self, paths: &[PathBuf]) -> Vec<NodeId<'_>> {
+        let mut found = Vec::new();
+        let mut wanted: HashMap<&Path, HashSet<&OsStr>> = HashMap::new();
+        for path in paths {
+            if let Some(top) = self.folder_at(path) {
+                found.push(top);
+            } else if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
+                wanted.entry(folder).or_default().insert(name);
+            }
+        }
+        for (folder, names) in wanted {
+            if let Some(folder) = self.find_abs(folder) {
+                let children = self.children(folder).iter().copied();
+                found.extend(children.filter(|&child| names.contains(self.native_name(child))));
+            }
+        }
+        found
     }
 
     /// The node and its ancestors up to, but not including, `from`.

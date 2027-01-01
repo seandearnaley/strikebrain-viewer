@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui_kit::{App, BorrowAppContext as _, Global};
+use gpui_kit::{App, AppContext as _, BorrowAppContext as _, Global};
 use serde::{Deserialize, Serialize};
 
-use crate::persist::project_dirs;
+use crate::persist::update_file;
 
 const HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
 const MAX_ENTRIES: usize = 256;
@@ -28,45 +28,52 @@ pub(crate) struct FrecencyStore {
     path: PathBuf,
 }
 
+impl FrecencyFile {
+    fn read(bytes: &[u8]) -> Self {
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    fn record(&mut self, command_id: &str, now: u64) {
+        let decayed = self
+            .entries
+            .get(command_id)
+            .map_or(0.0, |e| decay(e.score, e.last_used, now));
+        self.entries.insert(
+            command_id.to_owned(),
+            FrecencyEntry {
+                score: (decayed + 10.0).min(100.0),
+                last_used: now,
+            },
+        );
+        if self.entries.len() > MAX_ENTRIES {
+            prune_lowest(&mut self.entries, now);
+        }
+    }
+}
+
 impl FrecencyStore {
     #[must_use]
-    pub(crate) fn in_data_dir() -> Option<Self> {
-        Some(Self {
-            path: project_dirs()?
-                .data_local_dir()
-                .join("command-frecency.json"),
-        })
+    pub(crate) const fn at(path: PathBuf) -> Self {
+        Self { path }
     }
 
     #[must_use]
-    fn load(&self) -> HashMap<String, FrecencyEntry> {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return HashMap::new();
-        };
-        serde_json::from_slice::<FrecencyFile>(&bytes).map_or_default(|f| f.entries)
+    fn load(&self) -> FrecencyFile {
+        fs::read(&self.path).map_or_default(|bytes| FrecencyFile::read(&bytes))
     }
 
-    fn save(&self, entries: &HashMap<String, FrecencyEntry>) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let payload = FrecencyFile {
-            entries: entries.clone(),
-        };
-        let bytes = serde_json::to_vec(&payload).map_err(io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, &self.path)
+    fn record(&self, command_id: &str, now: u64) -> io::Result<()> {
+        update_file(&self.path, |bytes| {
+            let mut history = bytes.map_or_default(|bytes| FrecencyFile::read(&bytes));
+            history.record(command_id, now);
+            serde_json::to_vec(&history).map_err(io::Error::other)
+        })
     }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct FrecencyState {
-    entries: HashMap<String, FrecencyEntry>,
+    history: FrecencyFile,
     store: Option<FrecencyStore>,
 }
 
@@ -74,16 +81,12 @@ impl Global for FrecencyState {}
 
 impl FrecencyState {
     pub(crate) fn init(store: Option<FrecencyStore>, cx: &mut App) {
-        let entries = store
-            .as_ref()
-            .map_or_else(HashMap::new, FrecencyStore::load);
-        cx.set_global(Self { entries, store });
+        let history = store.as_ref().map_or_default(FrecencyStore::load);
+        cx.set_global(Self { history, store });
     }
 
     pub(crate) fn set_store(&mut self, store: Option<FrecencyStore>) {
-        self.entries = store
-            .as_ref()
-            .map_or_else(HashMap::new, FrecencyStore::load);
+        self.history = store.as_ref().map_or_default(FrecencyStore::load);
         self.store = store;
     }
 
@@ -92,38 +95,24 @@ impl FrecencyState {
             return;
         }
         let now = now_secs();
-        let save_args = cx
-            .update_global::<Self, Option<(FrecencyStore, HashMap<String, FrecencyEntry>)>>(
-                |state, _| {
-                    let decayed = state
-                        .entries
-                        .get(command_id)
-                        .map_or(0.0, |e| decay(e.score, e.last_used, now));
-                    state.entries.insert(
-                        command_id.to_owned(),
-                        FrecencyEntry {
-                            score: (decayed + 10.0).min(100.0),
-                            last_used: now,
-                        },
-                    );
-                    if state.entries.len() > MAX_ENTRIES {
-                        prune_lowest(&mut state.entries, now);
-                    }
-                    state
-                        .store
-                        .as_ref()
-                        .map(|store| (store.clone(), state.entries.clone()))
-                },
-            );
-        if let Some((store, snapshot)) = save_args {
-            let _saved = store.save(&snapshot);
+        let store = cx.update_global::<Self, _>(|state, _| {
+            state.history.record(command_id, now);
+            state.store.clone()
+        });
+        if let Some(store) = store {
+            let command_id = command_id.to_owned();
+            cx.background_spawn(async move {
+                let _saved = store.record(&command_id, now);
+            })
+            .detach();
         }
     }
 
     #[must_use]
     pub(crate) fn scores(&self) -> HashMap<String, f64> {
         let now = now_secs();
-        self.entries
+        self.history
+            .entries
             .iter()
             .filter_map(|(k, v)| {
                 let s = decay(v.score, v.last_used, now);
@@ -164,7 +153,25 @@ fn now_secs() -> u64 {
 mod tests {
     use gpui_kit::TestAppContext;
 
-    use super::FrecencyState;
+    use super::{FrecencyState, FrecencyStore, now_secs};
+
+    #[gpui_kit::test]
+    fn a_use_is_saved_off_the_ui_thread_beside_what_another_copy_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FrecencyStore::at(dir.path().join("command-frecency.json"));
+        cx.update(|cx| {
+            FrecencyState::init(Some(store.clone()), cx);
+            let now = now_secs();
+            let theirs = format!(r#"{{"entries":{{"theirs":{{"score":10,"last_used":{now}}}}}}}"#);
+            std::fs::write(&store.path, theirs).unwrap();
+            FrecencyState::record_global("ours", cx);
+            assert!(cx.global::<FrecencyState>().scores().contains_key("ours"));
+        });
+        assert!(!store.load().entries.contains_key("ours"));
+        cx.run_until_parked();
+        let saved = store.load().entries;
+        assert!(saved.contains_key("ours") && saved.contains_key("theirs"));
+    }
 
     #[gpui_kit::test]
     fn frecency_records_and_accumulates_command_usage(cx: &mut TestAppContext) {

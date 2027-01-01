@@ -448,7 +448,7 @@ fn parse_fraction(raw: &str) -> Option<f32> {
         reason = "frame rate fraction converts to f32 for metadata"
     )]
     let rate = (n / d) as f32;
-    (1.0..=240.0).contains(&rate).then_some(rate)
+    super::FRAME_RATES.contains(&rate).then_some(rate)
 }
 
 #[cfg(test)]

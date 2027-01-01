@@ -20,10 +20,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    ObjectFit, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, SvgRenderer, Task, TestSupportExt as _, Window, div, img,
-    prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement, ObjectFit,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, SvgRenderer, Task, TestSupportExt as _, Window, div, img, prelude::*, px,
 };
 
 use super::Load;
@@ -549,7 +548,6 @@ impl RelatedRail {
             .then(|| self.thumbs.get(&path_arc))
             .flatten();
         let open_path = hit.path.clone();
-        let key_path = hit.path.clone();
         let start_ms = hit.span.map(|s| s.start_ms);
         let menu_state = self.state.clone();
         let menu_target = self.target.clone();
@@ -584,15 +582,6 @@ impl RelatedRail {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.focused_index = Some(flat_ix);
                 this.open_neighbor(&open_path, start_ms, cx);
-            }))
-            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                if !ev.keystroke.modifiers.modified()
-                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                {
-                    cx.stop_propagation();
-                    this.focused_index = Some(flat_ix);
-                    this.open_neighbor(&key_path, start_ms, cx);
-                }
             }))
             .context_menu(move |menu, _, _| {
                 build_related_menu(menu, &menu_state, menu_target.as_deref(), &menu_path)
@@ -946,12 +935,12 @@ pub(super) fn relative_parent(path: &Path, roots: &[PathBuf]) -> SharedString {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
+    use gpui_kit::{AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext};
 
     use crate::explorer_panel::IndexEvent;
     use crate::search::SegmentSpan;
     use crate::stage::Stage;
-    use crate::testing::{Indexed, along};
+    use crate::testing::{Indexed, along, press_and_release};
     use crate::{AppView, FolderLayout, Session, StageView};
 
     fn open_related_workspace(
@@ -1174,6 +1163,32 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_key_on_a_row_opens_its_file(cx: &mut TestAppContext) {
+        const FIRST_ROW_AFTER_THE_HEADER: usize = 3;
+        let (_dir, _store, handle, view) = open_related_workspace(cx);
+        open_file(cx, handle, &view, "anchor.wav");
+        toggle_rail(cx, handle);
+        cx.update(App::clear_key_bindings);
+        let rail = cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).related.clone());
+        for key in ["enter", "space"] {
+            let (named, _) = first_hit_and_badge(cx, handle);
+            cx.update_window(handle, |_, w, cx| {
+                w.focus(&rail.read(cx).focus_handle.clone(), cx);
+                for _ in 0..FIRST_ROW_AFTER_THE_HEADER {
+                    w.focus_next(cx);
+                }
+            })
+            .unwrap();
+            press_and_release(cx, handle, key);
+            let shown = cx.read_entity(&view, |v, cx| {
+                let (explorer, shown) = v.state().read(cx).current_node().unwrap();
+                explorer.tree().name(shown).to_owned()
+            });
+            assert_eq!(shown, named, "{key}");
+        }
+    }
+
+    #[gpui_kit::test]
     fn an_index_change_keeps_the_rows_until_the_new_ones_land(cx: &mut TestAppContext) {
         let (_dir, _store, handle, view) = open_related_workspace(cx);
         open_file(cx, handle, &view, "synth_photo.png");
@@ -1184,7 +1199,7 @@ mod tests {
         ] {
             open_file(cx, handle, &view, name);
             cx.update_window(handle, |_, w, cx| {
-                let stage = view.read(cx).stage().clone();
+                let stage = view.read(cx).stage_entity().clone();
                 stage.update(cx, |stage, cx| {
                     stage.forward_index_event(&IndexEvent::IndexMoved, w, cx);
                 });
@@ -1213,7 +1228,7 @@ mod tests {
         let parts = [(path.as_path(), [start, end].concat(), spans)];
         crate::search::seed_vectors_for_test(files.store.path(), &files.root, &parts).unwrap();
         let (handle, view) = files.open(cx, FolderLayout::Gallery);
-        let stage = cx.read_entity(&view, |view, _| view.stage().clone());
+        let stage = cx.read_entity(&view, |view, _| view.stage_entity().clone());
         (files, handle, view, stage)
     }
 
@@ -1276,7 +1291,7 @@ mod tests {
         let parts = [(path.as_path(), vectors, spans.to_vec())];
         crate::search::seed_vectors_for_test(files.store.path(), &files.root, &parts).unwrap();
         let (handle, view) = files.open(cx, FolderLayout::Gallery);
-        let stage = cx.read_entity(&view, |view, _| view.stage().clone());
+        let stage = cx.read_entity(&view, |view, _| view.stage_entity().clone());
         open_file(cx, handle, &view, "album.wav");
         toggle_rail(cx, handle);
         (files, handle, stage)

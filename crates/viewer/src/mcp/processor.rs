@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7,7 +7,7 @@ use explorer::{KindFilter, SizeMetric, StorageFilter, scan_storage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::commands::dispatch::{metadata_to_json, validate_workspace_path};
+use crate::commands::dispatch::{issues_under, metadata_to_json, validate_workspace_path};
 use crate::commands::matcher::{SearchQuery, rank_commands};
 use crate::commands::registry::{CommandCategory, CommandRegistry, SafetyTier};
 use crate::metadata;
@@ -17,6 +17,7 @@ use crate::search::{self, SearchMode, Sensitivity};
 use crate::stage::load::open_regular;
 
 const MAX_PREVIEW_BYTES: usize = 65_536;
+const MAX_PREVIEW_SKIP_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,6 +260,58 @@ pub(crate) fn catalog_resource(gui_attached: bool, allowed_tier: SafetyTier) -> 
     })
 }
 
+fn read_text_from_line(
+    file: std::fs::File,
+    start_line: usize,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<(String, bool)>, String> {
+    let mut reader = BufReader::new(file);
+    let mut lines_before = start_line - 1;
+    let mut skipped = 0;
+    let mut bytes = Vec::new();
+    while bytes.len() <= max_bytes {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Request cancelled".to_owned());
+        }
+        if skipped > MAX_PREVIEW_SKIP_BYTES {
+            return Err(format!(
+                "Line {start_line} is too far into the file to preview"
+            ));
+        }
+        let buffered = reader
+            .fill_buf()
+            .map_err(|err| format!("Read error: {err}"))?;
+        if buffered.is_empty() {
+            break;
+        }
+        let used = if lines_before > 0 {
+            let newline = buffered.iter().position(|&byte| byte == b'\n');
+            lines_before -= usize::from(newline.is_some());
+            let line = newline.map_or(buffered.len(), |at| at + 1);
+            skipped += line;
+            line
+        } else {
+            let wanted = buffered.len().min(max_bytes + 1 - bytes.len());
+            bytes.extend_from_slice(&buffered[..wanted]);
+            wanted
+        };
+        if buffered[..used].contains(&0) {
+            return Ok(None);
+        }
+        reader.consume(used);
+    }
+    let truncated = bytes.len() > max_bytes;
+    bytes.truncate(max_bytes);
+    if let Err(err) = std::str::from_utf8(&bytes)
+        && truncated
+        && err.error_len().is_none()
+    {
+        bytes.truncate(err.valid_up_to());
+    }
+    Ok(String::from_utf8(bytes).ok().map(|text| (text, truncated)))
+}
+
 pub(crate) fn handle_read_file_preview(
     args: &ReadPreviewArgs,
     allowed_roots: &[PathBuf],
@@ -292,7 +345,7 @@ pub(crate) fn handle_read_file_preview(
     let mut text_preview: Option<Value> = None;
 
     if args.include_text {
-        let Some((mut file, _)) = open_regular(&target)
+        let Some((file, _)) = open_regular(&target)
             .map_err(|e| format!("Could not open regular file '{}': {e}", target.display()))?
         else {
             return Err(format!(
@@ -300,28 +353,13 @@ pub(crate) fn handle_read_file_preview(
                 target.display()
             ));
         };
-        let mut buf = vec![0_u8; max_bytes.saturating_add(1)];
-        let mut total_read = 0_usize;
-        while total_read < buf.len() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Request cancelled".to_owned());
-            }
-            match file.read(&mut buf[total_read..]) {
-                Ok(0) => break,
-                Ok(n) => total_read += n,
-                Err(err) => return Err(format!("Read error: {err}")),
-            }
-        }
-        let truncated_bytes = total_read > max_bytes;
-        buf.truncate(total_read.min(max_bytes));
-        let looks_binary = buf.contains(&0);
-        if !looks_binary && let Ok(full_text) = std::str::from_utf8(&buf) {
-            let sliced: Vec<&str> = full_text.lines().skip(start_line - 1).collect();
+        if let Some((text, truncated)) = read_text_from_line(file, start_line, max_bytes, cancel)? {
+            let lines: Vec<&str> = text.lines().collect();
             text_preview = Some(json!({
                 "start_line": start_line,
-                "line_count": sliced.len(),
-                "truncated": truncated_bytes,
-                "content": sliced.join("\n"),
+                "line_count": lines.len(),
+                "truncated": truncated,
+                "content": lines.join("\n"),
             }));
         }
     }
@@ -545,29 +583,13 @@ pub(crate) fn run_library_query(
         }
         "index_issues" => {
             let store = store_dir.ok_or_else(|| "No search index store configured".to_owned())?;
-            let roots: Vec<PathBuf> = match args.path.as_deref() {
+            let targets: Vec<PathBuf> = match args.path.as_deref() {
                 Some(p) => vec![
                     validate_workspace_path(p, allowed_roots, false).map_err(|e| e.to_string())?,
                 ],
                 None => allowed_roots.to_vec(),
             };
-            let mut out = Vec::new();
-            if let Ok(issues) = search::read_all_issues(store, profile) {
-                for issue in issues
-                    .into_iter()
-                    .filter(|i| roots.contains(&i.root))
-                    .take(limit)
-                {
-                    out.push(json!({
-                        "root": issue.root,
-                        "path": issue.rel_path,
-                        "severity": issue.severity.label().to_ascii_lowercase(),
-                        "category": issue.category.label(),
-                        "summary": issue.summary,
-                        "detail": issue.detail,
-                    }));
-                }
-            }
+            let out = issues_under(store, profile, &targets, limit)?;
             Ok(json!({
                 "server_mode": mode_label,
                 "count": out.len(),
@@ -732,6 +754,97 @@ mod tests {
         assert_eq!(desc["commands"][0]["available_now"], true);
         assert!(desc["commands"][0]["params_schema"]["properties"]["x_neg"].is_object());
         assert_eq!(desc["not_found"][0], "missing.cmd");
+    }
+
+    fn preview(text: &str, start_line: usize, max_bytes: usize) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, text).unwrap();
+        handle_read_file_preview(
+            &ReadPreviewArgs {
+                path,
+                include_text: true,
+                max_bytes: Some(max_bytes),
+                start_line: Some(start_line),
+            },
+            &[root],
+            &AtomicBool::new(false),
+        )
+        .unwrap()["text"]
+            .clone()
+    }
+
+    #[test]
+    fn a_preview_cut_inside_a_character_keeps_the_text_before_it() {
+        let text = preview(&format!("a{}", "é".repeat(400)), 1, 256);
+        assert_eq!(text["content"], format!("a{}", "é".repeat(127)));
+        assert_eq!(text["truncated"], true);
+    }
+
+    #[test]
+    fn a_preview_starts_at_a_line_past_its_byte_limit() {
+        let lines: Vec<String> = (1..=2_000).map(|n| format!("line {n}")).collect();
+        let text = preview(&lines.join("\n"), 1_999, 256);
+        assert_eq!(text["content"], "line 1999\nline 2000");
+        assert_eq!(text["truncated"], false);
+
+        let past_the_end = preview("one\ntwo\n", 9, 256);
+        assert_eq!(past_the_end["line_count"], 0);
+
+        let binary_before_the_line = preview("a\0b\ntwo\n", 2, 256);
+        assert!(binary_before_the_line.is_null());
+    }
+
+    fn issue_query(path: Option<std::path::PathBuf>) -> QueryLibraryArgs {
+        QueryLibraryArgs {
+            operation: "index_issues".to_owned(),
+            query: None,
+            path,
+            folder_a: None,
+            folder_b: None,
+            folders: Vec::new(),
+            kind: None,
+            mode: None,
+            sensitivity: None,
+            limit: None,
+        }
+    }
+
+    #[test]
+    fn index_issues_answer_for_a_subfolder_and_report_a_broken_store() {
+        let files = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(files.path()).unwrap();
+        let broken = root.join("sub").join("broken.png");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::fs::write(&broken, "not a picture").unwrap();
+        crate::search::seed_failure_for_test(store.path(), &root, &broken).unwrap();
+
+        let issues = |store: &std::path::Path, path| {
+            run_library_query(
+                &issue_query(path),
+                std::slice::from_ref(&root),
+                Some(store),
+                None,
+                "live_gui",
+                &AtomicBool::new(false),
+            )
+        };
+        let count = |path| issues(store.path(), path).unwrap()["count"].clone();
+        assert_eq!(count(None), 1);
+        assert_eq!(count(Some(root.join("sub"))), 1);
+        assert_eq!(count(Some(broken.clone())), 1);
+        assert_eq!(count(Some(root.join("other"))), 0);
+
+        let unreadable = tempfile::tempdir().unwrap();
+        let profile = crate::search::resolve_profile(Some(unreadable.path()), None);
+        let index = crate::search::index_path(unreadable.path(), profile, &root);
+        let folder = index.parent().unwrap();
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        std::fs::write(folder, "a file where the folder goes").unwrap();
+        issues(unreadable.path(), None).unwrap_err();
     }
 
     #[test]

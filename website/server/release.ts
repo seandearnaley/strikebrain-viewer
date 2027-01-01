@@ -1,5 +1,6 @@
-import { Effect, Schema } from "effect";
+import { Config, Effect, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { PHASE_PRODUCTION_BUILD } from "next/constants.js";
 
 import { fallbackVersion, packages } from "../lib/downloads.ts";
 
@@ -60,10 +61,18 @@ export const latest = Effect.gen(function* () {
   return yield* selectRelease(release);
 }).pipe(Effect.timeout("5 seconds"));
 
-export const downloadVersion = latest.pipe(
-  Effect.catch((error) =>
-    Effect.logWarning(
-      `GitHub release unavailable (${error._tag}). Using v${fallbackVersion}.`
-    ).pipe(Effect.as(fallbackVersion))
-  )
-);
+// Once the site is up, Next keeps serving a page whose refresh fails. A build
+// and a development server have no earlier page to keep.
+export const downloadVersion = Effect.gen(function* () {
+  const phase = yield* Config.String("NEXT_PHASE").pipe(Config.withDefault(""));
+  const mode = yield* Config.String("NODE_ENV").pipe(Config.withDefault(""));
+  return yield* phase === PHASE_PRODUCTION_BUILD || mode === "development"
+    ? latest.pipe(
+        Effect.catch((error) =>
+          Effect.logWarning(
+            `GitHub release unavailable (${error._tag}). Using v${fallbackVersion}.`
+          ).pipe(Effect.as(fallbackVersion))
+        )
+      )
+    : latest;
+});

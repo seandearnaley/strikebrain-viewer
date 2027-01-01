@@ -12,8 +12,8 @@ use merman::svg::{
     LayoutOptions, RenderResourcePolicy, SvgOutputProfile, SvgPipeline, TextMeasurementPolicy,
 };
 use merman::{
-    MermaidEngine, OperationControl, RenderError, RenderOutput, RenderRequest, Renderer,
-    SourcePresentationConfig, SvgEnvironment, SvgRequest,
+    CancelReason, MermaidEngine, OperationControl, RenderError, RenderOutput, RenderRequest,
+    Renderer, SourcePresentationConfig, SvgEnvironment, SvgRequest,
 };
 
 pub use theme::{Appearance, DiagramPalette, DiagramTheme};
@@ -67,12 +67,6 @@ impl CancelToken {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputProfile {
-    NativeCompact,
-    ParityResvgSafe,
-}
-
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
     pub diagram_id: Option<String>,
@@ -96,7 +90,6 @@ pub struct RenderedDiagram {
     pub width: f32,
     pub height: f32,
     pub family: String,
-    pub profile: OutputProfile,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +100,7 @@ pub enum DiagramError {
     Unsupported(String),
     ResourceLimit(String),
     Cancelled,
+    TimedOut,
     Theme(String),
     UnsafeSvg(String),
     Render(String),
@@ -129,6 +123,7 @@ impl fmt::Display for DiagramError {
             | Self::UnsafeSvg(msg)
             | Self::Render(msg) => f.write_str(msg),
             Self::Cancelled => f.write_str("Mermaid render cancelled"),
+            Self::TimedOut => f.write_str("Mermaid diagram took too long to draw"),
         }
     }
 }
@@ -168,13 +163,8 @@ impl MermaidRenderer {
         self
     }
 
-    #[must_use]
-    pub const fn theme(&self) -> &DiagramTheme {
-        &self.theme
-    }
-
     /// # Errors
-    /// Returns [`DiagramError`] if the input is empty, oversized, invalid, unsupported, cancelled, or produces unsafe SVG.
+    /// Returns [`DiagramError`] if the input is empty, oversized, invalid, unsupported, cancelled, too slow, or produces unsafe SVG.
     pub fn render(
         &self,
         source: &str,
@@ -189,7 +179,7 @@ impl MermaidRenderer {
         let request = self.build_svg_request(options);
         let control = cancel.operation_control(options.timeout);
 
-        let output = match renderer.render(RenderRequest::svg(&clean, control, request)) {
+        let output = match renderer.render(RenderRequest::svg(&clean, control.clone(), request)) {
             Ok(RenderOutput::Svg(Some(svg))) => svg,
             Ok(_) => {
                 return Err(DiagramError::Syntax(
@@ -198,12 +188,7 @@ impl MermaidRenderer {
             }
             Err(err) if should_retry_with_parity(&err) && !cancel.is_cancelled() => {
                 let fallback_request = self.build_parity_fallback_request(options);
-                let fallback_control = cancel.operation_control(options.timeout);
-                match renderer.render(RenderRequest::svg(
-                    &clean,
-                    fallback_control,
-                    fallback_request,
-                )) {
+                match renderer.render(RenderRequest::svg(&clean, control, fallback_request)) {
                     Ok(RenderOutput::Svg(Some(svg))) => svg,
                     Ok(_) => {
                         return Err(DiagramError::Syntax(
@@ -216,10 +201,6 @@ impl MermaidRenderer {
             Err(err) => return Err(map_render_error(err)),
         };
 
-        let profile = match output.output_profile() {
-            SvgOutputProfile::NativeCompact => OutputProfile::NativeCompact,
-            SvgOutputProfile::MermaidV12Parity => OutputProfile::ParityResvgSafe,
-        };
         let family = output.evidence().family_id().to_string();
         let (svg, _) = output.into_parts();
         let (width, height) = validate::inspect_and_validate_svg(&svg)?;
@@ -229,7 +210,6 @@ impl MermaidRenderer {
             width,
             height,
             family,
-            profile,
         })
     }
 
@@ -334,7 +314,10 @@ fn should_retry_with_parity(err: &RenderError) -> bool {
 
 fn map_render_error(err: RenderError) -> DiagramError {
     match err {
-        RenderError::Cancelled(_) => DiagramError::Cancelled,
+        RenderError::Cancelled(stopped) => match stopped.reason {
+            CancelReason::Requested => DiagramError::Cancelled,
+            CancelReason::DeadlineExceeded => DiagramError::TimedOut,
+        },
         RenderError::ResourceLimitExceeded(limit) => DiagramError::ResourceLimit(limit.to_string()),
         RenderError::NoDiagram => DiagramError::Syntax("No Mermaid diagram detected".to_owned()),
         RenderError::Parse(diag) => DiagramError::Syntax(diag.to_string()),

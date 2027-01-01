@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::protocol::{JsonRpcRequest, JsonRpcResponse};
-use crate::persist::project_dirs;
+use crate::persist::{StateStore, temporary_beside};
 
 pub const MCP_INSTANCE_VAR: &str = "STRIKEBRAIN_VIEWER_MCP_INSTANCE";
 
@@ -24,6 +24,7 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADER_READ_DEADLINE: Duration = Duration::from_secs(5);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const ACCEPT_POLL_MS: Duration = Duration::from_millis(80);
+const ACCEPT_GIVE_UP: Duration = Duration::from_secs(30);
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -37,13 +38,13 @@ pub(crate) struct InstanceInfo {
 }
 
 #[must_use]
-pub(crate) fn default_instance_path() -> Option<PathBuf> {
+pub(crate) fn default_instance_path(state: Option<&StateStore>) -> Option<PathBuf> {
     if let Some(env_path) = std::env::var_os(MCP_INSTANCE_VAR)
         && !env_path.is_empty()
     {
         return Some(PathBuf::from(env_path));
     }
-    Some(project_dirs()?.data_local_dir().join("mcp-instance.json"))
+    Some(state?.mcp_instance.clone())
 }
 
 pub(crate) fn read_instance_file(path: &Path) -> Option<InstanceInfo> {
@@ -108,7 +109,15 @@ impl LoopbackMcpServer {
         let thread = thread::Builder::new()
             .name("strikebrain-mcp-http".to_owned())
             .spawn(move || {
-                accept_loop(&listener, port, &thread_token, &thread_stop, &handler);
+                let accept = || listener.accept().map(|(stream, _peer)| stream);
+                accept_loop(
+                    accept,
+                    ACCEPT_GIVE_UP,
+                    port,
+                    &thread_token,
+                    &thread_stop,
+                    &handler,
+                );
             })?;
 
         Ok(Self {
@@ -129,6 +138,14 @@ impl LoopbackMcpServer {
     #[must_use]
     pub(crate) fn token(&self) -> &str {
         &self.token
+    }
+
+    #[cfg(test)]
+    pub(crate) fn end_for_test(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        while self.thread.as_ref().is_some_and(|it| !it.is_finished()) {
+            thread::park_timeout(Duration::from_millis(5));
+        }
     }
 
     #[must_use]
@@ -160,7 +177,9 @@ impl LoopbackMcpServer {
         if let Some(handle) = self.thread.take() {
             let _joined = handle.join();
         }
-        if let Some(path) = self.instance_path.take() {
+        if let Some(path) = self.instance_path.take()
+            && read_instance_file(&path).is_some_and(|info| info.token == self.token)
+        {
             let _removed = fs::remove_file(path);
         }
     }
@@ -190,7 +209,8 @@ fn try_acquire_conn_slot(counter: &Arc<AtomicUsize>) -> Option<ConnSlotGuard> {
 }
 
 fn accept_loop(
-    listener: &TcpListener,
+    mut accept: impl FnMut() -> io::Result<TcpStream>,
+    give_up: Duration,
     port: u16,
     expected_token: &str,
     stop: &AtomicBool,
@@ -199,9 +219,11 @@ fn accept_loop(
     let waiter = std::sync::Mutex::new(());
     let cond = std::sync::Condvar::new();
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let mut failing_since = None;
     while !stop.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((mut stream, _peer)) => {
+        match accept() {
+            Ok(mut stream) => {
+                failing_since = None;
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -225,12 +247,16 @@ fn accept_loop(
                         handle_connection(stream, port, &token, &handler);
                     });
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            Err(err) => {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    failing_since = None;
+                } else if failing_since.get_or_insert_with(Instant::now).elapsed() >= give_up {
+                    break;
+                }
                 if let Ok(guard) = waiter.lock() {
                     let _res = cond.wait_timeout(guard, ACCEPT_POLL_MS);
                 }
             }
-            Err(_) => break,
         }
     }
 }
@@ -246,36 +272,38 @@ fn read_bounded_line(
     remaining: &mut usize,
     deadline: Instant,
 ) -> Result<Option<String>, LineReadError> {
-    if *remaining == 0 {
-        return Err(LineReadError::TooLarge);
-    }
-    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-        return Err(LineReadError::Timeout);
-    };
-    let _rt = reader.get_ref().set_read_timeout(Some(left));
-    let cap = (*remaining).saturating_add(1);
     let mut raw = Vec::new();
-    let n = reader
-        .by_ref()
-        .take(u64::try_from(cap).unwrap_or(u64::MAX))
-        .read_until(b'\n', &mut raw)
-        .map_err(|err| {
-            if matches!(
-                err.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) {
-                LineReadError::Timeout
-            } else {
-                LineReadError::Io
-            }
-        })?;
-    if n == 0 {
+    while !raw.ends_with(b"\n") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(LineReadError::Timeout);
+        }
+        let _rt = reader.get_ref().set_read_timeout(Some(left));
+        let buffered = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(buffered) => buffered,
+            Err(err) => match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    return Err(LineReadError::Timeout);
+                }
+                _ => return Err(LineReadError::Io),
+            },
+        };
+        let used = buffered
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(buffered.len(), |newline| newline + 1);
+        if used > *remaining {
+            return Err(LineReadError::TooLarge);
+        }
+        raw.extend_from_slice(&buffered[..used]);
+        reader.consume(used);
+        *remaining -= used;
+    }
+    if raw.is_empty() {
         return Ok(None);
     }
-    if n > *remaining || (!raw.ends_with(b"\n") && n == cap) {
-        return Err(LineReadError::TooLarge);
-    }
-    *remaining -= n;
     String::from_utf8(raw)
         .map(Some)
         .map_err(|_| LineReadError::Io)
@@ -541,7 +569,7 @@ fn write_instance_file(path: &Path, info: &InstanceInfo) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(info).map_err(io::Error::other)?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let tmp = temporary_beside(path);
     let _rm = fs::remove_file(&tmp);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -558,11 +586,18 @@ fn write_instance_file(path: &Path, info: &InstanceInfo) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::io::{self, BufReader, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
 
     use serde_json::json;
 
-    use super::{LoopbackMcpServer, read_instance_file};
+    use super::{
+        LineReadError, LoopbackMcpServer, RpcHandler, accept_loop, read_bounded_line,
+        read_instance_file,
+    };
     use crate::mcp::protocol::JsonRpcResponse;
 
     fn local_client() -> ureq::Agent {
@@ -628,9 +663,76 @@ mod tests {
     }
 
     #[test]
+    fn a_closing_server_leaves_a_newer_servers_instance_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-instance.json");
+        let start = || {
+            LoopbackMcpServer::start(
+                Some(path.clone()),
+                "read_only".to_owned(),
+                Arc::new(|_| None),
+            )
+            .unwrap()
+        };
+        let older = start();
+        let newer = start();
+        drop(older);
+        assert_eq!(read_instance_file(&path).unwrap().token, newer.token());
+        drop(newer);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failing_accept_is_tried_again_until_it_will_not_clear() {
+        let handler: RpcHandler = Arc::new(|_| None);
+        let stop = AtomicBool::new(false);
+        let give_up = Duration::from_millis(200);
+        let mut tries = 0;
+        let clears = || {
+            tries += 1;
+            stop.store(tries == 3, Ordering::Relaxed);
+            Err(io::ErrorKind::ConnectionAborted.into())
+        };
+        accept_loop(clears, Duration::MAX, 0, "", &stop, &handler);
+        assert_eq!(tries, 3);
+
+        stop.store(false, Ordering::Relaxed);
+        tries = 0;
+        let fails = || {
+            tries += 1;
+            Err(io::ErrorKind::Other.into())
+        };
+        accept_loop(fails, give_up, 0, "", &stop, &handler);
+        assert!((2..=4).contains(&tries), "{tries} tries");
+    }
+
+    #[test]
+    fn a_header_sent_byte_by_byte_still_meets_the_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (done, finished) = mpsc::channel::<()>();
+        let drip = std::thread::spawn(move || {
+            for _ in 0..40 {
+                let _sent = client.write_all(b"A");
+                let pause = finished.recv_timeout(Duration::from_millis(25));
+                if pause != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+            let _sent = client.write_all(b"\n");
+        });
+        let mut remaining = super::MAX_HEADER_BYTES;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let line = read_bounded_line(&mut BufReader::new(server), &mut remaining, deadline);
+        drop(done);
+        drip.join().unwrap();
+        assert!(matches!(line, Err(LineReadError::Timeout)));
+    }
+
+    #[test]
     fn oversized_request_line_and_header_without_newline_rejected_with_431() {
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpStream;
+        use std::io::Read as _;
 
         let dir = tempfile::tempdir().unwrap();
         let inst_path = dir.path().join("mcp-instance.json");
@@ -665,8 +767,7 @@ mod tests {
 
     #[test]
     fn excess_concurrent_connections_rejected_with_503() {
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpStream;
+        use std::io::Read as _;
 
         let dir = tempfile::tempdir().unwrap();
         let inst_path = dir.path().join("mcp-instance.json");
@@ -684,7 +785,7 @@ mod tests {
         let mut overflow = None;
         for _ in 0..40 {
             let mut probe = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
-            let _rt = probe.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let _rt = probe.set_read_timeout(Some(Duration::from_millis(500)));
             let mut resp = String::new();
             let _r = probe.read_to_string(&mut resp);
             if resp.starts_with("HTTP/1.1 503") {

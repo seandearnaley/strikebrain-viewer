@@ -209,6 +209,8 @@ fn first_visible_row_number(cx: &mut TestAppContext, handle: gpui_kit::AnyWindow
     .expect("read top row")
 }
 
+const NOTCH: f32 = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
+
 #[gpui_kit::test]
 fn mouse_wheel_scrolling_accelerates_and_coasts_on_large_lists(cx: &mut TestAppContext) {
     let names: Vec<String> = (0..1_000).map(|i| format!("f{i:04}.txt")).collect();
@@ -219,7 +221,7 @@ fn mouse_wheel_scrolling_accelerates_and_coasts_on_large_lists(cx: &mut TestAppC
     for _ in 0..6 {
         cx.executor().advance_clock(Duration::from_millis(45));
         cx.update_window(handle, |_, window, cx| {
-            window.scroll("tree", ScrollDelta::Lines(point(0.0, -1.0)), cx);
+            window.scroll("tree", ScrollDelta::Lines(point(0.0, -NOTCH)), cx);
         })
         .unwrap();
     }
@@ -246,7 +248,7 @@ fn mouse_wheel_scrolling_accelerates_and_coasts_on_large_lists(cx: &mut TestAppC
     for _ in 0..4 {
         cx.executor().advance_clock(Duration::from_millis(45));
         cx.update_window(handle, |_, window, cx| {
-            window.scroll("tree", ScrollDelta::Lines(point(0.0, -1.0)), cx);
+            window.scroll("tree", ScrollDelta::Lines(point(0.0, -NOTCH)), cx);
         })
         .unwrap();
     }

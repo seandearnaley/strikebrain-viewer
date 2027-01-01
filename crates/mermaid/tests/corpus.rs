@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use strikebrain_mermaid::{
     Appearance, CancelToken, DiagramError, DiagramTheme, MermaidRenderer, RenderOptions, TextFont,
@@ -288,6 +289,31 @@ fn host_text_metrics_callback_is_invoked_during_layout() {
         calls.load(Ordering::Relaxed) > 0,
         "expected host text metrics to be consulted during layout"
     );
+}
+
+#[test]
+fn a_node_with_a_link_draws() {
+    for theme in [
+        DiagramTheme::strikebrain(Appearance::Light),
+        DiagramTheme::Official(Appearance::Dark),
+    ] {
+        let engine = MermaidRenderer::new(theme).unwrap();
+        let source = "flowchart LR\nA --> B\nclick A \"https://example.com\" _blank";
+        let drawn = engine.render(source, &RenderOptions::default(), &CancelToken::new());
+        assert!(drawn.unwrap().svg.contains("https://example.com"));
+    }
+}
+
+#[test]
+fn a_diagram_that_takes_too_long_is_not_one_that_was_cancelled() {
+    let engine = MermaidRenderer::new(DiagramTheme::strikebrain(Appearance::Dark)).unwrap();
+    let options = RenderOptions {
+        timeout: Duration::ZERO,
+        ..RenderOptions::default()
+    };
+    let drawn = engine.render("flowchart LR\nA --> B", &options, &CancelToken::new());
+    let message = drawn.unwrap_err().to_string();
+    assert_eq!(message, "Mermaid diagram took too long to draw");
 }
 
 #[test]
