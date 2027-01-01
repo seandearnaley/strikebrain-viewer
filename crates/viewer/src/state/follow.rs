@@ -519,7 +519,7 @@ mod tests {
         std::fs::write(root.join("seed.txt"), "seed").unwrap();
         let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
         cx.run_until_parked();
-        state.update(cx, |s, cx| s.toggle_follow_folder(cx));
+        state.update(cx, AppState::toggle_follow_folder);
 
         let odd = root.join(std::ffi::OsStr::from_bytes(b"odd-\xff.txt"));
         std::fs::write(&odd, "odd").unwrap();
