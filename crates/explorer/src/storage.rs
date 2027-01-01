@@ -17,11 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ignore::Match;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
-
-use crate::scan::{inside_git_work_tree, resolve_root};
-use crate::tree::{extension_of, push_lowercase};
+use crate::scan::resolve_root;
+use crate::scan::rules::IgnoreLayer;
+use crate::tree::{extension_of, lowercase, push_lowercase};
 use crate::{
     Kind, KindFilter, ScanError, TreeError, compare_names, is_audio_extension, is_binary_extension,
     is_image_extension, is_video_extension,
@@ -100,7 +98,7 @@ impl SizePair {
     }
 
     /// Adds `other` using saturating arithmetic.
-    pub const fn add_assign(&mut self, other: Self) {
+    const fn add_assign(&mut self, other: Self) {
         self.logical = self.logical.saturating_add(other.logical);
         self.allocated = self.allocated.saturating_add(other.allocated);
     }
@@ -162,19 +160,19 @@ impl HiddenFlags {
 
     /// Whether the entry is a dotfile or inside one.
     #[must_use]
-    pub const fn is_dotfile(self) -> bool {
+    const fn is_dotfile(self) -> bool {
         self.0 & Self::DOTFILE.0 != 0
     }
 
     /// Whether the entry is excluded by ignore rules.
     #[must_use]
-    pub const fn is_ignored(self) -> bool {
+    pub(crate) const fn is_ignored(self) -> bool {
         self.0 & Self::IGNORED.0 != 0
     }
 
     /// Whether the entry is `.git` or inside `.git`.
     #[must_use]
-    pub const fn is_git_internal(self) -> bool {
+    const fn is_git_internal(self) -> bool {
         self.0 & Self::GIT_INTERNAL.0 != 0
     }
 
@@ -635,7 +633,7 @@ impl StorageReport {
 
     /// Largest files matching `kind` across the scanned root ranked by `metric`.
     #[must_use]
-    pub fn top_files_for(&self, metric: SizeMetric, kind: KindFilter) -> &[TopFile] {
+    fn top_files_for(&self, metric: SizeMetric, kind: KindFilter) -> &[TopFile] {
         let Some(slot) = kind_filter_index(kind) else {
             return self.top_files(metric);
         };
@@ -647,7 +645,7 @@ impl StorageReport {
 
     /// Largest files in `bucket` across the scanned root ranked by `metric`.
     #[must_use]
-    pub fn top_files_for_bucket(&self, metric: SizeMetric, bucket: HiddenBucket) -> &[TopFile] {
+    fn top_files_for_bucket(&self, metric: SizeMetric, bucket: HiddenBucket) -> &[TopFile] {
         let slot = bucket.index();
         match metric {
             SizeMetric::Allocated => &self.top_allocated_by_bucket[slot],
@@ -664,7 +662,7 @@ impl StorageReport {
     /// Prunes `removed` and their descendants in memory, or `None` if unchanged.
     #[must_use]
     pub fn without_paths(&self, removed: &[PathBuf]) -> Option<Self> {
-        let relevant: Vec<&Path> = removed
+        let relevant: HashSet<&Path> = removed
             .iter()
             .map(PathBuf::as_path)
             .filter(|path| *path != self.root && path.starts_with(&self.root))
@@ -672,16 +670,13 @@ impl StorageReport {
         if relevant.is_empty() {
             return None;
         }
-        let matches_removed = |candidate: &Path| {
-            relevant
-                .iter()
-                .any(|&target| candidate == target || candidate.starts_with(target))
-        };
+        let matches_removed =
+            |candidate: &Path| candidate.ancestors().any(|path| relevant.contains(path));
 
         let (removed_mask, mut any_change) = self.mark_removed_nodes(&relevant);
         let folded = self.collect_folded_removals(&removed_mask, &matches_removed);
         any_change |= folded.any_change;
-        if !any_change && !self.any_extra_top_removed(&matches_removed) {
+        if !any_change {
             return None;
         }
         let mut ext_deltas = folded.ext_deltas;
@@ -731,7 +726,7 @@ impl StorageReport {
         })
     }
 
-    fn mark_removed_nodes(&self, relevant: &[&Path]) -> (Vec<bool>, bool) {
+    fn mark_removed_nodes(&self, relevant: &HashSet<&Path>) -> (Vec<bool>, bool) {
         let mut removed_mask = vec![false; self.nodes.len()];
         let mut any_change = false;
         for &path in relevant {
@@ -805,16 +800,6 @@ impl StorageReport {
             ext_deltas,
             any_change,
         }
-    }
-
-    fn any_extra_top_removed(&self, matches_removed: &impl Fn(&Path) -> bool) -> bool {
-        self.top_allocated_by_kind
-            .iter()
-            .chain(&self.top_logical_by_kind)
-            .chain(&self.top_allocated_by_bucket)
-            .chain(&self.top_logical_by_bucket)
-            .flatten()
-            .any(|tf| matches_removed(&self.top_file_path(tf)))
     }
 
     fn compact_after_prune(
@@ -1058,7 +1043,7 @@ where
             .to_string_lossy()
             .as_ref(),
     );
-    let root_ignore = IgnoreLayer::for_root(&root);
+    let root_ignore = IgnoreLayer::for_root(&root, false);
     let threads =
         std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_STORAGE_THREADS));
 
@@ -1202,9 +1187,7 @@ fn name_flags(name: &str) -> HiddenFlags {
 }
 
 fn ext_of(name: &str) -> Arc<str> {
-    let mut lower = String::new();
-    push_lowercase(&mut lower, name);
-    Arc::from(extension_of(&lower))
+    Arc::from(extension_of(&lowercase(name)))
 }
 
 #[derive(Default)]
@@ -1224,226 +1207,6 @@ impl Counters {
             },
         }
     }
-}
-
-struct IgnoreLayer {
-    parent: Option<Arc<Self>>,
-    ignore: Gitignore,
-    gitignore: Gitignore,
-    git_exclude: Gitignore,
-    has_git: bool,
-    global: Arc<Gitignore>,
-    require_git: bool,
-}
-
-impl IgnoreLayer {
-    fn for_root(root: &Path) -> Arc<Self> {
-        let global = Arc::new(GitignoreBuilder::new(root).build_global().0);
-        let in_git = inside_git_work_tree(root);
-        let mut layer = Arc::new(Self {
-            parent: None,
-            ignore: Gitignore::empty(),
-            gitignore: Gitignore::empty(),
-            git_exclude: Gitignore::empty(),
-            has_git: false,
-            global,
-            require_git: in_git,
-        });
-        if !in_git {
-            return layer;
-        }
-        let mut ancestors: Vec<&Path> = root.ancestors().skip(1).collect();
-        ancestors.reverse();
-        for ancestor in ancestors {
-            let git_meta = fs::symlink_metadata(ancestor.join(".git")).ok();
-            let has_git = git_meta
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_dir() || m.file_type().is_file());
-            let ignore = load_ignore_file(&ancestor.join(".ignore"));
-            let gitignore = load_ignore_file(&ancestor.join(".gitignore"));
-            let git_exclude = git_meta.map_or_else(Gitignore::empty, |meta| {
-                let ft = meta.file_type();
-                if ft.is_dir() {
-                    load_git_exclude(ancestor, &ancestor.join(".git"))
-                } else if ft.is_file() {
-                    resolve_git_commondir(ancestor).map_or_else(Gitignore::empty, |git_dir| {
-                        load_git_exclude(ancestor, &git_dir)
-                    })
-                } else {
-                    Gitignore::empty()
-                }
-            });
-            if has_git || !ignore.is_empty() || !gitignore.is_empty() || !git_exclude.is_empty() {
-                layer = Arc::new(Self {
-                    parent: Some(Arc::clone(&layer)),
-                    ignore,
-                    gitignore,
-                    git_exclude,
-                    has_git,
-                    global: Arc::clone(&layer.global),
-                    require_git: true,
-                });
-            }
-        }
-        layer
-    }
-
-    fn for_dir(self: &Arc<Self>, dir: &Path, entries: &[bulk::DirEntryMeta]) -> Arc<Self> {
-        let mut has_ignore = false;
-        let mut has_gitignore = false;
-        let mut git_kind = None;
-        for entry in entries {
-            if entry.file_name == ".ignore" && entry.kind == Kind::File {
-                has_ignore = true;
-            } else if entry.file_name == ".gitignore" && entry.kind == Kind::File {
-                has_gitignore = true;
-            } else if entry.file_name == ".git" {
-                git_kind = Some(entry.kind);
-            }
-        }
-        if !has_ignore && !has_gitignore && git_kind.is_none() {
-            return Arc::clone(self);
-        }
-        let ignore = if has_ignore {
-            load_ignore_file(&dir.join(".ignore"))
-        } else {
-            Gitignore::empty()
-        };
-        let gitignore = if has_gitignore {
-            load_ignore_file(&dir.join(".gitignore"))
-        } else {
-            Gitignore::empty()
-        };
-        let has_git = matches!(git_kind, Some(Kind::Dir | Kind::File));
-        let git_exclude = match git_kind {
-            Some(Kind::Dir) => load_git_exclude(dir, &dir.join(".git")),
-            Some(Kind::File) => resolve_git_commondir(dir)
-                .map_or_else(Gitignore::empty, |git_dir| load_git_exclude(dir, &git_dir)),
-            _ => Gitignore::empty(),
-        };
-        if !has_git && ignore.is_empty() && gitignore.is_empty() && git_exclude.is_empty() {
-            return Arc::clone(self);
-        }
-        Arc::new(Self {
-            parent: Some(Arc::clone(self)),
-            ignore,
-            gitignore,
-            git_exclude,
-            has_git,
-            global: Arc::clone(&self.global),
-            require_git: self.require_git,
-        })
-    }
-
-    fn is_ignored(&self, abs_path: &Path, is_dir: bool) -> bool {
-        let mut m_ignore = Match::None;
-        let mut m_gi = Match::None;
-        let mut m_gi_exclude = Match::None;
-        let mut saw_git = false;
-        let mut any_git = !self.require_git;
-        let mut cur = Some(self);
-        while let Some(node) = cur {
-            if node.has_git {
-                any_git = true;
-            }
-            if m_ignore.is_none() {
-                m_ignore = node.ignore.matched(abs_path, is_dir);
-            }
-            if !saw_git && m_gi.is_none() {
-                m_gi = node.gitignore.matched(abs_path, is_dir);
-            }
-            if !saw_git && m_gi_exclude.is_none() {
-                m_gi_exclude = node.git_exclude.matched(abs_path, is_dir);
-            }
-            saw_git |= node.has_git;
-            cur = node.parent.as_deref();
-        }
-        if !any_git {
-            m_gi = Match::None;
-            m_gi_exclude = Match::None;
-        }
-        let m_global = if any_git {
-            self.global.matched(abs_path, is_dir)
-        } else {
-            Match::None
-        };
-        m_ignore.or(m_gi).or(m_gi_exclude).or(m_global).is_ignore()
-    }
-}
-
-const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_GIT_POINTER_BYTES: u64 = 8 * 1024;
-
-fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
-    use std::io::Read as _;
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.file_type().is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn build_gitignore_from_text(root: &Path, from: &Path, text: &str) -> Gitignore {
-    let mut builder = GitignoreBuilder::new(root);
-    for (ix, line) in text.lines().enumerate() {
-        let line = if ix == 0 {
-            line.trim_start_matches('\u{feff}')
-        } else {
-            line
-        };
-        drop(builder.add_line(Some(from.to_path_buf()), line));
-    }
-    builder.build().unwrap_or_else(|_| Gitignore::empty())
-}
-
-fn load_ignore_file(path: &Path) -> Gitignore {
-    let Some(root) = path.parent() else {
-        return Gitignore::empty();
-    };
-    read_bounded_regular_file(path, MAX_IGNORE_FILE_BYTES).map_or_else(Gitignore::empty, |text| {
-        build_gitignore_from_text(root, path, &text)
-    })
-}
-
-fn load_git_exclude(root: &Path, git_dir: &Path) -> Gitignore {
-    let path = git_dir.join("info").join("exclude");
-    read_bounded_regular_file(&path, MAX_IGNORE_FILE_BYTES).map_or_else(Gitignore::empty, |text| {
-        build_gitignore_from_text(root, &path, &text)
-    })
-}
-
-fn resolve_git_commondir(dir: &Path) -> Option<PathBuf> {
-    let text = read_bounded_regular_file(&dir.join(".git"), MAX_GIT_POINTER_BYTES)?;
-    let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let git_dir = Path::new(raw);
-    let git_dir = if git_dir.is_absolute() {
-        git_dir.to_path_buf()
-    } else {
-        dir.join(git_dir)
-    };
-    if let Some(common) =
-        read_bounded_regular_file(&git_dir.join("commondir"), MAX_GIT_POINTER_BYTES)
-    {
-        let common = common.trim();
-        if !common.is_empty() {
-            let path = Path::new(common);
-            return Some(if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                git_dir.join(path)
-            });
-        }
-    }
-    Some(git_dir)
 }
 
 struct WorkItem {
@@ -2046,7 +1809,8 @@ fn scan_dir(
     let dir_ignore = if parent_flags.is_git_internal() || parent_flags.is_ignored() {
         Arc::clone(parent_ignore)
     } else {
-        parent_ignore.for_dir(dir_path, &listing.entries)
+        let names = listing.entries.iter().map(|e| e.file_name.as_os_str());
+        parent_ignore.for_dir(dir_path, names)
     };
 
     let mut path_buf = dir_path.to_path_buf();
@@ -2230,7 +1994,6 @@ fn commit_dir_result<F>(
                     .root_error
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(err);
-                shared.cancel.store(true, Ordering::Relaxed);
             }
             Err(_) => {
                 state.dirs[dir_id].unreadable = true;
@@ -2657,9 +2420,16 @@ mod tests {
 
     #[test]
     fn nested_repo_and_linked_worktree_ignore_matches_tree_scan() {
+        nested_repos_match_tree_scan(true);
+        nested_repos_match_tree_scan(false);
+    }
+
+    fn nested_repos_match_tree_scan(root_is_a_repo: bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        fs::create_dir_all(root.join(".git/info")).unwrap();
+        if root_is_a_repo {
+            fs::create_dir_all(root.join(".git/info")).unwrap();
+        }
         fs::write(root.join(".gitignore"), "*.outer\n").unwrap();
         fs::write(root.join("dropped.outer"), b"outer").unwrap();
         fs::write(root.join("kept.txt"), b"root").unwrap();
@@ -2668,6 +2438,7 @@ mod tests {
         fs::write(root.join("nested/.git/info/exclude"), "secret.bin\n").unwrap();
         fs::write(root.join("nested/secret.bin"), b"ignored-in-nested").unwrap();
         fs::write(root.join("nested/keep.txt"), b"nested-visible").unwrap();
+        fs::write(root.join("nested/inner.outer"), b"outer").unwrap();
 
         let shared_git = root.join("worktree-git");
         fs::create_dir_all(shared_git.join("common/info")).unwrap();
@@ -2686,12 +2457,15 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let report = scan_storage(root, &cancel, None).unwrap();
         let tree = crate::scan(root, crate::ScanOptions::default(), &cancel).unwrap();
+        let stops_outer_rules = tree.find("nested/inner.outer").is_some();
+        assert_eq!(stops_outer_rules, root_is_a_repo);
 
         for rel in [
             "dropped.outer",
             "kept.txt",
             "nested/secret.bin",
             "nested/keep.txt",
+            "nested/inner.outer",
             "linked/wt_skip.dat",
             "linked/ok.txt",
         ] {
@@ -3293,21 +3067,6 @@ mod tests {
         let err = scan_storage_progressive(dir.path(), &AtomicBool::new(true), None, |_, _| {})
             .unwrap_err();
         assert!(matches!(err, ScanError::Cancelled), "{err:?}");
-    }
-
-    #[test]
-    fn ignore_layer_reuses_parent_without_disk_probes_when_listing_has_no_ignore_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = crate::canonical(dir.path()).unwrap();
-        let parent = super::IgnoreLayer::for_root(&root);
-        let plain = [bulk::DirEntryMeta {
-            file_name: std::ffi::OsString::from("notes.txt"),
-            name: "notes.txt".into(),
-            kind: Kind::File,
-            measured: None,
-        }];
-        let child = parent.for_dir(&root.join("missing_subdir"), &plain);
-        assert!(std::sync::Arc::ptr_eq(&parent, &child));
     }
 
     #[test]

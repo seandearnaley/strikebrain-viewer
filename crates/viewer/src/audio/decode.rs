@@ -180,23 +180,67 @@ fn codec_registry() -> &'static CodecRegistry {
     })
 }
 
-fn decoder_for(track: &Track, params: &AudioCodecParameters) -> Result<Box<dyn AudioDecoder>> {
+fn header_params(track: &Track) -> Result<&AudioCodecParameters> {
+    track
+        .codec_params
+        .as_ref()
+        .and_then(symphonia::core::codecs::CodecParameters::audio)
+        .ok_or_else(|| anyhow!("track missing audio codec parameters"))
+}
+
+/// A track's decoder, the format that comes out of it, which the header can
+/// misstate, and the track's length in frames of that format.
+fn decoder_for(
+    track: &Track,
+) -> Result<(Box<dyn AudioDecoder>, AudioCodecParameters, Option<u64>)> {
+    let params = header_params(track)?;
     let length_is_a_guess = matches!(
         params.codec,
         well_known::CODEC_ID_MP1 | well_known::CODEC_ID_MP2 | well_known::CODEC_ID_MP3
     ) && track.delay.is_none()
         && track.padding.is_none();
-    codec_registry()
+    let decoder = codec_registry()
         .make_audio_decoder(
             params,
             &AudioDecoderOptions::default().gapless(!length_is_a_guess),
         )
-        .map_err(|e| anyhow!("create audio decoder: {e}"))
+        .map_err(|e| anyhow!("create audio decoder: {e}"))?;
+    let sound = decoder.codec_params().clone();
+    let frames = track.num_frames.filter(|&frames| frames > 0);
+    let frames = match (params.sample_rate, sound.sample_rate) {
+        (Some(stated), Some(real)) if stated > 0 && stated != real => {
+            frames.map(|frames| frames.saturating_mul(u64::from(real)) / u64::from(stated))
+        }
+        _ => frames,
+    };
+    Ok((decoder, sound, frames))
 }
 
-fn length_ms(format: &dyn FormatReader, track: &Track, sample_rate: u32) -> u64 {
-    if let Some(frames) = track.num_frames
-        && sample_rate > 0
+fn metadata_of(params: &AudioCodecParameters, format: &mut dyn FormatReader) -> AudioMetadata {
+    let mut meta = AudioMetadata {
+        sample_rate: params.sample_rate.unwrap_or(0),
+        channels: params
+            .channels
+            .as_ref()
+            .map_or(0, |c| u16::try_from(c.count()).unwrap_or(u16::MAX)),
+        bits_per_sample: params.bits_per_sample.or(params.bits_per_coded_sample),
+        codec: codec_label(params.codec).to_owned(),
+        ..AudioMetadata::default()
+    };
+    if let Some(rev) = format.metadata().current() {
+        apply_metadata_revision(&mut meta, rev);
+    }
+    meta
+}
+
+fn length_ms(
+    format: &dyn FormatReader,
+    track: &Track,
+    frames: Option<u64>,
+    sample_rate: Option<u32>,
+) -> u64 {
+    if let Some(frames) = frames
+        && let Some(sample_rate) = sample_rate.filter(|&rate| rate > 0)
     {
         return frames.saturating_mul(1000) / u64::from(sample_rate);
     }
@@ -262,32 +306,15 @@ fn probe_audio_metadata_limited(path: &Path, limit: u64) -> Result<AudioMetadata
     let track = format
         .default_track(TrackType::Audio)
         .ok_or_else(|| anyhow!("no audio track found"))?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(symphonia::core::codecs::CodecParameters::audio)
-        .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
-        .clone();
-
-    let sample_rate = params.sample_rate.unwrap_or(0);
-    let channels = params
-        .channels
-        .as_ref()
-        .map_or(0, |c| u16::try_from(c.count()).unwrap_or(u16::MAX));
-    let duration_ms = length_ms(format.as_ref(), track, sample_rate);
-
-    let mut meta = AudioMetadata {
-        duration_ms,
-        sample_rate,
-        channels,
-        bits_per_sample: params.bits_per_sample.or(params.bits_per_coded_sample),
-        codec: codec_label(params.codec).to_owned(),
-        ..AudioMetadata::default()
+    let (params, frames) = if let Ok((_, params, frames)) = decoder_for(track) {
+        (params, frames)
+    } else {
+        let frames = track.num_frames.filter(|&frames| frames > 0);
+        (header_params(track)?.clone(), frames)
     };
-
-    if let Some(rev) = format.metadata().current() {
-        apply_metadata_revision(&mut meta, rev);
-    }
+    let duration_ms = length_ms(format.as_ref(), track, frames, params.sample_rate);
+    let mut meta = metadata_of(&params, format.as_mut());
+    meta.duration_ms = duration_ms;
     complete_metadata(&mut meta, &riff_meta, path);
     Ok(meta)
 }
@@ -427,19 +454,13 @@ impl AudioStream {
         let track_id = track.id;
         let time_base = track.time_base;
         let first_ts = track.start_ts.get().max(0);
-        let params = track
-            .codec_params
-            .as_ref()
-            .and_then(symphonia::core::codecs::CodecParameters::audio)
-            .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
-            .clone();
+        let (decoder, params, _) = decoder_for(track)?;
         let sample_rate = params.sample_rate.unwrap_or(0);
         let channels = params
             .channels
             .as_ref()
             .map_or(0, symphonia::core::audio::Channels::count)
             .max(1);
-        let decoder = decoder_for(track, &params)?;
         Ok(Self {
             path: path.to_path_buf(),
             file_limit: limit,
@@ -689,28 +710,8 @@ pub(crate) fn decode_waveform_peaks_streaming(
         .default_track(TrackType::Audio)
         .ok_or_else(|| anyhow!("no audio track found"))?;
     let track_id = track.id;
-    let hinted_frames = track.num_frames;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(symphonia::core::codecs::CodecParameters::audio)
-        .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
-        .clone();
-    let mut decoder = decoder_for(track, &params)?;
-
-    let mut meta = AudioMetadata {
-        sample_rate: params.sample_rate.unwrap_or(0),
-        channels: params
-            .channels
-            .as_ref()
-            .map_or(0, |c| u16::try_from(c.count()).unwrap_or(u16::MAX)),
-        bits_per_sample: params.bits_per_sample.or(params.bits_per_coded_sample),
-        codec: codec_label(params.codec).to_owned(),
-        ..AudioMetadata::default()
-    };
-    if let Some(rev) = format.metadata().current() {
-        apply_metadata_revision(&mut meta, rev);
-    }
+    let (mut decoder, params, hinted_frames) = decoder_for(track)?;
+    let mut meta = metadata_of(&params, format.as_mut());
 
     let hinted_ms = match (hinted_frames, meta.sample_rate) {
         (Some(frames), sr) if sr > 0 => frames.saturating_mul(1000) / u64::from(sr),
@@ -800,13 +801,7 @@ fn rewind_or_reopen_audio(
     let track = format
         .default_track(TrackType::Audio)
         .ok_or_else(|| anyhow!("no audio track found"))?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(symphonia::core::codecs::CodecParameters::audio)
-        .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
-        .clone();
-    *decoder = decoder_for(track, &params)?;
+    (*decoder, ..) = decoder_for(track)?;
     Ok(())
 }
 
@@ -1212,28 +1207,8 @@ fn decode_bounded(
         .default_track(TrackType::Audio)
         .ok_or_else(|| anyhow!("no audio track found"))?;
     let track_id = track.id;
-    let hinted_frames = track.num_frames;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(symphonia::core::codecs::CodecParameters::audio)
-        .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
-        .clone();
-    let mut decoder = decoder_for(track, &params)?;
-
-    let mut meta = AudioMetadata {
-        sample_rate: params.sample_rate.unwrap_or(0),
-        channels: params
-            .channels
-            .as_ref()
-            .map_or(0, |c| u16::try_from(c.count()).unwrap_or(u16::MAX)),
-        bits_per_sample: params.bits_per_sample.or(params.bits_per_coded_sample),
-        codec: codec_label(params.codec).to_owned(),
-        ..AudioMetadata::default()
-    };
-    if let Some(rev) = format.metadata().current() {
-        apply_metadata_revision(&mut meta, rev);
-    }
+    let (mut decoder, params, hinted_frames) = decoder_for(track)?;
+    let mut meta = metadata_of(&params, format.as_mut());
 
     let Some((samples, total_frames)) = decode_track_packets(
         format.as_mut(),
@@ -1314,28 +1289,8 @@ fn decode_mono_from_source(
         .default_track(TrackType::Audio)
         .ok_or_else(|| anyhow!("no audio track found"))?;
     let track_id = track.id;
-    let hinted_frames = track.num_frames;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(symphonia::core::codecs::CodecParameters::audio)
-        .ok_or_else(|| anyhow!("track missing audio codec parameters"))?
-        .clone();
-    let mut decoder = decoder_for(track, &params)?;
-
-    let mut meta = AudioMetadata {
-        sample_rate: params.sample_rate.unwrap_or(0),
-        channels: params
-            .channels
-            .as_ref()
-            .map_or(0, |c| u16::try_from(c.count()).unwrap_or(u16::MAX)),
-        bits_per_sample: params.bits_per_sample.or(params.bits_per_coded_sample),
-        codec: codec_label(params.codec).to_owned(),
-        ..AudioMetadata::default()
-    };
-    if let Some(rev) = format.metadata().current() {
-        apply_metadata_revision(&mut meta, rev);
-    }
+    let (mut decoder, params, hinted_frames) = decoder_for(track)?;
+    let mut meta = metadata_of(&params, format.as_mut());
 
     let (mono, total_frames) = decode_track_mono(
         format.as_mut(),
@@ -1948,6 +1903,7 @@ pub(crate) fn write_test_mp4(path: &Path, sample_rate: u32, pcm: &[i16]) {
         frames_a_packet: packet,
         bytes_a_packet: packet * 2,
         data: whole.flat_map(|sample| sample.to_le_bytes()).collect(),
+        config: Vec::new(),
     };
     std::fs::write(path, track.in_mp4()).expect("the test folder can be written");
 }
@@ -1960,6 +1916,7 @@ struct TestTrack {
     frames_a_packet: usize,
     bytes_a_packet: usize,
     data: Vec<u8>,
+    config: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -1984,6 +1941,7 @@ impl TestTrack {
                 &[
                     &words(&[0, 1, 0, 0]),
                     &words(&[self.channels << 16 | 16, 0, sample_rate_fixed]),
+                    &self.config,
                 ],
             );
             let table = mp4_box(
@@ -2368,6 +2326,7 @@ mod tests {
             frames_a_packet: 1_152,
             bytes_a_packet: stereo_frame.len(),
             data: stereo_frame.repeat(20),
+            config: Vec::new(),
         };
         std::fs::write(&path, track.in_mp4()).unwrap();
         let never = AtomicBool::new(false);
@@ -2375,6 +2334,59 @@ mod tests {
         assert!(long.streamed);
         let sound = &long.metadata;
         assert_eq!((sound.channels, sound.duration_ms), (2, 522));
+    }
+
+    #[test]
+    fn sound_that_decodes_at_half_its_headers_rate_keeps_its_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remuxed.m4a");
+        let aac_lc_mono_at_24_khz = [5, 2, 0x13, 0x08];
+        let decoder = [&[4, 17, 0x40, 0x15][..], &[0; 11], &aac_lc_mono_at_24_khz].concat();
+        let stream = [&[3, 25, 0, 0, 0][..], &decoder, &[6, 1, 2]].concat();
+        let silent_frame = [0, 0, 0, 7];
+        let track = TestTrack {
+            codec: *b"mp4a",
+            channels: 2,
+            sample_rate: 48_000,
+            frames_a_packet: 2_048,
+            bytes_a_packet: silent_frame.len(),
+            data: silent_frame.repeat(75),
+            config: mp4_box(*b"esds", &[&[0; 4], &stream]),
+        };
+        std::fs::write(&path, track.in_mp4()).unwrap();
+        let heard = |sound: &AudioMetadata| (sound.sample_rate, sound.channels, sound.duration_ms);
+        let as_it_decodes = (24_000, 1, 3_200);
+        assert_eq!(heard(&probe_audio_metadata(&path).unwrap()), as_it_decodes);
+        let file = File::open(&path).unwrap();
+        let (indexed, _) = decode_mono_from_file(file, &path, 60).unwrap();
+        assert_eq!(heard(&indexed), as_it_decodes);
+        let never = AtomicBool::new(false);
+        for (bins, limit) in [(8, 100_000), (8, 1_000), (0, 1_000)] {
+            let sound = decode_for_playback(&path, bins, limit, &never).unwrap();
+            assert_eq!(sound.streamed, limit == 1_000);
+            assert_eq!(heard(&sound.metadata), as_it_decodes);
+            assert_eq!(sound.playable_ms(), 3_200);
+        }
+        let mut stream = AudioStream::open(&path).unwrap();
+        assert_eq!((stream.sample_rate(), stream.channels()), (24_000, 1));
+        for from in [0, 48_000] {
+            stream.seek_frame(from).unwrap();
+            let left = read(&mut stream, usize::MAX).len() as u64;
+            assert_eq!(left, 76_800 - from);
+        }
+    }
+
+    #[test]
+    fn a_length_of_no_frames_is_not_a_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.m4a");
+        write_test_mp4(&path, RATE, &rising(16_000));
+        let mut bytes = std::fs::read(&path).unwrap();
+        let header = bytes.windows(4).position(|kind| kind == b"stts").unwrap();
+        bytes[header + 16..header + 20].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+        let probed = probe_audio_metadata(&path).unwrap();
+        assert_eq!(probed.duration_ms, 1_000, "the movie's");
     }
 
     fn silent_mp3_frame(bit_rate: u8, channel_mode: u8) -> Vec<u8> {

@@ -732,7 +732,7 @@ mod tests {
         pub(super) handle: AnyWindowHandle,
         pub(super) panel: Entity<ExplorerPanel>,
         pub(super) store: tempfile::TempDir,
-        _root: tempfile::TempDir,
+        root: tempfile::TempDir,
     }
 
     impl Opened {
@@ -746,10 +746,14 @@ mod tests {
             let (handle, view) = crate::testing::open_app(cx, folder, session);
             Self {
                 handle,
-                panel: cx.read_entity(&view, |view, _| view.explorer().clone()),
+                panel: cx.read_entity(&view, |view, _| view.explorer_entity().clone()),
                 store,
-                _root: root,
+                root,
             }
+        }
+
+        pub(super) fn root(&self) -> &Path {
+            self.root.path()
         }
 
         pub(super) fn downloading(cx: &mut TestAppContext, kind: DownloadKind) -> Self {

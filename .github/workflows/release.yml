@@ -505,7 +505,7 @@ jobs:
           CASK_PATH: Casks/strikebrain-viewer.rb
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN is not set in the release environment; skipping Homebrew tap update."
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set in the release environment: the Homebrew tap still offers the version before $VERSION."
             exit 0
           fi
           current_sha=$(gh api "repos/$TAP_REPO/contents/$CASK_PATH" --jq '.sha')

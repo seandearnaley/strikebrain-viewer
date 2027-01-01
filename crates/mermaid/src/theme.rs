@@ -1,4 +1,4 @@
-use merman::theme::{Appearance as MermanAppearance, BuiltinPreset, ThemeCompiler, ThemeSelection};
+use merman::theme::{Appearance as MermanAppearance, ThemeCompiler, ThemeSelection};
 
 use crate::DiagramError;
 
@@ -139,7 +139,6 @@ pub enum DiagramTheme {
         palette: Box<DiagramPalette>,
     },
     Official(Appearance),
-    Studio(Appearance),
 }
 
 impl DiagramTheme {
@@ -167,10 +166,6 @@ impl DiagramTheme {
                     .map_err(|err| DiagramError::Theme(err.to_string()))?;
                 Ok(Some(ThemeSelection::compiled(compiled)))
             }
-            Self::Studio(appearance) => Ok(Some(ThemeSelection::preset(
-                BuiltinPreset::Studio,
-                Some(appearance.to_merman()),
-            ))),
             Self::Official(_) => Ok(None),
         }
     }
@@ -179,14 +174,14 @@ impl DiagramTheme {
         match self {
             Self::Official(Appearance::Light) => Some("default"),
             Self::Official(Appearance::Dark) => Some("dark"),
-            Self::Palette { .. } | Self::Studio(_) => None,
+            Self::Palette { .. } => None,
         }
     }
 
     pub(crate) fn font_family(&self) -> Option<&str> {
         match self {
             Self::Palette { palette, .. } => Some(palette.sans_font.as_str()),
-            Self::Official(_) | Self::Studio(_) => None,
+            Self::Official(_) => None,
         }
     }
 }

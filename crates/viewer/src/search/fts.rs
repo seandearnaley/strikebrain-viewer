@@ -4,11 +4,10 @@
 //! document text is stored once and kept synchronized via explicit triggers.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, Metadata};
+use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, ensure};
 use explorer::{
@@ -17,7 +16,7 @@ use explorer::{
 };
 use rusqlite::{Connection, Transaction, params};
 
-use super::index::open_reader;
+use super::index::{file_stamp, open_reader, scope_bounds};
 use super::pack::ModelProfile;
 use super::results::{FileFilter, Hit, MatchProvenance, MediaKind, Snippet};
 use crate::stage::load::{TEXT_LIMIT, open_regular};
@@ -724,25 +723,15 @@ fn disk_inventory(
     let Some(db) = open_reader(store, profile, root)? else {
         return Ok(HashMap::new());
     };
-    let relative = scope
-        .strip_prefix(root)
-        .context("Search scope outside index root")?
-        .to_str()
-        .context("Invalid search scope")?;
     let mut stmt;
-    let mut rows = if relative.is_empty() {
-        stmt = db.prepare("SELECT path, size, mtime, media_kind FROM text_docs")?;
-        stmt.query([])?
-    } else {
-        let separator = std::path::MAIN_SEPARATOR;
-        let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
+    let mut rows = if let Some((lo, hi)) = scope_bounds(root, scope)? {
         stmt = db.prepare(
             "SELECT path, size, mtime, media_kind FROM text_docs WHERE path >= ?1 AND path < ?2",
         )?;
-        stmt.query(params![
-            format!("{relative}{separator}"),
-            format!("{relative}{after}")
-        ])?
+        stmt.query([lo, hi])?
+    } else {
+        stmt = db.prepare("SELECT path, size, mtime, media_kind FROM text_docs")?;
+        stmt.query([])?
     };
     let mut out = HashMap::new();
     while let Some(row) = rows.next()? {
@@ -751,18 +740,6 @@ fn disk_inventory(
         out.insert(key, (row.get(1)?, row.get(2)?, kind));
     }
     Ok(out)
-}
-
-pub(super) fn file_stamp(meta: &Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|m| match m.duration_since(UNIX_EPOCH) {
-            Ok(since) => i64::try_from(since.as_nanos()).ok(),
-            Err(before) => i128::try_from(before.duration().as_nanos())
-                .ok()
-                .and_then(|n| i64::try_from(-n).ok()),
-        })
-        .unwrap_or(0)
 }
 
 fn read_text_file(abs: &Path) -> Option<(i64, i64, String)> {
@@ -825,32 +802,13 @@ pub(super) fn query_connection(
     if search.limit == 0 {
         return Ok(Vec::new());
     }
-    let relative = scope
-        .strip_prefix(root)
-        .context("Search scope outside index root")?
-        .to_str()
-        .context("Invalid search scope")?;
     let limit_i64 = if allowed.is_some() || !search.filter.admits_every_file() {
         i64::MAX
     } else {
         i64::try_from(search.limit).unwrap_or(i64::MAX)
     };
     let mut stmt;
-    let mut rows = if relative.is_empty() {
-        stmt = db.prepare(
-            "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, d.media_kind
-             FROM text_fts
-             JOIN text_docs d ON d.id = text_fts.rowid
-             WHERE text_fts MATCH ?1
-             ORDER BY rank, d.path
-             LIMIT ?2",
-        )?;
-        stmt.query(params![search.match_expr, limit_i64])?
-    } else {
-        let separator = std::path::MAIN_SEPARATOR;
-        let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
-        let low = format!("{relative}{separator}");
-        let high = format!("{relative}{after}");
+    let mut rows = if let Some((low, high)) = scope_bounds(root, scope)? {
         stmt = db.prepare(
             "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, d.media_kind
              FROM text_fts
@@ -861,6 +819,16 @@ pub(super) fn query_connection(
              LIMIT ?4",
         )?;
         stmt.query(params![search.match_expr, low, high, limit_i64])?
+    } else {
+        stmt = db.prepare(
+            "SELECT d.path, d.size, d.mtime, d.id, bm25(text_fts) AS rank, d.media_kind
+             FROM text_fts
+             JOIN text_docs d ON d.id = text_fts.rowid
+             WHERE text_fts MATCH ?1
+             ORDER BY rank, d.path
+             LIMIT ?2",
+        )?;
+        stmt.query(params![search.match_expr, limit_i64])?
     };
 
     let mut out = Vec::new();

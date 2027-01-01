@@ -228,10 +228,6 @@ pub(crate) fn similarity_pct(score: f32) -> u8 {
     }
 }
 
-fn score_to_pct(score: f32) -> u8 {
-    similarity_pct(score)
-}
-
 /// Minimum peak cosine similarity required before displaying a sub-file
 /// semantic relevance sparkline.
 const HEATMAP_MIN_PEAK: f32 = 0.15;
@@ -959,7 +955,7 @@ impl VectorSlab {
                 let mut hit = record.hit.clone();
                 hit.provenance = MatchProvenance {
                     semantic: true,
-                    score_pct: Some(score_to_pct(score)),
+                    score_pct: Some(similarity_pct(score)),
                     ..MatchProvenance::default()
                 };
                 hit.span = record.spans.get(best_vec).copied();

@@ -113,6 +113,8 @@ Written in Rust (`#![forbid(unsafe_code)]`) and drawn directly on the GPU throug
 
 | Version | Highlights |
 | --- | --- |
+| **0.20** | Command Palette, keyboard shortcuts you can change, and a local MCP server for agents |
+| **0.19** | Live Text in pictures, faster explorer scrolling and faster indexing |
 | **0.18** | State-machine audit (71 fault fixes), consolidated Add Folder footer, explorer context menu and website |
 | **0.17** | Compare zoom/pan & media heatmap polish, View menu parity, platform Reveal/Show labels and locked PDF state |
 | **0.16** | Multi-folder indexing progress, continuous elapsed time, modality-weighted ETA, Homebrew tap & WinGet manifests |

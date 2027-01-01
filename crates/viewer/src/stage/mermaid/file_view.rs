@@ -140,6 +140,14 @@ impl MermaidFileView {
         cx.notify();
     }
 
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.path.take().is_some() {
+            self.rendered_dark = None;
+            self.release_images(cx);
+            self.rest(cx);
+        }
+    }
+
     pub(crate) fn present(&mut self, presenting: bool, cx: &mut Context<Self>) {
         if self.presenting != presenting {
             self.presenting = presenting;

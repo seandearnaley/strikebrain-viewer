@@ -36,6 +36,7 @@ use super::{
 };
 use crate::search::actor::ModelLoadError;
 use crate::search::diagnostics::Journal;
+use crate::search::index;
 use crate::search::pack::{self, ComputeMode, SearchSettings};
 
 /// Bundled `llama.cpp` release tag directory used in dev and cache lookups.
@@ -314,7 +315,7 @@ fn process_is_alive(pid: u32) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success())
+        .map_or(true, |s| s.success())
 }
 
 #[cfg(windows)]
@@ -328,32 +329,32 @@ fn process_is_alive(pid: u32) -> bool {
         .stderr(Stdio::null())
         .output()
     else {
-        return false;
+        return true;
     };
     let pid_str = pid.to_string();
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.split_whitespace().nth(1) == Some(pid_str.as_str()))
+    !output.status.success()
+        || String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(pid_str.as_str()))
 }
 
 #[cfg(unix)]
-fn is_llama_server_process(pid: u32) -> bool {
-    let Ok(output) = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
+fn is_llama_server_of(owner: u32, pid: u32) -> bool {
+    let shows = |column: &str, text: &str| {
+        Command::new("ps")
+            .args(["-ww", "-p", &pid.to_string(), "-o", column])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(text)
+            })
     };
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .contains("llama-server")
+    shows("comm=", "llama-server") && shows("command=", &format!("llama-key-{owner}-"))
 }
 
 #[cfg(windows)]
-fn is_llama_server_process(pid: u32) -> bool {
+fn is_llama_server_of(_owner: u32, pid: u32) -> bool {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Ok(output) = Command::new("tasklist")
@@ -418,7 +419,7 @@ fn reap_orphaned_servers(key_dir: &Path) {
                 continue;
             }
             if !process_is_alive(owner) {
-                if is_llama_server_process(child) {
+                if is_llama_server_of(owner, child) {
                     terminate_orphan_pid(child);
                 }
                 let _removed = fs::remove_file(&path);
@@ -434,6 +435,45 @@ fn reap_orphaned_servers(key_dir: &Path) {
             let _removed = fs::remove_file(&path);
         }
     }
+}
+
+/// Ends the servers, and removes the temporary folders, that killed searches left.
+pub(crate) fn sweep_killed_searches() {
+    if let Ok(own) = index::create_private_temp_dir(index::KEY_DIR_PREFIX) {
+        sweep_killed_searches_beside(&own);
+        let _removed = fs::remove_dir_all(own);
+    }
+}
+
+fn sweep_killed_searches_beside(own: &Path) {
+    let (Some(temp), Ok(own)) = (own.parent(), fs::symlink_metadata(own)) else {
+        return;
+    };
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(maker) = name.to_str().and_then(index::private_temp_dir_maker) else {
+            continue;
+        };
+        let ours = entry
+            .metadata()
+            .is_ok_and(|meta| meta.is_dir() && same_user(&meta, &own));
+        if ours && !process_is_alive(maker) {
+            reap_orphaned_servers(&entry.path());
+            let _removed = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn same_user(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.uid() == b.uid()
+}
+
+/// Windows gives each user a temporary folder of their own.
+#[cfg(windows)]
+fn same_user(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    true
 }
 
 struct ManagedProcess {
@@ -828,6 +868,7 @@ impl LlamaBackend {
         if log.is_some() {
             reap_orphaned_servers(&spec.key_dir);
         }
+        sweep_killed_searches();
         let agent = local_agent();
         let (process, base_url, api_key) = Self::start_or_fall_back(&agent, &mut spec, log)?;
         let using_gpu = spec.use_gpu;
@@ -2069,6 +2110,133 @@ mod tests {
         assert!(live_pid_file.exists());
         assert!(!dead_pid_file.exists());
         assert!(!dead_key_file.exists());
+    }
+
+    #[cfg(unix)]
+    fn fake_server_of(owner: u32, dir: &Path) -> Child {
+        let server = dir.join("llama-server");
+        if !server.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &server).unwrap();
+        }
+        Command::new(server)
+            .args(["-c", "read _", "--api-key-file"])
+            .arg(format!("llama-key-{owner}-1.txt"))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn another_program() -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn ended_by_us(mut child: Child) -> bool {
+        use std::os::unix::process::ExitStatusExt as _;
+        const KILLED_BY_THIS_TEST: i32 = 9;
+        let _killed = child.kill();
+        child.wait().unwrap().signal() == Some(KILLED_BY_THIS_TEST)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_killed_search_left_is_ended_and_removed_and_nothing_else_is() {
+        use std::os::unix::process::ExitStatusExt as _;
+        const DEAD: u32 = 999_999_991;
+        const TAG: &str = "0123456789abcdef0123456789abcdef";
+        const TERMINATED: i32 = 15;
+        let bin = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = |name: &str, files: &[String]| {
+            let dir = tmp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            for file in files {
+                fs::write(dir.join(file), "x").unwrap();
+            }
+            dir
+        };
+        let pid_file =
+            |owner: u32, server: &Child| format!("llama-pid-{owner}-{}.txt", server.id());
+
+        let ours = folder(
+            &format!("strikebrain-viewer-ro-{}-{TAG}", std::process::id()),
+            &[],
+        );
+        let mut left_running = fake_server_of(DEAD, bin.path());
+        let other_server = fake_server_of(DEAD - 1, bin.path());
+        let no_server = another_program();
+        let gone = [
+            folder(
+                &format!("strikebrain-viewer-cli-{DEAD}-{TAG}"),
+                &[
+                    format!("llama-key-{DEAD}-1.txt"),
+                    pid_file(DEAD, &left_running),
+                    pid_file(DEAD, &other_server),
+                    pid_file(DEAD, &no_server),
+                ],
+            ),
+            folder(
+                &format!("strikebrain-viewer-ro-{DEAD}-{TAG}"),
+                &["index.sqlite".to_owned()],
+            ),
+        ];
+
+        let live_search = another_program();
+        let live = live_search.id();
+        let live_server = fake_server_of(live, bin.path());
+        let mut kept = vec![
+            ours.clone(),
+            folder(
+                &format!("strikebrain-viewer-cli-{live}-{TAG}"),
+                &[pid_file(live, &live_server)],
+            ),
+            folder(
+                &format!("strikebrain-viewer-ro-{live}-{TAG}"),
+                &["index.sqlite".to_owned()],
+            ),
+        ];
+        for foreign in [
+            format!("strikebrain-viewer-cli-{DEAD}"),
+            format!("strikebrain-viewer-cli-{DEAD}-notes"),
+            format!("strikebrain-viewer-cli-{DEAD}-{TAG}0"),
+            format!("strikebrain-viewer-cli-{}-{}", DEAD - 2, TAG.to_uppercase()),
+            format!("strikebrain-viewer-cli-0{DEAD}-{TAG}"),
+            format!("strikebrain-viewer-cli-+{DEAD}-{TAG}"),
+            format!("strikebrain-viewer-{DEAD}-{TAG}"),
+            format!("my-strikebrain-viewer-cli-{DEAD}-{TAG}"),
+            format!("strikebrain-ocr-{DEAD}-{TAG}"),
+        ] {
+            kept.push(folder(&foreign, &["mine.txt".to_owned()]));
+        }
+        let linked = folder("linked", &["mine.txt".to_owned()]);
+        let link = tmp
+            .path()
+            .join(format!("strikebrain-viewer-ro-{}-{TAG}", DEAD - 1));
+        std::os::unix::fs::symlink(&linked, &link).unwrap();
+        let file = tmp
+            .path()
+            .join(format!("strikebrain-viewer-cli-{}-{TAG}", DEAD - 1));
+        fs::write(&file, "x").unwrap();
+        kept.extend([linked.join("mine.txt"), file]);
+
+        sweep_killed_searches_beside(&ours);
+
+        for dir in gone {
+            assert!(!dir.exists(), "{} is left", dir.display());
+        }
+        for path in kept {
+            assert!(path.exists(), "{} is gone", path.display());
+        }
+        assert!(link.is_symlink());
+        assert_eq!(left_running.wait().unwrap().signal(), Some(TERMINATED));
+        for untouched in [other_server, no_server, live_search, live_server] {
+            assert!(ended_by_us(untouched));
+        }
     }
 
     #[cfg(unix)]

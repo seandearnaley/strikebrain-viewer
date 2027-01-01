@@ -117,6 +117,7 @@ pub struct Session {
     pub folder_index_policies: std::collections::BTreeMap<PathBuf, crate::FolderIndexPolicy>,
     pub welcome_tips: crate::WelcomeTips,
     pub mcp_mode: crate::McpAccessMode,
+    pub mcp_mode_once: Option<crate::McpAccessMode>,
     pub mcp_instance_path: Option<PathBuf>,
     /// Where to save. `None` saves nothing.
     pub store: Option<StateStore>,
@@ -227,10 +228,6 @@ pub struct AppView {
     store: Option<StateStore>,
     /// The save waiting for its delay. While it waits, changes add nothing.
     save_task: Option<Task<()>>,
-    /// What the menu bar was last set with.
-    menu_bar: MenuBar,
-    /// The window's colour appearance preference.
-    appearance: Appearance,
     /// Checks for updates and offers them, when this window does.
     updater: Option<Entity<Updater>>,
     /// The update settings to save: the session's, then the updater's as
@@ -242,6 +239,7 @@ pub struct AppView {
     pending_file_ops: std::collections::VecDeque<file_ops::QueuedFileOp>,
     leaving: file_ops::leave::Leaving,
     mcp: crate::mcp::McpHost,
+    chosen_mcp_mode: crate::McpAccessMode,
     palette_command_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     palette_command_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -297,8 +295,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let appearance = session.appearance;
-        theme::apply(appearance, Some(window), cx);
+        theme::set_appearance(session.appearance, window, cx);
         let deferred_store = session.store.clone();
         let app_state = cx.new(|cx| {
             let mut state = AppState::with_options(launch, session.take_state_options(), cx);
@@ -329,7 +326,7 @@ impl AppView {
             window.focus(&explorer.focus_handle(cx), cx);
         }
 
-        let mcp_mode = session.mcp_mode;
+        let mcp_mode = session.mcp_mode_once.unwrap_or(session.mcp_mode);
         let mcp_instance_path = session.mcp_instance_path.take();
         let mut view = Self {
             state: app_state,
@@ -352,8 +349,6 @@ impl AppView {
             windowed: session.opened_at,
             store: session.store,
             save_task: None,
-            menu_bar: MenuBar::default(),
-            appearance,
             updater,
             update_settings,
             external_drag: None,
@@ -361,6 +356,7 @@ impl AppView {
             pending_file_ops: std::collections::VecDeque::new(),
             leaving: file_ops::leave::Leaving::default(),
             mcp: crate::mcp::McpHost::new(mcp_instance_path),
+            chosen_mcp_mode: session.mcp_mode,
             palette_command_cancel: None,
             palette_command_task: None,
             _subscriptions: subscriptions,
@@ -430,10 +426,14 @@ impl AppView {
                     this.handle_file_op_request(request, window, cx);
                 },
             ),
-            cx.observe_window_appearance(window, |this, window, cx| {
-                if this.appearance == Appearance::System {
+            cx.observe_window_appearance(window, |_, window, cx| {
+                if Appearance::current(cx) == Appearance::System {
                     theme::follow_system(window, cx);
                 }
+            }),
+            cx.observe_global::<Appearance>(|this, cx| {
+                this.schedule_save(cx);
+                cx.notify();
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.follow_fullscreen(window);
@@ -511,16 +511,6 @@ impl AppView {
         &self.state
     }
 
-    #[cfg(test)]
-    pub(crate) fn explorer(&self) -> &Entity<ExplorerPanel> {
-        &self.explorer
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stage(&self) -> &Entity<Stage> {
-        &self.stage
-    }
-
     pub(crate) fn explorer_entity(&self) -> &Entity<ExplorerPanel> {
         &self.explorer
     }
@@ -550,7 +540,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.mcp.set_mode(mode, window, cx);
+        self.chosen_mcp_mode = mode;
         self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn mcp_server_ended(&mut self, cx: &mut Context<Self>) {
+        self.mcp.server_ended();
         cx.notify();
     }
 
@@ -559,7 +555,7 @@ impl AppView {
         self.mcp.stop();
     }
 
-    pub(crate) fn mcp_status_json(&self, _cx: &App) -> serde_json::Value {
+    pub(crate) fn mcp_status_json(&self) -> serde_json::Value {
         self.mcp.status_json()
     }
 
@@ -573,15 +569,6 @@ impl AppView {
     ) {
         self.mcp.record_audit(method, target, ok, detail);
         cx.notify();
-    }
-
-    pub(crate) fn set_appearance_pref(
-        &mut self,
-        appearance: Appearance,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_appearance(appearance, window, cx);
     }
 
     pub(crate) fn focus_pane_by_arg(
@@ -604,11 +591,6 @@ impl AppView {
         }
     }
 
-    pub(crate) fn sync_menus_now(&mut self, cx: &mut Context<Self>) {
-        menus::install(self.menu_bar, cx);
-        cx.notify();
-    }
-
     fn cancel_palette_command(&mut self) {
         if let Some(cancel) = self.palette_command_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -616,7 +598,7 @@ impl AppView {
         self.palette_command_task = None;
     }
 
-    fn execute_palette_command(
+    pub(crate) fn execute_palette_command(
         &mut self,
         cmd_id: &str,
         params: serde_json::Value,
@@ -624,18 +606,25 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if crate::commands::dispatch::is_background_command(cmd_id) {
-            if let Ok(Some(prepared)) = crate::commands::dispatch::try_prepare_background_command(
+            let prepared = match crate::commands::dispatch::try_prepare_background_command(
                 self,
                 cmd_id,
                 params,
                 crate::commands::dispatch::CommandCaller::Ui,
                 cx,
             ) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    file_ops::push_error_toast(&err, window, cx);
+                    return;
+                }
+            };
+            if let Some(prepared) = prepared {
                 self.cancel_palette_command();
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let cancel_bg = std::sync::Arc::clone(&cancel);
                 self.palette_command_cancel = Some(std::sync::Arc::clone(&cancel));
-                self.palette_command_task = Some(cx.spawn(async move |this, cx| {
+                self.palette_command_task = Some(cx.spawn_in(window, async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
                             crate::commands::dispatch::run_prepared_background_command(
@@ -646,20 +635,24 @@ impl AppView {
                     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    let _alive = this.update(cx, |app, cx| {
+                    let _alive = this.update_in(cx, |app, window, cx| {
                         app.palette_command_task = None;
                         app.palette_command_cancel = None;
-                        if let Ok(out) = result {
-                            let _outcome = crate::commands::dispatch::finalize_background_command(
-                                app, out, cx,
-                            );
+                        match result {
+                            Ok(out) => {
+                                let _outcome =
+                                    crate::commands::dispatch::finalize_background_command(
+                                        app, out, cx,
+                                    );
+                            }
+                            Err(err) => file_ops::push_error_toast(&err, window, cx),
                         }
                     });
                 }));
             }
             return;
         }
-        let _res = crate::commands::dispatch::execute(
+        let run = crate::commands::dispatch::execute(
             self,
             cmd_id,
             params,
@@ -667,6 +660,9 @@ impl AppView {
             window,
             cx,
         );
+        if let Err(err) = run {
+            file_ops::push_error_toast(&err, window, cx);
+        }
     }
 
     pub(crate) fn open_command_palette(
@@ -681,8 +677,10 @@ impl AppView {
         }
         let exec_app = cx.weak_entity();
         let state = self.state.clone();
+        let has_media = self.stage.read(cx).has_active_media();
         crate::commands::palette::open(
             state,
+            has_media,
             mode,
             initial_query,
             move |cmd_id, params, window, cx| {
@@ -702,7 +700,10 @@ impl AppView {
         let app_weak = cx.weak_entity();
         crate::commands::shortcuts_dialog::open(
             move |cx| {
-                let _alive = app_weak.update(cx, Self::sync_menus_now);
+                let _alive = app_weak.update(cx, |_, cx| {
+                    menus::reinstall(cx);
+                    cx.notify();
+                });
             },
             window,
             cx,
@@ -750,12 +751,6 @@ impl AppView {
             .filter(|width| *width > px(0.))
             .unwrap_or(self.explorer_width)
             .as_f32()
-    }
-
-    /// The window's current appearance preference.
-    #[must_use]
-    pub fn appearance(&self) -> Appearance {
-        self.appearance
     }
 
     /// Whether the explorer is hidden.
@@ -910,11 +905,9 @@ impl AppView {
                 .updater
                 .as_ref()
                 .is_some_and(|updater| updater.read(cx).automatic()),
-            appearance: self.appearance,
             staged_check: self.state.read(cx).staged_check(),
         };
-        if menu_bar != self.menu_bar {
-            self.menu_bar = menu_bar;
+        if cx.try_global() != Some(&menu_bar) {
             menus::install(menu_bar, cx);
         }
     }
@@ -1063,12 +1056,12 @@ impl AppView {
             ),
             vision_detail: self.explorer.read(cx).search_settings().vision_detail,
             last_update_check: self.update_settings.last_check,
-            appearance: self.appearance,
+            appearance: Appearance::current(cx),
             smart_views: self.state.read(cx).smart_views().to_vec(),
             concepts: self.state.read(cx).concepts().to_vec(),
             folder_index_policies: self.explorer.read(cx).folder_index_policies(),
             welcome_tips: self.state.read(cx).welcome_tips(),
-            mcp_mode: self.mcp.mode(),
+            mcp_mode: self.chosen_mcp_mode,
         };
         let ticket = store.ticket();
         Some(cx.background_spawn(async move {
@@ -1187,22 +1180,6 @@ impl AppView {
 
     fn set_explorer_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         self.explorer_hidden = hidden;
-        self.sync_menus(cx);
-        self.schedule_save(cx);
-        cx.notify();
-    }
-
-    fn set_appearance(
-        &mut self,
-        appearance: Appearance,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.appearance == appearance {
-            return;
-        }
-        self.appearance = appearance;
-        theme::apply(appearance, Some(window), cx);
         self.sync_menus(cx);
         self.schedule_save(cx);
         cx.notify();
@@ -1451,7 +1428,7 @@ impl AppView {
         let root = v_flex()
             .size_full()
             .on_action(cx.listener(Self::toggle_welcome_tips))
-            .when(self.menu_bar.staged_check.is_some(), |root| {
+            .when(self.state.read(cx).staged_check().is_some(), |root| {
                 root.on_action(cx.listener(Self::select_file))
             })
             .when(can_follow, |root| {
@@ -1620,15 +1597,15 @@ impl Render for AppView {
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::reveal))
             .on_action(cx.listener(Self::copy_path))
-            .on_action(cx.listener(|this, _: &AppearanceSystem, window, cx| {
-                this.set_appearance(Appearance::System, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AppearanceLight, window, cx| {
-                this.set_appearance(Appearance::Light, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AppearanceDark, window, cx| {
-                this.set_appearance(Appearance::Dark, window, cx);
-            }))
+            .on_action(|_: &AppearanceSystem, window, cx| {
+                theme::set_appearance(Appearance::System, window, cx);
+            })
+            .on_action(|_: &AppearanceLight, window, cx| {
+                theme::set_appearance(Appearance::Light, window, cx);
+            })
+            .on_action(|_: &AppearanceDark, window, cx| {
+                theme::set_appearance(Appearance::Dark, window, cx);
+            })
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
@@ -1649,7 +1626,7 @@ impl Render for AppView {
         let bar = title_bar::window_bar(
             &self.state,
             (!self.explorer_hidden).then(|| px(self.explorer_width(cx))),
-            self.appearance,
+            Appearance::current(cx),
             self.updater.as_ref().map(|updater| updater.read(cx)),
             self.mcp.mode(),
             window,

@@ -551,13 +551,6 @@ impl AppState {
         self.welcome_tips
     }
 
-    pub fn set_welcome_tips(&mut self, tips: WelcomeTips, cx: &mut Context<Self>) {
-        if self.welcome_tips != tips {
-            self.welcome_tips = tips;
-            cx.notify();
-        }
-    }
-
     pub fn toggle_welcome_tips(&mut self, cx: &mut Context<Self>) {
         self.welcome_tips = self.welcome_tips.toggled();
         cx.notify();

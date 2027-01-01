@@ -58,7 +58,6 @@ pub struct QuickView {
     name: SharedString,
     state: Entity<AppState>,
     stage: Entity<Stage>,
-    appearance: Appearance,
     quit_when_last: bool,
     on_open_full: Option<OpenFullCallback>,
     _subscriptions: Vec<Subscription>,
@@ -73,21 +72,15 @@ impl fmt::Debug for QuickView {
 }
 
 impl QuickView {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "window launch passes resolved tree, appearance, audio target, quit policy, and promote handler"
-    )]
     pub(crate) fn new(
         path: PathBuf,
         tree: &Tree,
-        appearance: Appearance,
         audio_output: AudioOutput,
         quit_when_last: bool,
         on_open_full: Option<OpenFullCallback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        theme::apply(appearance, Some(window), cx);
         let name: SharedString = path
             .file_name()
             .unwrap_or(path.as_os_str())
@@ -97,7 +90,6 @@ impl QuickView {
         window.set_window_title(&name);
         let app_state = cx.new(|cx| AppState::for_quick_file(tree, cx));
         let session = Session {
-            appearance,
             audio_output,
             image_ocr: match audio_output {
                 AudioOutput::System => crate::ImageOcr::System,
@@ -118,8 +110,8 @@ impl QuickView {
                     this.promote_path(event.0.clone(), window, cx);
                 },
             ),
-            cx.observe_window_appearance(window, |this, window, cx| {
-                if this.appearance == Appearance::System {
+            cx.observe_window_appearance(window, |_, window, cx| {
+                if Appearance::current(cx) == Appearance::System {
                     theme::follow_system(window, cx);
                 }
             }),
@@ -130,7 +122,6 @@ impl QuickView {
             name,
             state: app_state,
             stage,
-            appearance,
             quit_when_last,
             on_open_full,
             _subscriptions: subscriptions,
@@ -210,20 +201,6 @@ impl QuickView {
             cx.defer(move |cx| callback.call(path, handle, cx));
         }
     }
-
-    fn set_appearance(
-        &mut self,
-        appearance: Appearance,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.appearance == appearance {
-            return;
-        }
-        self.appearance = appearance;
-        theme::apply(appearance, Some(window), cx);
-        cx.notify();
-    }
 }
 
 impl Render for QuickView {
@@ -269,15 +246,15 @@ impl Render for QuickView {
                 let text = this.path.to_string_lossy().into_owned();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }))
-            .on_action(cx.listener(|this, _: &AppearanceSystem, window, cx| {
-                this.set_appearance(Appearance::System, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AppearanceLight, window, cx| {
-                this.set_appearance(Appearance::Light, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AppearanceDark, window, cx| {
-                this.set_appearance(Appearance::Dark, window, cx);
-            }))
+            .on_action(|_: &AppearanceSystem, window, cx| {
+                theme::set_appearance(Appearance::System, window, cx);
+            })
+            .on_action(|_: &AppearanceLight, window, cx| {
+                theme::set_appearance(Appearance::Light, window, cx);
+            })
+            .on_action(|_: &AppearanceDark, window, cx| {
+                theme::set_appearance(Appearance::Dark, window, cx);
+            })
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())

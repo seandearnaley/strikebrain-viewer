@@ -124,9 +124,7 @@ pub(crate) fn is_bundle_rel_path(rel_path: &str) -> bool {
 #[must_use]
 pub(crate) fn is_routine_skip_reason(reason: &str) -> bool {
     let trimmed = reason.trim();
-    trimmed.eq_ignore_ascii_case("Unsupported binary file")
-        || trimmed.eq_ignore_ascii_case("Empty text file")
-        || trimmed.eq_ignore_ascii_case("Empty text seed file")
+    trimmed.eq_ignore_ascii_case("Empty text file")
         || trimmed.eq_ignore_ascii_case("Empty audio file")
         || trimmed.contains("Unsupported binary file")
 }
@@ -249,7 +247,7 @@ pub(crate) fn build_issue(
 }
 
 #[must_use]
-pub(crate) fn format_issue_report(issues: &[IndexIssue]) -> String {
+pub(crate) fn format_issue_report<'a>(issues: impl IntoIterator<Item = &'a IndexIssue>) -> String {
     let mut out = String::new();
     for issue in issues {
         out.push_str(issue.severity.label());

@@ -1,6 +1,5 @@
 //! Building a [`Tree`] from disk in two steps: [`scan`] lists names and
-//! kinds with `ignore`'s parallel walker, then [`read_sizes`] measures every
-//! file.
+//! kinds on several threads, then [`read_sizes`] measures every file.
 //!
 //! The split exists for speed. Listing reads each folder once; a size needs
 //! one `lstat` per file, and on macOS those calls contend in the kernel. On
@@ -8,37 +7,33 @@
 //! 2 s and the sizes about 5 s more, so the tree reaches the screen first
 //! and the Size column fills in after.
 //!
-//! Each walker thread records what it sees in its own [`Batch`]: a name, a
-//! kind and the key of the parent folder. Folder keys come from one shared
-//! map from absolute folder path to key; each thread remembers the last
-//! parent it looked up, so the map's lock is taken about once per folder
-//! rather than once per entry. When the walk ends the batches are joined
-//! into a [`RawTree`], which sorts itself into canonical order.
+//! Each thread takes a folder from a shared queue, reads it once, adds the
+//! rules its own ignore files hold, and records what those let through in
+//! its own [`Batch`]: a name, a kind and the key of the parent folder. When
+//! the queue is empty the batches are joined into a [`RawTree`], which sorts
+//! itself into canonical order.
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-
-use ignore::{
-    DirEntry, IncrementalIgnore, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState,
-};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::tree::{NO_PARENT, RawTree};
 use crate::{Kind, Tree, TreeError};
 
 mod changes;
 mod outline;
+pub(crate) mod rules;
 mod sizes;
 #[cfg(target_os = "macos")]
 pub(crate) mod smb;
 
 pub use changes::changes_matter;
 pub use outline::DirectoryOutline;
+use rules::IgnoreLayer;
 pub use sizes::read_sizes;
 
 /// Names skipped in every scan, whatever the ignore rules say.
@@ -50,11 +45,7 @@ const ALWAYS_SKIPPED: [&str; 2] = [".git", ".DS_Store"];
 /// before sizes moved to [`read_sizes`], 12 threads took 11.6 s.)
 const MAX_WALK_THREADS: usize = 6;
 
-/// The root folder's key in the shared folder map.
 const ROOT_KEY: usize = 0;
-
-/// Amortizes progress messages over entries already recorded by a worker.
-const PROGRESS_BATCH: usize = 1024;
 
 /// How to scan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -125,14 +116,16 @@ impl From<TreeError> for ScanError {
 /// - Inside a git work tree (`root` or a folder above it holds `.git`):
 ///   git's rule. Every `.gitignore` from the repository root down applies,
 ///   with that repository's `.git/info/exclude`; `.gitignore` files above
-///   the repository root do not. `ignore` still reads `.ignore` files from
-///   every folder above `root`, as ripgrep does.
+///   the repository root do not. `.ignore` files apply from every folder
+///   above `root`, as in ripgrep.
 /// - Outside a repository: only ignore files at or below `root`.
+///
+/// An ignore file that is not a regular file, or is over 1 MiB, has no rules.
 ///
 /// Dotfiles are listed; `.git` and `.DS_Store` are always skipped; symlinks
 /// are leaves and never followed; FIFOs, sockets and devices are left out,
 /// since reading one can block forever; a folder that cannot be read becomes
-/// a [`Kind::Unreadable`] leaf. Entries the walker cannot describe at all
+/// a [`Kind::Unreadable`] leaf. Entries the system cannot describe at all
 /// are left out. There are no caps.
 ///
 /// `root` is made absolute and canonical first, so [`Tree::root_path`] is
@@ -140,7 +133,7 @@ impl From<TreeError> for ScanError {
 /// current folder under its own name, and a root that is a symlink is its
 /// target.
 ///
-/// Setting `cancel` stops the walk at the next entry each thread visits,
+/// Setting `cancel` stops the walk at the next entry each thread reads,
 /// so a superseded scan ends early.
 ///
 /// # Errors
@@ -163,19 +156,41 @@ fn scan_observed(
     if let Some(size) = file {
         return Ok(Tree::file(&root, size));
     }
+    let top = Folder {
+        key: ROOT_KEY,
+        path: root.clone(),
+        rules: (!options.show_ignored).then(|| IgnoreLayer::for_root(&root, true)),
+    };
+    let threads = walk_threads();
     let shared = Shared {
         cancel,
         progress,
-        folders: Mutex::new(HashMap::from([(root.clone(), ROOT_KEY)])),
-        batches: Mutex::new(Vec::new()),
+        next_key: AtomicUsize::new(ROOT_KEY + 1),
+        queue: Mutex::default(),
+        wake: Condvar::new(),
     };
-    walker(&root, options)
-        .build_parallel()
-        .visit(&mut Collectors(&shared));
+    let (mut first, mut found) = (Batch::default(), Vec::new());
+    shared
+        .list(top, &mut first, &mut found)
+        .map_err(ScanError::Root)?;
+    *shared.lock() = Queue {
+        folders: found,
+        active: threads,
+    };
+    let mut batches = vec![first];
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| scope.spawn(|| shared.work()))
+            .collect();
+        for worker in workers {
+            batches.push(worker.join().expect("a scan thread does not panic"));
+        }
+    });
     if cancel.load(Ordering::Relaxed) {
         return Err(ScanError::Cancelled);
     }
-    let tree = assemble(&root, shared)?;
+    let folders = shared.next_key.into_inner();
+    let tree = assemble(&root, folders, &batches)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ScanError::Cancelled);
     }
@@ -266,86 +281,129 @@ pub fn canonical(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// The walker with this app's rules, on up to [`MAX_WALK_THREADS`].
-fn walker(root: &Path, options: ScanOptions) -> WalkBuilder {
-    let mut builder = rules(root, options);
-    builder
-        .threads(walk_threads())
-        .filter_entry(|entry| !always_skipped(entry));
-    builder
-}
-
-/// Whether the scan leaves `entry` out whatever the ignore rules say.
-fn always_skipped(entry: &DirEntry) -> bool {
-    ALWAYS_SKIPPED.iter().any(|&name| entry.file_name() == name)
-}
-
-/// A walker over `root` with this app's ignore rules and no other filter.
-fn rules(root: &Path, options: ScanOptions) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(root);
-    if options.show_ignored {
-        builder.standard_filters(false);
-    } else if inside_git_work_tree(root) {
-        // ignore's git mode (`require_git` and `parents`, both on by
-        // default): `.gitignore` and `.git/info/exclude` files apply from
-        // the repository root down, as in git; those above it do not.
-        builder.hidden(false);
-    } else {
-        // Outside a repository, git's rules still apply, as in brainstrike,
-        // but only from files at or below the root: nothing above it, where
-        // a folder's ignore files belong to some other project.
-        builder.hidden(false).parents(false).require_git(false);
-    }
-    builder.follow_links(false);
-    builder
-}
-
-/// [`rules`] for single paths relative to `root`, with no walk.
-fn matcher(root: &Path, options: ScanOptions) -> IncrementalIgnore {
-    rules(root, options)
-        .build_matchers()
-        .pop()
-        .expect("one matcher for one root")
-}
-
-/// Whether `root` or a folder above it holds `.git`, a folder or (for a
-/// worktree or submodule) a file: the test `ignore` makes for a repository.
-pub(crate) fn inside_git_work_tree(root: &Path) -> bool {
-    root.ancestors()
-        .any(|dir| fs::metadata(dir.join(".git")).is_ok())
-}
-
-/// Walker threads: one per core, up to [`MAX_WALK_THREADS`].
 pub(crate) fn walk_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_WALK_THREADS))
 }
 
-/// State the walker threads share.
+struct Folder {
+    key: usize,
+    path: PathBuf,
+    /// The rules in force above it; none when ignored entries are shown.
+    rules: Option<Arc<IgnoreLayer>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    folders: Vec<Folder>,
+    /// Threads that may still add folders.
+    active: usize,
+}
+
 struct Shared<'a> {
     cancel: &'a AtomicBool,
     progress: Option<&'a AtomicUsize>,
-    /// Every folder seen, by absolute path, with its key.
-    folders: Mutex<HashMap<PathBuf, usize>>,
-    /// Each finished thread's batch.
-    batches: Mutex<Vec<Batch>>,
+    next_key: AtomicUsize,
+    queue: Mutex<Queue>,
+    wake: Condvar,
 }
 
 impl Shared<'_> {
-    /// The key of the folder at `path`, made on first sight. The walker
-    /// visits a folder before its entries, but taking the key from either
-    /// side keeps the result independent of thread timing.
-    fn folder_key(&self, path: &Path) -> usize {
-        let mut folders = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(&key) = folders.get(path) {
-            return key;
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn work(&self) -> Batch {
+        let (mut batch, mut found) = (Batch::default(), Vec::new());
+        while let Some(folder) = self.next_folder(&mut found) {
+            let key = folder.key;
+            if self.list(folder, &mut batch, &mut found).is_err() {
+                batch.unreadable.push(key);
+            }
         }
-        let key = folders.len();
-        folders.insert(path.to_path_buf(), key);
-        key
+        batch
+    }
+
+    /// Queues the folders `found` in the last one and takes the next. `None`
+    /// once every thread has run out of folders, or on a cancel.
+    fn next_folder(&self, found: &mut Vec<Folder>) -> Option<Folder> {
+        let mut queue = self.lock();
+        queue.folders.append(found);
+        queue.active -= 1;
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(folder) = queue.folders.pop() {
+                queue.active += 1;
+                if !queue.folders.is_empty() {
+                    self.wake.notify_one();
+                }
+                return Some(folder);
+            }
+            if queue.active == 0 {
+                break;
+            }
+            queue = self
+                .wake
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        self.wake.notify_all();
+        None
+    }
+
+    /// Reads `folder` once: what its rules let through goes to `batch`, and
+    /// the folders among that to `found`.
+    fn list(&self, folder: Folder, batch: &mut Batch, found: &mut Vec<Folder>) -> io::Result<()> {
+        let mut path = folder.path;
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&path)? {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            // The type comes from the folder listing; nothing here stats the file.
+            entries.push((name, entry.file_type().ok().and_then(entry_kind)));
+        }
+        let names = entries.iter().map(|(name, _)| name.as_os_str());
+        let rules = folder.rules.map(|rules| rules.for_dir(&path, names));
+        let before = batch.len();
+        for (name, kind) in &entries {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let Some(kind) = *kind else { continue };
+            if ALWAYS_SKIPPED.iter().any(|&skip| name == skip) {
+                continue;
+            }
+            path.push(name);
+            let is_dir = kind == Kind::Dir;
+            if !rules
+                .as_ref()
+                .is_some_and(|rules| rules.is_ignored(&path, is_dir))
+            {
+                let index = batch.push(folder.key, name, kind);
+                if is_dir {
+                    let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+                    batch.folders.push((index, key));
+                    found.push(Folder {
+                        key,
+                        path: path.clone(),
+                        rules: rules.clone(),
+                    });
+                }
+            }
+            path.pop();
+        }
+        if let Some(report) = self.progress {
+            report.fetch_add(batch.len() - before, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
-/// What one walker thread recorded, one entry per visited path below the
+/// What one walker thread recorded, one entry per listed path below the
 /// root. Names share one buffer.
 #[derive(Debug, Default)]
 struct Batch {
@@ -356,8 +414,7 @@ struct Batch {
     kind: Vec<Kind>,
     /// `(entry, key)` for each folder entry.
     folders: Vec<(usize, usize)>,
-    /// Errors the walker reported to this thread.
-    errors: Vec<ignore::Error>,
+    unreadable: Vec<usize>,
 }
 
 impl Batch {
@@ -365,109 +422,25 @@ impl Batch {
         self.kind.len()
     }
 
+    fn push(&mut self, parent_key: usize, name: &OsStr, kind: Kind) -> usize {
+        let index = self.len();
+        if let Some(utf8) = name.to_str() {
+            self.names.push_str(utf8);
+        } else {
+            self.names.push_str(&name.to_string_lossy());
+            self.native_names.push((index, Box::from(name)));
+        }
+        self.name_ends.push(self.names.len());
+        self.parent_key.push(parent_key);
+        self.kind.push(kind);
+        index
+    }
+
     fn name(&self, entry: usize) -> &str {
         let start = entry.checked_sub(1).map_or(0, |prev| self.name_ends[prev]);
         self.names
             .get(start..self.name_ends[entry])
             .expect("ends are recorded after whole names, so they lie on char boundaries")
-    }
-}
-
-/// Makes one [`Collector`] per walker thread.
-struct Collectors<'s>(&'s Shared<'s>);
-
-impl<'s> ParallelVisitorBuilder<'s> for Collectors<'s> {
-    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
-        Box::new(Collector {
-            shared: self.0,
-            batch: Batch::default(),
-            last_parent: None,
-        })
-    }
-}
-
-/// One walker thread's visitor. Its batch joins the shared list on drop.
-struct Collector<'s> {
-    shared: &'s Shared<'s>,
-    batch: Batch,
-    /// The parent folder of the previous entry, and its key.
-    last_parent: Option<(PathBuf, usize)>,
-}
-
-impl ParallelVisitor for Collector<'_> {
-    fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
-        if self.shared.cancel.load(Ordering::Relaxed) {
-            return WalkState::Quit;
-        }
-        match entry {
-            Ok(entry) => self.record(&entry),
-            Err(err) => self.batch.errors.push(err),
-        }
-        WalkState::Continue
-    }
-}
-
-impl Collector<'_> {
-    fn record(&mut self, entry: &DirEntry) {
-        // The root is made by `assemble`; its key is fixed.
-        let Some(parent) = entry.path().parent().filter(|_| entry.depth() > 0) else {
-            return;
-        };
-        // The type comes from the folder listing; nothing here stats the file.
-        let Some(kind) = entry.file_type().map_or(Some(Kind::File), entry_kind) else {
-            return;
-        };
-        let parent = self.parent_key(parent);
-        let batch = &mut self.batch;
-        let index = batch.len();
-        let file_name = entry.file_name();
-        if let Some(utf8) = file_name.to_str() {
-            batch.names.push_str(utf8);
-        } else {
-            batch.names.push_str(&file_name.to_string_lossy());
-            batch.native_names.push((index, Box::from(file_name)));
-        }
-        batch.name_ends.push(batch.names.len());
-        batch.parent_key.push(parent);
-        batch.kind.push(kind);
-        if batch.len().is_multiple_of(PROGRESS_BATCH)
-            && let Some(report) = self.shared.progress
-        {
-            report.fetch_add(PROGRESS_BATCH, Ordering::Relaxed);
-        }
-        if kind == Kind::Dir {
-            batch
-                .folders
-                .push((index, self.shared.folder_key(entry.path())));
-        }
-    }
-
-    fn parent_key(&mut self, parent: &Path) -> usize {
-        match &self.last_parent {
-            Some((path, key)) if path == parent => *key,
-            _ => {
-                let key = self.shared.folder_key(parent);
-                self.last_parent = Some((parent.to_path_buf(), key));
-                key
-            }
-        }
-    }
-}
-
-impl Drop for Collector<'_> {
-    fn drop(&mut self) {
-        let batch = std::mem::take(&mut self.batch);
-        let remaining = batch.len() % PROGRESS_BATCH;
-        if remaining != 0
-            && let Some(report) = self.shared.progress
-        {
-            report.fetch_add(remaining, Ordering::Relaxed);
-        }
-        self.shared
-            .batches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(batch);
     }
 }
 
@@ -501,37 +474,13 @@ fn is_special(_: fs::FileType) -> bool {
     false
 }
 
-/// Joins the batches into a tree.
-fn assemble(root: &Path, shared: Shared<'_>) -> Result<Tree, ScanError> {
-    let folders = shared
-        .folders
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
-    let mut batches = shared
-        .batches
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
-
-    let mut unreadable = Vec::new();
-    for err in batches.iter_mut().flat_map(|batch| batch.errors.drain(..)) {
-        match unreadable_folder(root, &folders, &err) {
-            Some(ROOT_KEY) => {
-                let message = err.to_string();
-                let io = err
-                    .into_io_error()
-                    .unwrap_or_else(|| io::Error::other(message));
-                return Err(ScanError::Root(io));
-            }
-            Some(key) => unreadable.push(key),
-            None => {}
-        }
-    }
-
+/// Joins the batches into a tree. `folders` counts the root.
+fn assemble(root: &Path, folders: usize, batches: &[Batch]) -> Result<Tree, ScanError> {
     // Raw index 0 is the root; each batch's entries follow in order.
-    let mut folder_raw = vec![NO_PARENT; folders.len()];
+    let mut folder_raw = vec![NO_PARENT; folders];
     folder_raw[ROOT_KEY] = 0;
     let mut next = 1;
-    for batch in &batches {
+    for batch in batches {
         for &(entry, key) in &batch.folders {
             folder_raw[key] = u32::try_from(next + entry).map_err(|_| TreeError::TooLarge)?;
         }
@@ -543,7 +492,7 @@ fn assemble(root: &Path, shared: Shared<'_>) -> Result<Tree, ScanError> {
         .unwrap_or(root.as_os_str())
         .to_string_lossy();
     let mut raw = RawTree::new(&root_name, false)?;
-    for batch in &batches {
+    for batch in batches {
         let mut native_ix = 0;
         for entry in 0..batch.len() {
             let parent = folder_raw[batch.parent_key[entry]];
@@ -557,39 +506,10 @@ fn assemble(root: &Path, shared: Shared<'_>) -> Result<Tree, ScanError> {
             }
         }
     }
-    for key in unreadable {
-        let folder = folder_raw[key];
-        if folder != NO_PARENT && raw.kind(folder) == Kind::Dir {
-            raw.set_kind(folder, Kind::Unreadable);
-        }
+    for &key in batches.iter().flat_map(|batch| &batch.unreadable) {
+        raw.set_kind(folder_raw[key], Kind::Unreadable);
     }
     Ok(raw.build(root.to_path_buf())?)
-}
-
-/// The key of the folder whose listing failed, if `err` reports that.
-/// Errors about single entries inside a folder carry the folder's path one
-/// level deeper, and are not failures of the folder.
-pub(crate) fn unreadable_folder(
-    root: &Path,
-    folders: &HashMap<PathBuf, usize>,
-    err: &ignore::Error,
-) -> Option<usize> {
-    let path = error_path(err)?;
-    let depth = path.strip_prefix(root).ok()?.components().count();
-    (err.depth() == Some(depth))
-        .then(|| folders.get(path).copied())
-        .flatten()
-}
-
-/// The path an error names, through its wrappers.
-fn error_path(err: &ignore::Error) -> Option<&Path> {
-    match err {
-        ignore::Error::WithPath { path, .. } => Some(path),
-        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
-            error_path(err)
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]

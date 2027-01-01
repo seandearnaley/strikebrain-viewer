@@ -14,7 +14,9 @@ use gpui_kit::RenderImage;
 use super::decode::{
     AudioMetadata, WaveformPeaks, decode_waveform_peaks_streaming, probe_audio_metadata,
 };
-use crate::stage::gallery::disk_cache::{CachedFrame, DiskCache, bucket_px, fit_bgra_to_image};
+use crate::stage::gallery::disk_cache::{
+    CachedFrame, DiskCache, EntryKind, bucket_px, decode_fitted, fit_bgra_to_image,
+};
 use crate::stage::load::Stamp;
 
 /// Number of vertical bars rendered in a gallery waveform thumbnail.
@@ -28,9 +30,17 @@ pub(crate) fn waveform_thumbnail_cached(
     stop: &AtomicBool,
 ) -> Option<(Arc<RenderImage>, AudioMetadata)> {
     if let Some(cache) = cache
-        && let Some((image, _)) = cache.get(path, stamp, fit)
+        && let Some((duration_ms, image)) =
+            cache.read_entry(path, stamp, fit, EntryKind::Waveform, |bytes| {
+                let (duration, frame) = bytes.split_first_chunk::<8>()?;
+                let (image, _) = decode_fitted(frame, fit)?;
+                Some((u64::from_le_bytes(*duration), image))
+            })
     {
-        let meta = probe_audio_metadata(path).unwrap_or_default();
+        let meta = AudioMetadata {
+            duration_ms,
+            ..probe_audio_metadata(path).unwrap_or_default()
+        };
         return Some((image, meta));
     }
 
@@ -40,18 +50,17 @@ pub(crate) fn waveform_thumbnail_cached(
     let height = (bucket * 3 / 4).max(64);
     let bgra = render_waveform_bgra(&peaks, width, height);
 
-    if let Some(cache) = cache {
-        cache.put(
-            path,
-            stamp,
-            fit,
-            CachedFrame {
-                width,
-                height,
-                whole: true,
-                bgra: &bgra,
-            },
-        );
+    let frame = CachedFrame {
+        width,
+        height,
+        whole: true,
+        bgra: &bgra,
+    };
+    if let Some(cache) = cache
+        && let Some(frame) = frame.encode()
+    {
+        let entry = [&metadata.duration_ms.to_le_bytes()[..], &frame].concat();
+        cache.store_entry(path, stamp, fit, EntryKind::Waveform, &entry);
     }
 
     let (image, _) = fit_bgra_to_image(width, height, true, bgra, fit)?;
@@ -180,6 +189,17 @@ mod tests {
             waveform_thumbnail_cached(&wav, stamp, (170, 120), Some(&cache), &stop).unwrap();
         assert_eq!(meta2.duration_ms, 1000);
         assert_eq!(img2.size(0), img1.size(0));
+
+        let video = dir.path().join("no_length.mkv");
+        let pictures = [0, 1_500].map(|ms| (ms, image::RgbImage::new(16, 16)));
+        crate::video::decode::write_test_mkv(&video, &pictures, Some(&pcm)).unwrap();
+        let stamp_of_video = crate::stage::load::stamp(&video).unwrap();
+        for read in ["decoded", "cached"] {
+            let (_, meta) =
+                waveform_thumbnail_cached(&video, stamp_of_video, (170, 120), Some(&cache), &stop)
+                    .unwrap();
+            assert_eq!(meta.duration_ms, 1000, "{read}");
+        }
 
         let cancelled = AtomicBool::new(true);
         assert!(waveform_thumbnail_cached(&wav, stamp, (170, 120), None, &cancelled).is_none());

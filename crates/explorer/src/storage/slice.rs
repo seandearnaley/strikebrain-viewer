@@ -37,6 +37,7 @@ impl StorageFilter {
 #[derive(Clone, Debug)]
 pub struct StorageSlice {
     bucket: Option<HiddenBucket>,
+    kind: KindFilter,
     /// `None` with no kind and no query.
     kept: Option<Kept>,
 }
@@ -139,6 +140,7 @@ impl StorageSlice {
         let whole = filter.kind == KindFilter::All && filter.query.is_empty();
         Self {
             bucket: filter.bucket,
+            kind: filter.kind,
             kept: (!whole).then(|| Kept::new(report, filter.kind, &filter.query)),
         }
     }
@@ -163,6 +165,20 @@ impl StorageSlice {
     pub fn is_visible(&self, report: &StorageReport, id: StorageId) -> bool {
         let shows = self.kept.as_ref().is_none_or(|kept| kept.shows[id.index()]);
         shows && (self.bucket.is_none() || self.size(report, id) != SizePair::default())
+    }
+
+    /// How many files of the `[N Files]` group `id` pass this slice.
+    #[must_use]
+    pub fn group_files(&self, report: &StorageReport, id: StorageId) -> u64 {
+        let group = report.groups.binary_search_by_key(&id, |(id, _)| *id);
+        let Some(at) = group.ok().filter(|_| self.is_visible(report, id)) else {
+            return 0;
+        };
+        let extensions = report.groups[at].1.extensions.iter();
+        extensions
+            .filter(|stat| self.kind.passes(&stat.ext))
+            .map(|stat| stat.files_for(self.bucket))
+            .sum()
     }
 
     /// Direct children of `id` passing this slice, sorted largest-first by `metric`.

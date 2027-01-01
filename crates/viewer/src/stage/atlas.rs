@@ -1179,7 +1179,7 @@ impl AtlasView {
 
     /// The nodes drawn with their pictures, nearest the middle first: those
     /// on screen once zoomed in, as far as the thumbnails' budget goes.
-    fn detailed(&mut self, window: &Window) -> Vec<(usize, Arc<Path>)> {
+    fn detailed(&mut self, window: &Window, cx: &App) -> Vec<(usize, Arc<Path>)> {
         let bounds = self.last_bounds.get();
         if self.camera.zoom < THUMB_DETAIL_ZOOM
             || bounds.size.width <= px(1.)
@@ -1192,21 +1192,31 @@ impl AtlasView {
         self.layout
             .quadtree
             .query_rect(min_x, min_y, max_x, max_y, &mut visible);
+        let shown = Rc::clone(&self.shown(cx).nodes);
+        let drift_cutoff = self.drift_state(cx).map(|(cut, _, _, _)| cut);
+        visible.retain(|&ix| {
+            self.layout.nodes[ix].kind != MediaKind::Text
+                && self.is_node_interactive(ix, &shown, drift_cutoff)
+        });
         let from_middle = |ix: usize| self.layout.nodes[ix].pos.dist_sq(self.camera.center);
-        visible.sort_by(|&a, &b| from_middle(a).total_cmp(&from_middle(b)));
+        let nearer =
+            |a: &usize, b: &usize| from_middle(*a).total_cmp(&from_middle(*b)).then(a.cmp(b));
+        let fit = thumb_box(DETAIL_THUMB_PX, window);
+        let most = self.thumbs.most_affordable(fit);
+        if most < visible.len() {
+            visible.select_nth_unstable_by(most, nearer);
+            visible.truncate(most);
+        }
+        visible.sort_unstable_by(nearer);
         let mut detailed: Vec<(usize, Arc<Path>)> = visible
             .into_iter()
-            .map(|ix| (ix, &self.layout.nodes[ix]))
-            .filter(|(_, node)| node.kind != MediaKind::Text)
-            .map(|(ix, node)| (ix, node.path.as_path().into()))
+            .map(|ix| (ix, self.layout.nodes[ix].path.as_path().into()))
             .collect();
         // The cards' pictures come out of the same budget.
         let mut paths = self.card_paths();
         let cards = paths.len();
         paths.extend(detailed.iter().map(|(_, path)| Arc::clone(path)));
-        let count = self
-            .thumbs
-            .affordable(&paths, thumb_box(DETAIL_THUMB_PX, window));
+        let count = self.thumbs.affordable(&paths, fit);
         detailed.truncate(count.saturating_sub(cards));
         detailed
     }
@@ -1347,7 +1357,7 @@ impl AtlasView {
 
 impl Render for AtlasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let detailed = self.detailed(window);
+        let detailed = self.detailed(window, cx);
         self.pump_thumbnails(&detailed, window, cx);
         let body: AnyElement = if self.loading && self.layout.nodes.is_empty() {
             render_loading(self.progress, cx)
@@ -1576,6 +1586,7 @@ pub(super) fn scaled_popover_shadow(strength: f32, cx: &App) -> Vec<BoxShadow> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -1586,7 +1597,7 @@ mod tests {
         MouseButton, MouseMoveEvent, MouseUpEvent, TestAppContext, Window, point, px, size,
     };
 
-    use super::compass::{COMPASS_PRESETS, CompassPreset};
+    use super::compass::{COMPASS_PRESETS, CompassPole, CompassPreset};
     use super::{
         AtlasCamera, AtlasView, INSPECTOR_OCCUPIED_PX, MAX_ZOOM, MIN_ZOOM, THUMB_DETAIL_ZOOM,
         Thumbs, date_at, file_name,
@@ -1742,7 +1753,7 @@ mod tests {
 
         // Click node 0 on the canvas to open the live side inspector, jump to neighbor, then Open.
         let node0_local = cx.read_entity(&view, |v, cx| {
-            let atlas = v.stage().read(cx).atlas().read(cx);
+            let atlas = v.stage_entity().read(cx).atlas().read(cx);
             assert_eq!(atlas.layout.nodes.len(), 4);
             let bounds = atlas.last_bounds.get();
             let screen = atlas
@@ -1796,7 +1807,7 @@ mod tests {
 
         // Capture initial PaCMAP positions before switching to Concept Compass.
         let pacmap_positions: Vec<Point2D> = cx.read_entity(&view, |v, cx| {
-            v.stage()
+            v.stage_entity()
                 .read(cx)
                 .atlas()
                 .read(cx)
@@ -1823,7 +1834,7 @@ mod tests {
             assert!(w.find("compass-pole-x-pos").visible());
             assert!(w.find("compass-pole-y-neg").visible());
             assert!(w.find("compass-pole-y-pos").visible());
-            let atlas = view.read(cx).stage().read(cx).atlas().clone();
+            let atlas = view.read(cx).stage_entity().read(cx).atlas().clone();
             let inputs = atlas.read(cx).compass.inputs.clone();
             for (input, text) in inputs.iter().zip(["ocean", "synth", "dawn", "lead"]) {
                 input.update(cx, |state, cx| state.set_value(text, w, cx));
@@ -1835,7 +1846,7 @@ mod tests {
 
         // Verify projected coordinates separate ocean (X-) from synth (X+) and dawn (Y-) from lead (Y+).
         cx.read_entity(&view, |v, cx| {
-            let atlas = v.stage().read(cx).atlas().read(cx);
+            let atlas = v.stage_entity().read(cx).atlas().read(cx);
             let pos_of = |suffix: &str| {
                 atlas
                     .layout
@@ -1870,7 +1881,7 @@ mod tests {
         cx.run_until_parked();
 
         let restored: Vec<Point2D> = cx.read_entity(&view, |v, cx| {
-            v.stage()
+            v.stage_entity()
                 .read(cx)
                 .atlas()
                 .read(cx)
@@ -1955,7 +1966,7 @@ mod tests {
         // Enclose the two cross-modal ocean files (PNG + WAV) in a lasso polygon.
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
-            let atlas = view.read(cx).stage().read(cx).atlas().clone();
+            let atlas = view.read(cx).stage_entity().read(cx).atlas().clone();
             atlas.update(cx, |a, cx| {
                 assert!(a.show_bridges);
                 assert_eq!(a.layout.bridges.len(), 1);
@@ -2069,7 +2080,7 @@ mod tests {
             .update_window(handle, |_, w, cx| {
                 w.render_frame(cx);
                 let bounds = w.find("atlas-canvas").bounds();
-                let atlas = view.read(cx).stage().read(cx).atlas().read(cx);
+                let atlas = view.read(cx).stage_entity().read(cx).atlas().read(cx);
                 assert_eq!(atlas.layout.nodes.len(), 4);
                 let nodes = atlas
                     .layout
@@ -2119,7 +2130,7 @@ mod tests {
             })
             .unwrap();
             show(cx, FolderLayout::Atlas);
-            let atlas = cx.read_entity(&view, |v, cx| v.stage().read(cx).atlas().clone());
+            let atlas = cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).atlas().clone());
             assert!(cx.read_entity(&atlas, |atlas, _| atlas.load_error.is_some()));
 
             fs::remove_dir(&index).unwrap();
@@ -2161,7 +2172,7 @@ mod tests {
             assert_eq!(hover_card.label(), Some(node0_name.as_str()));
             assert!(!hover_card.bounds().contains(node0_screen));
             assert!(w.try_find("atlas-inspector").is_none());
-            let atlas = view.read(cx).stage().read(cx).atlas().read(cx);
+            let atlas = view.read(cx).stage_entity().read(cx).atlas().read(cx);
             assert_eq!(
                 atlas
                     .camera
@@ -2310,7 +2321,7 @@ mod tests {
         fn open(cx: &mut TestAppContext, files: &[(&str, Vec<f32>)]) -> Self {
             let indexed = Indexed::new(files);
             let (handle, view) = indexed.open(cx, FolderLayout::Atlas);
-            let atlas = cx.read_entity(&view, |v, cx| v.stage().read(cx).atlas().clone());
+            let atlas = cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).atlas().clone());
             let map = Self {
                 files: indexed,
                 view,
@@ -2397,6 +2408,51 @@ mod tests {
             assert_eq!(atlas.thumb_loads.len(), 0, "nothing left to read");
             assert!((5..12).contains(&atlas.thumbs.len()));
         });
+    }
+
+    #[gpui_kit::test]
+    fn files_the_filter_fades_take_none_of_the_pictures_budget(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..12)
+            .map(|n| format!("{}_{n:02}.png", if n < 8 { "faded" } else { "kept" }))
+            .collect();
+        let files: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| (name.as_str(), axis_vec(n % 3, 10 + n, 0.3)))
+            .collect();
+        let map = Map::open(cx, &files);
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(map.handle, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        };
+        let state = cx.read_entity(&map.view, |view, _| view.state().clone());
+        state.update(cx, |state, cx| state.set_query("kept", cx));
+        draw(cx);
+        let order = map.names(cx);
+        map.update(cx, |atlas, window, cx| {
+            let (width, height) = super::thumb_box(super::DETAIL_THUMB_PX, window);
+            let one = width as usize * height as usize * 4 + 1024;
+            atlas.thumbs = Thumbs::with_budget(5 * one);
+            atlas.camera.zoom = THUMB_DETAIL_ZOOM;
+            let farther = |name: &String| f32::from(name.starts_with("kept")) * 0.01;
+            let positions = order.iter().map(|name| Point2D::new(farther(name), 0.));
+            atlas.install_positions(&positions.collect::<Vec<_>>());
+            cx.notify();
+        });
+        for _ in 0..names.len() {
+            draw(cx);
+            cx.run_until_parked();
+        }
+        let pictured = map.update(cx, |atlas, _, _| {
+            let nodes = atlas.layout.nodes.iter();
+            let paths: Vec<Arc<Path>> = nodes.map(|node| node.path.as_path().into()).collect();
+            let mut held = paths;
+            held.retain(|path| atlas.thumbs.get(path).is_some());
+            let mut held: Vec<_> = held.iter().map(|path| file_name(path)).collect();
+            held.sort();
+            held
+        });
+        assert_eq!(pictured, names[8..]);
     }
 
     #[gpui_kit::test]
@@ -2832,6 +2888,30 @@ mod tests {
             let vector = axis_vec(axis, 30, 0.).try_into().unwrap();
             atlas.compass.phrase_cache.insert(phrase.to_owned(), vector);
         }
+    }
+
+    #[gpui_kit::test]
+    fn an_axis_not_given_stays_as_it_was(cx: &mut TestAppContext) {
+        let map = Map::open(cx, &two_topics());
+        let preset = COMPASS_PRESETS[1];
+        map.update(cx, |atlas, window, cx| {
+            know_axes(atlas, preset);
+            atlas.apply_compass_preset(preset, window, cx);
+            atlas.pin_node_as_compass_pole(0, CompassPole::YPos, window, cx);
+        });
+        let y_axis = |cx: &mut TestAppContext| {
+            cx.read_entity(&map.atlas, |atlas, cx| {
+                let typed = [2, 3].map(|pole| atlas.compass.inputs[pole].read(cx).value());
+                let pinned = atlas.compass.pinned_vectors[3].is_some();
+                (typed, atlas.compass.labels[2..].to_vec(), pinned)
+            })
+        };
+        let before = y_axis(cx);
+        assert!(before.2);
+        map.update(cx, |atlas, window, cx| {
+            atlas.set_compass_axes(preset.x_pos, preset.x_neg, None, None, window, cx);
+        });
+        assert_eq!(y_axis(cx), before);
     }
 
     #[gpui_kit::test]

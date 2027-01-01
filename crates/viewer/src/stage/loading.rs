@@ -270,6 +270,7 @@ impl Stage {
         if matches!(self.content, Content::Audio(_)) {
             self.hear_again(&file.path, cx);
         }
+        self.pdf.update(cx, super::pdf::PdfView::retry_failed);
         self.refresh_pictures(cx);
         self.ensure_image_ocr(cx);
         self.reveal_fragment(window, cx);
@@ -659,6 +660,9 @@ impl Stage {
         if !matches!(content, Content::Pdf(_)) {
             self.pdf.update(cx, super::pdf::PdfView::clear);
         }
+        if !matches!(content, Content::Mermaid(_)) {
+            self.mermaid_file.update(cx, super::MermaidFileView::clear);
+        }
         if !matches!(content, Content::Image(..)) {
             self.images.update(cx, |images, cx| images.leave_stage(cx));
         }
@@ -820,7 +824,7 @@ mod tests {
         let files = Indexed::new(&[("a.txt", passages)]);
         let (_, view) = files.open(cx, FolderLayout::default());
         let model = view.read_with(cx, |view, _| view.state().clone());
-        let stage = view.read_with(cx, |view, _| view.stage().clone());
+        let stage = view.read_with(cx, |view, _| view.stage_entity().clone());
         let a = files.root.join("a.txt");
         let query: Arc<[f32]> = along(0, 1, 1.0).into();
         let open_hit = |state: &mut AppState, cx: &mut gpui_kit::Context<AppState>| {
@@ -852,7 +856,7 @@ mod tests {
         let files = Indexed::new(&[("a.txt", along(0, 1, 1.0)), ("b.txt", along(0, 1, 1.0))]);
         let (_, view) = files.open(cx, FolderLayout::default());
         let model = view.read_with(cx, |view, _| view.state().clone());
-        let stage = view.read_with(cx, |view, _| view.stage().clone());
+        let stage = view.read_with(cx, |view, _| view.stage_entity().clone());
         let (a, b) = (files.root.join("a.txt"), files.root.join("b.txt"));
         let open = |cx: &mut TestAppContext, path: &std::path::Path| {
             model.update(cx, |state, cx| {

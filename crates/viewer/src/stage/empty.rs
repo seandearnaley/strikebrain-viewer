@@ -4,12 +4,16 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, FontWeight, IntoElement, ParentElement as _, Role, Styled as _,
+    Action, AnyElement, App, FontWeight, IntoElement, ParentElement as _, Role, Styled as _,
     TestSupportExt as _, Window, container_query, div, prelude::*, px,
 };
 
 use crate::assets::BRAND_MARK_PATH;
-use crate::keys::{AddFolder, ToggleWelcomeTips};
+use crate::commands::KeymapState;
+use crate::keys::{
+    self, AddFolder, EXPLORER, FocusNext, FocusPrevious, FolderAtlasView, FolderGalleryView,
+    FolderListView, FolderStorageView, OpenSearch, Present, STAGE, ToggleCheck, ToggleWelcomeTips,
+};
 
 use super::EmptyStage;
 
@@ -51,34 +55,49 @@ fn brand_badge(muted: bool, cx: &App) -> impl IntoElement + use<> {
         )
 }
 
-fn add_folder_kbd(window: &Window) -> Kbd {
-    Kbd::global_binding_for_action(&AddFolder, window)
-        .unwrap_or_else(|| {
-            Kbd::label(if cfg!(target_os = "macos") {
-                "⌘O"
-            } else {
-                "Ctrl+O"
-            })
-        })
-        .outline()
+fn key_tag(id: &'static str, key: String) -> AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .aria_label(key.clone())
+        .child(Kbd::label(key).outline())
+        .into_any_element()
 }
 
-fn search_kbd() -> Kbd {
-    Kbd::label(if cfg!(target_os = "macos") {
-        "⌘K"
-    } else {
-        "Ctrl+K"
-    })
-    .outline()
+fn search_key(window: &Window) -> Option<AnyElement> {
+    keys::hint(&OpenSearch, None, window).map(|key| key_tag("key-search", key))
 }
 
-fn layouts_kbd() -> Kbd {
-    Kbd::label(if cfg!(target_os = "macos") {
-        "⌘1–4"
+fn layouts_key(window: &Window) -> Option<AnyElement> {
+    let modifier = if cfg!(target_os = "macos") {
+        "⌘"
     } else {
-        "Ctrl+1–4"
-    })
-    .outline()
+        "Ctrl+"
+    };
+    let layouts: [&dyn Action; 4] = [
+        &FolderGalleryView,
+        &FolderListView,
+        &FolderStorageView,
+        &FolderAtlasView,
+    ];
+    let unchanged = layouts.into_iter().zip(1..).all(|(layout, number)| {
+        keys::hint(layout, None, window) == Some(format!("{modifier}{number}"))
+    });
+    unchanged.then(|| key_tag("key-layouts", format!("{modifier}1–4")))
+}
+
+fn select_and_present_key(window: &Window) -> Option<AnyElement> {
+    keys::hint(&ToggleCheck, Some(EXPLORER), window)
+        .filter(|key| keys::hint(&Present, Some(STAGE), window).as_ref() == Some(key))
+        .map(|key| key_tag("key-select-and-present", key))
+}
+
+fn arrows_key(window: &Window) -> Option<AnyElement> {
+    let arrows: [(&dyn Action, &str); 2] = [(&FocusPrevious, "up"), (&FocusNext, "down")];
+    let unchanged = arrows.into_iter().all(|(action, key)| {
+        keys::hint(action, Some(EXPLORER), window) == Some(KeymapState::format_for_platform(key))
+    });
+    unchanged.then(|| key_tag("key-arrows", "↑↓".to_owned()))
 }
 
 fn add_folder_button() -> Button {
@@ -114,10 +133,12 @@ fn muted_toggle_button(
 
 fn drop_hint(wide_copy: bool, window: &Window, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let suffix = if wide_copy {
-        "or drop folders and files anywhere"
-    } else {
-        "or drop folders here"
+    let key = keys::hint(&AddFolder, None, window);
+    let drop = match (key.is_some(), wide_copy) {
+        (true, true) => "or drop folders and files anywhere",
+        (true, false) => "or drop folders here",
+        (false, true) => "Drop folders and files anywhere",
+        (false, false) => "Drop folders here",
     };
     h_flex()
         .flex_wrap()
@@ -126,17 +147,17 @@ fn drop_hint(wide_copy: bool, window: &Window, cx: &App) -> impl IntoElement + u
         .gap_1p5()
         .text_xs()
         .text_color(theme.muted_foreground)
-        .child("Press")
-        .child(add_folder_kbd(window))
-        .child(suffix)
+        .when_some(key, |row, key| {
+            row.child("Press").child(key_tag("key-add-folder", key))
+        })
+        .child(drop)
 }
 
 fn tip_row(
     icon: Icon,
     title: &'static str,
     detail: &'static str,
-    shortcut: Kbd,
-    show_shortcut: bool,
+    shortcut: Option<AnyElement>,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
@@ -177,11 +198,12 @@ fn tip_row(
                         ),
                 ),
         )
-        .when(show_shortcut, |row| row.child(shortcut))
+        .children(shortcut)
 }
 
-fn quick_tips_card(show_shortcuts: bool, cx: &App) -> impl IntoElement + use<> {
+fn quick_tips_card(show_shortcuts: bool, window: &Window, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
+    let shown = |key: fn(&Window) -> Option<AnyElement>| key(window).filter(|_| show_shortcuts);
     let card_bg = theme
         .secondary
         .opacity(if theme.is_dark() { 0.45 } else { 0.65 });
@@ -224,24 +246,21 @@ fn quick_tips_card(show_shortcuts: bool, cx: &App) -> impl IntoElement + use<> {
             Icon::new(AssetIcon::LayoutGrid),
             "Browse views",
             "Gallery, List, Storage, and Atlas",
-            layouts_kbd(),
-            show_shortcuts,
+            shown(layouts_key),
             cx,
         ))
         .child(tip_row(
             Icon::new(IconName::Search),
             "Search everywhere",
             "Instant text search, plus optional semantic search",
-            search_kbd(),
-            show_shortcuts,
+            shown(search_key),
             cx,
         ))
         .child(tip_row(
             Icon::new(AssetIcon::Play),
             "Select and present",
             "Check files for a gallery, or present fullscreen",
-            Kbd::label("Space").outline(),
-            show_shortcuts,
+            shown(select_and_present_key),
             cx,
         ))
 }
@@ -297,7 +316,7 @@ fn render_welcome_body(
                 .child(drop_hint(show_shortcuts, window, cx)),
         )
         .when(show_card, |col| {
-            col.child(quick_tips_card(show_shortcuts, cx))
+            col.child(quick_tips_card(show_shortcuts, window, cx))
         })
 }
 
@@ -383,7 +402,7 @@ fn render_workspace_empty(show_intro: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn idle_shortcut(shortcut: Kbd, label: &'static str, cx: &App) -> impl IntoElement + use<> {
+fn idle_shortcut(shortcut: AnyElement, label: &'static str, cx: &App) -> AnyElement {
     h_flex()
         .items_center()
         .gap_1p5()
@@ -391,6 +410,7 @@ fn idle_shortcut(shortcut: Kbd, label: &'static str, cx: &App) -> impl IntoEleme
         .text_color(cx.theme().muted_foreground)
         .child(shortcut)
         .child(label)
+        .into_any_element()
 }
 
 fn render_no_selection() -> AnyElement {
@@ -400,7 +420,7 @@ fn render_no_selection() -> AnyElement {
         .role(Role::Region)
         .aria_label("Select a file or folder to preview")
         .size_full()
-        .child(container_query(|size, _, cx| {
+        .child(container_query(|size, window, cx| {
             let show_shortcuts = size.width >= px(SHOW_IDLE_SHORTCUTS_WIDTH);
             v_flex()
                 .size_full()
@@ -416,6 +436,13 @@ fn render_no_selection() -> AnyElement {
                         .child("Select a file or folder to preview"),
                 )
                 .when(show_shortcuts, |col| {
+                    let select = keys::hint(&ToggleCheck, Some(EXPLORER), window);
+                    let select = select.map(|key| key_tag("key-select", key));
+                    let shortcuts = [
+                        (arrows_key(window), "Preview"),
+                        (select, "Select"),
+                        (search_key(window), "Search"),
+                    ];
                     col.child(
                         h_flex()
                             .flex_wrap()
@@ -423,9 +450,11 @@ fn render_no_selection() -> AnyElement {
                             .justify_center()
                             .gap_x_4()
                             .gap_y_1p5()
-                            .child(idle_shortcut(Kbd::label("↑↓").outline(), "Preview", cx))
-                            .child(idle_shortcut(Kbd::label("Space").outline(), "Select", cx))
-                            .child(idle_shortcut(search_kbd(), "Search", cx)),
+                            .children(
+                                shortcuts
+                                    .into_iter()
+                                    .filter_map(|(key, does)| Some(idle_shortcut(key?, does, cx))),
+                            ),
                     )
                 })
         }))

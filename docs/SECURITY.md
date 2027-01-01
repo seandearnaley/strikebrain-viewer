@@ -11,7 +11,7 @@ These principles define the threat model, trust boundaries, privacy rules, and v
 ## Invariants
 
 ### 1. Untrusted files and paths
-- **Regular files only:** Opening a file for preview, thumbnailing, or indexing must verify it is a regular file. Reject FIFOs, sockets, and device nodes so opening a path can never block indefinitely or trigger device side effects.
+- **Regular files only:** Opening a file for preview, thumbnailing, or indexing, or for the ignore rules in it, must verify it is a regular file. Reject FIFOs, sockets, and device nodes so opening a path can never block indefinitely or trigger device side effects.
 - **Never follow symlinks in walks or cleanup:** Directory scans, Storage walks, and cache eviction must treat symlinks as leaves and skip them during cleanup so a link inside a library or cache can never loop, escape bounds, or cause unrelated files to be deleted.
 - **Classify by content, validate actual bytes:** Recognize supported media by magic-byte signatures rather than trusting filename extensions, and check byte-size limits again on the actual bytes read before handing input to a decoder.
 - **Canonical paths through one helper:** Always normalize paths with `explorer::canonical` (never `std::fs::canonicalize` directly, which Clippy rejects and which leaks `\\?\` prefixes on Windows).
@@ -25,14 +25,14 @@ These principles define the threat model, trust boundaries, privacy rules, and v
 
 ### 2. Containment for Markdown, PDFs and rich links
 - **Local links stay local:** Markdown links and embedded images resolve relative to the document on screen. Reject scheme escapes, foreign hosts, UNC network paths, and Windows drive-escaped paths that would trigger unintended disk or SMB reads.
-- **An SVG reads no other file:** Refuse an SVG, on the stage, in a thumbnail or in a document, that links to a file, and check the ones embedded in it the same way.
+- **An SVG reads no other file:** Refuse an SVG, on the stage, in a thumbnail or in a document, that takes a picture from a file, and check the ones embedded in it the same way. A diagram's SVG may hold no picture and no reference outside itself; the link on an `<a>` may stay, since nothing loads it.
 - **External links only via validated schemes:** Hand off only safe web/mail schemes to OS handlers; never execute local binaries, scripts, or arbitrary URI schemes from document content.
 - **A PDF is pages and links, nothing more:** Its links go through the same function as Markdown's. Never run its scripts, submit its forms, open its attachments, start what a launch action names, or fetch anything it refers to.
 
 ### 3. Hard resource bounds against exhaustion
 Every untrusted read, decode, cache, and HTTP response carries explicit upper bounds enforced before unbounded allocation:
 
-- **File and buffer caps:** Bound text, Markdown, image, animation, audio (file size and decoded sample buffer), and video inputs, and check a picture's decoded size from its header before its pixels are read, stopping an animation whose frames pass the limit together; drop oversized or unrenderable items gracefully as unsupported or bounded previews rather than allocating without limit.
+- **File and buffer caps:** Bound ignore files (1 MiB), text, Markdown, image, animation, audio (file size and decoded sample buffer), and video inputs, and check a picture's decoded size from its header before its pixels are read, stopping an animation whose frames pass the limit together; drop oversized or unrenderable items gracefully as unsupported or bounded previews rather than allocating without limit.
 - **PDF caps:** Bound the file (512 MB), the number of its pages (20,000), the size of each drawn tile (4,096 px a side), the links on a page (1,000) and the length of each address, and check every number the PDF helper sends before allocating for it.
 - **Bounded concurrency and memory:** Cap concurrent thumbnail/decode slots, in-memory image/text/thumbnail/Atlas caches, and HTTP feed replies.
 - **Safe, atomic cache writes:** Write state files, thumbnails, model packs, and update downloads to temporary paths, verify/sync, and rename atomically. Cache cleanup touches only known cache keys and stale temporary files inside its own directory.
@@ -47,14 +47,14 @@ Minimize external binaries (see [PRODUCT.md](PRODUCT.md)). Every subprocess the 
 
 - **No shell interpolation:** Always invoke binaries with `Command::new` and explicit argument arrays. Pass untrusted paths safely (using `--` or environment variables where a tool could misinterpret leading flags or quoting).
 - **Clean, controlled environments:** Strip or isolate hostile inherited environment variables where relevant (for example, clearing `PSModulePath` before invoking Windows PowerShell so PowerShell 7 modules cannot break or shadow Windows PowerShell security cmdlets). Suppress console windows on Windows (`CREATE_NO_WINDOW`).
-- **Bounded execution and deterministic teardown:** Enforce explicit deadlines/timeouts, stdout/stderr byte limits, and cancellation. Track spawned children and terminate them cleanly on idle, reset, or app quit so no orphan processes linger.
+- **Bounded execution and deterministic teardown:** Enforce explicit deadlines/timeouts, stdout/stderr byte limits, and cancellation. Track spawned children and terminate them cleanly on idle, reset, or app quit so no orphan processes linger. What a killed search leaves is cleared by the next model load or terminal search: only folders with a name the app makes, owned by this user, whose maker is gone, and never through a link; and only a process that is that maker's `llama-server`.
 - **Authenticated loopback for `llama-server`:**
   - Bind strictly to `127.0.0.1` on an ephemeral port — never `0.0.0.0` or a LAN interface.
   - Authenticate every request with a per-process ephemeral key written via `create_new(true)` with `0o600` permissions on Unix (never passed as a CLI argument visible to `ps`).
   - Disable HTTP proxies (`proxy(None)`) on loopback clients so environment proxies can never divert local embeddings traffic.
 - **Authenticated loopback for the local MCP server:**
   - Off by default; opt-in via the MCP Server dialog or `STRIKEBRAIN_VIEWER_MCP` with four explicit tiers (`Off`, `Read-Only`, `UI Control`, `UI + Organize`).
-  - Bind strictly to `127.0.0.1` on an ephemeral port and write the 256-bit bearer token to `mcp-instance.json` using `create_new(true)` with `0o600` permissions on Unix; remove the file cleanly on shutdown or app quit.
+  - Bind strictly to `127.0.0.1` on an ephemeral port and write the 256-bit bearer token to `mcp-instance.json` using `create_new(true)` with `0o600` permissions on Unix; remove the file on shutdown or app quit, unless it holds a newer server's token.
   - Reject any request carrying a browser `Origin` header (`403`) or a non-loopback `Host` header (`403`) to prevent DNS rebinding and cross-site request forgery from web pages; verify Bearer tokens in constant time (`401` on mismatch) and cap request bodies at 1 MiB (`413`).
   - Disable HTTP proxies (`proxy(None)`) in the `strikebrain-viewer mcp` stdio bridge so local proxy variables cannot intercept loopback traffic.
   - Enforce workspace containment on every read and mutation (`validate_workspace_path` confined to currently open/indexed roots), reject `InteractiveOnly` commands (such as opening arbitrary host folders or installing updates) via MCP, refuse trashing or moving top-level workspace roots, and surface visible notifications for agent file operations.

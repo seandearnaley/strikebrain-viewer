@@ -57,7 +57,7 @@ You need [rustup](https://rustup.rs), which installs the toolchain in `rust-tool
 git clone https://github.com/seandearnaley/strikebrain-viewer
 cd strikebrain-viewer
 cargo run -p viewer -- ~/some/folder ~/another   # open these folders
-cargo run -p viewer -- ~/Downloads/photo.jpg     # reopen the last folders, and show this file
+cargo run -p viewer -- ~/Downloads/photo.jpg     # show this file in a compact window of its own
 cargo run -p viewer                              # reopen the last folders as you left them
 ```
 

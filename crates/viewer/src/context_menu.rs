@@ -85,7 +85,14 @@ pub(crate) fn build_node_menu(
     let check = explorer.check(id);
     let selected_count = model.selected_count();
     let multi_count = (selected_count > 1 && check == Check::On).then_some(selected_count);
-    let has_clipboard = has_file_clipboard(model, cx);
+    let paste_into = if kind == Kind::Dir {
+        Some(path.as_path())
+    } else if is_top_level {
+        None
+    } else {
+        path.parent()
+    };
+    let paste_into = paste_into.filter(|_| has_file_clipboard(model, cx));
 
     if tree.is_file(id) {
         let open_path = path.clone();
@@ -118,11 +125,11 @@ pub(crate) fn build_node_menu(
         state,
         &NodeMenuTarget {
             path: &path,
-            kind,
             on_disk,
             is_top_level,
             multi_count,
-            has_clipboard,
+            paste_into,
+            holds_new_folder: kind == Kind::Dir,
         },
     );
     menu = add_selection_item(
@@ -191,11 +198,11 @@ fn target_paths(
 
 struct NodeMenuTarget<'a> {
     path: &'a Path,
-    kind: Kind,
     on_disk: bool,
     is_top_level: bool,
     multi_count: Option<usize>,
-    has_clipboard: bool,
+    paste_into: Option<&'a Path>,
+    holds_new_folder: bool,
 }
 
 fn add_file_op_items(
@@ -236,10 +243,7 @@ fn add_file_op_items(
             });
         }));
     }
-    if target.has_clipboard
-        && (!target.is_top_level || target.kind == Kind::Dir)
-        && let Some(dest) = paste_target_dir(target.path, target.kind == Kind::Dir)
-    {
+    if let Some(dest) = target.paste_into.map(Path::to_path_buf) {
         let paste_state = state.clone();
         let paste_dest = dest.clone();
         menu = menu.item(PopupMenuItem::new("Paste").on_click(move |_, _, cx| {
@@ -293,7 +297,7 @@ fn add_file_op_items(
             });
         }));
     }
-    if target.kind == Kind::Dir && multi_count.is_none() {
+    if target.holds_new_folder && multi_count.is_none() {
         let folder_state = state.clone();
         let folder_parent = target.path.to_path_buf();
         menu = menu.item(PopupMenuItem::new("New Folder").on_click(move |_, _, cx| {
@@ -331,11 +335,34 @@ fn add_move_to_item(
     }))
 }
 
-fn paste_target_dir(path: &Path, is_dir: bool) -> Option<PathBuf> {
-    if is_dir {
-        Some(path.to_path_buf())
+fn add_lone_path_items(
+    menu: PopupMenu,
+    state: &Entity<AppState>,
+    path: PathBuf,
+    cx: &App,
+) -> PopupMenu {
+    let on_disk = path.is_absolute();
+    let is_top_level = state.read(cx).is_top_level_path(&path);
+    let reveal_path = path.clone();
+    let menu = menu.item(
+        PopupMenuItem::new(REVEAL)
+            .disabled(!on_disk)
+            .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
+    );
+    let menu = add_copy_item(menu, state, path.clone(), None);
+    let target = NodeMenuTarget {
+        path: &path,
+        on_disk,
+        is_top_level,
+        multi_count: None,
+        paste_into: None,
+        holds_new_folder: false,
+    };
+    let menu = add_file_op_items(menu, state, &target);
+    if on_disk && !is_top_level {
+        add_trash_item(menu, state, path, None)
     } else {
-        path.parent().map(Path::to_path_buf)
+        menu
     }
 }
 
@@ -455,13 +482,10 @@ pub(crate) fn build_path_menu(
     cx: &App,
 ) -> PopupMenu {
     let on_disk = path.is_absolute();
-    let is_top_level = state.read(cx).is_top_level_path(&path);
     let open_path = path.clone();
     let similar_path = path.clone();
     let similar_state = state.clone();
-    let reveal_path = path.clone();
-    let copy_path = path.clone();
-    let mut menu = menu
+    let menu = menu
         .item(
             PopupMenuItem::new("Open in Default App")
                 .disabled(!on_disk)
@@ -473,53 +497,8 @@ pub(crate) fn build_path_menu(
                 .on_click(move |_, _, cx| {
                     similar_state.update(cx, |s, cx| s.find_similar(similar_path.clone(), cx));
                 }),
-        )
-        .item(
-            PopupMenuItem::new(REVEAL)
-                .disabled(!on_disk)
-                .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
-        )
-        .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
-            let text = copy_path.to_string_lossy().into_owned();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }));
-    if on_disk {
-        let copy_state = state.clone();
-        let cp_path = path.clone();
-        menu = menu
-            .separator()
-            .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                copy_state.update(cx, |_, cx| {
-                    AppState::request_file_op(FileOpRequest::Copy(vec![cp_path.clone()]), cx);
-                });
-            }));
-        if !is_top_level {
-            let cut_state = state.clone();
-            let cut_path = path.clone();
-            let move_state = state.clone();
-            let mv_path = path.clone();
-            let rename_state = state.clone();
-            let rn_path = path.clone();
-            menu = menu
-                .item(PopupMenuItem::new("Cut").on_click(move |_, _, cx| {
-                    cut_state.update(cx, |_, cx| {
-                        AppState::request_file_op(FileOpRequest::Cut(vec![cut_path.clone()]), cx);
-                    });
-                }))
-                .item(PopupMenuItem::new("Move to…").on_click(move |_, _, cx| {
-                    move_state.update(cx, |_, cx| {
-                        AppState::request_file_op(FileOpRequest::MoveTo(vec![mv_path.clone()]), cx);
-                    });
-                }))
-                .item(PopupMenuItem::new("Rename…").on_click(move |_, _, cx| {
-                    rename_state.update(cx, |_, cx| {
-                        AppState::request_file_op(FileOpRequest::Rename(rn_path.clone()), cx);
-                    });
-                }));
-            menu = add_trash_item(menu, state, path, None);
-        }
-    }
-    menu
+        );
+    add_lone_path_items(menu, state, path, cx)
 }
 
 /// Builds the context menu for an entry in the Storage view (treemap tile,
@@ -533,7 +512,6 @@ pub(crate) fn build_storage_menu(
     cx: &App,
 ) -> PopupMenu {
     let on_disk = path.is_absolute();
-    let is_top_level = state.read(cx).is_top_level_path(&path);
     if let Some(open) = on_open {
         let label = if kind == explorer::StorageKind::Dir {
             "Open Folder"
@@ -566,67 +544,7 @@ pub(crate) fn build_storage_menu(
                 }),
         );
     }
-    let reveal_path = path.clone();
-    let copy_path = path.clone();
-    menu = menu
-        .item(
-            PopupMenuItem::new(REVEAL)
-                .disabled(!on_disk)
-                .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
-        )
-        .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
-            let text = copy_path.to_string_lossy().into_owned();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }));
-    if on_disk {
-        let copy_state = state.clone();
-        let cp_path = path.clone();
-        menu = menu
-            .separator()
-            .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                copy_state.update(cx, |_, cx| {
-                    AppState::request_file_op(FileOpRequest::Copy(vec![cp_path.clone()]), cx);
-                });
-            }));
-        if !is_top_level {
-            let cut_state = state.clone();
-            let cut_path = path.clone();
-            let move_state = state.clone();
-            let mv_path = path.clone();
-            let rename_state = state.clone();
-            let rn_path = path.clone();
-            menu = menu
-                .item(PopupMenuItem::new("Cut").on_click(move |_, _, cx| {
-                    cut_state.update(cx, |s, cx| {
-                        if !s.is_top_level_path(&cut_path) {
-                            AppState::request_file_op(
-                                FileOpRequest::Cut(vec![cut_path.clone()]),
-                                cx,
-                            );
-                        }
-                    });
-                }))
-                .item(PopupMenuItem::new("Move to…").on_click(move |_, _, cx| {
-                    move_state.update(cx, |s, cx| {
-                        if !s.is_top_level_path(&mv_path) {
-                            AppState::request_file_op(
-                                FileOpRequest::MoveTo(vec![mv_path.clone()]),
-                                cx,
-                            );
-                        }
-                    });
-                }))
-                .item(PopupMenuItem::new("Rename…").on_click(move |_, _, cx| {
-                    rename_state.update(cx, |s, cx| {
-                        if !s.is_top_level_path(&rn_path) {
-                            AppState::request_file_op(FileOpRequest::Rename(rn_path.clone()), cx);
-                        }
-                    });
-                }));
-            menu = add_trash_item(menu, state, path, None);
-        }
-    }
-    menu
+    add_lone_path_items(menu, state, path, cx)
 }
 
 /// Builds the context menu for an extension row in the Storage Extensions tab.

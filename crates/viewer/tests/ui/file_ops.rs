@@ -12,7 +12,7 @@ use viewer::{AppState, AppView, Launch, Session, TrashBackend};
 
 use crate::{
     click, dispatch, folder, node, node_at, open_app_with_session, press, read, refresh, row,
-    rows_now, type_query, under,
+    rows_now, type_query, type_stage_search, under,
 };
 
 fn open_with_trash(
@@ -406,6 +406,60 @@ fn new_folder_creates_unique_folder_and_enters_inline_rename(cx: &mut TestAppCon
 
     assert!(dir.path().join("Exports").is_dir());
     assert!(!dir.path().join("Untitled Folder").exists());
+}
+
+#[gpui_kit::test]
+fn what_is_put_in_from_search_goes_beside_the_selected_result(cx: &mut TestAppContext) {
+    let dir = folder(&[
+        ("shown/x.txt", "x"),
+        ("shown/y.txt", "y"),
+        ("found/report.txt", "r"),
+    ]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+    let in_folder = |name: &str| dir.path().join(name);
+    let shown = node(cx, &view, "shown");
+    click(cx, handle, row(shown));
+    press(cx, handle, "right");
+    let x = node(cx, &view, "shown/x.txt");
+    click(cx, handle, row(x));
+    press(cx, handle, "secondary-c");
+
+    press(cx, handle, "secondary-k");
+    type_stage_search(cx, handle, "report");
+    press(cx, handle, "down");
+    press(cx, handle, "secondary-v");
+    assert!(in_folder("found/x.txt").is_file());
+    let y = explorer::canonical(&in_folder("shown/y.txt")).unwrap();
+    cx.write_to_clipboard(ClipboardItem::from(ClipboardEntry::ExternalPaths(
+        ExternalPaths([y].into_iter().collect()),
+    )));
+    dispatch(cx, handle, MoveHere);
+    assert!(in_folder("found/y.txt").is_file());
+    dispatch(cx, handle, NewFolder);
+    assert!(in_folder("found/Untitled Folder").is_dir());
+}
+
+#[gpui_kit::test]
+fn a_search_with_no_result_selected_puts_nothing_in_a_folder(cx: &mut TestAppContext) {
+    let dir = folder(&[("shown.txt", "x"), ("found/report.txt", "r")]);
+    let trash = tempfile::tempdir().unwrap();
+    let (handle, view) = open_with_trash(cx, &dir, &trash);
+    let shown = node(cx, &view, "shown.txt");
+    click(cx, handle, row(shown));
+    press(cx, handle, "secondary-c");
+
+    press(cx, handle, "secondary-k");
+    type_stage_search(cx, handle, "report");
+    press(cx, handle, "down");
+    fs::remove_file(dir.path().join("found/report.txt")).unwrap();
+    refresh(cx, &view);
+    press(cx, handle, "secondary-v");
+    dispatch(cx, handle, NewFolder);
+    let names = fs::read_dir(dir.path()).unwrap();
+    let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["found", "shown.txt"]);
 }
 
 #[gpui_kit::test]

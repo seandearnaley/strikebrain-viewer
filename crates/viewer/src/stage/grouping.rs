@@ -21,9 +21,8 @@ use std::sync::atomic::AtomicBool;
 use gpui_kit::assets::IconName as Icons;
 use gpui_kit::component::{ActiveTheme as _, Icon, VirtualListScrollHandle, h_flex};
 use gpui_kit::{
-    AnyElement, App, ElementId, FontWeight, IntoElement, KeyDownEvent, ParentElement as _, Pixels,
-    Role, SharedString, Size, Styled as _, TestSupportExt as _, Window, div, point, prelude::*, px,
-    size,
+    AnyElement, App, ElementId, FontWeight, IntoElement, ParentElement as _, Pixels, Role,
+    SharedString, Size, Styled as _, TestSupportExt as _, Window, div, point, prelude::*, px, size,
 };
 
 use crate::search::graph::{cluster_topics, detect_near_duplicates};
@@ -567,8 +566,6 @@ impl Groups {
     }
 }
 
-type ToggleFn = Rc<dyn Fn(&mut Window, &mut App)>;
-
 /// A topic's header: a press closes the topic, or opens it.
 pub(crate) fn topic_header(
     id: impl Into<ElementId>,
@@ -580,8 +577,6 @@ pub(crate) fn topic_header(
     let theme = cx.theme();
     let muted_hover = theme.muted.opacity(0.5);
     let label: SharedString = topic.label.clone().into();
-    let on_toggle: ToggleFn = Rc::new(on_toggle);
-    let on_key = Rc::clone(&on_toggle);
     let (badge, ink, title) = if topic.is_other {
         (theme.muted, theme.muted_foreground, theme.muted_foreground)
     } else {
@@ -605,12 +600,6 @@ pub(crate) fn topic_header(
         .cursor_pointer()
         .hover(move |s| s.bg(muted_hover))
         .on_click(move |_, window, cx| on_toggle(window, cx))
-        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                cx.stop_propagation();
-                on_key(window, cx);
-            }
-        })
         .child(
             Icon::new(if closed {
                 Icons::ChevronRight

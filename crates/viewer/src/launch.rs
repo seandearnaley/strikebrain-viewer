@@ -21,7 +21,7 @@ use crate::persist::{APP_ID, ResolvedOpen, SavedWindow, StateStore, fit, resolve
 use crate::quick::{
     OpenFullCallback, QUICK_MIN_HEIGHT, QUICK_MIN_WIDTH, QuickView, quick_window_size,
 };
-use crate::theme::Appearance;
+use crate::theme::{self, Appearance};
 use crate::update::{self, Owner, UpdateOptions, UpdateSettings};
 
 /// The shortest the window can be made, in pixels: the bar, the filter and
@@ -90,11 +90,13 @@ pub fn open_quick_window(
                 },
                 cx,
                 move |window, cx| {
+                    if !cx.has_global::<Appearance>() {
+                        theme::set_appearance(appearance, window, cx);
+                    }
                     let view = cx.new(|cx| {
                         QuickView::new(
                             canonical,
                             &tree,
-                            appearance,
                             audio_output,
                             quit_when_last,
                             on_open_full,
@@ -174,10 +176,11 @@ pub fn open_main_window(
         concepts: saved.concepts,
         folder_index_policies: saved.folder_index_policies,
         welcome_tips: saved.welcome_tips,
-        mcp_mode: crate::McpAccessMode::from_env().unwrap_or(saved.mcp_mode),
+        mcp_mode: saved.mcp_mode,
+        mcp_mode_once: crate::McpAccessMode::from_env(),
         mcp_instance_path: store
             .as_ref()
-            .and_then(|_| crate::mcp::http::default_instance_path()),
+            .and_then(|store| crate::mcp::http::default_instance_path(Some(store))),
         store,
         watch,
         audio_output: AudioOutput::System,

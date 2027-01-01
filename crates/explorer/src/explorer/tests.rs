@@ -860,6 +860,17 @@ fn hidden_paths_hide_subtrees_from_rows_siblings_and_counts_and_restore_cleanly(
 }
 
 #[test]
+fn hiding_every_file_of_a_large_folder_looks_through_it_once() {
+    let names: Vec<(String, u64)> = (0..60_000).map(|n| (format!("{n}.jpg"), 0)).collect();
+    let files: Vec<(&str, u64)> = names.iter().map(|(name, size)| (&**name, *size)).collect();
+    let root = std::path::Path::new("/photos");
+    let mut e = Explorer::new(Arc::new(Tree::from_paths_at(root, &files).unwrap()));
+    let paths: Vec<_> = names.iter().map(|(name, _)| root.join(name)).collect();
+    assert!(e.set_hidden_paths(&paths));
+    assert_eq!(e.visible_file_count(), 0);
+}
+
+#[test]
 fn hidden_paths_survive_adding_and_removing_other_top_level_folders() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();

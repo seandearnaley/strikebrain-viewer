@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use explorer::{
-    Direction, KindFilter, SizeMetric, Sort, SortKey, StorageFilter, Tree, scan_storage,
+    Check, Direction, KindFilter, SizeMetric, Sort, SortKey, StorageFilter, Tree, scan_storage,
 };
 use gpui_kit::{App, Context, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::frecency::FrecencyState;
-use super::keymap::KeymapState;
+use super::keymap::{KeymapState, RebindError};
 use super::palette::PaletteMode;
 use super::params::{
     AppearanceArg, AppearanceParam, CompareFoldersParam, CompassAxesParam, ConflictPolicyArg,
@@ -19,7 +19,7 @@ use super::params::{
     OpenPaletteParam, OptionalPathParam, PaletteModeArg, PathParam, PathsParam,
     RebindShortcutParam, RelatedParam, RenameParam, ResetShortcutParam, SaveSmartViewParam,
     SearchModeArg, SearchQueryParam, SeekParam, SelectionPathsParam, SensitivityArg,
-    SortDirectionArg, SortKeyArg, SortParam, StorageChartParam, StorageTabParam,
+    SortDirectionArg, SortKeyArg, SortParam, StorageChartParam, StorageTabArg, StorageTabParam,
     SubfolderPolicyParam, TileCropArg, TileCropParam, TileSizeParam, TransferParam, UndoParam,
 };
 use super::registry::{CommandRegistry, CommandSpec, SafetyTier};
@@ -28,7 +28,9 @@ use crate::file_ops::{self, ConflictPolicy, UndoId};
 use crate::metadata::{self, FileMetadata, MediaDetail};
 use crate::persist::{Saved, SavedSeed, SavedSmartView};
 use crate::search::cli::{CliSearchArgs, execute_cli_search};
-use crate::search::{self, MediaKind, SearchMode, SeedPolarity, SeedTerm, Sensitivity};
+use crate::search::{
+    self, FolderIndexPolicy, MediaKind, SearchMode, SeedPolarity, SeedTerm, Sensitivity,
+};
 use crate::state::{FolderLayout, TileCrop};
 use crate::theme::Appearance;
 
@@ -82,6 +84,15 @@ impl CommandError {
             Self::InvalidParams(_) => "invalid_params",
             Self::SecurityViolation(_) => "security_violation",
             Self::ExecutionFailed(_) => "execution_failed",
+        }
+    }
+}
+
+impl From<RebindError> for CommandError {
+    fn from(err: RebindError) -> Self {
+        match err {
+            RebindError::NotSaved(_) => Self::ExecutionFailed(err.to_string()),
+            _ => Self::InvalidParams(err.to_string()),
         }
     }
 }
@@ -399,7 +410,7 @@ pub(crate) fn state_snapshot(app: &AppView, cx: &App, sections: Option<&[String]
                 "following_folder": state.is_following_folder(),
                 "scan_status": format!("{:?}", state.status()),
                 "explorer_hidden": app.explorer_hidden(),
-                "appearance": format!("{:?}", app.appearance()).to_ascii_lowercase(),
+                "appearance": format!("{:?}", Appearance::current(cx)).to_ascii_lowercase(),
             }),
         );
     }
@@ -507,6 +518,56 @@ pub(crate) fn state_snapshot(app: &AppView, cx: &App, sections: Option<&[String]
         );
     }
     Value::Object(map)
+}
+
+fn index_root(
+    app: &AppView,
+    path: PathBuf,
+    open_roots: &[PathBuf],
+    enforce_workspace_bounds: bool,
+    cx: &App,
+) -> Result<PathBuf, CommandError> {
+    let root = if enforce_workspace_bounds {
+        validate_workspace_path(&path, open_roots, false)?
+    } else {
+        explorer::canonical(&path).unwrap_or(path)
+    };
+    if app.explorer_entity().read(cx).is_index_root(&root) {
+        return Ok(root);
+    }
+    Err(CommandError::InvalidParams(format!(
+        "'{}' is not a folder with its own index",
+        root.display()
+    )))
+}
+
+pub(crate) fn issues_under(
+    store: &Path,
+    profile: search::ModelProfile,
+    targets: &[PathBuf],
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let issues = search::read_all_issues(store, profile)
+        .map_err(|err| format!("Could not read the index: {err}"))?;
+    Ok(issues
+        .into_iter()
+        .filter(|issue| {
+            targets
+                .iter()
+                .any(|target| issue.abs_path.starts_with(target))
+        })
+        .take(limit)
+        .map(|issue| {
+            json!({
+                "root": issue.root,
+                "path": issue.rel_path,
+                "severity": issue.severity.label().to_ascii_lowercase(),
+                "category": issue.category.label(),
+                "summary": issue.summary,
+                "detail": issue.detail,
+            })
+        })
+        .collect())
 }
 
 #[must_use]
@@ -1148,23 +1209,8 @@ pub(crate) fn run_prepared_background_command(
             profile,
             targets,
         } => {
-            let mut all_issues = Vec::new();
-            if let Ok(issues) = search::read_all_issues(&store_dir, profile) {
-                for issue in issues
-                    .into_iter()
-                    .filter(|i| targets.contains(&i.root))
-                    .take(100)
-                {
-                    all_issues.push(json!({
-                        "root": issue.root,
-                        "path": issue.rel_path,
-                        "severity": issue.severity.label().to_ascii_lowercase(),
-                        "category": issue.category.label(),
-                        "summary": issue.summary,
-                        "detail": issue.detail,
-                    }));
-                }
-            }
+            let all_issues = issues_under(&store_dir, profile, &targets, 100)
+                .map_err(CommandError::ExecutionFailed)?;
             if cancel.load(Ordering::Relaxed) {
                 return Err(CommandError::ExecutionFailed(
                     "Request cancelled".to_owned(),
@@ -1371,7 +1417,7 @@ pub(crate) fn execute(
             if dry_run {
                 json!({ "would_set_appearance": arg.appearance })
             } else {
-                app.set_appearance_pref(appearance, window, cx);
+                crate::theme::set_appearance(appearance, window, cx);
                 json!({ "appearance": arg.appearance })
             }
         }
@@ -1483,18 +1529,22 @@ pub(crate) fn execute(
                     }
                     let mut changed = 0_usize;
                     for path in &resolved {
-                        if let Some(node) = s.node_on_disk(path) {
-                            let currently_on = s
-                                .explorer()
-                                .and_then(|e| {
-                                    Some(e.check(e.tree().node(node)?) == explorer::Check::On)
-                                })
-                                .unwrap_or(false);
-                            if currently_on != arg.checked {
-                                s.toggle_check(node, cx);
-                                changed += 1;
-                            }
+                        let Some(node) = s.node_on_disk(path) else {
+                            continue;
+                        };
+                        let check = s
+                            .explorer()
+                            .and_then(|e| Some(e.check(e.tree().node(node)?)))
+                            .unwrap_or(Check::Off);
+                        let toggles = match (check, arg.checked) {
+                            (Check::On, true) | (Check::Off, false) => 0,
+                            (Check::Mixed, false) => 2,
+                            _ => 1,
+                        };
+                        for _ in 0..toggles {
+                            s.toggle_check(node, cx);
                         }
+                        changed += usize::from(toggles > 0);
                     }
                     changed
                 });
@@ -1568,13 +1618,6 @@ pub(crate) fn execute(
                         window,
                         cx,
                     );
-                    if enforce_workspace_bounds {
-                        AppView::push_agent_notice(
-                            format!("Agent moved {} item(s) to Trash", validated.len()),
-                            window,
-                            cx,
-                        );
-                    }
                     json!({ "queued_trash": validated })
                 }
             } else if !enforce_workspace_bounds && let Some(action) = spec.build_gpui_action() {
@@ -1654,14 +1697,6 @@ pub(crate) fn execute(
                     window,
                     cx,
                 );
-                if enforce_workspace_bounds {
-                    let verb = if is_move { "moved" } else { "copied" };
-                    AppView::push_agent_notice(
-                        format!("Agent {verb} {} item(s)", sources.len()),
-                        window,
-                        cx,
-                    );
-                }
                 json!({
                     "queued": true,
                     "operation": if is_move { "move" } else { "copy" },
@@ -1689,7 +1724,7 @@ pub(crate) fn execute(
                 .parent()
                 .ok_or_else(|| CommandError::InvalidParams("Target has no parent".to_owned()))?
                 .join(&valid_name);
-            let collision = dest != target && file_ops::path_exists_no_follow(&dest);
+            let collision = dest != target && file_ops::rename_collides(&target, &dest);
             if dry_run {
                 json!({
                     "path": target,
@@ -2016,6 +2051,11 @@ pub(crate) fn execute(
         }
         "storage.switch_tab" => {
             let arg: StorageTabParam = parse_params(params)?;
+            if arg.tab == StorageTabArg::Compare && app.state().read(cx).root_folders().len() < 2 {
+                return Err(CommandError::Unavailable(
+                    "Compare needs two open folders".to_owned(),
+                ));
+            }
             if dry_run {
                 json!({ "would_switch_tab": arg.tab })
             } else {
@@ -2119,6 +2159,12 @@ pub(crate) fn execute(
             } else {
                 explorer::canonical(&arg.path).unwrap_or(arg.path)
             };
+            if !app.explorer_entity().read(cx).can_reindex(&target, cx) {
+                return Err(CommandError::Unavailable(format!(
+                    "'{}' cannot be indexed now: the model is missing or indexing is paused",
+                    target.display()
+                )));
+            }
             if dry_run {
                 json!({ "would_reindex": target })
             } else {
@@ -2129,11 +2175,7 @@ pub(crate) fn execute(
         }
         "index.set_folder_policy" => {
             let arg: FolderPolicyParam = parse_params(params)?;
-            let root = if enforce_workspace_bounds {
-                validate_workspace_path(&arg.root, &open_roots, false)?
-            } else {
-                explorer::canonical(&arg.root).unwrap_or(arg.root)
-            };
+            let root = index_root(app, arg.root, &open_roots, enforce_workspace_bounds, cx)?;
             if dry_run {
                 json!({ "would_update_root": root })
             } else {
@@ -2160,11 +2202,21 @@ pub(crate) fn execute(
         }
         "index.set_subfolder_excluded" => {
             let arg: SubfolderPolicyParam = parse_params(params)?;
-            let root = if enforce_workspace_bounds {
-                validate_workspace_path(&arg.root, &open_roots, false)?
-            } else {
-                explorer::canonical(&arg.root).unwrap_or(arg.root)
-            };
+            let root = index_root(app, arg.root, &open_roots, enforce_workspace_bounds, cx)?;
+            let rel = FolderIndexPolicy::normalize_rel(&arg.relative_path).ok_or_else(|| {
+                CommandError::InvalidParams(format!(
+                    "'{}' is not a path inside the folder",
+                    arg.relative_path
+                ))
+            })?;
+            let policy = app.explorer_entity().read(cx).folder_policy(&root);
+            if !arg.excluded
+                && let Some(ancestor) = policy.excluding_ancestor(&rel).filter(|at| *at != rel)
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "'{rel}' is inside '{ancestor}', which is excluded"
+                )));
+            }
             if dry_run {
                 json!({
                     "root": root,
@@ -2174,9 +2226,9 @@ pub(crate) fn execute(
             } else {
                 app.explorer_entity().update(cx, |panel, cx| {
                     if arg.excluded {
-                        panel.exclude_subfolder_from_index(&root, &arg.relative_path, cx);
+                        panel.exclude_subfolder_from_index(&root, &rel, cx);
                     } else {
-                        panel.include_subfolder_in_index(&root, &arg.relative_path, cx);
+                        panel.include_subfolder_in_index(&root, &rel, cx);
                     }
                 });
                 json!({
@@ -2188,11 +2240,7 @@ pub(crate) fn execute(
         }
         "index.retry_issues" => {
             let arg: PathParam = parse_params(params)?;
-            let root = if enforce_workspace_bounds {
-                validate_workspace_path(&arg.path, &open_roots, false)?
-            } else {
-                explorer::canonical(&arg.path).unwrap_or(arg.path)
-            };
+            let root = index_root(app, arg.path, &open_roots, enforce_workspace_bounds, cx)?;
             if dry_run {
                 json!({ "would_retry": root })
             } else {
@@ -2215,8 +2263,7 @@ pub(crate) fn execute(
                 let conflicts = match arg.keys.as_deref() {
                     Some(k) if cx.has_global::<KeymapState>() => cx
                         .global::<KeymapState>()
-                        .detect_conflicts(&arg.command_id, k, arg.context.as_deref())
-                        .map_err(|e| CommandError::InvalidParams(e.to_string()))?,
+                        .detect_conflicts(&arg.command_id, k, arg.context.as_deref())?,
                     _ => Vec::new(),
                 };
                 json!({ "command_id": arg.command_id, "keys": arg.keys, "conflicts": conflicts })
@@ -2227,9 +2274,9 @@ pub(crate) fn execute(
                     arg.context.as_deref(),
                     arg.replace_conflicts,
                     cx,
-                )
-                .map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-                app.sync_menus_now(cx);
+                )?;
+                crate::menus::reinstall(cx);
+                cx.notify();
                 json!({
                     "command_id": arg.command_id,
                     "keys": arg.keys,
@@ -2240,8 +2287,9 @@ pub(crate) fn execute(
         "shortcuts.reset" => {
             let arg: ResetShortcutParam = parse_params(params)?;
             if !dry_run {
-                KeymapState::reset_global(arg.command_id.as_deref(), cx);
-                app.sync_menus_now(cx);
+                KeymapState::reset_global(arg.command_id.as_deref(), cx)?;
+                crate::menus::reinstall(cx);
+                cx.notify();
             }
             json!({ "reset": arg.command_id.as_deref().unwrap_or("all") })
         }
@@ -2262,7 +2310,7 @@ pub(crate) fn execute(
                 json!({ "opened": true })
             }
         }
-        "mcp.get_status" => app.mcp_status_json(cx),
+        "mcp.get_status" => app.mcp_status_json(),
         _ => {
             let Some(action) = spec.build_gpui_action() else {
                 return Err(CommandError::Unavailable(format!(
@@ -2305,13 +2353,99 @@ pub(crate) fn execute(
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext as _, TestAppContext};
-    use serde_json::json;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+    use serde_json::{Value, json};
 
     use super::{CommandCaller, CommandError, execute};
-    use crate::FolderLayout;
     use crate::commands::registry::SafetyTier;
     use crate::testing::{Indexed, along};
+    use crate::{AppView, FolderLayout};
+
+    fn run(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<AppView>,
+        id: &str,
+        params: Value,
+    ) -> Result<Value, CommandError> {
+        let caller = CommandCaller::Mcp {
+            max_tier: SafetyTier::ReversibleFilesystem,
+            dry_run: false,
+        };
+        let Ok(out) = cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| execute(app, id, params, caller, window, cx))
+        }) else {
+            panic!("the window closed");
+        };
+        cx.run_until_parked();
+        out.map(|outcome| outcome.result)
+    }
+
+    #[gpui_kit::test]
+    fn index_commands_refuse_what_they_cannot_change(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[("sub/alpha.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+        let root = &indexed.root;
+        let sub = root.join("sub");
+
+        for (id, params) in [
+            (
+                "index.set_folder_policy",
+                json!({ "root": sub, "images": false }),
+            ),
+            ("index.retry_issues", json!({ "path": sub })),
+            ("index.reindex_folder", json!({ "path": sub })),
+            (
+                "index.set_subfolder_excluded",
+                json!({ "root": sub, "relative_path": "x", "excluded": true }),
+            ),
+            (
+                "index.set_subfolder_excluded",
+                json!({ "root": root, "relative_path": "../x", "excluded": true }),
+            ),
+        ] {
+            let out = run(cx, handle, &view, id, params.clone());
+            assert!(out.is_err(), "{id} {params} said {out:?}");
+        }
+
+        let excluded = |rel: &str, excluded: bool| json!({ "root": root, "relative_path": rel, "excluded": excluded });
+        let id = "index.set_subfolder_excluded";
+        run(cx, handle, &view, id, excluded("sub", true)).unwrap();
+        run(cx, handle, &view, id, excluded("sub", true)).unwrap();
+        run(cx, handle, &view, id, excluded("sub/deep", false)).unwrap_err();
+        run(cx, handle, &view, id, excluded("sub", false)).unwrap();
+        let policy = json!({ "root": root, "images": false });
+        run(cx, handle, &view, "index.set_folder_policy", policy).unwrap();
+        run(
+            cx,
+            handle,
+            &view,
+            "index.retry_issues",
+            json!({ "path": root }),
+        )
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn unchecking_a_partly_checked_folder_leaves_nothing_checked(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[
+            ("sub/a.txt", along(0, 1, 1.0)),
+            ("sub/b.txt", along(0, 1, 1.0)),
+            ("sub/c.txt", along(0, 1, 1.0)),
+        ]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+        let sub = indexed.root.join("sub");
+        let id = "selection.set_checked";
+        let one = json!({ "paths": [sub.join("a.txt")], "checked": true });
+        assert_eq!(
+            run(cx, handle, &view, id, one).unwrap()["selected_count"],
+            1
+        );
+        let folder = json!({ "paths": [sub], "checked": false });
+        let out = run(cx, handle, &view, id, folder).unwrap();
+        assert_eq!(out["selected_count"], 0);
+        assert_eq!(out["changed"], 1);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2450,7 +2584,7 @@ mod tests {
             max_tier: SafetyTier::ReadOnly,
             dry_run: false,
         };
-        let run_similar = |cx: &mut TestAppContext, params: serde_json::Value| -> Vec<String> {
+        let run_similar = |cx: &mut TestAppContext, params: Value| -> Vec<String> {
             let out = cx
                 .update_window(handle, |_, window, cx| {
                     view.update(cx, |app, cx| {
@@ -2686,9 +2820,7 @@ mod tests {
                 ..WindowOptions::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| {
-                    crate::AppView::with_session(launch, crate::Session::default(), window, cx)
-                })
+                cx.new(|cx| AppView::with_session(launch, crate::Session::default(), window, cx))
             })
         });
         cx.run_until_parked();
@@ -2808,10 +2940,73 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn an_agent_may_change_only_the_letter_case_of_a_name(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::write(root.join("readme.md"), "# hi").unwrap();
+        let (handle, view) = crate::testing::open_app(cx, root.clone(), crate::Session::default());
+        let rename = |cx: &mut TestAppContext, dry_run| {
+            let agent = CommandCaller::Mcp {
+                max_tier: SafetyTier::ReversibleFilesystem,
+                dry_run,
+            };
+            let params = json!({ "path": root.join("readme.md"), "new_name": "README.md" });
+            let outcome = cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(app, "file.rename_path", params, agent, window, cx)
+                })
+            });
+            cx.run_until_parked();
+            outcome.unwrap().unwrap().result
+        };
+        assert_eq!(rename(cx, true)["would_collide"], false);
+        rename(cx, false);
+        let names = std::fs::read_dir(&root).unwrap();
+        let names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["README.md"]);
+    }
+
+    #[gpui_kit::test]
+    fn compare_needs_a_second_folder(cx: &mut TestAppContext) {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [root, other] =
+            [&dirs[0], &dirs[1]].map(|dir| explorer::canonical(dir.path()).unwrap());
+        let (handle, view) = crate::testing::open_app(cx, root, crate::Session::default());
+        let state = cx.read_entity(&view, |app, _| app.state().clone());
+        let compare = |cx: &mut TestAppContext, dry_run| {
+            let agent = CommandCaller::Mcp {
+                max_tier: SafetyTier::ReversibleFilesystem,
+                dry_run,
+            };
+            let outcome = cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    let params = json!({ "tab": "compare" });
+                    execute(app, "storage.switch_tab", params, agent, window, cx)
+                })
+            });
+            cx.run_until_parked();
+            outcome.unwrap()
+        };
+        let before = cx.read_entity(&state, |state, _| state.folder_layout());
+        for dry_run in [true, false] {
+            let refused = compare(cx, dry_run);
+            assert!(matches!(refused, Err(CommandError::Unavailable(_))));
+        }
+        let layout = cx.read_entity(&state, |state, _| state.folder_layout());
+        assert_eq!(layout, before);
+
+        state.update(cx, |state, cx| {
+            state.open_paths(vec![other], Vec::new(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(compare(cx, false).unwrap().result["tab"], "compare");
+    }
+
     fn open_launch_window(
         cx: &mut TestAppContext,
         launch: crate::Launch,
-    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<crate::AppView>) {
+    ) -> (AnyWindowHandle, Entity<AppView>) {
         use futures::FutureExt as _;
         use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, point, px, size};
 
@@ -2824,9 +3019,7 @@ mod tests {
                 ..WindowOptions::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| {
-                    crate::AppView::with_session(launch, crate::Session::default(), window, cx)
-                })
+                cx.new(|cx| AppView::with_session(launch, crate::Session::default(), window, cx))
             })
         });
         cx.run_until_parked();
@@ -2835,8 +3028,8 @@ mod tests {
 
     fn setup_saved_views_then_remove_first_folder(
         cx: &mut TestAppContext,
-        handle: gpui_kit::AnyWindowHandle,
-        view: &gpui_kit::Entity<crate::AppView>,
+        handle: AnyWindowHandle,
+        view: &Entity<AppView>,
         root_removed: &std::path::Path,
         seed_removed: std::path::PathBuf,
         seed_kept: &std::path::Path,

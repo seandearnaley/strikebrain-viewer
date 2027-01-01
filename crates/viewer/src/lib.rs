@@ -73,23 +73,25 @@ pub fn init(cx: &mut App) {
         search::unload_all();
     })
     .detach();
-    menus::install(menus::MenuBar::default(), cx);
+    menus::reinstall(cx);
+    cx.observe_global::<Appearance>(menus::reinstall).detach();
     theme::install(cx);
 }
 
-pub fn load_user_command_stores(cx: &mut App) {
+pub fn load_user_command_stores(store: Option<&StateStore>, cx: &mut App) {
     if cx.has_global::<commands::KeymapState>() {
         cx.update_global::<commands::KeymapState, _>(|state, _| {
-            state.set_store(commands::KeymapStore::in_config_dir());
+            state.set_store(commands::KeymapStore::of(store));
         });
         commands::KeymapState::apply_global(cx);
     }
     if cx.has_global::<commands::FrecencyState>() {
         cx.update_global::<commands::FrecencyState, _>(|state, _| {
-            state.set_store(commands::FrecencyStore::in_data_dir());
+            let history = store.map(|store| store.command_history.clone());
+            state.set_store(history.map(commands::FrecencyStore::at));
         });
     }
-    menus::install(menus::MenuBar::default(), cx);
+    menus::reinstall(cx);
 }
 
 pub fn load_keymap_file(path: std::path::PathBuf, cx: &mut App) {

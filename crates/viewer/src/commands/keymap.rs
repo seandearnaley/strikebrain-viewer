@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -14,7 +14,7 @@ use super::registry::{CommandRegistry, ContextScope, SafetyTier};
 use crate::keys::{
     self, INLINE_RENAME, PRESENTATION, PRESENTATION_EDITOR, PRESENTATION_TABLE, Quit,
 };
-use crate::persist::project_dirs;
+use crate::persist::{StateStore, update_file};
 
 pub const KEYMAP_FILE_VAR: &str = "STRIKEBRAIN_VIEWER_KEYMAP";
 
@@ -39,6 +39,13 @@ struct KeymapFile {
     overrides: Vec<KeymapOverride>,
 }
 
+impl KeymapFile {
+    fn read(bytes: &[u8]) -> Option<Vec<KeymapOverride>> {
+        let file = serde_json::from_slice::<Self>(bytes).ok()?;
+        (file.version == KEYMAP_VERSION).then_some(file.overrides)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct KeymapStore {
     path: PathBuf,
@@ -46,13 +53,13 @@ pub(crate) struct KeymapStore {
 
 impl KeymapStore {
     #[must_use]
-    pub(crate) fn in_config_dir() -> Option<Self> {
+    pub(crate) fn of(state: Option<&StateStore>) -> Option<Self> {
         if let Some(env_path) = std::env::var_os(KEYMAP_FILE_VAR)
             && !env_path.is_empty()
         {
             return Some(Self::at(PathBuf::from(env_path)));
         }
-        Some(Self::at(project_dirs()?.config_dir().join("keymap.json")))
+        Some(Self::at(state?.keymap.clone()))
     }
 
     #[must_use]
@@ -65,38 +72,36 @@ impl KeymapStore {
         let Ok(bytes) = fs::read(&self.path) else {
             return Vec::new();
         };
-        let Ok(file) = serde_json::from_slice::<KeymapFile>(&bytes) else {
-            self.backup_unreadable();
-            return Vec::new();
-        };
-        if file.version != KEYMAP_VERSION {
-            self.backup_unreadable();
-            return Vec::new();
-        }
-        file.overrides
+        KeymapFile::read(&bytes).unwrap_or_else(|| {
+            let _renamed = self.backup_unreadable();
+            Vec::new()
+        })
     }
 
-    pub(crate) fn save(&self, overrides: &[KeymapOverride]) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let payload = KeymapFile {
-            version: KEYMAP_VERSION,
-            overrides: overrides.to_vec(),
-        };
-        let bytes = serde_json::to_vec_pretty(&payload).map_err(io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, &self.path)
+    fn update(
+        &self,
+        known: &[KeymapOverride],
+        change: impl FnOnce(&mut Vec<KeymapOverride>),
+    ) -> io::Result<Vec<KeymapOverride>> {
+        let mut overrides = known.to_vec();
+        update_file(&self.path, |bytes| {
+            match bytes.as_deref().map(KeymapFile::read) {
+                Some(Some(saved)) => overrides = saved,
+                Some(None) => self.backup_unreadable()?,
+                None => {}
+            }
+            change(&mut overrides);
+            let file = KeymapFile {
+                version: KEYMAP_VERSION,
+                overrides: overrides.clone(),
+            };
+            serde_json::to_vec_pretty(&file).map_err(io::Error::other)
+        })?;
+        Ok(overrides)
     }
 
-    fn backup_unreadable(&self) {
-        let backup = self.path.with_extension("json.bak");
-        let _renamed = fs::rename(&self.path, backup);
+    fn backup_unreadable(&self) -> io::Result<()> {
+        fs::rename(&self.path, self.path.with_added_extension("bak"))
     }
 }
 
@@ -137,6 +142,7 @@ pub(crate) enum RebindError {
     InvalidContext(String),
     UnsafeBinding(String),
     Conflicts(Vec<ShortcutConflict>),
+    NotSaved(String),
 }
 
 impl std::fmt::Display for RebindError {
@@ -147,6 +153,7 @@ impl std::fmt::Display for RebindError {
             Self::InvalidKeystroke(err) => write!(f, "Invalid shortcut: {err}"),
             Self::InvalidContext(ctx) => write!(f, "Unknown key context: {ctx}"),
             Self::UnsafeBinding(msg) => write!(f, "{msg}"),
+            Self::NotSaved(err) => write!(f, "Couldn't save shortcuts: {err}"),
             Self::Conflicts(list) => {
                 let mut names: Vec<&str> = Vec::with_capacity(list.len());
                 for conflict in list {
@@ -181,13 +188,15 @@ impl Global for KeymapState {}
 
 impl KeymapState {
     pub(crate) fn init(store: Option<KeymapStore>, cx: &mut App) {
-        let kit_base: Vec<KeyBinding> = cx
-            .key_bindings()
-            .borrow()
-            .bindings()
-            .cloned()
-            .map(|b| b.with_meta(META_KIT_BASE))
-            .collect();
+        let kit_base = cx.try_global::<Self>().map_or_else(
+            || {
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                let bound = keymap.bindings().cloned();
+                bound.map(|b| b.with_meta(META_KIT_BASE)).collect()
+            },
+            |before| before.kit_base.clone(),
+        );
         let overrides = store.as_ref().map_or_else(Vec::new, KeymapStore::load);
         let state = Self {
             kit_base,
@@ -402,59 +411,63 @@ impl KeymapState {
             if !conflicts.is_empty() && !replace_conflicts {
                 return Err(RebindError::Conflicts(conflicts));
             }
+            let fixed = conflicts.iter().find(|conflict| {
+                reg.get(&conflict.command_id)
+                    .is_some_and(|spec| !spec.rebindable)
+            });
+            if let Some(fixed) = fixed {
+                return Err(RebindError::NotRebindable(fixed.command_title.clone()));
+            }
             replaced = conflicts;
         }
 
-        let store_copy =
-            cx.update_global::<Self, Option<(KeymapStore, Vec<KeymapOverride>)>>(|state, _| {
-                for conflict in &replaced {
-                    upsert_override(
-                        &mut state.overrides,
-                        KeymapOverride {
-                            command: conflict.command_id.clone(),
-                            keys: None,
-                            context: conflict.context.clone(),
-                        },
-                    );
-                }
+        Self::change_global(cx, |overrides| {
+            for conflict in &replaced {
                 upsert_override(
-                    &mut state.overrides,
+                    overrides,
                     KeymapOverride {
-                        command: command_id.to_owned(),
-                        keys: normalized_keys,
-                        context: resolved_ctx,
+                        command: conflict.command_id.clone(),
+                        keys: None,
+                        context: conflict.context.clone(),
                     },
                 );
-                state.version = state.version.saturating_add(1);
-                state
-                    .store
-                    .as_ref()
-                    .map(|store| (store.clone(), state.overrides.clone()))
-            });
-        if let Some((store, snapshot)) = store_copy {
-            let _saved = store.save(&snapshot);
-        }
-        Self::apply_global(cx);
+            }
+            upsert_override(
+                overrides,
+                KeymapOverride {
+                    command: command_id.to_owned(),
+                    keys: normalized_keys,
+                    context: resolved_ctx,
+                },
+            );
+        })?;
         Ok(replaced)
     }
 
-    pub(crate) fn reset_global(command_id: Option<&str>, cx: &mut App) {
-        let store_copy =
-            cx.update_global::<Self, Option<(KeymapStore, Vec<KeymapOverride>)>>(|state, _| {
-                match command_id {
-                    Some(id) => state.overrides.retain(|o| o.command != id),
-                    None => state.overrides.clear(),
-                }
-                state.version = state.version.saturating_add(1);
-                state
-                    .store
-                    .as_ref()
-                    .map(|store| (store.clone(), state.overrides.clone()))
-            });
-        if let Some((store, snapshot)) = store_copy {
-            let _saved = store.save(&snapshot);
-        }
+    pub(crate) fn reset_global(command_id: Option<&str>, cx: &mut App) -> Result<(), RebindError> {
+        Self::change_global(cx, |overrides| match command_id {
+            Some(id) => overrides.retain(|o| o.command != id),
+            None => overrides.clear(),
+        })
+    }
+
+    fn change_global(
+        cx: &mut App,
+        change: impl FnOnce(&mut Vec<KeymapOverride>),
+    ) -> Result<(), RebindError> {
+        cx.update_global::<Self, _>(|state, _| {
+            if let Some(store) = &state.store {
+                state.overrides = store
+                    .update(&state.overrides, change)
+                    .map_err(|err| RebindError::NotSaved(err.to_string()))?;
+            } else {
+                change(&mut state.overrides);
+            }
+            state.version = state.version.saturating_add(1);
+            Ok(())
+        })?;
         Self::apply_global(cx);
+        Ok(())
     }
 
     pub(crate) fn apply_global(cx: &mut App) {
@@ -761,9 +774,109 @@ fn is_strict_prefix(prefix: &[Keystroke], full: &[Keystroke]) -> bool {
 #[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;
+    use gpui_kit::component::input::Copy;
 
-    use super::{ConflictKind, KeymapOverride, KeymapState, KeymapStore, RebindError};
-    use crate::keys::{OpenCommandPalette, ToggleSidebar};
+    use super::{
+        CommandRegistry, ConflictKind, KeymapOverride, KeymapState, KeymapStore, Keystroke,
+        RebindError, is_no_action, is_unbind, keystrokes_equal, scope_and_context_for_predicate,
+    };
+    use crate::keys::{self, OpenCommandPalette, ToggleSidebar};
+
+    #[gpui_kit::test]
+    fn conflict_checks_know_every_default_key(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            KeymapState::init(None, cx);
+            let active = cx.global::<KeymapState>().active_bindings();
+            let missed: Vec<String> = keys::bindings()
+                .into_iter()
+                .filter(|binding| !is_no_action(binding.action()) && !is_unbind(binding.action()))
+                .filter_map(|binding| {
+                    let name = binding.action().name();
+                    let command = CommandRegistry::global()
+                        .all()
+                        .iter()
+                        .find(|spec| spec.gpui_action_name == Some(name));
+                    let strokes: Vec<Keystroke> = binding
+                        .keystrokes()
+                        .iter()
+                        .map(|stroke| Keystroke {
+                            modifiers: *stroke.modifiers(),
+                            key: stroke.key().into(),
+                            key_char: None,
+                        })
+                        .collect();
+                    let context = binding.predicate().map(|predicate| predicate.to_string());
+                    let scope = scope_and_context_for_predicate(context.as_deref());
+                    let known = active.iter().any(|entry| {
+                        command.is_some_and(|spec| spec.id == entry.command_id)
+                            && keystrokes_equal(&entry.strokes, &strokes)
+                            && scope
+                                .as_ref()
+                                .is_some_and(|(scope, _)| scope.overlaps(entry.scope))
+                    });
+                    (!known).then(|| format!("{name} {strokes:?} {context:?}"))
+                })
+                .collect();
+            assert_eq!(missed, Vec::<String>::new());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_rebind_keeps_what_another_copy_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keymap.json");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            KeymapState::init(Some(KeymapStore::at(path.clone())), cx);
+            let theirs = r#"{"version":1,"overrides":[{"command":"nav.go_back","keys":"f7"}]}"#;
+            std::fs::write(&path, theirs).unwrap();
+            KeymapState::rebind_global("palette.open", Some("secondary-j"), None, false, cx)
+                .unwrap();
+            let commands = |overrides: &[KeymapOverride]| {
+                let names = overrides.iter().map(|entry| entry.command.clone());
+                names.collect::<Vec<_>>()
+            };
+            let both = ["nav.go_back", "palette.open"];
+            assert_eq!(commands(&KeymapStore::at(path).load()), both);
+            assert_eq!(commands(cx.global::<KeymapState>().overrides()), both);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_rebind_that_cannot_be_saved_fails_and_changes_nothing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("a file");
+        std::fs::write(&blocked, "").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let store = KeymapStore::at(blocked.join("keymap.json"));
+            KeymapState::init(Some(store), cx);
+            KeymapState::rebind_global("palette.open", Some("secondary-j"), None, false, cx)
+                .unwrap_err();
+            assert_eq!(cx.global::<KeymapState>().overrides(), []);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn replace_leaves_a_command_that_cannot_be_rebound(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            KeymapState::init(None, cx);
+            let copies = |cx: &gpui_kit::App| {
+                let bindings = cx.key_bindings();
+                let bindings = bindings.borrow();
+                bindings.bindings_for_action(&Copy).count()
+            };
+            let before = copies(cx);
+            assert!(before > 0);
+            let keys = Some("secondary-c");
+            let replaced =
+                KeymapState::rebind_global("view.toggle_sidebar", keys, Some("Stage"), true, cx);
+            assert!(matches!(replaced, Err(RebindError::NotRebindable(_))));
+            assert_eq!(copies(cx), before);
+        });
+    }
 
     #[gpui_kit::test]
     fn keymap_rebind_persists_detects_conflicts_and_preserves_kit_base(cx: &mut TestAppContext) {
@@ -818,7 +931,7 @@ mod tests {
             let bound = km.borrow().bindings_for_action(&OpenCommandPalette).count();
             assert_eq!(bound, 1);
 
-            KeymapState::reset_global(Some("palette.open"), cx);
+            KeymapState::reset_global(Some("palette.open"), cx).unwrap();
             assert_eq!(cx.global::<KeymapState>().overrides(), []);
             assert!(
                 cx.key_bindings()
@@ -843,11 +956,13 @@ mod tests {
         assert!(dir.path().join("keymap.json.bak").exists());
 
         store
-            .save(&[KeymapOverride {
-                command: "palette.open".to_owned(),
-                keys: Some("secondary-j".to_owned()),
-                context: None,
-            }])
+            .update(&[], |overrides| {
+                overrides.push(KeymapOverride {
+                    command: "palette.open".to_owned(),
+                    keys: Some("secondary-j".to_owned()),
+                    context: None,
+                });
+            })
             .unwrap();
         let reloaded = store.load();
         assert_eq!(reloaded.len(), 1);
@@ -920,7 +1035,7 @@ mod tests {
             assert_eq!(
                 cx.key_bindings()
                     .borrow()
-                    .bindings_for_action(&crate::keys::OpenSearch)
+                    .bindings_for_action(&keys::OpenSearch)
                     .count(),
                 0
             );

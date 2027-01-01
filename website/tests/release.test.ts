@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
-import { Effect } from "effect";
+import { ConfigProvider, Effect } from "effect";
 import { FetchHttpClient } from "effect/http";
+import { PHASE_PRODUCTION_BUILD } from "next/constants.js";
 
 import { chapters, timestamp } from "../lib/chapters.ts";
 import { fallbackVersion, packages } from "../lib/downloads.ts";
 import { downloadVersion } from "../server/release.ts";
 
-const example = (version = "0.19.0") => ({
+const example = (version = "0.21.0") => ({
   draft: false,
   prerelease: false,
   tag_name: `v${version}`,
@@ -20,9 +21,18 @@ const example = (version = "0.19.0") => ({
     state: "uploaded",
   })),
 });
-const readVersion = async (payload: unknown, status = 200) =>
+const building = { NEXT_PHASE: PHASE_PRODUCTION_BUILD };
+const readVersion = async (
+  payload: unknown,
+  status = 200,
+  env: Record<string, string> = building
+) =>
   await Effect.runPromise(
     downloadVersion.pipe(
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromEnv({ env })
+      ),
       Effect.provide(FetchHttpClient.layer),
       Effect.provideService(FetchHttpClient.Fetch, async (url) => {
         assert.equal(
@@ -34,10 +44,10 @@ const readVersion = async (payload: unknown, status = 200) =>
     )
   );
 await test("The newest complete release wins, including a new major version", async () => {
-  assert.equal(await readVersion(example()), "0.19.0");
+  assert.equal(await readVersion(example()), "0.21.0");
   assert.equal(await readVersion(example("1.0.0")), "1.0.0");
 });
-await test("Invalid, incomplete, unpublished or older releases keep the known packages", async () => {
+await test("A build without a newer complete release uses the known packages", async () => {
   const partial = example();
   partial.assets.pop();
   const diverted = example();
@@ -61,17 +71,26 @@ await test("Invalid, incomplete, unpublished or older releases keep the known pa
   );
   assert.equal(await readVersion(example(), 503), fallbackVersion);
 });
+await test("A development server uses the known packages without GitHub", async () => {
+  const developing = { NODE_ENV: "development" };
+  assert.equal(await readVersion(null, 503, developing), fallbackVersion);
+});
+await test("A running site fails its refresh, so Next keeps the page it has", async () => {
+  assert.equal(await readVersion(example(), 200, {}), "0.21.0");
+  await assert.rejects(readVersion(example(), 503, {}));
+  await assert.rejects(readVersion(null, 200, {}));
+});
 await test("The fallback matches the signed package naming contract", () => {
   const base =
-    "https://github.com/seandearnaley/strikebrain-viewer/releases/download/v0.18.0/";
+    "https://github.com/seandearnaley/strikebrain-viewer/releases/download/v0.20.0/";
   assert.deepEqual(
     Object.values(packages(fallbackVersion)),
     [
-      "Strikebrain-Viewer-0.18.0-macos-arm64.dmg",
-      "Strikebrain-Viewer-0.18.0-windows-x64-setup.exe",
-      "strikebrain-viewer-0.18.0-windows-x64.zip",
-      "strikebrain-viewer_0.18.0_amd64.deb",
-      "strikebrain-viewer-0.18.0-linux-x86_64.tar.gz",
+      "Strikebrain-Viewer-0.20.0-macos-arm64.dmg",
+      "Strikebrain-Viewer-0.20.0-windows-x64-setup.exe",
+      "strikebrain-viewer-0.20.0-windows-x64.zip",
+      "strikebrain-viewer_0.20.0_amd64.deb",
+      "strikebrain-viewer-0.20.0-linux-x86_64.tar.gz",
       "SHA256SUMS",
     ].map((name) => base + name)
   );

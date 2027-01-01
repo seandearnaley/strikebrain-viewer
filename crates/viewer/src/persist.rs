@@ -573,6 +573,9 @@ pub struct StateStore {
     pub(crate) scan_cache: PathBuf,
     pub(crate) search_dir: PathBuf,
     pub(crate) thumbnail_cache: PathBuf,
+    pub(crate) keymap: PathBuf,
+    pub(crate) command_history: PathBuf,
+    pub(crate) mcp_instance: PathBuf,
 }
 
 /// What this copy of the app last wrote. Another copy may have written since.
@@ -638,6 +641,9 @@ impl StateStore {
             search_dir: path.with_added_extension("content-search"),
             scan_cache: path.with_added_extension("smb-listings-v1"),
             thumbnail_cache: path.with_added_extension("thumbnails"),
+            keymap: path.with_added_extension("keymap.json"),
+            command_history: path.with_added_extension("command-frecency.json"),
+            mcp_instance: path.with_added_extension("mcp-instance.json"),
             path,
             tickets: Arc::default(),
             written: Arc::default(),
@@ -655,6 +661,9 @@ impl StateStore {
             search_dir: dirs.data_local_dir().join("content-search"),
             scan_cache: dirs.cache_dir().join("smb-listings-v1"),
             thumbnail_cache: dirs.cache_dir().join("thumbnails"),
+            keymap: dirs.config_dir().join("keymap.json"),
+            command_history: dirs.data_local_dir().join("command-frecency.json"),
+            mcp_instance: dirs.data_local_dir().join("mcp-instance.json"),
             ..Self::at(dirs.config_dir().join("state.json"))
         })
     }
@@ -683,15 +692,24 @@ impl StateStore {
         self.path.with_added_extension("bak")
     }
 
-    /// The files this store writes: the state file, its temporary name, its
+    /// The files of the app's own state: each file, its temporary name, its
     /// backup and its lock.
     pub(crate) fn own_files(&self) -> Vec<PathBuf> {
-        vec![
+        let mut files = vec![
             self.path.clone(),
             self.temporary(),
             self.backup(),
             self.lock_file(),
-        ]
+        ];
+        for path in [&self.keymap, &self.command_history, &self.mcp_instance] {
+            files.extend([
+                path.clone(),
+                temporary_beside(path),
+                path.with_added_extension("bak"),
+                hidden_beside(path, "lock"),
+            ]);
+        }
+        files
     }
 
     /// The saved state, or `None` if there is none usable: missing,
@@ -957,6 +975,35 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+fn hidden_beside(path: &Path, extension: &str) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    path.with_file_name(name).with_added_extension(extension)
+}
+
+pub(crate) fn temporary_beside(path: &Path) -> PathBuf {
+    hidden_beside(path, &format!("{}.tmp", std::process::id()))
+}
+
+pub(crate) fn update_file(
+    path: &Path,
+    change: impl FnOnce(Option<Vec<u8>>) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let _file_lock = lock_state_file(&hidden_beside(path, "lock"))?;
+    let found = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let bytes = change(found)?;
+    let temporary = temporary_beside(path);
+    let replaced = write_synced(&temporary, &bytes).and_then(|()| fs::rename(&temporary, path));
+    replaced.inspect_err(|_| {
+        let _removed = fs::remove_file(&temporary);
+    })
 }
 
 /// The platform's folders for the app, named for [`APP_ID`]. `None` when

@@ -34,9 +34,10 @@ pub(crate) fn inspect_and_validate_svg(svg: &str) -> Result<(f32, f32), DiagramE
                 "Disallowed SVG element <{tag}>"
             )));
         }
+        // A link is for a reader to follow: nothing loads it.
+        let is_link = tag == "a";
         for attr in node.attributes() {
-            let name = attr.name();
-            if name.eq_ignore_ascii_case("href") {
+            if !is_link && attr.name().eq_ignore_ascii_case("href") {
                 let value = attr.value().trim();
                 if !value.is_empty() && !value.starts_with('#') {
                     return Err(DiagramError::UnsafeSvg(format!(

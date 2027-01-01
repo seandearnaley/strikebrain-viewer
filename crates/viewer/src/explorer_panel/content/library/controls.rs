@@ -811,18 +811,20 @@ fn format_issue_badge_text(summary: FolderIssueSummary) -> String {
 }
 
 fn source_issue_summary(source: &Source, stored: Option<&StoredIndex>) -> FolderIssueSummary {
-    if let Some(r) = &source.counts {
-        FolderIssueSummary {
-            errors: r.errors + usize::from(source.error.is_some()),
-            warnings: r.warnings,
+    let mut summary = stored.map_or_default(|entry| entry.issue_summary);
+    match &source.counts {
+        Some(r) if r.complete => {
+            (summary.errors, summary.warnings) = (r.errors, r.warnings);
         }
-    } else {
-        let mut summary = stored.map_or_default(|entry| entry.issue_summary);
-        if source.error.is_some() {
-            summary.errors += 1;
+        // A pass counts from nothing: until it completes, what is stored stands.
+        Some(r) => {
+            summary.errors = summary.errors.max(r.errors);
+            summary.warnings = summary.warnings.max(r.warnings);
         }
-        summary
+        None => {}
     }
+    summary.errors += usize::from(source.error.is_some());
+    summary
 }
 
 fn folder_status_detail(
@@ -867,23 +869,27 @@ impl Source {
             "Unavailable".into()
         } else if self.queue == QueueState::Excluded {
             "On demand".into()
-        } else if paused && self.counts.as_ref().is_none_or(|r| !r.complete) {
-            "Paused".into()
         } else if let Some(err) = &self.error {
             err.clone()
+        } else if paused && self.counts.as_ref().is_none_or(|r| !r.complete) {
+            "Paused".into()
         } else if let Some(r) = &self.counts {
             if r.complete {
                 format!("{} indexed", grouped(r.indexed))
             } else {
                 let done = r.done();
                 let phase_prefix = match self.phase.as_ref() {
+                    Some(IndexPhase::Scanning { total: 0, .. }) => return "Scanning…".into(),
+                    Some(IndexPhase::Scanning { scanned, total }) => {
+                        return format!("Scanning {} / {}", grouped(*scanned), grouped(*total));
+                    }
                     Some(IndexPhase::LoadingModel { .. }) => return self.phase_summary(),
                     Some(IndexPhase::Finalizing) => return "Finalizing…".into(),
                     Some(IndexPhase::Reading { .. } | IndexPhase::Embedding { .. }) => {
                         format!("{} · ", self.phase_summary())
                     }
                     Some(IndexPhase::Checking) => "Checking · ".into(),
-                    Some(IndexPhase::Scanning { .. }) | None => String::new(),
+                    None => String::new(),
                 };
                 let mut text = format!(
                     "{phase_prefix}{} / {} ({})",
@@ -900,10 +906,6 @@ impl Source {
                 }
                 text
             }
-        } else if let Some(IndexPhase::Scanning { scanned, total }) = &self.phase
-            && *total > 0
-        {
-            format!("Scanning {} / {}", grouped(*scanned), grouped(*total))
         } else if self.queue == QueueState::Current {
             "Preparing…".into()
         } else {
