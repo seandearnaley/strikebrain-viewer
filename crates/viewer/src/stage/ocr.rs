@@ -1043,7 +1043,7 @@ fn recognize_bmp_windows(bmp: &[u8], width: u32, height: u32) -> windows::core::
     for line in result.Lines()? {
         let mut words = Vec::new();
         for word in line.Words()? {
-            let text = word.Text()?.to_string();
+            let text = word.Text()?.to_string_lossy();
             let r = word.BoundingRect()?;
             let rect = NormRect::from_bounds(
                 r.X / fw,
