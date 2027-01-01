@@ -21,7 +21,11 @@ concurrency:
 jobs:
   verify:
     name: Website and tour
-    runs-on: ubuntu-24.04
+    # Playwright's advice for testing video: WebKit plays it with Apple's media
+    # stack, as Safari does, only on a Mac. On Linux it uses GStreamer, where a
+    # seek can leave the film paused for good.
+    # https://playwright.dev/docs/browsers#webkit
+    runs-on: macos-latest
     timeout-minutes: 15
     defaults:
       run:
@@ -43,5 +47,5 @@ jobs:
       - run: npm --prefix tour ci
       - run: npm --prefix tour run lint
       - run: npm run build
-      - run: npx playwright install --with-deps webkit
+      - run: npx playwright install webkit
       - run: npm run test:e2e
